@@ -980,6 +980,28 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         // ── Category / Tag operations ─────────────────────────
 
+        /// Apply qBittorrent-compatible add-time category behavior.
+        ///
+        /// qBittorrent creates a missing category when `category` is supplied
+        /// during torrent creation. Explicit `setCategory` remains stricter.
+        pub fn applyTorrentAddCategory(self: *Self, hash: []const u8, category_name: ?[]const u8) !void {
+            const raw_name = category_name orelse return;
+            const name = std.mem.trim(u8, raw_name, " \t\r\n");
+            if (name.len == 0) return;
+
+            self.mutex.lock();
+            {
+                defer self.mutex.unlock();
+                if (self.sessions.get(hash) == null) return error.TorrentNotFound;
+                if (self.category_store.get(name) == null) {
+                    try self.category_store.create(name, "");
+                    if (self.resume_db) |*db| db.saveCategory(name, "") catch {};
+                }
+            }
+
+            try self.setTorrentCategory(hash, name);
+        }
+
         /// Assign a category to a torrent. Empty string clears the category.
         pub fn setTorrentCategory(self: *Self, hash: []const u8, category_name: []const u8) !void {
             self.mutex.lock();

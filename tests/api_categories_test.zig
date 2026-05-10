@@ -145,6 +145,31 @@ test "categories happy-path: createCategory, list, setCategory, list" {
     }
 }
 
+test "add-time category creates missing category before assignment" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const hash = try ctx.insertTorrent("add-category.bin");
+
+    try ctx.sm.applyTorrentAddCategory(&hash, "downloads");
+
+    {
+        const resp = ctx.handle("GET", "/api/v2/torrents/categories", "");
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"downloads\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"savePath\":\"\"") != null);
+    }
+
+    {
+        ctx.sm.mutex.lock();
+        defer ctx.sm.mutex.unlock();
+        const session = ctx.sm.sessions.get(&hash) orelse return error.SessionMissing;
+        try std.testing.expect(session.category != null);
+        try std.testing.expectEqualStrings("downloads", session.category.?);
+    }
+}
+
 test "editCategory updates savePath in store" {
     var ctx = TestCtx.init();
     defer ctx.deinit();

@@ -553,11 +553,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                         return errorResponse(allocator, 400, err);
                     };
 
-                    if (category_param) |cat| {
-                        if (cat.len > 0) {
-                            self.session_manager.setTorrentCategory(&session.info_hash_hex, cat) catch {};
-                        }
-                    }
+                    self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
 
                     return .{ .body = "{\"status\":\"ok\"}" };
                 }
@@ -571,12 +567,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return errorResponse(allocator, 400, err);
             };
 
-            // Set category if provided (best-effort, don't fail the add)
-            if (category_param) |cat| {
-                if (cat.len > 0) {
-                    self.session_manager.setTorrentCategory(&session.info_hash_hex, cat) catch {};
-                }
-            }
+            self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
 
             return json_response.ok(allocator);
         }
