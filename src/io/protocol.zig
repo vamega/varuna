@@ -300,17 +300,15 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 });
             } else {
                 // BEP 27: reject PEX messages for private torrents
-                if (peer.extension_ids) |ids| {
-                    if (ids.ut_pex != 0 and sub_id == ids.ut_pex) {
-                        const is_private = if (self.getTorrentContext(peer.torrent_id)) |tc| tc.is_private else false;
-                        if (is_private or !self.pex_enabled) {
-                            log.debug("slot {d}: ignoring ut_pex message (private={} pex_enabled={})", .{ slot, is_private, self.pex_enabled });
-                            return;
-                        }
-                        // BEP 11: handle PEX message
-                        handlePexMessage(self, slot, ext_payload);
+                if (ext.isLocalUtPexMessage(sub_id)) {
+                    const is_private = if (self.getTorrentContext(peer.torrent_id)) |tc| tc.is_private else false;
+                    if (is_private or !self.pex_enabled) {
+                        log.debug("slot {d}: ignoring ut_pex message (private={} pex_enabled={})", .{ slot, is_private, self.pex_enabled });
                         return;
                     }
+                    // BEP 11: handle PEX message
+                    handlePexMessage(self, slot, ext_payload);
+                    return;
                 }
                 // BEP 9: handle ut_metadata messages (serve metadata to peers)
                 if (sub_id == ext.local_ut_metadata_id) {

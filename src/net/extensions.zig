@@ -37,6 +37,12 @@ pub const client_version = "varuna";
 pub const local_ut_metadata_id: u8 = 1;
 pub const local_ut_pex_id: u8 = 2;
 
+/// Whether an inbound BEP 10 extension message is addressed to our local
+/// ut_pex handler. Peers use the IDs from the extension handshake we sent.
+pub fn isLocalUtPexMessage(sub_id: u8) bool {
+    return sub_id == local_ut_pex_id;
+}
+
 /// Mapping of extension name -> message ID as learned from a peer's
 /// extension handshake.  IDs are 0 when the peer does not support
 /// that extension.
@@ -273,6 +279,12 @@ test "encode extension handshake produces valid bencode" {
     // Check "v"
     const version_val = bencode.dictGet(dict, "v").?;
     try std.testing.expectEqualStrings(client_version, version_val.bytes);
+}
+
+test "inbound PEX dispatch uses our advertised local extension id" {
+    try std.testing.expect(isLocalUtPexMessage(local_ut_pex_id));
+    try std.testing.expect(!isLocalUtPexMessage(local_ut_metadata_id));
+    try std.testing.expect(!isLocalUtPexMessage(7));
 }
 
 test "decode extension handshake roundtrip" {
