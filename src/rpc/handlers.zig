@@ -509,6 +509,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             var torrent_data: []const u8 = body;
             var save_path: []const u8 = extractParam(query_params, "savepath") orelse self.session_manager.default_save_path;
             var category_param: ?[]const u8 = extractParam(query_params, "category");
+            var tags_param: ?[]const u8 = extractParam(query_params, "tags") orelse extractParam(body_params, "tags");
             var magnet_url: ?[]const u8 = extractParam(query_params, "urls") orelse extractParam(body_params, "urls");
 
             // Parse multipart/form-data if that's the content type (qBittorrent/Flood WebUI)
@@ -539,6 +540,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 if (multipart.findPart(parts, "category")) |cp| {
                     if (cp.data.len > 0) category_param = cp.data;
                 }
+                if (multipart.findPart(parts, "tags")) |tp| {
+                    if (tp.data.len > 0) tags_param = tp.data;
+                }
             } else {
                 // Also check body for form-encoded category param
                 if (category_param == null) {
@@ -554,6 +558,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                     };
 
                     self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
+                    self.session_manager.applyTorrentAddTags(&session.info_hash_hex, tags_param) catch {};
 
                     return .{ .body = "{\"status\":\"ok\"}" };
                 }
@@ -568,6 +573,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             };
 
             self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
+            self.session_manager.applyTorrentAddTags(&session.info_hash_hex, tags_param) catch {};
 
             return json_response.ok(allocator);
         }

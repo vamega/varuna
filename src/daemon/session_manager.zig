@@ -1029,6 +1029,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
+        /// Apply qBittorrent-compatible add-time tags behavior.
+        pub fn applyTorrentAddTags(self: *Self, hash: []const u8, tag_names: ?[]const u8) !void {
+            const raw_tags = tag_names orelse return;
+            const tags = std.mem.trim(u8, raw_tags, " \t\r\n,");
+            if (tags.len == 0) return;
+            try self.addTorrentTags(hash, tags);
+        }
+
         /// Add tags to a torrent. Tags are also registered in the global tag store.
         pub fn addTorrentTags(self: *Self, hash: []const u8, tag_names: []const u8) !void {
             self.mutex.lock();
@@ -1038,7 +1046,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             var iter = std.mem.splitScalar(u8, tag_names, ',');
             while (iter.next()) |raw_tag| {
-                const tag = std.mem.trim(u8, raw_tag, " ");
+                const tag = std.mem.trim(u8, raw_tag, " \t\r\n");
                 if (tag.len == 0) continue;
 
                 // Register globally

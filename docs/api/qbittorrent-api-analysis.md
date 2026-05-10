@@ -87,7 +87,7 @@ Set-Cookie: SID=<session-id>; HttpOnly; SameSite=Lax; path=/
 | Endpoint | Method | Status | Notes |
 |----------|--------|--------|-------|
 | `/api/v2/torrents/info` | GET | Full | Returns array of torrent objects with 40+ fields per torrent. See field analysis in diff report. |
-| `/api/v2/torrents/add` | POST | Full | Supports multipart/form-data (torrent file upload), raw body, and magnet URIs via `urls` field. Accepts `savepath`, `category` params. |
+| `/api/v2/torrents/add` | POST | Full | Supports multipart/form-data (torrent file upload), raw body, and magnet URIs via `urls` field. Accepts `savepath`, `category`, and `tags` params. |
 | `/api/v2/torrents/delete` | POST | Full | `hashes=<hash>&deleteFiles=true/false`. |
 | `/api/v2/torrents/pause` | POST | Full | `hashes=<hash>`. |
 | `/api/v2/torrents/resume` | POST | Full | `hashes=<hash>`. |

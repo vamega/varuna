@@ -368,6 +368,32 @@ test "tags happy-path: createTags, addTags, list, removeTags, deleteTags" {
     }
 }
 
+test "add-time tags create missing tags before assignment" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const hash = try ctx.insertTorrent("add-tags.bin");
+
+    try ctx.sm.applyTorrentAddTags(&hash, "alpha, beta");
+
+    {
+        const resp = ctx.handle("GET", "/api/v2/torrents/tags", "");
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"alpha\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"beta\"") != null);
+    }
+
+    {
+        ctx.sm.mutex.lock();
+        defer ctx.sm.mutex.unlock();
+        const session = ctx.sm.sessions.get(&hash) orelse return error.SessionMissing;
+        try std.testing.expectEqual(@as(usize, 2), session.tags.items.len);
+        try std.testing.expectEqualStrings("alpha", session.tags.items[0]);
+        try std.testing.expectEqualStrings("beta", session.tags.items[1]);
+    }
+}
+
 test "addTags with pipe-separated hashes applies to each selected torrent" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
