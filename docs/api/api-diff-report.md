@@ -18,9 +18,9 @@ All of the following fields are present and semantically compatible:
 | `infohash_v1` | `stat.info_hash_hex` | Same as `hash` |
 | `infohash_v2` | `stat.info_hash_v2` | 64-char hex or empty string for v1-only |
 | `state` | `compat.torrentStateString()` | See state mapping section |
-| `size` | `stat.total_size` | |
+| `size` | `stat.wanted_size` | Bytes selected by the current wanted-piece mask |
 | `total_size` | `stat.total_size` | |
-| `progress` | `stat.progress` | 4 decimal places |
+| `progress` | `stat.progress` | Wanted bytes completed / wanted size, 4 decimal places |
 | `dlspeed` | `stat.download_speed` | |
 | `upspeed` | `stat.upload_speed` | |
 | `num_seeds` | `stat.scrape_complete` | From tracker scrape |
@@ -47,8 +47,8 @@ All of the following fields are present and semantically compatible:
 | `tags` | `stat.tags` | Comma-separated |
 | `tracker` | `stat.tracker` | First announce URL |
 | `trackers_count` | `stat.trackers_count` | |
-| `amount_left` | `total_size - bytes_downloaded` | |
-| `completed` | `stat.bytes_downloaded` | |
+| `amount_left` | `wanted_size - bytes_downloaded` | |
+| `completed` | `stat.bytes_downloaded` | Wanted bytes completed |
 | `downloaded` | `stat.total_downloaded` | Lifetime/raw payload bytes, not verified-complete bytes |
 | `downloaded_session` | `stat.total_downloaded` | Same as `downloaded` (separate process-session counter not tracked) |
 | `uploaded` | `stat.total_uploaded` | |
@@ -67,6 +67,13 @@ All of the following fields are present and semantically compatible:
 | `magnet_uri` | `compat.buildMagnetUri()` | |
 | `reannounce` | hardcoded `0` | |
 | `partial_seed` | `stat.partial_seed` | Only in `/torrents/info`, not in `/sync/maindata` |
+
+Selective-download completion follows qBittorrent/libtorrent's split
+between finished and seeding. When every wanted piece is complete but
+unwanted pieces are still missing, Varuna reports WebAPI progress against
+the wanted size and marks the torrent as `partial_seed`, but tracker
+announces still use full-torrent `left` bytes and do not send
+`event=completed` until the full torrent is present.
 
 ### Fields Varuna Returns That qBittorrent Does Not
 

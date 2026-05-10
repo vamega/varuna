@@ -393,6 +393,9 @@ fn statsHash(stat: TorrentStats) u64 {
     hasher.update(std.mem.asBytes(&stat.download_speed));
     hasher.update(std.mem.asBytes(&stat.upload_speed));
     hasher.update(std.mem.asBytes(&stat.pieces_have));
+    const wanted_size = compat.wantedSize(stat);
+    hasher.update(std.mem.asBytes(&wanted_size));
+    hasher.update(std.mem.asBytes(&stat.total_size));
     hasher.update(std.mem.asBytes(&stat.bytes_downloaded));
     hasher.update(std.mem.asBytes(&stat.bytes_uploaded));
     hasher.update(std.mem.asBytes(&stat.total_downloaded));

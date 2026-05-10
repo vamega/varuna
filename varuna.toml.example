@@ -1,6 +1,14 @@
 # Varuna configuration
 # Copy to varuna.toml, ~/.config/varuna/config.toml, or /etc/varuna/config.toml
 
+[daemon]
+# qBittorrent-compatible WebAPI listen address.
+# Defaults to loopback only. Use "0.0.0.0" to listen on all IPv4 interfaces.
+# api_bind = "127.0.0.1"
+
+# qBittorrent-compatible WebAPI listen port.
+# api_port = 8080
+
 [storage]
 # Path to SQLite database for resume state (persistent piece tracking).
 # Enables fast restart without full disk recheck.

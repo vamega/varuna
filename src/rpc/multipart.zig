@@ -294,6 +294,29 @@ test "parse Flood-style multipart with params" {
     try std.testing.expectEqualStrings("true", seq_part.data);
 }
 
+test "parse curl-style URL add multipart fields" {
+    const boundary = "------------------------qetFk0vnJsmdxD7QhuRZ2P";
+    const body = "--------------------------qetFk0vnJsmdxD7QhuRZ2P\r\n" ++
+        "Content-Disposition: form-data; name=\"urls\"\r\n" ++
+        "\r\n" ++
+        "https://distrowatch.com/dwres/torrents/deepin-desktop-community-25.1.0-amd64.iso.torrent\r\n" ++
+        "--------------------------qetFk0vnJsmdxD7QhuRZ2P\r\n" ++
+        "Content-Disposition: form-data; name=\"savepath\"\r\n" ++
+        "\r\n" ++
+        "/tmp/varuna-url-test/downloads\r\n" ++
+        "--------------------------qetFk0vnJsmdxD7QhuRZ2P--\r\n";
+
+    const parts = try parse(std.testing.allocator, "multipart/form-data; boundary=" ++ boundary, body);
+    defer freeParts(std.testing.allocator, parts);
+
+    try std.testing.expectEqual(@as(usize, 2), parts.len);
+    try std.testing.expectEqualStrings(
+        "https://distrowatch.com/dwres/torrents/deepin-desktop-community-25.1.0-amd64.iso.torrent",
+        findPart(parts, "urls").?.data,
+    );
+    try std.testing.expectEqualStrings("/tmp/varuna-url-test/downloads", findPart(parts, "savepath").?.data);
+}
+
 test "parse rejects missing boundary" {
     const result = parse(std.testing.allocator, "application/json", "nobody");
     try std.testing.expectError(ParseError.MissingBoundary, result);

@@ -459,6 +459,13 @@ pub const PieceTracker = struct {
         return self.wantedRemaining() == 0;
     }
 
+    /// Returns true only when every piece in the torrent is complete.
+    pub fn isFullComplete(self: *PieceTracker) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.complete.count == self.piece_count;
+    }
+
     /// BEP 21: returns true when all *wanted* pieces are complete but there are
     /// pieces in the torrent we don't have (i.e., we have a selective download
     /// mask and all masked-in pieces are done, but the torrent is not fully
@@ -507,6 +514,64 @@ pub const PieceTracker = struct {
     /// Number of wanted pieces still remaining (not yet complete).
     fn wantedRemaining(self: *const PieceTracker) u32 {
         return self.wanted_count - self.wantedCompletedCountLocked();
+    }
+
+    fn pieceSizeLocked(self: *const PieceTracker, piece_index: u32) u64 {
+        if (piece_index >= self.piece_count) return 0;
+        if (self.piece_count == 0) return 0;
+
+        const nominal = @as(u64, self.piece_length);
+        if (piece_index + 1 < self.piece_count) return nominal;
+
+        const prior_pieces_size = nominal * @as(u64, self.piece_count - 1);
+        if (prior_pieces_size >= self.total_size) return 0;
+        return self.total_size - prior_pieces_size;
+    }
+
+    /// Total bytes selected by the wanted mask. With no mask, this is the
+    /// torrent's full size.
+    pub fn wantedSize(self: *PieceTracker) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const w = self.wanted orelse return self.total_size;
+        var total: u64 = 0;
+        var i: u32 = 0;
+        while (i < self.piece_count) : (i += 1) {
+            if (w.has(i)) total += self.pieceSizeLocked(i);
+        }
+        return total;
+    }
+
+    /// Verified bytes that are inside the wanted mask. With no mask, this is
+    /// identical to bytesComplete().
+    pub fn wantedBytesComplete(self: *PieceTracker) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const w = self.wanted orelse return self.bytes_complete;
+        var total: u64 = 0;
+        var i: u32 = 0;
+        while (i < self.piece_count) : (i += 1) {
+            if (w.has(i) and self.complete.has(i)) total += self.pieceSizeLocked(i);
+        }
+        return total;
+    }
+
+    /// Bytes still missing from the wanted mask. This differs from
+    /// bytesRemaining(), which intentionally uses full-torrent bytes for
+    /// tracker announces.
+    pub fn wantedBytesRemaining(self: *PieceTracker) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const w = self.wanted orelse return self.total_size - self.bytes_complete;
+        var total: u64 = 0;
+        var i: u32 = 0;
+        while (i < self.piece_count) : (i += 1) {
+            if (w.has(i) and !self.complete.has(i)) total += self.pieceSizeLocked(i);
+        }
+        return total;
     }
 
     /// qBittorrent/libtorrent-style distributed copies metric.
@@ -943,6 +1008,30 @@ test "isPartialSeed transitions to false when all pieces complete" {
     // Still partial seed because wanted mask only covers 2 pieces
     // but all pieces are complete, so complete.count == piece_count
     try std.testing.expect(!tracker.isPartialSeed());
+}
+
+test "wanted byte counters distinguish selected completion from full completion" {
+    var bf = try Bitfield.init(std.testing.allocator, 4);
+    defer bf.deinit(std.testing.allocator);
+
+    var tracker = try PieceTracker.init(std.testing.allocator, 4, 4, 16, &bf, 0);
+    defer tracker.deinit(std.testing.allocator);
+
+    var wanted = try Bitfield.init(std.testing.allocator, 4);
+    try wanted.set(0);
+    try wanted.set(1);
+    tracker.setWanted(wanted);
+
+    _ = tracker.completePiece(0, 4);
+    _ = tracker.completePiece(1, 4);
+
+    try std.testing.expect(tracker.isComplete());
+    try std.testing.expect(tracker.isPartialSeed());
+    try std.testing.expect(!tracker.isFullComplete());
+    try std.testing.expectEqual(@as(u64, 8), tracker.wantedSize());
+    try std.testing.expectEqual(@as(u64, 8), tracker.wantedBytesComplete());
+    try std.testing.expectEqual(@as(u64, 0), tracker.wantedBytesRemaining());
+    try std.testing.expectEqual(@as(u64, 8), tracker.bytesRemaining());
 }
 
 test "wanted_completed_count cache stays consistent across complete and setWanted" {

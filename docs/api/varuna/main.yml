@@ -125,11 +125,14 @@ components:
                  queuedDL, queuedUP, checkingDL, checkingUP, metaDL, error]
         size:
           type: integer
+          description: Bytes selected by the current wanted-piece mask
         total_size:
           type: integer
+          description: Full torrent size in bytes
         progress:
           type: number
           format: float
+          description: Wanted bytes completed divided by wanted size
         dlspeed:
           type: integer
         upspeed:
@@ -201,8 +204,10 @@ components:
           type: integer
         amount_left:
           type: integer
+          description: Wanted bytes remaining
         completed:
           type: integer
+          description: Wanted bytes completed
         downloaded:
           type: integer
         downloaded_session:
@@ -799,7 +804,7 @@ paths:
   /torrents/add:
     post:
       summary: Add torrent
-      description: Supports multipart/form-data (file upload), raw body, and magnet URIs
+      description: Supports multipart/form-data (file upload), raw body, and newline-separated magnet or HTTP(S) .torrent URLs
       requestBody:
         content:
           multipart/form-data:
@@ -811,7 +816,7 @@ paths:
                   format: binary
                 urls:
                   type: string
-                  description: Magnet URI
+                  description: Newline-separated magnet URIs or HTTP(S) .torrent URLs
                 savepath:
                   type: string
                 category:
@@ -821,6 +826,11 @@ paths:
               type: object
               properties:
                 urls:
+                  type: string
+                  description: Newline-separated magnet URIs or HTTP(S) .torrent URLs
+                savepath:
+                  type: string
+                category:
                   type: string
       responses:
         '200':

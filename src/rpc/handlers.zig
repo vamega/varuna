@@ -507,23 +507,25 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         fn handleTorrentsAdd(self: *const Self, allocator: std.mem.Allocator, body: []const u8, body_params: *const FormParams, query_params: *const FormParams, content_type: ?[]const u8) server.Response {
             var torrent_data: []const u8 = body;
-            var save_path: []const u8 = extractParam(query_params, "savepath") orelse self.session_manager.default_save_path;
-            var category_param: ?[]const u8 = extractParam(query_params, "category");
+            var save_path: []const u8 = extractParam(query_params, "savepath") orelse
+                extractParam(body_params, "savepath") orelse
+                self.session_manager.default_save_path;
+            var category_param: ?[]const u8 = extractParam(query_params, "category") orelse extractParam(body_params, "category");
             var tags_param: ?[]const u8 = extractParam(query_params, "tags") orelse extractParam(body_params, "tags");
-            var magnet_url: ?[]const u8 = extractParam(query_params, "urls") orelse extractParam(body_params, "urls");
+            var urls_param: ?[]const u8 = extractParam(query_params, "urls") orelse extractParam(body_params, "urls");
+            const is_multipart = multipart.isMultipart(content_type);
 
             // Parse multipart/form-data if that's the content type (qBittorrent/Flood WebUI)
-            if (multipart.isMultipart(content_type)) {
+            if (is_multipart) {
                 const parts = multipart.parse(allocator, content_type.?, body) catch {
                     return .{ .status = 400, .body = "{\"error\":\"malformed multipart body\"}" };
                 };
                 defer multipart.freeParts(allocator, parts);
 
-                // Check for magnet URL in multipart "urls" field
+                // qBittorrent-compatible newline-separated magnet and HTTP(S)
+                // torrent URLs in multipart "urls" field.
                 if (multipart.findPart(parts, "urls")) |urls_part| {
-                    if (urls_part.data.len > 0 and std.mem.startsWith(u8, urls_part.data, "magnet:")) {
-                        magnet_url = urls_part.data;
-                    }
+                    if (urls_part.data.len > 0) urls_param = urls_part.data;
                 }
 
                 // Extract torrent file data (may be absent for magnet links)
@@ -543,28 +545,22 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 if (multipart.findPart(parts, "tags")) |tp| {
                     if (tp.data.len > 0) tags_param = tp.data;
                 }
-            } else {
-                // Also check body for form-encoded category param
-                if (category_param == null) {
-                    category_param = extractParam(body_params, "category");
-                }
             }
 
-            // Handle magnet link (BEP 9)
-            if (magnet_url) |magnet| {
-                if (std.mem.startsWith(u8, magnet, "magnet:")) {
-                    const session = self.session_manager.addMagnet(magnet, save_path) catch |err| {
+            var accepted: usize = 0;
+            if (urls_param) |urls| {
+                if (std.mem.trim(u8, urls, " \t\r\n").len > 0) {
+                    accepted += self.session_manager.addTorrentUrls(urls, save_path, category_param, tags_param) catch |err| {
                         return errorResponse(allocator, 400, err);
                     };
-
-                    self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
-                    self.session_manager.applyTorrentAddTags(&session.info_hash_hex, tags_param) catch {};
-
-                    return .{ .body = "{\"status\":\"ok\"}" };
+                    if (!is_multipart) {
+                        return json_response.ok(allocator);
+                    }
                 }
             }
 
             if (torrent_data.len == 0) {
+                if (accepted > 0) return json_response.ok(allocator);
                 return .{ .status = 400, .body = "{\"error\":\"no torrent data\"}" };
             }
 
@@ -2736,7 +2732,8 @@ fn compareTorrentStats(key: []const u8, lhs: TorrentSession.Stats, rhs: TorrentS
     if (std.ascii.eqlIgnoreCase(key, "category")) return std.mem.order(u8, lhs.category, rhs.category);
     if (std.ascii.eqlIgnoreCase(key, "tags")) return std.mem.order(u8, lhs.tags, rhs.tags);
     if (std.ascii.eqlIgnoreCase(key, "save_path")) return std.mem.order(u8, lhs.save_path, rhs.save_path);
-    if (std.ascii.eqlIgnoreCase(key, "size") or std.ascii.eqlIgnoreCase(key, "total_size")) return std.math.order(lhs.total_size, rhs.total_size);
+    if (std.ascii.eqlIgnoreCase(key, "size")) return std.math.order(compat.wantedSize(lhs), compat.wantedSize(rhs));
+    if (std.ascii.eqlIgnoreCase(key, "total_size")) return std.math.order(lhs.total_size, rhs.total_size);
     if (std.ascii.eqlIgnoreCase(key, "progress")) return std.math.order(lhs.progress, rhs.progress);
     if (std.ascii.eqlIgnoreCase(key, "dlspeed")) return std.math.order(lhs.download_speed, rhs.download_speed);
     if (std.ascii.eqlIgnoreCase(key, "upspeed")) return std.math.order(lhs.upload_speed, rhs.upload_speed);

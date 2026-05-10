@@ -42,7 +42,7 @@ This document tracks which endpoints are implemented, which return placeholder d
 | Endpoint | Status |
 |---|---|
 | `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data) |
-| `POST /api/v2/torrents/add` | Full (multipart + raw, magnet URIs) |
+| `POST /api/v2/torrents/add` | Full (multipart + raw, newline-separated magnet and HTTP(S) `.torrent` URLs via `urls`) |
 | `POST /api/v2/torrents/delete` | Full (with --delete-files) |
 | `POST /api/v2/torrents/pause` | Full |
 | `POST /api/v2/torrents/resume` | Full |
@@ -99,6 +99,13 @@ either path affect the same underlying file.
 | `POST /api/v2/torrents/deleteTags` | Full |
 | `POST /api/v2/torrents/addTags` | Full |
 | `POST /api/v2/torrents/removeTags` | Full |
+
+Selective-download completion uses qBittorrent/libtorrent-compatible
+accounting. When all wanted pieces are complete but some unwanted pieces
+are missing, `progress`, `size`, `amount_left`, and `completed` are based
+on wanted bytes and `partial_seed` is true. Tracker announces still use
+full-torrent `left` bytes and omit `event=completed` until the complete
+torrent is present, so partial seeds continue to announce as peers.
 
 ### Sync
 | Endpoint | Status |

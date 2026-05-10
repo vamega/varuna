@@ -16,6 +16,7 @@ const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
 const session_mod = @import("../torrent/session.zig");
 const move_job_mod = @import("../storage/move_job.zig");
 const delete_job_mod = @import("../storage/delete_job.zig");
+const http_parse = @import("../io/http_parse.zig");
 pub const MoveJob = move_job_mod.MoveJob;
 pub const MoveJobId = move_job_mod.JobId;
 pub const MoveJobState = move_job_mod.State;
@@ -30,6 +31,7 @@ pub const DeleteJobProgress = delete_job_mod.Progress;
 const event_loop_mod = @import("../io/event_loop.zig");
 const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
+const log = std.log.scoped(.session_manager);
 
 pub fn SessionManagerOf(comptime IO: type) type {
     return struct {
@@ -38,6 +40,26 @@ pub fn SessionManagerOf(comptime IO: type) type {
         const EventLoop = event_loop_mod.EventLoopOf(IO);
         const TrackerExecutor = tracker_executor_mod.TrackerExecutorOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
+        const HttpExecutor = TrackerExecutor.HttpExecutor;
+
+        pub const TorrentAddUrlKind = enum {
+            magnet,
+            remote_torrent,
+        };
+
+        pub const TorrentAddUrl = struct {
+            kind: TorrentAddUrlKind,
+            value: []const u8,
+        };
+
+        const TorrentUrlFetchContext = struct {
+            manager: *Self,
+            url: []u8,
+            save_path: []u8,
+            category: ?[]u8,
+            tags: ?[]u8,
+            redirects_remaining: u8 = 5,
+        };
 
         allocator: std.mem.Allocator,
         mutex: std.Thread.Mutex = .{},
@@ -119,6 +141,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Shared UDP tracker executor for daemon-side UDP announces and scrapes (BEP 15).
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
+        remote_torrent_fetches: std.AutoHashMap(*TorrentUrlFetchContext, void),
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{
@@ -131,6 +154,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .move_jobs = std.AutoHashMap(MoveJobId, *MoveJob).init(allocator),
                 .torrent_move_jobs = std.AutoHashMap([40]u8, MoveJobId).init(allocator),
                 .delete_jobs = std.AutoHashMap(DeleteJobId, *DeleteJob).init(allocator),
+                .remote_torrent_fetches = std.AutoHashMap(*TorrentUrlFetchContext, void).init(allocator),
             };
         }
 
@@ -273,6 +297,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     self.tracker_executor = null;
                 }
             }
+            if (abandoned_network_sessions and self.remote_torrent_fetches.count() > 0) {
+                std.log.warn("leaking remote torrent URL fetch contexts during process shutdown", .{});
+            } else {
+                self.destroyRemoteTorrentFetchesForDeinit();
+            }
             if (self.udp_tracker_executor) |executor| {
                 if (abandoned_network_sessions) {
                     std.log.warn("leaking UDP tracker executor during process shutdown to preserve in-flight callback contexts", .{});
@@ -379,6 +408,295 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             try self.configureManagedSession(session);
             return try self.registerSession(session);
+        }
+
+        /// Add one or more qBittorrent-compatible `urls` entries.
+        ///
+        /// qBittorrent accepts newline-separated magnet links and remote
+        /// .torrent URLs in the same form field. Magnet links can be
+        /// registered immediately; HTTP(S) torrent files are fetched
+        /// asynchronously via the shared ring-backed HTTP executor and added
+        /// when the response body arrives.
+        pub fn addTorrentUrls(
+            self: *Self,
+            urls_text: []const u8,
+            save_path: []const u8,
+            category: ?[]const u8,
+            tags: ?[]const u8,
+        ) !usize {
+            const items = try Self.collectTorrentAddUrls(self.allocator, urls_text);
+            defer Self.freeTorrentAddUrls(self.allocator, items);
+
+            var accepted: usize = 0;
+            for (items) |item| {
+                switch (item.kind) {
+                    .magnet => {
+                        const session = try self.addMagnet(item.value, save_path);
+                        self.applyTorrentAddCategory(&session.info_hash_hex, category) catch {};
+                        self.applyTorrentAddTags(&session.info_hash_hex, tags) catch {};
+                        accepted += 1;
+                    },
+                    .remote_torrent => {
+                        try self.queueTorrentUrlFetch(item.value, save_path, category, tags);
+                        accepted += 1;
+                    },
+                }
+            }
+            return accepted;
+        }
+
+        pub fn collectTorrentAddUrls(allocator: std.mem.Allocator, urls_text: []const u8) ![]TorrentAddUrl {
+            var items = std.ArrayList(TorrentAddUrl).empty;
+            errdefer {
+                for (items.items) |item| allocator.free(item.value);
+                items.deinit(allocator);
+            }
+
+            var iter = std.mem.splitScalar(u8, urls_text, '\n');
+            while (iter.next()) |raw| {
+                const value = std.mem.trim(u8, raw, " \t\r\n");
+                if (value.len == 0) continue;
+
+                const kind = classifyTorrentAddUrl(value) orelse return error.UnsupportedTorrentUrl;
+                const owned = try allocator.dupe(u8, value);
+                errdefer allocator.free(owned);
+                try items.append(allocator, .{ .kind = kind, .value = owned });
+            }
+
+            return items.toOwnedSlice(allocator);
+        }
+
+        fn freeTorrentAddUrls(allocator: std.mem.Allocator, items: []TorrentAddUrl) void {
+            for (items) |item| allocator.free(item.value);
+            allocator.free(items);
+        }
+
+        fn classifyTorrentAddUrl(value: []const u8) ?TorrentAddUrlKind {
+            if (std.ascii.startsWithIgnoreCase(value, "magnet:")) return .magnet;
+            if (std.ascii.startsWithIgnoreCase(value, "http://")) return .remote_torrent;
+            if (std.ascii.startsWithIgnoreCase(value, "https://")) return .remote_torrent;
+            return null;
+        }
+
+        fn queueTorrentUrlFetch(self: *Self, url: []const u8, save_path: []const u8, category: ?[]const u8, tags: ?[]const u8) !void {
+            const tracker_executor = try self.ensureTrackerExecutor();
+
+            const ctx = try self.createTorrentUrlFetchContext(url, save_path, category, tags);
+            errdefer self.retireTorrentUrlFetchContext(ctx);
+
+            const job = try Self.buildTorrentUrlFetchJob(ctx, ctx.url);
+            try tracker_executor.http.submit(job);
+        }
+
+        fn createTorrentUrlFetchContext(
+            self: *Self,
+            url: []const u8,
+            save_path: []const u8,
+            category: ?[]const u8,
+            tags: ?[]const u8,
+        ) !*TorrentUrlFetchContext {
+            const ctx = try self.allocator.create(TorrentUrlFetchContext);
+            errdefer self.allocator.destroy(ctx);
+
+            const owned_url = try self.allocator.dupe(u8, url);
+            errdefer self.allocator.free(owned_url);
+            const owned_save_path = try self.allocator.dupe(u8, save_path);
+            errdefer self.allocator.free(owned_save_path);
+            const owned_category = if (category) |cat| try self.allocator.dupe(u8, cat) else null;
+            errdefer if (owned_category) |cat| self.allocator.free(cat);
+            const owned_tags = if (tags) |tag_names| try self.allocator.dupe(u8, tag_names) else null;
+            errdefer if (owned_tags) |tag_names| self.allocator.free(tag_names);
+
+            ctx.* = .{
+                .manager = self,
+                .url = owned_url,
+                .save_path = owned_save_path,
+                .category = owned_category,
+                .tags = owned_tags,
+            };
+
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            try self.remote_torrent_fetches.put(ctx, {});
+
+            return ctx;
+        }
+
+        fn buildTorrentUrlFetchJob(ctx: *TorrentUrlFetchContext, url: []const u8) !HttpExecutor.Job {
+            if (classifyTorrentAddUrl(url) != .remote_torrent) return error.InvalidUrl;
+
+            const parsed = try http_parse.parseUrl(url);
+            if (parsed.host.len == 0) return error.InvalidUrl;
+            if (url.len > HttpExecutor.max_url_len) return error.UrlTooLong;
+            if (parsed.host.len > HttpExecutor.max_host_len) return error.HostTooLong;
+
+            var job = HttpExecutor.Job{
+                .context = ctx,
+                .on_complete = torrentUrlFetchComplete,
+                .url_len = @intCast(url.len),
+                .host_len = @intCast(parsed.host.len),
+            };
+            @memcpy(job.url[0..url.len], url);
+            @memcpy(job.host[0..parsed.host.len], parsed.host);
+            job.extra_headers[0] = HttpExecutor.ExtraHeader.set(
+                "Accept: application/x-bittorrent, application/octet-stream;q=0.9, */*;q=0.1",
+            );
+            return job;
+        }
+
+        fn torrentUrlFetchComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
+            const ctx: *TorrentUrlFetchContext = @ptrCast(@alignCast(context));
+            ctx.manager.handleTorrentUrlFetchComplete(ctx, result);
+        }
+
+        fn handleTorrentUrlFetchComplete(self: *Self, ctx: *TorrentUrlFetchContext, result: HttpExecutor.RequestResult) void {
+            if (result.err) |err| {
+                log.warn("torrent URL fetch failed for {s}: {s}", .{ ctx.url, @errorName(err) });
+                self.retireTorrentUrlFetchContext(ctx);
+                return;
+            }
+
+            if (isRedirectStatus(result.status)) {
+                if (ctx.redirects_remaining > 0) {
+                    if (result.headers) |headers| {
+                        if (http_parse.findHeaderValue(headers, "Location")) |location| {
+                            const redirected = Self.resolveTorrentUrlRedirect(self.allocator, ctx.url, location) catch |err| {
+                                log.warn("torrent URL redirect from {s} has unusable Location: {s}", .{ ctx.url, @errorName(err) });
+                                self.retireTorrentUrlFetchContext(ctx);
+                                return;
+                            };
+                            self.allocator.free(ctx.url);
+                            ctx.url = redirected;
+                            ctx.redirects_remaining -= 1;
+                            const tracker_executor = self.ensureTrackerExecutor() catch |err| {
+                                log.warn("torrent URL redirect resubmit failed for {s}: {s}", .{ ctx.url, @errorName(err) });
+                                self.retireTorrentUrlFetchContext(ctx);
+                                return;
+                            };
+                            const job = Self.buildTorrentUrlFetchJob(ctx, ctx.url) catch |err| {
+                                log.warn("torrent URL redirect job failed for {s}: {s}", .{ ctx.url, @errorName(err) });
+                                self.retireTorrentUrlFetchContext(ctx);
+                                return;
+                            };
+                            tracker_executor.http.submit(job) catch |err| {
+                                log.warn("torrent URL redirect submit failed for {s}: {s}", .{ ctx.url, @errorName(err) });
+                                self.retireTorrentUrlFetchContext(ctx);
+                            };
+                            return;
+                        }
+                    }
+                }
+                log.warn("torrent URL fetch redirect limit/missing Location for {s} (status={d})", .{ ctx.url, result.status });
+                self.retireTorrentUrlFetchContext(ctx);
+                return;
+            }
+
+            if (result.status < 200 or result.status >= 300) {
+                log.warn("torrent URL fetch returned HTTP {d} for {s}", .{ result.status, ctx.url });
+                self.retireTorrentUrlFetchContext(ctx);
+                return;
+            }
+
+            const body = result.body orelse {
+                log.warn("torrent URL fetch returned no body for {s}", .{ctx.url});
+                self.retireTorrentUrlFetchContext(ctx);
+                return;
+            };
+            if (body.len == 0) {
+                log.warn("torrent URL fetch returned an empty body for {s}", .{ctx.url});
+                self.retireTorrentUrlFetchContext(ctx);
+                return;
+            }
+
+            const session = self.addTorrent(body, ctx.save_path) catch |err| {
+                log.warn("failed to add fetched torrent from {s}: {s}", .{ ctx.url, @errorName(err) });
+                self.retireTorrentUrlFetchContext(ctx);
+                return;
+            };
+            self.applyTorrentAddCategory(&session.info_hash_hex, ctx.category) catch {};
+            self.applyTorrentAddTags(&session.info_hash_hex, ctx.tags) catch {};
+
+            self.retireTorrentUrlFetchContext(ctx);
+        }
+
+        fn retireTorrentUrlFetchContext(self: *Self, ctx: *TorrentUrlFetchContext) void {
+            self.mutex.lock();
+            _ = self.remote_torrent_fetches.remove(ctx);
+            self.mutex.unlock();
+            self.freeTorrentUrlFetchContext(ctx);
+        }
+
+        fn destroyRemoteTorrentFetchesForDeinit(self: *Self) void {
+            var iter = self.remote_torrent_fetches.keyIterator();
+            while (iter.next()) |key| {
+                self.freeTorrentUrlFetchContext(key.*);
+            }
+            self.remote_torrent_fetches.deinit();
+        }
+
+        fn freeTorrentUrlFetchContext(self: *Self, ctx: *TorrentUrlFetchContext) void {
+            self.allocator.free(ctx.url);
+            self.allocator.free(ctx.save_path);
+            if (ctx.category) |cat| self.allocator.free(cat);
+            if (ctx.tags) |tags| self.allocator.free(tags);
+            self.allocator.destroy(ctx);
+        }
+
+        fn isRedirectStatus(status: u16) bool {
+            return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+        }
+
+        pub fn resolveTorrentUrlRedirect(allocator: std.mem.Allocator, current_url: []const u8, location: []const u8) ![]u8 {
+            const trimmed = std.mem.trim(u8, location, " \t\r\n");
+            if (trimmed.len == 0) return error.InvalidUrl;
+            if (std.ascii.startsWithIgnoreCase(trimmed, "http://") or
+                std.ascii.startsWithIgnoreCase(trimmed, "https://"))
+            {
+                return allocator.dupe(u8, trimmed);
+            }
+
+            const current = try http_parse.parseUrl(current_url);
+            if (current.host.len == 0) return error.InvalidUrl;
+
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+
+            if (std.mem.startsWith(u8, trimmed, "//")) {
+                try out.appendSlice(allocator, if (current.is_https) "https:" else "http:");
+                try out.appendSlice(allocator, trimmed);
+                return out.toOwnedSlice(allocator);
+            }
+
+            try appendTorrentUrlOrigin(allocator, &out, current);
+            if (trimmed[0] == '/') {
+                try out.appendSlice(allocator, trimmed);
+                return out.toOwnedSlice(allocator);
+            }
+
+            const base_path = stripUrlQueryAndFragment(current.path);
+            const slash = std.mem.lastIndexOfScalar(u8, base_path, '/') orelse 0;
+            const prefix = base_path[0 .. slash + 1];
+            try out.appendSlice(allocator, prefix);
+            try out.appendSlice(allocator, trimmed);
+            return out.toOwnedSlice(allocator);
+        }
+
+        fn appendTorrentUrlOrigin(allocator: std.mem.Allocator, out: *std.ArrayList(u8), parsed: http_parse.ParsedUrl) !void {
+            if (parsed.is_https) {
+                try out.appendSlice(allocator, "https://");
+                try out.appendSlice(allocator, parsed.host);
+                if (parsed.port != 443) try out.print(allocator, ":{d}", .{parsed.port});
+            } else {
+                try out.appendSlice(allocator, "http://");
+                try out.appendSlice(allocator, parsed.host);
+                if (parsed.port != 80) try out.print(allocator, ":{d}", .{parsed.port});
+            }
+        }
+
+        fn stripUrlQueryAndFragment(path: []const u8) []const u8 {
+            const query = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
+            const fragment = std.mem.indexOfScalar(u8, path, '#') orelse path.len;
+            return path[0..@min(query, fragment)];
         }
 
         fn configureManagedSession(self: *Self, session: *TorrentSession) !void {
@@ -2396,6 +2714,42 @@ test "formatPeerIp does not emit a struct dump for IPv4 (regression: {any} on Ad
     try std.testing.expect(std.mem.indexOf(u8, out, ".{") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, ".family") == null);
     try std.testing.expectEqualStrings("127.0.0.1", out);
+}
+
+test "collectTorrentAddUrls accepts newline separated magnet and HTTP torrent URLs" {
+    const allocator = std.testing.allocator;
+    const items = try SessionManager.collectTorrentAddUrls(
+        allocator,
+        " magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n" ++
+            "https://distrowatch.com/dwres/torrents/deepin-desktop-community-25.1.0-amd64.iso.torrent\n" ++
+            "http://example.test/file.torrent\n",
+    );
+    defer {
+        for (items) |item| allocator.free(item.value);
+        allocator.free(items);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqual(SessionManager.TorrentAddUrlKind.magnet, items[0].kind);
+    try std.testing.expectEqual(SessionManager.TorrentAddUrlKind.remote_torrent, items[1].kind);
+    try std.testing.expectEqual(SessionManager.TorrentAddUrlKind.remote_torrent, items[2].kind);
+    try std.testing.expectEqualStrings("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", items[0].value);
+    try std.testing.expectEqualStrings(
+        "https://distrowatch.com/dwres/torrents/deepin-desktop-community-25.1.0-amd64.iso.torrent",
+        items[1].value,
+    );
+}
+
+test "resolveTorrentUrlRedirect preserves host for absolute-path Location headers" {
+    const allocator = std.testing.allocator;
+    const redirected = try SessionManager.resolveTorrentUrlRedirect(
+        allocator,
+        "https://distrowatch.com/dwres/torrents/deepin.torrent",
+        "/mirrors/deepin.torrent",
+    );
+    defer allocator.free(redirected);
+
+    try std.testing.expectEqualStrings("https://distrowatch.com/mirrors/deepin.torrent", redirected);
 }
 
 test "checkTorrentShareLimit ratio enforcement" {

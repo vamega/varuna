@@ -112,23 +112,38 @@ pub const DhtPersistence = struct {
         if (self.load_config_stmt) |s| _ = sqlite.sqlite3_finalize(s);
     }
 
+    pub fn lastErrorMessage(self: *const DhtPersistence) []const u8 {
+        return std.mem.span(sqlite.sqlite3_errmsg(self.db));
+    }
+
     /// Save the node ID to the config table.
     pub fn saveNodeId(self: *DhtPersistence, id: NodeId) !void {
         const stmt = self.save_config_stmt orelse return error.SqlitePrepareFailed;
-        _ = sqlite.sqlite3_reset(stmt);
-        _ = sqlite.sqlite3_bind_text(stmt, 1, "node_id", 7, sqlite.SQLITE_TRANSIENT);
-        _ = sqlite.sqlite3_bind_blob(stmt, 2, &id, 20, sqlite.SQLITE_TRANSIENT);
+        if (sqlite.sqlite3_reset(stmt) != sqlite.SQLITE_OK) return error.SqliteResetFailed;
+        errdefer _ = sqlite.sqlite3_reset(stmt);
+
+        if (sqlite.sqlite3_bind_text(stmt, 1, "node_id", 7, sqlite.SQLITE_TRANSIENT) != sqlite.SQLITE_OK) {
+            return error.SqliteBindFailed;
+        }
+        if (sqlite.sqlite3_bind_blob(stmt, 2, &id, 20, sqlite.SQLITE_TRANSIENT) != sqlite.SQLITE_OK) {
+            return error.SqliteBindFailed;
+        }
         if (sqlite.sqlite3_step(stmt) != sqlite.SQLITE_DONE) {
             return error.SqliteInsertFailed;
         }
+        if (sqlite.sqlite3_reset(stmt) != sqlite.SQLITE_OK) return error.SqliteResetFailed;
     }
 
     /// Load the node ID from the config table.
     /// Returns null if not found (first run).
     pub fn loadNodeId(self: *DhtPersistence) !?NodeId {
         const stmt = self.load_config_stmt orelse return error.SqlitePrepareFailed;
-        _ = sqlite.sqlite3_reset(stmt);
-        _ = sqlite.sqlite3_bind_text(stmt, 1, "node_id", 7, sqlite.SQLITE_TRANSIENT);
+        if (sqlite.sqlite3_reset(stmt) != sqlite.SQLITE_OK) return error.SqliteResetFailed;
+        defer _ = sqlite.sqlite3_reset(stmt);
+
+        if (sqlite.sqlite3_bind_text(stmt, 1, "node_id", 7, sqlite.SQLITE_TRANSIENT) != sqlite.SQLITE_OK) {
+            return error.SqliteBindFailed;
+        }
 
         if (sqlite.sqlite3_step(stmt) != sqlite.SQLITE_ROW) {
             return null;
@@ -150,46 +165,58 @@ pub const DhtPersistence = struct {
         const stmt = self.save_node_stmt orelse return error.SqlitePrepareFailed;
 
         // Use a transaction for batch insert
-        _ = sqlite.sqlite3_exec(self.db, "BEGIN", null, null, null);
-        errdefer _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+        if (sqlite.sqlite3_exec(self.db, "BEGIN", null, null, null) != sqlite.SQLITE_OK) {
+            return error.SqliteTransactionFailed;
+        }
+        var in_transaction = true;
+        errdefer {
+            if (in_transaction) _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+        }
 
         // Clear old nodes first
-        _ = sqlite.sqlite3_exec(self.db, "DELETE FROM dht_nodes", null, null, null);
+        if (sqlite.sqlite3_exec(self.db, "DELETE FROM dht_nodes", null, null, null) != sqlite.SQLITE_OK) {
+            return error.SqliteDeleteFailed;
+        }
 
         for (nodes) |node| {
-            _ = sqlite.sqlite3_reset(stmt);
-            _ = sqlite.sqlite3_bind_blob(stmt, 1, &node.id, 20, sqlite.SQLITE_TRANSIENT);
+            if (sqlite.sqlite3_reset(stmt) != sqlite.SQLITE_OK) return error.SqliteResetFailed;
+            if (sqlite.sqlite3_bind_blob(stmt, 1, &node.id, 20, sqlite.SQLITE_TRANSIENT) != sqlite.SQLITE_OK) {
+                return error.SqliteBindFailed;
+            }
 
             // Format IP address as text
             var ip_buf: [46]u8 = undefined; // max IPv6 length
             const ip_str = formatAddress(node.address, &ip_buf) orelse continue;
-            _ = sqlite.sqlite3_bind_text(
+            if (sqlite.sqlite3_bind_text(
                 stmt,
                 2,
                 ip_str.ptr,
                 @intCast(ip_str.len),
                 sqlite.SQLITE_TRANSIENT,
-            );
+            ) != sqlite.SQLITE_OK) return error.SqliteBindFailed;
 
             const port = node.address.getPort();
-            _ = sqlite.sqlite3_bind_int(stmt, 3, @intCast(port));
-            _ = sqlite.sqlite3_bind_int64(stmt, 4, node.last_seen);
+            if (sqlite.sqlite3_bind_int(stmt, 3, @intCast(port)) != sqlite.SQLITE_OK) return error.SqliteBindFailed;
+            if (sqlite.sqlite3_bind_int64(stmt, 4, node.last_seen) != sqlite.SQLITE_OK) return error.SqliteBindFailed;
 
             if (sqlite.sqlite3_step(stmt) != sqlite.SQLITE_DONE) {
-                _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
+                _ = sqlite.sqlite3_reset(stmt);
                 return error.SqliteInsertFailed;
             }
+            if (sqlite.sqlite3_reset(stmt) != sqlite.SQLITE_OK) return error.SqliteResetFailed;
         }
 
         if (sqlite.sqlite3_exec(self.db, "COMMIT", null, null, null) != sqlite.SQLITE_OK) {
             return error.SqliteCommitFailed;
         }
+        in_transaction = false;
     }
 
     /// Load persisted routing table nodes.
     pub fn loadNodes(self: *DhtPersistence, allocator: std.mem.Allocator) ![]NodeInfo {
         const stmt = self.load_nodes_stmt orelse return error.SqlitePrepareFailed;
-        _ = sqlite.sqlite3_reset(stmt);
+        if (sqlite.sqlite3_reset(stmt) != sqlite.SQLITE_OK) return error.SqliteResetFailed;
+        defer _ = sqlite.sqlite3_reset(stmt);
 
         var nodes = std.ArrayList(NodeInfo).empty;
         errdefer nodes.deinit(allocator);
@@ -260,4 +287,99 @@ test "DhtPersistence format IPv6 address" {
     const result = formatAddress(addr, &buf);
     try std.testing.expect(result != null);
     try std.testing.expect(std.mem.indexOf(u8, result.?, "2001:db8") != null);
+}
+
+test "DHT persistence saves nodes before node ID on shutdown" {
+    var db: ?*sqlite.Db = null;
+    try std.testing.expectEqual(
+        sqlite.SQLITE_OK,
+        sqlite.sqlite3_open_v2(
+            ":memory:",
+            &db,
+            sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE | sqlite.SQLITE_OPEN_FULLMUTEX,
+            null,
+        ),
+    );
+    defer _ = sqlite.sqlite3_close(db.?);
+
+    var persistence = try DhtPersistence.init(db.?);
+    defer persistence.deinit();
+
+    var persisted_id: NodeId = [_]u8{0} ** 20;
+    persisted_id[19] = 1;
+    const nodes = [_]NodeInfo{.{
+        .id = persisted_id,
+        .address = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        .last_seen = 42,
+        .ever_responded = true,
+    }};
+
+    try persistence.saveNodes(&nodes);
+
+    var own_id: NodeId = [_]u8{9} ** 20;
+    try persistence.saveNodeId(own_id);
+
+    const loaded_id = try persistence.loadNodeId();
+    try std.testing.expect(loaded_id != null);
+    try std.testing.expectEqualSlices(u8, &own_id, &loaded_id.?);
+
+    const loaded_nodes = try persistence.loadNodes(std.testing.allocator);
+    defer std.testing.allocator.free(loaded_nodes);
+    try std.testing.expectEqual(@as(usize, 1), loaded_nodes.len);
+    try std.testing.expectEqualSlices(u8, &persisted_id, &loaded_nodes[0].id);
+    try std.testing.expectEqual(@as(u16, 6881), loaded_nodes[0].address.getPort());
+}
+
+test "DHT persistence saves after loading existing state" {
+    var db: ?*sqlite.Db = null;
+    try std.testing.expectEqual(
+        sqlite.SQLITE_OK,
+        sqlite.sqlite3_open_v2(
+            ":memory:",
+            &db,
+            sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE | sqlite.SQLITE_OPEN_FULLMUTEX,
+            null,
+        ),
+    );
+    defer _ = sqlite.sqlite3_close(db.?);
+
+    const first_id: NodeId = [_]u8{1} ** 20;
+    var second_id: NodeId = [_]u8{2} ** 20;
+    const own_id: NodeId = [_]u8{3} ** 20;
+    const first_nodes = [_]NodeInfo{.{
+        .id = first_id,
+        .address = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        .last_seen = 42,
+        .ever_responded = true,
+    }};
+    const second_nodes = [_]NodeInfo{.{
+        .id = second_id,
+        .address = std.net.Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
+        .last_seen = 43,
+        .ever_responded = true,
+    }};
+
+    {
+        var seed = try DhtPersistence.init(db.?);
+        defer seed.deinit();
+        try seed.saveNodeId(own_id);
+        try seed.saveNodes(&first_nodes);
+    }
+
+    var persistence = try DhtPersistence.init(db.?);
+    defer persistence.deinit();
+
+    try std.testing.expect((try persistence.loadNodeId()) != null);
+    const loaded_nodes = try persistence.loadNodes(std.testing.allocator);
+    defer std.testing.allocator.free(loaded_nodes);
+    try std.testing.expectEqual(@as(usize, 1), loaded_nodes.len);
+
+    try persistence.saveNodes(&second_nodes);
+    try persistence.saveNodeId(own_id);
+
+    const reloaded_nodes = try persistence.loadNodes(std.testing.allocator);
+    defer std.testing.allocator.free(reloaded_nodes);
+    try std.testing.expectEqual(@as(usize, 1), reloaded_nodes.len);
+    try std.testing.expectEqualSlices(u8, &second_id, &reloaded_nodes[0].id);
+    try std.testing.expectEqual(@as(u16, 6882), reloaded_nodes[0].address.getPort());
 }

@@ -109,6 +109,7 @@ const TorrentJsonBody = struct {
     infohash_v2: []const u8,
     now: i64,
     time_active: i64,
+    wanted_size: u64,
     amount_left: u64,
     completion_on: i64,
 
@@ -121,7 +122,7 @@ const TorrentJsonBody = struct {
         try writeField(writer, "infohash_v1", stat.info_hash_hex[0..]);
         try writeField(writer, "infohash_v2", self.infohash_v2);
         try writeField(writer, "state", self.qbt_state);
-        try writeField(writer, "size", stat.total_size);
+        try writeField(writer, "size", self.wanted_size);
         try writeField(writer, "total_size", stat.total_size);
         try writeField(writer, "progress", json_body.Fixed4{ .value = stat.progress });
         try writeField(writer, "dlspeed", stat.download_speed);
@@ -177,6 +178,10 @@ const TorrentJsonBody = struct {
     }
 };
 
+pub fn wantedSize(stat: TorrentStats) u64 {
+    return stat.wanted_size orelse stat.total_size;
+}
+
 /// Serialize a torrent stats object as a JSON object. Used by both
 /// the /torrents/info endpoint (handlers.zig) and /sync/maindata (sync.zig).
 ///
@@ -186,7 +191,8 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
     const qbt_state = torrentStateString(stat.state, stat.progress);
     const now = std.time.timestamp();
     const time_active: i64 = now - stat.added_on;
-    const amount_left: u64 = if (stat.total_size > stat.bytes_downloaded) stat.total_size - stat.bytes_downloaded else 0;
+    const size = wantedSize(stat);
+    const amount_left: u64 = if (size > stat.bytes_downloaded) size - stat.bytes_downloaded else 0;
     const completion_on: i64 = if (stat.completion_on > 0) stat.completion_on else if (stat.progress >= 1.0) stat.added_on else -1;
 
     // Build content_path and magnet_uri
@@ -208,6 +214,7 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
         .infohash_v2 = v2_str,
         .now = now,
         .time_active = time_active,
+        .wanted_size = size,
         .amount_left = amount_left,
         .completion_on = completion_on,
     });
@@ -257,6 +264,34 @@ test "averageSpeed matches qBittorrent duration semantics" {
 test "popularity is ratio per active month" {
     try std.testing.expectEqual(@as(f64, 0), popularity(2.0, 0));
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), popularity(2.0, seconds_per_month), 0.0001);
+}
+
+test "serializeTorrentJson uses wanted size and completion separately from total size" {
+    const allocator = std.testing.allocator;
+    var json = std.ArrayList(u8).empty;
+    defer json.deinit(allocator);
+
+    const stat = TorrentStats{
+        .state = .seeding,
+        .progress = 1.0,
+        .total_size = 16,
+        .wanted_size = 8,
+        .bytes_downloaded = 8,
+        .name = "partial",
+        .info_hash_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*,
+        .save_path = "/tmp",
+        .partial_seed = true,
+    };
+
+    try serializeTorrentJson(allocator, &json, stat, true);
+    const body = json.items;
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"size\":8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"total_size\":16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"progress\":1.0000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"amount_left\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"completed\":8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"partial_seed\":true") != null);
 }
 
 test "buildContentPath joins save_path and name" {

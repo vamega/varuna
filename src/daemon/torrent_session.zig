@@ -99,6 +99,9 @@ pub const Stats = struct {
     upload_speed: u64 = 0,
     pieces_have: u32 = 0,
     pieces_total: u32 = 0,
+    /// Bytes selected by the current wanted-piece mask. null means unknown and
+    /// callers should fall back to total_size.
+    wanted_size: ?u64 = null,
     total_size: u64 = 0,
     bytes_downloaded: u64 = 0,
     bytes_uploaded: u64 = 0,
@@ -728,8 +731,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             // Schedule initial announce now that the torrent is registered.
             if (self.state == .seeding) {
-                self.scheduleCompletedAnnounce() catch |err| {
-                    std.log.warn("scheduleCompletedAnnounce failed: {s}", .{@errorName(err)});
+                self.scheduleWantedCompletionAnnounce() catch |err| {
+                    std.log.warn("scheduleWantedCompletionAnnounce failed: {s}", .{@errorName(err)});
                 };
             } else if (self.state == .downloading) {
                 self.scheduleStartedAnnounce() catch |err| {
@@ -1200,8 +1203,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             const pieces_have = if (self.piece_tracker) |*pt| pt.completedCount() else 0;
-            const progress = if (self.piece_count > 0)
-                @as(f64, @floatFromInt(pieces_have)) / @as(f64, @floatFromInt(self.piece_count))
+            const wanted_size = if (self.piece_tracker) |*pt| pt.wantedSize() else self.total_size;
+            const wanted_downloaded = if (self.piece_tracker) |*pt| pt.wantedBytesComplete() else 0;
+            const progress = if (wanted_size > 0)
+                @as(f64, @floatFromInt(wanted_downloaded)) / @as(f64, @floatFromInt(wanted_size))
             else
                 0.0;
             const partial_seed = self.isPartialSeed();
@@ -1218,15 +1223,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Web-seed-only torrents otherwise showed progress/pieces_have
             // advancing while qBittorrent-compatible downloaded/completed
             // fields stayed at zero.
-            const verified_downloaded = if (self.piece_tracker) |*pt| pt.bytesComplete() else 0;
+            const full_verified_downloaded = if (self.piece_tracker) |*pt| pt.bytesComplete() else 0;
             const raw_downloaded = self.baseline_downloaded + speed_stats.dl_total;
-            const total_downloaded = @max(raw_downloaded, verified_downloaded);
+            const total_downloaded = @max(raw_downloaded, full_verified_downloaded);
             const total_uploaded = self.baseline_uploaded + speed_stats.ul_total;
             const total_wasted = self.baseline_wasted + speed_stats.wasted_total;
 
             // Compute ETA: bytes_remaining / download_speed
-            const bytes_remaining = if (self.total_size > verified_downloaded)
-                self.total_size - verified_downloaded
+            const bytes_remaining = if (wanted_size > wanted_downloaded)
+                wanted_size - wanted_downloaded
             else
                 0;
             const eta: i64 = if (stats_state == .downloading and speed_stats.dl_speed > 0)
@@ -1299,8 +1304,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .upload_speed = speed_stats.ul_speed,
                 .pieces_have = pieces_have,
                 .pieces_total = self.piece_count,
+                .wanted_size = wanted_size,
                 .total_size = self.total_size,
-                .bytes_downloaded = verified_downloaded,
+                .bytes_downloaded = wanted_downloaded,
                 .bytes_uploaded = total_uploaded,
                 .total_downloaded = total_downloaded,
                 .total_uploaded = total_uploaded,
@@ -1570,9 +1576,20 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Signal seed setup needed
             self.pending_seed_setup = true;
 
-            self.scheduleCompletedAnnounce() catch {};
+            self.scheduleWantedCompletionAnnounce() catch {};
 
             return true;
+        }
+
+        fn trackerEventForWantedCompletion(self: *Self) ?tracker.announce.Request.Event {
+            const pt = &(self.piece_tracker orelse return null);
+            return if (pt.isFullComplete()) .completed else null;
+        }
+
+        fn trackerBytesLeft(self: *Self) u64 {
+            if (self.piece_tracker) |*pt| return pt.bytesRemaining();
+            if (self.session) |*session| return session.totalSize();
+            return self.total_size;
         }
 
         fn makeAnnounceRequest(self: *Self, event: ?tracker.announce.Request.Event) ?tracker.announce.Request {
@@ -1581,7 +1598,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (self.torrent_id_in_shared) |tid| sel.getSpeedStats(tid) else @import("../io/event_loop.zig").SpeedStats{}
             else
                 @import("../io/event_loop.zig").SpeedStats{};
-            const left = if (self.piece_tracker) |*pt| pt.bytesRemaining() else session.totalSize();
             return .{
                 .announce_url = "",
                 .info_hash = session.metainfo.info_hash,
@@ -1589,7 +1605,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .port = self.port,
                 .uploaded = self.baseline_uploaded + speed_stats.ul_total,
                 .downloaded = self.baseline_downloaded + speed_stats.dl_total,
-                .left = left,
+                .left = self.trackerBytesLeft(),
                 .event = event,
                 .key = self.tracker_key,
                 .info_hash_v2 = self.info_hash_v2,
@@ -1618,6 +1634,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         pub fn scheduleCompletedAnnounce(self: *Self) !void {
             const request = self.makeAnnounceRequest(.completed) orelse return;
+            if (self.announcing.swap(true, .acq_rel)) return;
+            errdefer self.announcing.store(false, .release);
+            try self.scheduleAnnounceJobs(request);
+        }
+
+        fn scheduleWantedCompletionAnnounce(self: *Self) !void {
+            const request = self.makeAnnounceRequest(self.trackerEventForWantedCompletion()) orelse return;
             if (self.announcing.swap(true, .acq_rel)) return;
             errdefer self.announcing.store(false, .release);
             try self.scheduleAnnounceJobs(request);
@@ -2657,6 +2680,111 @@ test "announce request reports bytes left while downloading" {
     try std.testing.expectEqual(@as(u64, 6), req.left);
     try std.testing.expectEqual(@as(u64, 4), req.downloaded);
     try std.testing.expectEqual(@as(u64, 55), req.uploaded);
+}
+
+test "wanted-complete partial seed announces as peer with full bytes left" {
+    var complete = try Bitfield.init(std.testing.allocator, 4);
+    defer complete.deinit(std.testing.allocator);
+
+    var piece_tracker = try PieceTracker.init(std.testing.allocator, 4, 4, 16, &complete, 0);
+    defer piece_tracker.deinit(std.testing.allocator);
+
+    var wanted = try Bitfield.init(std.testing.allocator, 4);
+    try wanted.set(0);
+    try wanted.set(1);
+    piece_tracker.setWanted(wanted);
+
+    _ = piece_tracker.completePiece(0, 4);
+    _ = piece_tracker.completePiece(1, 4);
+
+    var session = TorrentSession{
+        .allocator = std.testing.allocator,
+        .state = .downloading,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @as([20]u8, @splat(0)),
+        .info_hash_hex = @as([40]u8, @splat('0')),
+        .name = "partial",
+        .total_size = 16,
+        .piece_count = 4,
+        .added_on = 0,
+        .peer_id = @as([20]u8, @splat(0)),
+        .tracker_key = @as([8]u8, @splat(0)),
+        .piece_tracker = piece_tracker,
+    };
+
+    try std.testing.expect(session.checkSeedTransition());
+    try std.testing.expectEqual(State.seeding, session.state);
+    try std.testing.expect(session.trackerEventForWantedCompletion() == null);
+    try std.testing.expectEqual(@as(u64, 8), session.trackerBytesLeft());
+}
+
+test "full completion is the only completion tracker event" {
+    var complete = try Bitfield.init(std.testing.allocator, 2);
+    defer complete.deinit(std.testing.allocator);
+
+    var piece_tracker = try PieceTracker.init(std.testing.allocator, 2, 4, 8, &complete, 0);
+    defer piece_tracker.deinit(std.testing.allocator);
+    _ = piece_tracker.completePiece(0, 4);
+    _ = piece_tracker.completePiece(1, 4);
+
+    var session = TorrentSession{
+        .allocator = std.testing.allocator,
+        .state = .downloading,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @as([20]u8, @splat(0)),
+        .info_hash_hex = @as([40]u8, @splat('0')),
+        .name = "complete",
+        .total_size = 8,
+        .piece_count = 2,
+        .added_on = 0,
+        .peer_id = @as([20]u8, @splat(0)),
+        .tracker_key = @as([8]u8, @splat(0)),
+        .piece_tracker = piece_tracker,
+    };
+
+    try std.testing.expectEqual(tracker.announce.Request.Event.completed, session.trackerEventForWantedCompletion().?);
+}
+
+test "getStats uses wanted progress for partial seeds" {
+    var complete = try Bitfield.init(std.testing.allocator, 4);
+    defer complete.deinit(std.testing.allocator);
+
+    var piece_tracker = try PieceTracker.init(std.testing.allocator, 4, 4, 16, &complete, 0);
+    defer piece_tracker.deinit(std.testing.allocator);
+
+    var wanted = try Bitfield.init(std.testing.allocator, 4);
+    try wanted.set(0);
+    try wanted.set(1);
+    piece_tracker.setWanted(wanted);
+
+    _ = piece_tracker.completePiece(0, 4);
+    _ = piece_tracker.completePiece(1, 4);
+
+    var session = TorrentSession{
+        .allocator = std.testing.allocator,
+        .state = .downloading,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @as([20]u8, @splat(0)),
+        .info_hash_hex = @as([40]u8, @splat('0')),
+        .name = "partial",
+        .total_size = 16,
+        .piece_count = 4,
+        .added_on = 0,
+        .peer_id = @as([20]u8, @splat(0)),
+        .tracker_key = @as([8]u8, @splat(0)),
+        .piece_tracker = piece_tracker,
+    };
+
+    const stats = session.getStats();
+    try std.testing.expectEqual(State.seeding, stats.state);
+    try std.testing.expect(stats.partial_seed);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), stats.progress, 0.0001);
+    try std.testing.expectEqual(@as(u64, 8), stats.wanted_size.?);
+    try std.testing.expectEqual(@as(u64, 8), stats.bytes_downloaded);
+    try std.testing.expectEqual(@as(u64, 16), stats.total_size);
 }
 
 test "getStats does not mutate completion state" {

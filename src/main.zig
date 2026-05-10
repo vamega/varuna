@@ -513,10 +513,10 @@ const DhtState = struct {
                     defer allocator.free(nodes);
                     std.log.info("dht: saving {d} nodes to DB", .{nodes.len});
                     dp.saveNodes(nodes) catch |err| {
-                        std.log.err("dht: failed to save nodes: {s}", .{@errorName(err)});
+                        std.log.err("dht: failed to save nodes: {s}: {s}", .{ @errorName(err), dp.lastErrorMessage() });
                     };
                     dp.saveNodeId(engine.own_id) catch |err| {
-                        std.log.err("dht: failed to save node ID: {s}", .{@errorName(err)});
+                        std.log.err("dht: failed to save node ID: {s}: {s}", .{ @errorName(err), dp.lastErrorMessage() });
                     };
                 } else |err| {
                     std.log.err("dht: failed to export nodes: {s}", .{@errorName(err)});

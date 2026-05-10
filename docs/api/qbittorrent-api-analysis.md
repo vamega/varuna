@@ -87,7 +87,7 @@ Set-Cookie: SID=<session-id>; HttpOnly; SameSite=Lax; path=/
 | Endpoint | Method | Status | Notes |
 |----------|--------|--------|-------|
 | `/api/v2/torrents/info` | GET | Full | Returns array of torrent objects with 40+ fields per torrent. See field analysis in diff report. |
-| `/api/v2/torrents/add` | POST | Full | Supports multipart/form-data (torrent file upload), raw body, and magnet URIs via `urls` field. Accepts `savepath`, `category`, and `tags` params. |
+| `/api/v2/torrents/add` | POST | Full | Supports multipart/form-data (torrent file upload), raw body, and newline-separated magnet + HTTP(S) `.torrent` URLs via `urls` field. Accepts `savepath`, `category`, and `tags` params. |
 | `/api/v2/torrents/delete` | POST | Full | `hashes=<hash>&deleteFiles=true/false`. |
 | `/api/v2/torrents/pause` | POST | Full | `hashes=<hash>`. |
 | `/api/v2/torrents/resume` | POST | Full | `hashes=<hash>`. |
@@ -231,7 +231,7 @@ These endpoints exist in qBittorrent but are not needed for Varuna's use case.
 | Endpoint | Reason |
 |----------|--------|
 | `/api/v2/app/shutdown` | Varuna is a systemd daemon. Use `systemctl stop varuna`. |
-| `/api/v2/app/cookies` / `setCookies` | HTTP download cookies for fetching .torrent files from URLs. Varuna does not fetch .torrent files from HTTP URLs. |
+| `/api/v2/app/cookies` / `setCookies` | HTTP download cookies for fetching .torrent files from URLs. Varuna fetches unauthenticated HTTP(S) `.torrent` URLs, but does not support qBittorrent's cookie management surface. |
 | `/api/v2/rss/*` (12 endpoints) | RSS feed management and auto-downloading rules. Out of scope -- use Sonarr/Radarr/Autobrr instead. |
 | `/api/v2/search/*` (8 endpoints) | Search plugin management. Out of scope -- use Jackett/Prowlarr instead. |
 | `/api/v2/log/main` | Application log retrieval. Use `journalctl -u varuna` instead. |
