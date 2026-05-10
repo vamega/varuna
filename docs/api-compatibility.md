@@ -69,6 +69,7 @@ This document tracks which endpoints are implemented, which return placeholder d
 | `POST /api/v2/torrents/setForceStart` | Full (bypasses queue limits) |
 | `GET /api/v2/torrents/pieceStates` | Full |
 | `GET /api/v2/torrents/pieceHashes` | Full (v1 only) |
+| `GET /api/v2/torrents/pieceAvailability` | Full (per-piece peer availability counts) |
 | `POST /api/v2/torrents/renameFile` | 501 — intentionally unsupported. Varuna keeps torrent data paths tied to the torrent's metainfo/storage manifest. Users who want alternate names or layouts should create hard links to completed files in a separate directory tree. |
 | `POST /api/v2/torrents/renameFolder` | 501 — intentionally unsupported for the same reason as `renameFile`. Build alternate organization with hard links outside Varuna's managed save path instead of renaming files in place. |
 | `GET /api/v2/torrents/export` | Full |

@@ -93,6 +93,9 @@ Set-Cookie: SID=<session-id>; HttpOnly; SameSite=Lax; path=/
 | `/api/v2/torrents/resume` | POST | Full | `hashes=<hash>`. |
 | `/api/v2/torrents/properties` | GET | Full | Returns detailed torrent properties including scrape data, v2 info-hash, creation_date. |
 | `/api/v2/torrents/files` | GET | Full | Returns file list with `index`, `name`, `size`, `progress`, `priority`, `availability`, `is_seed`, `piece_range`. |
+| `/api/v2/torrents/pieceStates` | GET | Full | Returns qBittorrent-style per-piece states: 0 missing, 1 downloading, 2 complete. |
+| `/api/v2/torrents/pieceHashes` | GET | Full | Returns v1 metainfo piece hashes as hex strings. |
+| `/api/v2/torrents/pieceAvailability` | GET | Full | Returns the number of connected peers advertising each piece. |
 | `/api/v2/torrents/trackers` | GET | Full | Returns tracker list with `url`, `status`, `tier`, `num_peers`, `num_seeds`, `num_leeches`, `num_downloaded`, `msg`. |
 | `/api/v2/torrents/webSeeds` | GET | Full | Returns `[{"url":"..."}]` for each web seed. |
 | `/api/v2/torrents/filePrio` | POST | Full | `hash=<hash>&id=<idx|idx>&priority=<0|1|6|7>`. |
@@ -208,8 +211,6 @@ These endpoints are needed for full compatibility with WebUI clients (qui, Flood
 
 | Endpoint | Method | Why | Complexity |
 |----------|--------|-----|------------|
-| `/api/v2/torrents/pieceStates` | GET | Used by WebUI clients to render the piece progress bar. Returns array of 0/1/2 per piece. | Medium -- need to expose per-piece state from `PieceTracker`. |
-| `/api/v2/torrents/pieceHashes` | GET | Used by some clients to display piece hash info. Returns array of hex strings. | Medium -- need to read piece hashes from metainfo. |
 | `/api/v2/torrents/renameFile` | POST | Allows renaming individual files inside a torrent from the WebUI. | Medium -- need to update storage path mapping. |
 | `/api/v2/torrents/renameFolder` | POST | Allows renaming a folder inside a multi-file torrent. | Medium -- similar to renameFile but for directories. |
 | `/api/v2/torrents/export` | GET | Export `.torrent` file for an added torrent. Some clients use this for backup. | Low -- return stored `torrent_bytes` with content-type `application/x-bittorrent`. |
@@ -257,7 +258,7 @@ These endpoints exist in qBittorrent but are not needed for Varuna's use case.
 | Sync | 2 | 2 | 0 |
 | Transfer | 8 | 4+3 extensions | 4 (`toggleSpeedLimitsMode`, `setSpeedLimitsMode`, `setDownloadLimit`, `setUploadLimit`, `downloadLimit`, `uploadLimit`) |
 | Torrents (core) | 22 | 19 | 3 (`rename`, `addPeers`, `stop`/`start` naming) |
-| Torrents (files) | 5 | 3 | 2 (`pieceStates`, `pieceHashes`) |
+| Torrents (files) | 6 | 6 | 0 |
 | Torrents (queue) | 4 | 4 | 0 |
 | Torrents (categories) | 5 | 5 | 0 |
 | Torrents (tags) | 5 | 5 | 0 |

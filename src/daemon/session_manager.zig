@@ -1960,17 +1960,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         /// Get piece states for a torrent: 0=not downloaded, 1=downloading, 2=downloaded.
-        pub fn getPieceStates(self: *Self, allocator: std.mem.Allocator, hash: []const u8) ![]u8 {
+        pub fn getPieceStates(self: *Self, allocator: std.mem.Allocator, hash: []const u8) ![]u16 {
             self.mutex.lock();
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            if (session.session == null) return error.TorrentNotReady;
+            if (session.piece_count == 0 and session.torrent_bytes.len == 0) return error.TorrentNotReady;
 
             const piece_count = session.piece_count;
-            if (piece_count == 0) return try allocator.alloc(u8, 0);
+            if (piece_count == 0) return try allocator.alloc(u16, 0);
 
-            var states = try allocator.alloc(u8, piece_count);
+            const states = try allocator.alloc(u16, piece_count);
             @memset(states, 0);
 
             if (session.piece_tracker) |*pt| {
@@ -1987,14 +1987,37 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return states;
         }
 
+        /// Get piece availability counts for a torrent.
+        pub fn getPieceAvailability(self: *Self, allocator: std.mem.Allocator, hash: []const u8) ![]u16 {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            if (session.piece_count == 0 and session.torrent_bytes.len == 0) return error.TorrentNotReady;
+
+            const piece_count = session.piece_count;
+            if (piece_count == 0) return try allocator.alloc(u16, 0);
+
+            const availability = try allocator.alloc(u16, piece_count);
+            @memset(availability, 0);
+
+            if (session.piece_tracker) |*pt| {
+                @memcpy(availability, pt.availability[0..piece_count]);
+            }
+
+            return availability;
+        }
+
         /// Get piece hashes as hex-encoded strings for a torrent.
         pub fn getPieceHashes(self: *Self, allocator: std.mem.Allocator, hash: []const u8) ![][]const u8 {
             self.mutex.lock();
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            const sess = session.session orelse return error.TorrentNotReady;
-            const meta = sess.metainfo;
+            if (session.torrent_bytes.len == 0) return error.TorrentNotReady;
+
+            const meta = try @import("../torrent/metainfo.zig").parse(allocator, session.torrent_bytes);
+            defer @import("../torrent/metainfo.zig").freeMetainfo(allocator, meta);
 
             if (meta.pieces.len == 0) return try allocator.alloc([]const u8, 0);
 

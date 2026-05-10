@@ -190,6 +190,65 @@ test "addPeers parses IP:port list and returns 200 when hash is known" {
     try std.testing.expectEqual(@as(u16, 200), resp.status);
 }
 
+test "pieceStates returns a state entry for each known piece" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const inserted = try ctx.insertTorrent("piece-states.bin");
+    defer std.testing.allocator.free(inserted.meta_copy);
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/api/v2/torrents/pieceStates?hash={s}", .{inserted.hash});
+    const resp = ctx.handle("GET", path, "");
+    defer freeBody(resp);
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("[0]", resp.body);
+}
+
+test "pieceHashes returns metainfo piece hashes" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const inserted = try ctx.insertTorrent("piece-hashes.bin");
+    defer std.testing.allocator.free(inserted.meta_copy);
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/api/v2/torrents/pieceHashes?hash={s}", .{inserted.hash});
+    const resp = ctx.handle("GET", path, "");
+    defer freeBody(resp);
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("[\"6162636465666768696a6b6c6d6e6f7071727374\"]", resp.body);
+}
+
+test "pieceAvailability returns per-piece peer counts" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const inserted = try ctx.insertTorrent("piece-availability.bin");
+    defer std.testing.allocator.free(inserted.meta_copy);
+
+    {
+        ctx.sm.mutex.lock();
+        defer ctx.sm.mutex.unlock();
+
+        const session = ctx.sm.sessions.get(&inserted.hash) orelse return error.SessionMissing;
+        var complete = try Bitfield.init(std.testing.allocator, 1);
+        defer complete.deinit(std.testing.allocator);
+        session.piece_tracker = try PieceTracker.init(std.testing.allocator, 1, 1024, 1024, &complete, 0);
+        session.piece_tracker.?.availability[0] = 3;
+    }
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/api/v2/torrents/pieceAvailability?hash={s}", .{inserted.hash});
+    const resp = ctx.handle("GET", path, "");
+    defer freeBody(resp);
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("[3]", resp.body);
+}
+
 // ── sync/maindata delta semantics ─────────────────────────────
 
 test "sync/maindata first call (rid=0) returns full_update=true with rid=1" {

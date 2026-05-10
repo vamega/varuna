@@ -431,6 +431,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return self.handleTorrentsPieceHashes(allocator, params);
             }
 
+            if (std.mem.eql(u8, action_name, "pieceAvailability")) {
+                return self.handleTorrentsPieceAvailability(allocator, params);
+            }
+
             if (std.mem.eql(u8, action_name, "renameFile") and std.mem.eql(u8, method, "POST")) {
                 return self.handleTorrentsRenameFile();
             }
@@ -2203,7 +2207,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             };
             defer allocator.free(states);
 
-            return json_response.response(allocator, 200, PieceStatesResponse{ .values = states });
+            return json_response.response(allocator, 200, states);
         }
 
         /// GET /api/v2/torrents/pieceHashes -- return piece hashes as JSON array of hex strings.
@@ -2222,6 +2226,21 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             return json_response.response(allocator, 200, hashes);
+        }
+
+        /// GET /api/v2/torrents/pieceAvailability -- return peer availability count per piece.
+        fn handleTorrentsPieceAvailability(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
+            const hash = extractParam(params, "hash") orelse
+                return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
+
+            const availability = self.session_manager.getPieceAvailability(allocator, hash) catch |err| switch (err) {
+                error.TorrentNotFound => return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
+                error.TorrentNotReady => return .{ .status = 409, .body = "{\"error\":\"torrent metadata not ready\"}" },
+                else => return .{ .status = 500, .body = "{\"error\":\"internal\"}" },
+            };
+            defer allocator.free(availability);
+
+            return json_response.response(allocator, 200, availability);
         }
 
         /// POST /api/v2/torrents/renameFile — 501 Not Implemented.
@@ -2527,19 +2546,6 @@ const BannedPeersResponse = struct {
     individual: []const BannedPeerResponse,
     ranges: []const BannedRangeResponse,
     total_rules: usize,
-};
-
-const PieceStatesResponse = struct {
-    values: []const u8,
-
-    pub fn jsonStringify(self: PieceStatesResponse, writer: anytype) !void {
-        try writer.print("[", .{});
-        for (self.values, 0..) |state, i| {
-            if (i > 0) try writer.print(",", .{});
-            try writer.print("{}", .{state});
-        }
-        try writer.print("]", .{});
-    }
 };
 
 fn banSourceString(source: BanList.BanSource) []const u8 {

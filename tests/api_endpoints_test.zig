@@ -184,6 +184,20 @@ test "torrents/pieceHashes with unknown hash returns 404" {
     try std.testing.expectEqual(@as(u16, 404), resp.status);
 }
 
+test "torrents/pieceAvailability requires hash" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const resp = ctx.handle("GET", "/api/v2/torrents/pieceAvailability", "");
+    try std.testing.expectEqual(@as(u16, 400), resp.status);
+}
+
+test "torrents/pieceAvailability with unknown hash returns 404" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const resp = ctx.handle("GET", "/api/v2/torrents/pieceAvailability?hash=0000000000000000000000000000000000000000", "");
+    try std.testing.expectEqual(@as(u16, 404), resp.status);
+}
+
 test "torrents/renameFile returns 501 Not Implemented" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
