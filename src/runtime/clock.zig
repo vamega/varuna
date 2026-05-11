@@ -21,9 +21,9 @@
 //! ## Resolutions
 //!
 //! `now()` returns `i64` seconds since the epoch (matches
-//! `@import("time_compat").timestamp()`). `nowMs()` returns `i64` milliseconds
-//! (matches `@import("time_compat").milliTimestamp()`). `nowNs()` returns `u64`
-//! nanoseconds — narrower than `@import("time_compat").nanoTimestamp()`'s `i128` on
+//! `time.timestamp()`). `nowMs()` returns `i64` milliseconds
+//! (matches `time.milliTimestamp()`). `nowNs()` returns `u64`
+//! nanoseconds — narrower than `time.nanoTimestamp()`'s `i128` on
 //! purpose. The whole simulation timeline (`SimIO.now_ns: u64`,
 //! `Simulator.clock_ns: u64`, `PendingEntry.deadline_ns: u64`) is
 //! already u64; matching that invariant cuts a cache line off the
@@ -50,6 +50,7 @@
 
 const std = @import("std");
 
+const time = @import("time_compat");
 pub const Clock = union(enum) {
     real: void,
     /// Sim clock stores absolute nanoseconds since the epoch. All three
@@ -80,30 +81,30 @@ pub const Clock = union(enum) {
         return .{ .sim = ns };
     }
 
-    /// Wall-clock seconds since the epoch. Mirrors `@import("time_compat").timestamp()`.
+    /// Wall-clock seconds since the epoch. Mirrors `time.timestamp()`.
     pub fn now(self: Clock) i64 {
         return switch (self) {
-            .real => @import("time_compat").timestamp(),
+            .real => time.timestamp(),
             .sim => |t| @intCast(t / std.time.ns_per_s),
         };
     }
 
     /// Wall-clock milliseconds since the epoch. Mirrors
-    /// `@import("time_compat").milliTimestamp()`.
+    /// `time.milliTimestamp()`.
     pub fn nowMs(self: Clock) i64 {
         return switch (self) {
-            .real => @import("time_compat").milliTimestamp(),
+            .real => time.milliTimestamp(),
             .sim => |t| @intCast(t / std.time.ns_per_ms),
         };
     }
 
     /// Wall-clock nanoseconds since the epoch. NOTE: returns `u64`,
-    /// not `i128` like `@import("time_compat").nanoTimestamp()` — see file header.
-    /// Production: `@import("time_compat").nanoTimestamp()` cast to `u64` (always
+    /// not `i128` like `time.nanoTimestamp()` — see file header.
+    /// Production: `time.nanoTimestamp()` cast to `u64` (always
     /// positive, won't truncate for ~half a millennium).
     pub fn nowNs(self: Clock) u64 {
         return switch (self) {
-            .real => @intCast(@import("time_compat").nanoTimestamp()),
+            .real => @intCast(time.nanoTimestamp()),
             .sim => |t| t,
         };
     }

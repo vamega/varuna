@@ -3,6 +3,7 @@ const varuna = @import("varuna");
 const api_client = @import("api_client.zig");
 const cli = @import("cli.zig");
 
+const fs = @import("fs_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
     var gpa_state = std.heap.DebugAllocator(.{}){};
     defer _ = gpa_state.deinit();
@@ -13,7 +14,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const args = try allocArgs(args_arena.allocator(), init);
 
     var stdout_buffer: [8192]u8 = undefined;
-    var stdout_writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
+    var stdout_writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     if (args.len <= 1) {
@@ -133,7 +134,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 try doPost(allocator, stdout, api_host, api_port, path.items, body_buf.items, sid);
             } else if (torrent_file) |tf| {
                 // Add via .torrent file
-                const torrent_bytes = try @import("fs_compat").cwd().readFileAlloc(allocator, tf, 16 * 1024 * 1024);
+                const torrent_bytes = try fs.cwd().readFileAlloc(allocator, tf, 16 * 1024 * 1024);
                 defer allocator.free(torrent_bytes);
 
                 var path = std.ArrayList(u8).empty;
@@ -398,7 +399,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
 
             // Read the file and POST it
-            const file_data = @import("fs_compat").cwd().readFileAlloc(allocator, file_path, 64 * 1024 * 1024) catch |err| {
+            const file_data = fs.cwd().readFileAlloc(allocator, file_path, 64 * 1024 * 1024) catch |err| {
                 try stdout.print("error: could not read file: {s}\n", .{@errorName(err)});
                 try stdout.flush();
                 return;

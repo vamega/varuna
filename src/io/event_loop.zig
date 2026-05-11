@@ -1,5 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
+const sync = @import("sync_compat");
 const linux = std.os.linux;
 const log = std.log.scoped(.event_loop);
 const Bitfield = @import("../bitfield.zig").Bitfield;
@@ -136,7 +138,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const UtpQueuedPacket = struct {
             data: [1500]u8 = undefined,
             len: usize = 0,
-            remote: @import("net_compat").Address,
+            remote: net.Address,
         };
 
         pub const utp_send_slot_count: usize = 64;
@@ -144,8 +146,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const UtpSendSlot = struct {
             data: [1500]u8 = undefined,
             len: usize = 0,
-            remote: @import("net_compat").Address = undefined,
-            addr: @import("net_compat").Address = undefined,
+            remote: net.Address = undefined,
+            addr: net.Address = undefined,
             original_family: posix.sa_family_t = 0,
             iov: [1]posix.iovec_const = undefined,
             msg: posix.msghdr_const = undefined,
@@ -158,7 +160,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const UtpRecvSlot = struct {
             data: [1500]u8 = undefined,
             iov: [1]posix.iovec = undefined,
-            addr: @import("net_compat").Address = undefined,
+            addr: net.Address = undefined,
             msg: posix.msghdr = undefined,
             completion: io_interface.Completion = .{},
             active: bool = false,
@@ -204,7 +206,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub const AnnounceResult = struct {
             torrent_id: TorrentId,
-            peers: []@import("net_compat").Address,
+            peers: []net.Address,
         };
 
         /// `io_interface`-based io_uring backend driving every async op.
@@ -389,7 +391,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         // Re-announce result handoff: daemon tracker sessions enqueue
         // per-torrent peer results here; the event loop drains them on tick.
         announce_results: std.ArrayList(AnnounceResult),
-        announce_mutex: @import("sync_compat").Mutex = .{},
+        announce_mutex: sync.Mutex = .{},
 
         // Global rate limiter (applies across all torrents, 0 = unlimited)
         global_rate_limiter: RateLimiter = RateLimiter.initComptime(0, 0),
@@ -686,7 +688,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             }
             // Note: listen_fd is NOT closed here -- it is owned by the caller
-            // (e.g. @import("net_compat").Server in client.zig) and will be closed by the caller's defer.
+            // (e.g. net.Server in client.zig) and will be closed by the caller's defer.
             if (self.udp_fd >= 0) {
                 self.io.closeSocket(self.udp_fd);
                 self.udp_fd = -1;
@@ -1205,7 +1207,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn enqueuePeerCandidate(
             self: *Self,
-            address: @import("net_compat").Address,
+            address: net.Address,
             torrent_id: TorrentId,
             source: PeerCandidateSource,
         ) !bool {
@@ -1215,7 +1217,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn enqueuePeerCandidateWithSwarmHash(
             self: *Self,
-            address: @import("net_compat").Address,
+            address: net.Address,
             torrent_id: TorrentId,
             swarm_hash: [20]u8,
             source: PeerCandidateSource,
@@ -1244,7 +1246,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             return tc.peer_candidates.count();
         }
 
-        fn isPeerAddressKnown(self: *const Self, torrent_id: TorrentId, addr: @import("net_compat").Address) bool {
+        fn isPeerAddressKnown(self: *const Self, torrent_id: TorrentId, addr: net.Address) bool {
             const tc = self.getTorrentContextConst(torrent_id) orelse return false;
             for (tc.peer_slots.items) |slot| {
                 const peer = &self.peers[slot];
@@ -1302,7 +1304,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// In mixed TCP/uTP mode this starts optimistically over uTP; setup
         /// errors and later unconfirmed-connect timeouts retry over TCP when
         /// outbound TCP is enabled by the transport disposition.
-        pub fn addPeerAutoTransport(self: *Self, address: @import("net_compat").Address, torrent_id: TorrentId) !u16 {
+        pub fn addPeerAutoTransport(self: *Self, address: net.Address, torrent_id: TorrentId) !u16 {
             const swarm_hash = try self.defaultOutboundSwarmHash(torrent_id);
             return self.addPeerAutoTransportWithSwarmHash(address, torrent_id, swarm_hash);
         }
@@ -1312,7 +1314,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// hash through transport selection and into the outbound handshake.
         pub fn addPeerAutoTransportWithSwarmHash(
             self: *Self,
-            address: @import("net_compat").Address,
+            address: net.Address,
             torrent_id: TorrentId,
             swarm_hash: [20]u8,
         ) !u16 {
@@ -1332,18 +1334,18 @@ pub fn EventLoopOf(comptime IO: type) type {
             return self.addPeerForTorrentWithSwarmHash(address, torrent_id, selected_hash);
         }
 
-        pub fn addPeer(self: *Self, address: @import("net_compat").Address) !u16 {
+        pub fn addPeer(self: *Self, address: net.Address) !u16 {
             return self.addPeerForTorrent(address, 0);
         }
 
-        pub fn addPeerForTorrent(self: *Self, address: @import("net_compat").Address, torrent_id: TorrentId) !u16 {
+        pub fn addPeerForTorrent(self: *Self, address: net.Address, torrent_id: TorrentId) !u16 {
             const swarm_hash = try self.defaultOutboundSwarmHash(torrent_id);
             return self.addPeerForTorrentWithSwarmHash(address, torrent_id, swarm_hash);
         }
 
         pub fn addPeerForTorrentWithSwarmHash(
             self: *Self,
-            address: @import("net_compat").Address,
+            address: net.Address,
             torrent_id: TorrentId,
             swarm_hash: [20]u8,
         ) !u16 {
@@ -1439,7 +1441,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self: *Self,
             fd: posix.fd_t,
             torrent_id: TorrentId,
-            address_opt: ?@import("net_compat").Address,
+            address_opt: ?net.Address,
         ) !u16 {
             const swarm_hash = try self.defaultOutboundSwarmHash(torrent_id);
             return self.addConnectedPeerWithSwarmHash(fd, torrent_id, address_opt, swarm_hash);
@@ -1449,7 +1451,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self: *Self,
             fd: posix.fd_t,
             torrent_id: TorrentId,
-            address_opt: ?@import("net_compat").Address,
+            address_opt: ?net.Address,
             swarm_hash: [20]u8,
         ) !u16 {
             const selected_hash = try self.normalizeOutboundSwarmHash(torrent_id, swarm_hash);
@@ -1462,7 +1464,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .state = .connecting,
                 .mode = .outbound,
                 .torrent_id = torrent_id,
-                .address = address_opt orelse @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 0),
+                .address = address_opt orelse net.Address.initIp4(.{ 127, 0, 0, 1 }, 0),
             };
             self.storePeerSwarmHash(peer, selected_hash);
             peer.last_activity = self.clock.now();
@@ -1489,7 +1491,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self: *Self,
             torrent_id: TorrentId,
             fd: posix.fd_t,
-            peer_addr: @import("net_compat").Address,
+            peer_addr: net.Address,
         ) !u16 {
             if (self.getTorrentContext(torrent_id) == null) return error.TorrentNotFound;
             if (self.peer_count >= self.max_connections) return error.ConnectionLimitReached;
@@ -1523,7 +1525,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// tests that assert on smart-ban / trust / piece-progress state
         /// without reaching into the private `Peer` struct.
         pub const PeerView = struct {
-            address: @import("net_compat").Address,
+            address: net.Address,
             trust_points: i8,
             hashfails: u8,
             is_banned: bool,
@@ -1607,14 +1609,14 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Initiate an outbound uTP connection to a peer. Creates the uTP
         /// socket via the UtpManager, sends the SYN packet, and allocates a
         /// peer slot in the event loop.
-        pub fn addUtpPeer(self: *Self, address: @import("net_compat").Address, torrent_id: TorrentId) !u16 {
+        pub fn addUtpPeer(self: *Self, address: net.Address, torrent_id: TorrentId) !u16 {
             const swarm_hash = try self.defaultOutboundSwarmHash(torrent_id);
             return self.addUtpPeerWithSwarmHash(address, torrent_id, swarm_hash);
         }
 
         pub fn addUtpPeerWithSwarmHash(
             self: *Self,
-            address: @import("net_compat").Address,
+            address: net.Address,
             torrent_id: TorrentId,
             swarm_hash: [20]u8,
         ) !u16 {
@@ -1829,7 +1831,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             // Bind to :: (all interfaces) on the configured port.
-            const bind_addr = @import("net_compat").Address.initIp6(
+            const bind_addr = net.Address.initIp6(
                 std.mem.zeroes([16]u8), // ::
                 self.port,
                 0, // flowinfo
@@ -1884,8 +1886,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.listen_fd >= 0) return; // already listening
 
             const bind_addr_str = self.bind_address orelse "0.0.0.0";
-            const addr = @import("net_compat").Address.parseIp4(bind_addr_str, self.port) catch
-                @import("net_compat").Address.parseIp6(bind_addr_str, self.port) catch
+            const addr = net.Address.parseIp4(bind_addr_str, self.port) catch
+                net.Address.parseIp6(bind_addr_str, self.port) catch
                 return error.InvalidBindAddress;
 
             const fd = try self.socketForStartup(.{
@@ -2664,7 +2666,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             peer_id: [20]u8,
             port: u16,
             is_private: bool,
-            peers: []const @import("net_compat").Address,
+            peers: []const net.Address,
             on_complete: ?*const fn (*AsyncMetadataFetch) void,
             caller_ctx: ?*anyopaque,
         ) !void {
@@ -3373,7 +3375,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             return if (self.torrents.items[torrent_id]) |*tc| tc else null;
         }
 
-        pub fn enqueueAnnounceResult(self: *Self, torrent_id: TorrentId, peers: []@import("net_compat").Address) !void {
+        pub fn enqueueAnnounceResult(self: *Self, torrent_id: TorrentId, peers: []net.Address) !void {
             self.announce_mutex.lock();
             defer self.announce_mutex.unlock();
             try self.announce_results.append(self.allocator, .{
@@ -3580,11 +3582,11 @@ test "announce results are queued per torrent" {
     var el = try EventLoop.initBare(std.testing.allocator, 0);
     defer el.deinit();
 
-    const peers_a = try std.testing.allocator.alloc(@import("net_compat").Address, 1);
-    peers_a[0] = try @import("net_compat").Address.parseIp4("127.0.0.1", 6881);
-    const peers_b = try std.testing.allocator.alloc(@import("net_compat").Address, 2);
-    peers_b[0] = try @import("net_compat").Address.parseIp4("127.0.0.2", 6882);
-    peers_b[1] = try @import("net_compat").Address.parseIp4("127.0.0.3", 6883);
+    const peers_a = try std.testing.allocator.alloc(net.Address, 1);
+    peers_a[0] = try net.Address.parseIp4("127.0.0.1", 6881);
+    const peers_b = try std.testing.allocator.alloc(net.Address, 2);
+    peers_b[0] = try net.Address.parseIp4("127.0.0.2", 6882);
+    peers_b[1] = try net.Address.parseIp4("127.0.0.3", 6883);
 
     try el.enqueueAnnounceResult(3, peers_a);
     try el.enqueueAnnounceResult(7, peers_b);
@@ -3609,8 +3611,8 @@ test "peer candidates persist when connection capacity is exhausted" {
         .peer_id = @as([20]u8, @splat(0xB2)),
     });
 
-    const peer_a = try @import("net_compat").Address.parseIp4("127.0.0.10", 6882);
-    const peer_b = try @import("net_compat").Address.parseIp4("127.0.0.11", 6883);
+    const peer_a = try net.Address.parseIp4("127.0.0.10", 6882);
+    const peer_b = try net.Address.parseIp4("127.0.0.11", 6883);
 
     try std.testing.expect(try el.enqueuePeerCandidate(peer_a, tid, .tracker));
     try std.testing.expect(try el.enqueuePeerCandidate(peer_b, tid, .tracker));
@@ -3663,9 +3665,9 @@ test "private torrents reject DHT and PEX peer candidates" {
         .is_private = true,
     });
 
-    const dht_peer = try @import("net_compat").Address.parseIp4("127.0.0.12", 6881);
-    const pex_peer = try @import("net_compat").Address.parseIp4("127.0.0.13", 6881);
-    const tracker_peer = try @import("net_compat").Address.parseIp4("127.0.0.14", 6882);
+    const dht_peer = try net.Address.parseIp4("127.0.0.12", 6881);
+    const pex_peer = try net.Address.parseIp4("127.0.0.13", 6881);
+    const tracker_peer = try net.Address.parseIp4("127.0.0.14", 6882);
 
     try std.testing.expectError(error.PrivateTorrentPeerDiscoveryDisabled, el.enqueuePeerCandidate(dht_peer, tid, .dht));
     try std.testing.expectError(error.PrivateTorrentPeerDiscoveryDisabled, el.enqueuePeerCandidate(pex_peer, tid, .pex));

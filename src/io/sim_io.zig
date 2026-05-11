@@ -30,6 +30,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -2421,7 +2422,7 @@ test "SimIO connect with fault probability 0.0 always succeeds" {
 
     var c = Completion{};
     var ctx = TestCtx{};
-    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6881);
+    const addr = try net.Address.parseIp4("127.0.0.1", 6881);
     try io.connect(.{ .fd = 3, .addr = addr }, &c, &ctx, testCallback);
     try io.tick(0);
 
@@ -2526,7 +2527,7 @@ test "SimIO bind/listen/setsockopt deliver synchronous-success" {
     var io = try SimIO.init(testing.allocator, .{});
     defer io.deinit();
 
-    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    const addr = try net.Address.parseIp4("127.0.0.1", 0);
     var bind_c = Completion{};
     var listen_c = Completion{};
     var sso_c = Completion{};
@@ -2570,7 +2571,7 @@ test "SimIO bind cancellation delivers OperationCanceled" {
     var io = try SimIO.init(testing.allocator, .{});
     defer io.deinit();
 
-    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    const addr = try net.Address.parseIp4("127.0.0.1", 0);
     var target_c = Completion{};
     var cancel_c = Completion{};
     var target_ctx = TestCtx{};

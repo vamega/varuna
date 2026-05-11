@@ -1,6 +1,8 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
 const EventLoop = varuna.io.event_loop.EventLoop;
 const TorrentContext = varuna.io.types.TorrentContext;
 const Bitfield = varuna.bitfield.Bitfield;
@@ -59,7 +61,7 @@ fn createListenSocket() !struct { fd: posix.fd_t, port: u16 } {
     );
     errdefer posix.close(fd);
 
-    var addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    var addr = try net.Address.parseIp4("127.0.0.1", 0);
     try posix.bind(fd, &addr.any, addr.getOsSockLen());
     try posix.listen(fd, 1);
 
@@ -67,7 +69,7 @@ fn createListenSocket() !struct { fd: posix.fd_t, port: u16 } {
     var bound: posix.sockaddr.storage = undefined;
     var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     try posix.getsockname(fd, @ptrCast(&bound), &len);
-    const bound_addr = @import("net_compat").Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
+    const bound_addr = net.Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
     return .{ .fd = fd, .port = bound_addr.getPort() };
 }
 
@@ -87,10 +89,10 @@ test "single-piece transfer between seeder and downloader on shared event loop" 
     defer allocator.free(torrent_bytes);
 
     // ── 3. Temp directory for data files ─────────────────────
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const data_root = try @import("fs_compat").path.join(allocator, &.{
+    const data_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
     defer allocator.free(data_root);
@@ -165,7 +167,7 @@ test "single-piece transfer between seeder and downloader on shared event loop" 
     try el.submitTimeout(10_000_000); // 10ms
 
     // ── 10. Connect outbound peer to ourselves ───────────────
-    const peer_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", listen.port);
+    const peer_addr = try net.Address.parseIp4("127.0.0.1", listen.port);
     _ = try el.addPeerForTorrent(peer_addr, tid);
 
     // ── 11. Tick until the piece is downloaded or timeout ────

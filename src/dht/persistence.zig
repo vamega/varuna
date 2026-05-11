@@ -1,6 +1,8 @@
 const std = @import("std");
 const sqlite = @import("../storage/sqlite3.zig");
 const node_id = @import("node_id.zig");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
 const NodeId = node_id.NodeId;
 const NodeInfo = node_id.NodeInfo;
 
@@ -236,7 +238,7 @@ pub const DhtPersistence = struct {
             const last_seen = sqlite.sqlite3_column_int64(stmt, 3);
 
             // Parse IP address
-            const addr = @import("net_compat").Address.resolveIp(std.mem.span(ip_text.?), port) catch continue;
+            const addr = net.Address.resolveIp(std.mem.span(ip_text.?), port) catch continue;
 
             try nodes.append(allocator, .{
                 .id = id,
@@ -250,24 +252,24 @@ pub const DhtPersistence = struct {
     }
 };
 
-fn formatAddress(addr: @import("net_compat").Address, buf: *[46]u8) ?[]const u8 {
+fn formatAddress(addr: net.Address, buf: *[46]u8) ?[]const u8 {
     return switch (addr.any.family) {
-        @import("posix_compat").AF.INET => blk: {
-            const ip4 = @as(*const @import("posix_compat").sockaddr.in, @ptrCast(@alignCast(&addr.any)));
+        posix.AF.INET => blk: {
+            const ip4 = @as(*const posix.sockaddr.in, @ptrCast(@alignCast(&addr.any)));
             const bytes = std.mem.asBytes(&ip4.addr);
             break :blk std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
                 bytes[0], bytes[1], bytes[2], bytes[3],
             }) catch null;
         },
-        @import("posix_compat").AF.INET6 => blk: {
-            const ip6 = @as(*const @import("posix_compat").sockaddr.in6, @ptrCast(@alignCast(&addr.any)));
+        posix.AF.INET6 => blk: {
+            const ip6 = @as(*const posix.sockaddr.in6, @ptrCast(@alignCast(&addr.any)));
             // `{f}` invokes `Ip6Address.format` and produces "[2001:db8::]:0".
             // `{any}` (the previous spec) falls back to Zig's generic
             // struct dump in 0.15.2, e.g. ".{ .sa = .{ .family = 10, ... } }",
             // which overflows the 46-byte buffer and silently drops every
             // IPv6 node from persistence. Surfaced by the previously-dark
             // "DhtPersistence format IPv6 address" test.
-            break :blk std.fmt.bufPrint(buf, "{f}", .{@import("net_compat").Ip6Address.init(ip6.addr, 0, 0, 0)}) catch null;
+            break :blk std.fmt.bufPrint(buf, "{f}", .{net.Ip6Address.init(ip6.addr, 0, 0, 0)}) catch null;
         },
         else => null,
     };
@@ -275,7 +277,7 @@ fn formatAddress(addr: @import("net_compat").Address, buf: *[46]u8) ?[]const u8 
 
 test "DhtPersistence format address" {
     var buf: [46]u8 = undefined;
-    const addr = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 100 }, 6881);
+    const addr = net.Address.initIp4(.{ 192, 168, 1, 100 }, 6881);
     const result = formatAddress(addr, &buf);
     try std.testing.expect(result != null);
     try std.testing.expectEqualStrings("192.168.1.100", result.?);
@@ -283,7 +285,7 @@ test "DhtPersistence format address" {
 
 test "DhtPersistence format IPv6 address" {
     var buf: [46]u8 = undefined;
-    const addr = @import("net_compat").Address.initIp6(.{ 0x20, 0x01, 0x0d, 0xb8 } ++ (@as([12]u8, @splat(0))), 6881, 0, 0);
+    const addr = net.Address.initIp6(.{ 0x20, 0x01, 0x0d, 0xb8 } ++ (@as([12]u8, @splat(0))), 6881, 0, 0);
     const result = formatAddress(addr, &buf);
     try std.testing.expect(result != null);
     try std.testing.expect(std.mem.indexOf(u8, result.?, "2001:db8") != null);
@@ -309,7 +311,7 @@ test "DHT persistence saves nodes before node ID on shutdown" {
     persisted_id[19] = 1;
     const nodes = [_]NodeInfo{.{
         .id = persisted_id,
-        .address = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
         .last_seen = 42,
         .ever_responded = true,
     }};
@@ -348,13 +350,13 @@ test "DHT persistence saves after loading existing state" {
     const own_id: NodeId = [_]u8{3} ** 20;
     const first_nodes = [_]NodeInfo{.{
         .id = first_id,
-        .address = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
         .last_seen = 42,
         .ever_responded = true,
     }};
     const second_nodes = [_]NodeInfo{.{
         .id = second_id,
-        .address = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
+        .address = net.Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
         .last_seen = 43,
         .ever_responded = true,
     }};

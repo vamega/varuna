@@ -1075,7 +1075,7 @@ fn setSmallTestBody(peer: *Peer, len: usize) void {
 }
 
 fn setupTestTorrent(el: *EventLoop, piece_tracker: ?*PieceTracker) !void {
-    const empty_fds = [_]@import("posix_compat").fd_t{};
+    const empty_fds = [_]posix.fd_t{};
     _ = try el.addTorrentContext(.{
         .piece_tracker = piece_tracker,
         .shared_fds = empty_fds[0..],

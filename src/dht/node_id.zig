@@ -1,4 +1,6 @@
 const std = @import("std");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
 const Random = @import("../runtime/random.zig").Random;
 
 /// 160-bit node identifier used in the Kademlia DHT (BEP 5).
@@ -7,7 +9,7 @@ pub const NodeId = [20]u8;
 /// Compact node info: ID + network address + liveness state.
 pub const NodeInfo = struct {
     id: NodeId,
-    address: @import("net_compat").Address,
+    address: net.Address,
     last_seen: i64 = 0, // unix timestamp
     ever_responded: bool = false, // "good" node qualifier
     failed_queries: u8 = 0, // consecutive failures
@@ -103,7 +105,7 @@ pub fn randomIdInBucket(random: *Random, own_id: NodeId, bucket_index: u8) NodeI
 /// Format: 20-byte node ID + 4-byte IPv4 address + 2-byte port (big-endian).
 /// Only call this for IPv4 nodes; use encodeCompactNode6 for IPv6.
 pub fn encodeCompactNode(node: NodeInfo) [26]u8 {
-    std.debug.assert(node.address.any.family == @import("posix_compat").AF.INET);
+    std.debug.assert(node.address.any.family == posix.AF.INET);
     var buf: [26]u8 = undefined;
     @memcpy(buf[0..20], &node.id);
     const addr_bytes: [4]u8 = @bitCast(node.address.in.sa.addr);
@@ -120,7 +122,7 @@ pub fn decodeCompactNode(data: *const [26]u8) NodeInfo {
     const port = std.mem.readInt(u16, data[24..26], .big);
     return .{
         .id = id,
-        .address = @import("net_compat").Address.initIp4(addr_bytes, port),
+        .address = net.Address.initIp4(addr_bytes, port),
     };
 }
 
@@ -142,7 +144,7 @@ pub fn decodeCompactNode6(data: *const [38]u8) NodeInfo {
     const port = std.mem.readInt(u16, data[36..38], .big);
     return .{
         .id = id,
-        .address = @import("net_compat").Address.initIp6(addr_bytes, port, 0, 0),
+        .address = net.Address.initIp6(addr_bytes, port, 0, 0),
     };
 }
 
@@ -243,7 +245,7 @@ test "compact node encode/decode roundtrip" {
     const id = generateRandom(&rng);
     const node = NodeInfo{
         .id = id,
-        .address = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 100 }, 6881),
+        .address = net.Address.initIp4(.{ 192, 168, 1, 100 }, 6881),
     };
     const encoded = encodeCompactNode(node);
     const decoded = decodeCompactNode(&encoded);
@@ -259,7 +261,7 @@ test "compact nodes batch encode/decode" {
     for (&nodes, 0..) |*n, i| {
         n.* = .{
             .id = generateRandom(&rng),
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, @intCast(6881 + i)),
+            .address = net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, @intCast(6881 + i)),
         };
     }
     const encoded = try encodeCompactNodes(allocator, &nodes);

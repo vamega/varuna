@@ -1,5 +1,7 @@
 const std = @import("std");
 const sqlite = @import("sqlite3.zig");
+const sync = @import("sync_compat");
+const time = @import("time_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 
 /// Persistent resume state. The daemon uses `ResumeDb`, which is
@@ -107,7 +109,7 @@ pub const ResumeWriter = struct {
     db: ResumeDb,
     info_hash: [20]u8,
     pending: std.ArrayList(u32),
-    mutex: @import("sync_compat").Mutex = .{},
+    mutex: sync.Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator, db_path: [*:0]const u8, info_hash: [20]u8) !ResumeWriter {
         return .{
@@ -718,8 +720,8 @@ test "resume db save and load banned ips" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 
     // Add bans
-    try db.saveBannedIp("192.168.1.1", 0, "bad peer", @import("time_compat").timestamp());
-    try db.saveBannedIp("10.0.0.5", 1, null, @import("time_compat").timestamp());
+    try db.saveBannedIp("192.168.1.1", 0, "bad peer", time.timestamp());
+    try db.saveBannedIp("10.0.0.5", 1, null, time.timestamp());
 
     const loaded = try db.loadBannedIps(allocator);
     defer {
@@ -768,8 +770,8 @@ test "resume db clear banned by source" {
     var db = ResumeDb.open(":memory:") catch return error.SkipZigTest;
     defer db.close();
 
-    try db.saveBannedIp("1.1.1.1", 0, null, @import("time_compat").timestamp());
-    try db.saveBannedIp("2.2.2.2", 1, null, @import("time_compat").timestamp());
+    try db.saveBannedIp("1.1.1.1", 0, null, time.timestamp());
+    try db.saveBannedIp("2.2.2.2", 1, null, time.timestamp());
     try db.saveBannedRange("10.0.0.0", "10.255.255.255", 1);
 
     // Clear ipfilter source (1)

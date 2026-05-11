@@ -10,6 +10,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const fs = @import("fs_compat");
+const sync = @import("sync_compat");
 const linux = std.os.linux;
 const ifc = @import("../io/io_interface.zig");
 
@@ -100,7 +102,7 @@ pub const DeleteJob = struct {
     state_atomic: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.created)),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    error_mutex: @import("sync_compat").Mutex = .{},
+    error_mutex: sync.Mutex = .{},
     error_message: ?[]u8 = null,
 
     runner: Runner = .none,
@@ -122,7 +124,7 @@ pub const DeleteJob = struct {
         root: []const u8,
         files: []const File,
     ) !*DeleteJob {
-        if (!@import("fs_compat").path.isAbsolute(root)) return error.RootPathNotAbsolute;
+        if (!fs.path.isAbsolute(root)) return error.RootPathNotAbsolute;
 
         const self = try allocator.create(DeleteJob);
         errdefer allocator.destroy(self);
@@ -543,8 +545,8 @@ pub const DeleteJob = struct {
 };
 
 fn validateRelativePath(relative_path: []const u8) !void {
-    if (relative_path.len == 0 or @import("fs_compat").path.isAbsolute(relative_path)) return error.InvalidDeletePath;
-    var parts = std.mem.splitScalar(u8, relative_path, @import("fs_compat").path.sep);
+    if (relative_path.len == 0 or fs.path.isAbsolute(relative_path)) return error.InvalidDeletePath;
+    var parts = std.mem.splitScalar(u8, relative_path, fs.path.sep);
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
             return error.InvalidDeletePath;
@@ -553,7 +555,7 @@ fn validateRelativePath(relative_path: []const u8) !void {
 }
 
 fn firstComponentIfDirectoryPath(relative_path: []const u8) ?[]const u8 {
-    const idx = std.mem.indexOfScalar(u8, relative_path, @import("fs_compat").path.sep) orelse return null;
+    const idx = std.mem.indexOfScalar(u8, relative_path, fs.path.sep) orelse return null;
     if (idx == 0) return null;
     return relative_path[0..idx];
 }
@@ -575,7 +577,7 @@ fn freeOwnedPathList(allocator: std.mem.Allocator, paths: *std.ArrayList(OwnedPa
 }
 
 fn joinPathZ(allocator: std.mem.Allocator, root: []const u8, relative_path: []const u8) ![:0]u8 {
-    const joined = try @import("fs_compat").path.join(allocator, &.{ root, relative_path });
+    const joined = try fs.path.join(allocator, &.{ root, relative_path });
     defer allocator.free(joined);
     return allocator.dupeZ(u8, joined);
 }

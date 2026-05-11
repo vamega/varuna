@@ -17,6 +17,8 @@
 
 const std = @import("std");
 
+const fs = @import("fs_compat");
+const net = @import("net_compat");
 /// Maximum number of name-servers we will accept from resolv.conf.
 /// glibc itself caps at 3 (`MAXNS` in resolv.h). We allow a few more
 /// for hosts with multi-tunnel + per-link DNS configs without
@@ -26,16 +28,16 @@ pub const max_nameservers: usize = 8;
 /// Default fallback servers used if resolv.conf is missing or has no
 /// `nameserver` lines. `127.0.0.53` is systemd-resolved's stub
 /// listener; `8.8.8.8` is the universal "always works" fallback.
-pub const fallback_servers = [_]@import("net_compat").Address{
-    @import("net_compat").Address.initIp4(.{ 127, 0, 0, 53 }, 53),
-    @import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53),
+pub const fallback_servers = [_]net.Address{
+    net.Address.initIp4(.{ 127, 0, 0, 53 }, 53),
+    net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
 };
 
 pub const ResolvConf = struct {
-    servers: [max_nameservers]@import("net_compat").Address = undefined,
+    servers: [max_nameservers]net.Address = undefined,
     servers_len: u8 = 0,
 
-    pub fn slice(self: *const ResolvConf) []const @import("net_compat").Address {
+    pub fn slice(self: *const ResolvConf) []const net.Address {
         return self.servers[0..self.servers_len];
     }
 
@@ -80,7 +82,7 @@ pub fn parse(content: []const u8) ResolvConf {
             break :blk arg;
         };
 
-        const addr = @import("net_compat").Address.parseIp(arg_stripped, 53) catch continue;
+        const addr = net.Address.parseIp(arg_stripped, 53) catch continue;
 
         if (rc.servers_len >= max_nameservers) break;
         rc.servers[rc.servers_len] = addr;
@@ -92,13 +94,13 @@ pub fn parse(content: []const u8) ResolvConf {
 /// Best-effort load with fallback. Returns the parsed config if at
 /// least one nameserver was found, else the fallback array.
 ///
-/// **This helper uses `@import("fs_compat")` and is intended for use during
+/// **This helper uses `fs` and is intended for use during
 /// resolver init only** — once running, the resolver should re-read
 /// resolv.conf via the IO contract (see `resolver.zig`). The init-
 /// time path is treated like other one-time setup operations
-/// (matches how `PieceStore.init` opens files via `@import("fs_compat")`).
+/// (matches how `PieceStore.init` opens files via `fs`).
 pub fn loadFromFile(path: []const u8) ResolvConf {
-    var file = @import("fs_compat").openFileAbsolute(path, .{}) catch return defaultFromFallback();
+    var file = fs.openFileAbsolute(path, .{}) catch return defaultFromFallback();
     defer file.close();
 
     var buf: [4096]u8 = undefined;

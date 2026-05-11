@@ -1,6 +1,7 @@
 const std = @import("std");
 const varuna = @import("varuna");
 
+const fs = @import("fs_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .{};
     defer _ = gpa.deinit();
@@ -11,7 +12,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const args = try allocArgs(args_arena.allocator(), init);
 
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout_writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
+    var stdout_writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     try varuna.app.run(allocator, args, stdout);

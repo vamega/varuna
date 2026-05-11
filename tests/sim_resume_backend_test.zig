@@ -15,11 +15,12 @@
 //!     `read_failure_probability`, `silent_drop_probability` — verifies
 //!     each fires deterministically under a fixed seed and surfaces
 //!     the right error/no-op behavior.
-//!   - Multi-thread safety: `@import("sync_compat").Mutex` discipline matches
+//!   - Multi-thread safety: `sync.Mutex` discipline matches
 //!     `SQLITE_OPEN_FULLMUTEX` — workers, RPC handlers, queue manager
 //!     all share one backend instance without UB.
 
 const std = @import("std");
+const sync = @import("sync_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
 

@@ -1,6 +1,9 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const fs = @import("fs_compat");
+const thread = @import("thread_compat");
+const time = @import("time_compat");
 const Bitfield = varuna.bitfield.Bitfield;
 const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
 
@@ -35,7 +38,7 @@ const ResourceSnapshot = struct {
 
 /// Count open file descriptors for the current process.
 fn countOpenFds() usize {
-    var dir = @import("fs_compat").openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
 
     var count: usize = 0;
@@ -183,7 +186,7 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     const start_fd_count = countOpenFds();
-    const start_time = @import("time_compat").milliTimestamp();
+    const start_time = time.milliTimestamp();
     const duration_ms: i64 = @intCast(soak_duration_secs * 1000);
 
     var snapshots = std.ArrayList(ResourceSnapshot).empty;
@@ -198,7 +201,7 @@ pub fn main() !void {
     var iteration: usize = 0;
     var max_latency_us: i64 = 0;
 
-    while (@import("time_compat").milliTimestamp() - start_time < duration_ms) {
+    while (time.milliTimestamp() - start_time < duration_ms) {
         const tick_start = std.time.microTimestamp();
 
         // Run soak iteration
@@ -220,7 +223,7 @@ pub fn main() !void {
         if (iteration % 100 == 0) {
             const fd_count = countOpenFds();
             try snapshots.append(allocator, .{
-                .timestamp_ms = @import("time_compat").milliTimestamp() - start_time,
+                .timestamp_ms = time.milliTimestamp() - start_time,
                 .allocator_bytes_used = gpa.total_requested_bytes,
                 .fd_count = fd_count,
                 .tick_latency_us = latency,
@@ -230,11 +233,11 @@ pub fn main() !void {
         iteration += 1;
 
         // Brief yield to keep this from being a pure CPU burn
-        @import("thread_compat").sleep(tick_interval_ms * std.time.ns_per_ms);
+        thread.sleep(tick_interval_ms * std.time.ns_per_ms);
     }
 
     const end_fd_count = countOpenFds();
-    const elapsed_ms = @import("time_compat").milliTimestamp() - start_time;
+    const elapsed_ms = time.milliTimestamp() - start_time;
 
     // ── Report ──────────────────────────────────────────────
     std.debug.print("\n=== Soak Test Results ===\n", .{});

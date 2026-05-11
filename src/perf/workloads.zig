@@ -1,5 +1,10 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const sync = @import("sync_compat");
+const thread_compat = @import("thread_compat");
+const time = @import("time_compat");
 const linux = std.os.linux;
 const varuna = @import("varuna");
 const CountingAllocator = @import("counting_allocator.zig").CountingAllocator;
@@ -120,7 +125,7 @@ pub fn run(
 fn makeResult(
     scenario: []const u8,
     iterations: usize,
-    timer: *@import("time_compat").Timer,
+    timer: *time.Timer,
     checksum: u64,
     alloc_counter: *CountingAllocator,
 ) Result {
@@ -155,7 +160,7 @@ fn runPeerScan(
         peer.peer_interested = (idx & 1) == 0;
         peer.am_choking = (idx & 3) == 0;
         peer.send_pending = (idx & 7) == 0;
-        peer.last_activity = @import("time_compat").timestamp() - @as(i64, @intCast(idx % 90));
+        peer.last_activity = time.timestamp() - @as(i64, @intCast(idx % 90));
         peer.bytes_downloaded_from = idx *% 4096;
         peer.bytes_uploaded_to = idx *% 2048;
         peer.current_dl_speed = idx *% 13;
@@ -163,7 +168,7 @@ fn runPeerScan(
         try active_slots.append(allocator, @intCast(idx));
     }
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
     var interested_slots: [varuna.io.event_loop.max_peers]u16 = undefined;
 
@@ -173,7 +178,7 @@ fn runPeerScan(
             const peer = &peers[slot];
             if (peer.state == .free or peer.state == .disconnecting) continue;
             if (peer.mode == .inbound) continue;
-            if (peer.last_activity != 0 and (@import("time_compat").timestamp() - peer.last_activity) > 60) {
+            if (peer.last_activity != 0 and (time.timestamp() - peer.last_activity) > 60) {
                 timeout_count += 1;
             }
         }
@@ -239,7 +244,7 @@ fn runRequestBatch(
     }
 
     const request_size = 17;
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -261,7 +266,7 @@ fn runRequestBatch(
 }
 
 const PeerConnectWork = struct {
-    address: @import("net_compat").Address,
+    address: net.Address,
     connects: usize,
     remaining_workers: *std.atomic.Value(usize),
     checksum: u64 = 0,
@@ -280,7 +285,7 @@ fn runPeerAcceptBurst(
     const listen_fd = try createLoopbackListener();
     try event_loop.ensureAccepting(listen_fd);
     const port = try getListenPort(listen_fd);
-    const address = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const address = try net.Address.parseIp4("127.0.0.1", port);
 
     const worker_count = @max(@min(config.clients, 32), 1);
     const workers = try allocator.alloc(PeerConnectWork, worker_count);
@@ -302,7 +307,7 @@ fn runPeerAcceptBurst(
     }
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
 
     for (threads, workers) |*thread, *worker| {
         thread.* = try std.Thread.spawn(.{}, peerConnectWorker, .{worker});
@@ -377,7 +382,7 @@ fn runSeedBatch(
     defer allocator.free(piece_data);
     for (piece_data, 0..) |*byte, idx| byte.* = @truncate(idx *% 17 +% 11);
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -428,7 +433,7 @@ fn runPieceBufferCycle(
     };
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -482,7 +487,7 @@ fn runSeedPlaintextBurst(
     event_loop.markActivePeer(0);
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -532,7 +537,7 @@ fn runSeedSendCopyBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -590,7 +595,7 @@ fn runSeedSendmsgBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -678,7 +683,7 @@ fn runSeedSpliceBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -735,7 +740,7 @@ fn runHttpResponse(
         .extra_headers = "X-Benchmark: 1\r\n",
     };
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -763,7 +768,7 @@ fn runExtensionDecode(
     const payload = try varuna.net.extensions.encodeExtensionHandshakeFull(allocator, 6881, false, 262_144, true);
     defer allocator.free(payload);
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -792,7 +797,7 @@ fn runUtMetadataDecode(
     @memcpy(payload[0..header.len], header);
     @memcpy(payload[header.len..], piece_data);
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -812,7 +817,7 @@ const ApiBurstMode = enum {
 };
 
 const ApiClientWork = struct {
-    address: @import("net_compat").Address,
+    address: net.Address,
     requests: usize,
     body: []const u8,
     mode: ApiBurstMode,
@@ -843,7 +848,7 @@ fn runApiBurst(
     }.handle);
 
     const port = try getListenPort(server.listen_fd);
-    const address = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const address = try net.Address.parseIp4("127.0.0.1", port);
     const client_threads = @max(@min(config.clients, 32), 1);
     const upload_body_len = if (mode == .upload) blk: {
         if (config.body_bytes != 0) break :blk config.body_bytes;
@@ -885,10 +890,10 @@ fn runApiBurst(
         server_thread.join();
     }
 
-    @import("thread_compat").sleep(10 * std.time.ns_per_ms);
+    thread_compat.sleep(10 * std.time.ns_per_ms);
     alloc_counter.stats = .{};
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     for (threads, workers) |*thread, *worker| {
         thread.* = try std.Thread.spawn(.{}, apiClientWorker, .{worker});
     }
@@ -909,7 +914,7 @@ fn runApiBurst(
 }
 
 const ApiSequentialWork = struct {
-    address: @import("net_compat").Address,
+    address: net.Address,
     requests: usize,
     checksum: u64 = 0,
 };
@@ -937,7 +942,7 @@ fn runApiSequentialGet(
     }.handle);
 
     const port = try getListenPort(server.listen_fd);
-    const address = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const address = try net.Address.parseIp4("127.0.0.1", port);
     const client_threads = @max(@min(config.clients, 32), 1);
 
     const workers = try allocator.alloc(ApiSequentialWork, client_threads);
@@ -966,10 +971,10 @@ fn runApiSequentialGet(
         server_thread.join();
     }
 
-    @import("thread_compat").sleep(10 * std.time.ns_per_ms);
+    thread_compat.sleep(10 * std.time.ns_per_ms);
     alloc_counter.stats = .{};
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     for (threads, workers) |*thread, *worker| {
         thread.* = try std.Thread.spawn(.{}, apiSequentialClientWorker, .{worker});
     }
@@ -1077,7 +1082,7 @@ fn writeAll(fd: posix.fd_t, data: []const u8) !void {
     }
 }
 
-fn connectLoopback(address: @import("net_compat").Address) !posix.fd_t {
+fn connectLoopback(address: net.Address) !posix.fd_t {
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     errdefer posix.close(fd);
     try posix.connect(fd, &address.any, address.getOsSockLen());
@@ -1139,12 +1144,12 @@ fn runTrackerHttpReusePotential(
         server_thread.join();
     }
 
-    @import("thread_compat").sleep(10 * std.time.ns_per_ms);
+    thread_compat.sleep(10 * std.time.ns_per_ms);
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
-    const address = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const address = try net.Address.parseIp4("127.0.0.1", port);
     const fd = try connectLoopback(address);
     defer posix.close(fd);
 
@@ -1179,8 +1184,8 @@ fn makeTrackerAnnounceRequest(allocator: std.mem.Allocator, port: u16) !tracker_
 const TrackerExecutorBenchState = struct {
     allocator: std.mem.Allocator,
     request: tracker_announce.Request,
-    mutex: @import("sync_compat").Mutex = .{},
-    cond: @import("sync_compat").Condition = .{},
+    mutex: sync.Mutex = .{},
+    cond: sync.Condition = .{},
     completed: usize = 0,
     failures: usize = 0,
     checksum: u64 = 0,
@@ -1208,7 +1213,7 @@ fn runTrackerAnnounceExecutor(
     const executor = try TrackerExecutor.create(allocator, &perf_io, .{});
     defer executor.destroy();
 
-    @import("thread_compat").sleep(10 * std.time.ns_per_ms);
+    thread_compat.sleep(10 * std.time.ns_per_ms);
 
     var state = TrackerExecutorBenchState{
         .allocator = allocator,
@@ -1221,7 +1226,7 @@ fn runTrackerAnnounceExecutor(
     const parsed = try http_parse.parseUrl(url);
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
 
     for (0..iterations) |_| {
         var job = TrackerExecutor.Job{
@@ -1270,7 +1275,7 @@ fn trackerExecutorBenchCallback(context: *anyopaque, result: TrackerExecutor.Req
 }
 
 fn createLoopbackListener() !posix.fd_t {
-    const address = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    const address = try net.Address.parseIp4("127.0.0.1", 0);
     const fd = try posix.socket(
         posix.AF.INET,
         posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
@@ -1312,7 +1317,7 @@ fn createStreamSocketPair() ![2]posix.fd_t {
 }
 
 fn createLoopbackTcpPair() !struct { sender_fd: posix.fd_t, receiver_fd: posix.fd_t, listen_fd: posix.fd_t } {
-    const address = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    const address = try net.Address.parseIp4("127.0.0.1", 0);
     const listen_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     errdefer posix.close(listen_fd);
 
@@ -1322,7 +1327,7 @@ fn createLoopbackTcpPair() !struct { sender_fd: posix.fd_t, receiver_fd: posix.f
     try posix.listen(listen_fd, 16);
 
     const port = try getListenPort(listen_fd);
-    const remote = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const remote = try net.Address.parseIp4("127.0.0.1", port);
 
     const receiver_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     errdefer posix.close(receiver_fd);
@@ -1345,15 +1350,15 @@ fn createLoopbackTcpPair() !struct { sender_fd: posix.fd_t, receiver_fd: posix.f
 }
 
 fn createTempSeedFile(bytes: []const u8) !struct {
-    dir: @import("fs_compat").Dir,
-    file: @import("fs_compat").File,
+    dir: fs.Dir,
+    file: fs.File,
     name: []u8,
 } {
-    var tmp_dir = try @import("fs_compat").openDirAbsolute("/tmp", .{});
+    var tmp_dir = try fs.openDirAbsolute("/tmp", .{});
     errdefer tmp_dir.close();
 
     const name = try std.fmt.allocPrint(std.heap.page_allocator, "varuna-seed-perf-{}-{}.bin", .{
-        @import("time_compat").nanoTimestamp(),
+        time.nanoTimestamp(),
         bytes.len,
     });
     errdefer std.heap.page_allocator.free(name);
@@ -1376,10 +1381,10 @@ fn getListenPort(fd: posix.fd_t) !u16 {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(fd, &addr, &addr_len);
-    return (@import("net_compat").Address{ .any = addr }).getPort();
+    return (net.Address{ .any = addr }).getPort();
 }
 
-fn wakeApiServer(address: @import("net_compat").Address) !void {
+fn wakeApiServer(address: net.Address) !void {
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(fd);
     posix.connect(fd, &address.any, address.getOsSockLen()) catch {};
@@ -1391,7 +1396,7 @@ fn drainPeerSendCompletions(event_loop: *EventLoop, slot: u16) !void {
     }
 }
 
-fn createLoopbackUdpReceiver() !struct { fd: posix.fd_t, address: @import("net_compat").Address } {
+fn createLoopbackUdpReceiver() !struct { fd: posix.fd_t, address: net.Address } {
     const fd = try posix.socket(
         posix.AF.INET,
         posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
@@ -1399,7 +1404,7 @@ fn createLoopbackUdpReceiver() !struct { fd: posix.fd_t, address: @import("net_c
     );
     errdefer posix.close(fd);
 
-    const address = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+    const address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
     try posix.bind(fd, &address.any, address.getOsSockLen());
 
     var raw_addr: posix.sockaddr = undefined;
@@ -1474,7 +1479,7 @@ fn readOneHttpRequest(fd: posix.fd_t, buffer: []u8) !usize {
 }
 
 fn wakeTrackerServer(port: u16) !void {
-    const address = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const address = try net.Address.parseIp4("127.0.0.1", port);
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(fd);
     posix.connect(fd, &address.any, address.getOsSockLen()) catch {};
@@ -1503,7 +1508,7 @@ fn runMseResponderPrep(
     const target_hash = source_hashes[hash_count / 2];
     const target_req2 = mse_mod.hashReq2ForInfoHash(target_hash);
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -1522,7 +1527,7 @@ fn runSessionLoad(
     const torrent_bytes = try makeTorrentBytes(allocator, 0);
     defer allocator.free(torrent_bytes);
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -1593,7 +1598,7 @@ fn runSyncDelta(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |idx| {
@@ -1631,7 +1636,7 @@ fn runSyncStatsLive(
     const torrent_count = @max(config.torrents, 1);
     const active_stride = @max(config.scale, 1);
     const peer_count = @max(config.peers, 1);
-    const empty_fds = [_]@import("posix_compat").fd_t{};
+    const empty_fds = [_]posix.fd_t{};
     const active_torrent_budget = @max(torrent_count / active_stride, 1);
 
     try manager.category_store.create("bench", "/tmp/bench");
@@ -1701,7 +1706,7 @@ fn runSyncStatsLive(
     defer allocator.free(warm_stats);
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |idx| {
@@ -1737,7 +1742,7 @@ fn runTickSparseTorrents(
     var el = try EventLoop.initBare(allocator, 0);
     defer el.deinit();
 
-    const empty_fds = [_]@import("posix_compat").fd_t{};
+    const empty_fds = [_]posix.fd_t{};
     const torrent_count = @max(config.torrents, 1);
     const active_stride = @max(config.scale, 1);
     const peer_count = @max(config.peers, 1);
@@ -1808,7 +1813,7 @@ fn runTickSparseTorrents(
     }
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -1851,7 +1856,7 @@ fn runPeerChurn(
     }
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -1897,7 +1902,7 @@ fn runUtpOutboundBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {

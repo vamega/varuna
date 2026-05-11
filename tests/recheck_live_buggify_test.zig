@@ -58,6 +58,7 @@
 //! the assertion site, vacuous-pass guards on the summary statistics.
 
 const std = @import("std");
+const fs = @import("fs_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
 
@@ -174,7 +175,7 @@ fn runOneSeed(seed: u64, opts: RunOpts) !SeedOutcome {
     // ── 2. Load Session + EventLoopOf(SimIO) ─────────────────
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 

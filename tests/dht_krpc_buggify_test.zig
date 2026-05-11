@@ -34,6 +34,9 @@
 //! dominates).
 
 const std = @import("std");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const time = @import("time_compat");
 const testing = std.testing;
 
 const varuna = @import("varuna");
@@ -286,7 +289,7 @@ test "BUGGIFY: decodeCompactNode is panic-free over fuzz seeds" {
             // Ports are u16 — implicitly any value valid. Address
             // family is INET. Just assert no panic and the ID round-
             // trips.
-            try testing.expectEqual(@as(c_int, @import("posix_compat").AF.INET), @as(c_int, node.address.any.family));
+            try testing.expectEqual(@as(c_int, posix.AF.INET), @as(c_int, node.address.any.family));
             try testing.expectEqualSlices(u8, buf[0..20], &node.id);
         }
     }
@@ -319,7 +322,7 @@ test "BUGGIFY: RoutingTable invariants under random insertions" {
                     const port = prng.random().int(u16);
                     _ = table.addNode(.{
                         .id = id,
-                        .address = @import("net_compat").Address.initIp4(ip, port),
+                        .address = net.Address.initIp4(ip, port),
                         .ever_responded = (prng.random().uintLessThan(u8, 2) == 0),
                     }, now);
                 },
@@ -372,7 +375,7 @@ test "BUGGIFY: RoutingTable findClosest with zero-length out buffer is safe" {
     own[0] = 1;
     _ = table.addNode(.{
         .id = own,
-        .address = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 6881),
+        .address = net.Address.initIp4(.{ 1, 2, 3, 4 }, 6881),
     }, 100);
 
     var out: [0]NodeInfo = undefined;
@@ -1035,7 +1038,7 @@ test "BUGGIFY: compact peer-list parsing rejects adversarial length prefix" {
                     // adversarial code path end-to-end.
                     var engine = varuna.dht.DhtEngine.init(testing.allocator, &test_rng, testNodeId());
                     defer engine.deinit();
-                    engine.handleIncoming(inp, @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
+                    engine.handleIncoming(inp, net.Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
                     // Drain anything we queued so deinit is clean.
                     const out = engine.drainSendQueue();
                     if (out.len > 0) testing.allocator.free(out);
@@ -1072,7 +1075,7 @@ test "txn-id mismatch: unsolicited response causes no state mutation" {
     const before_count = engine.nodeCount();
     const before_send_q = engine.send_queue.items.len;
 
-    engine.handleIncoming(buf[0..len], @import("net_compat").Address.initIp4(.{ 9, 9, 9, 9 }, 6881));
+    engine.handleIncoming(buf[0..len], net.Address.initIp4(.{ 9, 9, 9, 9 }, 6881));
 
     // No pending query matched: routing table unchanged, send queue
     // unchanged. (Routing-table addNode happens for QUERIES, not for
@@ -1093,15 +1096,15 @@ test "txn-id length != 2 is harmless" {
 
     // Hand-craft a response with a 1-byte txn id.
     const inp1 = "d1:rd2:id20:bbbbbbbbbbbbbbbbbbbbe1:t1:Z1:y1:re";
-    engine.handleIncoming(inp1, @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
+    engine.handleIncoming(inp1, net.Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
 
     // 0-byte txn id.
     const inp0 = "d1:rd2:id20:bbbbbbbbbbbbbbbbbbbbe1:t0:1:y1:re";
-    engine.handleIncoming(inp0, @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
+    engine.handleIncoming(inp0, net.Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
 
     // 5-byte txn id.
     const inp5 = "d1:rd2:id20:bbbbbbbbbbbbbbbbbbbbe1:t5:abcde1:y1:re";
-    engine.handleIncoming(inp5, @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
+    engine.handleIncoming(inp5, net.Address.initIp4(.{ 1, 2, 3, 4 }, 6881));
 
     // Drain anything that might've slipped into queues so deinit is clean.
     const out = engine.drainSendQueue();
@@ -1170,7 +1173,7 @@ test "R2: respondFindNode emits both nodes and nodes6 for mixed routing table" {
     for (0..3) |i| {
         _ = engine.table.addNode(.{
             .id = testNodeId(),
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
         }, now);
     }
     // Add 3 v6 nodes
@@ -1179,7 +1182,7 @@ test "R2: respondFindNode emits both nodes and nodes6 for mixed routing table" {
         addr6[15] = @intCast(i + 1);
         _ = engine.table.addNode(.{
             .id = testNodeId(),
-            .address = @import("net_compat").Address.initIp6(addr6, 6881, 0, 0),
+            .address = net.Address.initIp6(addr6, 6881, 0, 0),
         }, now);
     }
 
@@ -1193,7 +1196,7 @@ test "R2: respondFindNode emits both nodes and nodes6 for mixed routing table" {
     @memset(&sender_id, 0xAB);
     const target = testNodeId();
     const len = try krpc.encodeFindNodeQuery(&query_buf, 0xBEEF, sender_id, target);
-    const sender = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 99 }, 6881);
+    const sender = net.Address.initIp4(.{ 10, 0, 0, 99 }, 6881);
     engine.handleIncoming(query_buf[0..len], sender);
 
     const out = peekLastSend(&engine) orelse return error.TestUnexpectedResult;
@@ -1228,14 +1231,14 @@ test "R2: respondGetPeers emits both nodes and nodes6 when no peers known" {
     for (0..2) |i| {
         _ = engine.table.addNode(.{
             .id = testNodeId(),
-            .address = @import("net_compat").Address.initIp4(.{ 192, 168, 1, @intCast(i + 1) }, 51413),
+            .address = net.Address.initIp4(.{ 192, 168, 1, @intCast(i + 1) }, 51413),
         }, now);
         var addr6: [16]u8 = @as([16]u8, @splat(0));
         addr6[14] = 0xfe;
         addr6[15] = @intCast(i + 1);
         _ = engine.table.addNode(.{
             .id = testNodeId(),
-            .address = @import("net_compat").Address.initIp6(addr6, 51413, 0, 0),
+            .address = net.Address.initIp6(addr6, 51413, 0, 0),
         }, now);
     }
 
@@ -1245,7 +1248,7 @@ test "R2: respondGetPeers emits both nodes and nodes6 when no peers known" {
     var sender_id: NodeId = undefined;
     @memset(&sender_id, 0x44);
     const len = try krpc.encodeGetPeersQuery(&query_buf, 0xCAFE, sender_id, info_hash);
-    const sender = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 50 }, 6881);
+    const sender = net.Address.initIp4(.{ 10, 0, 0, 50 }, 6881);
     engine.handleIncoming(query_buf[0..len], sender);
 
     const out = peekLastSend(&engine) orelse return error.TestUnexpectedResult;
@@ -1283,7 +1286,7 @@ test "R2: respondGetPeers emits both nodes and nodes6 when no peers known" {
 /// response. The token is what the announcer must echo back.
 fn primeTokenFor(
     engine: *dht.DhtEngine,
-    sender: @import("net_compat").Address,
+    sender: net.Address,
     info_hash: [20]u8,
 ) ![]const u8 {
     var qbuf: [512]u8 = undefined;
@@ -1306,7 +1309,7 @@ test "R3: announce_peer with valid token stores peer; get_peers returns it in va
 
     var info_hash: [20]u8 = undefined;
     @memset(&info_hash, 0x77);
-    const announcer = @import("net_compat").Address.initIp4(.{ 100, 64, 1, 5 }, 9000);
+    const announcer = net.Address.initIp4(.{ 100, 64, 1, 5 }, 9000);
 
     // Prime: get a token by sending get_peers first.
     const tok_slice = try primeTokenFor(&engine, announcer, info_hash);
@@ -1344,7 +1347,7 @@ test "R3: announce_peer with valid token stores peer; get_peers returns it in va
 
     // Now ask get_peers from a *different* sender; the response should
     // include the announced peer in `values`.
-    const querier = @import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 1234);
+    const querier = net.Address.initIp4(.{ 8, 8, 8, 8 }, 1234);
     var qbuf: [512]u8 = undefined;
     @memset(&sid, 0xBB);
     const qlen = try krpc.encodeGetPeersQuery(&qbuf, 0x0003, sid, info_hash);
@@ -1394,7 +1397,7 @@ test "R3: announce_peer with invalid token does not store" {
         &fake_tok,
         false,
     );
-    const announcer = @import("net_compat").Address.initIp4(.{ 5, 5, 5, 5 }, 6881);
+    const announcer = net.Address.initIp4(.{ 5, 5, 5, 5 }, 6881);
     engine.handleIncoming(ap_buf[0..ap_len], announcer);
 
     // No peer stored.
@@ -1409,13 +1412,13 @@ test "R3: IPv6 announce token is bound to the full address, not just /32" {
     var info_hash: [20]u8 = undefined;
     @memset(&info_hash, 0x6A);
 
-    const first = @import("net_compat").Address.initIp6(.{
+    const first = net.Address.initIp6(.{
         0x20, 0x01, 0x0d, 0xb8,
         0x00, 0x01, 0x00, 0x02,
         0x00, 0x03, 0x00, 0x04,
         0x00, 0x05, 0x00, 0x06,
     }, 6000, 0, 0);
-    const same_prefix_different_host = @import("net_compat").Address.initIp6(.{
+    const same_prefix_different_host = net.Address.initIp6(.{
         0x20, 0x01, 0x0d, 0xb8,
         0xaa, 0xbb, 0xcc, 0xdd,
         0xee, 0xff, 0x10, 0x20,
@@ -1454,7 +1457,7 @@ test "R3: announce_peer implied_port=1 uses UDP source port" {
 
     var info_hash: [20]u8 = undefined;
     @memset(&info_hash, 0x88);
-    const announcer = @import("net_compat").Address.initIp4(.{ 7, 7, 7, 7 }, 4567);
+    const announcer = net.Address.initIp4(.{ 7, 7, 7, 7 }, 4567);
 
     const tok_slice = try primeTokenFor(&engine, announcer, info_hash);
     var tok_buf: [32]u8 = undefined;
@@ -1487,7 +1490,7 @@ test "R3: announce_peer implied_port=1 uses UDP source port" {
     var qbuf: [512]u8 = undefined;
     @memset(&sid, 0x77);
     const qlen = try krpc.encodeGetPeersQuery(&qbuf, 0x0021, sid, info_hash);
-    const querier = @import("net_compat").Address.initIp4(.{ 1, 1, 1, 1 }, 80);
+    const querier = net.Address.initIp4(.{ 1, 1, 1, 1 }, 80);
     engine.handleIncoming(qbuf[0..qlen], querier);
 
     const out2 = peekLastSend(&engine) orelse return error.TestUnexpectedResult;
@@ -1513,7 +1516,7 @@ test "R3: peer_store sweep removes expired entries" {
     // Inject an entry directly through the public API: the announce
     // path requires a token round-trip; for a sweep test we exercise
     // the underlying store via two announces and then advance time.
-    const announcer = @import("net_compat").Address.initIp4(.{ 2, 2, 2, 2 }, 6881);
+    const announcer = net.Address.initIp4(.{ 2, 2, 2, 2 }, 6881);
     const tok_slice = try primeTokenFor(&engine, announcer, info_hash);
     var tok_buf: [32]u8 = undefined;
     @memcpy(tok_buf[0..tok_slice.len], tok_slice);
@@ -1529,7 +1532,7 @@ test "R3: peer_store sweep removes expired entries" {
     try testing.expectEqual(@as(usize, 1), engine.peer_store.peerCount(info_hash));
 
     // Advance the engine clock past the BEP 5 30-min TTL and sweep.
-    const future = @import("time_compat").timestamp() + 60 * 60;
+    const future = time.timestamp() + 60 * 60;
     engine.peer_store.sweep(testing.allocator, future);
     try testing.expectEqual(@as(usize, 0), engine.peer_store.peerCount(info_hash));
     // The empty hash entry should have been reaped from the map too.
@@ -1551,7 +1554,7 @@ test "R3: peer_store FIFO eviction at per-hash capacity" {
 
     // Fill to capacity with unique addresses.
     for (0..cap) |i| {
-        const addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 0 }, @intCast(10000 + i));
+        const addr = net.Address.initIp4(.{ 10, 0, 0, 0 }, @intCast(10000 + i));
         store.announce(testing.allocator, info_hash, addr, now);
     }
     try testing.expectEqual(cap, store.peerCount(info_hash));
@@ -1559,7 +1562,7 @@ test "R3: peer_store FIFO eviction at per-hash capacity" {
     // One more new address: the oldest must be evicted (FIFO), so total
     // count stays at cap. Use a distinct port range to make the new
     // entry obviously distinguishable.
-    const newcomer = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 0 }, 60000);
+    const newcomer = net.Address.initIp4(.{ 10, 0, 0, 0 }, 60000);
     store.announce(testing.allocator, info_hash, newcomer, now);
     try testing.expectEqual(cap, store.peerCount(info_hash));
 
@@ -1590,7 +1593,7 @@ test "R3: re-announce by same peer refreshes expiry, does not duplicate" {
     var info_hash: [20]u8 = undefined;
     @memset(&info_hash, 0x44);
 
-    const addr = @import("net_compat").Address.initIp4(.{ 11, 22, 33, 44 }, 2020);
+    const addr = net.Address.initIp4(.{ 11, 22, 33, 44 }, 2020);
     const now: i64 = 100;
     store.announce(testing.allocator, info_hash, addr, now);
     store.announce(testing.allocator, info_hash, addr, now + 60);

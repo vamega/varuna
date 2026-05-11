@@ -60,6 +60,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const time = @import("time_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -123,7 +126,7 @@ inline fn kqueueState(c: *Completion) *KqueueState {
     return c.backendStateAs(KqueueState);
 }
 
-fn fileKindToDirentType(kind: @import("fs_compat").File.Kind) u8 {
+fn fileKindToDirentType(kind: fs.File.Kind) u8 {
     return switch (kind) {
         .block_device => linux.DT.BLK,
         .character_device => linux.DT.CHR,
@@ -875,7 +878,7 @@ pub const KqueueMmapIO = struct {
                 self.pushCompleted(c, .{ .accept = err });
                 return;
             };
-            const accepted_addr = @import("net_compat").Address{ .any = @as(*posix.sockaddr, @ptrCast(@alignCast(&addr))).* };
+            const accepted_addr = net.Address{ .any = @as(*posix.sockaddr, @ptrCast(@alignCast(&addr))).* };
             self.pushCompleted(c, .{ .accept = .{ .fd = fd, .addr = accepted_addr } });
             if (op.multishot) try self.parkOnFilter(c, op.fd, std.c.EVFILT.READ);
         } else |err| switch (err) {
@@ -1210,7 +1213,7 @@ pub const KqueueMmapIO = struct {
 /// be circular. SimIO has its own logical clock; this code only runs on
 /// real macOS/BSD kqueue.
 inline fn monotonicNs() u64 {
-    return @intCast(@import("time_compat").nanoTimestamp());
+    return @intCast(time.nanoTimestamp());
 }
 
 fn makeKevent(ident: usize, filter: i16, udata: usize) posix.Kevent {
@@ -1294,10 +1297,10 @@ fn setNonblockCloexec(fd: posix.fd_t) !void {
 }
 
 fn opFilterIsRead(op: ifc.PollOp) bool {
-    return (op.events & @import("posix_compat").POLL.IN) != 0;
+    return (op.events & posix.POLL.IN) != 0;
 }
 fn opFilterIsWrite(op: ifc.PollOp) bool {
-    return (op.events & @import("posix_compat").POLL.OUT) != 0;
+    return (op.events & posix.POLL.OUT) != 0;
 }
 
 // ── Tests (mock-based; comptime-skip platform-specific ones) ─

@@ -1,6 +1,7 @@
 const std = @import("std");
 const varuna = @import("varuna");
 
+const posix = @import("posix_compat");
 const EventLoop = varuna.io.event_loop.EventLoop;
 const Peer = varuna.io.event_loop.Peer;
 const processMessage = varuna.io.protocol.processMessage;
@@ -38,7 +39,7 @@ test "INTERESTED auto-unchokes an outbound-mode peer (regression: large-20m-64k)
     var el = try EventLoop.initBare(testing.allocator, 0);
     defer el.deinit();
 
-    const empty_fds = [_]@import("posix_compat").fd_t{};
+    const empty_fds = [_]posix.fd_t{};
     _ = try el.addTorrentContext(.{
         .shared_fds = empty_fds[0..],
         .info_hash = @as([20]u8, @splat(0)),

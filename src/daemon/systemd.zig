@@ -1,16 +1,18 @@
 const std = @import("std");
 
+const net = @import("net_compat");
+const posix = @import("posix_compat");
 /// Send a notification message to systemd via the $NOTIFY_SOCKET protocol.
 /// This is best-effort: if the socket is not set or sending fails, the
 /// function returns silently. Uses standard POSIX socket API (one-time
 /// setup, not hot path -- no io_uring needed).
 pub fn notify(msg: []const u8) void {
-    const raw_path = @import("posix_compat").getenv("NOTIFY_SOCKET") orelse return;
+    const raw_path = posix.getenv("NOTIFY_SOCKET") orelse return;
     if (raw_path.len == 0) return;
 
     // Build the socket address. Abstract sockets use a leading '@' in the
     // env var, which maps to a leading NUL byte in sun_path.
-    var addr: @import("posix_compat").sockaddr.un = .{ .family = @import("posix_compat").AF.UNIX, .path = undefined };
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
     @memset(&addr.path, 0);
 
     if (raw_path[0] == '@') {
@@ -23,17 +25,17 @@ pub fn notify(msg: []const u8) void {
         @memcpy(addr.path[0..raw_path.len], raw_path);
     }
 
-    const fd = @import("posix_compat").socket(
-        @import("posix_compat").AF.UNIX,
-        @import("posix_compat").SOCK.DGRAM | @import("posix_compat").SOCK.CLOEXEC,
+    const fd = posix.socket(
+        posix.AF.UNIX,
+        posix.SOCK.DGRAM | posix.SOCK.CLOEXEC,
         0,
     ) catch return;
-    defer @import("posix_compat").close(fd);
+    defer posix.close(fd);
 
-    const addr_len: @import("posix_compat").socklen_t = @intCast(@offsetOf(@import("posix_compat").sockaddr.un, "path") + raw_path.len);
-    @import("posix_compat").connect(fd, @ptrCast(&addr), addr_len) catch return;
+    const addr_len: posix.socklen_t = @intCast(@offsetOf(posix.sockaddr.un, "path") + raw_path.len);
+    posix.connect(fd, @ptrCast(&addr), addr_len) catch return;
 
-    _ = @import("posix_compat").write(fd, msg) catch return;
+    _ = posix.write(fd, msg) catch return;
 }
 
 /// Notify systemd that the daemon is ready to serve.
@@ -49,7 +51,7 @@ pub fn notifyStopping() void {
 // ── Socket activation (sd_listen_fds protocol) ──────────
 
 /// The starting file descriptor for socket activation (SD_LISTEN_FDS_START).
-pub const listen_fds_start: @import("posix_compat").fd_t = 3;
+pub const listen_fds_start: posix.fd_t = 3;
 
 /// Check for systemd socket activation. Returns a slice of inherited file
 /// descriptors if $LISTEN_FDS and $LISTEN_PID indicate that systemd passed
@@ -58,12 +60,12 @@ pub const listen_fds_start: @import("posix_compat").fd_t = 3;
 /// Per sd_listen_fds(3): the fds start at 3 and LISTEN_PID must match getpid().
 /// We also unset the environment variables so child processes don't inherit them,
 /// and set FD_CLOEXEC on each inherited fd (matching sd_listen_fds behaviour).
-pub fn listenFds() ?[]const @import("posix_compat").fd_t {
-    const pid_str = @import("posix_compat").getenv("LISTEN_PID") orelse return null;
-    const fds_str = @import("posix_compat").getenv("LISTEN_FDS") orelse return null;
+pub fn listenFds() ?[]const posix.fd_t {
+    const pid_str = posix.getenv("LISTEN_PID") orelse return null;
+    const fds_str = posix.getenv("LISTEN_FDS") orelse return null;
 
     // LISTEN_PID must match our PID
-    const expected_pid = std.fmt.parseInt(@import("posix_compat").pid_t, pid_str, 10) catch return null;
+    const expected_pid = std.fmt.parseInt(posix.pid_t, pid_str, 10) catch return null;
     const our_pid = std.os.linux.getpid();
     if (expected_pid != our_pid) return null;
 
@@ -73,37 +75,37 @@ pub fn listenFds() ?[]const @import("posix_compat").fd_t {
 
     // Set FD_CLOEXEC on each inherited fd (systemd clears it before exec)
     for (0..count) |i| {
-        const fd: @import("posix_compat").fd_t = @intCast(listen_fds_start + @as(@import("posix_compat").fd_t, @intCast(i)));
-        const flags = @import("posix_compat").fcntl(fd, @import("posix_compat").F.GETFD, 0) catch continue;
-        _ = @import("posix_compat").fcntl(fd, @import("posix_compat").F.SETFD, flags | @import("posix_compat").FD_CLOEXEC) catch {};
+        const fd: posix.fd_t = @intCast(listen_fds_start + @as(posix.fd_t, @intCast(i)));
+        const flags = posix.fcntl(fd, posix.F.GETFD, 0) catch continue;
+        _ = posix.fcntl(fd, posix.F.SETFD, flags | posix.FD_CLOEXEC) catch {};
     }
 
     // Store fds in a static buffer so the caller gets a stable slice
     for (0..count) |i| {
-        listen_fds_buf[i] = @intCast(listen_fds_start + @as(@import("posix_compat").fd_t, @intCast(i)));
+        listen_fds_buf[i] = @intCast(listen_fds_start + @as(posix.fd_t, @intCast(i)));
     }
 
     return listen_fds_buf[0..count];
 }
 
 const max_listen_fds = 16;
-var listen_fds_buf: [max_listen_fds]@import("posix_compat").fd_t = undefined;
+var listen_fds_buf: [max_listen_fds]posix.fd_t = undefined;
 
 /// Check if a specific fd from socket activation is a TCP listen socket
 /// on the given port. Useful when systemd passes multiple sockets and the
 /// daemon needs to identify which one is the API server vs peer listener.
-pub fn isListenSocketOnPort(fd: @import("posix_compat").fd_t, expected_port: u16) bool {
-    // Zig 0.15.2's `@import("posix_compat").getsockname` treats EBADF as `unreachable`
+pub fn isListenSocketOnPort(fd: posix.fd_t, expected_port: u16) bool {
+    // Zig 0.15.2's `posix.getsockname` treats EBADF as `unreachable`
     // (a race / programmer-error contract). Defend against negative
     // sentinel fds so callers that already lost track of which slot a
     // listen socket was passed in don't trip the panic.
     if (fd < 0) return false;
 
-    var addr: @import("posix_compat").sockaddr = undefined;
-    var addr_len: @import("posix_compat").socklen_t = @sizeOf(@import("posix_compat").sockaddr);
-    @import("posix_compat").getsockname(fd, &addr, &addr_len) catch return false;
+    var addr: posix.sockaddr = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
+    posix.getsockname(fd, &addr, &addr_len) catch return false;
 
-    const address = @import("net_compat").Address{ .any = addr };
+    const address = net.Address{ .any = addr };
     return address.getPort() == expected_port;
 }
 

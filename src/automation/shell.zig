@@ -10,6 +10,10 @@
 
 const std = @import("std");
 
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const thread = @import("thread_compat");
+const time = @import("time_compat");
 const Shell = @This();
 
 allocator: std.mem.Allocator,
@@ -36,7 +40,7 @@ pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
-    const root = try @import("fs_compat").cwd().realpathAlloc(arena.allocator(), ".");
+    const root = try fs.cwd().realpathAlloc(arena.allocator(), ".");
     var env = try process_init.environ.createMap(allocator);
     errdefer env.deinit();
 
@@ -59,7 +63,7 @@ pub fn fmt(self: *Shell, comptime format: []const u8, args: anytype) ![]const u8
 }
 
 pub fn path(self: *Shell, parts: []const []const u8) ![]const u8 {
-    return try @import("fs_compat").path.join(self.arena.allocator(), parts);
+    return try fs.path.join(self.arena.allocator(), parts);
 }
 
 pub fn envOpt(self: *Shell, name: []const u8) ?[]const u8 {
@@ -76,35 +80,35 @@ pub fn envString(self: *Shell, name: []const u8, default: []const u8) []const u8
 }
 
 pub fn makePath(_: *Shell, path_name: []const u8) !void {
-    try @import("fs_compat").cwd().makePath(path_name);
+    try fs.cwd().makePath(path_name);
 }
 
 pub fn removeTree(_: *Shell, path_name: []const u8) void {
-    @import("fs_compat").cwd().deleteTree(path_name) catch {};
+    fs.cwd().deleteTree(path_name) catch {};
 }
 
 pub fn createTempDir(self: *Shell, prefix: []const u8) ![]const u8 {
-    const now = @import("time_compat").nanoTimestamp();
+    const now = time.nanoTimestamp();
     const path_name = try self.fmt("/tmp/{s}-{d}", .{ prefix, now });
-    try @import("fs_compat").cwd().makePath(path_name);
+    try fs.cwd().makePath(path_name);
     return path_name;
 }
 
 pub fn writeFile(_: *Shell, path_name: []const u8, bytes: []const u8) !void {
-    var file = try @import("fs_compat").cwd().createFile(path_name, .{ .truncate = true });
+    var file = try fs.cwd().createFile(path_name, .{ .truncate = true });
     defer file.close();
     try file.writeAll(bytes);
 }
 
 pub fn appendFile(_: *Shell, path_name: []const u8, bytes: []const u8) !void {
-    var file = try @import("fs_compat").cwd().openFile(path_name, .{ .mode = .write_only });
+    var file = try fs.cwd().openFile(path_name, .{ .mode = .write_only });
     defer file.close();
     try file.seekFromEnd(0);
     try file.writeAll(bytes);
 }
 
 pub fn fileExists(_: *Shell, path_name: []const u8) bool {
-    @import("fs_compat").cwd().access(path_name, .{}) catch return false;
+    fs.cwd().access(path_name, .{}) catch return false;
     return true;
 }
 
@@ -156,8 +160,8 @@ pub fn spawnLogged(
     const stdout_path = try self.arena.allocator().dupe(u8, stdout_log_path);
     const stderr_path = try self.arena.allocator().dupe(u8, stderr_log_path);
 
-    const stdout_file: @import("fs_compat").File = .{ .handle = child.stdout.?.handle };
-    const stderr_file: @import("fs_compat").File = .{ .handle = child.stderr.?.handle };
+    const stdout_file: fs.File = .{ .handle = child.stdout.?.handle };
+    const stderr_file: fs.File = .{ .handle = child.stderr.?.handle };
     child.stdout = null;
     child.stderr = null;
 
@@ -176,20 +180,20 @@ pub fn spawnLogged(
 }
 
 pub fn waitForTcp(self: *Shell, host: []const u8, port: u16, timeout_ms: u64) !void {
-    const deadline = @import("time_compat").milliTimestamp() + @as(i64, @intCast(timeout_ms));
-    while (@import("time_compat").milliTimestamp() < deadline) {
-        if (@import("net_compat").tcpConnectToHost(self.allocator, host, port)) |stream| {
+    const deadline = time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
+    while (time.milliTimestamp() < deadline) {
+        if (net.tcpConnectToHost(self.allocator, host, port)) |stream| {
             stream.close();
             return;
         } else |_| {
-            @import("thread_compat").sleep(50 * std.time.ns_per_ms);
+            thread.sleep(50 * std.time.ns_per_ms);
         }
     }
     return error.Timeout;
 }
 
 pub fn nowSeconds() f64 {
-    return @as(f64, @floatFromInt(@import("time_compat").nanoTimestamp())) / @as(f64, @floatFromInt(std.time.ns_per_s));
+    return @as(f64, @floatFromInt(time.nanoTimestamp())) / @as(f64, @floatFromInt(std.time.ns_per_s));
 }
 
 pub const ManagedProcess = struct {
@@ -227,11 +231,11 @@ fn processIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-fn drainToFile(input_file: @import("fs_compat").File, output_path: []const u8) void {
+fn drainToFile(input_file: fs.File, output_path: []const u8) void {
     var input = input_file;
     defer input.close();
 
-    var output = @import("fs_compat").cwd().createFile(output_path, .{ .truncate = true }) catch return;
+    var output = fs.cwd().createFile(output_path, .{ .truncate = true }) catch return;
     defer output.close();
 
     var buf: [8192]u8 = undefined;

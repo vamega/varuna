@@ -40,6 +40,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
 const linux = std.os.linux;
 
 // ── Backend state size ────────────────────────────────────
@@ -315,7 +316,7 @@ pub const SocketOp = struct {
 
 pub const ConnectOp = struct {
     fd: posix.fd_t,
-    addr: @import("net_compat").Address,
+    addr: net.Address,
     /// Optional deadline. If set, the backend chains a `link_timeout` so the
     /// connect completes with `error.ConnectionTimedOut` if the deadline
     /// passes first. SimIO models the same behaviour by checking the
@@ -345,8 +346,8 @@ pub const AcceptAddressBuffer = struct {
         self.len = @sizeOf(posix.sockaddr.storage);
     }
 
-    pub fn address(self: *const AcceptAddressBuffer) @import("net_compat").Address {
-        return @import("net_compat").Address.initPosix(@ptrCast(@alignCast(&self.storage)));
+    pub fn address(self: *const AcceptAddressBuffer) net.Address {
+        return net.Address.initPosix(@ptrCast(@alignCast(&self.storage)));
     }
 };
 
@@ -357,7 +358,7 @@ pub const BindOp = struct {
     /// the caller must keep the address value alive at least until the
     /// callback fires (a stack copy in the Op struct is fine — it lives
     /// inside `Completion.op`).
-    addr: @import("net_compat").Address,
+    addr: net.Address,
 };
 
 pub const ListenOp = struct {
@@ -403,7 +404,7 @@ pub const CancelOp = struct {
 
 pub const Accepted = struct {
     fd: posix.fd_t,
-    addr: @import("net_compat").Address,
+    addr: net.Address,
 };
 
 pub const Result = union(enum) {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const varuna = @import("varuna");
+const fs = @import("fs_compat");
 const event_loop_mod = varuna.io.event_loop;
 const EventLoop = event_loop_mod.EventLoop;
 const Bitfield = varuna.bitfield.Bitfield;
@@ -66,9 +67,9 @@ test "startRecheck allows multiple concurrent rechecks" {
     defer allocator.free(torrent_bytes_b);
 
     // Create temp dirs and files for both torrents
-    var tmp_a = @import("fs_compat").tmpDir(.{});
+    var tmp_a = fs.tmpDir(.{});
     defer tmp_a.cleanup();
-    var tmp_b = @import("fs_compat").tmpDir(.{});
+    var tmp_b = fs.tmpDir(.{});
     defer tmp_b.cleanup();
 
     // Write piece data files
@@ -167,7 +168,7 @@ test "fast resume with complete pieces skips recheck entirely" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "r.bi");
     defer allocator.free(torrent_bytes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("r.bi", .{});
@@ -229,7 +230,7 @@ test "explicit recheck after fast resume works" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "e.bi");
     defer allocator.free(torrent_bytes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("e.bi", .{});
@@ -286,7 +287,7 @@ test "AsyncRecheckOf(SimIO): cancel drains delayed read before freeing recheck" 
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "cancel.bin");
     defer allocator.free(torrent_bytes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const save_path = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(save_path);
@@ -346,7 +347,7 @@ test "daemon restart with resume data skips recheck (fast resume)" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "fr.b");
     defer allocator.free(torrent_bytes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("fr.b", .{});
@@ -444,7 +445,7 @@ test "live force-recheck rebuilds PieceTracker bitfield in place" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "lv.b");
     defer allocator.free(torrent_bytes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("lv.b", .{});
@@ -651,7 +652,7 @@ fn runSingleFileV2SimRecheck(
     known_complete: ?*const Bitfield,
     seed: u64,
 ) !V2RecheckResult {
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(data_root);
@@ -700,7 +701,7 @@ fn runTwoFileV2SimRecheck(
     second_file_bytes: []const u8,
     seed: u64,
 ) !V2MultiFileRecheckResult {
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(data_root);
@@ -768,7 +769,7 @@ test "AsyncRecheckOf(SimIO): all pieces verify against registered file content" 
     // ── 2. Load the torrent as a Session ─────────────────────
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 
@@ -901,7 +902,7 @@ test "AsyncRecheckOf(SimIO): corrupt piece is reported incomplete" {
 
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 
@@ -998,7 +999,7 @@ test "AsyncRecheckOf(SimIO): all-known-complete fast path skips disk reads" {
 
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 
@@ -1173,7 +1174,7 @@ test "pure-v2 multi-piece plan exposes deferred Merkle marker without sentinel h
         v2_piece_len,
     );
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(data_root);

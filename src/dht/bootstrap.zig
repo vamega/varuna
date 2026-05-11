@@ -1,5 +1,7 @@
 const std = @import("std");
 const node_id = @import("node_id.zig");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
 const NodeId = node_id.NodeId;
 const NodeInfo = node_id.NodeInfo;
 
@@ -20,23 +22,23 @@ pub const BootstrapEntry = struct {
 /// DNS resolution is blocking, so this should be called before the
 /// event loop starts or on a background thread.
 /// Collects both IPv4 and IPv6 addresses (BEP 32 dual-stack DHT).
-pub fn resolveBootstrapNodes(allocator: std.mem.Allocator) ![]@import("net_compat").Address {
-    var addrs = std.ArrayList(@import("net_compat").Address).empty;
+pub fn resolveBootstrapNodes(allocator: std.mem.Allocator) ![]net.Address {
+    var addrs = std.ArrayList(net.Address).empty;
     errdefer addrs.deinit(allocator);
 
     for (bootstrap_nodes) |entry| {
         // Resolve hostname via DNS (blocking).
-        const list = @import("net_compat").getAddressList(allocator, entry.host, entry.port) catch continue;
+        const list = net.getAddressList(allocator, entry.host, entry.port) catch continue;
         defer list.deinit();
 
         // Collect the first IPv4 address and first IPv6 address found.
         var got_ipv4 = false;
         var got_ipv6 = false;
         for (list.addrs) |addr| {
-            if (addr.any.family == @import("posix_compat").AF.INET and !got_ipv4) {
+            if (addr.any.family == posix.AF.INET and !got_ipv4) {
                 addrs.append(allocator, addr) catch continue;
                 got_ipv4 = true;
-            } else if (addr.any.family == @import("posix_compat").AF.INET6 and !got_ipv6) {
+            } else if (addr.any.family == posix.AF.INET6 and !got_ipv6) {
                 addrs.append(allocator, addr) catch continue;
                 got_ipv6 = true;
             }
@@ -49,7 +51,7 @@ pub fn resolveBootstrapNodes(allocator: std.mem.Allocator) ![]@import("net_compa
 
 /// Convert resolved addresses into NodeInfo structs with random IDs.
 /// Bootstrap nodes have unknown IDs until they respond to our ping.
-pub fn toNodeInfos(allocator: std.mem.Allocator, addrs: []const @import("net_compat").Address) ![]NodeInfo {
+pub fn toNodeInfos(allocator: std.mem.Allocator, addrs: []const net.Address) ![]NodeInfo {
     const infos = try allocator.alloc(NodeInfo, addrs.len);
     for (addrs, 0..) |addr, i| {
         // Use zero ID -- we don't know their ID yet.

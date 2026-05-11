@@ -35,6 +35,7 @@
 
 const std = @import("std");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
 const log = std.log.scoped(.dns_custom);
 
 const message = @import("message.zig");
@@ -51,7 +52,7 @@ pub const QueryParams = struct {
     /// resolv.conf-derived list of nameservers, port = 53. The
     /// query iterates through them on per-server timeout / SERVFAIL.
     /// Must be non-empty; must outlive the query.
-    servers: []const @import("net_compat").Address,
+    servers: []const net.Address,
     /// Per-server attempt timeout (ns). Default 1500 ms.
     per_server_timeout_ns: u64 = 1_500 * std.time.ns_per_ms,
     /// Total query budget across all servers (ns). Default 5000 ms.
@@ -668,8 +669,8 @@ test "QueryParams encodes a query packet" {
     const params = QueryParams{
         .host = "example.com",
         .qtype = .a,
-        .servers = &[_]@import("net_compat").Address{
-            @import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53),
+        .servers = &[_]net.Address{
+            net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
         },
         .txid = 0x4242,
     };

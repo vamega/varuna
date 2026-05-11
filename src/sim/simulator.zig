@@ -33,6 +33,7 @@
 //! honest and corrupt blocks).
 
 const std = @import("std");
+const fs = @import("fs_compat");
 const assert = std.debug.assert;
 
 const sim_io_mod = @import("../io/sim_io.zig");
@@ -54,7 +55,7 @@ pub const BuggifyConfig = struct {
     /// Optional log sink: when set, each injection writes a line of the
     /// form `"fault injected: <op>\n"` so failing seeds are diagnosable.
     /// Pass `null` (default) for silent injection.
-    log: ?@import("fs_compat").File = null,
+    log: ?fs.File = null,
 };
 
 pub const Config = struct {

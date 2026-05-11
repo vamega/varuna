@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fs = @import("fs_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
 
@@ -48,7 +49,7 @@ test "KqueuePosixIO bridge: fsync round-trips through BlockingOpPool (kqueue pla
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("kqueue_fsync", .{ .read = true, .truncate = true });
     defer file.close();
@@ -88,7 +89,7 @@ test "KqueuePosixIO bridge: write-then-read round-trip (kqueue platforms only)" 
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("kqueue_rw", .{ .read = true, .truncate = true });
     defer file.close();

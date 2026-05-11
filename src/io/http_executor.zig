@@ -1,5 +1,8 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
+const sync = @import("sync_compat");
+const time = @import("time_compat");
 const linux = std.os.linux;
 const ring_mod = @import("ring.zig");
 const dns_mod = @import("dns.zig");
@@ -52,7 +55,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         dns_poll_completion: io_interface.Completion = .{},
 
         // Thread-safe job queue (producer: any thread, consumer: ring thread).
-        queue_mutex: @import("sync_compat").Mutex = .{},
+        queue_mutex: sync.Mutex = .{},
         pending_jobs: std.ArrayList(Job),
 
         // Request slots (ring-thread only, no synchronization needed).
@@ -195,7 +198,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             bind_device: ?[]const u8 = null,
             /// Custom-DNS-only resolver override used by deterministic tests.
             /// Production callers leave this null to read `/etc/resolv.conf`.
-            dns_servers: ?[]const @import("net_compat").Address = null,
+            dns_servers: ?[]const net.Address = null,
             /// Custom-DNS-only deterministic transaction-id override for tests.
             dns_test_txid_override: ?u16 = null,
         };
@@ -212,7 +215,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             fd: posix.fd_t = -1,
             job: Job = undefined,
             parsed: http.ParsedUrl = undefined,
-            address: @import("net_compat").Address = undefined,
+            address: net.Address = undefined,
             dns_job: ?*DnsJob = null,
             dns_ctx: ?*CustomDnsContext = null,
             generation: u32 = 0,
@@ -572,7 +575,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             // Copy job into slot FIRST so slices reference stable memory.
             slot.job = job;
-            slot.deadline = @import("time_compat").timestamp() + request_timeout_s;
+            slot.deadline = time.timestamp() + request_timeout_s;
 
             const host = slot.job.hostSlice();
             const current = self.host_active.get(host) orelse 0;
@@ -591,7 +594,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             self.incrementHostActive(host);
 
             // Check connection pool first.
-            const now = @import("time_compat").timestamp();
+            const now = time.timestamp();
             if (self.pool.get(self.io, host, slot.parsed.port, slot.parsed.is_https, now)) |pooled| {
                 slot.fd = pooled.fd;
                 slot.pooled = true;
@@ -1369,7 +1372,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                     slot.parsed.is_https,
                     slot.fd,
                     tls_stream,
-                    @import("time_compat").timestamp(),
+                    time.timestamp(),
                 );
                 slot.fd = -1; // Prevent close in completeSlot.
             }
@@ -1380,7 +1383,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         // ── Timeout checking ─────────────────────────────────────
 
         fn checkTimeouts(self: *Self) void {
-            const now = @import("time_compat").timestamp();
+            const now = time.timestamp();
             for (self.slots, 0..) |*slot, i| {
                 if (slot.state == .free) continue;
                 if (now >= slot.deadline) {
@@ -1509,7 +1512,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.deferred_jobs.deinit(allocator);
             }
 
-            const cached_addr = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 80);
+            const cached_addr = net.Address.initIp4(.{ 127, 0, 0, 1 }, 80);
             self.dns_resolver.cacheResult(allocator, host, cached_addr);
             try std.testing.expectEqual(@as(u32, 1), self.dns_resolver.cache.count());
 

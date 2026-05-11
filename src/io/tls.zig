@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const fs = @import("fs_compat");
 const log = std.log.scoped(.tls);
 
 /// TLS client using BoringSSL memory BIOs.
@@ -187,8 +188,8 @@ const TlsStreamImpl = struct {
     }
 
     fn loadVerifyFile(ctx: *ssl_c.SSL_CTX, path: []const u8) bool {
-        if (path.len == 0 or path.len >= @import("fs_compat").max_path_bytes) return false;
-        var path_buf: [@import("fs_compat").max_path_bytes:0]u8 = undefined;
+        if (path.len == 0 or path.len >= fs.max_path_bytes) return false;
+        var path_buf: [fs.max_path_bytes:0]u8 = undefined;
         @memcpy(path_buf[0..path.len], path);
         path_buf[path.len] = 0;
         return ssl_c.SSL_CTX_load_verify_locations(ctx, path_buf[0..path.len :0].ptr, null) == 1;

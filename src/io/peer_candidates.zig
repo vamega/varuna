@@ -1,6 +1,7 @@
 const std = @import("std");
 const addr_mod = @import("../net/address.zig");
 
+const net = @import("net_compat");
 pub const max_candidates_per_torrent: usize = 3000;
 const retry_base_secs: i64 = 30;
 const retry_max_secs: i64 = 5 * 60;
@@ -13,7 +14,7 @@ pub const PeerCandidateSource = enum(u8) {
 };
 
 pub const PeerCandidate = struct {
-    address: @import("net_compat").Address,
+    address: net.Address,
     swarm_hash: [20]u8,
     source: PeerCandidateSource,
     first_seen: i64,
@@ -37,7 +38,7 @@ pub const PeerCandidateList = struct {
     pub fn add(
         self: *PeerCandidateList,
         allocator: std.mem.Allocator,
-        address: @import("net_compat").Address,
+        address: net.Address,
         swarm_hash: [20]u8,
         source: PeerCandidateSource,
         now: i64,
@@ -70,7 +71,7 @@ pub const PeerCandidateList = struct {
         entry.next_retry_at = now + retryDelaySecs(entry.attempts);
     }
 
-    pub fn find(self: *const PeerCandidateList, address: @import("net_compat").Address, swarm_hash: [20]u8) ?usize {
+    pub fn find(self: *const PeerCandidateList, address: net.Address, swarm_hash: [20]u8) ?usize {
         for (self.entries.items, 0..) |entry, idx| {
             if (!std.mem.eql(u8, entry.swarm_hash[0..], swarm_hash[0..])) continue;
             if (addr_mod.addressEql(&entry.address, &address)) return idx;

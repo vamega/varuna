@@ -1,4 +1,5 @@
 const std = @import("std");
+const sync = @import("sync_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 
 /// Thread-safe coordinator for piece assignment across multiple download workers.
@@ -13,8 +14,8 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 ///   the lowest-index eligible piece instead of the rarest, enabling streaming
 ///   playback while downloading.
 pub const PieceTracker = struct {
-    mutex: @import("sync_compat").Mutex = .{},
-    progress_cond: @import("sync_compat").Condition = .{},
+    mutex: sync.Mutex = .{},
+    progress_cond: sync.Condition = .{},
     complete: Bitfield,
     in_progress: Bitfield,
     /// Optional mask of pieces we actually want. null = want everything.

@@ -1,6 +1,7 @@
 const std = @import("std");
 const metainfo = @import("metainfo.zig");
 
+const fs = @import("fs_compat");
 pub const Layout = struct {
     piece_length: u32,
     piece_count: u32,
@@ -212,7 +213,7 @@ pub const Layout = struct {
 
         try path.appendSlice(allocator, root_name);
         for (file.path) |component| {
-            try path.append(allocator, @import("fs_compat").path.sep);
+            try path.append(allocator, fs.path.sep);
             try path.appendSlice(allocator, component);
         }
 

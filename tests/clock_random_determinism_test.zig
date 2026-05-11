@@ -4,7 +4,7 @@
 //! the clock and the RNG are sim-injected.
 //!
 //! These tests would have been impossible to write before this work:
-//! - `TokenBucket` previously read `@import("time_compat").nanoTimestamp()`
+//! - `TokenBucket` previously read `time.nanoTimestamp()`
 //!   internally, so two runs of the "consume across 200 ms" sequence
 //!   would credit different numbers of tokens depending on real-clock
 //!   drift between calls.
@@ -15,6 +15,7 @@
 //! and these tests assert the determinism invariant.
 
 const std = @import("std");
+const time = @import("time_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
 

@@ -1,10 +1,12 @@
 const std = @import("std");
 const varuna = @import("varuna");
 
+const fs = @import("fs_compat");
+const time = @import("time_compat");
 var stdout_buffer: [4096]u8 = undefined;
 
 fn getStdout() *std.Io.Writer {
-    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
+    var writer = fs.File.stdout().writer(&stdout_buffer);
     return &writer.interface;
 }
 
@@ -30,7 +32,7 @@ fn printResult(
 }
 
 fn benchKernelParser(stdout: *std.Io.Writer) !void {
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     const iterations: usize = 100_000;
 
     var checksum: u64 = 0;
@@ -62,7 +64,7 @@ fn benchBencodeParse(stdout: *std.Io.Writer) !void {
     const input = input_buf.items;
     const iterations: usize = 10_000;
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         const value = try varuna.torrent.bencode.parse(allocator, input);
@@ -81,7 +83,7 @@ fn benchSha1Generic(
     buffer: []const u8,
     iterations: usize,
 ) !void {
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         var digest: [20]u8 = undefined;
@@ -100,7 +102,7 @@ fn benchSha1DirectShaNi(
     iterations: usize,
 ) !void {
     const Sha1 = varuna.crypto.varuna_sha1;
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         // Use the direct SHA-NI round function — no detection, no switch
@@ -126,7 +128,7 @@ fn benchSha1Noop(
     iterations: usize,
 ) !void {
     // Measures memory bandwidth — read the buffer, return a fixed hash
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         // Touch every byte to measure read bandwidth
@@ -189,7 +191,7 @@ fn benchMetainfoParse(stdout: *std.Io.Writer) !void {
 
     const iterations: usize = 1_000;
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         const info = try varuna.torrent.metainfo.parse(allocator, input);
@@ -212,7 +214,7 @@ fn benchBitfieldOps(stdout: *std.Io.Writer) !void {
 
     const iterations: usize = 1_000;
 
-    var timer = try @import("time_compat").Timer.start();
+    var timer = try time.Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |iter| {
         // Simulate scanning for a claimable piece (rarest-first inner loop)
@@ -232,7 +234,7 @@ fn benchBitfieldOps(stdout: *std.Io.Writer) !void {
 }
 
 pub fn main() !void {
-    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
+    var writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
 
     try benchKernelParser(stdout);

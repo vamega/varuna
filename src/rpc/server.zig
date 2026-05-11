@@ -3,6 +3,8 @@ const posix = @import("posix_compat");
 const auth = @import("auth.zig");
 const io_interface = @import("../io/io_interface.zig");
 const backend = @import("../io/backend.zig");
+const net = @import("net_compat");
+const thread = @import("thread_compat");
 const RealIO = backend.RealIO;
 const scratch = @import("scratch.zig");
 
@@ -161,7 +163,7 @@ pub fn ApiServerOf(comptime IO: type) type {
 
         pub fn initWithDevice(allocator: std.mem.Allocator, io: *IO, bind_addr: []const u8, port: u16, bind_device: ?[]const u8) !Self {
             // Create and bind listen socket
-            const addr = try @import("net_compat").Address.parseIp4(bind_addr, port);
+            const addr = try net.Address.parseIp4(bind_addr, port);
             const fd = try socketForStartup(io, .{
                 .domain = addr.any.family,
                 .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
@@ -993,7 +995,7 @@ test "api server handles request via io_uring" {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(server.listen_fd, &addr, &addr_len);
-    const listen_addr = @import("net_compat").Address{ .any = addr };
+    const listen_addr = net.Address{ .any = addr };
     const port = listen_addr.getPort();
 
     server.setHandler(struct {
@@ -1008,11 +1010,11 @@ test "api server handles request via io_uring" {
     // Submit accept
     server.submitAccept() catch return;
 
-    // Connect a test client (using @import("net_compat") since this is the test side)
+    // Connect a test client (using net since this is the test side)
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(client_fd);
 
-    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try net.Address.parseIp4("127.0.0.1", port);
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     // Send HTTP request
@@ -1023,7 +1025,7 @@ test "api server handles request via io_uring" {
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {
         _ = server.poll() catch break;
-        @import("thread_compat").sleep(5 * std.time.ns_per_ms);
+        thread.sleep(5 * std.time.ns_per_ms);
     }
 
     // Read response
@@ -1044,7 +1046,7 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(server.listen_fd, &addr, &addr_len);
-    const listen_addr = @import("net_compat").Address{ .any = addr };
+    const listen_addr = net.Address{ .any = addr };
     const port = listen_addr.getPort();
 
     server.setHandler(struct {
@@ -1059,7 +1061,7 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(client_fd);
 
-    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try net.Address.parseIp4("127.0.0.1", port);
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     const request_bytes = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -1068,7 +1070,7 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
     var iterations: u32 = 0;
     while (iterations < 100) : (iterations += 1) {
         _ = server.poll() catch break;
-        @import("thread_compat").sleep(5 * std.time.ns_per_ms);
+        thread.sleep(5 * std.time.ns_per_ms);
     }
 
     var response_buf: [4096]u8 = undefined;
@@ -1080,7 +1082,7 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
     iterations = 0;
     while (iterations < 100) : (iterations += 1) {
         _ = server.poll() catch break;
-        @import("thread_compat").sleep(5 * std.time.ns_per_ms);
+        thread.sleep(5 * std.time.ns_per_ms);
     }
 
     const n2 = try posix.read(client_fd, &response_buf);

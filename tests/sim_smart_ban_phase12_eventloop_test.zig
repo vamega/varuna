@@ -64,6 +64,8 @@
 //! scope.
 
 const std = @import("std");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
 
@@ -98,8 +100,8 @@ const blocks_per_piece: u32 = piece_size / block_size; // 16
 
 const max_ticks: u32 = 4096;
 
-fn syntheticAddr(idx: u8) @import("net_compat").Address {
-    return @import("net_compat").Address.initIp4(.{ 10, 0, 2, idx + 1 }, 0);
+fn syntheticAddr(idx: u8) net.Address {
+    return net.Address.initIp4(.{ 10, 0, 2, idx + 1 }, 0);
 }
 
 const full_bitfield: [1]u8 = .{0b1000_0000};
@@ -166,9 +168,9 @@ fn runScenario(seed: u64, specs: [num_peers]PeerSpec) !ScenarioResult {
     // ── 2. Torrent metainfo + storage ──────────────────────────
     const torrent_bytes = try buildTorrentBytes(arena.allocator(), &piece_hash);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
-    const data_root = try @import("fs_compat").path.join(arena.allocator(), &.{
+    const data_root = try fs.path.join(arena.allocator(), &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
 

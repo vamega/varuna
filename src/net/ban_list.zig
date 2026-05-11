@@ -1,4 +1,8 @@
 const std = @import("std");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const sync = @import("sync_compat");
+const time = @import("time_compat");
 const log = std.log.scoped(.ban_list);
 
 /// Thread-safe ban list for peer IP filtering.
@@ -22,7 +26,7 @@ pub const BanList = struct {
     generation: u64,
 
     /// Protects all mutable state for thread safety.
-    mutex: @import("sync_compat").Mutex,
+    mutex: sync.Mutex,
 
     pub const BanSource = enum(u8) {
         manual = 0,
@@ -90,14 +94,14 @@ pub const BanList = struct {
 
     /// Check if an address is banned. Thread-safe.
     /// O(1) for individual IPs, O(log n) for CIDR ranges.
-    pub fn isBanned(self: *BanList, addr: @import("net_compat").Address) bool {
+    pub fn isBanned(self: *BanList, addr: net.Address) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.isBannedUnlocked(addr);
     }
 
     /// Check without locking (caller holds mutex).
-    fn isBannedUnlocked(self: *const BanList, addr: @import("net_compat").Address) bool {
+    fn isBannedUnlocked(self: *const BanList, addr: net.Address) bool {
         const key = addrToKey(addr);
 
         // O(1) individual check
@@ -115,7 +119,7 @@ pub const BanList = struct {
     }
 
     /// Add an individual IP ban. Returns true if newly added. Thread-safe.
-    pub fn banIp(self: *BanList, addr: @import("net_compat").Address, reason: ?[]const u8, source: BanSource) !bool {
+    pub fn banIp(self: *BanList, addr: net.Address, reason: ?[]const u8, source: BanSource) !bool {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -133,7 +137,7 @@ pub const BanList = struct {
         gop.value_ptr.* = .{
             .source = source,
             .reason = if (reason) |r| try self.allocator.dupe(u8, r) else null,
-            .created_at = @import("time_compat").timestamp(),
+            .created_at = time.timestamp(),
         };
         self.generation += 1;
         return true;
@@ -153,14 +157,14 @@ pub const BanList = struct {
         gop.value_ptr.* = .{
             .source = source,
             .reason = if (reason) |r| try self.allocator.dupe(u8, r) else null,
-            .created_at = created_at orelse @import("time_compat").timestamp(),
+            .created_at = created_at orelse time.timestamp(),
         };
         self.generation += 1;
         return true;
     }
 
     /// Remove an individual IP ban. Returns true if it was present. Thread-safe.
-    pub fn unbanIp(self: *BanList, addr: @import("net_compat").Address) bool {
+    pub fn unbanIp(self: *BanList, addr: net.Address) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -304,7 +308,7 @@ pub const BanList = struct {
                 .start_str = start_str,
                 .end_str = end_str,
                 .source = r.source,
-                .created_at = @import("time_compat").timestamp(),
+                .created_at = time.timestamp(),
             });
         }
         for (self.ipv6_ranges.items) |r| {
@@ -315,7 +319,7 @@ pub const BanList = struct {
                 .start_str = start_str,
                 .end_str = end_str,
                 .source = r.source,
-                .created_at = @import("time_compat").timestamp(),
+                .created_at = time.timestamp(),
             });
         }
         return result.toOwnedSlice(allocator);
@@ -392,17 +396,17 @@ pub const BanList = struct {
 
     // ── Address normalization helpers ──────────────────────────
 
-    /// Convert a @import("net_compat").Address to a normalized AddrKey.
+    /// Convert a net.Address to a normalized AddrKey.
     /// IPv4-mapped IPv6 (::ffff:x.x.x.x) is normalized to plain IPv4.
-    pub fn addrToKey(addr: @import("net_compat").Address) AddrKey {
+    pub fn addrToKey(addr: net.Address) AddrKey {
         var key: AddrKey = @as([17]u8, @splat(0));
         switch (addr.any.family) {
-            @import("posix_compat").AF.INET => {
+            posix.AF.INET => {
                 key[0] = 4;
                 const bytes = @as(*const [4]u8, @ptrCast(&addr.in.sa.addr));
                 @memcpy(key[1..5], bytes);
             },
-            @import("posix_compat").AF.INET6 => {
+            posix.AF.INET6 => {
                 const bytes = &addr.in6.sa.addr;
                 // Check for IPv4-mapped IPv6: ::ffff:x.x.x.x
                 if (isIpv4Mapped(bytes)) {
@@ -436,12 +440,12 @@ pub const BanList = struct {
         return std.mem.readInt(u128, key[1..17], .big);
     }
 
-    /// Parse an IP string (v4 or v6) to a @import("net_compat").Address (port 0).
-    pub fn parseIpStr(s: []const u8) ?@import("net_compat").Address {
+    /// Parse an IP string (v4 or v6) to a net.Address (port 0).
+    pub fn parseIpStr(s: []const u8) ?net.Address {
         // Try IPv4 first
-        if (@import("net_compat").Address.parseIp4(s, 0)) |addr| return addr else |_| {}
+        if (net.Address.parseIp4(s, 0)) |addr| return addr else |_| {}
         // Try IPv6
-        if (@import("net_compat").Address.parseIp6(s, 0)) |addr| return addr else |_| {}
+        if (net.Address.parseIp6(s, 0)) |addr| return addr else |_| {}
         return null;
     }
 
@@ -497,7 +501,7 @@ pub const BanList = struct {
         const prefix_len = std.fmt.parseInt(u8, prefix_str, 10) catch return null;
 
         // Try IPv4
-        if (@import("net_compat").Address.parseIp4(ip_str, 0)) |addr| {
+        if (net.Address.parseIp4(ip_str, 0)) |addr| {
             if (prefix_len > 32) return null;
             const ip = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(&addr.in.sa.addr)), .big);
             if (prefix_len == 0) {
@@ -510,7 +514,7 @@ pub const BanList = struct {
         } else |_| {}
 
         // Try IPv6
-        if (@import("net_compat").Address.parseIp6(ip_str, 0)) |addr| {
+        if (net.Address.parseIp6(ip_str, 0)) |addr| {
             if (prefix_len > 128) return null;
             const ip = std.mem.readInt(u128, &addr.in6.sa.addr, .big);
             if (prefix_len == 0) {
@@ -532,8 +536,8 @@ pub const BanList = struct {
         const end_str = std.mem.trim(u8, s[sep + 1 ..], " ");
 
         // Try IPv4
-        if (@import("net_compat").Address.parseIp4(start_str, 0)) |start_addr| {
-            if (@import("net_compat").Address.parseIp4(end_str, 0)) |end_addr| {
+        if (net.Address.parseIp4(start_str, 0)) |start_addr| {
+            if (net.Address.parseIp4(end_str, 0)) |end_addr| {
                 const start = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(&start_addr.in.sa.addr)), .big);
                 const end = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(&end_addr.in.sa.addr)), .big);
                 return .{ .v4 = .{ .start = start, .end = end } };
@@ -541,8 +545,8 @@ pub const BanList = struct {
         } else |_| {}
 
         // Try IPv6
-        if (@import("net_compat").Address.parseIp6(start_str, 0)) |start_addr| {
-            if (@import("net_compat").Address.parseIp6(end_str, 0)) |end_addr| {
+        if (net.Address.parseIp6(start_str, 0)) |start_addr| {
+            if (net.Address.parseIp6(end_str, 0)) |end_addr| {
                 const start = std.mem.readInt(u128, &start_addr.in6.sa.addr, .big);
                 const end = std.mem.readInt(u128, &end_addr.in6.sa.addr, .big);
                 return .{ .v6 = .{ .start = start, .end = end } };
@@ -599,7 +603,7 @@ pub const BanList = struct {
     }
 
     /// Parse an "ip:port" string, stripping the port. Handles IPv6 bracket notation.
-    pub fn parseIpPort(s: []const u8) ?@import("net_compat").Address {
+    pub fn parseIpPort(s: []const u8) ?net.Address {
         // IPv6 bracket notation: [::1]:6881
         if (s.len > 0 and s[0] == '[') {
             if (std.mem.indexOf(u8, s, "]:")) |bracket_end| {
@@ -631,7 +635,7 @@ test "bans and unbans individual IPv4" {
     var bl = BanList.init(std.testing.allocator);
     defer bl.deinit();
 
-    const addr = @import("net_compat").Address.parseIp4("192.168.1.1", 0) catch unreachable;
+    const addr = net.Address.parseIp4("192.168.1.1", 0) catch unreachable;
     const added = try bl.banIp(addr, "bad peer", .manual);
     try std.testing.expect(added);
     try std.testing.expect(bl.isBanned(addr));
@@ -654,7 +658,7 @@ test "bans and unbans individual IPv6" {
     var bl = BanList.init(std.testing.allocator);
     defer bl.deinit();
 
-    const addr = @import("net_compat").Address.parseIp6("2001:db8::1", 0) catch unreachable;
+    const addr = net.Address.parseIp6("2001:db8::1", 0) catch unreachable;
     const added = try bl.banIp(addr, null, .manual);
     try std.testing.expect(added);
     try std.testing.expect(bl.isBanned(addr));
@@ -669,11 +673,11 @@ test "normalizes IPv4-mapped IPv6" {
     defer bl.deinit();
 
     // Ban the IPv4 address
-    const ipv4_addr = @import("net_compat").Address.parseIp4("1.2.3.4", 0) catch unreachable;
+    const ipv4_addr = net.Address.parseIp4("1.2.3.4", 0) catch unreachable;
     _ = try bl.banIp(ipv4_addr, null, .manual);
 
     // Should be detected as banned when queried as IPv4-mapped IPv6
-    const ipv6_mapped = @import("net_compat").Address.parseIp6("::ffff:1.2.3.4", 0) catch unreachable;
+    const ipv6_mapped = net.Address.parseIp6("::ffff:1.2.3.4", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(ipv6_mapped));
 }
 
@@ -683,9 +687,9 @@ test "CIDR /8 range covers all addresses" {
 
     try bl.banCidr("10.0.0.0/8", .manual);
 
-    const addr1 = @import("net_compat").Address.parseIp4("10.0.0.1", 0) catch unreachable;
-    const addr2 = @import("net_compat").Address.parseIp4("10.255.255.255", 0) catch unreachable;
-    const addr3 = @import("net_compat").Address.parseIp4("11.0.0.1", 0) catch unreachable;
+    const addr1 = net.Address.parseIp4("10.0.0.1", 0) catch unreachable;
+    const addr2 = net.Address.parseIp4("10.255.255.255", 0) catch unreachable;
+    const addr3 = net.Address.parseIp4("11.0.0.1", 0) catch unreachable;
 
     try std.testing.expect(bl.isBanned(addr1));
     try std.testing.expect(bl.isBanned(addr2));
@@ -698,8 +702,8 @@ test "CIDR /32 is single IP" {
 
     try bl.banCidr("192.168.1.100/32", .manual);
 
-    const exact = @import("net_compat").Address.parseIp4("192.168.1.100", 0) catch unreachable;
-    const other = @import("net_compat").Address.parseIp4("192.168.1.101", 0) catch unreachable;
+    const exact = net.Address.parseIp4("192.168.1.100", 0) catch unreachable;
+    const other = net.Address.parseIp4("192.168.1.101", 0) catch unreachable;
 
     try std.testing.expect(bl.isBanned(exact));
     try std.testing.expect(!bl.isBanned(other));
@@ -711,8 +715,8 @@ test "CIDR /0 matches everything" {
 
     try bl.banCidr("0.0.0.0/0", .manual);
 
-    const addr1 = @import("net_compat").Address.parseIp4("1.1.1.1", 0) catch unreachable;
-    const addr2 = @import("net_compat").Address.parseIp4("255.255.255.255", 0) catch unreachable;
+    const addr1 = net.Address.parseIp4("1.1.1.1", 0) catch unreachable;
+    const addr2 = net.Address.parseIp4("255.255.255.255", 0) catch unreachable;
 
     try std.testing.expect(bl.isBanned(addr1));
     try std.testing.expect(bl.isBanned(addr2));
@@ -724,8 +728,8 @@ test "CIDR /24 range correctness" {
 
     try bl.banCidr("192.168.1.0/24", .manual);
 
-    const inside = @import("net_compat").Address.parseIp4("192.168.1.200", 0) catch unreachable;
-    const outside = @import("net_compat").Address.parseIp4("192.168.2.1", 0) catch unreachable;
+    const inside = net.Address.parseIp4("192.168.1.200", 0) catch unreachable;
+    const outside = net.Address.parseIp4("192.168.2.1", 0) catch unreachable;
 
     try std.testing.expect(bl.isBanned(inside));
     try std.testing.expect(!bl.isBanned(outside));
@@ -737,8 +741,8 @@ test "IPv6 CIDR range" {
 
     try bl.banCidr("2001:db8::/32", .manual);
 
-    const inside = @import("net_compat").Address.parseIp6("2001:db8::1", 0) catch unreachable;
-    const outside = @import("net_compat").Address.parseIp6("2001:db9::1", 0) catch unreachable;
+    const inside = net.Address.parseIp6("2001:db8::1", 0) catch unreachable;
+    const outside = net.Address.parseIp6("2001:db9::1", 0) catch unreachable;
 
     try std.testing.expect(bl.isBanned(inside));
     try std.testing.expect(!bl.isBanned(outside));
@@ -748,8 +752,8 @@ test "clearSource removes only ipfilter entries" {
     var bl = BanList.init(std.testing.allocator);
     defer bl.deinit();
 
-    const manual_addr = @import("net_compat").Address.parseIp4("1.1.1.1", 0) catch unreachable;
-    const ipfilter_addr = @import("net_compat").Address.parseIp4("2.2.2.2", 0) catch unreachable;
+    const manual_addr = net.Address.parseIp4("1.1.1.1", 0) catch unreachable;
+    const ipfilter_addr = net.Address.parseIp4("2.2.2.2", 0) catch unreachable;
 
     _ = try bl.banIp(manual_addr, null, .manual);
     _ = try bl.banIp(ipfilter_addr, null, .ipfilter);
@@ -762,11 +766,11 @@ test "clearSource removes only ipfilter entries" {
     try std.testing.expect(!bl.isBanned(ipfilter_addr));
 
     // Manual CIDR should survive
-    const in_manual_range = @import("net_compat").Address.parseIp4("172.16.0.1", 0) catch unreachable;
+    const in_manual_range = net.Address.parseIp4("172.16.0.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(in_manual_range));
 
     // ipfilter CIDR should be gone
-    const in_ipfilter_range = @import("net_compat").Address.parseIp4("10.0.0.1", 0) catch unreachable;
+    const in_ipfilter_range = net.Address.parseIp4("10.0.0.1", 0) catch unreachable;
     try std.testing.expect(!bl.isBanned(in_ipfilter_range));
 }
 
@@ -776,7 +780,7 @@ test "generation increments on mutation" {
 
     const gen0 = bl.generation;
 
-    const addr = @import("net_compat").Address.parseIp4("1.1.1.1", 0) catch unreachable;
+    const addr = net.Address.parseIp4("1.1.1.1", 0) catch unreachable;
     _ = try bl.banIp(addr, null, .manual);
     try std.testing.expect(bl.generation == gen0 + 1);
 
@@ -808,7 +812,7 @@ test "ruleCount returns total" {
 
     try std.testing.expectEqual(@as(usize, 0), bl.ruleCount());
 
-    const addr = @import("net_compat").Address.parseIp4("1.1.1.1", 0) catch unreachable;
+    const addr = net.Address.parseIp4("1.1.1.1", 0) catch unreachable;
     _ = try bl.banIp(addr, null, .manual);
     try bl.banCidr("10.0.0.0/8", .manual);
 
@@ -819,7 +823,7 @@ test "listBans returns snapshot" {
     var bl = BanList.init(std.testing.allocator);
     defer bl.deinit();
 
-    const addr = @import("net_compat").Address.parseIp4("192.168.1.1", 0) catch unreachable;
+    const addr = net.Address.parseIp4("192.168.1.1", 0) catch unreachable;
     _ = try bl.banIp(addr, "test reason", .manual);
 
     const bans = try bl.listBans(std.testing.allocator);
@@ -841,7 +845,7 @@ test "setBannedIpsFromString replaces manual bans" {
     defer bl.deinit();
 
     // Add a manual ban
-    const addr = @import("net_compat").Address.parseIp4("1.1.1.1", 0) catch unreachable;
+    const addr = net.Address.parseIp4("1.1.1.1", 0) catch unreachable;
     _ = try bl.banIp(addr, null, .manual);
 
     // Replace with new list
@@ -851,10 +855,10 @@ test "setBannedIpsFromString replaces manual bans" {
     try std.testing.expect(!bl.isBanned(addr));
 
     // New bans should be active
-    const new_addr = @import("net_compat").Address.parseIp4("2.2.2.2", 0) catch unreachable;
+    const new_addr = net.Address.parseIp4("2.2.2.2", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(new_addr));
 
-    const in_range = @import("net_compat").Address.parseIp4("10.0.0.1", 0) catch unreachable;
+    const in_range = net.Address.parseIp4("10.0.0.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(in_range));
 }
 
@@ -866,7 +870,7 @@ test "individual and range interaction" {
     try bl.banCidr("10.0.0.0/24", .manual);
 
     // Also individually ban an IP in the range
-    const addr = @import("net_compat").Address.parseIp4("10.0.0.5", 0) catch unreachable;
+    const addr = net.Address.parseIp4("10.0.0.5", 0) catch unreachable;
     _ = try bl.banIp(addr, null, .manual);
 
     // Should be banned (both ways)

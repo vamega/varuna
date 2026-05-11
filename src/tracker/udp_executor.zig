@@ -1,5 +1,8 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
+const sync = @import("sync_compat");
+const time = @import("time_compat");
 const linux = std.os.linux;
 const udp = @import("udp.zig");
 const dns_mod = @import("../io/dns.zig");
@@ -51,7 +54,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         dns_poll_completion: io_interface.Completion = .{},
 
         // Thread-safe job queue (producer: any thread, consumer: ring thread).
-        queue_mutex: @import("sync_compat").Mutex = .{},
+        queue_mutex: sync.Mutex = .{},
         pending_jobs: std.ArrayList(Job),
 
         // Request slots (ring-thread only).
@@ -123,7 +126,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             bind_device: ?[]const u8 = null,
             /// Custom-DNS-only resolver override used by deterministic tests.
             /// Production callers leave this null to read `/etc/resolv.conf`.
-            dns_servers: ?[]const @import("net_compat").Address = null,
+            dns_servers: ?[]const net.Address = null,
             /// Custom-DNS-only deterministic transaction-id override for tests.
             dns_test_txid_override: ?u16 = null,
         };
@@ -139,7 +142,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             state: State = .free,
             fd: posix.fd_t = -1,
             job: Job = undefined,
-            address: @import("net_compat").Address = undefined,
+            address: net.Address = undefined,
             dns_job: ?*DnsJob = null,
             dns_ctx: ?*CustomDnsContext = null,
             generation: u32 = 0,
@@ -165,7 +168,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
             recv_iov: [1]posix.iovec = undefined,
             recv_msg: posix.msghdr = undefined,
-            recv_addr: @import("net_compat").Address = undefined,
+            recv_addr: net.Address = undefined,
 
             // Deadline for the overall request
             deadline: i64 = 0,
@@ -477,7 +480,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
 
             slot.job = job;
-            slot.deadline = @import("time_compat").timestamp() + 120; // 2 minute overall deadline
+            slot.deadline = time.timestamp() + 120; // 2 minute overall deadline
             slot.attempt = 0;
 
             // Resolve DNS (async)
@@ -731,7 +734,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn startConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .connecting;
             slot.connect_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = @import("time_compat").timestamp();
+            slot.last_send_time = time.timestamp();
 
             const pkt = udp.ConnectRequest{ .transaction_id = slot.connect_txid };
             const encoded = pkt.encode();
@@ -745,7 +748,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn startAnnounce(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .announcing;
             slot.request_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = @import("time_compat").timestamp();
+            slot.last_send_time = time.timestamp();
 
             const req = udp.AnnounceRequest{
                 .connection_id = slot.connection_id,
@@ -772,7 +775,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn startScrape(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .scraping;
             slot.request_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = @import("time_compat").timestamp();
+            slot.last_send_time = time.timestamp();
 
             const encoded = udp.ScrapeRequest.encodeSingle(
                 slot.connection_id,
@@ -818,14 +821,14 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         fn submitRecvmsg(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             if (slot.recv_in_flight or slot.closing or slot.completed) return;
-            slot.recv_addr = std.mem.zeroes(@import("net_compat").Address);
+            slot.recv_addr = std.mem.zeroes(net.Address);
             slot.recv_iov[0] = .{
                 .base = @ptrCast(&slot.recv_buf),
                 .len = slot.recv_buf.len,
             };
             slot.recv_msg = .{
                 .name = @ptrCast(&slot.recv_addr),
-                .namelen = @sizeOf(@import("net_compat").Address),
+                .namelen = @sizeOf(net.Address),
                 .iov = &slot.recv_iov,
                 .iovlen = 1,
                 .control = null,
@@ -965,7 +968,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── Timeout and retransmission ───────────────────────────
 
         fn checkTimeoutsAndRetransmit(self: *Self) void {
-            const now = @import("time_compat").timestamp();
+            const now = time.timestamp();
             for (self.slots, 0..) |*slot, i| {
                 if (slot.state == .free or slot.state == .dns_resolving) continue;
 
@@ -1114,7 +1117,7 @@ test "UdpTrackerExecutor uses independent send and recv completions" {
         .state = .connecting,
         .fd = -1,
         .job = job,
-        .address = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6969),
+        .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6969),
     };
 
     executor.startConnect(slot, 0);

@@ -7,6 +7,9 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
 
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const thread = @import("thread_compat");
 const bencode = varuna.torrent.bencode;
 const metainfo = varuna.torrent.metainfo;
 const rpc_server = varuna.rpc.server;
@@ -132,7 +135,7 @@ fn pollFor(server: *rpc_server.ApiServer, ms: u32) void {
     var i: u32 = 0;
     while (i < ms / 5) : (i += 1) {
         _ = server.poll() catch break;
-        @import("thread_compat").sleep(5 * std.time.ns_per_ms);
+        thread.sleep(5 * std.time.ns_per_ms);
     }
 }
 
@@ -140,7 +143,7 @@ fn listenPort(server: *const rpc_server.ApiServer) !u16 {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(server.listen_fd, &addr, &addr_len);
-    return (@import("net_compat").Address{ .any = addr }).getPort();
+    return (net.Address{ .any = addr }).getPort();
 }
 
 test "memory safety validation: seed span read tracks more than eight spans safely" {
@@ -404,7 +407,7 @@ test "memory safety validation: RPC Content-Length overflow returns request too 
 
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(client_fd);
-    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try net.Address.parseIp4("127.0.0.1", port);
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     var request_buf: [256]u8 = undefined;
@@ -437,10 +440,10 @@ test "memory safety validation: storage sync partial submit drains live pending 
     const PieceStoreOfSim = varuna.storage.writer.PieceStoreOf(SimIO);
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -465,10 +468,10 @@ test "memory safety validation: storage init partial submit drains live pending 
     const PieceStoreOfSim = varuna.storage.writer.PieceStoreOf(SimIO);
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);

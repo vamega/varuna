@@ -65,6 +65,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const fs = @import("fs_compat");
+const sync = @import("sync_compat");
+const thread = @import("thread_compat");
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
@@ -197,13 +200,13 @@ pub const BlockingOpPool = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
 
     // Submission queue: backend pushes (under EL thread), workers pop.
-    pending_mutex: @import("sync_compat").Mutex = .{},
-    pending_cond: @import("sync_compat").Condition = .{},
+    pending_mutex: sync.Mutex = .{},
+    pending_cond: sync.Condition = .{},
     pending: std.ArrayListUnmanaged(PendingEntry) = .empty,
     pending_capacity: u32,
 
     // Result queue: workers push, backend drains in `tick`.
-    completed_mutex: @import("sync_compat").Mutex = .{},
+    completed_mutex: sync.Mutex = .{},
     completed: std.ArrayListUnmanaged(Completed) = .empty,
 
     // In-flight count: pending entries dequeued by a worker but not yet
@@ -615,7 +618,7 @@ fn executeGetdents(op: ifc.GetdentsOp) anyerror!usize {
         };
     }
 
-    var dir: @import("fs_compat").Dir = .{ .fd = op.fd };
+    var dir: fs.Dir = .{ .fd = op.fd };
     var iter = dir.iterateAssumeFirstIteration();
     var out: usize = 0;
     var index: usize = 0;
@@ -800,7 +803,7 @@ fn setNonblockCloexec(fd: posix.fd_t) !void {
     _ = try posix.fcntl(fd, posix.F.SETFD, fdflags | posix.FD_CLOEXEC);
 }
 
-fn fileKindToDirentType(kind: @import("fs_compat").File.Kind) u8 {
+fn fileKindToDirentType(kind: fs.File.Kind) u8 {
     return switch (kind) {
         .block_device => std.os.linux.DT.BLK,
         .character_device => std.os.linux.DT.CHR,
@@ -921,7 +924,7 @@ test "BlockingOpPool: write then read round-trip via the worker" {
     });
     defer pool.deinit();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("pool_round_trip", .{ .read = true, .truncate = true });
     defer file.close();
@@ -942,7 +945,7 @@ test "BlockingOpPool: write then read round-trip via the worker" {
     while (attempts < 200) : (attempts += 1) {
         try pool.drainCompletedInto(&swap);
         if (swap.items.len > 0) break;
-        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
+        thread.sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(usize, 1), swap.items.len);
     switch (swap.items[0].result) {
@@ -963,7 +966,7 @@ test "BlockingOpPool: write then read round-trip via the worker" {
     while (attempts < 200) : (attempts += 1) {
         try pool.drainCompletedInto(&swap);
         if (swap.items.len > 0) break;
-        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
+        thread.sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(usize, 1), swap.items.len);
     switch (swap.items[0].result) {
@@ -997,7 +1000,7 @@ test "BlockingOpPool: bad fd surfaces as an error result (fault injection)" {
     while (attempts < 200) : (attempts += 1) {
         try pool.drainCompletedInto(&swap);
         if (swap.items.len > 0) break;
-        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
+        thread.sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(usize, 1), swap.items.len);
     switch (swap.items[0].result) {
@@ -1020,7 +1023,7 @@ test "BlockingOpPool: stress — N workers drain M ops from a small queue" {
     });
     defer pool.deinit();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("stress_target", .{ .read = true, .truncate = true });
     defer file.close();
@@ -1054,7 +1057,7 @@ test "BlockingOpPool: stress — N workers drain M ops from a small queue" {
         }
         seen += @intCast(swap.items.len);
         swap.clearRetainingCapacity();
-        if (seen < total_ops) @import("thread_compat").sleep(1 * std.time.ns_per_ms);
+        if (seen < total_ops) thread.sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(total_ops, seen);
 }
@@ -1126,7 +1129,7 @@ test "BlockingOpPool: wakeup callback fires after each completion" {
 
     var attempts: u32 = 0;
     while (Box.hits.load(.acquire) == 0 and attempts < 200) : (attempts += 1) {
-        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
+        thread.sleep(1 * std.time.ns_per_ms);
     }
     try testing.expect(Box.hits.load(.acquire) >= 1);
 }

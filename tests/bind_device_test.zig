@@ -26,7 +26,7 @@ test "socket binds to loopback device" {
     var buf: [16]u8 = undefined;
     var len: u32 = buf.len;
     const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.BINDTODEVICE, &buf, &len);
-    const errno = @import("posix_compat").errno(rc);
+    const errno = posix.errno(rc);
     if (errno != .SUCCESS) return error.GetSockOptFailed;
 
     // The kernel returns the device name null-terminated.
@@ -46,7 +46,7 @@ test "fresh socket does not have SO_BINDTODEVICE set" {
     var buf: [16]u8 = undefined;
     var len: u32 = buf.len;
     const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.BINDTODEVICE, &buf, &len);
-    const errno = @import("posix_compat").errno(rc);
+    const errno = posix.errno(rc);
     if (errno != .SUCCESS) return error.GetSockOptFailed;
 
     // Kernel returns either length 0 or a single null byte for unbound sockets.
@@ -101,7 +101,7 @@ test "applyBindDevice result can be read back" {
     var buf: [16]u8 = undefined;
     var len: u32 = buf.len;
     const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.BINDTODEVICE, &buf, &len);
-    const errno = @import("posix_compat").errno(rc);
+    const errno = posix.errno(rc);
     if (errno != .SUCCESS) return error.GetSockOptFailed;
 
     const device_name = std.mem.sliceTo(buf[0..len], 0);

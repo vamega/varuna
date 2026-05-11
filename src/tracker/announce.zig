@@ -2,6 +2,7 @@ const std = @import("std");
 const bencode = @import("../torrent/bencode.zig");
 const types = @import("types.zig");
 
+const net = @import("net_compat");
 pub const Request = types.Request;
 pub const Peer = types.Peer;
 pub const Response = types.Response;
@@ -93,7 +94,7 @@ fn parsePeerList(allocator: std.mem.Allocator, values: []const bencode.Value) ![
         const port = try expectU16(try getRequired(dict, "port"));
 
         peers[index] = .{
-            .address = try @import("net_compat").Address.parseIp(ip, port),
+            .address = try net.Address.parseIp(ip, port),
         };
     }
 

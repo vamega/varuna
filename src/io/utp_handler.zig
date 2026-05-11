@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
 const log = std.log.scoped(.event_loop);
 const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
@@ -48,13 +49,13 @@ fn submitUtpRecvSlot(self: anytype, slot_idx: u16) !void {
     };
 
     // Initialize the source address storage (large enough for IPv4 and IPv6).
-    slot.addr = std.mem.zeroes(@import("net_compat").Address);
+    slot.addr = std.mem.zeroes(net.Address);
 
     // Set up msghdr. namelen is set to the full storage size so the kernel
     // can write an IPv6 sockaddr_in6 if needed; it updates namelen on return.
     slot.msg = .{
         .name = @ptrCast(&slot.addr),
-        .namelen = @sizeOf(@import("net_compat").Address),
+        .namelen = @sizeOf(net.Address),
         .iov = &slot.iov,
         .iovlen = 1,
         .control = null,
@@ -112,7 +113,7 @@ fn findUtpRecvSlotByCompletion(self: anytype, completion: *io_interface.Completi
 }
 
 /// Submit a SENDMSG SQE to send a uTP packet over UDP.
-pub fn submitUtpSend(self: anytype, data: []const u8, remote: @import("net_compat").Address) !void {
+pub fn submitUtpSend(self: anytype, data: []const u8, remote: net.Address) !void {
     if (self.udp_fd < 0) return;
     const slot_idx = acquireUtpSendSlot(self) orelse return error.UtpSendSlotsFull;
     const slot = &self.utp_send_slots[slot_idx];
@@ -220,7 +221,7 @@ fn releaseUtpSendSlot(self: anytype, maybe_slot_idx: ?u16) void {
     self.utp_send_pending = self.utp_send_inflight > 0;
 }
 
-fn queueUtpPacket(self: anytype, data: []const u8, remote: @import("net_compat").Address) void {
+fn queueUtpPacket(self: anytype, data: []const u8, remote: net.Address) void {
     const UtpQueuedPacket = @TypeOf(self.*).UtpQueuedPacket;
     var pkt = UtpQueuedPacket{
         .len = @min(data.len, 1500),
@@ -243,7 +244,7 @@ fn queueUtpPacket(self: anytype, data: []const u8, remote: @import("net_compat")
 }
 
 /// Queue a uTP packet for sending. Submits immediately while send slots are available.
-pub fn utpSendPacket(self: anytype, data: []const u8, remote: @import("net_compat").Address) void {
+pub fn utpSendPacket(self: anytype, data: []const u8, remote: net.Address) void {
     if (shouldDropUdpPacket(self, remote)) return;
 
     submitUtpSend(self, data, remote) catch |err| switch (err) {
@@ -394,7 +395,7 @@ fn handleUtpSendError(self: anytype, maybe_slot_idx: ?u16, err: anyerror) void {
     utpDrainSendQueue(self);
 }
 
-fn shouldDropUdpPacket(self: anytype, remote: @import("net_compat").Address) bool {
+fn shouldDropUdpPacket(self: anytype, remote: net.Address) bool {
     return self.udp_ipv6_unreachable and remote.any.family == posix.AF.INET6;
 }
 
@@ -1238,8 +1239,8 @@ test "uTP body delivery does not re-arm a slot removed by message processing" {
 /// address. On a dual-stack IPv6 socket, incoming IPv4 datagrams have family
 /// AF.INET6 with the first 10 bytes zero and bytes 10-11 = 0xffff. Return the
 /// address unchanged for native IPv6 or native IPv4 addresses.
-fn normalizeMappedAddr(addr: @import("net_compat").Address) @import("net_compat").Address {
-    if (addr.any.family != @import("posix_compat").AF.INET6) return addr;
+fn normalizeMappedAddr(addr: net.Address) net.Address {
+    if (addr.any.family != posix.AF.INET6) return addr;
     const bytes = &addr.in6.sa.addr;
     // IPv4-mapped prefix: 10 zero bytes + 0xff 0xff
     const mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
@@ -1247,14 +1248,14 @@ fn normalizeMappedAddr(addr: @import("net_compat").Address) @import("net_compat"
     // Bytes 12-15 are the IPv4 address (network byte order)
     const ipv4: [4]u8 = bytes[12..16].*;
     const port = addr.in6.getPort();
-    return @import("net_compat").Address.initIp4(ipv4, port);
+    return net.Address.initIp4(ipv4, port);
 }
 
 /// Convert an address for sending on a dual-stack IPv6 socket.
 /// If the destination is an IPv4 address, convert it to an IPv4-mapped
 /// IPv6 address (::ffff:x.x.x.x) so sendmsg works on the AF.INET6 socket.
-fn toSendAddr(addr: @import("net_compat").Address) @import("net_compat").Address {
-    if (addr.any.family != @import("posix_compat").AF.INET) return addr;
+fn toSendAddr(addr: net.Address) net.Address {
+    if (addr.any.family != posix.AF.INET) return addr;
     // Build ::ffff:x.x.x.x from the IPv4 address bytes.
     const ip4: [4]u8 = @bitCast(addr.in.sa.addr);
     var ip6: [16]u8 = std.mem.zeroes([16]u8);
@@ -1264,5 +1265,5 @@ fn toSendAddr(addr: @import("net_compat").Address) @import("net_compat").Address
     ip6[13] = ip4[1];
     ip6[14] = ip4[2];
     ip6[15] = ip4[3];
-    return @import("net_compat").Address.initIp6(ip6, addr.getPort(), 0, 0);
+    return net.Address.initIp6(ip6, addr.getPort(), 0, 0);
 }

@@ -2,6 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const varuna = @import("varuna");
 
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const thread = @import("thread_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
     // Install SEGV handler to get a stack trace instead of silent crash
     std.debug.attachSegfaultHandler();
@@ -15,7 +19,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const args = try allocArgs(args_arena.allocator(), init);
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
+    var stdout_writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     // Check for --help
@@ -290,7 +294,7 @@ fn runDaemonWithBackend(
 
     // Listen socket for accepting inbound peer connections (created once, shared across torrents).
     // Created at startup so both downloading and seeding torrents can receive inbound connections.
-    var listen_fd: @import("posix_compat").fd_t = -1;
+    var listen_fd: posix.fd_t = -1;
     var peer_socket_activated = false;
     if (systemd_fds) |fds| {
         if (fds.len > 1) {
@@ -312,7 +316,7 @@ fn runDaemonWithBackend(
             listen_fd = shared_el.listen_fd;
         }
     }
-    defer if (listen_fd >= 0 and !peer_socket_activated) @import("posix_compat").close(listen_fd);
+    defer if (listen_fd >= 0 and !peer_socket_activated) posix.close(listen_fd);
 
     // Main loop: tick shared event loop (API CQEs dispatched via shared ring)
     var resume_tick_counter: u32 = 0;
@@ -454,7 +458,7 @@ fn runDaemonWithBackend(
             shared_el.submitTimeout(100 * std.time.ns_per_ms) catch {};
             shared_el.tick() catch {};
         } else {
-            @import("thread_compat").sleep(10 * std.time.ns_per_ms);
+            thread.sleep(10 * std.time.ns_per_ms);
         }
     }
 
@@ -496,13 +500,13 @@ fn resolveDbPath(buf: *[1024]u8, config_path: ?[]const u8, filename: []const u8)
         return @ptrCast(buf);
     }
     // Default: ~/.local/share/varuna/<filename>
-    const home = @import("posix_compat").getenv("HOME") orelse return null;
+    const home = posix.getenv("HOME") orelse return null;
     const z = std.fmt.bufPrintZ(buf, "{s}/.local/share/varuna/{s}", .{ home, filename }) catch return null;
     _ = z;
     // Ensure parent directory exists (e.g. ~/.local/share/varuna/)
     const path_str = std.mem.span(@as([*:0]const u8, @ptrCast(buf)));
     const dir_end = std.mem.lastIndexOfScalar(u8, path_str, '/') orelse return null;
-    @import("fs_compat").makeDirAbsolute(buf[0..dir_end]) catch |err| switch (err) {
+    fs.makeDirAbsolute(buf[0..dir_end]) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return null,
     };
@@ -669,7 +673,7 @@ fn initApiServer(
     allocator: std.mem.Allocator,
     shared_el: *varuna.io.event_loop.EventLoopOf(IO),
     cfg: varuna.config.Config,
-    systemd_fds: ?[]const @import("posix_compat").fd_t,
+    systemd_fds: ?[]const posix.fd_t,
     stdout: *std.Io.Writer,
     socket_activated: *bool,
 ) !varuna.rpc.server.ApiServerOf(IO) {
@@ -709,7 +713,7 @@ fn initApiServer(
 /// io_uring handles the accept calls).
 fn createListenSocket(
     net_cfg: varuna.config.Config.Network,
-) !struct { fd: @import("posix_compat").fd_t, port: u16 } {
+) !struct { fd: posix.fd_t, port: u16 } {
     const socket_util = varuna.net.socket;
 
     if (net_cfg.port_min > net_cfg.port_max) return error.InvalidPortRange;
@@ -717,35 +721,35 @@ fn createListenSocket(
     var port = net_cfg.port_min;
     while (port <= net_cfg.port_max) : (port += 1) {
         const bind_addr_str = net_cfg.bind_address orelse "0.0.0.0";
-        const addr = @import("net_compat").Address.parseIp4(bind_addr_str, port) catch
-            @import("net_compat").Address.parseIp6(bind_addr_str, port) catch
+        const addr = net.Address.parseIp4(bind_addr_str, port) catch
+            net.Address.parseIp6(bind_addr_str, port) catch
             return error.InvalidBindAddress;
 
-        const fd = @import("posix_compat").socket(
+        const fd = posix.socket(
             addr.any.family,
-            @import("posix_compat").SOCK.STREAM | @import("posix_compat").SOCK.CLOEXEC | @import("posix_compat").SOCK.NONBLOCK,
-            @import("posix_compat").IPPROTO.TCP,
+            posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
+            posix.IPPROTO.TCP,
         ) catch continue;
-        errdefer @import("posix_compat").close(fd);
+        errdefer posix.close(fd);
 
         // Allow address reuse
         const one: u32 = 1;
-        @import("posix_compat").setsockopt(fd, @import("posix_compat").SOL.SOCKET, @import("posix_compat").SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
 
         // Apply SO_BINDTODEVICE if configured
         if (net_cfg.bind_device) |device| {
             socket_util.applyBindDevice(fd, device) catch |err| {
-                @import("posix_compat").close(fd);
+                posix.close(fd);
                 return err;
             };
         }
 
-        @import("posix_compat").bind(fd, &addr.any, addr.getOsSockLen()) catch {
-            @import("posix_compat").close(fd);
+        posix.bind(fd, &addr.any, addr.getOsSockLen()) catch {
+            posix.close(fd);
             continue;
         };
-        @import("posix_compat").listen(fd, 128) catch {
-            @import("posix_compat").close(fd);
+        posix.listen(fd, 128) catch {
+            posix.close(fd);
             continue;
         };
         return .{ .fd = fd, .port = port };

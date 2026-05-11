@@ -1,4 +1,5 @@
 const std = @import("std");
+const net = @import("net_compat");
 const log = std.log.scoped(.event_loop);
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
 const EventLoop = @import("event_loop.zig").EventLoop;
@@ -6,7 +7,7 @@ const utp_handler = @import("utp_handler.zig");
 
 /// Process a UDP datagram as a DHT/KRPC message.
 /// Called from the uTP recv handler when the first byte is 'd' (bencode dict).
-pub fn handleDhtRecv(self: anytype, data: []const u8, sender: @import("net_compat").Address) void {
+pub fn handleDhtRecv(self: anytype, data: []const u8, sender: net.Address) void {
     const engine = self.dht_engine orelse return;
     engine.handleIncoming(data, sender);
 

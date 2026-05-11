@@ -68,6 +68,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const thread = @import("thread_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -1322,7 +1325,7 @@ fn doAccept(listen_fd: posix.fd_t) anyerror!ifc.Accepted {
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     const flags: u32 = posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
     const fd = try posix.accept(listen_fd, @ptrCast(&addr_storage), &addr_len, flags);
-    const addr = @import("net_compat").Address.initPosix(@ptrCast(@alignCast(&addr_storage)));
+    const addr = net.Address.initPosix(@ptrCast(@alignCast(&addr_storage)));
     return .{ .fd = fd, .addr = addr };
 }
 
@@ -1385,7 +1388,7 @@ test "EpollPosixIO timeout fires after deadline" {
     var attempts: u32 = 0;
     while (ctx.calls == 0 and attempts < 200) : (attempts += 1) {
         try io.tick(0);
-        @import("thread_compat").sleep(1_000_000); // 1ms
+        thread.sleep(1_000_000); // 1ms
     }
 
     try testing.expectEqual(@as(u32, 1), ctx.calls);
@@ -1681,7 +1684,7 @@ test "EpollPosixIO bind/listen/setsockopt route through blocking-op pool" {
         else => try testing.expect(false),
     }
 
-    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    const addr = try net.Address.parseIp4("127.0.0.1", 0);
     var bind_c = Completion{};
     var bind_ctx = TestCtx{};
     try io.bind(.{ .fd = fd, .addr = addr }, &bind_c, &bind_ctx, testCallback);
@@ -1713,7 +1716,7 @@ test "EpollPosixIO fsync round-trips through the blocking-op pool" {
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("epoll_fsync", .{ .read = true, .truncate = true });
     defer file.close();

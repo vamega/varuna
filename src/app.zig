@@ -3,6 +3,7 @@ const io_backend = @import("io/backend.zig");
 const runtime = @import("runtime/root.zig");
 const torrent = @import("torrent/root.zig");
 
+const fs = @import("fs_compat");
 pub fn writeStartupBanner(writer: *std.Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -86,7 +87,7 @@ fn runInspect(
     torrent_path: []const u8,
     writer: *std.Io.Writer,
 ) !void {
-    const torrent_bytes = try @import("fs_compat").cwd().readFileAlloc(allocator, torrent_path, 16 * 1024 * 1024);
+    const torrent_bytes = try fs.cwd().readFileAlloc(allocator, torrent_path, 16 * 1024 * 1024);
     defer allocator.free(torrent_bytes);
 
     const metainfo = try torrent.metainfo.parse(allocator, torrent_bytes);
@@ -200,7 +201,7 @@ fn runCreate(
     };
 
     const is_dir = blk: {
-        var dir = @import("fs_compat").cwd().openDir(file_path, .{}) catch break :blk false;
+        var dir = fs.cwd().openDir(file_path, .{}) catch break :blk false;
         dir.close();
         break :blk true;
     };
@@ -215,7 +216,7 @@ fn runCreate(
     const dest = output_path orelse blk: {
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(allocator);
-        try buf.appendSlice(allocator, @import("fs_compat").path.basename(file_path));
+        try buf.appendSlice(allocator, fs.path.basename(file_path));
         try buf.appendSlice(allocator, ".torrent");
         const owned = try buf.toOwnedSlice(allocator);
         break :blk owned;
@@ -223,7 +224,7 @@ fn runCreate(
     const should_free_dest = output_path == null;
     defer if (should_free_dest) allocator.free(dest);
 
-    try @import("fs_compat").cwd().writeFile(.{ .sub_path = dest, .data = torrent_bytes });
+    try fs.cwd().writeFile(.{ .sub_path = dest, .data = torrent_bytes });
 
     const info_hash_val = try torrent.info_hash.compute(torrent_bytes);
     const hex = std.fmt.bytesToHex(info_hash_val, .lower);
@@ -284,7 +285,7 @@ fn runVerify(
     target_root: []const u8,
     writer: *std.Io.Writer,
 ) !void {
-    const torrent_bytes = try @import("fs_compat").cwd().readFileAlloc(allocator, torrent_path, 16 * 1024 * 1024);
+    const torrent_bytes = try fs.cwd().readFileAlloc(allocator, torrent_path, 16 * 1024 * 1024);
     defer allocator.free(torrent_bytes);
 
     const session = try torrent.session.Session.load(allocator, torrent_bytes, target_root);

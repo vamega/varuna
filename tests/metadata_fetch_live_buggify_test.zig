@@ -43,6 +43,7 @@
 //! a state machine that doesn't recover from any fault) is visible.
 
 const std = @import("std");
+const net = @import("net_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
 const event_loop_mod = varuna.io.event_loop;
@@ -197,10 +198,10 @@ fn runOneSeed(seed: u64, info_bytes: *const [info_dict_size]u8, info_hash: [20]u
     };
     var ctx = Ctx{};
 
-    var peers_buf: [num_peers]@import("net_compat").Address = undefined;
+    var peers_buf: [num_peers]net.Address = undefined;
     var p: u32 = 0;
     while (p < num_peers) : (p += 1) {
-        peers_buf[p] = @import("net_compat").Address.initIp4(.{ 127, 0, 0, @intCast(p + 1) }, @intCast(6881 + p));
+        peers_buf[p] = net.Address.initIp4(.{ 127, 0, 0, @intCast(p + 1) }, @intCast(6881 + p));
     }
 
     el.startMetadataFetch(

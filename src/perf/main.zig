@@ -1,4 +1,5 @@
 const std = @import("std");
+const fs = @import("fs_compat");
 const CountingAllocator = @import("counting_allocator.zig").CountingAllocator;
 const workloads = @import("workloads.zig");
 
@@ -74,7 +75,7 @@ fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]co
 }
 
 fn printScenarioList() !void {
-    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
+    var writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
     try stdout.print("scenarios:\n", .{});
     inline for (std.meta.fields(workloads.Scenario)) |field| {
@@ -84,7 +85,7 @@ fn printScenarioList() !void {
 }
 
 fn printResult(result: workloads.Result) !void {
-    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
+    var writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
     try stdout.print(
         "scenario={s} iterations={} elapsed_ns={} checksum={} alloc_calls={} resize_calls={} remap_calls={} free_calls={} failed_allocs={} failed_resizes={} failed_remaps={} bytes_allocated={} bytes_freed={} live_bytes={} peak_live_bytes={}\n",

@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const time = @import("time_compat");
 /// Token bucket rate limiter for bandwidth throttling.
 ///
 /// Fills at `rate` bytes per second. Each consume() call removes tokens.
@@ -11,7 +12,7 @@ const std = @import("std");
 ///
 /// Time injection: callers pass an absolute nanosecond timestamp into
 /// every operation that reads the clock. The bucket itself never calls
-/// `@import("time_compat").nanoTimestamp()` so it's deterministic under sim time.
+/// `time.nanoTimestamp()` so it's deterministic under sim time.
 /// `refillAt`/`consumeAt`/`availableAt`/`delayNsAt` accept the timestamp
 /// directly; the legacy `consume`/`available`/`delayNs` shims are gone
 /// (always pass `now_ns` from `EventLoop.clock.nowNs()`).

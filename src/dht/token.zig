@@ -1,4 +1,5 @@
 const std = @import("std");
+const time = @import("time_compat");
 const Random = @import("../runtime/random.zig").Random;
 
 /// Token manager for announce_peer security (BEP 5).
@@ -26,7 +27,7 @@ pub const TokenManager = struct {
         return .{
             .secret = secret,
             .prev_secret = prev_secret,
-            .last_rotation = @import("time_compat").timestamp(),
+            .last_rotation = time.timestamp(),
         };
     }
 

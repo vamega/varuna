@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const varuna = @import("varuna");
+const time = @import("time_compat");
 const handlers_mod = varuna.rpc.handlers;
 const server_mod = varuna.rpc.server;
 const SessionManager = varuna.daemon.session_manager.SessionManager;
@@ -303,7 +304,7 @@ test "properties surfaces qBittorrent-compatible derived counters" {
     const inserted = try ctx.insertTorrent("stats.bin");
     defer std.testing.allocator.free(inserted.meta_copy);
 
-    const now = @import("time_compat").timestamp();
+    const now = time.timestamp();
     {
         ctx.sm.mutex.lock();
         defer ctx.sm.mutex.unlock();

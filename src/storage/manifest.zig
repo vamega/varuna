@@ -2,6 +2,7 @@ const std = @import("std");
 const metainfo = @import("../torrent/metainfo.zig");
 const torrent_layout = @import("../torrent/layout.zig");
 
+const fs = @import("fs_compat");
 pub const Manifest = struct {
     root: []const u8,
     files: []File,
@@ -51,7 +52,7 @@ pub fn build(
         } else try joinValidatedPathWithoutRoot(allocator, info_file.path);
         errdefer allocator.free(relative_path);
 
-        const full_path = try @import("fs_compat").path.join(allocator, &.{ target_root, relative_path });
+        const full_path = try fs.path.join(allocator, &.{ target_root, relative_path });
         errdefer allocator.free(full_path);
 
         files[index] = .{
@@ -79,7 +80,7 @@ pub fn freeManifest(allocator: std.mem.Allocator, manifest: Manifest) void {
 }
 
 fn validatePath(path: []const u8) !void {
-    var iterator = std.mem.splitScalar(u8, path, @import("fs_compat").path.sep);
+    var iterator = std.mem.splitScalar(u8, path, fs.path.sep);
     while (iterator.next()) |component| {
         try validateComponent(component);
     }
@@ -99,7 +100,7 @@ fn joinValidatedPathWithoutRoot(
     for (components, 0..) |component, index| {
         try validateComponent(component);
         if (index != 0) {
-            try path.append(allocator, @import("fs_compat").path.sep);
+            try path.append(allocator, fs.path.sep);
         }
         try path.appendSlice(allocator, component);
     }
@@ -116,7 +117,7 @@ fn validateComponent(component: []const u8) !void {
         return error.InvalidPathComponent;
     }
 
-    if (@import("fs_compat").path.isAbsolute(component)) {
+    if (fs.path.isAbsolute(component)) {
         return error.InvalidPathComponent;
     }
 
@@ -124,7 +125,7 @@ fn validateComponent(component: []const u8) !void {
         return error.InvalidPathComponent;
     }
 
-    if (std.mem.indexOfScalar(u8, component, @import("fs_compat").path.sep) != null) {
+    if (std.mem.indexOfScalar(u8, component, fs.path.sep) != null) {
         return error.InvalidPathComponent;
     }
 }

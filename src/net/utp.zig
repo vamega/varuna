@@ -1,4 +1,5 @@
 const std = @import("std");
+const net = @import("net_compat");
 const Ledbat = @import("ledbat.zig").Ledbat;
 pub const UtpSettings = @import("utp_settings.zig").UtpSettings;
 const packet_pool_mod = @import("utp_packet_pool.zig");
@@ -323,7 +324,7 @@ pub const UtpSocket = struct {
     timeout_close_pending: bool = false,
 
     /// Remote address (set on connect/accept).
-    remote_addr: @import("net_compat").Address = undefined,
+    remote_addr: net.Address = undefined,
 
     /// Allocator for owned packet buffers in the retransmission buffer.
     allocator: ?std.mem.Allocator = null,

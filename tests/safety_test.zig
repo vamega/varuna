@@ -1,5 +1,7 @@
 const std = @import("std");
 const varuna = @import("varuna");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
 const address = varuna.net.address;
 const utp = varuna.net.utp;
 
@@ -79,7 +81,7 @@ test "UtpSocket inline state stays bounded" {
 test "net_compat.Address size is documented" {
     // net_compat.Address is a 112-byte union containing sockaddr_in, sockaddr_in6,
     // and sockaddr_un. If this changes upstream, audit all by-value usage.
-    try std.testing.expect(@sizeOf(@import("net_compat").Address) <= 128);
+    try std.testing.expect(@sizeOf(net.Address) <= 128);
 }
 
 test "OutPacket stores pool handle plus small metadata" {
@@ -96,7 +98,7 @@ test "OutPacket stores pool handle plus small metadata" {
 /// Useful for detecting fd leaks in tests that create sockets, files, etc.
 /// Returns 0 if /proc is unavailable (non-Linux or restricted).
 pub fn countOpenFds() usize {
-    var dir = @import("fs_compat").openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();
@@ -113,7 +115,7 @@ test "countOpenFds returns nonzero on Linux" {
 test "countOpenFds detects new file descriptors" {
     const before = countOpenFds();
     // Open a file to create a new fd.
-    const f = @import("fs_compat").openFileAbsolute("/dev/null", .{}) catch return;
+    const f = fs.openFileAbsolute("/dev/null", .{}) catch return;
     const after = countOpenFds();
     f.close();
     const after_close = countOpenFds();
@@ -132,7 +134,7 @@ test "countOpenFds detects new file descriptors" {
 /// Useful for detecting thread leaks in tests that spawn workers.
 /// Returns 0 if /proc is unavailable (non-Linux or restricted).
 pub fn countThreads() usize {
-    var dir = @import("fs_compat").openDirAbsolute("/proc/self/task", .{ .iterate = true }) catch return 0;
+    var dir = fs.openDirAbsolute("/proc/self/task", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();

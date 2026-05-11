@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
 const linux = std.os.linux;
 const log = std.log.scoped(.event_loop);
 const pw = @import("../net/peer_wire.zig");
@@ -65,7 +66,7 @@ pub fn peerAcceptCompleteFor(comptime EL: type) io_interface.Callback {
 
 /// Apply the policy/ban/limit checks against a freshly accepted fd and,
 /// if it's keepable, install it as an inbound peer slot.
-fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: @import("net_compat").Address) void {
+fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: net.Address) void {
     // Check ban list using the resolved address.
     if (self.ban_list) |bl| {
         if (bl.isBanned(peer_address)) {
@@ -321,9 +322,9 @@ fn writeBindDeviceOptval(peer: *Peer, device: []const u8) ![]const u8 {
     return peer.socket_setup_optval[0 .. device.len + 1];
 }
 
-fn parseBindAddress(address_str: []const u8, port: u16) !@import("net_compat").Address {
-    return @import("net_compat").Address.parseIp4(address_str, port) catch
-        @import("net_compat").Address.parseIp6(address_str, port) catch
+fn parseBindAddress(address_str: []const u8, port: u16) !net.Address {
+    return net.Address.parseIp4(address_str, port) catch
+        net.Address.parseIp6(address_str, port) catch
         error.InvalidBindAddress;
 }
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 
+const time = @import("time_compat");
 // ── BEP 15 constants ────────────────────────────────────
 
 /// Magic protocol ID for UDP tracker connect requests (BEP 15).
@@ -256,7 +257,7 @@ pub const ConnectionCache = struct {
 
     /// Look up a cached connection ID. Returns null if expired or absent.
     pub fn get(self: *ConnectionCache, host: []const u8, port: u16) ?u64 {
-        const now = @import("time_compat").timestamp();
+        const now = time.timestamp();
         for (&self.entries) |*e| {
             if (!e.valid) continue;
             if (now - e.obtained_at >= connection_id_ttl_secs) {
@@ -275,7 +276,7 @@ pub const ConnectionCache = struct {
     /// Store a connection ID in the cache.
     pub fn put(self: *ConnectionCache, host: []const u8, port: u16, connection_id: u64) void {
         if (host.len > 253) return;
-        const now = @import("time_compat").timestamp();
+        const now = time.timestamp();
 
         // Look for existing entry or empty slot
         var oldest_idx: usize = 0;

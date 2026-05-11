@@ -1,5 +1,6 @@
 const std = @import("std");
 const varuna = @import("varuna");
+const net = @import("net_compat");
 const utp = varuna.net.utp;
 const UtpSocket = utp.UtpSocket;
 const Header = utp.Header;
@@ -313,7 +314,7 @@ test "uTP sender resumes window-limited byte stream after ACK" {
     mgr.* = utp_mgr.UtpManager.init(allocator);
     el.utp_manager = mgr;
 
-    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
     const conn = try mgr.connect(&el.random, remote, 1_000_000);
     const sock = mgr.getSocket(conn.slot).?;
 
@@ -387,7 +388,7 @@ test "uTP sender packetizes queued bytes up to available window" {
     mgr.* = utp_mgr.UtpManager.init(allocator);
     el.utp_manager = mgr;
 
-    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
     const conn = try mgr.connect(&el.random, remote, 1_000_000);
     const sock = mgr.getSocket(conn.slot).?;
 

@@ -22,6 +22,7 @@
 //!   path but exceed a smaller shared buffer must be rejected.
 
 const std = @import("std");
+const net = @import("net_compat");
 const testing = std.testing;
 
 const varuna = @import("varuna");
@@ -195,9 +196,9 @@ test "AsyncMetadataFetch with shared buffers: assembler routes through shared pa
     const recv = try testing.allocator.alloc(bool, ut_metadata.max_piece_count);
     defer testing.allocator.free(recv);
 
-    const peers = [_]@import("net_compat").Address{
-        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
-        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
+    const peers = [_]net.Address{
+        net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        net.Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
     };
     const mf = try metadata_handler.AsyncMetadataFetch.create(
         testing.allocator,
@@ -224,7 +225,7 @@ test "AsyncMetadataFetch without shared buffers: assembler owns storage" {
     var io = try varuna.io.backend.initWithCapacity(testing.allocator, 4);
     defer io.deinit();
 
-    const peers = [_]@import("net_compat").Address{};
+    const peers = [_]net.Address{};
     const mf = try metadata_handler.AsyncMetadataFetch.create(
         testing.allocator,
         &io,

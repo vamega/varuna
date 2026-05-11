@@ -1,5 +1,8 @@
 const std = @import("std");
 const torrent_session_mod = @import("torrent_session.zig");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const sync = @import("sync_compat");
 const DefaultTorrentSession = torrent_session_mod.TorrentSession;
 const Stats = torrent_session_mod.Stats;
 const TorrentState = torrent_session_mod.State;
@@ -62,7 +65,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         };
 
         allocator: std.mem.Allocator,
-        mutex: @import("sync_compat").Mutex = .{},
+        mutex: sync.Mutex = .{},
         sessions: std.StringHashMap(*TorrentSession),
         shared_event_loop: ?*EventLoop = null,
         default_save_path: []const u8 = "/tmp/varuna-downloads",
@@ -1448,8 +1451,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             // Allocate the job. Pre-validate path arguments before we
             // touch any session state so a bad request leaves no residue.
-            if (!@import("fs_compat").path.isAbsolute(old_path)) return error.SrcPathNotAbsolute;
-            if (!@import("fs_compat").path.isAbsolute(new_path)) return error.DstPathNotAbsolute;
+            if (!fs.path.isAbsolute(old_path)) return error.SrcPathNotAbsolute;
+            if (!fs.path.isAbsolute(new_path)) return error.DstPathNotAbsolute;
 
             const id = self.next_move_job_id;
             self.next_move_job_id += 1;
@@ -2416,8 +2419,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             el.processPeerCandidates();
         }
 
-        /// Parse an "IP:port" string into a @import("net_compat").Address.
-        pub fn parseIpPort(str: []const u8) ?@import("net_compat").Address {
+        /// Parse an "IP:port" string into a net.Address.
+        pub fn parseIpPort(str: []const u8) ?net.Address {
             // Find the last ':' for port separator
             const colon = std.mem.lastIndexOfScalar(u8, str, ':') orelse return null;
             if (colon == 0 or colon + 1 >= str.len) return null;
@@ -2426,8 +2429,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const port_str = str[colon + 1 ..];
             const port = std.fmt.parseInt(u16, port_str, 10) catch return null;
 
-            return @import("net_compat").Address.parseIp4(ip_str, port) catch
-                @import("net_compat").Address.parseIp6(ip_str, port) catch return null;
+            return net.Address.parseIp4(ip_str, port) catch
+                net.Address.parseIp6(ip_str, port) catch return null;
         }
 
         /// Format the IP portion of a peer address as a heap-allocated string,
@@ -2438,8 +2441,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// the port is reported separately. The previous implementation used
         /// `"{any}"` which under Zig 0.15.2 falls back to a generic struct
         /// dump (~640 bytes per address) instead of invoking
-        /// `@import("net_compat").Address.format`, breaking the web UI peer table.
-        pub fn formatPeerIp(allocator: std.mem.Allocator, addr: @import("net_compat").Address) ![]const u8 {
+        /// `net.Address.format`, breaking the web UI peer table.
+        pub fn formatPeerIp(allocator: std.mem.Allocator, addr: net.Address) ![]const u8 {
             // `{f}` invokes `Address.format` which emits `IP:port` for IPv4
             // and `[IP]:port` for IPv6. The longest plausible output is an
             // IPv6 form with full hex groups and a 5-digit port, well under 80
@@ -2688,7 +2691,7 @@ test "session manager add and list" {
 
 test "formatPeerIp emits bare IPv4 with no port" {
     const allocator = std.testing.allocator;
-    const addr = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 100 }, 6881);
+    const addr = net.Address.initIp4(.{ 192, 168, 1, 100 }, 6881);
     const out = try SessionManager.formatPeerIp(allocator, addr);
     defer allocator.free(out);
     try std.testing.expectEqualStrings("192.168.1.100", out);
@@ -2696,7 +2699,7 @@ test "formatPeerIp emits bare IPv4 with no port" {
 
 test "formatPeerIp emits bare IPv6 with no brackets or port" {
     const allocator = std.testing.allocator;
-    const addr = @import("net_compat").Address.initIp6(
+    const addr = net.Address.initIp6(
         .{ 0x20, 0x01, 0x0d, 0xb8 } ++ (@as([11]u8, @splat(0))) ++ [_]u8{0x01},
         6881,
         0,
@@ -2709,10 +2712,10 @@ test "formatPeerIp emits bare IPv6 with no brackets or port" {
 
 test "formatPeerIp does not emit a struct dump for IPv4 (regression: {any} on Address)" {
     const allocator = std.testing.allocator;
-    const addr = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 8080);
+    const addr = net.Address.initIp4(.{ 127, 0, 0, 1 }, 8080);
     const out = try SessionManager.formatPeerIp(allocator, addr);
     defer allocator.free(out);
-    // Regression: `{any}` on `@import("net_compat").Address` (an extern union) under
+    // Regression: `{any}` on `net.Address` (an extern union) under
     // Zig 0.15.2 produces a 600+ byte struct dump containing literal
     // `.{`, `.family`, etc. The fixed implementation must not.
     try std.testing.expect(out.len < 64);

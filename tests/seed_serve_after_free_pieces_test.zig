@@ -1,6 +1,8 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
 const EventLoop = varuna.io.event_loop.EventLoop;
 const Bitfield = varuna.bitfield.Bitfield;
 const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
@@ -69,14 +71,14 @@ fn createListenSocket() !struct { fd: posix.fd_t, port: u16 } {
     );
     errdefer posix.close(fd);
 
-    var addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    var addr = try net.Address.parseIp4("127.0.0.1", 0);
     try posix.bind(fd, &addr.any, addr.getOsSockLen());
     try posix.listen(fd, 1);
 
     var bound: posix.sockaddr.storage = undefined;
     var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     try posix.getsockname(fd, @ptrCast(&bound), &len);
-    const bound_addr = @import("net_compat").Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
+    const bound_addr = net.Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
     return .{ .fd = fd, .port = bound_addr.getPort() };
 }
 
@@ -125,7 +127,7 @@ fn runDownloaderPeerInner(ctx: *PeerCtx) !void {
     posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
     posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 
-    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", ctx.port);
+    const addr = try net.Address.parseIp4("127.0.0.1", ctx.port);
     try posix.connect(fd, &addr.any, addr.getOsSockLen());
 
     // ── Send BT handshake ────────────────────────────────────
@@ -255,10 +257,10 @@ test "seeder serves REQUEST after Session.freePieces() (regression: a4579e9)" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash);
     defer allocator.free(torrent_bytes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const data_root = try @import("fs_compat").path.join(allocator, &.{
+    const data_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
     defer allocator.free(data_root);

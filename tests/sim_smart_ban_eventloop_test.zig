@@ -37,6 +37,8 @@
 //! production behaviour, no other holder advertised it).
 
 const std = @import("std");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
 const linux = std.os.linux;
@@ -70,8 +72,8 @@ const max_ticks: u32 = 4096;
 const honest_bitfield: [1]u8 = .{0b0111_0000};
 const corrupt_bitfield: [1]u8 = .{0b1000_0000};
 
-fn syntheticAddr(idx: u8) @import("net_compat").Address {
-    return @import("net_compat").Address.initIp4(.{ 10, 0, 0, idx + 1 }, 0);
+fn syntheticAddr(idx: u8) net.Address {
+    return net.Address.initIp4(.{ 10, 0, 0, idx + 1 }, 0);
 }
 
 /// Build minimal bencoded metainfo for a 4-piece × 32-byte torrent with
@@ -138,10 +140,10 @@ fn runOneSeedAgainstEventLoop(seed: u64, opts: BuggifyOpts) !SeedOutcome {
     // ── 2. Build the torrent metainfo and load it as a Session ──
     const torrent_bytes = try buildTorrentBytes(arena.allocator(), &piece_hashes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const data_root = try @import("fs_compat").path.join(arena.allocator(), &.{
+    const data_root = try fs.path.join(arena.allocator(), &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
 

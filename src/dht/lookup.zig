@@ -1,6 +1,7 @@
 const std = @import("std");
 const address = @import("../net/address.zig");
 const node_id = @import("node_id.zig");
+const net = @import("net_compat");
 const NodeId = node_id.NodeId;
 const NodeInfo = node_id.NodeInfo;
 const routing_table = @import("routing_table.zig");
@@ -45,7 +46,7 @@ pub const Lookup = struct {
     candidates: [max_candidates]Candidate = undefined,
     candidate_count: usize = 0,
     /// Peers discovered during get_peers lookups.
-    peers: [256]@import("net_compat").Address = undefined,
+    peers: [256]net.Address = undefined,
     peer_count: usize = 0,
     state: State = .in_progress,
     /// Type of lookup.
@@ -130,7 +131,7 @@ pub const Lookup = struct {
         self: *Lookup,
         from: NodeId,
         new_nodes: ?[]const NodeInfo,
-        new_peers: ?[]const @import("net_compat").Address,
+        new_peers: ?[]const net.Address,
         token: ?[]const u8,
     ) void {
         // Mark the node as responded and save token
@@ -227,7 +228,7 @@ pub const Lookup = struct {
     }
 
     /// Get discovered peers.
-    pub fn getPeers(self: *const Lookup) []const @import("net_compat").Address {
+    pub fn getPeers(self: *const Lookup) []const net.Address {
         return self.peers[0..self.peer_count];
     }
 
@@ -292,7 +293,7 @@ test "lookup seed populates candidates" {
     for (0..10) |_| {
         _ = table.addNode(.{
             .id = node_id.generateRandom(&rng),
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
         }, now);
     }
 
@@ -312,7 +313,7 @@ test "nextToQuery returns alpha nodes" {
         id[19] = @intCast(i + 1);
         lk.addCandidate(.{
             .id = id,
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
         });
     }
 
@@ -330,7 +331,7 @@ test "nextToQuery respects alpha as concurrent in-flight limit" {
         id[19] = @intCast(i + 1);
         lk.addCandidate(.{
             .id = id,
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
         });
     }
 
@@ -355,7 +356,7 @@ test "lookup completes when no pending candidates" {
     id[19] = 1;
     lk.addCandidate(.{
         .id = id,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     });
 
     var buf: [alpha]NodeInfo = undefined;
@@ -375,7 +376,7 @@ test "handleResponse adds new candidates" {
     id1[19] = 1;
     lk.addCandidate(.{
         .id = id1,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     });
 
     var buf: [alpha]NodeInfo = undefined;
@@ -387,7 +388,7 @@ test "handleResponse adds new candidates" {
         nid[19] = @intCast(i + 10);
         n.* = .{
             .id = nid,
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 10) }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 10) }, 6881),
         };
     }
 
@@ -403,15 +404,15 @@ test "handleResponse collects peers" {
     id1[19] = 1;
     lk.addCandidate(.{
         .id = id1,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     });
 
     var buf: [alpha]NodeInfo = undefined;
     _ = lk.nextToQuery(&buf);
 
-    const peers = [_]@import("net_compat").Address{
-        @import("net_compat").Address.initIp4(.{ 172, 16, 0, 1 }, 51413),
-        @import("net_compat").Address.initIp4(.{ 172, 16, 0, 2 }, 51414),
+    const peers = [_]net.Address{
+        net.Address.initIp4(.{ 172, 16, 0, 1 }, 51413),
+        net.Address.initIp4(.{ 172, 16, 0, 2 }, 51414),
     };
 
     lk.handleResponse(id1, null, &peers, null);
@@ -426,23 +427,23 @@ test "peer deduplication" {
     id1[19] = 1;
     lk.addCandidate(.{
         .id = id1,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     });
 
     var buf: [alpha]NodeInfo = undefined;
     _ = lk.nextToQuery(&buf);
 
-    const peer = @import("net_compat").Address.initIp4(.{ 172, 16, 0, 1 }, 51413);
+    const peer = net.Address.initIp4(.{ 172, 16, 0, 1 }, 51413);
 
-    lk.handleResponse(id1, null, &[_]@import("net_compat").Address{peer}, null);
+    lk.handleResponse(id1, null, &[_]net.Address{peer}, null);
     var id2: NodeId = @as([20]u8, @splat(0));
     id2[19] = 2;
     lk.addCandidate(.{
         .id = id2,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 2 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 2 }, 6881),
     });
     lk.candidates[1].state = .queried;
-    lk.handleResponse(id2, null, &[_]@import("net_compat").Address{peer}, null);
+    lk.handleResponse(id2, null, &[_]net.Address{peer}, null);
 
     try std.testing.expectEqual(@as(usize, 1), lk.peer_count);
 }
@@ -455,7 +456,7 @@ test "candidate deduplication" {
     id[19] = 1;
     const info = NodeInfo{
         .id = id,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     };
 
     lk.addCandidate(info);

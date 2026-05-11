@@ -1,5 +1,6 @@
 const std = @import("std");
 const node_id = @import("node_id.zig");
+const net = @import("net_compat");
 const NodeId = node_id.NodeId;
 const NodeInfo = node_id.NodeInfo;
 const Random = @import("../runtime/random.zig").Random;
@@ -277,7 +278,7 @@ test "add node to routing table" {
 
     const other = NodeInfo{
         .id = node_id.generateRandom(&rng),
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     };
 
     const result = table.addNode(other, now);
@@ -294,7 +295,7 @@ test "update existing node" {
     const other_id = node_id.generateRandom(&rng);
     const info = NodeInfo{
         .id = other_id,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     };
 
     _ = table.addNode(info, now);
@@ -317,7 +318,7 @@ test "bucket full returns bucket_full" {
         id[19] = @intCast(i + 1); // ensure unique
         _ = table.addNode(.{
             .id = id,
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
             .ever_responded = true,
         }, now);
     }
@@ -330,7 +331,7 @@ test "bucket full returns bucket_full" {
     extra_id[19] = 0xFF;
     const result = table.addNode(.{
         .id = extra_id,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 99 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 99 }, 6881),
     }, now);
 
     try std.testing.expect(result == .bucket_full);
@@ -350,7 +351,7 @@ test "bad node gets replaced" {
         id[19] = @intCast(i + 1);
         _ = table.addNode(.{
             .id = id,
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
         }, now);
         if (i == 0) bad_id = id;
     }
@@ -365,7 +366,7 @@ test "bad node gets replaced" {
     new_id[19] = 0xAA;
     const result = table.addNode(.{
         .id = new_id,
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 200 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 200 }, 6881),
     }, now);
 
     try std.testing.expect(result == .replaced);
@@ -382,7 +383,7 @@ test "findClosest returns sorted results" {
     for (0..20) |_| {
         _ = table.addNode(.{
             .id = node_id.generateRandom(&rng),
-            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+            .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
         }, now);
     }
 
@@ -407,7 +408,7 @@ test "findClosest clamps after collecting more than 255 nodes" {
         for (0..2) |slot| {
             _ = table.addNode(.{
                 .id = node_id.randomIdInBucket(&rng, own_id, @intCast(bucket)),
-                .address = @import("net_compat").Address.initIp4(.{
+                .address = net.Address.initIp4(.{
                     10,
                     @intCast(bucket),
                     @intCast(slot),
@@ -433,7 +434,7 @@ test "needsRefresh detects stale buckets" {
     // Add a node -- bucket is fresh
     const other = NodeInfo{
         .id = node_id.generateRandom(&rng),
-        .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
     };
     _ = table.addNode(other, now);
 

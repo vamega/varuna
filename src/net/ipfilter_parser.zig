@@ -1,4 +1,5 @@
 const std = @import("std");
+const net = @import("net_compat");
 const BanList = @import("ban_list.zig").BanList;
 const log = std.log.scoped(.ipfilter_parser);
 
@@ -129,7 +130,7 @@ fn parseDatLine(line: []const u8) ?DatEntry {
     const access_level = std.fmt.parseInt(u32, access_part, 10) catch return null;
 
     // Parse range: "startIP - endIP". eMule writes zero-padded octets
-    // ("001.009.096.105"), which `@import("net_compat").Address.parseIp4` rejects with
+    // ("001.009.096.105"), which `net.Address.parseIp4` rejects with
     // `error.NonCanonical`. Use a DAT-aware parser that strips leading
     // zeros per octet before delegating.
     const range = parseDatRange(range_part) orelse return null;
@@ -260,10 +261,10 @@ test "parses eMule DAT format" {
     try std.testing.expectEqual(@as(usize, 2), result.imported);
     try std.testing.expectEqual(@as(usize, 0), result.errors);
 
-    const addr = @import("net_compat").Address.parseIp4("1.9.96.105", 0) catch unreachable;
+    const addr = net.Address.parseIp4("1.9.96.105", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr));
 
-    const addr2 = @import("net_compat").Address.parseIp4("10.0.0.1", 0) catch unreachable;
+    const addr2 = net.Address.parseIp4("10.0.0.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr2));
 }
 
@@ -279,8 +280,8 @@ test "access level above 127 is not blocked" {
     const result = parseFile(&bl, data, .dat);
     try std.testing.expectEqual(@as(usize, 1), result.imported);
 
-    const blocked = @import("net_compat").Address.parseIp4("1.2.3.4", 0) catch unreachable;
-    const allowed = @import("net_compat").Address.parseIp4("2.3.4.5", 0) catch unreachable;
+    const blocked = net.Address.parseIp4("1.2.3.4", 0) catch unreachable;
+    const allowed = net.Address.parseIp4("2.3.4.5", 0) catch unreachable;
 
     try std.testing.expect(bl.isBanned(blocked));
     try std.testing.expect(!bl.isBanned(allowed));
@@ -299,7 +300,7 @@ test "parses P2P plaintext format" {
     try std.testing.expectEqual(@as(usize, 2), result.imported);
     try std.testing.expectEqual(@as(usize, 0), result.errors);
 
-    const addr = @import("net_compat").Address.parseIp4("1.9.96.105", 0) catch unreachable;
+    const addr = net.Address.parseIp4("1.9.96.105", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr));
 }
 
@@ -317,10 +318,10 @@ test "parses CIDR format" {
     try std.testing.expectEqual(@as(usize, 2), result.imported);
     try std.testing.expectEqual(@as(usize, 0), result.errors);
 
-    const addr = @import("net_compat").Address.parseIp4("10.0.0.1", 0) catch unreachable;
+    const addr = net.Address.parseIp4("10.0.0.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr));
 
-    const addr2 = @import("net_compat").Address.parseIp4("192.168.1.1", 0) catch unreachable;
+    const addr2 = net.Address.parseIp4("192.168.1.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr2));
 }
 
@@ -387,7 +388,7 @@ test "clearSource before reimport" {
     const data1 = "10.0.0.0/8\n";
     _ = parseFile(&bl, data1, .cidr);
 
-    const addr = @import("net_compat").Address.parseIp4("10.0.0.1", 0) catch unreachable;
+    const addr = net.Address.parseIp4("10.0.0.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr));
 
     // Second import (different data) -- should replace
@@ -398,6 +399,6 @@ test "clearSource before reimport" {
     try std.testing.expect(!bl.isBanned(addr));
 
     // New range should be present
-    const addr2 = @import("net_compat").Address.parseIp4("192.168.1.1", 0) catch unreachable;
+    const addr2 = net.Address.parseIp4("192.168.1.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr2));
 }

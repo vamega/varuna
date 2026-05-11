@@ -46,6 +46,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const thread = @import("thread_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -1430,7 +1433,7 @@ fn doAccept(listen_fd: posix.fd_t) anyerror!ifc.Accepted {
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     const flags: u32 = posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
     const fd = try posix.accept(listen_fd, @ptrCast(&addr_storage), &addr_len, flags);
-    const addr = @import("net_compat").Address.initPosix(@ptrCast(@alignCast(&addr_storage)));
+    const addr = net.Address.initPosix(@ptrCast(@alignCast(&addr_storage)));
     return .{ .fd = fd, .addr = addr };
 }
 
@@ -1489,7 +1492,7 @@ test "EpollMmapIO timeout fires after deadline" {
     var attempts: u32 = 0;
     while (ctx.calls == 0 and attempts < 200) : (attempts += 1) {
         try io.tick(0);
-        @import("thread_compat").sleep(1_000_000);
+        thread.sleep(1_000_000);
     }
 
     try testing.expectEqual(@as(u32, 1), ctx.calls);
@@ -1629,7 +1632,7 @@ test "EpollMmapIO mmap-backed pwrite + pread round-trip" {
     var io = try skipIfUnavailable();
     defer io.deinit();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     // O_RDWR — `mmap PROT_READ | PROT_WRITE` against a `MAP_SHARED`
     // mapping requires the underlying fd to allow both. `createFile`
@@ -1691,7 +1694,7 @@ test "EpollMmapIO read past EOF returns zero bytes" {
     var io = try skipIfUnavailable();
     defer io.deinit();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     // O_RDWR — required by mmap on the post-truncate read path.
     const file = try tmp.dir.createFile("mmap_eof", .{ .truncate = true, .read = true });

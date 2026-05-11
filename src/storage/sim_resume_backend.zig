@@ -7,7 +7,7 @@
 //!   - Per-table `std.AutoHashMapUnmanaged` / `std.StringHashMapUnmanaged`
 //!     for the same access shape as the SQLite tables. Owned strings
 //!     are duped on insert so callers can free their inputs immediately.
-//!   - `@import("sync_compat").Mutex` for the same multi-thread access pattern as
+//!   - `sync.Mutex` for the same multi-thread access pattern as
 //!     `SQLITE_OPEN_FULLMUTEX` — workers, RPC handlers, queue manager
 //!     all share one backend instance.
 //!   - `FaultConfig` knobs let BUGGIFY-shaped tests inject commit
@@ -19,6 +19,8 @@
 const std = @import("std");
 
 const state_db = @import("state_db.zig");
+const sync = @import("sync_compat");
+const time = @import("time_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 
 pub const SimResumeBackend = struct {
@@ -67,7 +69,7 @@ pub const SimResumeBackend = struct {
     /// Mirrors `SQLITE_OPEN_FULLMUTEX`: every public method takes the
     /// mutex. Multiple worker threads / RPC handlers can share one
     /// backend instance.
-    mutex: @import("sync_compat").Mutex = .{},
+    mutex: sync.Mutex = .{},
     /// Per-instance RNG so tests can swap seeds without a global.
     rng: std.Random.DefaultPrng,
     fault_config: FaultConfig = .{},
@@ -832,7 +834,7 @@ pub const SimResumeBackend = struct {
             .start_addr = owned_start,
             .end_addr = owned_end,
             .source = source,
-            .created_at = @import("time_compat").timestamp(),
+            .created_at = time.timestamp(),
         });
     }
 

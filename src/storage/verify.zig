@@ -1,5 +1,6 @@
 const std = @import("std");
 const crypto = @import("../crypto/root.zig");
+const fs = @import("fs_compat");
 const Sha1 = crypto.Sha1;
 const Sha256 = crypto.Sha256;
 const io_backend = @import("../io/backend.zig");
@@ -701,10 +702,10 @@ test "recheck existing on-disk pieces" {
     );
     defer std.testing.allocator.free(input);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(std.testing.allocator, &.{
+    const target_root = try fs.path.join(std.testing.allocator, &.{
         ".zig-cache",
         "tmp",
         &tmp.sub_path,

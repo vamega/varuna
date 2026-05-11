@@ -1,6 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const fs = @import("fs_compat");
 const EventLoop = varuna.io.event_loop.EventLoop;
 const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
 const Session = varuna.torrent.session.Session;
@@ -92,10 +93,10 @@ test "VirtualPeer seeder transfers a piece to EventLoop downloader" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash);
     defer allocator.free(torrent_bytes);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const data_root = try @import("fs_compat").path.join(allocator, &.{
+    const data_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
     defer allocator.free(data_root);

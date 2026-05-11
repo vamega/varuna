@@ -1,6 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const io_interface = @import("io_interface.zig");
+const net = @import("net_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 const session_mod = @import("../torrent/session.zig");
@@ -84,7 +85,7 @@ pub const Peer = struct {
     mode: PeerMode = .outbound,
     transport: Transport = .tcp,
     torrent_id: TorrentId = 0,
-    address: @import("net_compat").Address = undefined,
+    address: net.Address = undefined,
     utp_slot: ?u16 = null, // UtpManager slot index (only for uTP peers)
 
     // Recv state: small header buffer, then body on demand

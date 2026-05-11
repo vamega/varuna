@@ -71,6 +71,7 @@
 //! `injectRandomFault` against the in-flight heap.
 
 const std = @import("std");
+const fs = @import("fs_compat");
 const testing = std.testing;
 
 const varuna = @import("varuna");
@@ -192,10 +193,10 @@ const SeedOutcome = struct {
 fn runInitSyncSeed(seed: u64) !SeedOutcome {
     const allocator = testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -257,10 +258,10 @@ fn runInitSyncSeed(seed: u64) !SeedOutcome {
 fn runFallbackTruncateSeed(seed: u64) !SeedOutcome {
     const allocator = testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -311,10 +312,10 @@ fn runFallbackTruncateSeed(seed: u64) !SeedOutcome {
 fn runRoundTrip2SpanSeed(seed: u64) !SeedOutcome {
     const allocator = testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -390,10 +391,10 @@ fn runRoundTrip2SpanSeed(seed: u64) !SeedOutcome {
 fn runRoundTrip3SpanSeed(seed: u64) !SeedOutcome {
     const allocator = testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);

@@ -17,6 +17,10 @@
 //! `zig build test` (full suite).
 
 const std = @import("std");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const thread = @import("thread_compat");
+const time = @import("time_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
 const linux = std.os.linux;
@@ -138,7 +142,7 @@ fn createHttpListenSocket() !struct { fd: posix.fd_t, port: u16 } {
     );
     errdefer posix.close(fd);
 
-    var addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
+    var addr = try net.Address.parseIp4("127.0.0.1", 0);
     var enable: c_int = 1;
     try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&enable));
     try posix.bind(fd, &addr.any, addr.getOsSockLen());
@@ -147,7 +151,7 @@ fn createHttpListenSocket() !struct { fd: posix.fd_t, port: u16 } {
     var bound: posix.sockaddr.storage = undefined;
     var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     try posix.getsockname(fd, @ptrCast(&bound), &len);
-    const bound_addr = @import("net_compat").Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
+    const bound_addr = net.Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
     return .{ .fd = fd, .port = bound_addr.getPort() };
 }
 
@@ -156,8 +160,8 @@ const HttpCloseServerCtx = struct {
 };
 
 fn runCloseDelimitedHttpServer(ctx: *HttpCloseServerCtx) void {
-    const deadline_ns = @import("time_compat").nanoTimestamp() + 5 * std.time.ns_per_s;
-    const conn_fd = while (@import("time_compat").nanoTimestamp() < deadline_ns) {
+    const deadline_ns = time.nanoTimestamp() + 5 * std.time.ns_per_s;
+    const conn_fd = while (time.nanoTimestamp() < deadline_ns) {
         break posix.accept(
             ctx.listen_fd,
             null,
@@ -165,7 +169,7 @@ fn runCloseDelimitedHttpServer(ctx: *HttpCloseServerCtx) void {
             posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
         ) catch |err| switch (err) {
             error.WouldBlock => {
-                @import("thread_compat").sleep(1_000_000);
+                thread.sleep(1_000_000);
                 continue;
             },
             else => return,
@@ -175,10 +179,10 @@ fn runCloseDelimitedHttpServer(ctx: *HttpCloseServerCtx) void {
 
     var buf: [1024]u8 = undefined;
     var used: usize = 0;
-    while (used < buf.len and @import("time_compat").nanoTimestamp() < deadline_ns) {
+    while (used < buf.len and time.nanoTimestamp() < deadline_ns) {
         const n = posix.recv(conn_fd, buf[used..], 0) catch |err| switch (err) {
             error.WouldBlock => {
-                @import("thread_compat").sleep(1_000_000);
+                thread.sleep(1_000_000);
                 continue;
             },
             else => return,
@@ -313,7 +317,7 @@ test "EpollPosixIO recv rearm after peer close delivers EOF" {
     var attempts: u32 = 0;
     while (ctx.calls < 2 and attempts < 100) : (attempts += 1) {
         try io.tick(0);
-        @import("thread_compat").sleep(1_000_000);
+        thread.sleep(1_000_000);
     }
 
     try testing.expectEqual(@as(u32, 2), ctx.calls);
@@ -354,7 +358,7 @@ test "EpollPosixIO HttpExecutor completes close-delimited response" {
     while (!result.done and attempts < 1000) : (attempts += 1) {
         executor.tick();
         try io.tick(0);
-        @import("thread_compat").sleep(1_000_000);
+        thread.sleep(1_000_000);
     }
 
     try testing.expect(result.done);
@@ -382,7 +386,7 @@ test "EpollPosixIO multiple timers fire in deadline order" {
     var attempts: u32 = 0;
     while (counter.timer_count < 3 and attempts < 200) : (attempts += 1) {
         try io.tick(0);
-        @import("thread_compat").sleep(1_000_000); // 1ms between polls
+        thread.sleep(1_000_000); // 1ms between polls
     }
 
     try testing.expectEqual(@as(u32, 3), counter.timer_count);
@@ -421,7 +425,7 @@ test "EpollPosixIO file ops complete asynchronously via BlockingOpPool" {
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(
         "epoll_file_ops_test",
@@ -511,7 +515,7 @@ test "EpollPosixIO write-then-read round-trips through the pool" {
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(
         "epoll_rw_round_trip",
@@ -571,7 +575,7 @@ test "EpollPosixIO concurrent file ops all complete" {
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(
         "epoll_concurrent_writes",

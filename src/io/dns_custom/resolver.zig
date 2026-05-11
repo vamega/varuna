@@ -27,6 +27,8 @@ const message = @import("message.zig");
 const query_mod = @import("query.zig");
 const resolv_conf = @import("resolv_conf.zig");
 
+const net = @import("net_compat");
+const time = @import("time_compat");
 pub const Config = struct {
     /// Cache capacity (entries).
     cache_capacity: u16 = cache_mod.Cache.default_capacity,
@@ -39,7 +41,7 @@ pub const Config = struct {
     /// Override the resolv.conf-derived servers. Useful for tests
     /// (and for callers that want to point at a specific resolver).
     /// When null, the resolver loads /etc/resolv.conf at init time.
-    servers: ?[]const @import("net_compat").Address = null,
+    servers: ?[]const net.Address = null,
     /// SO_BINDTODEVICE (Linux) for the DNS UDP sockets. Plumbed
     /// through from `network.bind_device` in `varuna.toml`. Closes
     /// the bind_device DNS leak documented in
@@ -55,7 +57,7 @@ pub const Config = struct {
 
 /// Outcome handed to the caller's callback after a `resolveAsync`.
 pub const ResolveResult = union(enum) {
-    resolved: @import("net_compat").Address,
+    resolved: net.Address,
     nx_domain,
     failed: anyerror,
 };
@@ -69,7 +71,7 @@ pub fn DnsResolverOf(comptime IO: type) type {
         allocator: std.mem.Allocator,
         io: *IO,
         config: Config,
-        servers_storage: [resolv_conf.max_nameservers]@import("net_compat").Address = undefined,
+        servers_storage: [resolv_conf.max_nameservers]net.Address = undefined,
         servers_len: u8 = 0,
         cache: cache_mod.Cache,
 
@@ -102,14 +104,14 @@ pub fn DnsResolverOf(comptime IO: type) type {
             self.cache.deinit(allocator);
         }
 
-        pub fn servers(self: *const Self) []const @import("net_compat").Address {
+        pub fn servers(self: *const Self) []const net.Address {
             return self.servers_storage[0..self.servers_len];
         }
 
         // ── Async resolution ────────────────────────────────────
 
         pub const AsyncResult = union(enum) {
-            resolved: @import("net_compat").Address,
+            resolved: net.Address,
             nx_domain,
             failed: anyerror,
             pending: *ResolveJob,
@@ -223,8 +225,8 @@ pub fn DnsResolverOf(comptime IO: type) type {
 
                 const first = answers.list[0];
                 var addr = switch (first.family) {
-                    .v4 => @import("net_compat").Address.initIp4(first.bytes[0..4].*, self.port),
-                    .v6 => @import("net_compat").Address.initIp6(first.bytes[0..16].*, self.port, 0, 0),
+                    .v4 => net.Address.initIp4(first.bytes[0..4].*, self.port),
+                    .v6 => net.Address.initIp6(first.bytes[0..16].*, self.port, 0, 0),
                 };
                 addr.setPort(self.port);
 
@@ -305,15 +307,15 @@ pub fn DnsResolverOf(comptime IO: type) type {
 
         /// Fast-path for numeric IPs. Returns null if `host` is not a
         /// numeric address; caller should then issue a full resolve.
-        pub fn parseNumericIp(host: []const u8, port: u16) ?@import("net_compat").Address {
-            if (@import("net_compat").Address.parseIp4(host, port)) |a| return a else |_| {}
-            if (@import("net_compat").Address.parseIp6(host, port)) |a| return a else |_| {}
+        pub fn parseNumericIp(host: []const u8, port: u16) ?net.Address {
+            if (net.Address.parseIp4(host, port)) |a| return a else |_| {}
+            if (net.Address.parseIp6(host, port)) |a| return a else |_| {}
             return null;
         }
 
         /// Cache lookup helper — returns null on cold miss or expired.
         pub fn cacheLookup(self: *Self, host: []const u8, port: u16) ?ResolveResult {
-            const now = @import("time_compat").timestamp();
+            const now = time.timestamp();
             const entry = self.cache.get(host, now) orelse return null;
             return switch (entry) {
                 .positive => |p| blk: {
@@ -344,9 +346,9 @@ pub fn DnsResolverOf(comptime IO: type) type {
             self: *Self,
             allocator: std.mem.Allocator,
             host: []const u8,
-            address: @import("net_compat").Address,
+            address: net.Address,
         ) void {
-            const now = @import("time_compat").timestamp();
+            const now = time.timestamp();
             // No authoritative TTL available here; use cap as fixed
             // lifetime (matches threadpool backend's fallback shape).
             self.cache.putPositive(
@@ -365,10 +367,10 @@ pub fn DnsResolverOf(comptime IO: type) type {
             self: *Self,
             allocator: std.mem.Allocator,
             host: []const u8,
-            address: @import("net_compat").Address,
+            address: net.Address,
             answer_ttl_s: u32,
         ) void {
-            const now = @import("time_compat").timestamp();
+            const now = time.timestamp();
             self.cache.putPositive(
                 allocator,
                 host,
@@ -380,7 +382,7 @@ pub fn DnsResolverOf(comptime IO: type) type {
         }
 
         pub fn cacheNxdomain(self: *Self, allocator: std.mem.Allocator, host: []const u8) void {
-            const now = @import("time_compat").timestamp();
+            const now = time.timestamp();
             self.cache.putNegative(
                 allocator,
                 host,
@@ -413,7 +415,7 @@ test "ResolveResult union variants compile" {
     _ = r1;
     const r2 = ResolveResult{ .failed = error.DnsTimeout };
     _ = r2;
-    const r3 = ResolveResult{ .resolved = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80) };
+    const r3 = ResolveResult{ .resolved = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80) };
     _ = r3;
 }
 
@@ -443,9 +445,9 @@ test "DnsResolverOf.init with explicit servers (no IO calls)" {
     const StubIO = struct {};
     var stub_io: StubIO = .{};
     const R = DnsResolverOf(StubIO);
-    const srvs = [_]@import("net_compat").Address{
-        @import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53),
-        @import("net_compat").Address.initIp4(.{ 1, 1, 1, 1 }, 53),
+    const srvs = [_]net.Address{
+        net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
+        net.Address.initIp4(.{ 1, 1, 1, 1 }, 53),
     };
     var r = try R.init(testing.allocator, &stub_io, .{ .servers = &srvs });
     defer r.deinit(testing.allocator);
@@ -456,7 +458,7 @@ test "DnsResolverOf.init rejects empty server list" {
     const StubIO = struct {};
     var stub_io: StubIO = .{};
     const R = DnsResolverOf(StubIO);
-    const srvs: [0]@import("net_compat").Address = .{};
+    const srvs: [0]net.Address = .{};
     try testing.expectError(error.NoNameservers, R.init(testing.allocator, &stub_io, .{ .servers = &srvs }));
 }
 
@@ -464,11 +466,11 @@ test "DnsResolverOf cache helpers store and retrieve" {
     const StubIO = struct {};
     var stub_io: StubIO = .{};
     const R = DnsResolverOf(StubIO);
-    const srvs = [_]@import("net_compat").Address{@import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53)};
+    const srvs = [_]net.Address{net.Address.initIp4(.{ 8, 8, 8, 8 }, 53)};
     var r = try R.init(testing.allocator, &stub_io, .{ .servers = &srvs });
     defer r.deinit(testing.allocator);
 
-    const addr = @import("net_compat").Address.initIp4(.{ 9, 9, 9, 9 }, 0);
+    const addr = net.Address.initIp4(.{ 9, 9, 9, 9 }, 0);
     r.cacheAuthoritative(testing.allocator, "x.test", addr, 600);
     const got = r.cacheLookup("x.test", 8080) orelse return error.UnexpectedNullCacheLookup;
     switch (got) {
@@ -481,7 +483,7 @@ test "DnsResolverOf cacheNxdomain reports nx_domain" {
     const StubIO = struct {};
     var stub_io: StubIO = .{};
     const R = DnsResolverOf(StubIO);
-    const srvs = [_]@import("net_compat").Address{@import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53)};
+    const srvs = [_]net.Address{net.Address.initIp4(.{ 8, 8, 8, 8 }, 53)};
     var r = try R.init(testing.allocator, &stub_io, .{ .servers = &srvs });
     defer r.deinit(testing.allocator);
 

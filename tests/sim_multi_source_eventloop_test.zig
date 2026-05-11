@@ -45,6 +45,8 @@
 //! is exercised end-to-end without waiting on the new accessor.
 
 const std = @import("std");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
 
@@ -76,8 +78,8 @@ const block_size: u32 = 16 * 1024;
 
 const max_ticks: u32 = 4096;
 
-fn syntheticAddr(idx: u8) @import("net_compat").Address {
-    return @import("net_compat").Address.initIp4(.{ 10, 0, 1, idx + 1 }, 0);
+fn syntheticAddr(idx: u8) net.Address {
+    return net.Address.initIp4(.{ 10, 0, 1, idx + 1 }, 0);
 }
 
 /// Build minimal bencoded metainfo for a 1-piece × 64 KiB torrent.
@@ -124,9 +126,9 @@ fn runScenario(seed: u64, opts: ScenarioOpts) !void {
     // ── 2. Build the torrent metainfo and load it ──────────────
     const torrent_bytes = try buildTorrentBytes(arena.allocator(), &piece_hash);
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
-    const data_root = try @import("fs_compat").path.join(arena.allocator(), &.{
+    const data_root = try fs.path.join(arena.allocator(), &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
 

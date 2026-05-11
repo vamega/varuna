@@ -10,7 +10,7 @@
 //! NoSpaceLeft, fsync -> InputOutput, write -> NoSpaceLeft, read ->
 //! InputOutput) that the BUGGIFY harness will eventually wrap.
 //!
-//! PieceStore intentionally still uses real `@import("fs_compat").cwd().createFile`
+//! PieceStore intentionally still uses real `fs.cwd().createFile`
 //! to open the on-disk files — the tested surface is the *async*
 //! pre-allocation + flush + per-piece I/O, not the file-open path.
 //! Files end up zero-length under SimIO (no real kernel fallocate
@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const varuna = @import("varuna");
+const fs = @import("fs_compat");
 const Session = varuna.torrent.session.Session;
 const writer_mod = varuna.storage.writer;
 const sim_io_mod = varuna.io.sim_io;
@@ -67,10 +68,10 @@ const torrent_3file =
 test "PieceStoreOf(SimIO): init + sync happy path" {
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -97,10 +98,10 @@ test "PieceStoreOf(SimIO): init + sync happy path" {
 test "PieceStoreOf(SimIO): fallocate fault propagates from init" {
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -125,10 +126,10 @@ test "PieceStoreOf(SimIO): fallocate fault propagates from init" {
 test "PieceStoreOf(SimIO): fsync fault propagates from sync" {
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -157,10 +158,10 @@ test "PieceStoreOf(SimIO): do_not_download priority skips fallocate" {
     // -> init succeeds even with fallocate_error_probability=1.0.
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -199,10 +200,10 @@ test "PieceStoreOf(SimIO): writePiece + readPiece across two spans" {
     // readPiece must match what writePiece accepted.
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -240,10 +241,10 @@ test "PieceStoreOf(SimIO): writePiece propagates SimIO write fault" {
     // call returns rather than wedging on tick().
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -275,10 +276,10 @@ test "PieceStoreOf(SimIO): readPiece propagates SimIO read fault" {
     // readPiece must surface the first one.
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -310,10 +311,10 @@ test "PieceStoreOf(SimIO): fallocate OperationNotSupported triggers truncate fal
     // length. With truncate succeeding, init must return cleanly.
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -348,10 +349,10 @@ test "PieceStoreOf(SimIO): truncate fault propagates from fallback path" {
     // PieceStore.init must surface InputOutput, not silently succeed.
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -379,10 +380,10 @@ test "PieceStoreOf(SimIO): writePiece + readPiece across three spans" {
     // three completions land in sequence.
     const allocator = std.testing.allocator;
 
-    var tmp = @import("fs_compat").tmpDir(.{});
+    var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try @import("fs_compat").path.join(allocator, &.{
+    const target_root = try fs.path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
