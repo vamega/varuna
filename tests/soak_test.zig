@@ -1,9 +1,9 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const Clock = varuna.runtime.Clock;
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
-const time = @import("time_compat");
 const Bitfield = varuna.bitfield.Bitfield;
 const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
 
@@ -186,7 +186,7 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     const start_fd_count = countOpenFds();
-    const start_time = time.milliTimestamp();
+    const start_time = Clock.realClock().nowMs();
     const duration_ms: i64 = @intCast(soak_duration_secs * 1000);
 
     var snapshots = std.ArrayList(ResourceSnapshot).empty;
@@ -201,7 +201,7 @@ pub fn main() !void {
     var iteration: usize = 0;
     var max_latency_us: i64 = 0;
 
-    while (time.milliTimestamp() - start_time < duration_ms) {
+    while (Clock.realClock().nowMs() - start_time < duration_ms) {
         const tick_start = std.time.microTimestamp();
 
         // Run soak iteration
@@ -223,7 +223,7 @@ pub fn main() !void {
         if (iteration % 100 == 0) {
             const fd_count = countOpenFds();
             try snapshots.append(allocator, .{
-                .timestamp_ms = time.milliTimestamp() - start_time,
+                .timestamp_ms = Clock.realClock().nowMs() - start_time,
                 .allocator_bytes_used = gpa.total_requested_bytes,
                 .fd_count = fd_count,
                 .tick_latency_us = latency,
@@ -237,7 +237,7 @@ pub fn main() !void {
     }
 
     const end_fd_count = countOpenFds();
-    const elapsed_ms = time.milliTimestamp() - start_time;
+    const elapsed_ms = Clock.realClock().nowMs() - start_time;
 
     // ── Report ──────────────────────────────────────────────
     std.debug.print("\n=== Soak Test Results ===\n", .{});

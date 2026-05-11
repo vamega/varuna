@@ -1,11 +1,10 @@
 //! Injected wall-clock for daemon code paths that need a wall-clock read
 //! the simulator can drive deterministically.
 //!
-//! The `.real` variant delegates to `std.time.{timestamp,milliTimestamp,
-//! nanoTimestamp}` (production). The `.sim` variant holds an absolute
-//! timestamp measured in nanoseconds; tests advance it directly,
-//! eliminating wall-clock dependency from timeout, keepalive, and
-//! token-bucket logic.
+//! The `.real` variant delegates to Zig 0.16 `std.Io.Timestamp` reads
+//! (production). The `.sim` variant holds an absolute timestamp measured
+//! in nanoseconds; tests advance it directly, eliminating wall-clock
+//! dependency from timeout, keepalive, and token-bucket logic.
 //!
 //! ## Design
 //!
@@ -20,14 +19,12 @@
 //!
 //! ## Resolutions
 //!
-//! `now()` returns `i64` seconds since the epoch (matches
-//! `time.timestamp()`). `nowMs()` returns `i64` milliseconds
-//! (matches `time.milliTimestamp()`). `nowNs()` returns `u64`
-//! nanoseconds — narrower than `time.nanoTimestamp()`'s `i128` on
-//! purpose. The whole simulation timeline (`SimIO.now_ns: u64`,
-//! `Simulator.clock_ns: u64`, `PendingEntry.deadline_ns: u64`) is
-//! already u64; matching that invariant cuts a cache line off the
-//! TokenBucket struct, lets future callers fit ns timestamps in
+//! `now()` returns `i64` seconds since the epoch. `nowMs()` returns
+//! `i64` milliseconds. `nowNs()` returns `u64` nanoseconds. The whole
+//! simulation timeline (`SimIO.now_ns: u64`, `Simulator.clock_ns: u64`,
+//! `PendingEntry.deadline_ns: u64`) is already u64; matching that
+//! invariant cuts a cache line off the TokenBucket struct, lets future
+//! callers fit ns timestamps in
 //! `std.atomic.Value(u64)`, and avoids a 128-bit conversion at every
 //! `EventLoop → SimIO` boundary.
 //!
@@ -50,7 +47,6 @@
 
 const std = @import("std");
 
-const time = @import("time_compat");
 pub const Clock = union(enum) {
     real: void,
     /// Sim clock stores absolute nanoseconds since the epoch. All three
@@ -81,30 +77,27 @@ pub const Clock = union(enum) {
         return .{ .sim = ns };
     }
 
-    /// Wall-clock seconds since the epoch. Mirrors `time.timestamp()`.
+    /// Wall-clock seconds since the epoch.
     pub fn now(self: Clock) i64 {
         return switch (self) {
-            .real => time.timestamp(),
+            .real => realNow().toSeconds(),
             .sim => |t| @intCast(t / std.time.ns_per_s),
         };
     }
 
-    /// Wall-clock milliseconds since the epoch. Mirrors
-    /// `time.milliTimestamp()`.
+    /// Wall-clock milliseconds since the epoch.
     pub fn nowMs(self: Clock) i64 {
         return switch (self) {
-            .real => time.milliTimestamp(),
+            .real => realNow().toMilliseconds(),
             .sim => |t| @intCast(t / std.time.ns_per_ms),
         };
     }
 
-    /// Wall-clock nanoseconds since the epoch. NOTE: returns `u64`,
-    /// not `i128` like `time.nanoTimestamp()` — see file header.
-    /// Production: `time.nanoTimestamp()` cast to `u64` (always
-    /// positive, won't truncate for ~half a millennium).
+    /// Wall-clock nanoseconds since the epoch. See file header for the
+    /// `u64` width rationale.
     pub fn nowNs(self: Clock) u64 {
         return switch (self) {
-            .real => @intCast(time.nanoTimestamp()),
+            .real => @intCast(realNow().toNanoseconds()),
             .sim => |t| t,
         };
     }
@@ -188,6 +181,14 @@ pub const Clock = union(enum) {
         }
     }
 };
+
+fn processIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+fn realNow() std.Io.Timestamp {
+    return std.Io.Timestamp.now(processIo(), .real);
+}
 
 /// Apply a signed delta scaled by `unit_ns` to a u64 ns timestamp,
 /// saturating at 0 on underflow. Pulled out so all three `advance*`

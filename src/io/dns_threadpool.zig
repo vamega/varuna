@@ -1,10 +1,10 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const dns = @import("dns.zig");
 const dns_cache = @import("dns_custom/cache.zig");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const sync = @import("sync_compat");
-const time = @import("time_compat");
 const TtlBounds = dns.TtlBounds;
 const Config = dns.Config;
 
@@ -91,7 +91,7 @@ pub const DnsResolver = struct {
         if (net.Address.parseIp6(host, port)) |addr| return addr else |_| {}
 
         // Check cache
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         {
             self.cache_mutex.lock();
             defer self.cache_mutex.unlock();
@@ -139,7 +139,7 @@ pub const DnsResolver = struct {
         if (net.Address.parseIp6(host, port)) |addr| return .{ .resolved = addr } else |_| {}
 
         // Check cache (non-blocking mutex)
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         {
             self.cache_mutex.lock();
             defer self.cache_mutex.unlock();
@@ -189,7 +189,7 @@ pub const DnsResolver = struct {
     /// getaddrinfo doesn't expose the authoritative TTL, so the entry
     /// is cached for the configured cap (default 1 h).
     pub fn cacheResult(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: net.Address) void {
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         self.put(allocator, host, address, now + @as(i64, self.ttl_bounds.cap_s));
     }
 
@@ -503,7 +503,7 @@ test "threadpool cache stores and retrieves entries" {
 
     // Manually insert a cache entry
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const future = time.timestamp() + 3600;
+    const future = Clock.realClock().now() + 3600;
     resolver.put(std.testing.allocator, "example.com", addr, future);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -520,7 +520,7 @@ test "threadpool cache expires entries" {
 
     // Insert an already-expired entry
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const past = time.timestamp() - 1;
+    const past = Clock.realClock().now() - 1;
     resolver.put(std.testing.allocator, "expired.test", addr, past);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -535,7 +535,7 @@ test "threadpool invalidate removes entry" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "invalidate.test", addr, time.timestamp() + 3600);
+    resolver.put(std.testing.allocator, "invalidate.test", addr, Clock.realClock().now() + 3600);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
 
     resolver.invalidate(std.testing.allocator, "invalidate.test");
@@ -555,8 +555,8 @@ test "threadpool clearAll empties cache" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "a.test", addr, time.timestamp() + 3600);
-    resolver.put(std.testing.allocator, "b.test", addr, time.timestamp() + 3600);
+    resolver.put(std.testing.allocator, "a.test", addr, Clock.realClock().now() + 3600);
+    resolver.put(std.testing.allocator, "b.test", addr, Clock.realClock().now() + 3600);
     try std.testing.expectEqual(@as(u32, 2), resolver.cache.count());
 
     resolver.clearAll(std.testing.allocator);
@@ -568,7 +568,7 @@ test "threadpool cache evicts oldest when full" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const now = time.timestamp();
+    const now = Clock.realClock().now();
 
     // Fill to capacity
     for (0..DnsResolver.max_entries) |i| {
@@ -595,7 +595,7 @@ test "threadpool cache updates existing entry without duplication" {
 
     const addr1 = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
     const addr2 = net.Address.initIp4(.{ 5, 6, 7, 8 }, 80);
-    const now = time.timestamp();
+    const now = Clock.realClock().now();
 
     resolver.put(std.testing.allocator, "update.test", addr1, now + 100);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -642,7 +642,7 @@ test "threadpool cache respects port override on hit" {
 
     // Cache an entry with port 80
     const addr = net.Address.initIp4(.{ 10, 0, 0, 1 }, 80);
-    resolver.put(std.testing.allocator, "porttest.local", addr, time.timestamp() + 3600);
+    resolver.put(std.testing.allocator, "porttest.local", addr, Clock.realClock().now() + 3600);
 
     // Resolve with different port
     const resolved = try resolver.resolve(std.testing.allocator, "porttest.local", 6969);
@@ -657,10 +657,10 @@ test "threadpool cacheResult uses configured TTL cap (1 hour default)" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const before = time.timestamp();
+    const before = Clock.realClock().now();
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
     resolver.cacheResult(std.testing.allocator, "ttl-cap.test", addr);
-    const after = time.timestamp();
+    const after = Clock.realClock().now();
 
     const entry = resolver.cache.get("ttl-cap.test", before).?;
     // Entry expires roughly `cap_s` after now (allow ±1 s for the
@@ -680,7 +680,7 @@ test "threadpool ttl_bounds.cap_s is configurable" {
     // Tighten the cap to 60 seconds for this test.
     resolver.ttl_bounds = .{ .floor_s = 30, .cap_s = 60 };
 
-    const before = time.timestamp();
+    const before = Clock.realClock().now();
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
     resolver.cacheResult(std.testing.allocator, "tight-cap.test", addr);
 

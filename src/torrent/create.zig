@@ -1,10 +1,29 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const fs = @import("fs_compat");
 const posix = @import("posix_compat");
-const time = @import("time_compat");
 const Sha1 = @import("../crypto/root.zig").Sha1;
 const Sha256 = @import("../crypto/root.zig").Sha256;
 const merkle = @import("merkle.zig");
+
+const BenchTimer = struct {
+    started: std.Io.Timestamp,
+
+    fn start() error{Unsupported}!BenchTimer {
+        return .{ .started = std.Io.Timestamp.now(processIo(), .awake) };
+    }
+
+    fn read(self: *BenchTimer) u64 {
+        const current = std.Io.Timestamp.now(processIo(), .awake);
+        const elapsed = self.started.durationTo(current).nanoseconds;
+        if (elapsed <= 0) return 0;
+        return @intCast(elapsed);
+    }
+};
+
+fn processIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
 
 pub const CreateOptions = struct {
     announce_url: []const u8,
@@ -75,7 +94,7 @@ pub fn createSingleFile(
 
     const thread_count = resolveThreadCount(options.threads);
 
-    var timer = time.Timer.start() catch null;
+    var timer = BenchTimer.start() catch null;
 
     if (thread_count <= 1 or piece_count <= 1) {
         // Sequential path: single thread or single piece
@@ -148,7 +167,7 @@ pub fn createSingleFile(
 
     // creation date
     {
-        const ts = options.creation_date orelse time.timestamp();
+        const ts = options.creation_date orelse Clock.realClock().now();
         try bencodeString(allocator, &output, "creation date");
         try output.print(allocator, "i{}e", .{ts});
     }
@@ -275,7 +294,7 @@ pub fn createDirectory(
     const piece_hashes = try allocator.alloc(u8, piece_count * 20);
     defer allocator.free(piece_hashes);
 
-    var timer = time.Timer.start() catch null;
+    var timer = BenchTimer.start() catch null;
 
     try hashMultiFilePieces(allocator, files.items, piece_length, piece_hashes);
 
@@ -334,7 +353,7 @@ pub fn createDirectory(
 
     // creation date
     {
-        const ts = options.creation_date orelse time.timestamp();
+        const ts = options.creation_date orelse Clock.realClock().now();
         try bencodeString(allocator, &output, "creation date");
         try output.print(allocator, "i{}e", .{ts});
     }

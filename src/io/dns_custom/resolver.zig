@@ -20,6 +20,7 @@
 //! and other deferred items.
 
 const std = @import("std");
+const Clock = @import("../../runtime/clock.zig").Clock;
 
 const dns = @import("../dns.zig");
 const cache_mod = @import("cache.zig");
@@ -28,7 +29,6 @@ const query_mod = @import("query.zig");
 const resolv_conf = @import("resolv_conf.zig");
 
 const net = @import("net_compat");
-const time = @import("time_compat");
 pub const Config = struct {
     /// Cache capacity (entries).
     cache_capacity: u16 = cache_mod.Cache.default_capacity,
@@ -315,7 +315,7 @@ pub fn DnsResolverOf(comptime IO: type) type {
 
         /// Cache lookup helper — returns null on cold miss or expired.
         pub fn cacheLookup(self: *Self, host: []const u8, port: u16) ?ResolveResult {
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             const entry = self.cache.get(host, now) orelse return null;
             return switch (entry) {
                 .positive => |p| blk: {
@@ -348,7 +348,7 @@ pub fn DnsResolverOf(comptime IO: type) type {
             host: []const u8,
             address: net.Address,
         ) void {
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             // No authoritative TTL available here; use cap as fixed
             // lifetime (matches threadpool backend's fallback shape).
             self.cache.putPositive(
@@ -370,7 +370,7 @@ pub fn DnsResolverOf(comptime IO: type) type {
             address: net.Address,
             answer_ttl_s: u32,
         ) void {
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             self.cache.putPositive(
                 allocator,
                 host,
@@ -382,7 +382,7 @@ pub fn DnsResolverOf(comptime IO: type) type {
         }
 
         pub fn cacheNxdomain(self: *Self, allocator: std.mem.Allocator, host: []const u8) void {
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             self.cache.putNegative(
                 allocator,
                 host,

@@ -4,9 +4,9 @@ const fs = @import("fs_compat");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
 const thread_compat = @import("thread_compat");
-const time = @import("time_compat");
 const linux = std.os.linux;
 const varuna = @import("varuna");
+const Clock = varuna.runtime.Clock;
 const CountingAllocator = @import("counting_allocator.zig").CountingAllocator;
 const Stats = @import("counting_allocator.zig").Stats;
 
@@ -32,6 +32,25 @@ const peer_policy = varuna.io.peer_policy;
 const pex_mod = varuna.net.pex;
 const seed_handler = varuna.io.seed_handler;
 const utp_handler = varuna.io.utp_handler;
+
+const BenchTimer = struct {
+    started: std.Io.Timestamp,
+
+    fn start() error{Unsupported}!BenchTimer {
+        return .{ .started = std.Io.Timestamp.now(processIo(), .awake) };
+    }
+
+    fn read(self: *BenchTimer) u64 {
+        const current = std.Io.Timestamp.now(processIo(), .awake);
+        const elapsed = self.started.durationTo(current).nanoseconds;
+        if (elapsed <= 0) return 0;
+        return @intCast(elapsed);
+    }
+};
+
+fn processIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
 
 pub const Config = struct {
     iterations: usize = 1_000,
@@ -125,7 +144,7 @@ pub fn run(
 fn makeResult(
     scenario: []const u8,
     iterations: usize,
-    timer: *time.Timer,
+    timer: *BenchTimer,
     checksum: u64,
     alloc_counter: *CountingAllocator,
 ) Result {
@@ -160,7 +179,7 @@ fn runPeerScan(
         peer.peer_interested = (idx & 1) == 0;
         peer.am_choking = (idx & 3) == 0;
         peer.send_pending = (idx & 7) == 0;
-        peer.last_activity = time.timestamp() - @as(i64, @intCast(idx % 90));
+        peer.last_activity = Clock.realClock().now() - @as(i64, @intCast(idx % 90));
         peer.bytes_downloaded_from = idx *% 4096;
         peer.bytes_uploaded_to = idx *% 2048;
         peer.current_dl_speed = idx *% 13;
@@ -168,7 +187,7 @@ fn runPeerScan(
         try active_slots.append(allocator, @intCast(idx));
     }
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
     var interested_slots: [varuna.io.event_loop.max_peers]u16 = undefined;
 
@@ -178,7 +197,7 @@ fn runPeerScan(
             const peer = &peers[slot];
             if (peer.state == .free or peer.state == .disconnecting) continue;
             if (peer.mode == .inbound) continue;
-            if (peer.last_activity != 0 and (time.timestamp() - peer.last_activity) > 60) {
+            if (peer.last_activity != 0 and (Clock.realClock().now() - peer.last_activity) > 60) {
                 timeout_count += 1;
             }
         }
@@ -244,7 +263,7 @@ fn runRequestBatch(
     }
 
     const request_size = 17;
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -307,7 +326,7 @@ fn runPeerAcceptBurst(
     }
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
 
     for (threads, workers) |*thread, *worker| {
         thread.* = try std.Thread.spawn(.{}, peerConnectWorker, .{worker});
@@ -382,7 +401,7 @@ fn runSeedBatch(
     defer allocator.free(piece_data);
     for (piece_data, 0..) |*byte, idx| byte.* = @truncate(idx *% 17 +% 11);
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -433,7 +452,7 @@ fn runPieceBufferCycle(
     };
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -487,7 +506,7 @@ fn runSeedPlaintextBurst(
     event_loop.markActivePeer(0);
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -537,7 +556,7 @@ fn runSeedSendCopyBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -595,7 +614,7 @@ fn runSeedSendmsgBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -683,7 +702,7 @@ fn runSeedSpliceBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -740,7 +759,7 @@ fn runHttpResponse(
         .extra_headers = "X-Benchmark: 1\r\n",
     };
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -768,7 +787,7 @@ fn runExtensionDecode(
     const payload = try varuna.net.extensions.encodeExtensionHandshakeFull(allocator, 6881, false, 262_144, true);
     defer allocator.free(payload);
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -797,7 +816,7 @@ fn runUtMetadataDecode(
     @memcpy(payload[0..header.len], header);
     @memcpy(payload[header.len..], piece_data);
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -893,7 +912,7 @@ fn runApiBurst(
     thread_compat.sleep(10 * std.time.ns_per_ms);
     alloc_counter.stats = .{};
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     for (threads, workers) |*thread, *worker| {
         thread.* = try std.Thread.spawn(.{}, apiClientWorker, .{worker});
     }
@@ -974,7 +993,7 @@ fn runApiSequentialGet(
     thread_compat.sleep(10 * std.time.ns_per_ms);
     alloc_counter.stats = .{};
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     for (threads, workers) |*thread, *worker| {
         thread.* = try std.Thread.spawn(.{}, apiSequentialClientWorker, .{worker});
     }
@@ -1146,7 +1165,7 @@ fn runTrackerHttpReusePotential(
 
     thread_compat.sleep(10 * std.time.ns_per_ms);
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     const address = try net.Address.parseIp4("127.0.0.1", port);
@@ -1226,7 +1245,7 @@ fn runTrackerAnnounceExecutor(
     const parsed = try http_parse.parseUrl(url);
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
 
     for (0..iterations) |_| {
         var job = TrackerExecutor.Job{
@@ -1358,7 +1377,7 @@ fn createTempSeedFile(bytes: []const u8) !struct {
     errdefer tmp_dir.close();
 
     const name = try std.fmt.allocPrint(std.heap.page_allocator, "varuna-seed-perf-{}-{}.bin", .{
-        time.nanoTimestamp(),
+        Clock.realClock().nowNs(),
         bytes.len,
     });
     errdefer std.heap.page_allocator.free(name);
@@ -1508,7 +1527,7 @@ fn runMseResponderPrep(
     const target_hash = source_hashes[hash_count / 2];
     const target_req2 = mse_mod.hashReq2ForInfoHash(target_hash);
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -1527,7 +1546,7 @@ fn runSessionLoad(
     const torrent_bytes = try makeTorrentBytes(allocator, 0);
     defer allocator.free(torrent_bytes);
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -1598,7 +1617,7 @@ fn runSyncDelta(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |idx| {
@@ -1706,7 +1725,7 @@ fn runSyncStatsLive(
     defer allocator.free(warm_stats);
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |idx| {
@@ -1813,7 +1832,7 @@ fn runTickSparseTorrents(
     }
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |_| {
@@ -1856,7 +1875,7 @@ fn runPeerChurn(
     }
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
@@ -1902,7 +1921,7 @@ fn runUtpOutboundBurst(
     defer allocator.free(recv_buf);
 
     alloc_counter.stats = .{};
-    var timer = try time.Timer.start();
+    var timer = try BenchTimer.start();
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {

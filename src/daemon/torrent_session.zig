@@ -1,4 +1,5 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const session_mod = @import("../torrent/session.zig");
 const storage = @import("../storage/root.zig");
@@ -7,7 +8,6 @@ const event_loop_mod = @import("../io/event_loop.zig");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
 const thread = @import("thread_compat");
-const time = @import("time_compat");
 const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
@@ -367,7 +367,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .name = owned_name,
                 .total_size = 0, // unknown until metadata fetched
                 .piece_count = 0, // unknown until metadata fetched
-                .added_on = time.timestamp(),
+                .added_on = Clock.realClock().now(),
                 .peer_id = try peer_id_mod.generate(random, masquerade_as),
                 .tracker_key = tracker.announce.Request.generateKey(random),
                 .is_magnet = true,
@@ -403,7 +403,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .name = owned_name,
                 .total_size = meta.totalSize(),
                 .piece_count = try meta.pieceCount(),
-                .added_on = time.timestamp(),
+                .added_on = Clock.realClock().now(),
                 .peer_id = try peer_id_mod.generate(random, masquerade_as),
                 .tracker_key = tracker.announce.Request.generateKey(random),
                 .is_private = meta.private,
@@ -645,7 +645,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (bytes_complete == session.totalSize()) {
                 self.state = .seeding;
                 if (self.completion_on == 0) {
-                    self.completion_on = time.timestamp();
+                    self.completion_on = Clock.realClock().now();
                 }
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: skip-recheck with
@@ -826,7 +826,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (recheck_bytes_complete == session.totalSize()) {
                 self.state = .seeding;
                 if (self.completion_on == 0) {
-                    self.completion_on = time.timestamp();
+                    self.completion_on = Clock.realClock().now();
                 }
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: recheck just verified
@@ -954,7 +954,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (recheck_bytes_complete == session.totalSize()) {
                 self.state = .seeding;
                 if (self.completion_on == 0) {
-                    self.completion_on = time.timestamp();
+                    self.completion_on = Clock.realClock().now();
                 }
                 // Phase 2 of the piece-hash lifecycle: full verification means
                 // we don't need the SHA-1 table for the rest of the seed.
@@ -1258,7 +1258,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 @as(f64, @floatFromInt(total_uploaded)) / @as(f64, @floatFromInt(total_downloaded))
             else
                 0.0;
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             const active_time: i64 = if (now > self.added_on) now - self.added_on else 0;
             const availability: f64 = if (self.piece_tracker) |*pt| pt.distributedCopies() else 0.0;
             const torrent_popularity = qbtPopularity(ratio, active_time);
@@ -1582,7 +1582,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Transition to seeding
             self.state = .seeding;
             if (self.completion_on == 0) {
-                self.completion_on = time.timestamp();
+                self.completion_on = Clock.realClock().now();
             }
             self.persistNewCompletions();
             self.flushResume();
@@ -1621,7 +1621,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn recordAnnounceResponseInterval(self: *Self, tracker_interval: u32) void {
             if (tracker_interval == 0) return;
-            self.recordAnnounceSchedule(time.timestamp(), tracker_interval);
+            self.recordAnnounceSchedule(Clock.realClock().now(), tracker_interval);
         }
 
         fn periodicAnnounceDue(self: *const Self, now: i64) bool {
@@ -1787,7 +1787,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.announcing.store(false, .release);
                 return error.NoTrackers;
             }
-            self.recordAnnounceSchedule(time.timestamp(), self.announce_interval.load(.acquire));
+            self.recordAnnounceSchedule(Clock.realClock().now(), self.announce_interval.load(.acquire));
         }
 
         /// Try to submit an announce via the UDP tracker executor.
@@ -1907,7 +1907,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.state != .downloading and self.state != .seeding) return;
             if (self.disable_trackers and !self.is_private) return;
 
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             if (!self.periodicAnnounceDue(now)) return;
 
             self.scheduleReannounce() catch {};
@@ -1920,7 +1920,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (self.state != .downloading and self.state != .seeding) return;
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             const scrape_interval: i64 = 30 * 60; // 30 minutes
             if (now - self.last_scrape_time < scrape_interval) return;
 

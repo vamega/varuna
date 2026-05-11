@@ -98,10 +98,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/runtime/sync_compat.zig"),
         .target = target,
     });
-    const time_compat_mod = b.addModule("time_compat", .{
-        .root_source_file = b.path("src/runtime/time_compat.zig"),
-        .target = target,
-    });
     const fs_compat_mod = b.addModule("fs_compat", .{
         .root_source_file = b.path("src/runtime/fs_compat.zig"),
         .target = target,
@@ -119,7 +115,6 @@ pub fn build(b: *std.Build) void {
     const compat_import = [_]std.Build.Module.Import{
         .{ .name = "net_compat", .module = net_compat_mod },
         .{ .name = "sync_compat", .module = sync_compat_mod },
-        .{ .name = "time_compat", .module = time_compat_mod },
         .{ .name = "fs_compat", .module = fs_compat_mod },
         .{ .name = "posix_compat", .module = posix_compat_mod },
         .{ .name = "thread_compat", .module = thread_compat_mod },
@@ -135,7 +130,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "toml", .module = toml_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
             .{ .name = "sync_compat", .module = sync_compat_mod },
-            .{ .name = "time_compat", .module = time_compat_mod },
             .{ .name = "fs_compat", .module = fs_compat_mod },
             .{ .name = "posix_compat", .module = posix_compat_mod },
             .{ .name = "thread_compat", .module = thread_compat_mod },
@@ -208,7 +202,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "varuna", .module = varuna_mod },
         .{ .name = "net_compat", .module = net_compat_mod },
         .{ .name = "sync_compat", .module = sync_compat_mod },
-        .{ .name = "time_compat", .module = time_compat_mod },
         .{ .name = "fs_compat", .module = fs_compat_mod },
         .{ .name = "posix_compat", .module = posix_compat_mod },
         .{ .name = "thread_compat", .module = thread_compat_mod },

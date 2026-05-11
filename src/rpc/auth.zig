@@ -1,5 +1,5 @@
 const std = @import("std");
-const time = @import("time_compat");
+const Clock = @import("../runtime/clock.zig").Clock;
 const Random = @import("../runtime/random.zig").Random;
 
 /// Session-based authentication matching qBittorrent's auth flow.
@@ -24,7 +24,7 @@ pub const SessionStore = struct {
     /// Production holds an OS-seeded ChaCha8; sim tests inject a known
     /// seed so SIDs are byte-deterministic across runs.
     pub fn createSession(self: *SessionStore, random: *Random) [sid_len]u8 {
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
 
         // Find a free slot or the oldest session
         var target: usize = 0;
@@ -56,7 +56,7 @@ pub const SessionStore = struct {
     /// Refreshes the session's last_active timestamp on success.
     pub fn validateSession(self: *SessionStore, sid: []const u8) bool {
         if (sid.len != sid_len) return false;
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
 
         for (&self.sessions) |*slot| {
             if (slot.*) |*session| {
@@ -89,7 +89,7 @@ pub const SessionStore = struct {
 
     /// Count active (non-expired) sessions.
     pub fn activeCount(self: *const SessionStore) usize {
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         var count: usize = 0;
         for (self.sessions) |session| {
             if (session) |s| {
@@ -188,7 +188,7 @@ test "expired session is rejected" {
 test "max sessions evicts oldest" {
     var rng = Random.simRandom(0x803);
     var store = SessionStore{};
-    const now = time.timestamp();
+    const now = Clock.realClock().now();
 
     // Fill all slots
     var sids: [SessionStore.max_sessions][SessionStore.sid_len]u8 = undefined;
@@ -360,7 +360,7 @@ test "validate refreshes last_active timestamp" {
     for (&store.sessions) |*slot| {
         if (slot.*) |*session| {
             if (std.mem.eql(u8, &session.sid, &sid)) {
-                session.last_active = time.timestamp() - 50;
+                session.last_active = Clock.realClock().now() - 50;
             }
         }
     }
@@ -372,7 +372,7 @@ test "validate refreshes last_active timestamp" {
     for (store.sessions) |slot| {
         if (slot) |session| {
             if (std.mem.eql(u8, &session.sid, &sid)) {
-                const now = time.timestamp();
+                const now = Clock.realClock().now();
                 try std.testing.expect(now - session.last_active < 5);
             }
         }

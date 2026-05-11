@@ -1,8 +1,8 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
-const time = @import("time_compat");
 const linux = std.os.linux;
 const dns = @import("dns.zig");
 const dns_cache = @import("dns_custom/cache.zig");
@@ -198,7 +198,7 @@ pub const DnsResolver = struct {
         if (net.Address.parseIp6(host, port)) |addr| return addr else |_| {}
 
         // Check cache
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -241,7 +241,7 @@ pub const DnsResolver = struct {
     }
 
     pub fn cacheResult(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: net.Address) void {
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         self.put(allocator, host, address, now + @as(i64, self.ttl_bounds.cap_s));
     }
 
@@ -313,7 +313,7 @@ pub const DnsResolver = struct {
 
         // Process loop: wait on c-ares fds until done or timeout.
         //
-        // Clock injection note: these `time.milliTimestamp()` calls
+        // Clock injection note: these `Clock.realClock().nowMs()` calls
         // intentionally bypass the runtime `Clock` abstraction. This
         // function runs on a DNS worker thread alongside a synchronous
         // `epoll_wait`; the wait deadline is computed against real wall
@@ -321,7 +321,7 @@ pub const DnsResolver = struct {
         // also virtualising c-ares' internal IO. Sim-time DNS is
         // tracked as follow-up work.
         var deadline_ms: i32 = query_timeout_ms;
-        const start_ts = time.milliTimestamp();
+        const start_ts = Clock.realClock().nowMs();
 
         while (!result.done) {
             // Get fds c-ares wants us to monitor
@@ -371,7 +371,7 @@ pub const DnsResolver = struct {
             }
 
             // Calculate remaining timeout
-            const elapsed = time.milliTimestamp() - start_ts;
+            const elapsed = Clock.realClock().nowMs() - start_ts;
             deadline_ms = @intCast(@max(0, @as(i64, query_timeout_ms) - elapsed));
             if (deadline_ms <= 0) return error.DnsTimeout;
 
@@ -562,7 +562,7 @@ test "c-ares cache stores and retrieves entries" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const future = time.timestamp() + 3600;
+    const future = Clock.realClock().now() + 3600;
     resolver.put(std.testing.allocator, "example.com", addr, future);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -576,7 +576,7 @@ test "c-ares cache expires entries" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const past = time.timestamp() - 1;
+    const past = Clock.realClock().now() - 1;
     resolver.put(std.testing.allocator, "expired.test", addr, past);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -590,7 +590,7 @@ test "c-ares invalidate removes entry" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "invalidate.test", addr, time.timestamp() + 3600);
+    resolver.put(std.testing.allocator, "invalidate.test", addr, Clock.realClock().now() + 3600);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
 
     resolver.invalidate(std.testing.allocator, "invalidate.test");
@@ -610,8 +610,8 @@ test "c-ares clearAll empties cache" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "a.test", addr, time.timestamp() + 3600);
-    resolver.put(std.testing.allocator, "b.test", addr, time.timestamp() + 3600);
+    resolver.put(std.testing.allocator, "a.test", addr, Clock.realClock().now() + 3600);
+    resolver.put(std.testing.allocator, "b.test", addr, Clock.realClock().now() + 3600);
     try std.testing.expectEqual(@as(u32, 2), resolver.cache.count());
 
     resolver.clearAll(std.testing.allocator);
@@ -623,7 +623,7 @@ test "c-ares cache evicts oldest when full" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const now = time.timestamp();
+    const now = Clock.realClock().now();
 
     for (0..DnsResolver.max_entries) |i| {
         var buf: [32]u8 = undefined;
@@ -645,7 +645,7 @@ test "c-ares cache updates existing entry without duplication" {
 
     const addr1 = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
     const addr2 = net.Address.initIp4(.{ 5, 6, 7, 8 }, 80);
-    const now = time.timestamp();
+    const now = Clock.realClock().now();
 
     resolver.put(std.testing.allocator, "update.test", addr1, now + 100);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -665,7 +665,7 @@ test "c-ares cache respects port override on hit" {
     defer resolver.deinit(std.testing.allocator);
 
     const addr = net.Address.initIp4(.{ 10, 0, 0, 1 }, 80);
-    resolver.put(std.testing.allocator, "porttest.local", addr, time.timestamp() + 3600);
+    resolver.put(std.testing.allocator, "porttest.local", addr, Clock.realClock().now() + 3600);
 
     const resolved = try resolver.resolve(std.testing.allocator, "porttest.local", 6969);
     try std.testing.expectEqual(@as(u16, 6969), resolved.getPort());

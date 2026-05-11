@@ -92,7 +92,6 @@ const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const net = @import("net_compat");
-const time = @import("time_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -1184,7 +1183,7 @@ pub const KqueuePosixIO = struct {
 /// be circular. SimIO has its own logical clock; this code only runs on
 /// real macOS/BSD kqueue.
 inline fn monotonicNs() u64 {
-    return @intCast(time.nanoTimestamp());
+    return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).toNanoseconds());
 }
 
 fn makeKevent(ident: usize, filter: i16, udata: usize) posix.Kevent {

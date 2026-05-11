@@ -36,10 +36,10 @@
 const std = @import("std");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
-const time = @import("time_compat");
 const testing = std.testing;
 
 const varuna = @import("varuna");
+const Clock = varuna.runtime.Clock;
 const krpc = varuna.dht.krpc;
 const node_id = varuna.dht.node_id;
 const routing_table = varuna.dht.routing_table;
@@ -1532,7 +1532,7 @@ test "R3: peer_store sweep removes expired entries" {
     try testing.expectEqual(@as(usize, 1), engine.peer_store.peerCount(info_hash));
 
     // Advance the engine clock past the BEP 5 30-min TTL and sweep.
-    const future = time.timestamp() + 60 * 60;
+    const future = Clock.realClock().now() + 60 * 60;
     engine.peer_store.sweep(testing.allocator, future);
     try testing.expectEqual(@as(usize, 0), engine.peer_store.peerCount(info_hash));
     // The empty hash entry should have been reaped from the map too.

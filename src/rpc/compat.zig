@@ -1,9 +1,9 @@
-const time = @import("time_compat");
 /// qBittorrent API compatibility layer.
 ///
 /// Maps Varuna internal types and values to the qBittorrent v2 API format
 /// expected by WebUI clients such as qui (autobrr/qui) and Flood.
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const TorrentState = @import("../daemon/torrent_session.zig").State;
 const TorrentStats = @import("../daemon/torrent_session.zig").Stats;
 const json_body = @import("json_body.zig");
@@ -190,7 +190,7 @@ pub fn wantedSize(stat: TorrentStats) u64 {
 /// in the output (required by /torrents/info but not by /sync/maindata).
 pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u8), stat: TorrentStats, include_partial_seed: bool) !void {
     const qbt_state = torrentStateString(stat.state, stat.progress);
-    const now = time.timestamp();
+    const now = Clock.realClock().now();
     const time_active: i64 = now - stat.added_on;
     const size = wantedSize(stat);
     const amount_left: u64 = if (size > stat.bytes_downloaded) size - stat.bytes_downloaded else 0;

@@ -13,7 +13,6 @@ const std = @import("std");
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const thread = @import("thread_compat");
-const time = @import("time_compat");
 const Shell = @This();
 
 allocator: std.mem.Allocator,
@@ -88,7 +87,7 @@ pub fn removeTree(_: *Shell, path_name: []const u8) void {
 }
 
 pub fn createTempDir(self: *Shell, prefix: []const u8) ![]const u8 {
-    const now = time.nanoTimestamp();
+    const now = wallNanoTimestamp();
     const path_name = try self.fmt("/tmp/{s}-{d}", .{ prefix, now });
     try fs.cwd().makePath(path_name);
     return path_name;
@@ -180,8 +179,8 @@ pub fn spawnLogged(
 }
 
 pub fn waitForTcp(self: *Shell, host: []const u8, port: u16, timeout_ms: u64) !void {
-    const deadline = time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
-    while (time.milliTimestamp() < deadline) {
+    const deadline = wallMilliTimestamp() + @as(i64, @intCast(timeout_ms));
+    while (wallMilliTimestamp() < deadline) {
         if (net.tcpConnectToHost(self.allocator, host, port)) |stream| {
             stream.close();
             return;
@@ -193,7 +192,7 @@ pub fn waitForTcp(self: *Shell, host: []const u8, port: u16, timeout_ms: u64) !v
 }
 
 pub fn nowSeconds() f64 {
-    return @as(f64, @floatFromInt(time.nanoTimestamp())) / @as(f64, @floatFromInt(std.time.ns_per_s));
+    return @as(f64, @floatFromInt(wallNanoTimestamp())) / @as(f64, @floatFromInt(std.time.ns_per_s));
 }
 
 pub const ManagedProcess = struct {
@@ -229,6 +228,18 @@ pub const ManagedProcess = struct {
 
 fn processIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
+}
+
+fn wallNow() std.Io.Timestamp {
+    return std.Io.Timestamp.now(processIo(), .real);
+}
+
+fn wallMilliTimestamp() i64 {
+    return wallNow().toMilliseconds();
+}
+
+fn wallNanoTimestamp() u64 {
+    return @intCast(wallNow().toNanoseconds());
 }
 
 fn drainToFile(input_file: fs.File, output_path: []const u8) void {

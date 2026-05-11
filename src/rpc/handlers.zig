@@ -1,4 +1,5 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const server = @import("server.zig");
 const auth = @import("auth.zig");
 const multipart = @import("multipart.zig");
@@ -12,7 +13,6 @@ const session_manager_mod = @import("../daemon/session_manager.zig");
 const TorrentSession = @import("../daemon/torrent_session.zig");
 const backend = @import("../io/backend.zig");
 const metainfo_mod = @import("../torrent/metainfo.zig");
-const time = @import("time_compat");
 const BanList = @import("../net/ban_list.zig").BanList;
 const ipfilter_parser = @import("../net/ipfilter_parser.zig");
 
@@ -1032,7 +1032,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             defer SessionManager.freePropertiesInfo(allocator, info);
 
             // Time active since added
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             const time_active: i64 = now - info.added_on;
             const v2_hex = compat.formatInfoHashV2(info.info_hash_v2);
             const v2_str: []const u8 = if (v2_hex) |*hex| hex else "";
@@ -2055,7 +2055,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 signal.requestShutdown();
             } else {
                 el.draining = true;
-                el.drain_deadline = time.timestamp() + @as(i64, @intCast(timeout));
+                el.drain_deadline = Clock.realClock().now() + @as(i64, @intCast(timeout));
                 signal.requestShutdown();
             }
 

@@ -669,12 +669,12 @@ branch-predicted switch per call.
 
 **`runtime.Clock` (`src/runtime/clock.zig`)**
 
-Three resolutions backed by a single u64-ns sim variant:
+Three resolutions backed by Zig 0.16 `std.Io.Timestamp` for `.real`
+and a single u64-ns sim variant for `.sim`:
 
-- `now()`   → i64 seconds (matches `std.time.timestamp()`)
-- `nowMs()` → i64 milliseconds (matches `std.time.milliTimestamp()`)
-- `nowNs()` → u64 nanoseconds (narrower than
-  `std.time.nanoTimestamp()`'s `i128` on purpose — see below)
+- `now()`   → i64 seconds
+- `nowMs()` → i64 milliseconds
+- `nowNs()` → u64 nanoseconds
 
 Constructors `Clock.simAtSecs`/`simAtMs`/`simAtNs` plus
 `advance{Secs,Ms,Ns}` / `set{Secs,Ms,Ns}`. The existing shim at

@@ -17,10 +17,10 @@
 //! See `docs/sqlite-simulation-and-replacement.md` §2 for the design.
 
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 
 const state_db = @import("state_db.zig");
 const sync = @import("sync_compat");
-const time = @import("time_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 
 pub const SimResumeBackend = struct {
@@ -834,7 +834,7 @@ pub const SimResumeBackend = struct {
             .start_addr = owned_start,
             .end_addr = owned_end,
             .source = source,
-            .created_at = time.timestamp(),
+            .created_at = Clock.realClock().now(),
         });
     }
 

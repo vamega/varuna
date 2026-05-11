@@ -1,8 +1,8 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const sync = @import("sync_compat");
-const time = @import("time_compat");
 const log = std.log.scoped(.ban_list);
 
 /// Thread-safe ban list for peer IP filtering.
@@ -137,7 +137,7 @@ pub const BanList = struct {
         gop.value_ptr.* = .{
             .source = source,
             .reason = if (reason) |r| try self.allocator.dupe(u8, r) else null,
-            .created_at = time.timestamp(),
+            .created_at = Clock.realClock().now(),
         };
         self.generation += 1;
         return true;
@@ -157,7 +157,7 @@ pub const BanList = struct {
         gop.value_ptr.* = .{
             .source = source,
             .reason = if (reason) |r| try self.allocator.dupe(u8, r) else null,
-            .created_at = created_at orelse time.timestamp(),
+            .created_at = created_at orelse Clock.realClock().now(),
         };
         self.generation += 1;
         return true;
@@ -308,7 +308,7 @@ pub const BanList = struct {
                 .start_str = start_str,
                 .end_str = end_str,
                 .source = r.source,
-                .created_at = time.timestamp(),
+                .created_at = Clock.realClock().now(),
             });
         }
         for (self.ipv6_ranges.items) |r| {
@@ -319,7 +319,7 @@ pub const BanList = struct {
                 .start_str = start_str,
                 .end_str = end_str,
                 .source = r.source,
-                .created_at = time.timestamp(),
+                .created_at = Clock.realClock().now(),
             });
         }
         return result.toOwnedSlice(allocator);

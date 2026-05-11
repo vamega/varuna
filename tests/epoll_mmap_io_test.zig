@@ -19,12 +19,12 @@ const std = @import("std");
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const thread = @import("thread_compat");
-const time = @import("time_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
 const linux = std.os.linux;
 
 const varuna = @import("varuna");
+const Clock = varuna.runtime.Clock;
 const ifc = varuna.io.io_interface;
 const epoll_mmap_io = varuna.io.epoll_mmap_io;
 const EpollMmapIO = epoll_mmap_io.EpollMmapIO;
@@ -180,8 +180,8 @@ const HttpCloseServerCtx = struct {
 };
 
 fn runCloseDelimitedHttpServer(ctx: *HttpCloseServerCtx) void {
-    const deadline_ns = time.nanoTimestamp() + 5 * std.time.ns_per_s;
-    const conn_fd = while (time.nanoTimestamp() < deadline_ns) {
+    const deadline_ns = Clock.realClock().nowNs() + 5 * std.time.ns_per_s;
+    const conn_fd = while (Clock.realClock().nowNs() < deadline_ns) {
         break posix.accept(
             ctx.listen_fd,
             null,
@@ -199,7 +199,7 @@ fn runCloseDelimitedHttpServer(ctx: *HttpCloseServerCtx) void {
 
     var buf: [1024]u8 = undefined;
     var used: usize = 0;
-    while (used < buf.len and time.nanoTimestamp() < deadline_ns) {
+    while (used < buf.len and Clock.realClock().nowNs() < deadline_ns) {
         const n = posix.recv(conn_fd, buf[used..], 0) catch |err| switch (err) {
             error.WouldBlock => {
                 thread.sleep(1_000_000);

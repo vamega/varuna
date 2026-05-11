@@ -1,8 +1,8 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
-const time = @import("time_compat");
 const linux = std.os.linux;
 const udp = @import("udp.zig");
 const dns_mod = @import("../io/dns.zig");
@@ -480,7 +480,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
 
             slot.job = job;
-            slot.deadline = time.timestamp() + 120; // 2 minute overall deadline
+            slot.deadline = Clock.realClock().now() + 120; // 2 minute overall deadline
             slot.attempt = 0;
 
             // Resolve DNS (async)
@@ -734,7 +734,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn startConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .connecting;
             slot.connect_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = time.timestamp();
+            slot.last_send_time = Clock.realClock().now();
 
             const pkt = udp.ConnectRequest{ .transaction_id = slot.connect_txid };
             const encoded = pkt.encode();
@@ -748,7 +748,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn startAnnounce(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .announcing;
             slot.request_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = time.timestamp();
+            slot.last_send_time = Clock.realClock().now();
 
             const req = udp.AnnounceRequest{
                 .connection_id = slot.connection_id,
@@ -775,7 +775,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn startScrape(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .scraping;
             slot.request_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = time.timestamp();
+            slot.last_send_time = Clock.realClock().now();
 
             const encoded = udp.ScrapeRequest.encodeSingle(
                 slot.connection_id,
@@ -968,7 +968,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── Timeout and retransmission ───────────────────────────
 
         fn checkTimeoutsAndRetransmit(self: *Self) void {
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             for (self.slots, 0..) |*slot, i| {
                 if (slot.state == .free or slot.state == .dns_resolving) continue;
 

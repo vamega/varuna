@@ -1,8 +1,8 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
-const time = @import("time_compat");
 const linux = std.os.linux;
 const ring_mod = @import("ring.zig");
 const dns_mod = @import("dns.zig");
@@ -575,7 +575,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             // Copy job into slot FIRST so slices reference stable memory.
             slot.job = job;
-            slot.deadline = time.timestamp() + request_timeout_s;
+            slot.deadline = Clock.realClock().now() + request_timeout_s;
 
             const host = slot.job.hostSlice();
             const current = self.host_active.get(host) orelse 0;
@@ -594,7 +594,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             self.incrementHostActive(host);
 
             // Check connection pool first.
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             if (self.pool.get(self.io, host, slot.parsed.port, slot.parsed.is_https, now)) |pooled| {
                 slot.fd = pooled.fd;
                 slot.pooled = true;
@@ -1372,7 +1372,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                     slot.parsed.is_https,
                     slot.fd,
                     tls_stream,
-                    time.timestamp(),
+                    Clock.realClock().now(),
                 );
                 slot.fd = -1; // Prevent close in completeSlot.
             }
@@ -1383,7 +1383,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         // ── Timeout checking ─────────────────────────────────────
 
         fn checkTimeouts(self: *Self) void {
-            const now = time.timestamp();
+            const now = Clock.realClock().now();
             for (self.slots, 0..) |*slot, i| {
                 if (slot.state == .free) continue;
                 if (now >= slot.deadline) {

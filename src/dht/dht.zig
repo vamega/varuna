@@ -1,7 +1,7 @@
 const std = @import("std");
+const Clock = @import("../runtime/clock.zig").Clock;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
-const time = @import("time_compat");
 const log = std.log.scoped(.dht);
 const address = @import("../net/address.zig");
 const node_id = @import("node_id.zig");
@@ -712,7 +712,7 @@ pub const DhtEngine = struct {
     // ── Query handling ──────────────────────────────────
 
     fn handleQuery(self: *DhtEngine, q: krpc.Query, sender: net.Address) void {
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
 
         // Add the querying node to our routing table
         _ = self.table.addNode(.{
@@ -790,7 +790,7 @@ pub const DhtEngine = struct {
         // appropriate `values` / `values6` fields, then always include
         // the closest known nodes so well-behaved clients can continue
         // iterating if they want more breadth.
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         // Sweep expired peers lazily on each lookup so the announce table
         // does not accumulate entries past their BEP 5 TTL.
         self.peer_store.sweep(self.allocator, now);
@@ -874,7 +874,7 @@ pub const DhtEngine = struct {
             peer_addr.setPort(announced_port);
         }
 
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         self.peer_store.announce(self.allocator, info_hash, peer_addr, now);
 
         // BEP 5: a successful announce_peer is acknowledged by a `ping`-
@@ -895,7 +895,7 @@ pub const DhtEngine = struct {
     // ── Response handling ───────────────────────────────
 
     fn handleResponse(self: *DhtEngine, r: krpc.Response, sender: net.Address) void {
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
 
         // Find and remove the pending query
         const pending = self.findAndRemovePending(r.transaction_id, sender) orelse {
@@ -1027,7 +1027,7 @@ pub const DhtEngine = struct {
                 .transaction_id = txn_id,
                 .target_id = info.id,
                 .target_addr = info.address,
-                .sent_at = time.timestamp(),
+                .sent_at = Clock.realClock().now(),
                 .lookup_idx = lookup_idx,
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
@@ -1061,7 +1061,7 @@ pub const DhtEngine = struct {
                 .transaction_id = txn_id,
                 .target_id = info.id,
                 .target_addr = info.address,
-                .sent_at = time.timestamp(),
+                .sent_at = Clock.realClock().now(),
                 .lookup_idx = lookup_idx,
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
@@ -1149,7 +1149,7 @@ pub const DhtEngine = struct {
     /// Add bootstrap nodes to the routing table. Called by the event loop
     /// after resolving bootstrap hostnames (blocking DNS on startup is OK).
     pub fn addBootstrapNodes(self: *DhtEngine, addrs: []const net.Address) void {
-        const now = time.timestamp();
+        const now = Clock.realClock().now();
         for (addrs) |addr| {
             // Send a ping to each bootstrap node
             const txn_id = self.allocTxnId();
@@ -1499,7 +1499,7 @@ test "DhtEngine tick rotates tokens" {
     const token_before = engine.tokens.generateToken(&ip);
 
     // Tick past rotation interval
-    const now = time.timestamp() + TokenManager.rotation_interval_secs + 1;
+    const now = Clock.realClock().now() + TokenManager.rotation_interval_secs + 1;
     engine.tick(now);
 
     // Token should still validate (within rotation window)
@@ -1560,7 +1560,7 @@ test "DHT lookup does not queue untracked packet when pending table is full" {
     var engine = DhtEngine.init(allocator, &rng, node_id.generateRandom(&rng));
     defer engine.deinit();
 
-    const now = time.timestamp();
+    const now = Clock.realClock().now();
     for (&engine.pending, 0..) |*slot, i| {
         var id: NodeId = @as([20]u8, @splat(0));
         id[19] = @intCast(i % 251);

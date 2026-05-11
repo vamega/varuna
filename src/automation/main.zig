@@ -3,7 +3,27 @@ const Shell = @import("shell.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
-const time = @import("time_compat");
+
+fn processIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+fn wallNow() std.Io.Timestamp {
+    return std.Io.Timestamp.now(processIo(), .real);
+}
+
+fn wallTimestamp() i64 {
+    return wallNow().toSeconds();
+}
+
+fn wallMilliTimestamp() i64 {
+    return wallNow().toMilliseconds();
+}
+
+fn wallNanoTimestamp() u64 {
+    return @intCast(wallNow().toNanoseconds());
+}
+
 const default_torrents = [_]TorrentSource{
     .{
         .name = "proxmox-backup-server-4.2-1",
@@ -424,7 +444,7 @@ fn runBackendSwarmMatrix(shell: *Shell, args: []const []const u8) !void {
 
     const dir = out_dir orelse try shell.fmt(
         "perf/output/{s}-{d}",
-        .{ if (std.mem.eql(u8, mode, "perf")) "backend-swarm-perf" else "backend-swarm", time.timestamp() },
+        .{ if (std.mem.eql(u8, mode, "perf")) "backend-swarm-perf" else "backend-swarm", wallTimestamp() },
     );
     try shell.makePath(dir);
     const summary_path = try shell.path(&.{ dir, "summary.tsv" });
@@ -584,8 +604,8 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     const transfer_start = Shell.nowSeconds();
     var completed = false;
     var progress: f64 = 0;
-    const deadline = time.timestamp() + @as(i64, @intCast(config.timeout_seconds));
-    while (time.timestamp() < deadline) {
+    const deadline = wallTimestamp() + @as(i64, @intCast(config.timeout_seconds));
+    while (wallTimestamp() < deadline) {
         const snapshots = try apiTorrentSnapshots(shell, download_ports.api, download_sid);
         defer freeSnapshots(shell.allocator, snapshots);
         if (snapshots.len > 0) {
@@ -625,9 +645,9 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
 }
 
 fn waitForFirstTorrentComplete(shell: *Shell, port: u16, sid: []const u8, timeout_seconds: u64) !void {
-    const deadline = time.timestamp() + @as(i64, @intCast(timeout_seconds));
+    const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
     var progress: f64 = 0;
-    while (time.timestamp() < deadline) {
+    while (wallTimestamp() < deadline) {
         const snapshots = try apiTorrentSnapshots(shell, port, sid);
         defer freeSnapshots(shell.allocator, snapshots);
         if (snapshots.len > 0) {
@@ -717,7 +737,7 @@ fn runRealTorrents(shell: *Shell, args: []const []const u8) !void {
 fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
     if (!config.skip_build) try buildForBackend(shell, config.zig_exe, config.backend, config.build_extra_args);
 
-    const out_dir = config.out_dir orelse try shell.fmt("perf/output/real-torrents-{d}", .{time.timestamp()});
+    const out_dir = config.out_dir orelse try shell.fmt("perf/output/real-torrents-{d}", .{wallTimestamp()});
     const data_dir = config.data_dir orelse try shell.path(&.{ out_dir, "data" });
     const daemon_dir = try shell.path(&.{ out_dir, "daemon" });
     const torrent_dir = try shell.path(&.{ out_dir, "torrents" });
@@ -936,7 +956,7 @@ fn runRealTorrentParity(shell: *Shell, args: []const []const u8) !void {
         try buildForBackend(shell, parsed.base.zig_exe, parsed.base.backend, parsed.base.build_extra_args);
     }
 
-    const base_out_dir = parsed.base.out_dir orelse try shell.fmt("perf/output/real-torrent-parity-{d}", .{time.timestamp()});
+    const base_out_dir = parsed.base.out_dir orelse try shell.fmt("perf/output/real-torrent-parity-{d}", .{wallTimestamp()});
     try shell.makePath(base_out_dir);
     const aggregate_path = try shell.path(&.{ base_out_dir, "summary.tsv" });
     try shell.writeFile(aggregate_path, "client\ttransport\tcomplete_count\ttorrent_count\tdownloaded\tsize\telapsed_seconds\tavg_mib_s\tout_dir\n");
@@ -985,7 +1005,7 @@ fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary
         return error.MissingQbittorrent;
     };
 
-    const out_dir = config.out_dir orelse try shell.fmt("perf/output/qbittorrent-real-torrents-{d}", .{time.timestamp()});
+    const out_dir = config.out_dir orelse try shell.fmt("perf/output/qbittorrent-real-torrents-{d}", .{wallTimestamp()});
     const data_dir = config.data_dir orelse try shell.path(&.{ out_dir, "data" });
     const profile_dir = try shell.path(&.{ out_dir, "profile" });
     const torrent_dir = try shell.path(&.{ out_dir, "torrents" });
@@ -1092,8 +1112,8 @@ fn qbtProtocolForTransport(transport: []const u8) u8 {
 fn qbtLoginFromLogs(shell: *Shell, port: u16, stdout_log: []const u8, stderr_log: []const u8) ![]const u8 {
     if (try apiLoginHost(shell, "127.0.0.1", port, "admin", "adminadmin")) |sid| return sid;
 
-    const deadline = time.milliTimestamp() + 10_000;
-    while (time.milliTimestamp() < deadline) {
+    const deadline = wallMilliTimestamp() + 10_000;
+    while (wallMilliTimestamp() < deadline) {
         if (try qbtTemporaryPasswordFromLog(shell, stdout_log)) |password| {
             if (try apiLoginHost(shell, "127.0.0.1", port, "admin", password)) |sid| return sid;
         }
@@ -2034,7 +2054,7 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
 
     try waitForComposeHealth(shell, compose_file, config.poll_interval_seconds);
 
-    const torrent_file = try shell.fmt("/tmp/conformance-{d}.torrent", .{time.nanoTimestamp()});
+    const torrent_file = try shell.fmt("/tmp/conformance-{d}.torrent", .{wallNanoTimestamp()});
     defer fs.cwd().deleteFile(torrent_file) catch {};
     try shell.exec(&.{ "docker", "compose", "-f", compose_file, "cp", "setup:/shared/torrents/testfile.torrent", torrent_file }, .{});
     std.debug.print("[conformance] extracted torrent file to {s}\n", .{torrent_file});
@@ -2128,9 +2148,9 @@ fn dockerComposeDown(shell: *Shell, compose_file: []const u8) void {
 fn waitForComposeHealth(shell: *Shell, compose_file: []const u8, poll_interval_seconds: u64) !void {
     const services = [_][]const u8{ "qbittorrent-seed", "varuna-download", "varuna-seed", "qbittorrent-download" };
     const timeout_seconds: i64 = 120;
-    const deadline = time.timestamp() + timeout_seconds;
+    const deadline = wallTimestamp() + timeout_seconds;
     std.debug.print("[conformance] waiting for services to become healthy\n", .{});
-    while (time.timestamp() < deadline) {
+    while (wallTimestamp() < deadline) {
         var all_healthy = true;
         for (services) |service| {
             if (!try composeServiceHealthy(shell, compose_file, service)) {
@@ -2192,10 +2212,10 @@ fn apiPostTorrentMultipart(shell: *Shell, host: []const u8, port: u16, sid: []co
 }
 
 fn waitForApiCompletion(shell: *Shell, label: []const u8, port: u16, sid: []const u8, timeout_seconds: u64, poll_interval_seconds: u64) !bool {
-    const deadline = time.timestamp() + @as(i64, @intCast(timeout_seconds));
+    const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
     std.debug.print("[conformance] waiting for {s} to complete (timeout: {d}s)\n", .{ label, timeout_seconds });
     var last_progress: f64 = -1;
-    while (time.timestamp() < deadline) {
+    while (wallTimestamp() < deadline) {
         const snapshots = apiTorrentSnapshots(shell, port, sid) catch {
             thread.sleep(poll_interval_seconds * std.time.ns_per_s);
             continue;
@@ -2266,8 +2286,8 @@ fn torrentName(shell: *Shell, torrent_path: []const u8) ![]const u8 {
 }
 
 fn waitForFileText(path: []const u8, needle: []const u8, timeout_ms: u64) !void {
-    const deadline = time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
-    while (time.milliTimestamp() < deadline) {
+    const deadline = wallMilliTimestamp() + @as(i64, @intCast(timeout_ms));
+    while (wallMilliTimestamp() < deadline) {
         const bytes = fs.cwd().readFileAlloc(std.heap.page_allocator, path, 1024 * 1024) catch {
             thread.sleep(50 * std.time.ns_per_ms);
             continue;
@@ -2282,8 +2302,8 @@ fn waitForFileText(path: []const u8, needle: []const u8, timeout_ms: u64) !void 
 fn waitForFileEqual(expected_path: []const u8, actual_path: []const u8, timeout_seconds: u64) !void {
     const expected = try fs.cwd().readFileAlloc(std.heap.page_allocator, expected_path, 64 * 1024 * 1024);
     defer std.heap.page_allocator.free(expected);
-    const deadline = time.timestamp() + @as(i64, @intCast(timeout_seconds));
-    while (time.timestamp() < deadline) {
+    const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
+    while (wallTimestamp() < deadline) {
         const actual = fs.cwd().readFileAlloc(std.heap.page_allocator, actual_path, 64 * 1024 * 1024) catch {
             thread.sleep(std.time.ns_per_s);
             continue;
