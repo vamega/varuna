@@ -388,7 +388,6 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         // Re-announce result handoff: daemon tracker sessions enqueue
         // per-torrent peer results here; the event loop drains them on tick.
-        announce_interval: u32 = 1800,
         announce_results: std.ArrayList(AnnounceResult),
         announce_mutex: std.Thread.Mutex = .{},
 

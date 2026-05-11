@@ -292,6 +292,13 @@ pub const Config = struct {
         /// Useful for testing DHT peer discovery or for privacy-conscious operation.
         /// Private torrents (private=1 flag) always use the tracker regardless of this setting.
         disable_trackers: bool = false,
+        /// Default periodic tracker announce interval in seconds. Used until a
+        /// tracker returns an interval, and as the fallback for HTTP trackers
+        /// that omit the field. Default: 30 minutes.
+        default_announce_interval: u32 = 1800,
+        /// Minimum periodic tracker announce interval in seconds. Tracker
+        /// responses below this value are clamped. Default: 5 minutes.
+        min_announce_interval: u32 = 300,
         /// Maximum bytes to request in a single web seed HTTP Range request.
         /// Larger values batch more pieces per request, reducing HTTP overhead.
         /// Default: 16 MB.
@@ -557,6 +564,11 @@ pub fn validateConfig(config: Config) !void {
     {
         return error.InvalidUtpTimeout;
     }
+    if (config.network.default_announce_interval == 0 or
+        config.network.min_announce_interval == 0)
+    {
+        return error.InvalidAnnounceInterval;
+    }
 }
 
 /// Parse the encryption config string into an EncryptionMode enum.
@@ -577,6 +589,8 @@ test "default config has sensible values" {
     try std.testing.expectEqual(@as(u32, 100), config.network.max_peers_per_torrent);
     try std.testing.expectEqual(@as(u32, 50), config.network.max_half_open);
     try std.testing.expectEqual(@as(u32, 3000), config.network.peer_connect_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 1800), config.network.default_announce_interval);
+    try std.testing.expectEqual(@as(u32, 300), config.network.min_announce_interval);
     try std.testing.expectEqual(@as(u32, 4), config.performance.hasher_threads);
     try std.testing.expectEqual(@as(?[]const u8, null), config.network.bind_device);
     try std.testing.expectEqual(@as(?[]const u8, null), config.network.bind_address);
@@ -1006,6 +1020,8 @@ test "load transport array with other network fields" {
         \\port_max = 7100
         \\max_peers = 200
         \\peer_connect_timeout_ms = 1250
+        \\default_announce_interval = 2400
+        \\min_announce_interval = 600
         \\encryption = "forced"
         \\dht = false
         \\
@@ -1024,6 +1040,8 @@ test "load transport array with other network fields" {
     try std.testing.expectEqual(@as(u16, 7100), net.port_max);
     try std.testing.expectEqual(@as(u32, 200), net.max_peers);
     try std.testing.expectEqual(@as(u32, 1250), net.peer_connect_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 2400), net.default_announce_interval);
+    try std.testing.expectEqual(@as(u32, 600), net.min_announce_interval);
     try std.testing.expectEqualSlices(u8, "forced", net.encryption);
     try std.testing.expect(!net.dht);
 }

@@ -182,6 +182,8 @@ pub const Stats = struct {
 /// realistic tracker responses.
 const tracker_announce_arena_bytes = 64 * 1024;
 const qbt_seconds_per_month: i64 = 2_629_746;
+pub const default_announce_interval_seconds: u32 = 1800;
+pub const min_announce_interval_seconds: u32 = 300;
 
 fn qbtPopularity(ratio: f64, active_seconds: i64) f64 {
     if (active_seconds <= 0) return 0;
@@ -236,6 +238,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         thread: ?std.Thread = null,
         announcing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         announce_jobs_in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        announce_interval: std.atomic.Value(u32) = std.atomic.Value(u32).init(default_announce_interval_seconds),
+        next_announce_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
         /// One-shot request set only by explicit force-recheck fallback paths.
         /// Normal add/start/restart must not infer recheck from files on disk.
         startup_recheck_requested: bool = false,
@@ -258,6 +262,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Skip tracker announces and rely on DHT/PEX for peer discovery.
         /// Set from config.network.disable_trackers. Private torrents ignore this.
         disable_trackers: bool = false,
+        /// Default tracker announce interval, in seconds, used until a tracker
+        /// response supplies an interval and as the HTTP fallback value.
+        default_announce_interval: u32 = default_announce_interval_seconds,
+        /// Minimum periodic announce interval, in seconds. Tracker-provided
+        /// intervals are clamped to this floor.
+        min_announce_interval: u32 = min_announce_interval_seconds,
         max_peers: u32 = 50,
         hasher_threads: u32 = 4,
         resume_db_path: ?[*:0]const u8 = null,
@@ -1586,6 +1596,48 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return if (pt.isFullComplete()) .completed else null;
         }
 
+        fn effectiveAnnounceInterval(self: *const Self, tracker_interval: u32) u32 {
+            const default_interval = if (self.default_announce_interval > 0)
+                self.default_announce_interval
+            else
+                default_announce_interval_seconds;
+            const min_interval = if (self.min_announce_interval > 0)
+                self.min_announce_interval
+            else
+                min_announce_interval_seconds;
+            const base_interval = if (tracker_interval > 0) tracker_interval else default_interval;
+            return @max(base_interval, min_interval);
+        }
+
+        fn recordAnnounceSchedule(self: *Self, now: i64, tracker_interval: u32) void {
+            const interval = self.effectiveAnnounceInterval(tracker_interval);
+            self.announce_interval.store(interval, .release);
+            self.next_announce_time.store(now + @as(i64, @intCast(interval)), .release);
+        }
+
+        fn recordAnnounceResponseInterval(self: *Self, tracker_interval: u32) void {
+            if (tracker_interval == 0) return;
+            self.recordAnnounceSchedule(std.time.timestamp(), tracker_interval);
+        }
+
+        fn periodicAnnounceDue(self: *const Self, now: i64) bool {
+            const next = self.next_announce_time.load(.acquire);
+            return next == 0 or now >= next;
+        }
+
+        pub fn configureAnnounceIntervals(self: *Self, default_interval: u32, min_interval: u32) void {
+            self.default_announce_interval = if (default_interval > 0)
+                default_interval
+            else
+                default_announce_interval_seconds;
+            self.min_announce_interval = if (min_interval > 0)
+                min_interval
+            else
+                min_announce_interval_seconds;
+            self.announce_interval.store(self.effectiveAnnounceInterval(0), .release);
+            self.next_announce_time.store(0, .release);
+        }
+
         fn trackerBytesLeft(self: *Self) u64 {
             if (self.piece_tracker) |*pt| return pt.bytesRemaining();
             if (self.session) |*session| return session.totalSize();
@@ -1593,6 +1645,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn makeAnnounceRequest(self: *Self, event: ?tracker.announce.Request.Event) ?tracker.announce.Request {
+            if (self.disable_trackers and !self.is_private) return null;
             const session = &(self.session orelse return null);
             const speed_stats = if (self.shared_event_loop) |sel|
                 if (self.torrent_id_in_shared) |tid| sel.getSpeedStats(tid) else @import("../io/event_loop.zig").SpeedStats{}
@@ -1730,6 +1783,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.announcing.store(false, .release);
                 return error.NoTrackers;
             }
+            self.recordAnnounceSchedule(std.time.timestamp(), self.announce_interval.load(.acquire));
         }
 
         /// Try to submit an announce via the UDP tracker executor.
@@ -1780,10 +1834,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             const el = self.shared_event_loop orelse return;
 
-            // Update the announce interval on the event loop.
-            if (ann_resp.interval > 0) {
-                el.announce_interval = ann_resp.interval;
-            }
+            self.recordAnnounceResponseInterval(ann_resp.interval);
 
             if (peers.len == 0) return;
             const addrs = self.allocator.alloc(std.net.Address, peers.len) catch return;
@@ -1822,10 +1873,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             const el = self.shared_event_loop orelse return;
 
-            // Update the announce interval on the event loop.
-            if (resp.interval > 0) {
-                el.announce_interval = resp.interval;
-            }
+            self.recordAnnounceResponseInterval(resp.interval);
 
             // Collect peer addresses for the event loop to pick up.
             if (resp.peers.len == 0) return;
@@ -1844,6 +1892,22 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn stoppedAnnounceComplete(_: *anyopaque, _: TrackerExecutor.RequestResult) void {}
+
+        /// Trigger a periodic event-less announce when the active torrent's
+        /// announce interval has elapsed. Safe to call from the daemon's
+        /// maintenance sweep; overlapping announces are suppressed by
+        /// `scheduleReannounce`.
+        pub fn maybeAnnounce(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.state != .downloading and self.state != .seeding) return;
+            if (self.disable_trackers and !self.is_private) return;
+
+            const now = std.time.timestamp();
+            if (!self.periodicAnnounceDue(now)) return;
+
+            self.scheduleReannounce() catch {};
+        }
 
         /// Trigger a background scrape if enough time has passed (30 minutes).
         /// Safe to call from any thread. The shared tracker executor performs the
@@ -2680,6 +2744,83 @@ test "announce request reports bytes left while downloading" {
     try std.testing.expectEqual(@as(u64, 6), req.left);
     try std.testing.expectEqual(@as(u64, 4), req.downloaded);
     try std.testing.expectEqual(@as(u64, 55), req.uploaded);
+}
+
+test "periodic announce interval uses defaults and clamps tracker intervals" {
+    var session = TorrentSession{
+        .allocator = std.testing.allocator,
+        .state = .downloading,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @as([20]u8, @splat(0)),
+        .info_hash_hex = @as([40]u8, @splat('0')),
+        .name = "",
+        .total_size = 0,
+        .piece_count = 0,
+        .added_on = 0,
+        .peer_id = @as([20]u8, @splat(0)),
+        .tracker_key = @as([8]u8, @splat(0)),
+    };
+
+    try std.testing.expectEqual(@as(u32, 1800), session.effectiveAnnounceInterval(0));
+    try std.testing.expectEqual(@as(u32, 300), session.effectiveAnnounceInterval(1));
+    try std.testing.expectEqual(@as(u32, 900), session.effectiveAnnounceInterval(900));
+
+    session.default_announce_interval = 1200;
+    session.min_announce_interval = 600;
+
+    try std.testing.expectEqual(@as(u32, 1200), session.effectiveAnnounceInterval(0));
+    try std.testing.expectEqual(@as(u32, 600), session.effectiveAnnounceInterval(120));
+    try std.testing.expectEqual(@as(u32, 900), session.effectiveAnnounceInterval(900));
+}
+
+test "periodic announce due time follows effective interval" {
+    var session = TorrentSession{
+        .allocator = std.testing.allocator,
+        .state = .downloading,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @as([20]u8, @splat(0)),
+        .info_hash_hex = @as([40]u8, @splat('0')),
+        .name = "",
+        .total_size = 0,
+        .piece_count = 0,
+        .added_on = 0,
+        .peer_id = @as([20]u8, @splat(0)),
+        .tracker_key = @as([8]u8, @splat(0)),
+    };
+
+    session.recordAnnounceSchedule(1000, 120);
+
+    try std.testing.expectEqual(@as(u32, 300), session.announce_interval.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 1300), session.next_announce_time.load(.acquire));
+    try std.testing.expect(!session.periodicAnnounceDue(1299));
+    try std.testing.expect(session.periodicAnnounceDue(1300));
+}
+
+test "announce interval config initializes per-session schedule state" {
+    var session = TorrentSession{
+        .allocator = std.testing.allocator,
+        .state = .downloading,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @as([20]u8, @splat(0)),
+        .info_hash_hex = @as([40]u8, @splat('0')),
+        .name = "",
+        .total_size = 0,
+        .piece_count = 0,
+        .added_on = 0,
+        .peer_id = @as([20]u8, @splat(0)),
+        .tracker_key = @as([8]u8, @splat(0)),
+    };
+
+    session.next_announce_time.store(1234, .release);
+    session.configureAnnounceIntervals(2400, 600);
+
+    try std.testing.expectEqual(@as(u32, 2400), session.default_announce_interval);
+    try std.testing.expectEqual(@as(u32, 600), session.min_announce_interval);
+    try std.testing.expectEqual(@as(u32, 2400), session.announce_interval.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), session.next_announce_time.load(.acquire));
 }
 
 test "wanted-complete partial seed announces as peer with full bytes left" {

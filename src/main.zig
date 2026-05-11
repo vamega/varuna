@@ -401,8 +401,9 @@ fn runDaemonWithBackend(
                 session_manager.runQueueEnforcement();
             }
 
-            // Periodically persist completed pieces to resume DB (~every 5s at 100ms tick)
-            // and trigger tracker scrapes for swarm health stats.
+            // Periodically persist completed pieces to resume DB (~every 5s at 100ms tick),
+            // refresh tracker announces when due, and trigger tracker scrapes for swarm
+            // health stats.
             if (resume_tick_counter % 50 == 0) {
                 session_manager.mutex.lock();
                 var iter = session_manager.sessions.iterator();
@@ -411,6 +412,7 @@ fn runDaemonWithBackend(
                     if (sess.state == .downloading or sess.state == .seeding) {
                         sess.persistNewCompletions();
                         sess.flushResume();
+                        sess.maybeAnnounce();
                         sess.maybeScrape();
                         // Persist completion_on if it was set but not yet saved
                         if (sess.completion_on > 0) {
@@ -620,6 +622,8 @@ fn initSessionManager(
     sm.resume_db_path = resume_db_path;
     sm.masquerade_as = cfg.network.masquerade_as;
     sm.disable_trackers = cfg.network.disable_trackers;
+    sm.default_announce_interval = cfg.network.default_announce_interval;
+    sm.min_announce_interval = cfg.network.min_announce_interval;
     // Borrow the daemon-lifetime bind_device slice from the config
     // arena. The HTTP and UDP tracker executors created lazily via
     // `ensureTrackerExecutor` / `ensureUdpTrackerExecutor` forward

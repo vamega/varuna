@@ -74,6 +74,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
         masquerade_as: ?[]const u8 = null,
         /// Disable tracker announces; rely on DHT/PEX for peer discovery.
         disable_trackers: bool = false,
+        /// Default periodic tracker announce interval, in seconds.
+        default_announce_interval: u32 = torrent_session_mod.default_announce_interval_seconds,
+        /// Minimum periodic tracker announce interval, in seconds.
+        min_announce_interval: u32 = torrent_session_mod.min_announce_interval_seconds,
         /// `SO_BINDTODEVICE` interface name (e.g. "wg0"). Forwarded to the
         /// HTTP and UDP tracker executors' DNS resolvers so DNS queries
         /// egress through the configured interface alongside peer /
@@ -708,6 +712,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.tracker_executor = try self.ensureTrackerExecutor();
             session.udp_tracker_executor = try self.ensureUdpTrackerExecutor();
             session.disable_trackers = self.disable_trackers;
+            session.configureAnnounceIntervals(self.default_announce_interval, self.min_announce_interval);
         }
 
         fn registerSession(self: *Self, session: *TorrentSession) !*TorrentSession {
