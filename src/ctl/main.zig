@@ -2,7 +2,6 @@ const std = @import("std");
 const varuna = @import("varuna");
 const api_client = @import("api_client.zig");
 const cli = @import("cli.zig");
-const process_compat = @import("process_compat");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var gpa_state = std.heap.DebugAllocator(.{}){};
@@ -11,7 +10,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
-    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
+    const args = try allocArgs(args_arena.allocator(), init);
 
     var stdout_buffer: [8192]u8 = undefined;
     var stdout_writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
@@ -489,6 +488,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     try stdout.flush();
+}
+
+fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
+    const raw_args = try init.args.toSlice(allocator);
+    const args = try allocator.alloc([]const u8, raw_args.len);
+    for (raw_args, 0..) |arg, i| {
+        args[i] = arg;
+    }
+    return args;
 }
 
 /// Login to the daemon API and return the SID cookie value.

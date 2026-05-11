@@ -1,6 +1,5 @@
 const std = @import("std");
 const Shell = @import("shell.zig");
-const process_compat = @import("process_compat");
 
 const default_torrents = [_]TorrentSource{
     .{
@@ -182,7 +181,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
-    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
+    const args = try allocArgs(args_arena.allocator(), init);
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
         printUsage();
@@ -245,6 +244,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
         printUsage();
         return error.InvalidArgument;
     }
+}
+
+fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
+    const raw_args = try init.args.toSlice(allocator);
+    const args = try allocator.alloc([]const u8, raw_args.len);
+    for (raw_args, 0..) |arg, i| {
+        args[i] = arg;
+    }
+    return args;
 }
 
 fn printUsage() void {

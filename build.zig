@@ -115,11 +115,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/runtime/thread_compat.zig"),
         .target = target,
     });
-    const process_compat_mod = b.addModule("process_compat", .{
-        .root_source_file = b.path("src/runtime/process_compat.zig"),
-        .target = target,
-        .link_libc = true,
-    });
 
     const compat_import = [_]std.Build.Module.Import{
         .{ .name = "net_compat", .module = net_compat_mod },
@@ -128,7 +123,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "fs_compat", .module = fs_compat_mod },
         .{ .name = "posix_compat", .module = posix_compat_mod },
         .{ .name = "thread_compat", .module = thread_compat_mod },
-        .{ .name = "process_compat", .module = process_compat_mod },
     };
 
     // ── Shared library module ─────────────────────────────
@@ -145,7 +139,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fs_compat", .module = fs_compat_mod },
             .{ .name = "posix_compat", .module = posix_compat_mod },
             .{ .name = "thread_compat", .module = thread_compat_mod },
-            .{ .name = "process_compat", .module = process_compat_mod },
             .{ .name = "build_options", .module = build_options.createModule() },
         },
     });
@@ -219,7 +212,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "fs_compat", .module = fs_compat_mod },
         .{ .name = "posix_compat", .module = posix_compat_mod },
         .{ .name = "thread_compat", .module = thread_compat_mod },
-        .{ .name = "process_compat", .module = process_compat_mod },
     };
 
     // The daemon (varuna) and the thin RPC client (varuna-ctl) now route

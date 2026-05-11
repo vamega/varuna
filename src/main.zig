@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const varuna = @import("varuna");
-const process_compat = @import("process_compat");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     // Install SEGV handler to get a stack trace instead of silent crash
@@ -13,7 +12,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
-    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
+    const args = try allocArgs(args_arena.allocator(), init);
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
@@ -82,6 +81,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try stdout.flush();
 
     try runDaemonWithSelectedBackend(selected_backend, allocator, cfg, stdout);
+}
+
+fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
+    const raw_args = try init.args.toSlice(allocator);
+    const args = try allocator.alloc([]const u8, raw_args.len);
+    for (raw_args, 0..) |arg, i| {
+        args[i] = arg;
+    }
+    return args;
 }
 
 fn runDaemonWithSelectedBackend(

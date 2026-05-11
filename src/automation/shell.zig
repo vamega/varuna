@@ -9,14 +9,13 @@
 //! allowed to use blocking stdlib I/O; daemon code is not.
 
 const std = @import("std");
-const process_compat = @import("process_compat");
 
 const Shell = @This();
 
 allocator: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
 root: []const u8,
-env: process_compat.EnvMap,
+env: std.process.Environ.Map,
 
 pub const RunResult = struct {
     stdout: []u8,
@@ -38,7 +37,7 @@ pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal
     errdefer arena.deinit();
 
     const root = try @import("fs_compat").cwd().realpathAlloc(arena.allocator(), ".");
-    var env = try process_compat.getEnvMap(allocator, process_init);
+    var env = try process_init.environ.createMap(allocator);
     errdefer env.deinit();
 
     return .{

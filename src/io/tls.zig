@@ -1,7 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const log = std.log.scoped(.tls);
-const process_compat = @import("process_compat");
 
 /// TLS client using BoringSSL memory BIOs.
 ///
@@ -166,7 +166,7 @@ const TlsStreamImpl = struct {
             "NIX_SSL_CERT_FILE",
         };
         for (env_names) |name| {
-            const value = process_compat.getEnvVarOwned(allocator, name) catch |err| switch (err) {
+            const value = getEnvVarOwned(allocator, name) catch |err| switch (err) {
                 error.EnvironmentVariableNotFound => continue,
                 error.OutOfMemory => return error.OutOfMemory,
             };
@@ -283,6 +283,18 @@ const TlsStreamImpl = struct {
         return @intCast(n);
     }
 };
+
+fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) error{ OutOfMemory, EnvironmentVariableNotFound }![]u8 {
+    const environ: std.process.Environ = switch (builtin.os.tag) {
+        .windows, .wasi => .{ .block = .global },
+        else => .{ .block = .{ .slice = std.mem.span(std.c.environ) } },
+    };
+    return environ.getAlloc(allocator, name) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.EnvironmentVariableMissing => error.EnvironmentVariableNotFound,
+        else => error.EnvironmentVariableNotFound,
+    };
+}
 
 // ── Tests ─────────────────────────────────────────────────
 

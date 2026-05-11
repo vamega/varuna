@@ -8,11 +8,10 @@
   - `src/net/std_net_compat.zig`
   - `src/runtime/fs_compat.zig`
   - `src/runtime/posix_compat.zig`
-  - `src/runtime/process_compat.zig`
   - `src/runtime/sync_compat.zig`
   - `src/runtime/thread_compat.zig`
   - `src/runtime/time_compat.zig`
-- Migrated executable entry points to Zig 0.16 `std.process.Init.Minimal` startup context.
+- Migrated executable entry points directly to Zig 0.16 `std.process.Init.Minimal` startup context.
 - Replaced BoringSSL `@cImport` in `src/io/tls.zig` with explicit extern declarations for the small TLS API surface Varuna uses.
 - Updated affected code for Zig 0.16 stdlib changes: ArrayList initialization, enum conversion, fuzz callbacks, `std.crypto.random`, filesystem/process APIs, signal types, `PROT` flags, and writer APIs.
 
@@ -39,7 +38,6 @@
 
 - `build.zig` - shared compatibility imports and build wiring.
 - `build.zig.zon` - Zig 0.16 minimum version and TOML dependency hash.
-- `src/runtime/process_compat.zig` - Zig 0.16 process startup bridge.
 - `src/runtime/fs_compat.zig` - old-shape filesystem facade over `std.Io`.
 - `src/io/tls.zig` - manual BoringSSL extern surface.
 - `src/io/signal.zig` - Zig 0.16 signal enum handling.

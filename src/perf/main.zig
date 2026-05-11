@@ -1,5 +1,4 @@
 const std = @import("std");
-const process_compat = @import("process_compat");
 const CountingAllocator = @import("counting_allocator.zig").CountingAllocator;
 const workloads = @import("workloads.zig");
 
@@ -14,7 +13,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var args_arena = std.heap.ArenaAllocator.init(gpa.allocator());
     defer args_arena.deinit();
-    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
+    const args = try allocArgs(args_arena.allocator(), init);
 
     var config = workloads.Config{};
     var scenario: ?workloads.Scenario = null;
@@ -63,6 +62,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var counting = CountingAllocator.init(gpa.allocator());
     const result = try workloads.run(scenario.?, &counting, config);
     try printResult(result);
+}
+
+fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
+    const raw_args = try init.args.toSlice(allocator);
+    const args = try allocator.alloc([]const u8, raw_args.len);
+    for (raw_args, 0..) |arg, i| {
+        args[i] = arg;
+    }
+    return args;
 }
 
 fn printScenarioList() !void {
