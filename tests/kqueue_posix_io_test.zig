@@ -13,7 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const varuna = @import("varuna");
 const ifc = varuna.io.io_interface;
@@ -48,7 +48,7 @@ test "KqueuePosixIO bridge: fsync round-trips through BlockingOpPool (kqueue pla
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("kqueue_fsync", .{ .read = true, .truncate = true });
     defer file.close();
@@ -88,7 +88,7 @@ test "KqueuePosixIO bridge: write-then-read round-trip (kqueue platforms only)" 
     defer io.deinit();
     io.bindWakeup();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("kqueue_rw", .{ .read = true, .truncate = true });
     defer file.close();

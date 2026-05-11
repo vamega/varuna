@@ -89,6 +89,47 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const toml_mod = toml_dep.module("toml");
+    const net_compat_mod = b.addModule("net_compat", .{
+        .root_source_file = b.path("src/net/std_net_compat.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    const sync_compat_mod = b.addModule("sync_compat", .{
+        .root_source_file = b.path("src/runtime/sync_compat.zig"),
+        .target = target,
+    });
+    const time_compat_mod = b.addModule("time_compat", .{
+        .root_source_file = b.path("src/runtime/time_compat.zig"),
+        .target = target,
+    });
+    const fs_compat_mod = b.addModule("fs_compat", .{
+        .root_source_file = b.path("src/runtime/fs_compat.zig"),
+        .target = target,
+    });
+    const posix_compat_mod = b.addModule("posix_compat", .{
+        .root_source_file = b.path("src/runtime/posix_compat.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    const thread_compat_mod = b.addModule("thread_compat", .{
+        .root_source_file = b.path("src/runtime/thread_compat.zig"),
+        .target = target,
+    });
+    const process_compat_mod = b.addModule("process_compat", .{
+        .root_source_file = b.path("src/runtime/process_compat.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+
+    const compat_import = [_]std.Build.Module.Import{
+        .{ .name = "net_compat", .module = net_compat_mod },
+        .{ .name = "sync_compat", .module = sync_compat_mod },
+        .{ .name = "time_compat", .module = time_compat_mod },
+        .{ .name = "fs_compat", .module = fs_compat_mod },
+        .{ .name = "posix_compat", .module = posix_compat_mod },
+        .{ .name = "thread_compat", .module = thread_compat_mod },
+        .{ .name = "process_compat", .module = process_compat_mod },
+    };
 
     // ── Shared library module ─────────────────────────────
     const varuna_mod = b.addModule("varuna", .{
@@ -98,6 +139,13 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = tls_backend == .system_boringssl,
         .imports = &.{
             .{ .name = "toml", .module = toml_mod },
+            .{ .name = "net_compat", .module = net_compat_mod },
+            .{ .name = "sync_compat", .module = sync_compat_mod },
+            .{ .name = "time_compat", .module = time_compat_mod },
+            .{ .name = "fs_compat", .module = fs_compat_mod },
+            .{ .name = "posix_compat", .module = posix_compat_mod },
+            .{ .name = "thread_compat", .module = thread_compat_mod },
+            .{ .name = "process_compat", .module = process_compat_mod },
             .{ .name = "build_options", .module = build_options.createModule() },
         },
     });
@@ -107,7 +155,7 @@ pub fn build(b: *std.Build) void {
             varuna_mod.linkSystemLibrary("sqlite3", .{});
         },
         .bundled => {
-            std.fs.cwd().access("vendor/sqlite/sqlite3.c", .{}) catch {
+            std.Io.Dir.cwd().access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
                 @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; the repository does not vendor SQLite by default. Install system SQLite or pass --search-prefix for your SQLite package.");
             };
             varuna_mod.addCSourceFile(.{
@@ -165,6 +213,13 @@ pub fn build(b: *std.Build) void {
 
     const varuna_import = [_]std.Build.Module.Import{
         .{ .name = "varuna", .module = varuna_mod },
+        .{ .name = "net_compat", .module = net_compat_mod },
+        .{ .name = "sync_compat", .module = sync_compat_mod },
+        .{ .name = "time_compat", .module = time_compat_mod },
+        .{ .name = "fs_compat", .module = fs_compat_mod },
+        .{ .name = "posix_compat", .module = posix_compat_mod },
+        .{ .name = "thread_compat", .module = thread_compat_mod },
+        .{ .name = "process_compat", .module = process_compat_mod },
     };
 
     // The daemon (varuna) and the thin RPC client (varuna-ctl) now route
@@ -242,6 +297,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/automation/main.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &compat_import,
         }),
     });
     b.installArtifact(automation_exe);
@@ -771,6 +827,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &compat_import,
         }),
     });
     const test_kqueue_posix_io_step = b.step(
@@ -829,6 +886,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &compat_import,
         }),
     });
     const test_kqueue_mmap_io_step = b.step(
@@ -1723,7 +1781,7 @@ fn resolvePerfExecutable(b: *std.Build) []const u8 {
         b.fmt("/usr/lib/linux-tools-{s}/perf", .{release}),
     };
     for (exact_candidates) |candidate| {
-        if (pathExists(candidate)) return candidate;
+        if (pathExists(b.graph.io, candidate)) return candidate;
     }
 
     if (findNewestPerfInDir(b, "/usr/lib/linux-tools")) |candidate| return candidate;
@@ -1733,20 +1791,20 @@ fn resolvePerfExecutable(b: *std.Build) []const u8 {
 }
 
 fn findNewestPerfInDir(b: *std.Build, base_dir_path: []const u8) ?[]const u8 {
-    var dir = std.fs.openDirAbsolute(base_dir_path, .{ .iterate = true }) catch return null;
-    defer dir.close();
+    var dir = std.Io.Dir.openDirAbsolute(b.graph.io, base_dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(b.graph.io);
 
     var best_key: ?[]const u8 = null;
     var best_path: ?[]const u8 = null;
     var iter = dir.iterate();
-    while (iter.next() catch return best_path) |entry| {
+    while (iter.next(b.graph.io) catch return best_path) |entry| {
         switch (entry.kind) {
             .directory, .sym_link => {},
             else => continue,
         }
 
         const candidate = b.pathJoin(&.{ base_dir_path, entry.name, "perf" });
-        if (!pathExists(candidate)) continue;
+        if (!pathExists(b.graph.io, candidate)) continue;
 
         if (best_key == null or compareVersionStrings(entry.name, best_key.?) == .gt) {
             best_key = b.dupe(entry.name);
@@ -1758,13 +1816,13 @@ fn findNewestPerfInDir(b: *std.Build, base_dir_path: []const u8) ?[]const u8 {
 }
 
 fn findNewestPrefixedPerfInDir(b: *std.Build, base_dir_path: []const u8, prefix: []const u8) ?[]const u8 {
-    var dir = std.fs.openDirAbsolute(base_dir_path, .{ .iterate = true }) catch return null;
-    defer dir.close();
+    var dir = std.Io.Dir.openDirAbsolute(b.graph.io, base_dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(b.graph.io);
 
     var best_key: ?[]const u8 = null;
     var best_path: ?[]const u8 = null;
     var iter = dir.iterate();
-    while (iter.next() catch return best_path) |entry| {
+    while (iter.next(b.graph.io) catch return best_path) |entry| {
         switch (entry.kind) {
             .directory, .sym_link => {},
             else => continue,
@@ -1773,7 +1831,7 @@ fn findNewestPrefixedPerfInDir(b: *std.Build, base_dir_path: []const u8, prefix:
 
         const version_key = entry.name[prefix.len..];
         const candidate = b.pathJoin(&.{ base_dir_path, entry.name, "perf" });
-        if (!pathExists(candidate)) continue;
+        if (!pathExists(b.graph.io, candidate)) continue;
 
         if (best_key == null or compareVersionStrings(version_key, best_key.?) == .gt) {
             best_key = b.dupe(version_key);
@@ -1784,8 +1842,8 @@ fn findNewestPrefixedPerfInDir(b: *std.Build, base_dir_path: []const u8, prefix:
     return best_path;
 }
 
-fn pathExists(path: []const u8) bool {
-    std.fs.accessAbsolute(path, .{}) catch return false;
+fn pathExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(io, path, .{}) catch return false;
     return true;
 }
 

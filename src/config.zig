@@ -487,7 +487,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !LoadedConfig {
     // parser's allocator, not the parsed-tree arena, so it must be freed
     // even when `parseFile` itself returns an error.
     defer parser.deinit();
-    const result = try parser.parseFile(path);
+    const result = try parser.parseFile(std.Io.Threaded.global_single_threaded.io(), path);
     errdefer {
         var copy = result;
         copy.deinit();
@@ -546,8 +546,8 @@ pub fn loadDefault(allocator: std.mem.Allocator) !LoadedConfig {
     return loadFromCandidates(
         allocator,
         &paths,
-        std.posix.getenv("XDG_CONFIG_HOME"),
-        std.posix.getenv("HOME"),
+        @import("posix_compat").getenv("XDG_CONFIG_HOME"),
+        @import("posix_compat").getenv("HOME"),
     );
 }
 
@@ -642,7 +642,7 @@ test "parseByteSize rejects decimals negatives unknown suffixes and overflow" {
 }
 
 test "network config parses uTP packet pool byte-size fields" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     try tmp.dir.writeFile(.{
@@ -655,7 +655,7 @@ test "network config parses uTP packet pool byte-size fields" {
         ,
     });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [@import("fs_compat").max_path_bytes]u8 = undefined;
     const path = try tmp.dir.realpath("utp-pool.toml", &path_buf);
     var loaded = try load(std.testing.allocator, path);
     defer loaded.deinit();
@@ -665,10 +665,10 @@ test "network config parses uTP packet pool byte-size fields" {
 }
 
 test "loadDefault stops on malformed config in current directory" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -695,10 +695,10 @@ test "loadDefault returns defaults when no config is discovered" {
 }
 
 test "load rejects invalid encryption mode" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -873,10 +873,10 @@ test "TransportDisposition canConnectOutbound and canAcceptInbound" {
 }
 
 test "load rejects invalid transport preset" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -893,10 +893,10 @@ test "load rejects invalid transport preset" {
 }
 
 test "load accepts transport as string preset" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -916,10 +916,10 @@ test "load accepts transport as string preset" {
 }
 
 test "load accepts transport as all preset" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -939,10 +939,10 @@ test "load accepts transport as all preset" {
 }
 
 test "load accepts transport as array of flags" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -962,10 +962,10 @@ test "load accepts transport as array of flags" {
 }
 
 test "load accepts asymmetric transport array" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -985,10 +985,10 @@ test "load accepts asymmetric transport array" {
 }
 
 test "load rejects invalid transport flag in array" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -1005,10 +1005,10 @@ test "load rejects invalid transport flag in array" {
 }
 
 test "load transport array with other network fields" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = try std.fs.cwd().openDir(".", .{});
+    var cwd = try @import("fs_compat").cwd().openDir(".", .{});
     defer cwd.close();
 
     try tmp.dir.writeFile(.{

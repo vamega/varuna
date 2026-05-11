@@ -26,7 +26,7 @@
 //! context.
 
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const testing = std.testing;
 
 const varuna = @import("varuna");
@@ -425,13 +425,13 @@ const Capture = struct {
     /// Owned copy of the resolved address (the slice in the
     /// QueryResult points into Query.answers_storage which becomes
     /// invalid once the Query is destroyed).
-    resolved_addr: ?std.net.Address = null,
+    resolved_addr: ?@import("net_compat").Address = null,
 };
 
 const ResolverCapture = struct {
     delivered: bool = false,
     result: ?dns_custom.resolver.ResolveResult = null,
-    resolved_addr: ?std.net.Address = null,
+    resolved_addr: ?@import("net_compat").Address = null,
 };
 
 fn captureCallback(
@@ -445,9 +445,9 @@ fn captureCallback(
     if (result == .answers) {
         const a = result.answers.list[0];
         cap.resolved_addr = if (a.family == .v4)
-            std.net.Address.initIp4(a.bytes[0..4].*, 80)
+            @import("net_compat").Address.initIp4(a.bytes[0..4].*, 80)
         else
-            std.net.Address.initIp6(a.bytes[0..16].*, 80, 0, 0);
+            @import("net_compat").Address.initIp6(a.bytes[0..16].*, 80, 0, 0);
     }
 }
 
@@ -475,8 +475,8 @@ test "DnsResolverOf instantiates against ScriptedIo" {
     defer io.deinit();
 
     const ResolverT = dns_custom.resolver.DnsResolverOf(ScriptedIo);
-    const srvs = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 198, 51, 100, 1 }, 53),
+    const srvs = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 198, 51, 100, 1 }, 53),
     };
     var r = try ResolverT.init(testing.allocator, &io, .{ .servers = &srvs });
     defer r.deinit(testing.allocator);
@@ -501,8 +501,8 @@ test "QueryOf(ScriptedIo): A query resolves to expected address" {
     var query = try QueryT.create(testing.allocator, &io);
     defer query.destroy();
 
-    const servers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
+    const servers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53),
     };
     var capture = Capture{};
     try query.start(.{
@@ -545,8 +545,8 @@ test "QueryOf(ScriptedIo): bind_device is applied through IO before DNS connect"
     var query = try QueryT.create(testing.allocator, &io);
     defer query.destroy();
 
-    const servers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
+    const servers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53),
     };
     var capture = Capture{};
     try query.start(.{
@@ -563,8 +563,8 @@ test "QueryOf(ScriptedIo): bind_device is applied through IO before DNS connect"
     const setsockopt_idx = io.firstOperationIndex(.setsockopt) orelse return error.MissingBindDeviceSetsockopt;
     const connect_idx = io.firstOperationIndex(.connect) orelse return error.MissingDnsConnect;
     try testing.expect(setsockopt_idx < connect_idx);
-    try testing.expectEqual(std.posix.SOL.SOCKET, io.last_setsockopt_level);
-    try testing.expectEqual(std.posix.SO.BINDTODEVICE, io.last_setsockopt_optname);
+    try testing.expectEqual(@import("posix_compat").SOL.SOCKET, io.last_setsockopt_level);
+    try testing.expectEqual(@import("posix_compat").SO.BINDTODEVICE, io.last_setsockopt_optname);
     try testing.expectEqualSlices(u8, "wg0\x00", io.last_setsockopt_value[0..io.last_setsockopt_value_len]);
 }
 
@@ -582,8 +582,8 @@ test "QueryOf(ScriptedIo): NXDOMAIN delivers .nx_domain to caller" {
     var query = try QueryT.create(testing.allocator, &io);
     defer query.destroy();
 
-    const servers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 1, 1, 1, 1 }, 53),
+    const servers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 1, 1, 1, 1 }, 53),
     };
     var capture = Capture{};
     try query.start(.{
@@ -615,8 +615,8 @@ test "DnsResolverOf.resolveAsync: A query resolves and caches answer" {
     const resp_len = try buildAResponse(&resp_buf, txid, host, expected_v4, 120);
     try io.pushRecv(resp_buf[0..resp_len]);
 
-    const servers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 9, 9, 9, 9 }, 53),
+    const servers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 9, 9, 9, 9 }, 53),
     };
     var resolver = try ScriptedResolver.init(testing.allocator, &io, .{
         .servers = &servers,
@@ -664,7 +664,7 @@ test "HttpExecutorOf custom DNS consumes resolver callback path" {
     var executor = try HttpExecutor.create(testing.allocator, &io, .{
         .max_concurrent = 1,
         .max_per_host = 1,
-        .dns_servers = &.{std.net.Address.initIp4(.{ 9, 9, 9, 9 }, 53)},
+        .dns_servers = &.{@import("net_compat").Address.initIp4(.{ 9, 9, 9, 9 }, 53)},
         .dns_test_txid_override = txid,
     });
     defer executor.destroy();
@@ -718,7 +718,7 @@ test "UdpTrackerExecutorOf custom DNS consumes resolver callback path" {
     var random = varuna.runtime.random.Random.simRandom(0x5544);
     var executor = try UdpExecutor.create(testing.allocator, &io, &random, .{
         .max_slots = 1,
-        .dns_servers = &.{std.net.Address.initIp4(.{ 1, 1, 1, 1 }, 53)},
+        .dns_servers = &.{@import("net_compat").Address.initIp4(.{ 1, 1, 1, 1 }, 53)},
         .dns_test_txid_override = txid,
     });
     defer executor.destroy();
@@ -770,7 +770,7 @@ test "HttpExecutorOf custom DNS destroy while pending DNS is safe" {
     var executor = try HttpExecutor.create(testing.allocator, &io, .{
         .max_concurrent = 1,
         .max_per_host = 1,
-        .dns_servers = &.{std.net.Address.initIp4(.{ 9, 9, 9, 9 }, 53)},
+        .dns_servers = &.{@import("net_compat").Address.initIp4(.{ 9, 9, 9, 9 }, 53)},
         .dns_test_txid_override = txid,
     });
 
@@ -819,7 +819,7 @@ test "UdpTrackerExecutorOf custom DNS destroy while pending DNS is safe" {
     var random = varuna.runtime.random.Random.simRandom(0x5545);
     var executor = try UdpExecutor.create(testing.allocator, &io, &random, .{
         .max_slots = 1,
-        .dns_servers = &.{std.net.Address.initIp4(.{ 1, 1, 1, 1 }, 53)},
+        .dns_servers = &.{@import("net_compat").Address.initIp4(.{ 1, 1, 1, 1 }, 53)},
         .dns_test_txid_override = txid,
     });
 
@@ -879,8 +879,8 @@ test "QueryOf(ScriptedIo): wrong-txid response is dropped (re-arms recv)" {
     var query = try QueryT.create(testing.allocator, &io);
     defer query.destroy();
 
-    const servers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 8, 8, 4, 4 }, 53),
+    const servers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 8, 8, 4, 4 }, 53),
     };
     var capture = Capture{};
     try query.start(.{

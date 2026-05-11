@@ -44,6 +44,13 @@ docker run -d \
 - **Backups & Restore**: Scheduled snapshots with multiple restore modes
 - **Reverse Proxy**: Transparent qBittorrent proxy for external apps
 
+## BitTorrent Protocol Notes
+
+- **BEP 34 DNS Tracker Preferences**: Not currently supported. Tracker endpoints
+  are taken from explicit announce URLs instead of DNS TXT `BITTORRENT` records.
+  This is usually acceptable for private trackers, which commonly publish
+  explicit HTTP(S) or UDP announce URLs.
+
 ## Community
 
 Join our community on [Discord](https://discord.autobrr.com/qui)!

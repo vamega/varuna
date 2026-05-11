@@ -9,13 +9,14 @@
 //! allowed to use blocking stdlib I/O; daemon code is not.
 
 const std = @import("std");
+const process_compat = @import("process_compat");
 
 const Shell = @This();
 
 allocator: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
 root: []const u8,
-env: std.process.EnvMap,
+env: process_compat.EnvMap,
 
 pub const RunResult = struct {
     stdout: []u8,
@@ -32,12 +33,12 @@ pub const RunOptions = struct {
     max_output_bytes: usize = 16 * 1024 * 1024,
 };
 
-pub fn init(allocator: std.mem.Allocator) !Shell {
+pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal) !Shell {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
-    const root = try std.fs.cwd().realpathAlloc(arena.allocator(), ".");
-    var env = try std.process.getEnvMap(allocator);
+    const root = try @import("fs_compat").cwd().realpathAlloc(arena.allocator(), ".");
+    var env = try process_compat.getEnvMap(allocator, process_init);
     errdefer env.deinit();
 
     return .{
@@ -59,7 +60,7 @@ pub fn fmt(self: *Shell, comptime format: []const u8, args: anytype) ![]const u8
 }
 
 pub fn path(self: *Shell, parts: []const []const u8) ![]const u8 {
-    return try std.fs.path.join(self.arena.allocator(), parts);
+    return try @import("fs_compat").path.join(self.arena.allocator(), parts);
 }
 
 pub fn envOpt(self: *Shell, name: []const u8) ?[]const u8 {
@@ -76,35 +77,35 @@ pub fn envString(self: *Shell, name: []const u8, default: []const u8) []const u8
 }
 
 pub fn makePath(_: *Shell, path_name: []const u8) !void {
-    try std.fs.cwd().makePath(path_name);
+    try @import("fs_compat").cwd().makePath(path_name);
 }
 
 pub fn removeTree(_: *Shell, path_name: []const u8) void {
-    std.fs.cwd().deleteTree(path_name) catch {};
+    @import("fs_compat").cwd().deleteTree(path_name) catch {};
 }
 
 pub fn createTempDir(self: *Shell, prefix: []const u8) ![]const u8 {
-    const now = std.time.nanoTimestamp();
+    const now = @import("time_compat").nanoTimestamp();
     const path_name = try self.fmt("/tmp/{s}-{d}", .{ prefix, now });
-    try std.fs.cwd().makePath(path_name);
+    try @import("fs_compat").cwd().makePath(path_name);
     return path_name;
 }
 
 pub fn writeFile(_: *Shell, path_name: []const u8, bytes: []const u8) !void {
-    var file = try std.fs.cwd().createFile(path_name, .{ .truncate = true });
+    var file = try @import("fs_compat").cwd().createFile(path_name, .{ .truncate = true });
     defer file.close();
     try file.writeAll(bytes);
 }
 
 pub fn appendFile(_: *Shell, path_name: []const u8, bytes: []const u8) !void {
-    var file = try std.fs.cwd().openFile(path_name, .{ .mode = .write_only });
+    var file = try @import("fs_compat").cwd().openFile(path_name, .{ .mode = .write_only });
     defer file.close();
     try file.seekFromEnd(0);
     try file.writeAll(bytes);
 }
 
 pub fn fileExists(_: *Shell, path_name: []const u8) bool {
-    std.fs.cwd().access(path_name, .{}) catch return false;
+    @import("fs_compat").cwd().access(path_name, .{}) catch return false;
     return true;
 }
 
@@ -115,12 +116,12 @@ pub fn exec(self: *Shell, argv: []const []const u8, options: RunOptions) !void {
 
 pub fn execCapture(self: *Shell, argv: []const []const u8, options: RunOptions) !RunResult {
     printCommand(argv);
-    const result = try std.process.Child.run(.{
-        .allocator = self.allocator,
+    const result = try std.process.run(self.allocator, processIo(), .{
         .argv = argv,
-        .cwd = options.cwd,
-        .env_map = &self.env,
-        .max_output_bytes = options.max_output_bytes,
+        .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
+        .environ_map = &self.env,
+        .stdout_limit = .limited(options.max_output_bytes),
+        .stderr_limit = .limited(options.max_output_bytes),
     });
     errdefer {
         self.allocator.free(result.stdout);
@@ -143,21 +144,21 @@ pub fn spawnLogged(
 ) !ManagedProcess {
     printCommand(argv);
     const argv_owned = try self.arena.allocator().dupe([]const u8, argv);
-    var child = std.process.Child.init(argv_owned, self.allocator);
-    child.cwd = cwd;
-    child.env_map = &self.env;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-
-    try child.spawn();
-    errdefer _ = child.kill() catch {};
+    var child = try std.process.spawn(processIo(), .{
+        .argv = argv_owned,
+        .cwd = if (cwd) |cwd_path| .{ .path = cwd_path } else .inherit,
+        .environ_map = &self.env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    errdefer child.kill(processIo());
 
     const stdout_path = try self.arena.allocator().dupe(u8, stdout_log_path);
     const stderr_path = try self.arena.allocator().dupe(u8, stderr_log_path);
 
-    const stdout_file = child.stdout.?;
-    const stderr_file = child.stderr.?;
+    const stdout_file: @import("fs_compat").File = .{ .handle = child.stdout.?.handle };
+    const stderr_file: @import("fs_compat").File = .{ .handle = child.stderr.?.handle };
     child.stdout = null;
     child.stderr = null;
 
@@ -176,20 +177,20 @@ pub fn spawnLogged(
 }
 
 pub fn waitForTcp(self: *Shell, host: []const u8, port: u16, timeout_ms: u64) !void {
-    const deadline = std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
-    while (std.time.milliTimestamp() < deadline) {
-        if (std.net.tcpConnectToHost(self.allocator, host, port)) |stream| {
+    const deadline = @import("time_compat").milliTimestamp() + @as(i64, @intCast(timeout_ms));
+    while (@import("time_compat").milliTimestamp() < deadline) {
+        if (@import("net_compat").tcpConnectToHost(self.allocator, host, port)) |stream| {
             stream.close();
             return;
         } else |_| {
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            @import("thread_compat").sleep(50 * std.time.ns_per_ms);
         }
     }
     return error.Timeout;
 }
 
 pub fn nowSeconds() f64 {
-    return @as(f64, @floatFromInt(std.time.nanoTimestamp())) / @as(f64, @floatFromInt(std.time.ns_per_s));
+    return @as(f64, @floatFromInt(@import("time_compat").nanoTimestamp())) / @as(f64, @floatFromInt(std.time.ns_per_s));
 }
 
 pub const ManagedProcess = struct {
@@ -201,7 +202,7 @@ pub const ManagedProcess = struct {
 
     pub fn stop(self: *ManagedProcess) void {
         if (self.alive) {
-            _ = self.child.kill() catch {};
+            self.child.kill(processIo());
             self.alive = false;
         }
         if (!self.joined) {
@@ -212,7 +213,7 @@ pub const ManagedProcess = struct {
     }
 
     pub fn wait(self: *ManagedProcess) !std.process.Child.Term {
-        const term = try self.child.wait();
+        const term = try self.child.wait(processIo());
         self.alive = false;
         if (!self.joined) {
             self.stdout_thread.join();
@@ -223,11 +224,15 @@ pub const ManagedProcess = struct {
     }
 };
 
-fn drainToFile(input_file: std.fs.File, output_path: []const u8) void {
+fn processIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+fn drainToFile(input_file: @import("fs_compat").File, output_path: []const u8) void {
     var input = input_file;
     defer input.close();
 
-    var output = std.fs.cwd().createFile(output_path, .{ .truncate = true }) catch return;
+    var output = @import("fs_compat").cwd().createFile(output_path, .{ .truncate = true }) catch return;
     defer output.close();
 
     var buf: [8192]u8 = undefined;
@@ -248,20 +253,20 @@ fn printCommand(argv: []const []const u8) void {
 
 fn checkTerm(argv: []const []const u8, term: std.process.Child.Term, stderr: []const u8) !void {
     switch (term) {
-        .Exited => |code| {
+        .exited => |code| {
             if (code == 0) return;
             std.debug.print("command exited with code {d}: {s}\n{s}\n", .{ code, argv[0], stderr });
             return error.CommandFailed;
         },
-        .Signal => |signal| {
+        .signal => |signal| {
             std.debug.print("command killed by signal {d}: {s}\n{s}\n", .{ signal, argv[0], stderr });
             return error.CommandFailed;
         },
-        .Stopped => |signal| {
+        .stopped => |signal| {
             std.debug.print("command stopped by signal {d}: {s}\n{s}\n", .{ signal, argv[0], stderr });
             return error.CommandFailed;
         },
-        .Unknown => |status| {
+        .unknown => |status| {
             std.debug.print("command ended with unknown status {d}: {s}\n{s}\n", .{ status, argv[0], stderr });
             return error.CommandFailed;
         },

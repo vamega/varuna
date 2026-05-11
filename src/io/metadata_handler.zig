@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const log = std.log.scoped(.metadata_handler);
 
@@ -48,7 +48,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         assembler: ut_metadata.MetadataAssembler,
 
-        peers: []std.net.Address,
+        peers: []@import("net_compat").Address,
         peer_count: u32,
         next_peer_idx: u32 = 0,
         peers_attempted: u32 = 0,
@@ -142,13 +142,13 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             peer_id: [20]u8,
             port: u16,
             is_private: bool,
-            peers: []const std.net.Address,
+            peers: []const @import("net_compat").Address,
             on_complete: ?*const fn (*Self) void,
             caller_ctx: ?*anyopaque,
             shared_assembly_buffer: ?[]u8,
             shared_assembly_received: ?[]bool,
         ) !*Self {
-            const owned_peers = try allocator.dupe(std.net.Address, peers);
+            const owned_peers = try allocator.dupe(@import("net_compat").Address, peers);
             errdefer allocator.free(owned_peers);
 
             const self = try allocator.create(Self);
@@ -1171,7 +1171,7 @@ test "AsyncMetadataFetch create and destroy with no peers" {
     var io = try backend.initWithCapacity(std.testing.allocator, 4);
     defer io.deinit();
 
-    const peers = [_]std.net.Address{};
+    const peers = [_]@import("net_compat").Address{};
     const mf = try AsyncMetadataFetch.create(
         std.testing.allocator,
         &io,
@@ -1192,9 +1192,9 @@ test "AsyncMetadataFetch create and destroy with peers" {
     var io = try backend.initWithCapacity(std.testing.allocator, 4);
     defer io.deinit();
 
-    const peers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
-        std.net.Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
+    const peers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
     };
     const mf = try AsyncMetadataFetch.create(
         std.testing.allocator,
@@ -1226,7 +1226,7 @@ test "AsyncMetadataFetch start with no peers calls finish" {
     };
     TestCtx.completed = false;
 
-    const peers = [_]std.net.Address{};
+    const peers = [_]@import("net_compat").Address{};
     const mf = try AsyncMetadataFetch.create(
         std.testing.allocator,
         &io,

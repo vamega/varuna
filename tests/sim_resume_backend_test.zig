@@ -15,7 +15,7 @@
 //!     `read_failure_probability`, `silent_drop_probability` — verifies
 //!     each fires deterministically under a fixed seed and surfaces
 //!     the right error/no-op behavior.
-//!   - Multi-thread safety: `std.Thread.Mutex` discipline matches
+//!   - Multi-thread safety: `@import("sync_compat").Mutex` discipline matches
 //!     `SQLITE_OPEN_FULLMUTEX` — workers, RPC handlers, queue manager
 //!     all share one backend instance without UB.
 

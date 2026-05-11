@@ -92,7 +92,7 @@ fn buildMetainfo(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
 
     try buf.appendSlice(allocator, "d4:infod");
     try buf.appendSlice(allocator, "6:lengthi1024e");
-    try buf.writer(allocator).print("4:name{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "4:name{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi1024e");
     try buf.appendSlice(allocator, "6:pieces20:abcdefghijklmnopqrst");
     try buf.appendSlice(allocator, "ee");
@@ -303,7 +303,7 @@ test "properties surfaces qBittorrent-compatible derived counters" {
     const inserted = try ctx.insertTorrent("stats.bin");
     defer std.testing.allocator.free(inserted.meta_copy);
 
-    const now = std.time.timestamp();
+    const now = @import("time_compat").timestamp();
     {
         ctx.sm.mutex.lock();
         defer ctx.sm.mutex.unlock();

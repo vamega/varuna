@@ -4,7 +4,7 @@
 //! async ownership, partial initialization cleanup, and hostile size inputs.
 
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 
 const bencode = varuna.torrent.bencode;
@@ -132,7 +132,7 @@ fn pollFor(server: *rpc_server.ApiServer, ms: u32) void {
     var i: u32 = 0;
     while (i < ms / 5) : (i += 1) {
         _ = server.poll() catch break;
-        std.Thread.sleep(5 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(5 * std.time.ns_per_ms);
     }
 }
 
@@ -140,7 +140,7 @@ fn listenPort(server: *const rpc_server.ApiServer) !u16 {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(server.listen_fd, &addr, &addr_len);
-    return (std.net.Address{ .any = addr }).getPort();
+    return (@import("net_compat").Address{ .any = addr }).getPort();
 }
 
 test "memory safety validation: seed span read tracks more than eight spans safely" {
@@ -342,7 +342,7 @@ test "memory safety validation: metainfo allocation failure can clean up uniniti
     var observed_invalid_free = false;
     var fail_after: usize = 0;
     while (fail_after < 80) : (fail_after += 1) {
-        var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+        var gpa = std.heap.DebugAllocator(.{}){};
 
         var failing = TrackingFailAllocator{
             .parent = gpa.allocator(),
@@ -404,7 +404,7 @@ test "memory safety validation: RPC Content-Length overflow returns request too 
 
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(client_fd);
-    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     var request_buf: [256]u8 = undefined;
@@ -437,10 +437,10 @@ test "memory safety validation: storage sync partial submit drains live pending 
     const PieceStoreOfSim = varuna.storage.writer.PieceStoreOf(SimIO);
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try std.fs.path.join(allocator, &.{
+    const target_root = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);
@@ -465,10 +465,10 @@ test "memory safety validation: storage init partial submit drains live pending 
     const PieceStoreOfSim = varuna.storage.writer.PieceStoreOf(SimIO);
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try std.fs.path.join(allocator, &.{
+    const target_root = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);

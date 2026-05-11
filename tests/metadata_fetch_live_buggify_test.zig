@@ -52,7 +52,7 @@ const ut_metadata = varuna.net.ut_metadata;
 const ext = varuna.net.extensions;
 const pw = varuna.net.peer_wire;
 const Sha1 = varuna.crypto.Sha1;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const EL_SimIO = event_loop_mod.EventLoopOf(SimIO);
 
@@ -102,9 +102,9 @@ fn buildScriptedPeerResponses(
     var ext_payload_dict = std.ArrayList(u8).empty;
     defer ext_payload_dict.deinit(allocator);
     try ext_payload_dict.appendSlice(allocator, "d1:md11:ut_metadatai");
-    try ext_payload_dict.writer(allocator).print("{d}", .{peer_ut_metadata_id});
+    try ext_payload_dict.print(allocator, "{d}", .{peer_ut_metadata_id});
     try ext_payload_dict.appendSlice(allocator, "ee13:metadata_sizei");
-    try ext_payload_dict.writer(allocator).print("{d}", .{metadata_size});
+    try ext_payload_dict.print(allocator, "{d}", .{metadata_size});
     try ext_payload_dict.appendSlice(allocator, "e1:pi6881e1:v6:varunae");
     const ext_payload = ext_payload_dict.items;
 
@@ -197,10 +197,10 @@ fn runOneSeed(seed: u64, info_bytes: *const [info_dict_size]u8, info_hash: [20]u
     };
     var ctx = Ctx{};
 
-    var peers_buf: [num_peers]std.net.Address = undefined;
+    var peers_buf: [num_peers]@import("net_compat").Address = undefined;
     var p: u32 = 0;
     while (p < num_peers) : (p += 1) {
-        peers_buf[p] = std.net.Address.initIp4(.{ 127, 0, 0, @intCast(p + 1) }, @intCast(6881 + p));
+        peers_buf[p] = @import("net_compat").Address.initIp4(.{ 127, 0, 0, @intCast(p + 1) }, @intCast(6881 + p));
     }
 
     el.startMetadataFetch(

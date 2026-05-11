@@ -26,16 +26,16 @@ pub const max_nameservers: usize = 8;
 /// Default fallback servers used if resolv.conf is missing or has no
 /// `nameserver` lines. `127.0.0.53` is systemd-resolved's stub
 /// listener; `8.8.8.8` is the universal "always works" fallback.
-pub const fallback_servers = [_]std.net.Address{
-    std.net.Address.initIp4(.{ 127, 0, 0, 53 }, 53),
-    std.net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
+pub const fallback_servers = [_]@import("net_compat").Address{
+    @import("net_compat").Address.initIp4(.{ 127, 0, 0, 53 }, 53),
+    @import("net_compat").Address.initIp4(.{ 8, 8, 8, 8 }, 53),
 };
 
 pub const ResolvConf = struct {
-    servers: [max_nameservers]std.net.Address = undefined,
+    servers: [max_nameservers]@import("net_compat").Address = undefined,
     servers_len: u8 = 0,
 
-    pub fn slice(self: *const ResolvConf) []const std.net.Address {
+    pub fn slice(self: *const ResolvConf) []const @import("net_compat").Address {
         return self.servers[0..self.servers_len];
     }
 
@@ -80,7 +80,7 @@ pub fn parse(content: []const u8) ResolvConf {
             break :blk arg;
         };
 
-        const addr = std.net.Address.parseIp(arg_stripped, 53) catch continue;
+        const addr = @import("net_compat").Address.parseIp(arg_stripped, 53) catch continue;
 
         if (rc.servers_len >= max_nameservers) break;
         rc.servers[rc.servers_len] = addr;
@@ -92,13 +92,13 @@ pub fn parse(content: []const u8) ResolvConf {
 /// Best-effort load with fallback. Returns the parsed config if at
 /// least one nameserver was found, else the fallback array.
 ///
-/// **This helper uses `std.fs` and is intended for use during
+/// **This helper uses `@import("fs_compat")` and is intended for use during
 /// resolver init only** — once running, the resolver should re-read
 /// resolv.conf via the IO contract (see `resolver.zig`). The init-
 /// time path is treated like other one-time setup operations
-/// (matches how `PieceStore.init` opens files via `std.fs`).
+/// (matches how `PieceStore.init` opens files via `@import("fs_compat")`).
 pub fn loadFromFile(path: []const u8) ResolvConf {
-    var file = std.fs.openFileAbsolute(path, .{}) catch return defaultFromFallback();
+    var file = @import("fs_compat").openFileAbsolute(path, .{}) catch return defaultFromFallback();
     defer file.close();
 
     var buf: [4096]u8 = undefined;
@@ -200,13 +200,12 @@ test "parse skips invalid IPs without failing the whole file" {
 
 test "parse caps at max_nameservers" {
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w = std.Io.Writer.fixed(&buf);
     var i: usize = 0;
     while (i < max_nameservers + 4) : (i += 1) {
         try w.print("nameserver 127.0.0.{d}\n", .{@as(u8, @intCast(i + 1))});
     }
-    const rc = parse(buf[0..fbs.pos]);
+    const rc = parse(buf[0..w.end]);
     try std.testing.expectEqual(@as(u8, max_nameservers), rc.servers_len);
 }
 

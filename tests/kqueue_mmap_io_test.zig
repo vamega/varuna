@@ -13,7 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const varuna = @import("varuna");
 const ifc = varuna.io.io_interface;

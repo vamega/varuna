@@ -1,6 +1,6 @@
 const varuna = @import("varuna");
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const Bitfield = varuna.bitfield.Bitfield;
 const EventLoop = varuna.io.event_loop.EventLoop;
@@ -45,8 +45,8 @@ test "addPeersToEventLoop honors uTP-only transport for tracker peers" {
     // Keep the fixture from matching the self-announcement filter or a live daemon port.
     el.port = 0;
 
-    const pending = try allocator.alloc(std.net.Address, 1);
-    pending[0] = try std.net.Address.parseIp4("127.0.0.1", 6882);
+    const pending = try allocator.alloc(@import("net_compat").Address, 1);
+    pending[0] = try @import("net_compat").Address.parseIp4("127.0.0.1", 6882);
     const empty_fds = [_]posix.fd_t{};
 
     var session = TorrentSession{
@@ -90,7 +90,7 @@ test "normal startup skips recheck even when target file already exists" {
     const torrent_bytes =
         "d8:announce14:http://tracker4:infod6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     {
@@ -123,7 +123,7 @@ test "normal startup skips recheck even when target file already exists" {
 
     var waited: u32 = 0;
     while (!session.background_init_done.load(.acquire) and waited < 500) : (waited += 1) {
-        std.Thread.sleep(std.time.ns_per_ms);
+        @import("thread_compat").sleep(std.time.ns_per_ms);
     }
     try std.testing.expect(session.background_init_done.load(.acquire));
 

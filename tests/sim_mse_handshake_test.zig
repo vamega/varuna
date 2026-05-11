@@ -40,7 +40,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const varuna = @import("varuna");
 const ifc = varuna.io.io_interface;
@@ -331,7 +331,7 @@ fn runSimultaneousFaults(seed: u64, knobs: FaultKnobs) !RunResult {
     // handleConnectResult sees `encryption_mode = .preferred` and
     // starts the MSE initiator.
     try el.io.enqueueSocketResult(out_local);
-    const out_addr = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const out_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
     const out_slot = try el.addPeerForTorrent(out_addr, tid);
 
     // Drive the OUTBOUND peer side as a responder. The state machine
@@ -355,7 +355,7 @@ fn runSimultaneousFaults(seed: u64, knobs: FaultKnobs) !RunResult {
     // the MSE responder. Both halves of the socketpair must be live
     // before `addInboundPeer` arms the recv (otherwise the partner
     // is closed when the recv parks).
-    const in_addr = std.net.Address.initIp4(.{ 10, 0, 0, 2 }, 6881);
+    const in_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 2 }, 6881);
     const in_slot = try el.addInboundPeer(tid, in_local, in_addr);
 
     try in_driver.initInitiator(
@@ -465,7 +465,7 @@ test "MSE removePeer during in-flight handshake — does not crash or corrupt ne
         // Step 1: outbound MSE handshake in progress.
         const out_pair = try el.io.createSocketpair();
         try el.io.enqueueSocketResult(out_pair[0]);
-        const out_addr = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+        const out_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
         const out_slot = try el.addPeerForTorrent(out_addr, tid);
 
         // Drive a few ticks so the MSE state machine advances — at
@@ -492,7 +492,7 @@ test "MSE removePeer during in-flight handshake — does not crash or corrupt ne
         // late + new MSE state allocation would cross-contaminate
         // the new state.
         const in_pair = try el.io.createSocketpair();
-        const in_addr = std.net.Address.initIp4(.{ 10, 0, 0, 2 }, 6881);
+        const in_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 2 }, 6881);
         const in_slot = try el.addInboundPeer(tid, in_pair[0], in_addr);
         try testing.expectEqual(out_slot, in_slot); // slot reuse
 
@@ -558,7 +558,7 @@ test "MSE removePeer with delayed close CQE quarantines slot until stale recv dr
 
     const out_pair = try el.io.createSocketpair();
     try el.io.enqueueSocketResult(out_pair[0]);
-    const out_addr = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const out_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
     const out_slot = try el.addPeerForTorrent(out_addr, tid);
 
     for (0..4) |_| try el.tick();
@@ -568,7 +568,7 @@ test "MSE removePeer with delayed close CQE quarantines slot until stale recv dr
     try testing.expectEqual(varuna.io.event_loop.PeerState.disconnecting, el.peers[out_slot].state);
 
     const in_pair = try el.io.createSocketpair();
-    const in_addr = std.net.Address.initIp4(.{ 10, 0, 0, 2 }, 6881);
+    const in_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 2 }, 6881);
     const in_slot = try el.addInboundPeer(tid, in_pair[0], in_addr);
     try testing.expect(in_slot != out_slot);
 

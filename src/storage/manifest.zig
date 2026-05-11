@@ -51,7 +51,7 @@ pub fn build(
         } else try joinValidatedPathWithoutRoot(allocator, info_file.path);
         errdefer allocator.free(relative_path);
 
-        const full_path = try std.fs.path.join(allocator, &.{ target_root, relative_path });
+        const full_path = try @import("fs_compat").path.join(allocator, &.{ target_root, relative_path });
         errdefer allocator.free(full_path);
 
         files[index] = .{
@@ -79,7 +79,7 @@ pub fn freeManifest(allocator: std.mem.Allocator, manifest: Manifest) void {
 }
 
 fn validatePath(path: []const u8) !void {
-    var iterator = std.mem.splitScalar(u8, path, std.fs.path.sep);
+    var iterator = std.mem.splitScalar(u8, path, @import("fs_compat").path.sep);
     while (iterator.next()) |component| {
         try validateComponent(component);
     }
@@ -99,7 +99,7 @@ fn joinValidatedPathWithoutRoot(
     for (components, 0..) |component, index| {
         try validateComponent(component);
         if (index != 0) {
-            try path.append(allocator, std.fs.path.sep);
+            try path.append(allocator, @import("fs_compat").path.sep);
         }
         try path.appendSlice(allocator, component);
     }
@@ -116,7 +116,7 @@ fn validateComponent(component: []const u8) !void {
         return error.InvalidPathComponent;
     }
 
-    if (std.fs.path.isAbsolute(component)) {
+    if (@import("fs_compat").path.isAbsolute(component)) {
         return error.InvalidPathComponent;
     }
 
@@ -124,7 +124,7 @@ fn validateComponent(component: []const u8) !void {
         return error.InvalidPathComponent;
     }
 
-    if (std.mem.indexOfScalar(u8, component, std.fs.path.sep) != null) {
+    if (std.mem.indexOfScalar(u8, component, @import("fs_compat").path.sep) != null) {
         return error.InvalidPathComponent;
     }
 }

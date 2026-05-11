@@ -34,7 +34,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const varuna = @import("varuna");
 const Session = varuna.torrent.session.Session;
@@ -173,9 +173,9 @@ const SeedOutcome = struct {
 fn runOneSeed(seed: u64) !SeedOutcome {
     const allocator = testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
-    const target_root = try std.fs.path.join(allocator, &.{
+    const target_root = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "download",
     });
     defer allocator.free(target_root);

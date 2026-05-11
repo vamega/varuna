@@ -223,7 +223,10 @@ test "parse scrape response rejects non-dict" {
 
 test "fuzz tracker scrape response parser" {
     try std.testing.fuzz({}, struct {
-        fn run(_: void, input: []const u8) anyerror!void {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const len = smith.slice(&buf);
+            const input = buf[0..len];
             const info_hash = @as([20]u8, @splat(0xAB));
             const result = parseScrapeResponse(std.testing.allocator, input, info_hash) catch return;
             // Result is a value struct, no deallocation needed

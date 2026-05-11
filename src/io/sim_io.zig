@@ -29,7 +29,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -295,7 +295,7 @@ const SimPipe = struct {
     write_fd: posix.fd_t,
     read_closed: bool = false,
     write_closed: bool = false,
-    buffer: std.ArrayListUnmanaged(u8) = .{},
+    buffer: std.ArrayListUnmanaged(u8) = .empty,
 
     fn deinit(self: *SimPipe, allocator: std.mem.Allocator) void {
         self.buffer.deinit(allocator);
@@ -341,8 +341,8 @@ const pipe_fd_base: i32 = 200_000;
 // current length; bytes added by growth are zeroed and marked
 // non-dirty (pending bits clear).
 pub const SimFile = struct {
-    durable: std.ArrayListUnmanaged(u8) = .{},
-    pending: std.ArrayListUnmanaged(u8) = .{},
+    durable: std.ArrayListUnmanaged(u8) = .empty,
+    pending: std.ArrayListUnmanaged(u8) = .empty,
     pending_len: ?usize = null,
     pending_dirty: std.DynamicBitSetUnmanaged = .{},
 
@@ -573,7 +573,7 @@ pub const SimIO = struct {
     /// SimIO can model byte movement through `splice` without touching
     /// the host kernel.
     pipe_endpoints: std.AutoHashMap(posix.fd_t, SimPipeEndpoint),
-    pipe_states: std.ArrayListUnmanaged(*SimPipe) = .{},
+    pipe_states: std.ArrayListUnmanaged(*SimPipe) = .empty,
     next_pipe_id: u32 = 0,
 
     /// Optional per-fd file state, populated by `setFileBytes` (seed)
@@ -1178,7 +1178,7 @@ pub const SimIO = struct {
     fn resetFileBytes(self: *SimIO, sf: *SimFile, bytes: []const u8) !void {
         sf.deinit(self.allocator);
         sf.* = .{};
-        var owned = std.ArrayListUnmanaged(u8){};
+        var owned = std.ArrayListUnmanaged(u8).empty;
         errdefer owned.deinit(self.allocator);
         try owned.appendSlice(self.allocator, bytes);
         sf.durable = owned;
@@ -1989,7 +1989,7 @@ pub const SimIO = struct {
 
         op.buf.* = std.mem.zeroes(linux.Statx);
         const metadata = self.fs_metadata.get(path) orelse SimMetadata.default(kind);
-        op.buf.mask = op.mask & linux.STATX_BASIC_STATS;
+        op.buf.mask = op.mask;
         op.buf.blksize = 4096;
         op.buf.nlink = 1;
         op.buf.uid = metadata.uid;
@@ -2421,7 +2421,7 @@ test "SimIO connect with fault probability 0.0 always succeeds" {
 
     var c = Completion{};
     var ctx = TestCtx{};
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 6881);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6881);
     try io.connect(.{ .fd = 3, .addr = addr }, &c, &ctx, testCallback);
     try io.tick(0);
 
@@ -2526,7 +2526,7 @@ test "SimIO bind/listen/setsockopt deliver synchronous-success" {
     var io = try SimIO.init(testing.allocator, .{});
     defer io.deinit();
 
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
     var bind_c = Completion{};
     var listen_c = Completion{};
     var sso_c = Completion{};
@@ -2570,7 +2570,7 @@ test "SimIO bind cancellation delivers OperationCanceled" {
     var io = try SimIO.init(testing.allocator, .{});
     defer io.deinit();
 
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
     var target_c = Completion{};
     var cancel_c = Completion{};
     var target_ctx = TestCtx{};

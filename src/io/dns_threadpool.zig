@@ -38,7 +38,7 @@ const Config = dns.Config;
 /// The internal cache is protected by a mutex; the job queue has its own lock.
 pub const DnsResolver = struct {
     cache: dns_cache.Cache,
-    cache_mutex: std.Thread.Mutex = .{},
+    cache_mutex: @import("sync_compat").Mutex = .{},
     pool: *ThreadPool,
     ttl_bounds: TtlBounds = TtlBounds.default,
     /// Stored from `Config.bind_device` for parity with the c-ares
@@ -81,13 +81,13 @@ pub const DnsResolver = struct {
     /// This function blocks the caller until resolution completes (or
     /// times out). It is intended to be called from background worker
     /// threads, never from the io_uring event loop thread.
-    pub fn resolve(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, port: u16) !std.net.Address {
+    pub fn resolve(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, port: u16) !@import("net_compat").Address {
         // Fast path: numeric IP addresses (no syscall, no cache needed)
-        if (std.net.Address.parseIp4(host, port)) |addr| return addr else |_| {}
-        if (std.net.Address.parseIp6(host, port)) |addr| return addr else |_| {}
+        if (@import("net_compat").Address.parseIp4(host, port)) |addr| return addr else |_| {}
+        if (@import("net_compat").Address.parseIp6(host, port)) |addr| return addr else |_| {}
 
         // Check cache
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
         {
             self.cache_mutex.lock();
             defer self.cache_mutex.unlock();
@@ -125,17 +125,17 @@ pub const DnsResolver = struct {
     /// The caller must call `job.release()` on a pending DnsJob when done
     /// with it (after reading the result or on timeout/cancellation).
     pub const AsyncResult = union(enum) {
-        resolved: std.net.Address,
+        resolved: @import("net_compat").Address,
         pending: *DnsJob,
     };
 
-    pub fn resolveAsync(self: *DnsResolver, host: []const u8, port: u16, notify_fd: std.posix.fd_t) !AsyncResult {
+    pub fn resolveAsync(self: *DnsResolver, host: []const u8, port: u16, notify_fd: @import("posix_compat").fd_t) !AsyncResult {
         // Fast path: numeric IP addresses (no syscall, no cache)
-        if (std.net.Address.parseIp4(host, port)) |addr| return .{ .resolved = addr } else |_| {}
-        if (std.net.Address.parseIp6(host, port)) |addr| return .{ .resolved = addr } else |_| {}
+        if (@import("net_compat").Address.parseIp4(host, port)) |addr| return .{ .resolved = addr } else |_| {}
+        if (@import("net_compat").Address.parseIp6(host, port)) |addr| return .{ .resolved = addr } else |_| {}
 
         // Check cache (non-blocking mutex)
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
         {
             self.cache_mutex.lock();
             defer self.cache_mutex.unlock();
@@ -184,8 +184,8 @@ pub const DnsResolver = struct {
     /// Call this after resolveAsync returns .pending and the job completes.
     /// getaddrinfo doesn't expose the authoritative TTL, so the entry
     /// is cached for the configured cap (default 1 h).
-    pub fn cacheResult(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: std.net.Address) void {
-        const now = std.time.timestamp();
+    pub fn cacheResult(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: @import("net_compat").Address) void {
+        const now = @import("time_compat").timestamp();
         self.put(allocator, host, address, now + @as(i64, self.ttl_bounds.cap_s));
     }
 
@@ -206,7 +206,7 @@ pub const DnsResolver = struct {
         self.cache.clearAll(allocator);
     }
 
-    fn put(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: std.net.Address, expires_at: i64) void {
+    fn put(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: @import("net_compat").Address, expires_at: i64) void {
         self.cache_mutex.lock();
         defer self.cache_mutex.unlock();
 
@@ -224,8 +224,8 @@ pub const DnsResolver = struct {
 const ThreadPool = struct {
     workers: [pool_size]std.Thread = undefined,
     spawned: usize = 0,
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
+    mutex: @import("sync_compat").Mutex = .{},
+    cond: @import("sync_compat").Condition = .{},
     shutdown: bool = false,
 
     // Bounded ring buffer of pending jobs.
@@ -284,7 +284,7 @@ const ThreadPool = struct {
 
     /// Submit a DNS lookup to the pool and wait for the result.
     /// Returns the resolved address or an error (including DnsTimeout).
-    fn resolve(self: *ThreadPool, host: []const u8, port: u16) !std.net.Address {
+    fn resolve(self: *ThreadPool, host: []const u8, port: u16) !@import("net_compat").Address {
         if (host.len > DnsJob.max_host_len) return error.HostNameTooLong;
 
         const job = try DnsJob.create();
@@ -339,7 +339,7 @@ const ThreadPool = struct {
 
             // Perform blocking DNS resolution.
             const host_z: [:0]const u8 = job.host_buf[0..job.host_len :0];
-            const list = std.net.getAddressList(std.heap.page_allocator, host_z, job.port) catch |err| {
+            const list = @import("net_compat").getAddressList(std.heap.page_allocator, host_z, job.port) catch |err| {
                 job.err = err;
                 signalCompletion(job);
                 job.release();
@@ -363,7 +363,7 @@ fn signalCompletion(job: *DnsJob) void {
     job.done.set();
     if (job.notify_fd >= 0) {
         const val: u64 = 1;
-        _ = std.posix.write(job.notify_fd, std.mem.asBytes(&val)) catch {};
+        _ = @import("posix_compat").write(job.notify_fd, std.mem.asBytes(&val)) catch {};
     }
 }
 
@@ -381,13 +381,13 @@ pub const DnsJob = struct {
     host_buf: [max_host_len + 1]u8 = undefined,
     host_len: u8 = 0,
     port: u16 = 0,
-    address: ?std.net.Address = null,
+    address: ?@import("net_compat").Address = null,
     err: ?anyerror = null,
-    done: std.Thread.ResetEvent = .{},
+    done: @import("sync_compat").ResetEvent = .{},
     ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(2),
     /// If >= 0, the worker writes u64(1) to this fd after setting done.
     /// Used to wake an event loop's io_uring via eventfd + POLL_ADD.
-    notify_fd: std.posix.fd_t = -1,
+    notify_fd: @import("posix_compat").fd_t = -1,
 
     pub const max_host_len = 253;
 
@@ -417,19 +417,19 @@ pub const DnsJob = struct {
 /// Use this for one-off callers that don't need caching (e.g., UDP
 /// tracker connections that happen infrequently). For repeated lookups,
 /// prefer DnsResolver.resolve().
-pub fn resolveOnce(allocator: std.mem.Allocator, host: []const u8, port: u16) !std.net.Address {
-    if (std.net.Address.parseIp4(host, port)) |addr| return addr else |_| {}
-    if (std.net.Address.parseIp6(host, port)) |addr| return addr else |_| {}
+pub fn resolveOnce(allocator: std.mem.Allocator, host: []const u8, port: u16) !@import("net_compat").Address {
+    if (@import("net_compat").Address.parseIp4(host, port)) |addr| return addr else |_| {}
+    if (@import("net_compat").Address.parseIp6(host, port)) |addr| return addr else |_| {}
     return resolveBlocking(allocator, host, port);
 }
 
 /// Single-thread resolve for one-shot callers. Spawns one thread, joins
 /// on completion or timeout. Not used by the pool-backed DnsResolver.
-fn resolveBlocking(allocator: std.mem.Allocator, host: []const u8, port: u16) !std.net.Address {
+fn resolveBlocking(allocator: std.mem.Allocator, host: []const u8, port: u16) !@import("net_compat").Address {
     const Result = struct {
-        address: ?std.net.Address = null,
+        address: ?@import("net_compat").Address = null,
         err: ?anyerror = null,
-        done: std.Thread.ResetEvent = .{},
+        done: @import("sync_compat").ResetEvent = .{},
     };
 
     var result = Result{};
@@ -439,7 +439,7 @@ fn resolveBlocking(allocator: std.mem.Allocator, host: []const u8, port: u16) !s
 
     const thread = try std.Thread.spawn(.{}, struct {
         fn run(h: [:0]const u8, p: u16, r: *Result) void {
-            const list = std.net.getAddressList(std.heap.page_allocator, h, p) catch |err| {
+            const list = @import("net_compat").getAddressList(std.heap.page_allocator, h, p) catch |err| {
                 r.err = err;
                 r.done.set();
                 return;
@@ -498,8 +498,8 @@ test "threadpool cache stores and retrieves entries" {
     defer resolver.deinit(std.testing.allocator);
 
     // Manually insert a cache entry
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const future = std.time.timestamp() + 3600;
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const future = @import("time_compat").timestamp() + 3600;
     resolver.put(std.testing.allocator, "example.com", addr, future);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -515,8 +515,8 @@ test "threadpool cache expires entries" {
     defer resolver.deinit(std.testing.allocator);
 
     // Insert an already-expired entry
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const past = std.time.timestamp() - 1;
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const past = @import("time_compat").timestamp() - 1;
     resolver.put(std.testing.allocator, "expired.test", addr, past);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -530,8 +530,8 @@ test "threadpool invalidate removes entry" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "invalidate.test", addr, std.time.timestamp() + 3600);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    resolver.put(std.testing.allocator, "invalidate.test", addr, @import("time_compat").timestamp() + 3600);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
 
     resolver.invalidate(std.testing.allocator, "invalidate.test");
@@ -550,9 +550,9 @@ test "threadpool clearAll empties cache" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "a.test", addr, std.time.timestamp() + 3600);
-    resolver.put(std.testing.allocator, "b.test", addr, std.time.timestamp() + 3600);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    resolver.put(std.testing.allocator, "a.test", addr, @import("time_compat").timestamp() + 3600);
+    resolver.put(std.testing.allocator, "b.test", addr, @import("time_compat").timestamp() + 3600);
     try std.testing.expectEqual(@as(u32, 2), resolver.cache.count());
 
     resolver.clearAll(std.testing.allocator);
@@ -563,8 +563,8 @@ test "threadpool cache evicts oldest when full" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const now = std.time.timestamp();
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const now = @import("time_compat").timestamp();
 
     // Fill to capacity
     for (0..DnsResolver.max_entries) |i| {
@@ -589,9 +589,9 @@ test "threadpool cache updates existing entry without duplication" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr1 = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const addr2 = std.net.Address.initIp4(.{ 5, 6, 7, 8 }, 80);
-    const now = std.time.timestamp();
+    const addr1 = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const addr2 = @import("net_compat").Address.initIp4(.{ 5, 6, 7, 8 }, 80);
+    const now = @import("time_compat").timestamp();
 
     resolver.put(std.testing.allocator, "update.test", addr1, now + 100);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -637,8 +637,8 @@ test "threadpool cache respects port override on hit" {
     defer resolver.deinit(std.testing.allocator);
 
     // Cache an entry with port 80
-    const addr = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 80);
-    resolver.put(std.testing.allocator, "porttest.local", addr, std.time.timestamp() + 3600);
+    const addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 80);
+    resolver.put(std.testing.allocator, "porttest.local", addr, @import("time_compat").timestamp() + 3600);
 
     // Resolve with different port
     const resolved = try resolver.resolve(std.testing.allocator, "porttest.local", 6969);
@@ -653,10 +653,10 @@ test "threadpool cacheResult uses configured TTL cap (1 hour default)" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const before = std.time.timestamp();
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const before = @import("time_compat").timestamp();
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
     resolver.cacheResult(std.testing.allocator, "ttl-cap.test", addr);
-    const after = std.time.timestamp();
+    const after = @import("time_compat").timestamp();
 
     const entry = resolver.cache.get("ttl-cap.test", before).?;
     // Entry expires roughly `cap_s` after now (allow ±1 s for the
@@ -676,8 +676,8 @@ test "threadpool ttl_bounds.cap_s is configurable" {
     // Tighten the cap to 60 seconds for this test.
     resolver.ttl_bounds = .{ .floor_s = 30, .cap_s = 60 };
 
-    const before = std.time.timestamp();
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const before = @import("time_compat").timestamp();
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
     resolver.cacheResult(std.testing.allocator, "tight-cap.test", addr);
 
     const entry = resolver.cache.get("tight-cap.test", before).?;

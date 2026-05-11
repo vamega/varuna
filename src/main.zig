@@ -1,20 +1,22 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const varuna = @import("varuna");
+const process_compat = @import("process_compat");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     // Install SEGV handler to get a stack trace instead of silent crash
     std.debug.attachSegfaultHandler();
 
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa_state = std.heap.DebugAllocator(.{}){};
     defer _ = gpa_state.deinit();
     const allocator = gpa_state.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    var args_arena = std.heap.ArenaAllocator.init(allocator);
+    defer args_arena.deinit();
+    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     // Check for --help
@@ -72,7 +74,6 @@ pub fn main() !void {
                     .{ varuna.config.runtimeIoBackendName(requested_backend), @tagName(builtin.os.tag) },
                 );
             },
-            else => return err,
         }
         try stdout.flush();
         return err;
@@ -281,7 +282,7 @@ fn runDaemonWithBackend(
 
     // Listen socket for accepting inbound peer connections (created once, shared across torrents).
     // Created at startup so both downloading and seeding torrents can receive inbound connections.
-    var listen_fd: std.posix.fd_t = -1;
+    var listen_fd: @import("posix_compat").fd_t = -1;
     var peer_socket_activated = false;
     if (systemd_fds) |fds| {
         if (fds.len > 1) {
@@ -303,7 +304,7 @@ fn runDaemonWithBackend(
             listen_fd = shared_el.listen_fd;
         }
     }
-    defer if (listen_fd >= 0 and !peer_socket_activated) std.posix.close(listen_fd);
+    defer if (listen_fd >= 0 and !peer_socket_activated) @import("posix_compat").close(listen_fd);
 
     // Main loop: tick shared event loop (API CQEs dispatched via shared ring)
     var resume_tick_counter: u32 = 0;
@@ -445,7 +446,7 @@ fn runDaemonWithBackend(
             shared_el.submitTimeout(100 * std.time.ns_per_ms) catch {};
             shared_el.tick() catch {};
         } else {
-            std.Thread.sleep(10 * std.time.ns_per_ms);
+            @import("thread_compat").sleep(10 * std.time.ns_per_ms);
         }
     }
 
@@ -487,13 +488,13 @@ fn resolveDbPath(buf: *[1024]u8, config_path: ?[]const u8, filename: []const u8)
         return @ptrCast(buf);
     }
     // Default: ~/.local/share/varuna/<filename>
-    const home = std.posix.getenv("HOME") orelse return null;
+    const home = @import("posix_compat").getenv("HOME") orelse return null;
     const z = std.fmt.bufPrintZ(buf, "{s}/.local/share/varuna/{s}", .{ home, filename }) catch return null;
     _ = z;
     // Ensure parent directory exists (e.g. ~/.local/share/varuna/)
     const path_str = std.mem.span(@as([*:0]const u8, @ptrCast(buf)));
     const dir_end = std.mem.lastIndexOfScalar(u8, path_str, '/') orelse return null;
-    std.fs.makeDirAbsolute(buf[0..dir_end]) catch |err| switch (err) {
+    @import("fs_compat").makeDirAbsolute(buf[0..dir_end]) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return null,
     };
@@ -660,7 +661,7 @@ fn initApiServer(
     allocator: std.mem.Allocator,
     shared_el: *varuna.io.event_loop.EventLoopOf(IO),
     cfg: varuna.config.Config,
-    systemd_fds: ?[]const std.posix.fd_t,
+    systemd_fds: ?[]const @import("posix_compat").fd_t,
     stdout: *std.Io.Writer,
     socket_activated: *bool,
 ) !varuna.rpc.server.ApiServerOf(IO) {
@@ -700,7 +701,7 @@ fn initApiServer(
 /// io_uring handles the accept calls).
 fn createListenSocket(
     net_cfg: varuna.config.Config.Network,
-) !struct { fd: std.posix.fd_t, port: u16 } {
+) !struct { fd: @import("posix_compat").fd_t, port: u16 } {
     const socket_util = varuna.net.socket;
 
     if (net_cfg.port_min > net_cfg.port_max) return error.InvalidPortRange;
@@ -708,35 +709,35 @@ fn createListenSocket(
     var port = net_cfg.port_min;
     while (port <= net_cfg.port_max) : (port += 1) {
         const bind_addr_str = net_cfg.bind_address orelse "0.0.0.0";
-        const addr = std.net.Address.parseIp4(bind_addr_str, port) catch
-            std.net.Address.parseIp6(bind_addr_str, port) catch
+        const addr = @import("net_compat").Address.parseIp4(bind_addr_str, port) catch
+            @import("net_compat").Address.parseIp6(bind_addr_str, port) catch
             return error.InvalidBindAddress;
 
-        const fd = std.posix.socket(
+        const fd = @import("posix_compat").socket(
             addr.any.family,
-            std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK,
-            std.posix.IPPROTO.TCP,
+            @import("posix_compat").SOCK.STREAM | @import("posix_compat").SOCK.CLOEXEC | @import("posix_compat").SOCK.NONBLOCK,
+            @import("posix_compat").IPPROTO.TCP,
         ) catch continue;
-        errdefer std.posix.close(fd);
+        errdefer @import("posix_compat").close(fd);
 
         // Allow address reuse
         const one: u32 = 1;
-        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
+        @import("posix_compat").setsockopt(fd, @import("posix_compat").SOL.SOCKET, @import("posix_compat").SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
 
         // Apply SO_BINDTODEVICE if configured
         if (net_cfg.bind_device) |device| {
             socket_util.applyBindDevice(fd, device) catch |err| {
-                std.posix.close(fd);
+                @import("posix_compat").close(fd);
                 return err;
             };
         }
 
-        std.posix.bind(fd, &addr.any, addr.getOsSockLen()) catch {
-            std.posix.close(fd);
+        @import("posix_compat").bind(fd, &addr.any, addr.getOsSockLen()) catch {
+            @import("posix_compat").close(fd);
             continue;
         };
-        std.posix.listen(fd, 128) catch {
-            std.posix.close(fd);
+        @import("posix_compat").listen(fd, 128) catch {
+            @import("posix_compat").close(fd);
             continue;
         };
         return .{ .fd = fd, .port = port };

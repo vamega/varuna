@@ -129,6 +129,20 @@ Implemented in `src/tracker/udp.zig` (protocol encode/decode and connection-cach
 - **Daemon integration**: `UdpTrackerExecutor` wired into the event loop (`udp_tracker_send` / `udp_tracker_recv` OpTypes). Torrent sessions auto-detect `udp://` URLs and route announces and scrapes through the UDP executor. HTTP URLs continue through the existing `TrackerExecutor`.
 - **Tests**: unit tests cover packet encode/decode, connection cache, retransmission timeouts, error responses, and compact peer parsing; async executor tests cover the live network state machine.
 
+### BEP 34 DNS Tracker Preferences (Deferred)
+
+Varuna does not currently support BEP 34. Tracker hosts are resolved with normal
+A/AAAA DNS lookups, and tracker URLs are taken from `announce`,
+`announce-list`, magnet `tr=` parameters, and user tracker overrides. The client
+does not query TXT records for `BITTORRENT` entries or synthesize preferred
+`UDP:` / `TCP:` tracker endpoints from DNS.
+
+This is filed as a low-priority compatibility follow-up. Many private trackers
+publish explicit HTTP(S) or UDP announce URLs and do not require BEP 34 for
+normal operation. Implementing this would require TXT record support in the DNS
+resolver plus tracker URL selection logic that applies the BEP 34 preference
+order without overriding explicit private-tracker announce URLs unexpectedly.
+
 ## 7. DHT (BEP 5) and PEX (BEP 11) Follow-up
 
 Distributed Hash Table for trackerless peer discovery and Peer Exchange for discovering peers through existing connections are implemented. Remaining work is follow-up and refinement rather than initial bring-up.
@@ -185,6 +199,31 @@ Remaining work for full production readiness:
 - **Seed from PEX-discovered nodes**: when PEX messages arrive with DHT port info, add those nodes to the routing table immediately.
 - **Bootstrap from connected peers**: after BT handshake, if the peer sent a PORT message (BEP 5), ping that node as a bootstrap entry.
 - **Pull-based peer delivery model**: Switch DHT from a push-based global queue to a pull/callback model (like libtorrent) where the torrent initiates its own DHT search and receives peers via callback. This would eliminate the `forceRequery` workaround. Low priority — the current approach is functionally correct. See [dht-callback-model.md](dht-callback-model.md) for full analysis.
+
+## Persistence Backend Follow-Up
+
+SQLite remains the production persistence layer for resume state and DHT state.
+There is still value in tracking an alternate persistence backend for simpler
+deployments and deterministic testing.
+
+Feature request:
+- Add backend-shaped persistence adapters for the resume DB and DHT persistence
+  layer.
+- Keep SQLite as the default adapter.
+- Provide a simple file-backed adapter as an initial alternative. A bencoded
+  file format is sufficient for a first version because the data is trusted
+  daemon-owned state, not peer-supplied network input.
+- Cover resume data needed for restart correctness: known-complete pieces,
+  transfer totals, per-torrent limits, queue positions, tags/categories, tracker
+  overrides, and v2 info-hash state.
+- Cover DHT data needed for warm startup: node ID and persisted routing-table
+  nodes.
+- Make the adapter shape usable from simulator/fault-injection tests without
+  requiring SQLite or real filesystem behavior.
+
+This is not currently scheduled. See
+[sqlite-simulation-and-replacement.md](sqlite-simulation-and-replacement.md) for
+the deeper design study and tradeoffs around simulating or replacing SQLite.
 
 ## API Compatibility
 

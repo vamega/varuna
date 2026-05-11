@@ -23,7 +23,7 @@ pub const SessionStore = struct {
     /// Production holds an OS-seeded ChaCha8; sim tests inject a known
     /// seed so SIDs are byte-deterministic across runs.
     pub fn createSession(self: *SessionStore, random: *Random) [sid_len]u8 {
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
 
         // Find a free slot or the oldest session
         var target: usize = 0;
@@ -55,7 +55,7 @@ pub const SessionStore = struct {
     /// Refreshes the session's last_active timestamp on success.
     pub fn validateSession(self: *SessionStore, sid: []const u8) bool {
         if (sid.len != sid_len) return false;
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
 
         for (&self.sessions) |*slot| {
             if (slot.*) |*session| {
@@ -88,7 +88,7 @@ pub const SessionStore = struct {
 
     /// Count active (non-expired) sessions.
     pub fn activeCount(self: *const SessionStore) usize {
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
         var count: usize = 0;
         for (self.sessions) |session| {
             if (session) |s| {
@@ -123,7 +123,7 @@ pub fn extractSidFromHeaders(data: []const u8) ?[]const u8 {
         // Check for "Cookie:" header (case-insensitive on the header name)
         if (line.len > 7 and std.ascii.eqlIgnoreCase(line[0..7], "Cookie:")) {
             // Parse cookie value: "Cookie: SID=abc123; other=val"
-            const cookie_value = std.mem.trimLeft(u8, line[7..], " ");
+            const cookie_value = std.mem.trimStart(u8, line[7..], " ");
             return extractSidFromCookieValue(cookie_value);
         }
 
@@ -187,7 +187,7 @@ test "expired session is rejected" {
 test "max sessions evicts oldest" {
     var rng = Random.simRandom(0x803);
     var store = SessionStore{};
-    const now = std.time.timestamp();
+    const now = @import("time_compat").timestamp();
 
     // Fill all slots
     var sids: [SessionStore.max_sessions][SessionStore.sid_len]u8 = undefined;
@@ -359,7 +359,7 @@ test "validate refreshes last_active timestamp" {
     for (&store.sessions) |*slot| {
         if (slot.*) |*session| {
             if (std.mem.eql(u8, &session.sid, &sid)) {
-                session.last_active = std.time.timestamp() - 50;
+                session.last_active = @import("time_compat").timestamp() - 50;
             }
         }
     }
@@ -371,7 +371,7 @@ test "validate refreshes last_active timestamp" {
     for (store.sessions) |slot| {
         if (slot) |session| {
             if (std.mem.eql(u8, &session.sid, &sid)) {
-                const now = std.time.timestamp();
+                const now = @import("time_compat").timestamp();
                 try std.testing.expect(now - session.last_active < 5);
             }
         }

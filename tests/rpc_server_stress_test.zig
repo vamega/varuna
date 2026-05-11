@@ -29,7 +29,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const rpc_server = varuna.rpc.server;
 const rpc_handlers = varuna.rpc.handlers;
@@ -52,7 +52,7 @@ fn pollFor(server: *rpc_server.ApiServer, ms: u32) void {
     var i: u32 = 0;
     while (i < ms / 5) : (i += 1) {
         _ = server.poll() catch break;
-        std.Thread.sleep(5 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(5 * std.time.ns_per_ms);
     }
 }
 
@@ -60,7 +60,7 @@ fn listenPort(server: *const rpc_server.ApiServer) !u16 {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(server.listen_fd, &addr, &addr_len);
-    return (std.net.Address{ .any = addr }).getPort();
+    return (@import("net_compat").Address{ .any = addr }).getPort();
 }
 
 const CloseStrategy = enum {
@@ -86,7 +86,7 @@ fn nonblockingConnect(port: u16) !posix.fd_t {
         posix.IPPROTO.TCP,
     );
     errdefer posix.close(client_fd);
-    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
     posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen()) catch |err| switch (err) {
         error.WouldBlock => {}, // connect-in-progress; that's fine for our stress test
         else => return err,
@@ -288,7 +288,7 @@ const RoutingTestCtx = struct {
         var addr: posix.sockaddr = undefined;
         var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
         try posix.getsockname(server.listen_fd, &addr, &addr_len);
-        const port = (std.net.Address{ .any = addr }).getPort();
+        const port = (@import("net_compat").Address{ .any = addr }).getPort();
 
         return .{
             .test_io = test_io,
@@ -347,7 +347,7 @@ fn doRequest(
     );
     defer posix.close(client_fd);
 
-    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
     posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen()) catch |err| switch (err) {
         error.WouldBlock => {},
         else => return err,

@@ -27,7 +27,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const ifc = @import("../io/io_interface.zig");
 const sim_io_mod = @import("../io/sim_io.zig");

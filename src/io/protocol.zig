@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const log = std.log.scoped(.event_loop);
 const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
@@ -1075,7 +1075,7 @@ fn setSmallTestBody(peer: *Peer, len: usize) void {
 }
 
 fn setupTestTorrent(el: *EventLoop, piece_tracker: ?*PieceTracker) !void {
-    const empty_fds = [_]std.posix.fd_t{};
+    const empty_fds = [_]@import("posix_compat").fd_t{};
     _ = try el.addTorrentContext(.{
         .piece_tracker = piece_tracker,
         .shared_fds = empty_fds[0..],

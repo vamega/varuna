@@ -2,17 +2,19 @@ const std = @import("std");
 const varuna = @import("varuna");
 const api_client = @import("api_client.zig");
 const cli = @import("cli.zig");
+const process_compat = @import("process_compat");
 
-pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init.Minimal) !void {
+    var gpa_state = std.heap.DebugAllocator(.{}){};
     defer _ = gpa_state.deinit();
     const allocator = gpa_state.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    var args_arena = std.heap.ArenaAllocator.init(allocator);
+    defer args_arena.deinit();
+    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
 
     var stdout_buffer: [8192]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     if (args.len <= 1) {
@@ -132,7 +134,7 @@ pub fn main() !void {
                 try doPost(allocator, stdout, api_host, api_port, path.items, body_buf.items, sid);
             } else if (torrent_file) |tf| {
                 // Add via .torrent file
-                const torrent_bytes = try std.fs.cwd().readFileAlloc(allocator, tf, 16 * 1024 * 1024);
+                const torrent_bytes = try @import("fs_compat").cwd().readFileAlloc(allocator, tf, 16 * 1024 * 1024);
                 defer allocator.free(torrent_bytes);
 
                 var path = std.ArrayList(u8).empty;
@@ -397,7 +399,7 @@ pub fn main() !void {
             }
 
             // Read the file and POST it
-            const file_data = std.fs.cwd().readFileAlloc(allocator, file_path, 64 * 1024 * 1024) catch |err| {
+            const file_data = @import("fs_compat").cwd().readFileAlloc(allocator, file_path, 64 * 1024 * 1024) catch |err| {
                 try stdout.print("error: could not read file: {s}\n", .{@errorName(err)});
                 try stdout.flush();
                 return;

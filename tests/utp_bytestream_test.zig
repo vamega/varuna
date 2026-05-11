@@ -313,7 +313,7 @@ test "uTP sender resumes window-limited byte stream after ACK" {
     mgr.* = utp_mgr.UtpManager.init(allocator);
     el.utp_manager = mgr;
 
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
     const conn = try mgr.connect(&el.random, remote, 1_000_000);
     const sock = mgr.getSocket(conn.slot).?;
 
@@ -387,7 +387,7 @@ test "uTP sender packetizes queued bytes up to available window" {
     mgr.* = utp_mgr.UtpManager.init(allocator);
     el.utp_manager = mgr;
 
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
     const conn = try mgr.connect(&el.random, remote, 1_000_000);
     const sock = mgr.getSocket(conn.slot).?;
 

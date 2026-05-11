@@ -13,7 +13,7 @@ pub const PeerCandidateSource = enum(u8) {
 };
 
 pub const PeerCandidate = struct {
-    address: std.net.Address,
+    address: @import("net_compat").Address,
     swarm_hash: [20]u8,
     source: PeerCandidateSource,
     first_seen: i64,
@@ -37,7 +37,7 @@ pub const PeerCandidateList = struct {
     pub fn add(
         self: *PeerCandidateList,
         allocator: std.mem.Allocator,
-        address: std.net.Address,
+        address: @import("net_compat").Address,
         swarm_hash: [20]u8,
         source: PeerCandidateSource,
         now: i64,
@@ -70,7 +70,7 @@ pub const PeerCandidateList = struct {
         entry.next_retry_at = now + retryDelaySecs(entry.attempts);
     }
 
-    pub fn find(self: *const PeerCandidateList, address: std.net.Address, swarm_hash: [20]u8) ?usize {
+    pub fn find(self: *const PeerCandidateList, address: @import("net_compat").Address, swarm_hash: [20]u8) ?usize {
         for (self.entries.items, 0..) |entry, idx| {
             if (!std.mem.eql(u8, entry.swarm_hash[0..], swarm_hash[0..])) continue;
             if (addr_mod.addressEql(&entry.address, &address)) return idx;

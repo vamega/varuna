@@ -79,7 +79,7 @@ fn buildSelectedBackend() RuntimeIoBackend {
 }
 
 pub fn detectCurrent(allocator: std.mem.Allocator) !Summary {
-    const uts = std.posix.uname();
+    const uts = @import("posix_compat").uname();
     return fromStrings(
         allocator,
         std.mem.sliceTo(&uts.release, 0),

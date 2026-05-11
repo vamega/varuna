@@ -38,7 +38,7 @@ test "INTERESTED auto-unchokes an outbound-mode peer (regression: large-20m-64k)
     var el = try EventLoop.initBare(testing.allocator, 0);
     defer el.deinit();
 
-    const empty_fds = [_]std.posix.fd_t{};
+    const empty_fds = [_]@import("posix_compat").fd_t{};
     _ = try el.addTorrentContext(.{
         .shared_fds = empty_fds[0..],
         .info_hash = @as([20]u8, @splat(0)),

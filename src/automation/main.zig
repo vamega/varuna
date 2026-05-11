@@ -1,5 +1,6 @@
 const std = @import("std");
 const Shell = @import("shell.zig");
+const process_compat = @import("process_compat");
 
 const default_torrents = [_]TorrentSource{
     .{
@@ -168,19 +169,20 @@ const TorrentSnapshot = struct {
     dl_speed: u64 = 0,
 };
 
-pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init.Minimal) !void {
+    var gpa_state = std.heap.DebugAllocator(.{}){};
     defer {
         const status = gpa_state.deinit();
         if (status != .ok) std.debug.panic("leaked memory in varuna-automation", .{});
     }
     const allocator = gpa_state.allocator();
 
-    var shell = try Shell.init(allocator);
+    var shell = try Shell.init(allocator, init);
     defer shell.deinit();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    var args_arena = std.heap.ArenaAllocator.init(allocator);
+    defer args_arena.deinit();
+    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
         printUsage();
@@ -411,7 +413,7 @@ fn runBackendSwarmMatrix(shell: *Shell, args: []const []const u8) !void {
 
     const dir = out_dir orelse try shell.fmt(
         "perf/output/{s}-{d}",
-        .{ if (std.mem.eql(u8, mode, "perf")) "backend-swarm-perf" else "backend-swarm", std.time.timestamp() },
+        .{ if (std.mem.eql(u8, mode, "perf")) "backend-swarm-perf" else "backend-swarm", @import("time_compat").timestamp() },
     );
     try shell.makePath(dir);
     const summary_path = try shell.path(&.{ dir, "summary.tsv" });
@@ -497,7 +499,7 @@ fn runBackendSwarmMatrix(shell: *Shell, args: []const []const u8) !void {
         }
     }
 
-    const summary = try std.fs.cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
+    const summary = try @import("fs_compat").cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
     defer shell.allocator.free(summary);
     std.debug.print("{s}", .{summary});
 }
@@ -571,8 +573,8 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     const transfer_start = Shell.nowSeconds();
     var completed = false;
     var progress: f64 = 0;
-    const deadline = std.time.timestamp() + @as(i64, @intCast(config.timeout_seconds));
-    while (std.time.timestamp() < deadline) {
+    const deadline = @import("time_compat").timestamp() + @as(i64, @intCast(config.timeout_seconds));
+    while (@import("time_compat").timestamp() < deadline) {
         const snapshots = try apiTorrentSnapshots(shell, download_ports.api, download_sid);
         defer freeSnapshots(shell.allocator, snapshots);
         if (snapshots.len > 0) {
@@ -582,7 +584,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
                 break;
             }
         }
-        std.Thread.sleep(std.time.ns_per_s);
+        @import("thread_compat").sleep(std.time.ns_per_s);
     }
 
     if (!completed) {
@@ -612,16 +614,16 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
 }
 
 fn waitForFirstTorrentComplete(shell: *Shell, port: u16, sid: []const u8, timeout_seconds: u64) !void {
-    const deadline = std.time.timestamp() + @as(i64, @intCast(timeout_seconds));
+    const deadline = @import("time_compat").timestamp() + @as(i64, @intCast(timeout_seconds));
     var progress: f64 = 0;
-    while (std.time.timestamp() < deadline) {
+    while (@import("time_compat").timestamp() < deadline) {
         const snapshots = try apiTorrentSnapshots(shell, port, sid);
         defer freeSnapshots(shell.allocator, snapshots);
         if (snapshots.len > 0) {
             progress = snapshots[0].progress;
             if (progress >= 1.0) return;
         }
-        std.Thread.sleep(std.time.ns_per_s);
+        @import("thread_compat").sleep(std.time.ns_per_s);
     }
     std.debug.print("timed out waiting for seeder to become complete (progress={d:.4})\n", .{progress});
     return error.Timeout;
@@ -704,7 +706,7 @@ fn runRealTorrents(shell: *Shell, args: []const []const u8) !void {
 fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
     if (!config.skip_build) try buildForBackend(shell, config.zig_exe, config.backend, config.build_extra_args);
 
-    const out_dir = config.out_dir orelse try shell.fmt("perf/output/real-torrents-{d}", .{std.time.timestamp()});
+    const out_dir = config.out_dir orelse try shell.fmt("perf/output/real-torrents-{d}", .{@import("time_compat").timestamp()});
     const data_dir = config.data_dir orelse try shell.path(&.{ out_dir, "data" });
     const daemon_dir = try shell.path(&.{ out_dir, "daemon" });
     const torrent_dir = try shell.path(&.{ out_dir, "torrents" });
@@ -759,7 +761,7 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
             try shell.appendFile(samples_path, line);
         }
         if (allComplete(final_snapshots, config.torrents.len)) break;
-        std.Thread.sleep(std.time.ns_per_s);
+        @import("thread_compat").sleep(std.time.ns_per_s);
     }
 
     const elapsed = Shell.nowSeconds() - start;
@@ -784,7 +786,7 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
     }
 
     std.debug.print("real torrent run output: {s}\n", .{out_dir});
-    const summary = try std.fs.cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
+    const summary = try @import("fs_compat").cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
     defer shell.allocator.free(summary);
     std.debug.print("{s}", .{summary});
 
@@ -923,7 +925,7 @@ fn runRealTorrentParity(shell: *Shell, args: []const []const u8) !void {
         try buildForBackend(shell, parsed.base.zig_exe, parsed.base.backend, parsed.base.build_extra_args);
     }
 
-    const base_out_dir = parsed.base.out_dir orelse try shell.fmt("perf/output/real-torrent-parity-{d}", .{std.time.timestamp()});
+    const base_out_dir = parsed.base.out_dir orelse try shell.fmt("perf/output/real-torrent-parity-{d}", .{@import("time_compat").timestamp()});
     try shell.makePath(base_out_dir);
     const aggregate_path = try shell.path(&.{ base_out_dir, "summary.tsv" });
     try shell.writeFile(aggregate_path, "client\ttransport\tcomplete_count\ttorrent_count\tdownloaded\tsize\telapsed_seconds\tavg_mib_s\tout_dir\n");
@@ -961,7 +963,7 @@ fn runRealTorrentParity(shell: *Shell, args: []const []const u8) !void {
     }
 
     std.debug.print("real torrent parity output: {s}\n", .{base_out_dir});
-    const summary = try std.fs.cwd().readFileAlloc(shell.allocator, aggregate_path, 1024 * 1024);
+    const summary = try @import("fs_compat").cwd().readFileAlloc(shell.allocator, aggregate_path, 1024 * 1024);
     defer shell.allocator.free(summary);
     std.debug.print("{s}", .{summary});
 }
@@ -972,7 +974,7 @@ fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary
         return error.MissingQbittorrent;
     };
 
-    const out_dir = config.out_dir orelse try shell.fmt("perf/output/qbittorrent-real-torrents-{d}", .{std.time.timestamp()});
+    const out_dir = config.out_dir orelse try shell.fmt("perf/output/qbittorrent-real-torrents-{d}", .{@import("time_compat").timestamp()});
     const data_dir = config.data_dir orelse try shell.path(&.{ out_dir, "data" });
     const profile_dir = try shell.path(&.{ out_dir, "profile" });
     const torrent_dir = try shell.path(&.{ out_dir, "torrents" });
@@ -1029,7 +1031,7 @@ fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary
             try shell.appendFile(samples_path, line);
         }
         if (allComplete(final_snapshots, config.torrents.len)) break;
-        std.Thread.sleep(std.time.ns_per_s);
+        @import("thread_compat").sleep(std.time.ns_per_s);
     }
 
     const elapsed = Shell.nowSeconds() - start;
@@ -1054,7 +1056,7 @@ fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary
     }
 
     std.debug.print("qBittorrent real torrent run output: {s}\n", .{out_dir});
-    const summary = try std.fs.cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
+    const summary = try @import("fs_compat").cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
     defer shell.allocator.free(summary);
     std.debug.print("{s}", .{summary});
 
@@ -1079,21 +1081,21 @@ fn qbtProtocolForTransport(transport: []const u8) u8 {
 fn qbtLoginFromLogs(shell: *Shell, port: u16, stdout_log: []const u8, stderr_log: []const u8) ![]const u8 {
     if (try apiLoginHost(shell, "127.0.0.1", port, "admin", "adminadmin")) |sid| return sid;
 
-    const deadline = std.time.milliTimestamp() + 10_000;
-    while (std.time.milliTimestamp() < deadline) {
+    const deadline = @import("time_compat").milliTimestamp() + 10_000;
+    while (@import("time_compat").milliTimestamp() < deadline) {
         if (try qbtTemporaryPasswordFromLog(shell, stdout_log)) |password| {
             if (try apiLoginHost(shell, "127.0.0.1", port, "admin", password)) |sid| return sid;
         }
         if (try qbtTemporaryPasswordFromLog(shell, stderr_log)) |password| {
             if (try apiLoginHost(shell, "127.0.0.1", port, "admin", password)) |sid| return sid;
         }
-        std.Thread.sleep(200 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(200 * std.time.ns_per_ms);
     }
     return error.LoginFailed;
 }
 
 fn qbtTemporaryPasswordFromLog(shell: *Shell, path: []const u8) !?[]const u8 {
-    const bytes = std.fs.cwd().readFileAlloc(shell.allocator, path, 1024 * 1024) catch return null;
+    const bytes = @import("fs_compat").cwd().readFileAlloc(shell.allocator, path, 1024 * 1024) catch return null;
     defer shell.allocator.free(bytes);
     return parseQbtTemporaryPassword(shell, bytes);
 }
@@ -1143,7 +1145,7 @@ fn createTorrent(
 }
 
 fn createPayload(path: []const u8, payload_bytes: u64) !u64 {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = true, .read = true });
+    var file = try @import("fs_compat").cwd().createFile(path, .{ .truncate = true, .read = true });
     defer file.close();
 
     if (payload_bytes == 0) {
@@ -1185,7 +1187,7 @@ fn writeTrackerConfig(
     var whitelist = std.ArrayList(u8).empty;
     defer whitelist.deinit(shell.allocator);
     for (info_hashes) |info_hash| {
-        try whitelist.writer(shell.allocator).print("{s}\n", .{info_hash});
+        try whitelist.print(shell.allocator, "{s}\n", .{info_hash});
     }
     try shell.writeFile(whitelist_path, whitelist.items);
     const whitelist_line = if (info_hashes.len > 0)
@@ -1244,7 +1246,7 @@ fn maybeStageDebianPackage(shell: *Shell, package: []const u8) !void {
 
     shell.exec(&.{ "apt-get", "download", package }, .{ .cwd = tmp }) catch return;
 
-    var dir = try std.fs.cwd().openDir(tmp, .{ .iterate = true });
+    var dir = try @import("fs_compat").cwd().openDir(tmp, .{ .iterate = true });
     defer dir.close();
     var it = dir.iterate();
     while (try it.next()) |entry| {
@@ -1259,7 +1261,7 @@ fn findExecutable(shell: *Shell, name: []const u8) !?[]const u8 {
     var it = std.mem.tokenizeScalar(u8, path_env, ':');
     while (it.next()) |dir| {
         const candidate = try shell.path(&.{ dir, name });
-        std.fs.cwd().access(candidate, .{}) catch continue;
+        @import("fs_compat").cwd().access(candidate, .{}) catch continue;
         return candidate;
     }
     return null;
@@ -1461,7 +1463,7 @@ fn parseTorrentSource(shell: *Shell, raw: []const u8) !TorrentSource {
         };
     }
     return .{
-        .name = try shell.fmt("{s}", .{std.fs.path.stem(std.fs.path.basename(raw))}),
+        .name = try shell.fmt("{s}", .{@import("fs_compat").path.stem(@import("fs_compat").path.basename(raw))}),
         .source = raw,
     };
 }
@@ -1517,7 +1519,7 @@ fn validateTransport(transport: []const u8) !void {
 }
 
 fn printTail(path: []const u8, line_count: usize) !void {
-    const bytes = std.fs.cwd().readFileAlloc(std.heap.page_allocator, path, 1024 * 1024) catch return;
+    const bytes = @import("fs_compat").cwd().readFileAlloc(std.heap.page_allocator, path, 1024 * 1024) catch return;
     defer std.heap.page_allocator.free(bytes);
 
     var start: usize = bytes.len;
@@ -1572,27 +1574,27 @@ fn runSetupWorktree(shell: *Shell, args: []const []const u8) !void {
         return error.InvalidArgument;
     }
 
-    const worktree_abs = try std.fs.cwd().realpathAlloc(shell.arena.allocator(), args[0]);
+    const worktree_abs = try @import("fs_compat").cwd().realpathAlloc(shell.arena.allocator(), args[0]);
     if (std.mem.eql(u8, worktree_abs, shell.root)) return error.RefusingMainCheckout;
 
     try shell.exec(&.{ "git", "submodule", "update", "--init", "--depth", "1", "vendor/boringssl", "vendor/c-ares" }, .{ .cwd = worktree_abs });
 
     const ref_path = try shell.path(&.{ worktree_abs, "reference-codebases" });
     if (pathExists(ref_path) and !isSymlink(ref_path)) shell.removeTree(ref_path);
-    if (!isSymlink(ref_path)) try std.fs.cwd().symLink(try shell.path(&.{ shell.root, "reference-codebases" }), ref_path, .{});
+    if (!isSymlink(ref_path)) try @import("fs_compat").cwd().symLink(try shell.path(&.{ shell.root, "reference-codebases" }), ref_path, .{});
 
     try shell.makePath(try shell.path(&.{ shell.root, ".zig-cache" }));
     const cache_path = try shell.path(&.{ worktree_abs, ".zig-cache" });
     if (isSymlink(cache_path)) {
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const target = std.fs.cwd().readLink(cache_path, &buf) catch "";
+        var buf: [@import("fs_compat").max_path_bytes]u8 = undefined;
+        const target = @import("fs_compat").cwd().readLink(cache_path, &buf) catch "";
         if (!std.mem.eql(u8, target, try shell.path(&.{ shell.root, ".zig-cache" }))) {
-            try std.fs.cwd().deleteFile(cache_path);
+            try @import("fs_compat").cwd().deleteFile(cache_path);
         }
     } else if (pathExists(cache_path)) {
         shell.removeTree(cache_path);
     }
-    if (!isSymlink(cache_path)) try std.fs.cwd().symLink(try shell.path(&.{ shell.root, ".zig-cache" }), cache_path, .{});
+    if (!isSymlink(cache_path)) try @import("fs_compat").cwd().symLink(try shell.path(&.{ shell.root, ".zig-cache" }), cache_path, .{});
 
     const ls = try shell.execCapture(&.{ "git", "ls-files", "-s", "reference-codebases" }, .{ .cwd = worktree_abs });
     defer ls.deinit(shell.allocator);
@@ -1629,7 +1631,7 @@ fn runValidateStrace(_: *Shell, args: []const []const u8) !void {
         std.debug.print("Usage: varuna-automation validate-strace <strace-summary-file>\n", .{});
         return error.InvalidArgument;
     }
-    const bytes = try std.fs.cwd().readFileAlloc(std.heap.page_allocator, args[0], 16 * 1024 * 1024);
+    const bytes = try @import("fs_compat").cwd().readFileAlloc(std.heap.page_allocator, args[0], 16 * 1024 * 1024);
     defer std.heap.page_allocator.free(bytes);
 
     const forbidden = [_][]const u8{ "connect", "send", "sendto", "sendmsg", "recv", "recvfrom", "recvmsg", "accept", "accept4" };
@@ -1855,11 +1857,11 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         try clearDir(download_root);
         const payload = try shell.path(&.{ seed_files, scenario.name });
         try createPatternFile(payload, scenario.bytes);
-        const torrent = try shell.path(&.{ work_dir, try shell.fmt("{s}.torrent", .{std.fs.path.stem(scenario.name)}) });
+        const torrent = try shell.path(&.{ work_dir, try shell.fmt("{s}.torrent", .{@import("fs_compat").path.stem(scenario.name)}) });
         const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}", .{ web_seed_port, scenario.name });
         try createTorrent(shell, payload, torrent, tracker_url, web_seed_url, 262144);
         const info_hash = try torrentInfoHash(shell, torrent);
-        const tracker_dir = try shell.path(&.{ work_dir, try shell.fmt("tracker-{s}", .{std.fs.path.stem(scenario.name)}) });
+        const tracker_dir = try shell.path(&.{ work_dir, try shell.fmt("tracker-{s}", .{@import("fs_compat").path.stem(scenario.name)}) });
         try shell.makePath(tracker_dir);
         const tracker_conf = try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", tracker_port, &.{info_hash});
         var tracker = try shell.spawnLogged(try opentrackerArgv(shell, tracker_conf), tracker_dir, try shell.path(&.{ tracker_dir, "stdout.log" }), try shell.path(&.{ tracker_dir, "stderr.log" }));
@@ -2021,8 +2023,8 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
 
     try waitForComposeHealth(shell, compose_file, config.poll_interval_seconds);
 
-    const torrent_file = try shell.fmt("/tmp/conformance-{d}.torrent", .{std.time.nanoTimestamp()});
-    defer std.fs.cwd().deleteFile(torrent_file) catch {};
+    const torrent_file = try shell.fmt("/tmp/conformance-{d}.torrent", .{@import("time_compat").nanoTimestamp()});
+    defer @import("fs_compat").cwd().deleteFile(torrent_file) catch {};
     try shell.exec(&.{ "docker", "compose", "-f", compose_file, "cp", "setup:/shared/torrents/testfile.torrent", torrent_file }, .{});
     std.debug.print("[conformance] extracted torrent file to {s}\n", .{torrent_file});
 
@@ -2031,7 +2033,7 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
     if (qbt_seed_sid) |sid| {
         try apiPostTorrentMultipart(shell, "127.0.0.1", 8080, sid, torrent_file, "/downloads");
         std.debug.print("[conformance] torrent added to qBittorrent seeder\n", .{});
-        std.Thread.sleep(5 * std.time.ns_per_s);
+        @import("thread_compat").sleep(5 * std.time.ns_per_s);
 
         const varuna_dl_sid = apiLoginHostRequired(shell, "127.0.0.1", 8081, "admin", "adminadmin") catch null;
         if (varuna_dl_sid) |varuna_sid| {
@@ -2060,7 +2062,7 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
     if (varuna_seed_sid) |sid| {
         try apiPostTorrentMultipart(shell, "127.0.0.1", 8082, sid, torrent_file, "/data");
         std.debug.print("[conformance] torrent added to varuna seeder\n", .{});
-        std.Thread.sleep(5 * std.time.ns_per_s);
+        @import("thread_compat").sleep(5 * std.time.ns_per_s);
 
         const qbt_dl_sid = qbtLogin(shell, compose_file, "127.0.0.1", 8083, "qbittorrent-download") catch null;
         if (qbt_dl_sid) |qbt_sid| {
@@ -2115,9 +2117,9 @@ fn dockerComposeDown(shell: *Shell, compose_file: []const u8) void {
 fn waitForComposeHealth(shell: *Shell, compose_file: []const u8, poll_interval_seconds: u64) !void {
     const services = [_][]const u8{ "qbittorrent-seed", "varuna-download", "varuna-seed", "qbittorrent-download" };
     const timeout_seconds: i64 = 120;
-    const deadline = std.time.timestamp() + timeout_seconds;
+    const deadline = @import("time_compat").timestamp() + timeout_seconds;
     std.debug.print("[conformance] waiting for services to become healthy\n", .{});
-    while (std.time.timestamp() < deadline) {
+    while (@import("time_compat").timestamp() < deadline) {
         var all_healthy = true;
         for (services) |service| {
             if (!try composeServiceHealthy(shell, compose_file, service)) {
@@ -2129,7 +2131,7 @@ fn waitForComposeHealth(shell: *Shell, compose_file: []const u8, poll_interval_s
             std.debug.print("[conformance] all services healthy\n", .{});
             return;
         }
-        std.Thread.sleep(poll_interval_seconds * std.time.ns_per_s);
+        @import("thread_compat").sleep(poll_interval_seconds * std.time.ns_per_s);
     }
 
     std.debug.print("[conformance] services did not become healthy within {d}s\n", .{timeout_seconds});
@@ -2179,12 +2181,12 @@ fn apiPostTorrentMultipart(shell: *Shell, host: []const u8, port: u16, sid: []co
 }
 
 fn waitForApiCompletion(shell: *Shell, label: []const u8, port: u16, sid: []const u8, timeout_seconds: u64, poll_interval_seconds: u64) !bool {
-    const deadline = std.time.timestamp() + @as(i64, @intCast(timeout_seconds));
+    const deadline = @import("time_compat").timestamp() + @as(i64, @intCast(timeout_seconds));
     std.debug.print("[conformance] waiting for {s} to complete (timeout: {d}s)\n", .{ label, timeout_seconds });
     var last_progress: f64 = -1;
-    while (std.time.timestamp() < deadline) {
+    while (@import("time_compat").timestamp() < deadline) {
         const snapshots = apiTorrentSnapshots(shell, port, sid) catch {
-            std.Thread.sleep(poll_interval_seconds * std.time.ns_per_s);
+            @import("thread_compat").sleep(poll_interval_seconds * std.time.ns_per_s);
             continue;
         };
         defer freeSnapshots(shell.allocator, snapshots);
@@ -2195,7 +2197,7 @@ fn waitForApiCompletion(shell: *Shell, label: []const u8, port: u16, sid: []cons
                 return true;
             }
         }
-        std.Thread.sleep(poll_interval_seconds * std.time.ns_per_s);
+        @import("thread_compat").sleep(poll_interval_seconds * std.time.ns_per_s);
     }
     if (last_progress >= 0) {
         std.debug.print("[conformance] {s} timed out after {d}s (progress={d:.3})\n", .{ label, timeout_seconds, last_progress });
@@ -2220,7 +2222,7 @@ fn dumpComposeLogs(shell: *Shell, compose_file: []const u8, tail: []const u8) vo
 }
 
 fn createPatternFile(path: []const u8, bytes: u64) !void {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
+    var file = try @import("fs_compat").cwd().createFile(path, .{ .truncate = true });
     defer file.close();
     var buf: [8192]u8 = undefined;
     var seed: u8 = 17;
@@ -2253,31 +2255,31 @@ fn torrentName(shell: *Shell, torrent_path: []const u8) ![]const u8 {
 }
 
 fn waitForFileText(path: []const u8, needle: []const u8, timeout_ms: u64) !void {
-    const deadline = std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
-    while (std.time.milliTimestamp() < deadline) {
-        const bytes = std.fs.cwd().readFileAlloc(std.heap.page_allocator, path, 1024 * 1024) catch {
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+    const deadline = @import("time_compat").milliTimestamp() + @as(i64, @intCast(timeout_ms));
+    while (@import("time_compat").milliTimestamp() < deadline) {
+        const bytes = @import("fs_compat").cwd().readFileAlloc(std.heap.page_allocator, path, 1024 * 1024) catch {
+            @import("thread_compat").sleep(50 * std.time.ns_per_ms);
             continue;
         };
         defer std.heap.page_allocator.free(bytes);
         if (std.mem.indexOf(u8, bytes, needle) != null) return;
-        std.Thread.sleep(50 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(50 * std.time.ns_per_ms);
     }
     return error.Timeout;
 }
 
 fn waitForFileEqual(expected_path: []const u8, actual_path: []const u8, timeout_seconds: u64) !void {
-    const expected = try std.fs.cwd().readFileAlloc(std.heap.page_allocator, expected_path, 64 * 1024 * 1024);
+    const expected = try @import("fs_compat").cwd().readFileAlloc(std.heap.page_allocator, expected_path, 64 * 1024 * 1024);
     defer std.heap.page_allocator.free(expected);
-    const deadline = std.time.timestamp() + @as(i64, @intCast(timeout_seconds));
-    while (std.time.timestamp() < deadline) {
-        const actual = std.fs.cwd().readFileAlloc(std.heap.page_allocator, actual_path, 64 * 1024 * 1024) catch {
-            std.Thread.sleep(std.time.ns_per_s);
+    const deadline = @import("time_compat").timestamp() + @as(i64, @intCast(timeout_seconds));
+    while (@import("time_compat").timestamp() < deadline) {
+        const actual = @import("fs_compat").cwd().readFileAlloc(std.heap.page_allocator, actual_path, 64 * 1024 * 1024) catch {
+            @import("thread_compat").sleep(std.time.ns_per_s);
             continue;
         };
         defer std.heap.page_allocator.free(actual);
         if (std.mem.eql(u8, expected, actual)) return;
-        std.Thread.sleep(std.time.ns_per_s);
+        @import("thread_compat").sleep(std.time.ns_per_s);
     }
     return error.Timeout;
 }
@@ -2291,7 +2293,7 @@ fn deleteAllTorrents(shell: *Shell, port: u16, sid: []const u8) !void {
 }
 
 fn clearDir(path: []const u8) !void {
-    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch return;
+    var dir = @import("fs_compat").cwd().openDir(path, .{ .iterate = true }) catch return;
     defer dir.close();
     var it = dir.iterate();
     while (try it.next()) |entry| {
@@ -2300,22 +2302,22 @@ fn clearDir(path: []const u8) !void {
 }
 
 fn pathExists(path: []const u8) bool {
-    std.fs.cwd().access(path, .{}) catch return false;
+    @import("fs_compat").cwd().access(path, .{}) catch return false;
     return true;
 }
 
 fn isSymlink(path: []const u8) bool {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    _ = std.fs.cwd().readLink(path, &buf) catch return false;
+    var buf: [@import("fs_compat").max_path_bytes]u8 = undefined;
+    _ = @import("fs_compat").cwd().readLink(path, &buf) catch return false;
     return true;
 }
 
 fn ensureParentDir(shell: *Shell, path: []const u8) !void {
-    if (std.fs.path.dirname(path)) |parent| try shell.makePath(parent);
+    if (@import("fs_compat").path.dirname(path)) |parent| try shell.makePath(parent);
 }
 
 fn ensureFileContainsLine(shell: *Shell, path: []const u8, line: []const u8) !void {
-    const existing_or_empty = std.fs.cwd().readFileAlloc(shell.allocator, path, 1024 * 1024) catch null;
+    const existing_or_empty = @import("fs_compat").cwd().readFileAlloc(shell.allocator, path, 1024 * 1024) catch null;
     defer if (existing_or_empty) |existing| shell.allocator.free(existing);
     if (existing_or_empty) |existing| {
         var it = std.mem.splitScalar(u8, existing, '\n');
@@ -2323,7 +2325,7 @@ fn ensureFileContainsLine(shell: *Shell, path: []const u8, line: []const u8) !vo
             if (std.mem.eql(u8, std.mem.trim(u8, existing_line, "\r"), line)) return;
         }
     }
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = false });
+    var file = try @import("fs_compat").cwd().createFile(path, .{ .truncate = false });
     defer file.close();
     try file.seekFromEnd(0);
     try file.writeAll(try shell.fmt("\n# varuna-automation setup-worktree\n{s}\n", .{line}));

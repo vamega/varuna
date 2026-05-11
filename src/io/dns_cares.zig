@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const dns = @import("dns.zig");
 const dns_cache = @import("dns_custom/cache.zig");
@@ -36,7 +36,7 @@ const c = @cImport({
 /// The internal cache and c-ares channel are protected by a mutex.
 pub const DnsResolver = struct {
     cache: dns_cache.Cache,
-    mutex: std.Thread.Mutex = .{},
+    mutex: @import("sync_compat").Mutex = .{},
     channel: ?*c.ares_channel_t = null,
     allocator: std.mem.Allocator,
     ttl_bounds: TtlBounds = TtlBounds.default,
@@ -66,7 +66,7 @@ pub const DnsResolver = struct {
 
     /// Result passed between the c-ares callback and the waiting caller.
     const QueryResult = struct {
-        address: ?std.net.Address = null,
+        address: ?@import("net_compat").Address = null,
         /// Authoritative DNS TTL from `ares_addrinfo_node.ai_ttl`,
         /// pre-clamping. Negative or zero means "fall back to floor."
         /// `null` means the callback didn't run (timeout).
@@ -189,13 +189,13 @@ pub const DnsResolver = struct {
     /// c-ares fds (not a threadpool), with a 5-second timeout.
     ///
     /// This function blocks the caller until resolution completes (or times out).
-    pub fn resolve(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, port: u16) !std.net.Address {
+    pub fn resolve(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, port: u16) !@import("net_compat").Address {
         // Fast path: numeric IP addresses (no syscall, no cache needed)
-        if (std.net.Address.parseIp4(host, port)) |addr| return addr else |_| {}
-        if (std.net.Address.parseIp6(host, port)) |addr| return addr else |_| {}
+        if (@import("net_compat").Address.parseIp4(host, port)) |addr| return addr else |_| {}
+        if (@import("net_compat").Address.parseIp6(host, port)) |addr| return addr else |_| {}
 
         // Check cache
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
         {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -229,16 +229,16 @@ pub const DnsResolver = struct {
     /// bounded wait internally, so it completes synchronously and never
     /// returns `.pending`.
     pub const AsyncResult = union(enum) {
-        resolved: std.net.Address,
+        resolved: @import("net_compat").Address,
         pending: *ThreadpoolDnsJob,
     };
 
-    pub fn resolveAsync(self: *DnsResolver, host: []const u8, port: u16, _: std.posix.fd_t) !AsyncResult {
+    pub fn resolveAsync(self: *DnsResolver, host: []const u8, port: u16, _: @import("posix_compat").fd_t) !AsyncResult {
         return .{ .resolved = try self.resolve(self.allocator, host, port) };
     }
 
-    pub fn cacheResult(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: std.net.Address) void {
-        const now = std.time.timestamp();
+    pub fn cacheResult(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: @import("net_compat").Address) void {
+        const now = @import("time_compat").timestamp();
         self.put(allocator, host, address, now + @as(i64, self.ttl_bounds.cap_s));
     }
 
@@ -258,7 +258,7 @@ pub const DnsResolver = struct {
         self.cache.clearAll(allocator);
     }
 
-    fn put(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: std.net.Address, expires_at: i64) void {
+    fn put(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: @import("net_compat").Address, expires_at: i64) void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -275,7 +275,7 @@ pub const DnsResolver = struct {
     ///
     /// On success, writes the authoritative DNS TTL (from
     /// `ares_addrinfo_node.ai_ttl`, before clamping) to `out_ttl_s`.
-    fn resolveWithCares(self: *DnsResolver, host: []const u8, port: u16, out_ttl_s: *u32) !std.net.Address {
+    fn resolveWithCares(self: *DnsResolver, host: []const u8, port: u16, out_ttl_s: *u32) !@import("net_compat").Address {
         const ch = self.channel orelse return error.CaresNotInitialized;
 
         var result = QueryResult{};
@@ -310,7 +310,7 @@ pub const DnsResolver = struct {
 
         // Process loop: wait on c-ares fds until done or timeout.
         //
-        // Clock injection note: these `std.time.milliTimestamp()` calls
+        // Clock injection note: these `@import("time_compat").milliTimestamp()` calls
         // intentionally bypass the runtime `Clock` abstraction. This
         // function runs on a DNS worker thread alongside a synchronous
         // `epoll_wait`; the wait deadline is computed against real wall
@@ -318,7 +318,7 @@ pub const DnsResolver = struct {
         // also virtualising c-ares' internal IO. Sim-time DNS is
         // tracked as follow-up work.
         var deadline_ms: i32 = query_timeout_ms;
-        const start_ts = std.time.milliTimestamp();
+        const start_ts = @import("time_compat").milliTimestamp();
 
         while (!result.done) {
             // Get fds c-ares wants us to monitor
@@ -368,7 +368,7 @@ pub const DnsResolver = struct {
             }
 
             // Calculate remaining timeout
-            const elapsed = std.time.milliTimestamp() - start_ts;
+            const elapsed = @import("time_compat").milliTimestamp() - start_ts;
             deadline_ms = @intCast(@max(0, @as(i64, query_timeout_ms) - elapsed));
             if (deadline_ms <= 0) return error.DnsTimeout;
 
@@ -470,11 +470,11 @@ pub const DnsResolver = struct {
         if (node.*.ai_family == c.AF_INET) {
             const sin: *const c.struct_sockaddr_in = @ptrCast(@alignCast(sa));
             const bytes: *const [4]u8 = @ptrCast(&sin.sin_addr);
-            result.address = std.net.Address.initIp4(bytes.*, 0);
+            result.address = @import("net_compat").Address.initIp4(bytes.*, 0);
         } else if (node.*.ai_family == c.AF_INET6) {
             const sin6: *const c.struct_sockaddr_in6 = @ptrCast(@alignCast(sa));
             const bytes: *const [16]u8 = @ptrCast(&sin6.sin6_addr);
-            result.address = std.net.Address.initIp6(bytes.*, 0, 0, 0);
+            result.address = @import("net_compat").Address.initIp6(bytes.*, 0, 0, 0);
         } else {
             result.err = error.DnsResolutionFailed;
             result.done = true;
@@ -513,9 +513,9 @@ fn caresGetSock(
 
 /// Standalone resolve function (no caching) using c-ares.
 /// Creates a temporary channel for one-shot resolution.
-pub fn resolveOnce(allocator: std.mem.Allocator, host: []const u8, port: u16) !std.net.Address {
-    if (std.net.Address.parseIp4(host, port)) |addr| return addr else |_| {}
-    if (std.net.Address.parseIp6(host, port)) |addr| return addr else |_| {}
+pub fn resolveOnce(allocator: std.mem.Allocator, host: []const u8, port: u16) !@import("net_compat").Address {
+    if (@import("net_compat").Address.parseIp4(host, port)) |addr| return addr else |_| {}
+    if (@import("net_compat").Address.parseIp6(host, port)) |addr| return addr else |_| {}
 
     var resolver = try DnsResolver.init(allocator, .{});
     defer resolver.deinit(allocator);
@@ -558,8 +558,8 @@ test "c-ares cache stores and retrieves entries" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const future = std.time.timestamp() + 3600;
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const future = @import("time_compat").timestamp() + 3600;
     resolver.put(std.testing.allocator, "example.com", addr, future);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -572,8 +572,8 @@ test "c-ares cache expires entries" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const past = std.time.timestamp() - 1;
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const past = @import("time_compat").timestamp() - 1;
     resolver.put(std.testing.allocator, "expired.test", addr, past);
 
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -586,8 +586,8 @@ test "c-ares invalidate removes entry" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "invalidate.test", addr, std.time.timestamp() + 3600);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    resolver.put(std.testing.allocator, "invalidate.test", addr, @import("time_compat").timestamp() + 3600);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
 
     resolver.invalidate(std.testing.allocator, "invalidate.test");
@@ -606,9 +606,9 @@ test "c-ares clearAll empties cache" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "a.test", addr, std.time.timestamp() + 3600);
-    resolver.put(std.testing.allocator, "b.test", addr, std.time.timestamp() + 3600);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    resolver.put(std.testing.allocator, "a.test", addr, @import("time_compat").timestamp() + 3600);
+    resolver.put(std.testing.allocator, "b.test", addr, @import("time_compat").timestamp() + 3600);
     try std.testing.expectEqual(@as(u32, 2), resolver.cache.count());
 
     resolver.clearAll(std.testing.allocator);
@@ -619,8 +619,8 @@ test "c-ares cache evicts oldest when full" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const now = std.time.timestamp();
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const now = @import("time_compat").timestamp();
 
     for (0..DnsResolver.max_entries) |i| {
         var buf: [32]u8 = undefined;
@@ -640,9 +640,9 @@ test "c-ares cache updates existing entry without duplication" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr1 = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const addr2 = std.net.Address.initIp4(.{ 5, 6, 7, 8 }, 80);
-    const now = std.time.timestamp();
+    const addr1 = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 80);
+    const addr2 = @import("net_compat").Address.initIp4(.{ 5, 6, 7, 8 }, 80);
+    const now = @import("time_compat").timestamp();
 
     resolver.put(std.testing.allocator, "update.test", addr1, now + 100);
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
@@ -661,8 +661,8 @@ test "c-ares cache respects port override on hit" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});
     defer resolver.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 80);
-    resolver.put(std.testing.allocator, "porttest.local", addr, std.time.timestamp() + 3600);
+    const addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 80);
+    resolver.put(std.testing.allocator, "porttest.local", addr, @import("time_compat").timestamp() + 3600);
 
     const resolved = try resolver.resolve(std.testing.allocator, "porttest.local", 6969);
     try std.testing.expectEqual(@as(u16, 6969), resolved.getPort());
@@ -723,12 +723,12 @@ test "c-ares socket callback applies bind_device to a real fd" {
     // Drive caresSocketCreateCallback directly with a real socket fd
     // and verify SO_BINDTODEVICE is applied (or, on permission-denied
     // hosts, that the callback still returns 0 to keep DNS working).
-    const fd = try std.posix.socket(
-        std.posix.AF.INET,
-        std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC,
-        std.posix.IPPROTO.UDP,
+    const fd = try @import("posix_compat").socket(
+        @import("posix_compat").AF.INET,
+        @import("posix_compat").SOCK.DGRAM | @import("posix_compat").SOCK.CLOEXEC,
+        @import("posix_compat").IPPROTO.UDP,
     );
-    defer std.posix.close(fd);
+    defer @import("posix_compat").close(fd);
 
     // The callback reads the slice from a heap cell — synthesise one
     // with a device name unlikely to exist, so the inner

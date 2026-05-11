@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const config_mod = varuna.config;
 const TransportDisposition = config_mod.TransportDisposition;
@@ -179,7 +179,7 @@ test "utp_only auto transport does not fall back to tcp when utp setup is unavai
         .info_hash = @as([20]u8, @splat(0x42)),
         .peer_id = "-VR0001-test00000001".*,
     });
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 6881);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6881);
 
     try std.testing.expectError(error.NoUtpManager, el.addPeerAutoTransport(addr, tid));
     try std.testing.expectEqual(@as(u32, 0), el.peer_count);
@@ -212,7 +212,7 @@ test "tcp_and_utp auto transport starts with tcp" {
         .info_hash = @as([20]u8, @splat(0x55)),
         .peer_id = "-VR0001-test00000002".*,
     });
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 6882);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6882);
 
     const slot = try el.addPeerAutoTransport(addr, tid);
     try std.testing.expectEqual(Transport.tcp, el.peers[slot].transport);
@@ -247,7 +247,7 @@ test "silent utp connect falls back to tcp after connect timeout" {
         .info_hash = @as([20]u8, @splat(0x56)),
         .peer_id = "-VR0001-test00000003".*,
     });
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 6883);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6883);
 
     _ = try el.addUtpPeer(addr, tid);
     try std.testing.expectEqual(@as(u16, 1), activePeerCountByTransport(&el, .utp));
@@ -286,7 +286,7 @@ test "utp connect fallback is not starved by frequent ticks" {
         .info_hash = @as([20]u8, @splat(0x57)),
         .peer_id = "-VR0001-test00000004".*,
     });
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 6884);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6884);
 
     _ = try el.addUtpPeer(addr, tid);
 
@@ -321,7 +321,7 @@ test "outbound tcp peer connect carries a deadline" {
         .info_hash = @as([20]u8, @splat(0x58)),
         .peer_id = "-VR0001-test00000005".*,
     });
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 6885);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6885);
 
     const slot = try el.addPeerForTorrent(addr, tid);
     try tickUntilPeerConnectSubmitted(&el, slot, 8);
@@ -350,7 +350,7 @@ test "outbound tcp peer connect uses configured deadline" {
         .info_hash = @as([20]u8, @splat(0x59)),
         .peer_id = "-VR0001-test00000006".*,
     });
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 6886);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 6886);
 
     const slot = try el.addPeerForTorrent(addr, tid);
     try tickUntilPeerConnectSubmitted(&el, slot, 8);
@@ -736,10 +736,10 @@ test "listener lifecycle: reconcile is idempotent" {
 // Verify TOML config files produce the correct TransportDisposition.
 
 test "config file: transport = all" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = std.fs.cwd().openDir(".", .{}) catch return error.SkipZigTest;
+    var cwd = @import("fs_compat").cwd().openDir(".", .{}) catch return error.SkipZigTest;
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -760,10 +760,10 @@ test "config file: transport = all" {
 }
 
 test "config file: transport = tcp_only" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = std.fs.cwd().openDir(".", .{}) catch return error.SkipZigTest;
+    var cwd = @import("fs_compat").cwd().openDir(".", .{}) catch return error.SkipZigTest;
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -784,10 +784,10 @@ test "config file: transport = tcp_only" {
 }
 
 test "config file: transport = utp_only" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = std.fs.cwd().openDir(".", .{}) catch return error.SkipZigTest;
+    var cwd = @import("fs_compat").cwd().openDir(".", .{}) catch return error.SkipZigTest;
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -808,10 +808,10 @@ test "config file: transport = utp_only" {
 }
 
 test "config file: transport as array of flags (asymmetric)" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = std.fs.cwd().openDir(".", .{}) catch return error.SkipZigTest;
+    var cwd = @import("fs_compat").cwd().openDir(".", .{}) catch return error.SkipZigTest;
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -831,10 +831,10 @@ test "config file: transport as array of flags (asymmetric)" {
 }
 
 test "config file: enable_utp = false (legacy)" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = std.fs.cwd().openDir(".", .{}) catch return error.SkipZigTest;
+    var cwd = @import("fs_compat").cwd().openDir(".", .{}) catch return error.SkipZigTest;
     defer cwd.close();
 
     try tmp.dir.writeFile(.{
@@ -855,10 +855,10 @@ test "config file: enable_utp = false (legacy)" {
 }
 
 test "config file: transport overrides enable_utp" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = std.fs.cwd().openDir(".", .{}) catch return error.SkipZigTest;
+    var cwd = @import("fs_compat").cwd().openDir(".", .{}) catch return error.SkipZigTest;
     defer cwd.close();
 
     // transport = "utp_only" should take precedence over enable_utp = false
@@ -879,10 +879,10 @@ test "config file: transport overrides enable_utp" {
 }
 
 test "config file: transport array with all four flags" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    var cwd = std.fs.cwd().openDir(".", .{}) catch return error.SkipZigTest;
+    var cwd = @import("fs_compat").cwd().openDir(".", .{}) catch return error.SkipZigTest;
     defer cwd.close();
 
     try tmp.dir.writeFile(.{

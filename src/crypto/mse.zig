@@ -209,7 +209,7 @@ pub fn selectCryptoMethod(provide: u32, mode: EncryptionMode) ?u32 {
 
 // ── Synchronous MSE Handshake (blocking POSIX I/O) ──────────
 
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 /// Send all bytes in `buf` using blocking posix.write, looping on partial writes.
 fn sendAll(fd: posix.fd_t, buf: []const u8) !void {
@@ -1409,7 +1409,7 @@ pub fn looksLikeMse(first_bytes: []const u8) bool {
 // ── Tests ──────────────────────────────────────────────────
 
 /// Test helper: create a Unix socket pair via the linux syscall directly.
-/// `std.posix.socketpair` was removed in Zig 0.15; we wrap the raw syscall
+/// `@import("posix_compat").socketpair` was removed in Zig 0.15; we wrap the raw syscall
 /// instead so test code stays readable.
 fn testSocketPair() !struct { fd_t, fd_t } {
     var fds: [2]i32 = undefined;
@@ -1419,11 +1419,11 @@ fn testSocketPair() !struct { fd_t, fd_t } {
         0,
         &fds,
     );
-    const errno = std.posix.errno(rc);
+    const errno = @import("posix_compat").errno(rc);
     if (errno != .SUCCESS) return error.SocketPairFailed;
     return .{ fds[0], fds[1] };
 }
-const fd_t = std.posix.fd_t;
+const fd_t = @import("posix_compat").fd_t;
 
 test "DH powMod dense known-vector test (fully random 768-bit keys, Python-verified)" {
     // Dense random 768-bit keys verified against Python's pow(base, exp, P)
@@ -1695,8 +1695,8 @@ test "PeerCrypto bidirectional encrypt/decrypt with separate keys" {
 test "full MSE handshake via loopback socket pair" {
     // Create a socket pair for testing
     const fds = testSocketPair() catch return error.SkipZigTest;
-    defer std.posix.close(fds[0]);
-    defer std.posix.close(fds[1]);
+    defer @import("posix_compat").close(fds[0]);
+    defer @import("posix_compat").close(fds[1]);
 
     const info_hash = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14 };
     const known_hashes = [_][20]u8{info_hash};

@@ -4,7 +4,7 @@
 //! the clock and the RNG are sim-injected.
 //!
 //! These tests would have been impossible to write before this work:
-//! - `TokenBucket` previously read `std.time.nanoTimestamp()`
+//! - `TokenBucket` previously read `@import("time_compat").nanoTimestamp()`
 //!   internally, so two runs of the "consume across 200 ms" sequence
 //!   would credit different numbers of tokens depending on real-clock
 //!   drift between calls.

@@ -53,13 +53,13 @@ pub fn createSingleFile(
     options: CreateOptions,
     hash_stats: ?*HashStats,
 ) ![]u8 {
-    const file = try std.fs.cwd().openFile(file_path, .{});
+    const file = try @import("fs_compat").cwd().openFile(file_path, .{});
     defer file.close();
 
     const stat = try file.stat();
     const file_size = stat.size;
 
-    const name = options.name orelse std.fs.path.basename(file_path);
+    const name = options.name orelse @import("fs_compat").path.basename(file_path);
     const piece_length = if (options.piece_length == 0) autoPieceLength(file_size) else options.piece_length;
 
     // Validate piece length for hybrid mode
@@ -72,7 +72,7 @@ pub fn createSingleFile(
 
     const thread_count = resolveThreadCount(options.threads);
 
-    var timer = std.time.Timer.start() catch null;
+    var timer = @import("time_compat").Timer.start() catch null;
 
     if (thread_count <= 1 or piece_count <= 1) {
         // Sequential path: single thread or single piece
@@ -104,12 +104,12 @@ pub fn createSingleFile(
 
     if (options.hybrid) {
         // Re-open file for SHA-256 hashing (separate read pass)
-        const file2 = try std.fs.cwd().openFile(file_path, .{});
+        const file2 = try @import("fs_compat").cwd().openFile(file_path, .{});
         defer file2.close();
         pieces_root = try computeFileMerkleRoot(allocator, file2, file_size, piece_length);
 
         // Compute piece layers (only needed for files with >= 2 pieces)
-        const file3 = try std.fs.cwd().openFile(file_path, .{});
+        const file3 = try @import("fs_compat").cwd().openFile(file_path, .{});
         defer file3.close();
         piece_layer_entry = try computePieceLayers(allocator, file3, file_size, piece_length);
     }
@@ -145,7 +145,7 @@ pub fn createSingleFile(
 
     // creation date
     {
-        const ts = options.creation_date orelse std.time.timestamp();
+        const ts = options.creation_date orelse @import("time_compat").timestamp();
         try bencodeString(allocator, &output, "creation date");
         try output.print(allocator, "i{}e", .{ts});
     }
@@ -234,7 +234,7 @@ pub fn createDirectory(
     options: CreateOptions,
     hash_stats: ?*HashStats,
 ) ![]u8 {
-    const name = options.name orelse std.fs.path.basename(dir_path);
+    const name = options.name orelse @import("fs_compat").path.basename(dir_path);
 
     // Collect all files
     var files = std.ArrayList(FileEntry).empty;
@@ -272,7 +272,7 @@ pub fn createDirectory(
     const piece_hashes = try allocator.alloc(u8, piece_count * 20);
     defer allocator.free(piece_hashes);
 
-    var timer = std.time.Timer.start() catch null;
+    var timer = @import("time_compat").Timer.start() catch null;
 
     try hashMultiFilePieces(allocator, files.items, piece_length, piece_hashes);
 
@@ -292,7 +292,7 @@ pub fn createDirectory(
         // Compute piece layers for each file
         for (files.items) |entry| {
             if (entry.size == 0) continue;
-            const file = try std.fs.cwd().openFile(entry.full_path, .{});
+            const file = try @import("fs_compat").cwd().openFile(entry.full_path, .{});
             defer file.close();
             if (try computePieceLayers(allocator, file, entry.size, piece_length)) |ple| {
                 try piece_layer_entries.append(allocator, ple);
@@ -331,7 +331,7 @@ pub fn createDirectory(
 
     // creation date
     {
-        const ts = options.creation_date orelse std.time.timestamp();
+        const ts = options.creation_date orelse @import("time_compat").timestamp();
         try bencodeString(allocator, &output, "creation date");
         try output.print(allocator, "i{}e", .{ts});
     }
@@ -355,7 +355,7 @@ pub fn createDirectory(
         try bencodeString(allocator, &output, "path");
         try output.append(allocator, 'l');
         // Split relative path into components
-        var iter = std.mem.splitScalar(u8, entry.relative_path, std.fs.path.sep);
+        var iter = std.mem.splitScalar(u8, entry.relative_path, @import("fs_compat").path.sep);
         while (iter.next()) |component| {
             try bencodeString(allocator, &output, component);
         }
@@ -419,7 +419,7 @@ fn resolveThreadCount(requested: u32) u32 {
 }
 
 const HashWorkerContext = struct {
-    file_handle: std.posix.fd_t,
+    file_handle: @import("posix_compat").fd_t,
     file_size: u64,
     piece_length: u32,
     piece_count: usize,
@@ -430,7 +430,7 @@ const HashWorkerContext = struct {
 
 fn hashPiecesParallel(
     allocator: std.mem.Allocator,
-    file: std.fs.File,
+    file: @import("fs_compat").File,
     file_size: u64,
     piece_length: u32,
     piece_count: usize,
@@ -481,7 +481,7 @@ fn hashPiecesParallel(
 
 fn hashWorkerFn(ctx: *HashWorkerContext, read_buffer: []u8) void {
     // Wrap the raw fd into a File so we can use preadAll (handles partial reads).
-    const file = std.fs.File{ .handle = ctx.file_handle };
+    const file = @import("fs_compat").File{ .handle = ctx.file_handle };
 
     while (true) {
         if (ctx.error_flag.load(.acquire)) return;
@@ -522,23 +522,23 @@ fn collectFiles(
     prefix: []const u8,
     files: *std.ArrayList(FileEntry),
 ) !void {
-    var dir = try std.fs.cwd().openDir(base_path, .{ .iterate = true });
+    var dir = try @import("fs_compat").cwd().openDir(base_path, .{ .iterate = true });
     defer dir.close();
 
     var iter = dir.iterate();
     while (try iter.next()) |entry| {
         const rel = if (prefix.len > 0)
-            try std.fs.path.join(allocator, &.{ prefix, entry.name })
+            try @import("fs_compat").path.join(allocator, &.{ prefix, entry.name })
         else
             try allocator.dupe(u8, entry.name);
         errdefer allocator.free(rel);
 
-        const full = try std.fs.path.join(allocator, &.{ base_path, entry.name });
+        const full = try @import("fs_compat").path.join(allocator, &.{ base_path, entry.name });
         errdefer allocator.free(full);
 
         switch (entry.kind) {
             .file => {
-                const stat = try std.fs.cwd().statFile(full);
+                const stat = try @import("fs_compat").cwd().statFile(full);
                 try files.append(allocator, .{
                     .relative_path = rel,
                     .full_path = full,
@@ -572,7 +572,7 @@ fn hashMultiFilePieces(
     var bytes_in_piece: usize = 0;
 
     for (files) |entry| {
-        const file = try std.fs.cwd().openFile(entry.full_path, .{});
+        const file = try @import("fs_compat").cwd().openFile(entry.full_path, .{});
         defer file.close();
 
         var file_offset: u64 = 0;
@@ -618,7 +618,7 @@ fn validateHybridPieceLength(piece_length: u32) !void {
 /// Returns the 32-byte Merkle root hash.
 fn computeFileMerkleRoot(
     allocator: std.mem.Allocator,
-    file: std.fs.File,
+    file: @import("fs_compat").File,
     file_size: u64,
     piece_length: u32,
 ) ![32]u8 {
@@ -678,7 +678,7 @@ fn computeMultiFileMerkleRoots(
             continue;
         }
 
-        const file = try std.fs.cwd().openFile(entry.full_path, .{});
+        const file = try @import("fs_compat").cwd().openFile(entry.full_path, .{});
         defer file.close();
 
         v2_infos[i] = .{
@@ -700,7 +700,7 @@ const PieceLayerEntry = struct {
 
 fn computePieceLayers(
     allocator: std.mem.Allocator,
-    file: std.fs.File,
+    file: @import("fs_compat").File,
     file_size: u64,
     piece_length: u32,
 ) !?PieceLayerEntry {
@@ -804,7 +804,7 @@ fn emitFileTreeMulti(
     for (files, 0..) |entry, i| {
         var parts = std.ArrayList([]const u8).empty;
         defer parts.deinit(allocator);
-        var iter = std.mem.splitScalar(u8, entry.relative_path, std.fs.path.sep);
+        var iter = std.mem.splitScalar(u8, entry.relative_path, @import("fs_compat").path.sep);
         while (iter.next()) |component| {
             try parts.append(allocator, component);
         }
@@ -915,7 +915,7 @@ test "create single file torrent and parse it back" {
     const allocator = std.testing.allocator;
     const metainfo = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     // Create test file
@@ -925,7 +925,7 @@ test "create single file torrent and parse it back" {
         try file.writeAll("hello world test data for torrent creation");
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "test.bin",
     });
     defer allocator.free(path);
@@ -955,7 +955,7 @@ test "create multi-file torrent from directory" {
     const allocator = std.testing.allocator;
     const metainfo = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     // Create test directory with files
@@ -971,7 +971,7 @@ test "create multi-file torrent from directory" {
         try f.writeAll("world!!");
     }
 
-    const dir_path = try std.fs.path.join(allocator, &.{
+    const dir_path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "mydir",
     });
     defer allocator.free(dir_path);
@@ -997,7 +997,7 @@ test "create torrent with private and source" {
     const allocator = std.testing.allocator;
     const metainfo = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     {
@@ -1006,7 +1006,7 @@ test "create torrent with private and source" {
         try file.writeAll("private tracker content");
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "test.bin",
     });
     defer allocator.free(path);
@@ -1032,7 +1032,7 @@ test "create torrent with web seed" {
     const allocator = std.testing.allocator;
     const metainfo = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     {
@@ -1041,7 +1041,7 @@ test "create torrent with web seed" {
         try file.writeAll("web seed content");
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "test.bin",
     });
     defer allocator.free(path);
@@ -1065,7 +1065,7 @@ test "parallel hashing produces same result as sequential" {
     const allocator = std.testing.allocator;
     const metainfo = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     // Create a test file with enough data for multiple pieces
@@ -1078,7 +1078,7 @@ test "parallel hashing produces same result as sequential" {
         try file.writeAll(&buf);
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "test_parallel.bin",
     });
     defer allocator.free(path);
@@ -1157,7 +1157,7 @@ test "create hybrid single file torrent and parse it back" {
     const allocator = std.testing.allocator;
     const metainfo_mod = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     // Create a test file large enough for multiple pieces at 16 KiB piece size
@@ -1174,7 +1174,7 @@ test "create hybrid single file torrent and parse it back" {
         try file.writeAll(&buf);
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "test_hybrid.bin",
     });
     defer allocator.free(path);
@@ -1220,7 +1220,7 @@ test "create hybrid multi-file torrent and parse it back" {
     const allocator = std.testing.allocator;
     const metainfo_mod = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     // Create test directory with files
@@ -1246,7 +1246,7 @@ test "create hybrid multi-file torrent and parse it back" {
         try f.writeAll(&buf);
     }
 
-    const dir_path = try std.fs.path.join(allocator, &.{
+    const dir_path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "hybriddir",
     });
     defer allocator.free(dir_path);
@@ -1286,7 +1286,7 @@ test "create hybrid multi-file torrent and parse it back" {
 test "hybrid torrent Merkle root matches manual computation" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     // Create a file with exactly 2 pieces at 16 KiB
@@ -1303,7 +1303,7 @@ test "hybrid torrent Merkle root matches manual computation" {
         try f.writeAll(&piece2);
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "two_pieces.bin",
     });
     defer allocator.free(path);
@@ -1335,7 +1335,7 @@ test "hybrid torrent Merkle root matches manual computation" {
 test "hybrid torrent rejects non-power-of-2 piece length" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     {
@@ -1344,7 +1344,7 @@ test "hybrid torrent rejects non-power-of-2 piece length" {
         try file.writeAll("hello");
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "test.bin",
     });
     defer allocator.free(path);
@@ -1369,7 +1369,7 @@ test "v1 only torrent still works when hybrid is false" {
     const allocator = std.testing.allocator;
     const metainfo_mod = @import("metainfo.zig");
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     {
@@ -1378,7 +1378,7 @@ test "v1 only torrent still works when hybrid is false" {
         try file.writeAll("v1 only data for testing");
     }
 
-    const path = try std.fs.path.join(allocator, &.{
+    const path = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "v1only.bin",
     });
     defer allocator.free(path);

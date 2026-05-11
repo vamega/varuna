@@ -34,7 +34,7 @@ pub const BlockKey = struct {
 };
 
 pub const BlockRecord = struct {
-    peer_address: std.net.Address,
+    peer_address: @import("net_compat").Address,
     digest: [20]u8,
 };
 
@@ -54,7 +54,7 @@ pub const AttributionKey = struct {
 pub const PieceAttribution = struct {
     /// Owned slice, indexed by block_index. null entries skip smart ban
     /// bookkeeping for that block (e.g. web seed-sourced blocks).
-    block_peers: []?std.net.Address,
+    block_peers: []?@import("net_compat").Address,
 
     pub fn deinit(self: *PieceAttribution, allocator: std.mem.Allocator) void {
         allocator.free(self.block_peers);
@@ -102,7 +102,7 @@ pub const SmartBan = struct {
         torrent_id: u32,
         piece_index: u32,
         piece_buf: []const u8,
-        block_peers: []?std.net.Address,
+        block_peers: []?@import("net_compat").Address,
     ) !void {
         const key = attributionKey(torrent_id, piece_index, piece_buf);
 
@@ -181,7 +181,7 @@ pub const SmartBan = struct {
         piece_index: u32,
         piece_buf: []const u8,
         block_size: u32,
-    ) ![]std.net.Address {
+    ) ![]@import("net_compat").Address {
         // Always consume the attribution for the current (passing) piece.
         const cur_key = attributionKey(torrent_id, piece_index, piece_buf);
         if (self.pending_attributions.fetchRemove(cur_key)) |att| {
@@ -189,7 +189,7 @@ pub const SmartBan = struct {
         }
 
         // Look up stored records for this piece.
-        var bad_peers = std.ArrayList(std.net.Address).empty;
+        var bad_peers = std.ArrayList(@import("net_compat").Address).empty;
         errdefer bad_peers.deinit(self.allocator);
 
         // We need to iterate all records for this piece.  Since AutoHashMap
@@ -300,11 +300,11 @@ test "smart ban: records and matches block hashes for failed then passed piece" 
     // Block 2 was corrupted by peer A in the failed download
     @memset(piece_bad[32..48], 0xFF);
 
-    const peer_a = try std.net.Address.parseIp4("1.2.3.4", 0);
-    const peer_b = try std.net.Address.parseIp4("5.6.7.8", 0);
+    const peer_a = try @import("net_compat").Address.parseIp4("1.2.3.4", 0);
+    const peer_b = try @import("net_compat").Address.parseIp4("5.6.7.8", 0);
 
     // Snapshot attribution: block 0,2 from peer A; block 1,3 from peer B
-    const attr = try alloc.alloc(?std.net.Address, 4);
+    const attr = try alloc.alloc(?@import("net_compat").Address, 4);
     attr[0] = peer_a;
     attr[1] = peer_b;
     attr[2] = peer_a;
@@ -317,7 +317,7 @@ test "smart ban: records and matches block hashes for failed then passed piece" 
     try testing.expectEqual(@as(usize, 0), sb.pendingAttributionCount());
 
     // Snapshot attribution again for the re-download (all from peer B)
-    const attr2 = try alloc.alloc(?std.net.Address, 4);
+    const attr2 = try alloc.alloc(?@import("net_compat").Address, 4);
     attr2[0] = peer_b;
     attr2[1] = peer_b;
     attr2[2] = peer_b;
@@ -364,8 +364,8 @@ test "smart ban: clearTorrent removes all entries for torrent" {
     var sb = SmartBan.init(alloc);
     defer sb.deinit();
 
-    const peer = try std.net.Address.parseIp4("1.2.3.4", 0);
-    const attr = try alloc.alloc(?std.net.Address, 2);
+    const peer = try @import("net_compat").Address.parseIp4("1.2.3.4", 0);
+    const attr = try alloc.alloc(?@import("net_compat").Address, 2);
     attr[0] = peer;
     attr[1] = peer;
     var piece: [32]u8 = undefined;
@@ -375,7 +375,7 @@ test "smart ban: clearTorrent removes all entries for torrent" {
     try testing.expectEqual(@as(usize, 2), sb.recordCount());
 
     // Attribution for a different torrent
-    const attr2 = try alloc.alloc(?std.net.Address, 2);
+    const attr2 = try alloc.alloc(?@import("net_compat").Address, 2);
     attr2[0] = peer;
     attr2[1] = peer;
     try sb.snapshotAttribution(2, 0, piece[0..], attr2);
@@ -396,9 +396,9 @@ test "smart ban: null block_peer entries are skipped (web seed)" {
     var sb = SmartBan.init(alloc);
     defer sb.deinit();
 
-    const peer = try std.net.Address.parseIp4("1.2.3.4", 0);
+    const peer = try @import("net_compat").Address.parseIp4("1.2.3.4", 0);
     // Block 0 from web seed (null), block 1 from peer
-    const attr = try alloc.alloc(?std.net.Address, 2);
+    const attr = try alloc.alloc(?@import("net_compat").Address, 2);
     attr[0] = null;
     attr[1] = peer;
     var piece: [32]u8 = undefined;
@@ -416,16 +416,16 @@ test "smart ban: snapshotAttribution replaces existing entry" {
     var sb = SmartBan.init(alloc);
     defer sb.deinit();
 
-    const peer = try std.net.Address.parseIp4("1.2.3.4", 0);
+    const peer = try @import("net_compat").Address.parseIp4("1.2.3.4", 0);
 
-    const attr1 = try alloc.alloc(?std.net.Address, 2);
+    const attr1 = try alloc.alloc(?@import("net_compat").Address, 2);
     attr1[0] = peer;
     attr1[1] = peer;
     var piece: [32]u8 = undefined;
     @memset(&piece, 0);
     try sb.snapshotAttribution(1, 0, piece[0..], attr1);
 
-    const attr2 = try alloc.alloc(?std.net.Address, 3);
+    const attr2 = try alloc.alloc(?@import("net_compat").Address, 3);
     attr2[0] = peer;
     attr2[1] = peer;
     attr2[2] = peer;
@@ -441,8 +441,8 @@ test "smart ban: same piece overlapping hash jobs keep independent attribution" 
     var sb = SmartBan.init(alloc);
     defer sb.deinit();
 
-    const corrupt_peer = try std.net.Address.parseIp4("1.2.3.4", 0);
-    const honest_peer = try std.net.Address.parseIp4("5.6.7.8", 0);
+    const corrupt_peer = try @import("net_compat").Address.parseIp4("1.2.3.4", 0);
+    const honest_peer = try @import("net_compat").Address.parseIp4("5.6.7.8", 0);
 
     var failed_piece: [32]u8 = undefined;
     var passing_piece: [32]u8 = undefined;
@@ -450,12 +450,12 @@ test "smart ban: same piece overlapping hash jobs keep independent attribution" 
     @memset(&passing_piece, 0);
     @memset(failed_piece[16..32], 0xCC);
 
-    const failed_attr = try alloc.alloc(?std.net.Address, 2);
+    const failed_attr = try alloc.alloc(?@import("net_compat").Address, 2);
     failed_attr[0] = honest_peer;
     failed_attr[1] = corrupt_peer;
     try sb.snapshotAttribution(1, 0, failed_piece[0..], failed_attr);
 
-    const passing_attr = try alloc.alloc(?std.net.Address, 2);
+    const passing_attr = try alloc.alloc(?@import("net_compat").Address, 2);
     passing_attr[0] = honest_peer;
     passing_attr[1] = honest_peer;
     try sb.snapshotAttribution(1, 0, passing_piece[0..], passing_attr);

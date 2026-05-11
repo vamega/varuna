@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 
 /// A piece cache buffer pool backed by anonymous mmap. When requested, the
@@ -201,7 +201,7 @@ pub const HugePageCache = struct {
         const result = posix.mmap(
             null,
             size,
-            linux.PROT.READ | linux.PROT.WRITE,
+            .{ .READ = true, .WRITE = true },
             flags,
             -1,
             0,

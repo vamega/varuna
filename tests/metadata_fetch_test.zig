@@ -28,7 +28,7 @@ const ut_metadata = varuna.net.ut_metadata;
 const ext = varuna.net.extensions;
 const pw = varuna.net.peer_wire;
 const Sha1 = varuna.crypto.Sha1;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const tick_budget: u32 = 256;
 
@@ -50,7 +50,7 @@ test "AsyncMetadataFetchOf(SimIO): no peers finishes immediately" {
     var ctx = Ctx{};
 
     // No peers → start() must call finish(false) synchronously.
-    const peers = [_]std.net.Address{};
+    const peers = [_]@import("net_compat").Address{};
     try el.startMetadataFetch(
         @as([20]u8, @splat(0xAA)),
         @as([20]u8, @splat(0xBB)),
@@ -103,12 +103,12 @@ test "AsyncMetadataFetchOf(SimIO): connect-error fault drains all peers and fini
 
     // Five peers — more than `max_slots` (3) so we exercise the
     // connect → fail → tryNextPeer → connect refill loop.
-    const peers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
-        std.net.Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
-        std.net.Address.initIp4(.{ 127, 0, 0, 3 }, 6883),
-        std.net.Address.initIp4(.{ 127, 0, 0, 4 }, 6884),
-        std.net.Address.initIp4(.{ 127, 0, 0, 5 }, 6885),
+    const peers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 3 }, 6883),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 4 }, 6884),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 5 }, 6885),
     };
 
     el.startMetadataFetch(
@@ -175,10 +175,10 @@ test "AsyncMetadataFetchOf(SimIO): legacy-fd send path causes all peers to fail"
     };
     var ctx = Ctx{};
 
-    const peers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
-        std.net.Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
-        std.net.Address.initIp4(.{ 127, 0, 0, 3 }, 6883),
+    const peers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 3 }, 6883),
     };
 
     el.startMetadataFetch(
@@ -235,8 +235,8 @@ test "AsyncMetadataFetchOf(SimIO): cancel drains parked recv before freeing fetc
     };
     defer el.deinit();
 
-    const peers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+    const peers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
     };
 
     try el.startMetadataFetch(
@@ -302,13 +302,13 @@ fn buildScriptedPeerResponses(
     var ext_payload_dict = std.ArrayList(u8).empty;
     defer ext_payload_dict.deinit(allocator);
     try ext_payload_dict.appendSlice(allocator, "d1:md11:ut_metadatai");
-    var fbs = std.io.fixedBufferStream(&ext_payload_buf);
-    try fbs.writer().print("{d}", .{peer_ut_metadata_id});
-    try ext_payload_dict.appendSlice(allocator, fbs.getWritten());
+    var ext_writer = std.Io.Writer.fixed(&ext_payload_buf);
+    try ext_writer.print("{d}", .{peer_ut_metadata_id});
+    try ext_payload_dict.appendSlice(allocator, ext_payload_buf[0..ext_writer.end]);
     try ext_payload_dict.appendSlice(allocator, "ee13:metadata_sizei");
-    fbs = std.io.fixedBufferStream(&ext_payload_buf);
-    try fbs.writer().print("{d}", .{metadata_size});
-    try ext_payload_dict.appendSlice(allocator, fbs.getWritten());
+    ext_writer = std.Io.Writer.fixed(&ext_payload_buf);
+    try ext_writer.print("{d}", .{metadata_size});
+    try ext_payload_dict.appendSlice(allocator, ext_payload_buf[0..ext_writer.end]);
     try ext_payload_dict.appendSlice(allocator, "e1:pi6881e1:v6:varunae");
     const ext_payload = ext_payload_dict.items;
 
@@ -384,8 +384,8 @@ test "AsyncMetadataFetchOf(SimIO): happy-path scripted peer delivers verified in
     };
     var ctx = Ctx{};
 
-    const peers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+    const peers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
     };
 
     el.startMetadataFetch(
@@ -479,10 +479,10 @@ test "AsyncMetadataFetchOf(SimIO): completion drains parked peers after callback
     };
     var ctx = Ctx{};
 
-    const peers = [_]std.net.Address{
-        std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
-        std.net.Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
-        std.net.Address.initIp4(.{ 127, 0, 0, 3 }, 6883),
+    const peers = [_]@import("net_compat").Address{
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 2 }, 6882),
+        @import("net_compat").Address.initIp4(.{ 127, 0, 0, 3 }, 6883),
     };
 
     try el.startMetadataFetch(

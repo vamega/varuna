@@ -7,7 +7,7 @@
 //!   - Per-table `std.AutoHashMapUnmanaged` / `std.StringHashMapUnmanaged`
 //!     for the same access shape as the SQLite tables. Owned strings
 //!     are duped on insert so callers can free their inputs immediately.
-//!   - `std.Thread.Mutex` for the same multi-thread access pattern as
+//!   - `@import("sync_compat").Mutex` for the same multi-thread access pattern as
 //!     `SQLITE_OPEN_FULLMUTEX` — workers, RPC handlers, queue manager
 //!     all share one backend instance.
 //!   - `FaultConfig` knobs let BUGGIFY-shaped tests inject commit
@@ -67,7 +67,7 @@ pub const SimResumeBackend = struct {
     /// Mirrors `SQLITE_OPEN_FULLMUTEX`: every public method takes the
     /// mutex. Multiple worker threads / RPC handlers can share one
     /// backend instance.
-    mutex: std.Thread.Mutex = .{},
+    mutex: @import("sync_compat").Mutex = .{},
     /// Per-instance RNG so tests can swap seeds without a global.
     rng: std.Random.DefaultPrng,
     fault_config: FaultConfig = .{},
@@ -84,7 +84,7 @@ pub const SimResumeBackend = struct {
     /// `(info_hash, tag)` is small enough to keep in an unsorted list —
     /// keys with slice fields can't go through `std.AutoHashMap`, and the
     /// per-torrent tag count is bounded by user-supplied tag config (~10s).
-    torrent_tags: std.ArrayListUnmanaged(TorrentTagRow) = .{},
+    torrent_tags: std.ArrayListUnmanaged(TorrentTagRow) = .empty,
     global_tags: std.StringHashMapUnmanaged(void) = .{},
     rate_limits: std.AutoHashMapUnmanaged([20]u8, RateLimits) = .{},
     share_limits: std.AutoHashMapUnmanaged([20]u8, ShareLimits) = .{},
@@ -92,9 +92,9 @@ pub const SimResumeBackend = struct {
     /// Same reason as `torrent_tags` — `(info_hash, url)` keys with a
     /// slice field can't use `std.AutoHashMap`, and per-torrent override
     /// counts are bounded by user input (~ tens).
-    tracker_overrides: std.ArrayListUnmanaged(TrackerOverrideRow) = .{},
+    tracker_overrides: std.ArrayListUnmanaged(TrackerOverrideRow) = .empty,
     banned_ips: std.StringHashMapUnmanaged(BannedIpRow) = .{},
-    banned_ranges: std.ArrayListUnmanaged(BannedRangeRow) = .{},
+    banned_ranges: std.ArrayListUnmanaged(BannedRangeRow) = .empty,
     next_banned_range_id: u64 = 1,
     ipfilter_config: ?IpFilterConfigRow = null,
     queue_positions: std.AutoHashMapUnmanaged([40]u8, u32) = .{},
@@ -832,7 +832,7 @@ pub const SimResumeBackend = struct {
             .start_addr = owned_start,
             .end_addr = owned_end,
             .source = source,
-            .created_at = std.time.timestamp(),
+            .created_at = @import("time_compat").timestamp(),
         });
     }
 

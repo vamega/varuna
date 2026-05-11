@@ -48,7 +48,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 const ifc = @import("../io/io_interface.zig");
@@ -191,7 +191,7 @@ pub const MoveJob = struct {
     used_rename: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     // ── Error storage (lazy; only populated on failure) ───
-    error_mutex: std.Thread.Mutex = .{},
+    error_mutex: @import("sync_compat").Mutex = .{},
     error_message: ?[]u8 = null,
 
     runner: Runner = .none,
@@ -271,8 +271,8 @@ pub const MoveJob = struct {
         }
 
         for (files, 0..) |file, index| {
-            if (std.fs.path.isAbsolute(file.relative_path)) return error.InvalidMovePath;
-            var parts = std.mem.splitScalar(u8, file.relative_path, std.fs.path.sep);
+            if (@import("fs_compat").path.isAbsolute(file.relative_path)) return error.InvalidMovePath;
+            var parts = std.mem.splitScalar(u8, file.relative_path, @import("fs_compat").path.sep);
             while (parts.next()) |part| {
                 if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
                     return error.InvalidMovePath;
@@ -426,13 +426,13 @@ pub const MoveJob = struct {
             self.dst_path_z = null;
         }
 
-        const src_parent = std.fs.path.dirname(self.src_path_z.?[0..self.src_path_z.?.len]) orelse self.src_root;
+        const src_parent = @import("fs_compat").path.dirname(self.src_path_z.?[0..self.src_path_z.?.len]) orelse self.src_root;
         self.src_parent_z = try self.allocator.dupeZ(u8, src_parent);
         errdefer {
             if (self.src_parent_z) |path| self.allocator.free(path);
             self.src_parent_z = null;
         }
-        const dst_parent = std.fs.path.dirname(self.dst_path_z.?[0..self.dst_path_z.?.len]) orelse self.dst_root;
+        const dst_parent = @import("fs_compat").path.dirname(self.dst_path_z.?[0..self.dst_path_z.?.len]) orelse self.dst_root;
         self.dst_parent_z = try self.allocator.dupeZ(u8, dst_parent);
         errdefer {
             if (self.dst_parent_z) |path| self.allocator.free(path);
@@ -759,7 +759,7 @@ pub const MoveJob = struct {
             .dir_fd = at_fdcwd,
             .path = self.src_path_z.?,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
-            .mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID,
+            .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true },
             .buf = &self.src_file_stat,
         }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
@@ -945,7 +945,7 @@ pub const MoveJob = struct {
             .dir_fd = at_fdcwd,
             .path = entry.src_path_z.?,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
-            .mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID,
+            .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true },
             .buf = &entry.stat,
         }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
@@ -1237,13 +1237,13 @@ pub const MoveJob = struct {
 // ── Helpers ───────────────────────────────────────────────
 
 fn joinPathZ(allocator: std.mem.Allocator, root: []const u8, relative_path: []const u8) ![:0]u8 {
-    const joined = try std.fs.path.join(allocator, &.{ root, relative_path });
+    const joined = try @import("fs_compat").path.join(allocator, &.{ root, relative_path });
     defer allocator.free(joined);
     return try allocator.dupeZ(u8, joined);
 }
 
 fn buildDirectoryPrefixes(allocator: std.mem.Allocator, directory_path: []const u8) ![][:0]u8 {
-    var paths = std.ArrayListUnmanaged([:0]u8){};
+    var paths = std.ArrayListUnmanaged([:0]u8).empty;
     errdefer {
         for (paths.items) |path| allocator.free(path);
         paths.deinit(allocator);
@@ -1251,9 +1251,9 @@ fn buildDirectoryPrefixes(allocator: std.mem.Allocator, directory_path: []const 
 
     if (directory_path.len == 0) return &.{};
 
-    var cursor: usize = if (directory_path[0] == std.fs.path.sep) 1 else 0;
+    var cursor: usize = if (directory_path[0] == @import("fs_compat").path.sep) 1 else 0;
     while (cursor < directory_path.len) : (cursor += 1) {
-        if (directory_path[cursor] == std.fs.path.sep) {
+        if (directory_path[cursor] == @import("fs_compat").path.sep) {
             if (cursor > 0) {
                 try paths.append(allocator, try allocator.dupeZ(u8, directory_path[0..cursor]));
             }
@@ -1264,16 +1264,16 @@ fn buildDirectoryPrefixes(allocator: std.mem.Allocator, directory_path: []const 
 }
 
 fn buildDirMetadataEntries(allocator: std.mem.Allocator, files: []const MoveJob.OwnedFile) ![]MoveJob.DirMetadataEntry {
-    var entries = std.ArrayListUnmanaged(MoveJob.DirMetadataEntry){};
+    var entries = std.ArrayListUnmanaged(MoveJob.DirMetadataEntry).empty;
     errdefer freeDirMetadataSlice(allocator, entries.items);
 
     for (files) |file| {
-        const parent = std.fs.path.dirname(file.relative_path) orelse continue;
+        const parent = @import("fs_compat").path.dirname(file.relative_path) orelse continue;
         if (parent.len == 0) continue;
 
         var cursor: usize = 0;
         while (cursor < parent.len) : (cursor += 1) {
-            if (parent[cursor] == std.fs.path.sep) {
+            if (parent[cursor] == @import("fs_compat").path.sep) {
                 if (cursor > 0) try appendDirMetadataEntry(allocator, &entries, parent[0..cursor]);
             }
         }
@@ -1306,7 +1306,7 @@ fn pathDepth(path: []const u8) usize {
     if (path.len == 0) return 0;
     var depth: usize = 1;
     for (path) |ch| {
-        if (ch == std.fs.path.sep) depth += 1;
+        if (ch == @import("fs_compat").path.sep) depth += 1;
     }
     return depth;
 }
@@ -1337,7 +1337,7 @@ fn expectEventLoopEventuallyState(job: *MoveJob, io: *RealIO, want: State, timeo
         if (job.io_pending) {
             try io.tick(1);
         } else {
-            std.Thread.sleep(5 * std.time.ns_per_ms);
+            @import("thread_compat").sleep(5 * std.time.ns_per_ms);
         }
     }
     return error.TimedOutWaitingForJobState;
@@ -1476,7 +1476,7 @@ fn simStatPath(io: *SimIO, path: [:0]const u8) !linux.Statx {
         .dir_fd = MoveJob.at_fdcwd,
         .path = path,
         .flags = linux.AT.SYMLINK_NOFOLLOW,
-        .mask = linux.STATX_BASIC_STATS,
+        .mask = linux.STATX.BASIC_STATS,
         .buf = &stat_buf,
     }, &c, &ctx, simCallback);
     try io.tick(0);
@@ -1625,7 +1625,7 @@ test "MoveJob: EXDEV fallback submits semantic copy session and chunk op" {
 }
 
 test "MoveJob: requestCancel before event-loop start has no effect on a fresh job" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.makeDir("src");
 
@@ -1647,7 +1647,7 @@ test "MoveJob: event-loop manifest move relocates one file without sibling damag
     var io = RealIO.init(.{ .entries = 32 }) catch return error.SkipZigTest;
     defer io.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     try tmp.dir.makePath("src/torrent/sub");

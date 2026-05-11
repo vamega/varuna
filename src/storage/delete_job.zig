@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const ifc = @import("../io/io_interface.zig");
 
@@ -100,7 +100,7 @@ pub const DeleteJob = struct {
     state_atomic: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.created)),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    error_mutex: std.Thread.Mutex = .{},
+    error_mutex: @import("sync_compat").Mutex = .{},
     error_message: ?[]u8 = null,
 
     runner: Runner = .none,
@@ -122,7 +122,7 @@ pub const DeleteJob = struct {
         root: []const u8,
         files: []const File,
     ) !*DeleteJob {
-        if (!std.fs.path.isAbsolute(root)) return error.RootPathNotAbsolute;
+        if (!@import("fs_compat").path.isAbsolute(root)) return error.RootPathNotAbsolute;
 
         const self = try allocator.create(DeleteJob);
         errdefer allocator.destroy(self);
@@ -543,8 +543,8 @@ pub const DeleteJob = struct {
 };
 
 fn validateRelativePath(relative_path: []const u8) !void {
-    if (relative_path.len == 0 or std.fs.path.isAbsolute(relative_path)) return error.InvalidDeletePath;
-    var parts = std.mem.splitScalar(u8, relative_path, std.fs.path.sep);
+    if (relative_path.len == 0 or @import("fs_compat").path.isAbsolute(relative_path)) return error.InvalidDeletePath;
+    var parts = std.mem.splitScalar(u8, relative_path, @import("fs_compat").path.sep);
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
             return error.InvalidDeletePath;
@@ -553,7 +553,7 @@ fn validateRelativePath(relative_path: []const u8) !void {
 }
 
 fn firstComponentIfDirectoryPath(relative_path: []const u8) ?[]const u8 {
-    const idx = std.mem.indexOfScalar(u8, relative_path, std.fs.path.sep) orelse return null;
+    const idx = std.mem.indexOfScalar(u8, relative_path, @import("fs_compat").path.sep) orelse return null;
     if (idx == 0) return null;
     return relative_path[0..idx];
 }
@@ -575,7 +575,7 @@ fn freeOwnedPathList(allocator: std.mem.Allocator, paths: *std.ArrayList(OwnedPa
 }
 
 fn joinPathZ(allocator: std.mem.Allocator, root: []const u8, relative_path: []const u8) ![:0]u8 {
-    const joined = try std.fs.path.join(allocator, &.{ root, relative_path });
+    const joined = try @import("fs_compat").path.join(allocator, &.{ root, relative_path });
     defer allocator.free(joined);
     return allocator.dupeZ(u8, joined);
 }
@@ -704,7 +704,7 @@ fn simExpectExists(io: *SimIO, path: [:0]const u8) !void {
         .dir_fd = DeleteJob.at_fdcwd,
         .path = path,
         .flags = linux.AT.SYMLINK_NOFOLLOW,
-        .mask = linux.STATX_BASIC_STATS,
+        .mask = linux.STATX.BASIC_STATS,
         .buf = &stat_buf,
     }, &c, &ctx, simCallback);
     try io.tick(0);
@@ -723,7 +723,7 @@ fn simExpectMissing(io: *SimIO, path: [:0]const u8) !void {
         .dir_fd = DeleteJob.at_fdcwd,
         .path = path,
         .flags = linux.AT.SYMLINK_NOFOLLOW,
-        .mask = linux.STATX_BASIC_STATS,
+        .mask = linux.STATX.BASIC_STATS,
         .buf = &stat_buf,
     }, &c, &ctx, simCallback);
     try io.tick(0);

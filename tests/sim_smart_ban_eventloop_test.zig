@@ -38,7 +38,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 
 const varuna = @import("varuna");
@@ -70,8 +70,8 @@ const max_ticks: u32 = 4096;
 const honest_bitfield: [1]u8 = .{0b0111_0000};
 const corrupt_bitfield: [1]u8 = .{0b1000_0000};
 
-fn syntheticAddr(idx: u8) std.net.Address {
-    return std.net.Address.initIp4(.{ 10, 0, 0, idx + 1 }, 0);
+fn syntheticAddr(idx: u8) @import("net_compat").Address {
+    return @import("net_compat").Address.initIp4(.{ 10, 0, 0, idx + 1 }, 0);
 }
 
 /// Build minimal bencoded metainfo for a 4-piece × 32-byte torrent with
@@ -83,14 +83,14 @@ fn buildTorrentBytes(allocator: std.mem.Allocator, piece_hashes: *const [piece_c
 
     try buf.appendSlice(allocator, "d8:announce14:http://tracker4:infod");
     try buf.appendSlice(allocator, "6:lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_count * piece_size});
+    try buf.print(allocator, "{d}", .{piece_count * piece_size});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "4:name17:smart_ban_sim.bin");
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_size});
+    try buf.print(allocator, "{d}", .{piece_size});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "6:pieces");
-    try buf.writer(allocator).print("{d}", .{piece_count * 20});
+    try buf.print(allocator, "{d}", .{piece_count * 20});
     try buf.append(allocator, ':');
     for (piece_hashes) |*h| try buf.appendSlice(allocator, h);
     try buf.appendSlice(allocator, "ee");
@@ -138,10 +138,10 @@ fn runOneSeedAgainstEventLoop(seed: u64, opts: BuggifyOpts) !SeedOutcome {
     // ── 2. Build the torrent metainfo and load it as a Session ──
     const torrent_bytes = try buildTorrentBytes(arena.allocator(), &piece_hashes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const data_root = try std.fs.path.join(arena.allocator(), &.{
+    const data_root = try @import("fs_compat").path.join(arena.allocator(), &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
 

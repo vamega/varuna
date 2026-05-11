@@ -54,7 +54,7 @@ pub const BuggifyConfig = struct {
     /// Optional log sink: when set, each injection writes a line of the
     /// form `"fault injected: <op>\n"` so failing seeds are diagnosable.
     /// Pass `null` (default) for silent injection.
-    log: ?std.fs.File = null,
+    log: ?@import("fs_compat").File = null,
 };
 
 pub const Config = struct {

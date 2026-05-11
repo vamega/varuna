@@ -59,7 +59,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const varuna = @import("varuna");
 const Bitfield = varuna.bitfield.Bitfield;
@@ -103,14 +103,14 @@ fn buildMultiPieceTorrent(
 
     try buf.appendSlice(allocator, "d8:announce14:http://tracker4:infod");
     try buf.appendSlice(allocator, "6:lengthi");
-    try buf.writer(allocator).print("{d}", .{sim_total_bytes});
+    try buf.print(allocator, "{d}", .{sim_total_bytes});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "4:name15:sim_recheck.bin");
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{sim_piece_size});
+    try buf.print(allocator, "{d}", .{sim_piece_size});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "6:pieces");
-    try buf.writer(allocator).print("{d}", .{sim_piece_count * 20});
+    try buf.print(allocator, "{d}", .{sim_piece_count * 20});
     try buf.append(allocator, ':');
     for (piece_hashes) |*h| try buf.appendSlice(allocator, h);
     try buf.appendSlice(allocator, "ee");
@@ -174,7 +174,7 @@ fn runOneSeed(seed: u64, opts: RunOpts) !SeedOutcome {
     // ── 2. Load Session + EventLoopOf(SimIO) ─────────────────
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 

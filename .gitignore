@@ -1,5 +1,6 @@
 # reference-codebases/ tracked via git submodules
 /.zig-cache/
+/zig-pkg/
 /zig-out/
 /node_modules/
 /perf/output/*

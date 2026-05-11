@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 
 var shutdown_requested = std.atomic.Value(bool).init(false);
@@ -35,8 +35,8 @@ pub fn installHandlers() void {
 /// signalfd_siginfo to consume the signal.
 pub fn createSignalFd() !posix.fd_t {
     var mask = linux.sigemptyset();
-    linux.sigaddset(&mask, @intCast(posix.SIG.INT));
-    linux.sigaddset(&mask, @intCast(posix.SIG.TERM));
+    linux.sigaddset(&mask, posix.SIG.INT);
+    linux.sigaddset(&mask, posix.SIG.TERM);
 
     // Block SIGINT/SIGTERM on this thread so they go to the signalfd
     const rc = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
@@ -48,7 +48,7 @@ pub fn createSignalFd() !posix.fd_t {
     return @intCast(fd_rc);
 }
 
-fn handleSignal(sig: i32) callconv(.c) void {
+fn handleSignal(sig: posix.SIG) callconv(.c) void {
     _ = sig;
     shutdown_requested.store(true, .release);
 }

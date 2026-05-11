@@ -1,18 +1,20 @@
 const std = @import("std");
+const process_compat = @import("process_compat");
 const CountingAllocator = @import("counting_allocator.zig").CountingAllocator;
 const workloads = @import("workloads.zig");
 
 var stdout_buffer: [4096]u8 = undefined;
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init.Minimal) !void {
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer {
         const status = gpa.deinit();
         if (status != .ok) std.debug.panic("leaked memory in varuna-perf", .{});
     }
 
-    const args = try std.process.argsAlloc(gpa.allocator());
-    defer std.process.argsFree(gpa.allocator(), args);
+    var args_arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    defer args_arena.deinit();
+    const args = try process_compat.argsAlloc(args_arena.allocator(), init);
 
     var config = workloads.Config{};
     var scenario: ?workloads.Scenario = null;
@@ -64,7 +66,7 @@ pub fn main() !void {
 }
 
 fn printScenarioList() !void {
-    var writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
     try stdout.print("scenarios:\n", .{});
     inline for (std.meta.fields(workloads.Scenario)) |field| {
@@ -74,7 +76,7 @@ fn printScenarioList() !void {
 }
 
 fn printResult(result: workloads.Result) !void {
-    var writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
     try stdout.print(
         "scenario={s} iterations={} elapsed_ns={} checksum={} alloc_calls={} resize_calls={} remap_calls={} free_calls={} failed_allocs={} failed_resizes={} failed_remaps={} bytes_allocated={} bytes_freed={} live_bytes={} peak_live_bytes={}\n",

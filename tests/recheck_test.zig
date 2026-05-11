@@ -13,7 +13,7 @@ const SimIO = sim_io_mod.SimIO;
 const recheck_mod = varuna.io.recheck;
 const Hasher = varuna.io.hasher.Hasher;
 const verify_mod = varuna.storage.verify;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 const piece_data_len = 1024;
 
@@ -24,12 +24,12 @@ fn buildTorrentBytes(allocator: std.mem.Allocator, piece_hash: [20]u8, name: []c
 
     try buf.appendSlice(allocator, "d8:announce14:http://tracker4:infod");
     try buf.appendSlice(allocator, "6:lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_data_len});
+    try buf.print(allocator, "{d}", .{piece_data_len});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "4:name");
-    try buf.writer(allocator).print("{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_data_len});
+    try buf.print(allocator, "{d}", .{piece_data_len});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "6:pieces20:");
     try buf.appendSlice(allocator, &piece_hash);
@@ -66,9 +66,9 @@ test "startRecheck allows multiple concurrent rechecks" {
     defer allocator.free(torrent_bytes_b);
 
     // Create temp dirs and files for both torrents
-    var tmp_a = std.testing.tmpDir(.{});
+    var tmp_a = @import("fs_compat").tmpDir(.{});
     defer tmp_a.cleanup();
-    var tmp_b = std.testing.tmpDir(.{});
+    var tmp_b = @import("fs_compat").tmpDir(.{});
     defer tmp_b.cleanup();
 
     // Write piece data files
@@ -167,7 +167,7 @@ test "fast resume with complete pieces skips recheck entirely" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "r.bi");
     defer allocator.free(torrent_bytes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("r.bi", .{});
@@ -229,7 +229,7 @@ test "explicit recheck after fast resume works" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "e.bi");
     defer allocator.free(torrent_bytes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("e.bi", .{});
@@ -286,7 +286,7 @@ test "AsyncRecheckOf(SimIO): cancel drains delayed read before freeing recheck" 
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "cancel.bin");
     defer allocator.free(torrent_bytes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const save_path = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(save_path);
@@ -346,7 +346,7 @@ test "daemon restart with resume data skips recheck (fast resume)" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "fr.b");
     defer allocator.free(torrent_bytes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("fr.b", .{});
@@ -444,7 +444,7 @@ test "live force-recheck rebuilds PieceTracker bitfield in place" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash, "lv.b");
     defer allocator.free(torrent_bytes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     {
         const f = try tmp.dir.createFile("lv.b", .{});
@@ -554,14 +554,14 @@ fn buildMultiPieceTorrent(
 
     try buf.appendSlice(allocator, "d8:announce14:http://tracker4:infod");
     try buf.appendSlice(allocator, "6:lengthi");
-    try buf.writer(allocator).print("{d}", .{sim_total_bytes});
+    try buf.print(allocator, "{d}", .{sim_total_bytes});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "4:name15:sim_recheck.bin");
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{sim_piece_size});
+    try buf.print(allocator, "{d}", .{sim_piece_size});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "6:pieces");
-    try buf.writer(allocator).print("{d}", .{sim_piece_count * 20});
+    try buf.print(allocator, "{d}", .{sim_piece_count * 20});
     try buf.append(allocator, ':');
     for (piece_hashes) |*h| try buf.appendSlice(allocator, h);
     try buf.appendSlice(allocator, "ee");
@@ -580,15 +580,15 @@ fn buildSingleFileV2Torrent(
     defer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, "d4:infod9:file treed");
-    try buf.writer(allocator).print("{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "d0:d6:lengthi");
-    try buf.writer(allocator).print("{d}", .{total_len});
+    try buf.print(allocator, "{d}", .{total_len});
     try buf.appendSlice(allocator, "e11:pieces root32:");
     try buf.appendSlice(allocator, &pieces_root);
     try buf.appendSlice(allocator, "eee4:name");
-    try buf.writer(allocator).print("{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_len});
+    try buf.print(allocator, "{d}", .{piece_len});
     try buf.appendSlice(allocator, "eee");
 
     return buf.toOwnedSlice(allocator);
@@ -601,9 +601,9 @@ fn appendV2FileTreeFile(
     length: u64,
     pieces_root: [32]u8,
 ) !void {
-    try buf.writer(allocator).print("{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "d0:d6:lengthi");
-    try buf.writer(allocator).print("{d}", .{length});
+    try buf.print(allocator, "{d}", .{length});
     try buf.appendSlice(allocator, "e11:pieces root32:");
     try buf.appendSlice(allocator, &pieces_root);
     try buf.appendSlice(allocator, "ee");
@@ -625,7 +625,7 @@ fn buildTwoFileV2Torrent(
     try appendV2FileTreeFile(allocator, &buf, first_name, file_len, first_root);
     try appendV2FileTreeFile(allocator, &buf, second_name, file_len, second_root);
     try buf.appendSlice(allocator, "e4:name6:v2root12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_len});
+    try buf.print(allocator, "{d}", .{piece_len});
     try buf.appendSlice(allocator, "eee");
 
     return buf.toOwnedSlice(allocator);
@@ -651,7 +651,7 @@ fn runSingleFileV2SimRecheck(
     known_complete: ?*const Bitfield,
     seed: u64,
 ) !V2RecheckResult {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(data_root);
@@ -700,7 +700,7 @@ fn runTwoFileV2SimRecheck(
     second_file_bytes: []const u8,
     seed: u64,
 ) !V2MultiFileRecheckResult {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(data_root);
@@ -768,7 +768,7 @@ test "AsyncRecheckOf(SimIO): all pieces verify against registered file content" 
     // ── 2. Load the torrent as a Session ─────────────────────
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 
@@ -901,7 +901,7 @@ test "AsyncRecheckOf(SimIO): corrupt piece is reported incomplete" {
 
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 
@@ -998,7 +998,7 @@ test "AsyncRecheckOf(SimIO): all-known-complete fast path skips disk reads" {
 
     const torrent_bytes = try buildMultiPieceTorrent(arena.allocator(), &piece_hashes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(arena.allocator(), ".");
 
@@ -1173,7 +1173,7 @@ test "pure-v2 multi-piece plan exposes deferred Merkle marker without sentinel h
         v2_piece_len,
     );
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const data_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(data_root);

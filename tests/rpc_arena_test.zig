@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const rpc_server = varuna.rpc.server;
 const rpc_handlers = varuna.rpc.handlers;
@@ -226,7 +226,7 @@ fn pollFor(server: *rpc_server.ApiServer, ms: u32) void {
     var i: u32 = 0;
     while (i < ms / 5) : (i += 1) {
         _ = server.poll() catch break;
-        std.Thread.sleep(5 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(5 * std.time.ns_per_ms);
     }
 }
 
@@ -234,7 +234,7 @@ fn listenPort(server: *const rpc_server.ApiServer) !u16 {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(server.listen_fd, &addr, &addr_len);
-    return (std.net.Address{ .any = addr }).getPort();
+    return (@import("net_compat").Address{ .any = addr }).getPort();
 }
 
 test "ApiServer routes handler allocations through per-slot arena" {
@@ -252,7 +252,7 @@ test "ApiServer routes handler allocations through per-slot arena" {
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     var client_closed = false;
     defer if (!client_closed) posix.close(client_fd);
-    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     const req = "GET /api/v2/probe HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -326,7 +326,7 @@ test "ApiServer frees parent-owned response allocations while arena exists" {
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     var client_closed = false;
     defer if (!client_closed) posix.close(client_fd);
-    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     _ = try posix.write(client_fd, "GET /parent-owned HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -412,7 +412,7 @@ fn buildMetainfo(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
 
     try buf.appendSlice(allocator, "d4:infod");
     try buf.appendSlice(allocator, "6:lengthi1024e");
-    try buf.writer(allocator).print("4:name{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "4:name{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi1024e");
     try buf.appendSlice(allocator, "6:pieces20:abcdefghijklmnopqrst");
     try buf.appendSlice(allocator, "ee");
@@ -593,7 +593,7 @@ test "ApiServer surfaces 500 on arena cap exceeded — no leak" {
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     var client_closed = false;
     defer if (!client_closed) posix.close(client_fd);
-    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const connect_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", port);
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     _ = try posix.write(client_fd, "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n");

@@ -84,14 +84,14 @@ pub fn parse(allocator: std.mem.Allocator, content_type: []const u8, body: []con
 
             // Parse Content-Disposition
             if (asciiStartsWithIgnoreCase(line, "content-disposition:")) {
-                const value = std.mem.trimLeft(u8, line["content-disposition:".len..], " ");
+                const value = std.mem.trimStart(u8, line["content-disposition:".len..], " ");
                 name = extractHeaderParam(value, "name");
                 filename = extractHeaderParam(value, "filename");
             }
 
             // Parse Content-Type
             if (asciiStartsWithIgnoreCase(line, "content-type:")) {
-                part_content_type = std.mem.trimLeft(u8, line["content-type:".len..], " ");
+                part_content_type = std.mem.trimStart(u8, line["content-type:".len..], " ");
             }
         }
 
@@ -350,7 +350,10 @@ test "extractHeaderParam handles various formats" {
 
 test "fuzz multipart parser" {
     try std.testing.fuzz({}, struct {
-        fn run(_: void, input: []const u8) anyerror!void {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const len = smith.slice(&buf);
+            const input = buf[0..len];
             // Split input: first half as content_type, second half as body.
             // This exercises both extractBoundary and parse with random data.
             const split = input.len / 2;

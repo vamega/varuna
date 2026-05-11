@@ -40,7 +40,7 @@ After meaningful work, add a short file under `progress-reports/` named like `20
 These reports are institutional memory. Keep them concise but specific.
 
 ## Build And Test
-Use Zig stable only: `0.15.2` or the latest stable release, never nightly.
+Use Zig stable only: `0.16.0` or the latest stable release, never nightly.
 
 Use `mise` for pinned tools in `mise.toml`:
 - run `mise trust` in new checkouts/worktrees before `mise exec`

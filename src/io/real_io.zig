@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -138,7 +138,7 @@ pub const RealIO = struct {
     ready_head: u8 = 0,
     ready_len: u8 = 0,
     pool: *BlockingOpPool,
-    pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .{},
+    pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .empty,
     pool_wakeup_ctx: *posix.fd_t,
     pool_wakeup_fd: posix.fd_t,
     pool_wakeup_armed: bool = false,
@@ -1081,7 +1081,7 @@ fn acceptResult(op: ifc.AcceptOp, cqe: linux.io_uring_cqe) anyerror!ifc.Accepted
         .addr = if (op.addr) |addr|
             addr.address()
         else
-            std.net.Address.initIp4(.{ 0, 0, 0, 0 }, 0),
+            @import("net_compat").Address.initIp4(.{ 0, 0, 0, 0 }, 0),
     };
 }
 
@@ -1211,7 +1211,7 @@ test "RealIO unsupported ring fallbacks complete from tick" {
     defer io.deinit();
     io.feature_support = .{};
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     {
@@ -1306,7 +1306,7 @@ test "RealIO unsupported ring fallbacks complete from tick" {
             .dir_fd = tmp.dir.fd,
             .path = "rename-new",
             .flags = linux.AT.SYMLINK_NOFOLLOW,
-            .mask = linux.STATX_BASIC_STATS,
+            .mask = linux.STATX.BASIC_STATS,
             .buf = &stat_buf,
         }, &c, &ctx, testCallback);
         try expectNoInlineThenTick(&io, &ctx);
@@ -1346,7 +1346,7 @@ test "RealIO unsupported ring fallbacks complete from tick" {
     {
         const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
         defer posix.close(fd);
-        const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
 
         var bind_c = Completion{};
         var bind_ctx = TestCtx{};
@@ -1406,7 +1406,7 @@ test "RealIO recv on socketpair delivers bytes" {
     // Create a connected AF_UNIX socketpair.
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.E.init(rc) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);
 
@@ -1439,7 +1439,7 @@ test "RealIO send + recv round-trip on socketpair" {
 
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.E.init(rc) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);
 
@@ -1494,7 +1494,7 @@ test "RealIO cancel aborts an in-flight recv" {
 
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.E.init(rc) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);
 
@@ -1552,7 +1552,7 @@ test "RealIO fsync on tempfile succeeds" {
     defer io.deinit();
 
     // Create a temp file we can fsync.
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     const file = try tmp.dir.createFile("fsync_test", .{ .truncate = true });
@@ -1581,7 +1581,7 @@ test "RealIO truncate extends a tempfile via the runtime-detected path" {
     var io = try skipIfUnavailable();
     defer io.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     const file = try tmp.dir.createFile("truncate_test", .{ .truncate = true });
@@ -1611,7 +1611,7 @@ test "RealIO truncate via async path (kernel ≥6.9 only)" {
 
     if (!io.feature_support.supports_ftruncate) return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     const file = try tmp.dir.createFile("truncate_async_test", .{ .truncate = true });
@@ -1641,7 +1641,7 @@ test "RealIO truncate shrinks file via async path" {
     defer io.deinit();
     if (!io.feature_support.supports_ftruncate) return error.SkipZigTest;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
     const file = try tmp.dir.createFile("truncate_shrink", .{ .truncate = true });
@@ -1674,7 +1674,7 @@ test "RealIO bind on a fresh socket via the runtime-detected path" {
 
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(fd);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
 
     var c = Completion{};
     var ctx = TestCtx{};
@@ -1696,13 +1696,13 @@ test "RealIO bind delivers EADDRINUSE for double-bind via async path" {
     // bind a second socket to it via the async ring path.
     const taker = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(taker);
-    const ephemeral = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const ephemeral = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
     try posix.bind(taker, &ephemeral.any, ephemeral.getOsSockLen());
 
     var taken_addr: posix.sockaddr = undefined;
     var taken_len: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(taker, &taken_addr, &taken_len);
-    const concrete = std.net.Address{ .any = taken_addr };
+    const concrete = @import("net_compat").Address{ .any = taken_addr };
 
     const second = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(second);
@@ -1725,7 +1725,7 @@ test "RealIO listen on a bound socket via the runtime-detected path" {
 
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(fd);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
     try posix.bind(fd, &addr.any, addr.getOsSockLen());
 
     var c = Completion{};
@@ -1744,13 +1744,13 @@ test "RealIO connected UDP sendmsg can omit destination address" {
 
     const server = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
     defer posix.close(server);
-    const bind_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const bind_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
     try posix.bind(server, &bind_addr.any, bind_addr.getOsSockLen());
 
     var server_sockaddr: posix.sockaddr = undefined;
     var server_socklen: posix.socklen_t = @sizeOf(posix.sockaddr);
     try posix.getsockname(server, &server_sockaddr, &server_socklen);
-    const server_addr = std.net.Address{ .any = server_sockaddr };
+    const server_addr = @import("net_compat").Address{ .any = server_sockaddr };
 
     const client = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, posix.IPPROTO.UDP);
     defer posix.close(client);
@@ -1827,7 +1827,7 @@ test "RealIO bind/listen ops round-trip through caller-owned wait" {
 
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(fd);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
 
     var bind_c = Completion{};
     var bind_ctx = TestCtx{};

@@ -81,10 +81,10 @@ fn buildMetainfo(allocator: std.mem.Allocator, name: []const u8, private_flag: u
 
     try buf.appendSlice(allocator, "d4:infod");
     try buf.appendSlice(allocator, "6:lengthi1024e");
-    try buf.writer(allocator).print("4:name{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "4:name{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi1024e");
     try buf.appendSlice(allocator, "6:pieces20:abcdefghijklmnopqrst");
-    try buf.writer(allocator).print("7:privatei{d}e", .{private_flag});
+    try buf.print(allocator, "7:privatei{d}e", .{private_flag});
     try buf.appendSlice(allocator, "ee");
 
     return buf.toOwnedSlice(allocator);

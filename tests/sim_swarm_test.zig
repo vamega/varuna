@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const EventLoop = varuna.io.event_loop.EventLoop;
 const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
@@ -28,11 +28,11 @@ fn buildTorrentBytes(allocator: std.mem.Allocator, piece_hash: [20]u8) ![]u8 {
 
     try buf.appendSlice(allocator, "d8:announce14:http://tracker4:infod");
     try buf.appendSlice(allocator, "6:lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_data_len});
+    try buf.print(allocator, "{d}", .{piece_data_len});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "4:name12:test_sim.bin");
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_data_len});
+    try buf.print(allocator, "{d}", .{piece_data_len});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "6:pieces20:");
     try buf.appendSlice(allocator, &piece_hash);
@@ -92,10 +92,10 @@ test "VirtualPeer seeder transfers a piece to EventLoop downloader" {
     const torrent_bytes = try buildTorrentBytes(allocator, piece_hash);
     defer allocator.free(torrent_bytes);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const data_root = try std.fs.path.join(allocator, &.{
+    const data_root = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
     defer allocator.free(data_root);

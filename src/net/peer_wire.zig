@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const extensions = @import("extensions.zig");
 
 pub fn sendAll(fd: posix.fd_t, buf: []const u8) !void {

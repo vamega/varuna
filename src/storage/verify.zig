@@ -603,15 +603,15 @@ fn buildV2PlanTestTorrent(
     defer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, "d4:infod9:file treed");
-    try buf.writer(allocator).print("{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "d0:d6:lengthi");
-    try buf.writer(allocator).print("{d}", .{total_len});
+    try buf.print(allocator, "{d}", .{total_len});
     try buf.appendSlice(allocator, "e11:pieces root32:");
     try buf.appendSlice(allocator, &pieces_root);
     try buf.appendSlice(allocator, "eee4:name");
-    try buf.writer(allocator).print("{d}:{s}", .{ name.len, name });
+    try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_len});
+    try buf.print(allocator, "{d}", .{piece_len});
     try buf.appendSlice(allocator, "eee");
 
     return buf.toOwnedSlice(allocator);
@@ -701,10 +701,10 @@ test "recheck existing on-disk pieces" {
     );
     defer std.testing.allocator.free(input);
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try std.fs.path.join(std.testing.allocator, &.{
+    const target_root = try @import("fs_compat").path.join(std.testing.allocator, &.{
         ".zig-cache",
         "tmp",
         &tmp.sub_path,

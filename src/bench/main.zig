@@ -4,7 +4,7 @@ const varuna = @import("varuna");
 var stdout_buffer: [4096]u8 = undefined;
 
 fn getStdout() *std.Io.Writer {
-    var writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
     return &writer.interface;
 }
 
@@ -30,7 +30,7 @@ fn printResult(
 }
 
 fn benchKernelParser(stdout: *std.Io.Writer) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try @import("time_compat").Timer.start();
     const iterations: usize = 100_000;
 
     var checksum: u64 = 0;
@@ -43,7 +43,7 @@ fn benchKernelParser(stdout: *std.Io.Writer) !void {
 }
 
 fn benchBencodeParse(stdout: *std.Io.Writer) !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -62,7 +62,7 @@ fn benchBencodeParse(stdout: *std.Io.Writer) !void {
     const input = input_buf.items;
     const iterations: usize = 10_000;
 
-    var timer = try std.time.Timer.start();
+    var timer = try @import("time_compat").Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         const value = try varuna.torrent.bencode.parse(allocator, input);
@@ -81,7 +81,7 @@ fn benchSha1Generic(
     buffer: []const u8,
     iterations: usize,
 ) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try @import("time_compat").Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         var digest: [20]u8 = undefined;
@@ -100,7 +100,7 @@ fn benchSha1DirectShaNi(
     iterations: usize,
 ) !void {
     const Sha1 = varuna.crypto.varuna_sha1;
-    var timer = try std.time.Timer.start();
+    var timer = try @import("time_compat").Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         // Use the direct SHA-NI round function — no detection, no switch
@@ -126,7 +126,7 @@ fn benchSha1Noop(
     iterations: usize,
 ) !void {
     // Measures memory bandwidth — read the buffer, return a fixed hash
-    var timer = try std.time.Timer.start();
+    var timer = try @import("time_compat").Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         // Touch every byte to measure read bandwidth
@@ -177,7 +177,7 @@ fn benchSha1(stdout: *std.Io.Writer) !void {
 }
 
 fn benchMetainfoParse(stdout: *std.Io.Writer) !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -189,7 +189,7 @@ fn benchMetainfoParse(stdout: *std.Io.Writer) !void {
 
     const iterations: usize = 1_000;
 
-    var timer = try std.time.Timer.start();
+    var timer = try @import("time_compat").Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |_| {
         const info = try varuna.torrent.metainfo.parse(allocator, input);
@@ -202,7 +202,7 @@ fn benchMetainfoParse(stdout: *std.Io.Writer) !void {
 }
 
 fn benchBitfieldOps(stdout: *std.Io.Writer) !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -212,7 +212,7 @@ fn benchBitfieldOps(stdout: *std.Io.Writer) !void {
 
     const iterations: usize = 1_000;
 
-    var timer = try std.time.Timer.start();
+    var timer = try @import("time_compat").Timer.start();
     var checksum: u64 = 0;
     for (0..iterations) |iter| {
         // Simulate scanning for a claimable piece (rarest-first inner loop)
@@ -232,7 +232,7 @@ fn benchBitfieldOps(stdout: *std.Io.Writer) !void {
 }
 
 pub fn main() !void {
-    var writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var writer = @import("fs_compat").File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
 
     try benchKernelParser(stdout);

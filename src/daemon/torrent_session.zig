@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const session_mod = @import("../torrent/session.zig");
 const storage = @import("../storage/root.zig");
 const tracker = @import("../tracker/root.zig");
@@ -203,7 +203,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         const AsyncMetadataFetch = EventLoop.AsyncMetadataFetch;
 
         allocator: std.mem.Allocator,
-        mutex: std.Thread.Mutex = .{},
+        mutex: @import("sync_compat").Mutex = .{},
         state: State = .stopped,
         torrent_bytes: []const u8,
         save_path: []const u8,
@@ -230,7 +230,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         tracker_executor: ?*TrackerExecutor = null,
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
         torrent_id_in_shared: ?TorrentId = null,
-        pending_peers: ?[]std.net.Address = null, // peers waiting for main thread to add
+        pending_peers: ?[]@import("net_compat").Address = null, // peers waiting for main thread to add
         pending_seed_setup: bool = false, // signals main thread to set up seed mode
         background_init_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // signals main thread that background init finished
         resume_pieces: ?Bitfield = null, // known-complete pieces from resume DB, consumed by async recheck
@@ -363,7 +363,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .name = owned_name,
                 .total_size = 0, // unknown until metadata fetched
                 .piece_count = 0, // unknown until metadata fetched
-                .added_on = std.time.timestamp(),
+                .added_on = @import("time_compat").timestamp(),
                 .peer_id = try peer_id_mod.generate(random, masquerade_as),
                 .tracker_key = tracker.announce.Request.generateKey(random),
                 .is_magnet = true,
@@ -399,7 +399,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .name = owned_name,
                 .total_size = meta.totalSize(),
                 .piece_count = try meta.pieceCount(),
-                .added_on = std.time.timestamp(),
+                .added_on = @import("time_compat").timestamp(),
                 .peer_id = try peer_id_mod.generate(random, masquerade_as),
                 .tracker_key = tracker.announce.Request.generateKey(random),
                 .is_private = meta.private,
@@ -511,7 +511,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const Action = enum { none, magnet_announce, metadata_fetch, recheck, skip_recheck };
             var action: Action = .none;
             var sel_ptr: ?*EventLoop = null;
-            var peers_snapshot: ?[]const std.net.Address = null;
+            var peers_snapshot: ?[]const @import("net_compat").Address = null;
 
             {
                 self.mutex.lock();
@@ -525,7 +525,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     if (self.pending_peers != null) {
                         // Peers already collected (from async announces) — start metadata fetch
                         action = .metadata_fetch;
-                        peers_snapshot = self.pending_peers orelse &[_]std.net.Address{};
+                        peers_snapshot = self.pending_peers orelse &[_]@import("net_compat").Address{};
                     } else {
                         // No peers yet — submit async tracker announces
                         action = .magnet_announce;
@@ -641,7 +641,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (bytes_complete == session.totalSize()) {
                 self.state = .seeding;
                 if (self.completion_on == 0) {
-                    self.completion_on = std.time.timestamp();
+                    self.completion_on = @import("time_compat").timestamp();
                 }
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: skip-recheck with
@@ -654,7 +654,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             if (self.pending_peers == null) {
-                self.pending_peers = self.allocator.alloc(std.net.Address, 0) catch null;
+                self.pending_peers = self.allocator.alloc(@import("net_compat").Address, 0) catch null;
             }
             return true;
         }
@@ -822,7 +822,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (recheck_bytes_complete == session.totalSize()) {
                 self.state = .seeding;
                 if (self.completion_on == 0) {
-                    self.completion_on = std.time.timestamp();
+                    self.completion_on = @import("time_compat").timestamp();
                 }
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: recheck just verified
@@ -842,7 +842,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Set pending_peers so main loop calls addPeersToEventLoop, which
             // registers the torrent context and schedules the initial announce.
             if (self.pending_peers == null) {
-                self.pending_peers = self.allocator.alloc(std.net.Address, 0) catch null;
+                self.pending_peers = self.allocator.alloc(@import("net_compat").Address, 0) catch null;
             }
         }
 
@@ -950,7 +950,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (recheck_bytes_complete == session.totalSize()) {
                 self.state = .seeding;
                 if (self.completion_on == 0) {
-                    self.completion_on = std.time.timestamp();
+                    self.completion_on = @import("time_compat").timestamp();
                 }
                 // Phase 2 of the piece-hash lifecycle: full verification means
                 // we don't need the SHA-1 table for the rest of the seed.
@@ -1254,7 +1254,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 @as(f64, @floatFromInt(total_uploaded)) / @as(f64, @floatFromInt(total_downloaded))
             else
                 0.0;
-            const now = std.time.timestamp();
+            const now = @import("time_compat").timestamp();
             const active_time: i64 = if (now > self.added_on) now - self.added_on else 0;
             const availability: f64 = if (self.piece_tracker) |*pt| pt.distributedCopies() else 0.0;
             const torrent_popularity = qbtPopularity(ratio, active_time);
@@ -1578,7 +1578,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Transition to seeding
             self.state = .seeding;
             if (self.completion_on == 0) {
-                self.completion_on = std.time.timestamp();
+                self.completion_on = @import("time_compat").timestamp();
             }
             self.persistNewCompletions();
             self.flushResume();
@@ -1617,7 +1617,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn recordAnnounceResponseInterval(self: *Self, tracker_interval: u32) void {
             if (tracker_interval == 0) return;
-            self.recordAnnounceSchedule(std.time.timestamp(), tracker_interval);
+            self.recordAnnounceSchedule(@import("time_compat").timestamp(), tracker_interval);
         }
 
         fn periodicAnnounceDue(self: *const Self, now: i64) bool {
@@ -1783,7 +1783,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.announcing.store(false, .release);
                 return error.NoTrackers;
             }
-            self.recordAnnounceSchedule(std.time.timestamp(), self.announce_interval.load(.acquire));
+            self.recordAnnounceSchedule(@import("time_compat").timestamp(), self.announce_interval.load(.acquire));
         }
 
         /// Try to submit an announce via the UDP tracker executor.
@@ -1837,7 +1837,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.recordAnnounceResponseInterval(ann_resp.interval);
 
             if (peers.len == 0) return;
-            const addrs = self.allocator.alloc(std.net.Address, peers.len) catch return;
+            const addrs = self.allocator.alloc(@import("net_compat").Address, peers.len) catch return;
             for (peers, 0..) |peer, i| {
                 addrs[i] = peer.address;
             }
@@ -1877,7 +1877,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             // Collect peer addresses for the event loop to pick up.
             if (resp.peers.len == 0) return;
-            const addrs = self.allocator.alloc(std.net.Address, resp.peers.len) catch return;
+            const addrs = self.allocator.alloc(@import("net_compat").Address, resp.peers.len) catch return;
             for (resp.peers, 0..) |peer, i| {
                 addrs[i] = peer.address;
             }
@@ -1903,7 +1903,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.state != .downloading and self.state != .seeding) return;
             if (self.disable_trackers and !self.is_private) return;
 
-            const now = std.time.timestamp();
+            const now = @import("time_compat").timestamp();
             if (!self.periodicAnnounceDue(now)) return;
 
             self.scheduleReannounce() catch {};
@@ -1916,7 +1916,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (self.state != .downloading and self.state != .seeding) return;
-            const now = std.time.timestamp();
+            const now = @import("time_compat").timestamp();
             const scrape_interval: i64 = 30 * 60; // 30 minutes
             if (now - self.last_scrape_time < scrape_interval) return;
 
@@ -2148,7 +2148,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
                 self.pending_peers = expanded;
             } else {
-                const addrs = self.allocator.alloc(std.net.Address, peers.len) catch return;
+                const addrs = self.allocator.alloc(@import("net_compat").Address, peers.len) catch return;
                 for (peers, 0..) |peer, i| {
                     addrs[i] = peer.address;
                 }
@@ -2676,7 +2676,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn waitForBackgroundNetworkJobs(self: *Self) void {
             while (self.announcing.load(.acquire) or self.scraping.load(.acquire)) {
-                std.Thread.sleep(1 * std.time.ns_per_ms);
+                @import("thread_compat").sleep(1 * std.time.ns_per_ms);
             }
         }
     };

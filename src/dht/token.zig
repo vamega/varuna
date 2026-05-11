@@ -26,7 +26,7 @@ pub const TokenManager = struct {
         return .{
             .secret = secret,
             .prev_secret = prev_secret,
-            .last_rotation = std.time.timestamp(),
+            .last_rotation = @import("time_compat").timestamp(),
         };
     }
 

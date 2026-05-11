@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const crypto = @import("../crypto/root.zig");
 const Sha1 = crypto.Sha1;
@@ -28,12 +28,12 @@ pub const RealHasher = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
 
     // Job queue: event loop pushes, worker threads pop
-    queue_mutex: std.Thread.Mutex = .{},
-    queue_cond: std.Thread.Condition = .{},
+    queue_mutex: @import("sync_compat").Mutex = .{},
+    queue_cond: @import("sync_compat").Condition = .{},
     pending_jobs: std.ArrayList(Job),
 
     // Result queue: worker threads push, event loop pops
-    result_mutex: std.Thread.Mutex = .{},
+    result_mutex: @import("sync_compat").Mutex = .{},
     completed_results: std.ArrayList(Result),
 
     // Merkle tree building: separate queues to avoid conflating with piece verify
@@ -1118,7 +1118,7 @@ test "hasher pool verifies pieces correctly" {
     var valid_count: u32 = 0;
     var invalid_count: u32 = 0;
     while (attempts < 100) : (attempts += 1) {
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(10 * std.time.ns_per_ms);
         const results = hasher.drainResultsInto(&swap_buf);
         for (results) |r| {
             if (r.valid) {
@@ -1161,7 +1161,7 @@ test "merkle job hashes file pieces from disk" {
     const piece0_data = &@as([piece_len]u8, @splat('A'));
     const piece1_data = &@as([piece_len]u8, @splat('B'));
 
-    var tmp_dir = std.testing.tmpDir(.{});
+    var tmp_dir = @import("fs_compat").tmpDir(.{});
     defer tmp_dir.cleanup();
 
     // Read access is required because the merkle worker reads back via
@@ -1211,7 +1211,7 @@ test "merkle job hashes file pieces from disk" {
     var attempts: u32 = 0;
     var got_result = false;
     while (attempts < 100) : (attempts += 1) {
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(10 * std.time.ns_per_ms);
         const results = hasher.drainMerkleResultsInto(&swap_buf);
         if (results.len > 0) {
             try std.testing.expectEqual(@as(usize, 1), results.len);
@@ -1284,7 +1284,7 @@ test "merkle job returns null hashes on bad fd" {
     var attempts: u32 = 0;
     var got_result = false;
     while (attempts < 100) : (attempts += 1) {
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(10 * std.time.ns_per_ms);
         const results = hasher.drainMerkleResultsInto(&swap_buf);
         if (results.len > 0) {
             try std.testing.expectEqual(@as(usize, 1), results.len);
@@ -1471,7 +1471,7 @@ test "SimHasher: merkle build hashes file pieces synchronously" {
     const piece0_data = &@as([piece_len]u8, @splat('A'));
     const piece1_data = &@as([piece_len]u8, @splat('B'));
 
-    var tmp_dir = std.testing.tmpDir(.{});
+    var tmp_dir = @import("fs_compat").tmpDir(.{});
     defer tmp_dir.cleanup();
 
     const file = tmp_dir.dir.createFile(
@@ -1547,7 +1547,7 @@ test "SimHasher: merkle pread fault knob fails the job" {
     const piece_len: u32 = 64;
     const piece0_data = &@as([piece_len]u8, @splat('A'));
 
-    var tmp_dir = std.testing.tmpDir(.{});
+    var tmp_dir = @import("fs_compat").tmpDir(.{});
     defer tmp_dir.cleanup();
     const file = tmp_dir.dir.createFile(
         "sim_merkle_fault_test",

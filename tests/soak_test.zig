@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const Bitfield = varuna.bitfield.Bitfield;
 const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
@@ -35,7 +35,7 @@ const ResourceSnapshot = struct {
 
 /// Count open file descriptors for the current process.
 fn countOpenFds() usize {
-    var dir = std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = @import("fs_compat").openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
 
     var count: usize = 0;
@@ -170,7 +170,7 @@ fn bitfieldStressTest(allocator: std.mem.Allocator) !void {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{
+    var gpa = std.heap.DebugAllocator(.{
         .enable_memory_limit = true,
     }){};
     defer {
@@ -183,7 +183,7 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     const start_fd_count = countOpenFds();
-    const start_time = std.time.milliTimestamp();
+    const start_time = @import("time_compat").milliTimestamp();
     const duration_ms: i64 = @intCast(soak_duration_secs * 1000);
 
     var snapshots = std.ArrayList(ResourceSnapshot).empty;
@@ -198,7 +198,7 @@ pub fn main() !void {
     var iteration: usize = 0;
     var max_latency_us: i64 = 0;
 
-    while (std.time.milliTimestamp() - start_time < duration_ms) {
+    while (@import("time_compat").milliTimestamp() - start_time < duration_ms) {
         const tick_start = std.time.microTimestamp();
 
         // Run soak iteration
@@ -220,7 +220,7 @@ pub fn main() !void {
         if (iteration % 100 == 0) {
             const fd_count = countOpenFds();
             try snapshots.append(allocator, .{
-                .timestamp_ms = std.time.milliTimestamp() - start_time,
+                .timestamp_ms = @import("time_compat").milliTimestamp() - start_time,
                 .allocator_bytes_used = gpa.total_requested_bytes,
                 .fd_count = fd_count,
                 .tick_latency_us = latency,
@@ -230,11 +230,11 @@ pub fn main() !void {
         iteration += 1;
 
         // Brief yield to keep this from being a pure CPU burn
-        std.Thread.sleep(tick_interval_ms * std.time.ns_per_ms);
+        @import("thread_compat").sleep(tick_interval_ms * std.time.ns_per_ms);
     }
 
     const end_fd_count = countOpenFds();
-    const elapsed_ms = std.time.milliTimestamp() - start_time;
+    const elapsed_ms = @import("time_compat").milliTimestamp() - start_time;
 
     // ── Report ──────────────────────────────────────────────
     std.debug.print("\n=== Soak Test Results ===\n", .{});

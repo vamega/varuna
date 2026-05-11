@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 /// Apply SO_BINDTODEVICE to a socket. Requires CAP_NET_RAW or root.
 /// Returns a descriptive error on EPERM (not root) or ENODEV (bad interface).

@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 
 /// Maximum number of pre-registered fixed buffers for READ_FIXED / WRITE_FIXED.
@@ -22,7 +22,7 @@ pub const FixedBufferPool = struct {
         const iovecs: []posix.iovec = @as([*]posix.iovec, @ptrCast(@alignCast(backing.ptr)))[0..count];
 
         for (iovecs) |*iov| {
-            const mem = try posix.mmap(null, buf_size, posix.PROT.READ | posix.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            const mem = try posix.mmap(null, buf_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
             iov.* = .{
                 .base = @ptrCast(mem),
                 .len = buf_size,
@@ -308,7 +308,7 @@ test "async link_timeout cancels slow operation" {
     // Create a connected socket pair
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.E.init(rc) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);
 

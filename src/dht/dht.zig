@@ -47,7 +47,7 @@ const save_interval_secs: i64 = 30 * 60;
 const PendingQuery = struct {
     transaction_id: u16,
     target_id: NodeId, // node we queried
-    target_addr: std.net.Address,
+    target_addr: @import("net_compat").Address,
     sent_at: i64,
     lookup_idx: ?usize = null, // index into active_lookups
     method: krpc.Method,
@@ -62,7 +62,7 @@ const SearchRegistration = struct {
 pub const OutboundPacket = struct {
     data: [1500]u8 = undefined,
     len: usize = 0,
-    remote: std.net.Address,
+    remote: @import("net_compat").Address,
 };
 
 /// Peer-store for `announce_peer` per BEP 5 §"Peers".
@@ -88,7 +88,7 @@ const PeerStore = struct {
     pub const max_peers_per_hash: usize = 100;
 
     const Entry = struct {
-        address: std.net.Address,
+        address: @import("net_compat").Address,
         expires_at: i64,
     };
 
@@ -118,7 +118,7 @@ const PeerStore = struct {
         self: *PeerStore,
         allocator: std.mem.Allocator,
         info_hash: [20]u8,
-        peer_addr: std.net.Address,
+        peer_addr: @import("net_compat").Address,
         now: i64,
     ) void {
         const gop = self.map.getOrPut(info_hash) catch return;
@@ -167,14 +167,14 @@ const PeerStore = struct {
         for (list.items) |e| {
             if (e.expires_at <= now) continue;
             switch (e.address.any.family) {
-                std.posix.AF.INET => {
+                @import("posix_compat").AF.INET => {
                     if (v4 >= v4_buf.len) continue;
                     const addr_bytes: [4]u8 = @bitCast(e.address.in.sa.addr);
                     @memcpy(v4_buf[v4][0..4], &addr_bytes);
                     std.mem.writeInt(u16, v4_buf[v4][4..6], e.address.getPort(), .big);
                     v4 += 1;
                 },
-                std.posix.AF.INET6 => {
+                @import("posix_compat").AF.INET6 => {
                     if (v6 >= v6_buf.len) continue;
                     @memcpy(v6_buf[v6][0..16], &e.address.in6.sa.addr);
                     std.mem.writeInt(u16, v6_buf[v6][16..18], e.address.getPort(), .big);
@@ -238,15 +238,15 @@ const PeerStore = struct {
     }
 };
 
-/// Compare two `std.net.Address` values for equality of the on-wire
+/// Compare two `@import("net_compat").Address` values for equality of the on-wire
 /// peer identity (family + IP + port). Mirrors `address.addressEql`'s
 /// shape but is restricted to v4/v6 and includes the port.
-fn addressesEqual(a: std.net.Address, b: std.net.Address) bool {
+fn addressesEqual(a: @import("net_compat").Address, b: @import("net_compat").Address) bool {
     if (a.any.family != b.any.family) return false;
     if (a.getPort() != b.getPort()) return false;
     return switch (a.any.family) {
-        std.posix.AF.INET => a.in.sa.addr == b.in.sa.addr,
-        std.posix.AF.INET6 => std.mem.eql(u8, &a.in6.sa.addr, &b.in6.sa.addr),
+        @import("posix_compat").AF.INET => a.in.sa.addr == b.in.sa.addr,
+        @import("posix_compat").AF.INET6 => std.mem.eql(u8, &a.in6.sa.addr, &b.in6.sa.addr),
         else => false,
     };
 }
@@ -292,7 +292,7 @@ pub const DhtEngine = struct {
 
     pub const PeerResult = struct {
         info_hash: [20]u8,
-        peers: []std.net.Address,
+        peers: []@import("net_compat").Address,
     };
 
     pub const Diagnostics = struct {
@@ -457,7 +457,7 @@ pub const DhtEngine = struct {
 
     /// Process an incoming UDP datagram that starts with 'd' (KRPC).
     /// Called from the event loop's UDP recv handler.
-    pub fn handleIncoming(self: *DhtEngine, data: []const u8, sender: std.net.Address) void {
+    pub fn handleIncoming(self: *DhtEngine, data: []const u8, sender: @import("net_compat").Address) void {
         if (!self.enabled) return;
         if (data.len < 2 or data[0] != 'd') return;
 
@@ -708,8 +708,8 @@ pub const DhtEngine = struct {
 
     // ── Query handling ──────────────────────────────────
 
-    fn handleQuery(self: *DhtEngine, q: krpc.Query, sender: std.net.Address) void {
-        const now = std.time.timestamp();
+    fn handleQuery(self: *DhtEngine, q: krpc.Query, sender: @import("net_compat").Address) void {
+        const now = @import("time_compat").timestamp();
 
         // Add the querying node to our routing table
         _ = self.table.addNode(.{
@@ -726,13 +726,13 @@ pub const DhtEngine = struct {
         }
     }
 
-    fn respondPing(self: *DhtEngine, txn_id: []const u8, sender: std.net.Address) void {
+    fn respondPing(self: *DhtEngine, txn_id: []const u8, sender: @import("net_compat").Address) void {
         var buf: [512]u8 = undefined;
         const len = krpc.encodePingResponse(&buf, txn_id, self.own_id) catch return;
         self.queueSend(buf[0..len], sender);
     }
 
-    fn respondFindNode(self: *DhtEngine, q: krpc.Query, sender: std.net.Address) void {
+    fn respondFindNode(self: *DhtEngine, q: krpc.Query, sender: @import("net_compat").Address) void {
         const target = q.target orelse return;
 
         var closest_buf: [routing_table.K]NodeInfo = undefined;
@@ -748,12 +748,12 @@ pub const DhtEngine = struct {
         var nodes6_len: usize = 0;
         for (0..count) |i| {
             switch (closest_buf[i].address.any.family) {
-                std.posix.AF.INET => {
+                @import("posix_compat").AF.INET => {
                     const compact = node_id.encodeCompactNode(closest_buf[i]);
                     @memcpy(nodes_buf[nodes_len..][0..26], &compact);
                     nodes_len += 26;
                 },
-                std.posix.AF.INET6 => {
+                @import("posix_compat").AF.INET6 => {
                     const compact = node_id.encodeCompactNode6(closest_buf[i]);
                     @memcpy(nodes6_buf[nodes6_len..][0..38], &compact);
                     nodes6_len += 38;
@@ -773,7 +773,7 @@ pub const DhtEngine = struct {
         self.queueSend(buf[0..len], sender);
     }
 
-    fn respondGetPeers(self: *DhtEngine, q: krpc.Query, sender: std.net.Address) void {
+    fn respondGetPeers(self: *DhtEngine, q: krpc.Query, sender: @import("net_compat").Address) void {
         const info_hash = q.target orelse return;
 
         // Generate token for this querier
@@ -787,7 +787,7 @@ pub const DhtEngine = struct {
         // appropriate `values` / `values6` fields, then always include
         // the closest known nodes so well-behaved clients can continue
         // iterating if they want more breadth.
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
         // Sweep expired peers lazily on each lookup so the announce table
         // does not accumulate entries past their BEP 5 TTL.
         self.peer_store.sweep(self.allocator, now);
@@ -810,12 +810,12 @@ pub const DhtEngine = struct {
         var nodes6_len: usize = 0;
         for (0..count) |i| {
             switch (closest_buf[i].address.any.family) {
-                std.posix.AF.INET => {
+                @import("posix_compat").AF.INET => {
                     const compact = node_id.encodeCompactNode(closest_buf[i]);
                     @memcpy(nodes_buf[nodes_len..][0..26], &compact);
                     nodes_len += 26;
                 },
-                std.posix.AF.INET6 => {
+                @import("posix_compat").AF.INET6 => {
                     const compact = node_id.encodeCompactNode6(closest_buf[i]);
                     @memcpy(nodes6_buf[nodes6_len..][0..38], &compact);
                     nodes6_len += 38;
@@ -838,7 +838,7 @@ pub const DhtEngine = struct {
         self.queueSend(buf[0..len], sender);
     }
 
-    fn respondAnnouncePeer(self: *DhtEngine, q: krpc.Query, sender: std.net.Address) void {
+    fn respondAnnouncePeer(self: *DhtEngine, q: krpc.Query, sender: @import("net_compat").Address) void {
         // Validate token
         const announce_token = q.token orelse {
             self.sendError(q.transaction_id, @intFromEnum(krpc.ErrorCode.protocol), "missing token", sender);
@@ -871,7 +871,7 @@ pub const DhtEngine = struct {
             peer_addr.setPort(announced_port);
         }
 
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
         self.peer_store.announce(self.allocator, info_hash, peer_addr, now);
 
         // BEP 5: a successful announce_peer is acknowledged by a `ping`-
@@ -883,7 +883,7 @@ pub const DhtEngine = struct {
         log.debug("accepted announce_peer from {f} for hash {x}", .{ peer_addr, info_hash[0..4].* });
     }
 
-    fn sendError(self: *DhtEngine, txn_id: []const u8, code: u32, message: []const u8, sender: std.net.Address) void {
+    fn sendError(self: *DhtEngine, txn_id: []const u8, code: u32, message: []const u8, sender: @import("net_compat").Address) void {
         var buf: [512]u8 = undefined;
         const len = krpc.encodeError(&buf, txn_id, code, message) catch return;
         self.queueSend(buf[0..len], sender);
@@ -891,8 +891,8 @@ pub const DhtEngine = struct {
 
     // ── Response handling ───────────────────────────────
 
-    fn handleResponse(self: *DhtEngine, r: krpc.Response, sender: std.net.Address) void {
-        const now = std.time.timestamp();
+    fn handleResponse(self: *DhtEngine, r: krpc.Response, sender: @import("net_compat").Address) void {
+        const now = @import("time_compat").timestamp();
 
         // Find and remove the pending query
         const pending = self.findAndRemovePending(r.transaction_id, sender) orelse {
@@ -956,7 +956,7 @@ pub const DhtEngine = struct {
 
                 // Parse compact peers from "values" (IPv4, 6 bytes each) and
                 // "values6" (IPv6, 18 bytes each, BEP 32).
-                var peer_addrs: [50]std.net.Address = undefined;
+                var peer_addrs: [50]@import("net_compat").Address = undefined;
                 var peer_count: usize = 0;
 
                 // IPv4 peers: 4-byte IP + 2-byte port. The element-length
@@ -985,7 +985,7 @@ pub const DhtEngine = struct {
         }
     }
 
-    fn handleError(self: *DhtEngine, e: krpc.Error, sender: std.net.Address) void {
+    fn handleError(self: *DhtEngine, e: krpc.Error, sender: @import("net_compat").Address) void {
         _ = self;
         log.debug("KRPC error from {f}: [{d}] {s}", .{ sender, e.code, e.message });
     }
@@ -1024,7 +1024,7 @@ pub const DhtEngine = struct {
                 .transaction_id = txn_id,
                 .target_id = info.id,
                 .target_addr = info.address,
-                .sent_at = std.time.timestamp(),
+                .sent_at = @import("time_compat").timestamp(),
                 .lookup_idx = lookup_idx,
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
@@ -1058,7 +1058,7 @@ pub const DhtEngine = struct {
                 .transaction_id = txn_id,
                 .target_id = info.id,
                 .target_addr = info.address,
-                .sent_at = std.time.timestamp(),
+                .sent_at = @import("time_compat").timestamp(),
                 .lookup_idx = lookup_idx,
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
@@ -1145,8 +1145,8 @@ pub const DhtEngine = struct {
 
     /// Add bootstrap nodes to the routing table. Called by the event loop
     /// after resolving bootstrap hostnames (blocking DNS on startup is OK).
-    pub fn addBootstrapNodes(self: *DhtEngine, addrs: []const std.net.Address) void {
-        const now = std.time.timestamp();
+    pub fn addBootstrapNodes(self: *DhtEngine, addrs: []const @import("net_compat").Address) void {
+        const now = @import("time_compat").timestamp();
         for (addrs) |addr| {
             // Send a ping to each bootstrap node
             const txn_id = self.allocTxnId();
@@ -1211,7 +1211,7 @@ pub const DhtEngine = struct {
 
     // ── Internal helpers ────────────────────────────────
 
-    fn queueSend(self: *DhtEngine, data: []const u8, remote: std.net.Address) void {
+    fn queueSend(self: *DhtEngine, data: []const u8, remote: @import("net_compat").Address) void {
         if (self.send_queue.items.len >= max_send_queue) {
             log.debug("DHT send queue full at {d} packets, dropping packet", .{max_send_queue});
             return;
@@ -1227,7 +1227,7 @@ pub const DhtEngine = struct {
     }
 
     /// Queue a discovered peer batch. Takes ownership of `peers` either way.
-    fn emitPeerResult(self: *DhtEngine, info_hash: [20]u8, peers: []std.net.Address) void {
+    fn emitPeerResult(self: *DhtEngine, info_hash: [20]u8, peers: []@import("net_compat").Address) void {
         if (self.peer_results.items.len >= max_peer_result_queue) {
             self.allocator.free(peers);
             log.debug("DHT peer result queue full at {d} batches, dropping result", .{max_peer_result_queue});
@@ -1243,9 +1243,9 @@ pub const DhtEngine = struct {
         };
     }
 
-    fn emitPeerResultCopy(self: *DhtEngine, info_hash: [20]u8, peers: []const std.net.Address) void {
+    fn emitPeerResultCopy(self: *DhtEngine, info_hash: [20]u8, peers: []const @import("net_compat").Address) void {
         if (peers.len == 0) return;
-        const peers_copy = self.allocator.alloc(std.net.Address, peers.len) catch return;
+        const peers_copy = self.allocator.alloc(@import("net_compat").Address, peers.len) catch return;
         @memcpy(peers_copy, peers);
         self.emitPeerResult(info_hash, peers_copy);
     }
@@ -1275,7 +1275,7 @@ pub const DhtEngine = struct {
         return false;
     }
 
-    fn findAndRemovePending(self: *DhtEngine, txn_id_bytes: []const u8, sender: std.net.Address) ?PendingQuery {
+    fn findAndRemovePending(self: *DhtEngine, txn_id_bytes: []const u8, sender: @import("net_compat").Address) ?PendingQuery {
         if (txn_id_bytes.len != 2) return null;
         const txn_id = std.mem.readInt(u16, txn_id_bytes[0..2], .big);
 
@@ -1304,15 +1304,15 @@ const AddressTokenBytes = struct {
 /// Return the stable on-wire address bytes used for announce tokens.
 /// IPv4 binds 4 bytes. IPv6 binds all 16 bytes so two peers sharing a
 /// /32 cannot replay each other's get_peers token.
-fn addressTokenBytes(addr: std.net.Address) AddressTokenBytes {
+fn addressTokenBytes(addr: @import("net_compat").Address) AddressTokenBytes {
     var result = AddressTokenBytes{};
     switch (addr.any.family) {
-        std.posix.AF.INET => {
+        @import("posix_compat").AF.INET => {
             const addr_bytes: [4]u8 = @bitCast(addr.in.sa.addr);
             @memcpy(result.bytes[0..4], &addr_bytes);
             result.len = 4;
         },
-        std.posix.AF.INET6 => {
+        @import("posix_compat").AF.INET6 => {
             @memcpy(result.bytes[0..16], &addr.in6.sa.addr);
             result.len = 16;
         },
@@ -1339,7 +1339,7 @@ const PeerWire = enum { v4, v6 };
 fn parseCompactPeers(
     raw: []const u8,
     wire: PeerWire,
-    peer_addrs: *[50]std.net.Address,
+    peer_addrs: *[50]@import("net_compat").Address,
     peer_count: *usize,
 ) void {
     if (raw.len == 0 or raw[0] != 'l') return;
@@ -1382,7 +1382,7 @@ fn parseCompactPeers(
             .v4 => if (dlen == 6) {
                 const ip = std.mem.readInt(u32, raw[vpos..][0..4], .big);
                 const port = std.mem.readInt(u16, raw[vpos + 4 ..][0..2], .big);
-                peer_addrs[peer_count.*] = std.net.Address.initIp4(
+                peer_addrs[peer_count.*] = @import("net_compat").Address.initIp4(
                     @bitCast(std.mem.nativeToBig(u32, ip)),
                     port,
                 );
@@ -1391,7 +1391,7 @@ fn parseCompactPeers(
             .v6 => if (dlen == 18) {
                 const ip6: [16]u8 = raw[vpos..][0..16].*;
                 const port = std.mem.readInt(u16, raw[vpos + 16 ..][0..2], .big);
-                peer_addrs[peer_count.*] = std.net.Address.initIp6(ip6, port, 0, 0);
+                peer_addrs[peer_count.*] = @import("net_compat").Address.initIp6(ip6, port, 0, 0);
                 peer_count.* += 1;
             },
         }
@@ -1428,7 +1428,7 @@ test "DhtEngine handles ping query" {
     @memset(&sender_id, 0x42);
     const len = try krpc.encodePingQuery(&query_buf, 0x1234, sender_id);
 
-    const sender_addr = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const sender_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
 
     engine.handleIncoming(query_buf[0..len], sender_addr);
 
@@ -1451,7 +1451,7 @@ test "DhtEngine handles find_node query" {
     for (0..5) |i| {
         _ = engine.table.addNode(.{
             .id = node_id.generateRandom(&rng),
-            .address = std.net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
         }, now);
     }
 
@@ -1461,7 +1461,7 @@ test "DhtEngine handles find_node query" {
     const target = node_id.generateRandom(&rng);
     const len = try krpc.encodeFindNodeQuery(&query_buf, 0x1234, sender_id, target);
 
-    const sender_addr = std.net.Address.initIp4(.{ 10, 0, 0, 99 }, 6881);
+    const sender_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 99 }, 6881);
 
     engine.handleIncoming(query_buf[0..len], sender_addr);
 
@@ -1481,7 +1481,7 @@ test "DhtEngine disabled ignores messages" {
     @memset(&sender_id, 0x42);
     const len = try krpc.encodePingQuery(&query_buf, 0x1234, sender_id);
 
-    engine.handleIncoming(query_buf[0..len], std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881));
+    engine.handleIncoming(query_buf[0..len], @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881));
 
     try std.testing.expectEqual(@as(usize, 0), engine.send_queue.items.len);
 }
@@ -1496,7 +1496,7 @@ test "DhtEngine tick rotates tokens" {
     const token_before = engine.tokens.generateToken(&ip);
 
     // Tick past rotation interval
-    const now = std.time.timestamp() + TokenManager.rotation_interval_secs + 1;
+    const now = @import("time_compat").timestamp() + TokenManager.rotation_interval_secs + 1;
     engine.tick(now);
 
     // Token should still validate (within rotation window)
@@ -1507,13 +1507,13 @@ test "DHT announce tokens bind all IPv6 address bytes" {
     var rng = Random.simRandom(0x3041);
     const mgr = TokenManager.init(&rng);
 
-    const addr1 = std.net.Address.initIp6(
+    const addr1 = @import("net_compat").Address.initIp6(
         .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
         6881,
         0,
         0,
     );
-    const addr2 = std.net.Address.initIp6(
+    const addr2 = @import("net_compat").Address.initIp6(
         .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
         6881,
         0,
@@ -1539,7 +1539,7 @@ test "DHT outbound packet queue is bounded and batch drained" {
 
     const payload = [_]u8{ 'd', '1', ':', 't', '0', ':' };
     for (0..max_send_queue + 8) |i| {
-        const remote = std.net.Address.initIp4(.{ 10, 0, 0, @intCast(i % 250 + 1) }, 6881);
+        const remote = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i % 250 + 1) }, 6881);
         engine.queueSend(&payload, remote);
     }
 
@@ -1557,14 +1557,14 @@ test "DHT lookup does not queue untracked packet when pending table is full" {
     var engine = DhtEngine.init(allocator, &rng, node_id.generateRandom(&rng));
     defer engine.deinit();
 
-    const now = std.time.timestamp();
+    const now = @import("time_compat").timestamp();
     for (&engine.pending, 0..) |*slot, i| {
         var id: NodeId = @as([20]u8, @splat(0));
         id[19] = @intCast(i % 251);
         slot.* = .{
             .transaction_id = @intCast(i + 1),
             .target_id = id,
-            .target_addr = std.net.Address.initIp4(.{ 10, 0, 0, @intCast(i % 250 + 1) }, 6881),
+            .target_addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i % 250 + 1) }, 6881),
             .sent_at = now,
             .lookup_idx = 0,
             .method = .get_peers,
@@ -1573,7 +1573,7 @@ test "DHT lookup does not queue untracked packet when pending table is full" {
 
     const info = NodeInfo{
         .id = node_id.generateRandom(&rng),
-        .address = std.net.Address.initIp4(.{ 192, 0, 2, 1 }, 6881),
+        .address = @import("net_compat").Address.initIp4(.{ 192, 0, 2, 1 }, 6881),
     };
     const lk = try allocator.create(Lookup);
     lk.* = Lookup.init(node_id.generateRandom(&rng), .get_peers);
@@ -1595,7 +1595,7 @@ test "DHT lookup keeps successfully queued query outstanding" {
 
     const info = NodeInfo{
         .id = node_id.generateRandom(&rng),
-        .address = std.net.Address.initIp4(.{ 192, 0, 2, 2 }, 6881),
+        .address = @import("net_compat").Address.initIp4(.{ 192, 0, 2, 2 }, 6881),
     };
     const lk = try allocator.create(Lookup);
     lk.* = Lookup.init(node_id.generateRandom(&rng), .get_peers);
@@ -1623,8 +1623,8 @@ test "DHT peer result queue is bounded and batch drained" {
     defer engine.deinit();
 
     for (0..max_peer_result_queue + 8) |i| {
-        const peers = try allocator.alloc(std.net.Address, 1);
-        peers[0] = std.net.Address.initIp4(.{ 10, 1, 0, @intCast(i % 250 + 1) }, 6881);
+        const peers = try allocator.alloc(@import("net_compat").Address, 1);
+        peers[0] = @import("net_compat").Address.initIp4(.{ 10, 1, 0, @intCast(i % 250 + 1) }, 6881);
         var hash: [20]u8 = @as([20]u8, @splat(0));
         hash[19] = @intCast(i % 251);
         engine.emitPeerResult(hash, peers);
@@ -1718,7 +1718,7 @@ test "DhtEngine announcePeer fans out to v1 and v2 hashes" {
     for (0..10) |i| {
         _ = engine.table.addNode(.{
             .id = node_id.generateRandom(&rng),
-            .address = std.net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
         }, now);
     }
 
@@ -1751,7 +1751,7 @@ test "DhtEngine get_peers starts lookup" {
     for (0..10) |i| {
         _ = engine.table.addNode(.{
             .id = node_id.generateRandom(&rng),
-            .address = std.net.Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
+            .address = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881),
         }, now);
     }
 

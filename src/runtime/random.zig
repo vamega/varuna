@@ -73,6 +73,17 @@
 
 const std = @import("std");
 
+fn secureBytes(buf: []u8) void {
+    std.Io.randomSecure(std.Io.Threaded.global_single_threaded.io(), buf) catch
+        @panic("secure OS randomness unavailable");
+}
+
+pub fn secureInt(comptime T: type) T {
+    var value: T = undefined;
+    secureBytes(std.mem.asBytes(&value));
+    return value;
+}
+
 pub const Random = union(enum) {
     /// 32-byte seed length for the underlying ChaCha8 cipher
     /// (`std.Random.ChaCha.secret_seed_length`). Exposed so callers
@@ -93,7 +104,7 @@ pub const Random = union(enum) {
     /// `Random` value never touches `std.crypto.random` again.
     pub fn realRandom() Random {
         var seed: [seed_length]u8 = undefined;
-        std.crypto.random.bytes(&seed);
+        secureBytes(&seed);
         return .{ .real = std.Random.ChaCha.init(seed) };
     }
 
@@ -225,7 +236,7 @@ test "real random and sim random with same key produce identical streams" {
     // byte-for-byte — proving that the only difference between the
     // two variants is the seed source, not the generator.
     var seed: [Random.seed_length]u8 = undefined;
-    std.crypto.random.bytes(&seed);
+    secureBytes(&seed);
 
     // Construct a "real" path manually (cannot read realRandom's seed
     // after the fact, so we construct the equivalent state directly).

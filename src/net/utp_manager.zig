@@ -82,7 +82,7 @@ pub const UtpManager = struct {
 
     /// Initiate an outbound uTP connection. Returns the slot index and
     /// the SYN packet to send.
-    pub fn connect(self: *UtpManager, random: *Random, remote: std.net.Address, now_us: u32) !ConnectResult {
+    pub fn connect(self: *UtpManager, random: *Random, remote: @import("net_compat").Address, now_us: u32) !ConnectResult {
         const slot = self.allocSlot() orelse return error.TooManyConnections;
         const sock = self.connections[slot].?;
         sock.remote_addr = remote;
@@ -112,7 +112,7 @@ pub const UtpManager = struct {
     /// Process a received UDP datagram. Routes to the correct connection
     /// or creates a new inbound connection for SYN packets.
     /// Returns an optional response packet and the associated slot.
-    pub fn processPacket(self: *UtpManager, data: []const u8, remote: std.net.Address, now_us: u32) ?PacketResult {
+    pub fn processPacket(self: *UtpManager, data: []const u8, remote: @import("net_compat").Address, now_us: u32) ?PacketResult {
         const hdr = Header.decode(data) orelse return null;
         const raw_payload = if (data.len > Header.size) data[Header.size..] else &[_]u8{};
 
@@ -203,7 +203,7 @@ pub const UtpManager = struct {
     }
 
     /// Get the remote address for a connection.
-    pub fn getRemoteAddress(self: *const UtpManager, slot: u16) ?std.net.Address {
+    pub fn getRemoteAddress(self: *const UtpManager, slot: u16) ?@import("net_compat").Address {
         if (slot >= max_connections or !self.slot_active[slot]) return null;
         return self.connections[slot].?.remote_addr;
     }
@@ -276,7 +276,7 @@ pub const UtpManager = struct {
 
     // ── Internal ─────────────────────────────────────────
 
-    fn handleSyn(self: *UtpManager, hdr: Header, remote: std.net.Address, now_us: u32) ?PacketResult {
+    fn handleSyn(self: *UtpManager, hdr: Header, remote: @import("net_compat").Address, now_us: u32) ?PacketResult {
         // Check for duplicate SYN (existing connection with matching recv_id).
         const existing = self.findByRecvIdRemote(hdr.connection_id +% 1, remote);
         if (existing) |slot| {
@@ -316,7 +316,7 @@ pub const UtpManager = struct {
         };
     }
 
-    fn findByRecvIdRemote(self: *const UtpManager, conn_id: u16, remote: std.net.Address) ?u16 {
+    fn findByRecvIdRemote(self: *const UtpManager, conn_id: u16, remote: @import("net_compat").Address) ?u16 {
         for (self.slot_active, self.connections, 0..) |active, maybe_conn, i| {
             if (!active) continue;
             const conn = maybe_conn orelse continue;
@@ -328,7 +328,7 @@ pub const UtpManager = struct {
         return null;
     }
 
-    fn makeResetResponse(self: *UtpManager, hdr: Header, remote: std.net.Address, now_us: u32) ?PacketResult {
+    fn makeResetResponse(self: *UtpManager, hdr: Header, remote: @import("net_compat").Address, now_us: u32) ?PacketResult {
         _ = self;
         const rst = Header{
             .packet_type = .st_reset,
@@ -433,14 +433,14 @@ pub const UtpManager = struct {
 pub const RetransmitResult = struct {
     slot: u16,
     data: []u8,
-    remote: std.net.Address,
+    remote: @import("net_compat").Address,
 };
 
 /// Result of a connect() call.
 pub const ConnectResult = struct {
     slot: u16,
     syn_packet: [Header.size]u8,
-    remote: std.net.Address,
+    remote: @import("net_compat").Address,
 };
 
 /// Result of processing a received packet.
@@ -458,7 +458,7 @@ pub const PacketResult = struct {
     /// owned storage and is only valid until the next call to
     /// `UtpManager.processPacket` on the same connection.
     reorder_data: [utp.max_reorder_buf]?[]const u8 = @as([utp.max_reorder_buf]?[]const u8, @splat(null)),
-    remote: std.net.Address,
+    remote: @import("net_compat").Address,
     new_connection: bool,
 };
 
@@ -472,7 +472,7 @@ var utp_test_rng: Random = Random.simRandom(0xa70);
 test "manager connect allocates slot and produces SYN" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
 
     const result = try mgr.connect(&utp_test_rng, remote, 1_000_000);
     try std.testing.expect(result.slot < max_connections);
@@ -485,7 +485,7 @@ test "manager connect allocates slot and produces SYN" {
 test "manager processes SYN and queues for accept" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
 
     // Build a SYN packet.
     const syn_hdr = Header{
@@ -518,7 +518,7 @@ test "manager processes SYN and queues for accept" {
 test "manager resets unknown connection_id" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
 
     // Send a DATA packet to an unknown connection.
     const data_hdr = Header{
@@ -545,8 +545,8 @@ test "manager full handshake between two managers" {
     defer client_mgr.deinit();
     var server_mgr = UtpManager.init(std.testing.allocator);
     defer server_mgr.deinit();
-    const client_addr = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 5000);
-    const server_addr = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6000);
+    const client_addr = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 5000);
+    const server_addr = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6000);
 
     // Client sends SYN.
     const conn = try client_mgr.connect(&utp_test_rng, server_addr, 1_000_000);
@@ -569,7 +569,7 @@ test "manager full handshake between two managers" {
 test "manager close sends FIN" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
 
     const conn = try mgr.connect(&utp_test_rng, remote, 1_000_000);
     // Manually transition to connected for testing.
@@ -585,7 +585,7 @@ test "manager close sends FIN" {
 test "manager connection count tracks correctly" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
 
     try std.testing.expectEqual(@as(u16, 0), mgr.connectionCount());
 
@@ -606,7 +606,7 @@ test "manager connection count tracks correctly" {
 test "manager connect sets allocator on socket" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
 
     const conn = try mgr.connect(&utp_test_rng, remote, 1_000_000);
     const sock = mgr.getSocket(conn.slot).?;
@@ -621,8 +621,8 @@ test "manager handshake with retransmission and data exchange" {
     defer client_mgr.deinit();
     var server_mgr = UtpManager.init(std.testing.allocator);
     defer server_mgr.deinit();
-    const client_addr = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 5000);
-    const server_addr = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6000);
+    const client_addr = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 5000);
+    const server_addr = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6000);
 
     // Client connects.
     const conn = try client_mgr.connect(&utp_test_rng, server_addr, 1_000_000);
@@ -660,7 +660,7 @@ test "manager handshake with retransmission and data exchange" {
 test "manager collectRetransmits returns timed-out packets" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
 
     // `connect` already buffers the SYN as the first outbound packet at
     // out_seq_start=0. The previous version of this test manually
@@ -693,7 +693,7 @@ test "manager collects unconfirmed connect timeouts beyond retransmit batch size
     const attempts = 96;
     var i: u16 = 0;
     while (i < attempts) : (i += 1) {
-        const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 20_000 + i);
+        const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 20_000 + i);
         _ = try mgr.connect(&utp_test_rng, remote, 1_000_000);
     }
 
@@ -709,7 +709,7 @@ test "manager collects unconfirmed connect timeouts beyond retransmit batch size
 test "manager freeSlot cleans up outbound buffers" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
 
     const conn = try mgr.connect(&utp_test_rng, remote, 1_000_000);
 
@@ -830,7 +830,7 @@ test "manager processes SACK + BT keepalive correctly through full pipeline" {
     // (SACK header + keepalive intermixed).
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
 
     // Establish a connection: SYN + SYN-ACK.
     const syn_hdr = Header{
@@ -884,7 +884,7 @@ test "manager processes SACK + BT keepalive correctly through full pipeline" {
 test "manager rejects datagram with truncated extension chain" {
     var mgr = UtpManager.init(std.testing.allocator);
     defer mgr.deinit();
-    const remote = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const remote = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
 
     // Establish a connection.
     const syn_hdr = Header{

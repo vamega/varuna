@@ -45,7 +45,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -257,10 +257,10 @@ pub const EpollMmapIO = struct {
     cached_now_ns: u64 = 0,
     /// Per-fd mmap state. Populated lazily on first file op against `fd`.
     file_mappings: std.AutoHashMap(posix.fd_t, MmapEntry),
-    mmap_completed: std.ArrayListUnmanaged(MmapCompleted) = .{},
-    mmap_completed_swap: std.ArrayListUnmanaged(MmapCompleted) = .{},
+    mmap_completed: std.ArrayListUnmanaged(MmapCompleted) = .empty,
+    mmap_completed_swap: std.ArrayListUnmanaged(MmapCompleted) = .empty,
     pool: *BlockingOpPool,
-    pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .{},
+    pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .empty,
     fd_registrations: std.AutoHashMap(posix.fd_t, FdRegistration),
     /// Completion currently being dispatched on the write lane. If its
     /// callback submits the same completion again (partial send), queue it
@@ -270,7 +270,7 @@ pub const EpollMmapIO = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !EpollMmapIO {
         const epoll_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
-        switch (linux.E.init(epoll_rc)) {
+        switch (linux.errno(epoll_rc)) {
             .SUCCESS => {},
             .MFILE => return error.ProcessFdQuotaExceeded,
             .NFILE => return error.SystemFdQuotaExceeded,
@@ -282,7 +282,7 @@ pub const EpollMmapIO = struct {
         errdefer posix.close(epoll_fd);
 
         const efd_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        switch (linux.E.init(efd_rc)) {
+        switch (linux.errno(efd_rc)) {
             .SUCCESS => {},
             .MFILE => return error.ProcessFdQuotaExceeded,
             .NFILE => return error.SystemFdQuotaExceeded,
@@ -301,7 +301,7 @@ pub const EpollMmapIO = struct {
             .data = .{ .fd = wakeup_fd },
         };
         const ctl_rc = linux.epoll_ctl(epoll_fd, linux.EPOLL.CTL_ADD, wakeup_fd, &ev);
-        switch (linux.E.init(ctl_rc)) {
+        switch (linux.errno(ctl_rc)) {
             .SUCCESS => {},
             else => |e| return posix.unexpectedErrno(e),
         }
@@ -391,7 +391,7 @@ pub const EpollMmapIO = struct {
             var events: [128]linux.epoll_event = undefined;
             const n_rc = linux.epoll_pwait(self.epoll_fd, &events, events.len, timeout_ms, null);
             polled_once = true;
-            const n: usize = switch (linux.E.init(n_rc)) {
+            const n: usize = switch (linux.errno(n_rc)) {
                 .SUCCESS => @intCast(n_rc),
                 .INTR => 0,
                 else => |e| return posix.unexpectedErrno(e),
@@ -551,7 +551,7 @@ pub const EpollMmapIO = struct {
     fn updateNow(self: *EpollMmapIO) void {
         var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
         const rc = linux.clock_gettime(linux.CLOCK.MONOTONIC, &ts);
-        if (linux.E.init(rc) == .SUCCESS) {
+        if (linux.errno(rc) == .SUCCESS) {
             const sec_ns = std.math.mul(u64, @intCast(ts.sec), std.time.ns_per_s) catch
                 std.math.maxInt(u64);
             self.cached_now_ns = std.math.add(u64, sec_ns, @intCast(ts.nsec)) catch
@@ -1186,7 +1186,7 @@ pub const EpollMmapIO = struct {
             .data = .{ .fd = fd },
         };
         const mod_rc = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, fd, &ev);
-        switch (linux.E.init(mod_rc)) {
+        switch (linux.errno(mod_rc)) {
             .SUCCESS => return,
             .NOENT => {},
             .BADF => return error.FileDescriptorInvalid,
@@ -1195,11 +1195,11 @@ pub const EpollMmapIO = struct {
         }
 
         const add_rc = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, fd, &ev);
-        switch (linux.E.init(add_rc)) {
+        switch (linux.errno(add_rc)) {
             .SUCCESS => {},
             .EXIST => {
                 const retry_rc = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, fd, &ev);
-                switch (linux.E.init(retry_rc)) {
+                switch (linux.errno(retry_rc)) {
                     .SUCCESS => {},
                     else => |e| return posix.unexpectedErrno(e),
                 }
@@ -1344,7 +1344,7 @@ fn makeCancelledResult(op: Operation) Result {
 
 fn doRecvmsg(op: ifc.RecvmsgOp) anyerror!usize {
     const rc = linux.recvmsg(op.fd, op.msg, op.flags);
-    switch (linux.E.init(rc)) {
+    switch (linux.errno(rc)) {
         .SUCCESS => return @intCast(rc),
         .AGAIN => return error.WouldBlock,
         .BADF => return error.FileDescriptorInvalid,
@@ -1360,7 +1360,7 @@ fn doRecvmsg(op: ifc.RecvmsgOp) anyerror!usize {
 
 fn doSendmsg(op: ifc.SendmsgOp) anyerror!usize {
     const rc = linux.sendmsg(op.fd, @ptrCast(op.msg), op.flags);
-    switch (linux.E.init(rc)) {
+    switch (linux.errno(rc)) {
         .SUCCESS => return @intCast(rc),
         .AGAIN => return error.WouldBlock,
         .BADF => return error.FileDescriptorInvalid,
@@ -1406,7 +1406,7 @@ fn doConnectComplete(fd: posix.fd_t) anyerror!void {
     var err_val: u32 = 0;
     var err_len: posix.socklen_t = @sizeOf(u32);
     const rc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&err_val).ptr, &err_len);
-    switch (linux.E.init(rc)) {
+    switch (linux.errno(rc)) {
         .SUCCESS => {},
         else => |e| return posix.unexpectedErrno(e),
     }
@@ -1430,7 +1430,7 @@ fn doAccept(listen_fd: posix.fd_t) anyerror!ifc.Accepted {
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     const flags: u32 = posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
     const fd = try posix.accept(listen_fd, @ptrCast(&addr_storage), &addr_len, flags);
-    const addr = std.net.Address.initPosix(@ptrCast(@alignCast(&addr_storage)));
+    const addr = @import("net_compat").Address.initPosix(@ptrCast(@alignCast(&addr_storage)));
     return .{ .fd = fd, .addr = addr };
 }
 
@@ -1489,7 +1489,7 @@ test "EpollMmapIO timeout fires after deadline" {
     var attempts: u32 = 0;
     while (ctx.calls == 0 and attempts < 200) : (attempts += 1) {
         try io.tick(0);
-        std.Thread.sleep(1_000_000);
+        @import("thread_compat").sleep(1_000_000);
     }
 
     try testing.expectEqual(@as(u32, 1), ctx.calls);
@@ -1535,7 +1535,7 @@ test "EpollMmapIO recv on socketpair returns bytes after send" {
 
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.E.init(rc) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);
 
@@ -1573,7 +1573,7 @@ test "EpollMmapIO cancel on parked recv delivers OperationCanceled" {
 
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.E.init(rc) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);
 
@@ -1629,7 +1629,7 @@ test "EpollMmapIO mmap-backed pwrite + pread round-trip" {
     var io = try skipIfUnavailable();
     defer io.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     // O_RDWR — `mmap PROT_READ | PROT_WRITE` against a `MAP_SHARED`
     // mapping requires the underlying fd to allow both. `createFile`
@@ -1691,7 +1691,7 @@ test "EpollMmapIO read past EOF returns zero bytes" {
     var io = try skipIfUnavailable();
     defer io.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     // O_RDWR — required by mmap on the post-truncate read path.
     const file = try tmp.dir.createFile("mmap_eof", .{ .truncate = true, .read = true });

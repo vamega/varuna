@@ -93,7 +93,7 @@ fn parsePeerList(allocator: std.mem.Allocator, values: []const bencode.Value) ![
         const port = try expectU16(try getRequired(dict, "port"));
 
         peers[index] = .{
-            .address = try std.net.Address.parseIp(ip, port),
+            .address = try @import("net_compat").Address.parseIp(ip, port),
         };
     }
 
@@ -265,7 +265,10 @@ test "reject non-integer interval in tracker response" {
 
 test "fuzz tracker announce response parser" {
     try std.testing.fuzz({}, struct {
-        fn run(_: void, input: []const u8) anyerror!void {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const len = smith.slice(&buf);
+            const input = buf[0..len];
             const response = parseResponse(std.testing.allocator, input) catch return;
             freeResponse(std.testing.allocator, response);
         }

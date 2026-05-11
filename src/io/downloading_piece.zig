@@ -33,7 +33,7 @@ pub const BlockInfo = struct {
     /// Null when state == .none (no delivery yet); also null after
     /// `releaseBlocksForPeer` resets a `.requested` block back to
     /// `.none`.
-    delivered_address: ?std.net.Address = null,
+    delivered_address: ?@import("net_compat").Address = null,
 };
 
 /// Shared per-piece download state.  Multiple peers can reference the same
@@ -85,7 +85,7 @@ pub const DownloadingPiece = struct {
         self: *DownloadingPiece,
         block_index: u16,
         peer_slot: u16,
-        peer_address: std.net.Address,
+        peer_address: @import("net_compat").Address,
         block_offset: u32,
         block_data: []const u8,
     ) bool {
@@ -255,7 +255,7 @@ pub fn destroyDownloadingPieceFull(allocator: std.mem.Allocator, dp: *Downloadin
 /// Sentinel address for tests that don't care about per-peer
 /// attribution. Real callers (`protocol.processMessage`) pass the
 /// peer's actual `peer.address`.
-const test_address = std.net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+const test_address = @import("net_compat").Address.initIp4(.{ 0, 0, 0, 0 }, 0);
 
 // ── Unit tests ──────────────────────────────────────────
 

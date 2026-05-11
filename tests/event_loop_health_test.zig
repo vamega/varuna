@@ -1,11 +1,11 @@
 const std = @import("std");
 const varuna = @import("varuna");
 const EventLoop = varuna.io.event_loop.EventLoop;
-const posix = std.posix;
+const posix = @import("posix_compat");
 
 /// Count open file descriptors via /proc/self/fd.
 fn countOpenFds() usize {
-    var dir = std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = @import("fs_compat").openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();
@@ -15,7 +15,7 @@ fn countOpenFds() usize {
 
 /// Count threads via /proc/self/task.
 fn countThreads() usize {
-    var dir = std.fs.openDirAbsolute("/proc/self/task", .{ .iterate = true }) catch return 0;
+    var dir = @import("fs_compat").openDirAbsolute("/proc/self/task", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();
@@ -164,7 +164,7 @@ test "EL.deinit drains hasher.completed_results without leaking valid bufs" {
     // we want completed_results to still be populated when deinit fires.
     var attempts: u32 = 0;
     while (attempts < 100) : (attempts += 1) {
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(10 * std.time.ns_per_ms);
         if (hasher.hasPendingWork()) break;
     }
 
@@ -343,8 +343,8 @@ test "BEP 52 DHT peer results preserve selected v2 swarm hash" {
     }
     el.dht_engine = engine;
 
-    const peers = try std.testing.allocator.alloc(std.net.Address, 1);
-    peers[0] = std.net.Address.initIp4(.{ 10, 0, 0, 9 }, 6881);
+    const peers = try std.testing.allocator.alloc(@import("net_compat").Address, 1);
+    peers[0] = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 9 }, 6881);
     try engine.peer_results.append(std.testing.allocator, .{
         .info_hash = v2_hash,
         .peers = peers,

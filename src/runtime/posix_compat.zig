@@ -1,0 +1,321 @@
+//! Compatibility facade for the subset of Zig 0.15 `std.posix` that Varuna
+//! still uses in tests, tooling, and fallback backends.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const mem = std.mem;
+
+pub const system = std.posix.system;
+pub const E = std.posix.E;
+pub const UnexpectedError = std.posix.UnexpectedError;
+pub const errno = std.posix.errno;
+pub const unexpectedErrno = std.posix.unexpectedErrno;
+pub const toPosixPath = std.posix.toPosixPath;
+
+pub const AF = std.posix.AF;
+pub const AT = std.posix.AT;
+pub const F = std.posix.F;
+pub const FD_CLOEXEC = std.posix.FD_CLOEXEC;
+pub const IPPROTO = std.posix.IPPROTO;
+pub const MADV = std.posix.MADV;
+pub const MAP = std.posix.MAP;
+pub const MSF = std.posix.MSF;
+pub const MSG = std.posix.MSG;
+pub const O = std.posix.O;
+pub const POLL = std.posix.POLL;
+pub const PROT = std.posix.PROT;
+pub const SIG = std.posix.SIG;
+pub const SO = std.posix.SO;
+pub const SOCK = std.posix.SOCK;
+pub const SOL = std.posix.SOL;
+
+pub const Sigaction = std.posix.Sigaction;
+pub const addrinfo = std.posix.addrinfo;
+pub const blkcnt_t = std.posix.blkcnt_t;
+pub const blksize_t = std.posix.blksize_t;
+pub const clockid_t = std.posix.clockid_t;
+pub const fd_t = std.posix.fd_t;
+pub const gid_t = std.posix.gid_t;
+pub const iovec = std.posix.iovec;
+pub const iovec_const = std.posix.iovec_const;
+pub const mode_t = std.posix.mode_t;
+pub const msghdr = std.posix.msghdr;
+pub const msghdr_const = std.posix.msghdr_const;
+pub const off_t = std.posix.off_t;
+pub const pid_t = std.posix.pid_t;
+pub const sa_family_t = std.posix.sa_family_t;
+pub const sockaddr = std.posix.sockaddr;
+pub const socklen_t = std.posix.socklen_t;
+pub const timespec = std.posix.timespec;
+pub const timeval = std.posix.timeval;
+pub const uid_t = std.posix.uid_t;
+
+pub const Kevent = if (@hasDecl(std.posix, "Kevent")) std.posix.Kevent else void;
+
+pub const read = std.posix.read;
+pub const openat = std.posix.openat;
+pub const mmap = std.posix.mmap;
+pub const munmap = std.posix.munmap;
+pub const msync = std.posix.msync;
+pub const madvise = std.posix.madvise;
+pub const fdatasync = std.posix.fdatasync;
+pub const setsockopt = std.posix.setsockopt;
+pub const sigaction = std.posix.sigaction;
+pub const sigemptyset = std.posix.sigemptyset;
+pub const uname = std.posix.uname;
+
+pub const Stat = struct {
+    size: i64 = 0,
+    blksize: i64 = 0,
+    nlink: i64 = 0,
+    uid: uid_t = 0,
+    gid: gid_t = 0,
+    mode: mode_t = 0,
+    ino: i64 = 0,
+    blocks: i64 = 0,
+};
+
+fn errnoToError(e: E) anyerror {
+    return switch (e) {
+        .SUCCESS => unreachable,
+        .AGAIN => error.WouldBlock,
+        .INPROGRESS => error.WouldBlock,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .CONNABORTED => error.ConnectionAborted,
+        .NOTCONN => error.SocketNotConnected,
+        .NETUNREACH => error.NetworkUnreachable,
+        .HOSTUNREACH => error.HostUnreachable,
+        .TIMEDOUT => error.ConnectionTimedOut,
+        .PIPE => error.BrokenPipe,
+        .DESTADDRREQ => error.DestinationAddressRequired,
+        .ADDRINUSE => error.AddressInUse,
+        .ADDRNOTAVAIL => error.AddressNotAvailable,
+        .AFNOSUPPORT => error.AddressFamilyNotSupported,
+        .NOTSOCK => error.NotSocket,
+        .BADF => error.BadFileDescriptor,
+        .INTR => error.Interrupted,
+        .INVAL => error.InvalidArgument,
+        .IO => error.InputOutput,
+        .NOENT => error.FileNotFound,
+        .EXIST => error.PathAlreadyExists,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .ACCES, .PERM => error.AccessDenied,
+        .NOSPC => error.NoSpaceLeft,
+        .NOSYS, .OPNOTSUPP => error.OperationNotSupported,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOMEM, .NOBUFS => error.SystemResources,
+        .NODEV => error.NoDevice,
+        .XDEV => error.RenameAcrossMountPoints,
+        .FBIG => error.FileTooBig,
+        else => unexpectedErrno(e),
+    };
+}
+
+fn check(rc: usize) anyerror!usize {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => rc,
+        else => |err| errnoToError(err),
+    };
+}
+
+fn checkVoid(rc: usize) anyerror!void {
+    _ = try check(rc);
+}
+
+pub fn close(fd: fd_t) void {
+    switch (linux.errno(linux.close(fd))) {
+        .SUCCESS, .BADF => return,
+        else => return,
+    }
+}
+
+pub fn write(fd: fd_t, bytes: []const u8) anyerror!usize {
+    if (bytes.len == 0) return 0;
+    const max_count = @min(bytes.len, @as(usize, 0x7ffff000));
+    return @intCast(try check(linux.write(fd, bytes.ptr, max_count)));
+}
+
+pub fn pread(fd: fd_t, buf: []u8, offset: u64) anyerror!usize {
+    if (buf.len == 0) return 0;
+    if (offset > std.math.maxInt(i64)) return error.InvalidArgument;
+    const max_count = @min(buf.len, @as(usize, 0x7ffff000));
+    const rc = linux.pread(fd, buf.ptr, max_count, @intCast(offset));
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .BADF => error.NotOpenForReading,
+        else => |err| errnoToError(err),
+    };
+}
+
+pub fn pwrite(fd: fd_t, bytes: []const u8, offset: u64) anyerror!usize {
+    if (bytes.len == 0) return 0;
+    if (offset > std.math.maxInt(i64)) return error.InvalidArgument;
+    const max_count = @min(bytes.len, @as(usize, 0x7ffff000));
+    const rc = linux.pwrite(fd, bytes.ptr, max_count, @intCast(offset));
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .BADF => error.NotOpenForWriting,
+        else => |err| errnoToError(err),
+    };
+}
+
+pub fn socket(domain: u32, socket_type: u32, protocol: u32) anyerror!fd_t {
+    return @intCast(try check(linux.socket(domain, socket_type, protocol)));
+}
+
+pub fn bind(fd: fd_t, addr: *const sockaddr, len: socklen_t) anyerror!void {
+    return checkVoid(linux.bind(fd, addr, len));
+}
+
+pub fn listen(fd: fd_t, backlog: u32) anyerror!void {
+    return checkVoid(linux.listen(fd, backlog));
+}
+
+pub fn connect(fd: fd_t, addr: *const anyopaque, len: socklen_t) anyerror!void {
+    return checkVoid(linux.connect(fd, addr, len));
+}
+
+pub fn getsockname(fd: fd_t, addr: *sockaddr, len: *socklen_t) anyerror!void {
+    return checkVoid(linux.getsockname(fd, addr, len));
+}
+
+pub fn accept(fd: fd_t, addr: ?*sockaddr, len: ?*socklen_t, flags: u32) anyerror!fd_t {
+    return @intCast(try check(linux.accept4(fd, addr, len, flags)));
+}
+
+pub fn recv(fd: fd_t, buf: []u8, flags: u32) anyerror!usize {
+    if (buf.len == 0) return 0;
+    return @intCast(try check(linux.recvfrom(fd, buf.ptr, buf.len, flags, null, null)));
+}
+
+pub fn send(fd: fd_t, bytes: []const u8, flags: u32) anyerror!usize {
+    if (bytes.len == 0) return 0;
+    return @intCast(try check(linux.sendto(fd, bytes.ptr, bytes.len, flags, null, 0)));
+}
+
+pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) anyerror!usize {
+    return @intCast(try check(linux.fcntl(fd, cmd, arg)));
+}
+
+pub fn eventfd(count: u32, flags: u32) anyerror!fd_t {
+    return @intCast(try check(linux.eventfd(count, flags)));
+}
+
+pub fn pipe() anyerror![2]fd_t {
+    var fds: [2]fd_t = undefined;
+    try checkVoid(linux.pipe(&fds));
+    return fds;
+}
+
+pub fn pipe2(flags: O) anyerror![2]fd_t {
+    var fds: [2]fd_t = undefined;
+    try checkVoid(linux.pipe2(&fds, flags));
+    return fds;
+}
+
+pub fn fsync(fd: fd_t) anyerror!void {
+    return checkVoid(linux.fsync(fd));
+}
+
+pub fn ftruncate(fd: fd_t, length: u64) anyerror!void {
+    if (length > std.math.maxInt(i64)) return error.FileTooBig;
+    return checkVoid(linux.ftruncate(fd, @intCast(length)));
+}
+
+pub fn fchmod(fd: fd_t, mode: mode_t) anyerror!void {
+    return checkVoid(linux.fchmod(fd, mode));
+}
+
+pub fn fchown(fd: fd_t, owner: uid_t, group: gid_t) anyerror!void {
+    return checkVoid(linux.fchown(fd, owner, group));
+}
+
+pub fn mkdirat(dirfd: fd_t, path: [:0]const u8, mode: mode_t) anyerror!void {
+    return checkVoid(linux.mkdirat(dirfd, path.ptr, mode));
+}
+
+pub fn renameat(oldfd: fd_t, oldpath: [:0]const u8, newfd: fd_t, newpath: [:0]const u8) anyerror!void {
+    return checkVoid(linux.renameat(oldfd, oldpath.ptr, newfd, newpath.ptr));
+}
+
+pub fn unlinkat(dirfd: fd_t, path: [:0]const u8, flags: u32) anyerror!void {
+    return checkVoid(linux.unlinkat(dirfd, path.ptr, flags));
+}
+
+fn statFromStatx(st: linux.Statx) Stat {
+    return .{
+        .size = @intCast(@min(st.size, @as(u64, @intCast(std.math.maxInt(i64))))),
+        .blksize = st.blksize,
+        .nlink = st.nlink,
+        .uid = st.uid,
+        .gid = st.gid,
+        .mode = st.mode,
+        .ino = @intCast(@min(st.ino, @as(u64, @intCast(std.math.maxInt(i64))))),
+        .blocks = @intCast(@min(st.blocks, @as(u64, @intCast(std.math.maxInt(i64))))),
+    };
+}
+
+pub fn fstat(fd: fd_t) anyerror!Stat {
+    var st: linux.Statx = undefined;
+    try checkVoid(linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &st));
+    return statFromStatx(st);
+}
+
+pub fn fstatatZ(dirfd: fd_t, path: [:0]const u8, flags: u32) anyerror!Stat {
+    var st: linux.Statx = undefined;
+    try checkVoid(linux.statx(dirfd, path.ptr, flags, linux.STATX.BASIC_STATS, &st));
+    return statFromStatx(st);
+}
+
+pub fn clock_gettime(clk_id: clockid_t) anyerror!timespec {
+    var tp: timespec = undefined;
+    try checkVoid(linux.clock_gettime(clk_id, &tp));
+    return tp;
+}
+
+pub fn sched_yield() void {
+    _ = linux.sched_yield();
+}
+
+pub fn getenv(name: []const u8) ?[]const u8 {
+    if (builtin.link_libc) {
+        var i: usize = 0;
+        while (std.c.environ[i]) |entry_z| : (i += 1) {
+            const entry = mem.span(entry_z);
+            if (entry.len > name.len and entry[name.len] == '=' and mem.eql(u8, entry[0..name.len], name)) {
+                return entry[name.len + 1 ..];
+            }
+        }
+    }
+    return null;
+}
+
+pub fn getsockoptError(fd: fd_t) anyerror!void {
+    var raw: i32 = 0;
+    var raw_len: socklen_t = @sizeOf(i32);
+    const rc = linux.getsockopt(fd, SOL.SOCKET, SO.ERROR, @ptrCast(&raw), &raw_len);
+    try checkVoid(rc);
+    if (raw == 0) return;
+    return errnoToError(@enumFromInt(raw));
+}
+
+pub fn kqueue() anyerror!fd_t {
+    return error.UnsupportedPlatform;
+}
+
+pub fn kevent(
+    kq: fd_t,
+    changes: []const Kevent,
+    events: []Kevent,
+    timeout: ?*const timespec,
+) anyerror!usize {
+    _ = kq;
+    _ = changes;
+    _ = events;
+    _ = timeout;
+    return error.UnsupportedPlatform;
+}

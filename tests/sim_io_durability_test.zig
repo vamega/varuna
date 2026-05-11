@@ -18,7 +18,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 
 const varuna = @import("varuna");

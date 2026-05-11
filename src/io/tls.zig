@@ -1,6 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const log = std.log.scoped(.tls);
+const process_compat = @import("process_compat");
 
 /// TLS client using BoringSSL memory BIOs.
 ///
@@ -48,12 +49,44 @@ const TlsStreamStub = struct {
 
 /// Full TLS implementation backed by BoringSSL.
 const TlsStreamImpl = struct {
-    const ssl_c = @cImport({
-        @cInclude("openssl/ssl.h");
-        @cInclude("openssl/bio.h");
-        @cInclude("openssl/err.h");
-        @cInclude("openssl/x509_vfy.h");
-    });
+    const ssl_c = struct {
+        pub const SSL_CTX = opaque {};
+        pub const SSL = opaque {};
+        pub const BIO = opaque {};
+        pub const BIO_METHOD = opaque {};
+        pub const SSL_METHOD = opaque {};
+
+        pub const SSL_VERIFY_PEER: c_int = 0x01;
+        pub const SSL_ERROR_WANT_READ: c_int = 2;
+        pub const SSL_ERROR_WANT_WRITE: c_int = 3;
+        pub const SSL_ERROR_ZERO_RETURN: c_int = 6;
+        pub const X509_V_OK: c_long = 0;
+
+        pub extern "c" fn TLS_method() ?*const SSL_METHOD;
+        pub extern "c" fn SSL_CTX_new(method: ?*const SSL_METHOD) ?*SSL_CTX;
+        pub extern "c" fn SSL_CTX_free(ctx: *SSL_CTX) void;
+        pub extern "c" fn SSL_CTX_set_default_verify_paths(ctx: *SSL_CTX) c_int;
+        pub extern "c" fn SSL_CTX_load_verify_locations(ctx: *SSL_CTX, cafile: ?[*:0]const u8, capath: ?[*:0]const u8) c_int;
+        pub extern "c" fn SSL_CTX_set_verify(ctx: *SSL_CTX, mode: c_int, callback: ?*const anyopaque) void;
+        pub extern "c" fn SSL_new(ctx: *SSL_CTX) ?*SSL;
+        pub extern "c" fn SSL_free(ssl: *SSL) void;
+        pub extern "c" fn SSL_set_connect_state(ssl: *SSL) void;
+        pub extern "c" fn SSL_set_tlsext_host_name(ssl: *SSL, name: [*:0]const u8) c_int;
+        pub extern "c" fn BIO_s_mem() ?*const BIO_METHOD;
+        pub extern "c" fn BIO_new(method: ?*const BIO_METHOD) ?*BIO;
+        pub extern "c" fn BIO_free(bio: *BIO) c_int;
+        pub extern "c" fn SSL_set_bio(ssl: *SSL, rbio: *BIO, wbio: *BIO) void;
+        pub extern "c" fn BIO_write(bio: *BIO, data: *const anyopaque, len: c_int) c_int;
+        pub extern "c" fn SSL_do_handshake(ssl: *SSL) c_int;
+        pub extern "c" fn SSL_get_error(ssl: *const SSL, ret_code: c_int) c_int;
+        pub extern "c" fn SSL_get_verify_result(ssl: *const SSL) c_long;
+        pub extern "c" fn ERR_peek_error() u32;
+        pub extern "c" fn ERR_reason_error_string(packed_error: u32) ?[*:0]const u8;
+        pub extern "c" fn SSL_read(ssl: *SSL, buf: *anyopaque, num: c_int) c_int;
+        pub extern "c" fn SSL_write(ssl: *SSL, buf: *const anyopaque, num: c_int) c_int;
+        pub extern "c" fn BIO_ctrl_pending(bio: *const BIO) usize;
+        pub extern "c" fn BIO_read(bio: *BIO, data: *anyopaque, len: c_int) c_int;
+    };
 
     ssl_ctx: *ssl_c.SSL_CTX,
     ssl: *ssl_c.SSL,
@@ -102,7 +135,7 @@ const TlsStreamImpl = struct {
         @memcpy(hostname_buf[0..hostname.len], hostname);
         hostname_buf[hostname.len] = 0;
 
-        if (ssl_c.SSL_set_tlsext_host_name(ssl, &hostname_buf) != 1) {
+        if (ssl_c.SSL_set_tlsext_host_name(ssl, hostname_buf[0..hostname.len :0].ptr) != 1) {
             return error.TlsInitFailed;
         }
 
@@ -133,10 +166,9 @@ const TlsStreamImpl = struct {
             "NIX_SSL_CERT_FILE",
         };
         for (env_names) |name| {
-            const value = std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
+            const value = process_compat.getEnvVarOwned(allocator, name) catch |err| switch (err) {
                 error.EnvironmentVariableNotFound => continue,
                 error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
             };
             defer allocator.free(value);
             loaded = loadVerifyFile(ctx, value) or loaded;
@@ -155,11 +187,11 @@ const TlsStreamImpl = struct {
     }
 
     fn loadVerifyFile(ctx: *ssl_c.SSL_CTX, path: []const u8) bool {
-        if (path.len == 0 or path.len >= std.fs.max_path_bytes) return false;
-        var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (path.len == 0 or path.len >= @import("fs_compat").max_path_bytes) return false;
+        var path_buf: [@import("fs_compat").max_path_bytes:0]u8 = undefined;
         @memcpy(path_buf[0..path.len], path);
         path_buf[path.len] = 0;
-        return ssl_c.SSL_CTX_load_verify_locations(ctx, &path_buf, null) == 1;
+        return ssl_c.SSL_CTX_load_verify_locations(ctx, path_buf[0..path.len :0].ptr, null) == 1;
     }
 
     pub fn deinit(self: *TlsStreamImpl) void {
@@ -200,7 +232,7 @@ const TlsStreamImpl = struct {
                 }
                 const err_code = ssl_c.ERR_peek_error();
                 const reason_ptr = ssl_c.ERR_reason_error_string(err_code);
-                const reason = if (reason_ptr != null) std.mem.span(reason_ptr) else "unknown";
+                const reason = if (reason_ptr) |ptr| std.mem.span(ptr) else "unknown";
                 log.warn("TLS handshake failed (ssl_error={d}, verify={d}, err=0x{x}, reason={s})", .{
                     err,
                     verify_result,

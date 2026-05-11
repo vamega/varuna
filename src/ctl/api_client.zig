@@ -171,7 +171,7 @@ fn extractSidFromSetCookie(allocator: std.mem.Allocator, headers: []const u8) ?[
         const line = headers[line_start..line_end];
 
         if (line.len > "Set-Cookie:".len and std.ascii.eqlIgnoreCase(line[0.."Set-Cookie:".len], "Set-Cookie:")) {
-            const value = std.mem.trimLeft(u8, line["Set-Cookie:".len..], " ");
+            const value = std.mem.trimStart(u8, line["Set-Cookie:".len..], " ");
             if (std.mem.startsWith(u8, value, "SID=")) {
                 const sid_tail = value["SID=".len..];
                 const sid_end = std.mem.indexOfScalar(u8, sid_tail, ';') orelse sid_tail.len;

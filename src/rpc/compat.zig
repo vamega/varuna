@@ -189,7 +189,7 @@ pub fn wantedSize(stat: TorrentStats) u64 {
 /// in the output (required by /torrents/info but not by /sync/maindata).
 pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u8), stat: TorrentStats, include_partial_seed: bool) !void {
     const qbt_state = torrentStateString(stat.state, stat.progress);
-    const now = std.time.timestamp();
+    const now = @import("time_compat").timestamp();
     const time_active: i64 = now - stat.added_on;
     const size = wantedSize(stat);
     const amount_left: u64 = if (size > stat.bytes_downloaded) size - stat.bytes_downloaded else 0;

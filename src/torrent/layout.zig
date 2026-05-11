@@ -212,7 +212,7 @@ pub const Layout = struct {
 
         try path.appendSlice(allocator, root_name);
         for (file.path) |component| {
-            try path.append(allocator, std.fs.path.sep);
+            try path.append(allocator, @import("fs_compat").path.sep);
             try path.appendSlice(allocator, component);
         }
 

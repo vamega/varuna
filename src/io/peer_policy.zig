@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const log = std.log.scoped(.event_loop);
 const Sha1 = @import("../crypto/root.zig").Sha1;
@@ -1927,7 +1927,7 @@ fn isWebSeedSentinelSlot(slot: u16) bool {
 }
 
 /// Smart Ban Phase 1: snapshot per-block peer attribution before a
-/// DownloadingPiece is destroyed.  Builds a `[]?std.net.Address` indexed by
+/// DownloadingPiece is destroyed.  Builds a `[]?@import("net_compat").Address` indexed by
 /// block_index, translating `peer_slot` to the peer's network address.
 /// Slots that are free or web seed sentinels produce null entries (those
 /// blocks are skipped during smart ban bookkeeping).
@@ -1940,7 +1940,7 @@ fn snapshotAttributionForSmartBan(
     d: *const DownloadingPiece,
 ) void {
     const block_count = d.block_infos.len;
-    const block_peers = self.allocator.alloc(?std.net.Address, block_count) catch return;
+    const block_peers = self.allocator.alloc(?@import("net_compat").Address, block_count) catch return;
 
     for (d.block_infos, 0..) |bi, i| {
         if (bi.state != .received) {
@@ -2045,7 +2045,7 @@ fn fileIndexForPiece(lyt: *const @import("../torrent/layout.zig").Layout, piece_
 /// Smart Ban Phase 2: given the peer addresses identified as having sent
 /// corrupt blocks, ban them via the BanList and disconnect matching peer
 /// slots.  Called from the hash-pass path in processHashResults.
-pub fn smartBanCorruptPeers(self: anytype, bad_peers: []const std.net.Address) void {
+pub fn smartBanCorruptPeers(self: anytype, bad_peers: []const @import("net_compat").Address) void {
     if (bad_peers.len == 0) return;
     const bl = self.ban_list orelse return;
 
@@ -2285,8 +2285,8 @@ test "checkReannounce skips loopback self peer when bound to wildcard" {
     el.port = 6881;
     el.bind_address = null;
 
-    const peers = try std.testing.allocator.alloc(std.net.Address, 1);
-    peers[0] = try std.net.Address.parseIp4("127.0.0.1", 6881);
+    const peers = try std.testing.allocator.alloc(@import("net_compat").Address, 1);
+    peers[0] = try @import("net_compat").Address.parseIp4("127.0.0.1", 6881);
     try el.enqueueAnnounceResult(tid, peers);
 
     checkReannounce(&el);
@@ -2309,8 +2309,8 @@ test "checkReannounce keeps loopback peer on a different port" {
     el.port = 6881;
     el.bind_address = null;
 
-    const peers = try std.testing.allocator.alloc(std.net.Address, 1);
-    peers[0] = try std.net.Address.parseIp4("127.0.0.1", 6882);
+    const peers = try std.testing.allocator.alloc(@import("net_compat").Address, 1);
+    peers[0] = try @import("net_compat").Address.parseIp4("127.0.0.1", 6882);
     try el.enqueueAnnounceResult(tid, peers);
 
     checkReannounce(&el);
@@ -2659,7 +2659,7 @@ test "sendKeepAlives queues send for quiet peer" {
     peer.last_activity = el.clock.now() - (keepalive_interval_secs + 10);
     var fds: [2]i32 = undefined;
     const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.E.init(rc) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
     peer.fd = fds[0];
     defer posix.close(fds[1]);
     el.markActivePeer(slot);
@@ -2844,7 +2844,7 @@ test "hash failure penalization with ban uses ban_list" {
     peer.state = .active_recv_header;
     peer.mode = .outbound;
     peer.torrent_id = 0;
-    peer.address = std.net.Address.initIp4(.{ 192, 168, 1, 100 }, 6881);
+    peer.address = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 100 }, 6881);
     peer.fd = -1;
     el.markActivePeer(slot);
 
@@ -2861,7 +2861,7 @@ test "hash failure penalization with ban uses ban_list" {
     }
 
     // Verify the IP was banned
-    try std.testing.expectEqual(true, bl.isBanned(std.net.Address.initIp4(.{ 192, 168, 1, 100 }, 6881)));
+    try std.testing.expectEqual(true, bl.isBanned(@import("net_compat").Address.initIp4(.{ 192, 168, 1, 100 }, 6881)));
 }
 
 // ── BEP 52 v2 piece-completion: LeafHashStore-driven validation ──

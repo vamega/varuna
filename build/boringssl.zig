@@ -119,10 +119,7 @@ pub fn create(
 }
 
 fn readFileAlloc(b: *std.Build, path: []const u8) []u8 {
-    const file = std.fs.cwd().openFile(path, .{}) catch @panic("failed to open file");
-    defer file.close();
-
-    return file.readToEndAlloc(b.allocator, std.math.maxInt(usize)) catch @panic("failed to read file");
+    return std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.allocator, .unlimited) catch @panic("failed to read file");
 }
 
 fn configureLibraryDefaults(

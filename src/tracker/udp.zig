@@ -59,7 +59,7 @@ pub const ConnectResponse = struct {
     pub fn decode(buf: []const u8) !ConnectResponse {
         if (buf.len < 16) return error.PacketTooShort;
         const action_raw = std.mem.readInt(u32, buf[0..4], .big);
-        const action = std.meta.intToEnum(Action, action_raw) catch return error.InvalidAction;
+        const action = std.enums.fromInt(Action, action_raw) orelse return error.InvalidAction;
         if (action == .@"error") return error.TrackerError;
         if (action != .connect) return error.UnexpectedAction;
         return .{
@@ -113,7 +113,7 @@ pub const AnnounceRequest = struct {
             .downloaded = std.mem.readInt(u64, buf[56..64], .big),
             .left = std.mem.readInt(u64, buf[64..72], .big),
             .uploaded = std.mem.readInt(u64, buf[72..80], .big),
-            .event = std.meta.intToEnum(UdpEvent, std.mem.readInt(u32, buf[80..84], .big)) catch .none,
+            .event = std.enums.fromInt(UdpEvent, std.mem.readInt(u32, buf[80..84], .big)) orelse .none,
             .ip = std.mem.readInt(u32, buf[84..88], .big),
             .key = std.mem.readInt(u32, buf[88..92], .big),
             .num_want = std.mem.readInt(i32, buf[92..96], .big),
@@ -134,7 +134,7 @@ pub const AnnounceResponse = struct {
     pub fn decode(buf: []const u8) !AnnounceResponse {
         if (buf.len < 20) return error.PacketTooShort;
         const action_raw = std.mem.readInt(u32, buf[0..4], .big);
-        const action = std.meta.intToEnum(Action, action_raw) catch return error.InvalidAction;
+        const action = std.enums.fromInt(Action, action_raw) orelse return error.InvalidAction;
         if (action == .@"error") return error.TrackerError;
         if (action != .announce) return error.UnexpectedAction;
         return .{
@@ -195,7 +195,7 @@ pub const ScrapeResponse = struct {
     pub fn decodeHeader(buf: []const u8) !struct { action: Action, transaction_id: u32, entry_data: []const u8 } {
         if (buf.len < 8) return error.PacketTooShort;
         const action_raw = std.mem.readInt(u32, buf[0..4], .big);
-        const action = std.meta.intToEnum(Action, action_raw) catch return error.InvalidAction;
+        const action = std.enums.fromInt(Action, action_raw) orelse return error.InvalidAction;
         if (action == .@"error") return error.TrackerError;
         if (action != .scrape) return error.UnexpectedAction;
         return .{
@@ -227,7 +227,7 @@ pub const ErrorResponse = struct {
     pub fn decode(buf: []const u8) !ErrorResponse {
         if (buf.len < 8) return error.PacketTooShort;
         const action_raw = std.mem.readInt(u32, buf[0..4], .big);
-        const action = std.meta.intToEnum(Action, action_raw) catch return error.InvalidAction;
+        const action = std.enums.fromInt(Action, action_raw) orelse return error.InvalidAction;
         if (action != .@"error") return error.UnexpectedAction;
         return .{
             .action = action,
@@ -256,7 +256,7 @@ pub const ConnectionCache = struct {
 
     /// Look up a cached connection ID. Returns null if expired or absent.
     pub fn get(self: *ConnectionCache, host: []const u8, port: u16) ?u64 {
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
         for (&self.entries) |*e| {
             if (!e.valid) continue;
             if (now - e.obtained_at >= connection_id_ttl_secs) {
@@ -275,7 +275,7 @@ pub const ConnectionCache = struct {
     /// Store a connection ID in the cache.
     pub fn put(self: *ConnectionCache, host: []const u8, port: u16, connection_id: u64) void {
         if (host.len > 253) return;
-        const now = std.time.timestamp();
+        const now = @import("time_compat").timestamp();
 
         // Look for existing entry or empty slot
         var oldest_idx: usize = 0;
@@ -375,7 +375,7 @@ pub fn parseErrorMessage(buf: []const u8) ?[]const u8 {
 /// Get the action from a raw response.
 pub fn responseAction(buf: []const u8) ?Action {
     if (buf.len < 4) return null;
-    return std.meta.intToEnum(Action, std.mem.readInt(u32, buf[0..4], .big)) catch null;
+    return std.enums.fromInt(Action, std.mem.readInt(u32, buf[0..4], .big)) orelse null;
 }
 
 /// Get the transaction ID from a raw response.

@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const EventLoop = varuna.io.event_loop.EventLoop;
 const TorrentContext = varuna.io.types.TorrentContext;
@@ -37,11 +37,11 @@ fn buildTorrentBytes(allocator: std.mem.Allocator, piece_hash: [20]u8) ![]u8 {
 
     try buf.appendSlice(allocator, "d8:announce14:http://tracker4:infod");
     try buf.appendSlice(allocator, "6:lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_data_len});
+    try buf.print(allocator, "{d}", .{piece_data_len});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "4:name13:test_xfer.bin");
     try buf.appendSlice(allocator, "12:piece lengthi");
-    try buf.writer(allocator).print("{d}", .{piece_data_len});
+    try buf.print(allocator, "{d}", .{piece_data_len});
     try buf.append(allocator, 'e');
     try buf.appendSlice(allocator, "6:pieces20:");
     try buf.appendSlice(allocator, &piece_hash);
@@ -59,7 +59,7 @@ fn createListenSocket() !struct { fd: posix.fd_t, port: u16 } {
     );
     errdefer posix.close(fd);
 
-    var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var addr = try @import("net_compat").Address.parseIp4("127.0.0.1", 0);
     try posix.bind(fd, &addr.any, addr.getOsSockLen());
     try posix.listen(fd, 1);
 
@@ -67,7 +67,7 @@ fn createListenSocket() !struct { fd: posix.fd_t, port: u16 } {
     var bound: posix.sockaddr.storage = undefined;
     var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     try posix.getsockname(fd, @ptrCast(&bound), &len);
-    const bound_addr = std.net.Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
+    const bound_addr = @import("net_compat").Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
     return .{ .fd = fd, .port = bound_addr.getPort() };
 }
 
@@ -87,10 +87,10 @@ test "single-piece transfer between seeder and downloader on shared event loop" 
     defer allocator.free(torrent_bytes);
 
     // ── 3. Temp directory for data files ─────────────────────
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const data_root = try std.fs.path.join(allocator, &.{
+    const data_root = try @import("fs_compat").path.join(allocator, &.{
         ".zig-cache", "tmp", &tmp.sub_path, "data",
     });
     defer allocator.free(data_root);
@@ -165,7 +165,7 @@ test "single-piece transfer between seeder and downloader on shared event loop" 
     try el.submitTimeout(10_000_000); // 10ms
 
     // ── 10. Connect outbound peer to ourselves ───────────────
-    const peer_addr = try std.net.Address.parseIp4("127.0.0.1", listen.port);
+    const peer_addr = try @import("net_compat").Address.parseIp4("127.0.0.1", listen.port);
     _ = try el.addPeerForTorrent(peer_addr, tid);
 
     // ── 11. Tick until the piece is downloaded or timeout ────

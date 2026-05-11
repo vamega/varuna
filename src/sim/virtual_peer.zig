@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const pw = @import("../net/peer_wire.zig");
 
 /// A synthetic BitTorrent peer that communicates over an AF_UNIX socketpair.

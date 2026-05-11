@@ -20,7 +20,7 @@
 //! writeback policy controlled durability instead.
 
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const event_loop_mod = varuna.io.event_loop;
 const sim_io_mod = varuna.io.sim_io;
@@ -62,7 +62,7 @@ test "submitTorrentSync: clean torrent (dirty=0, no force) is no-op" {
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const target_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(target_root);
@@ -103,7 +103,7 @@ test "submitTorrentSync: dirty torrent submits fsync per non-skipped fd" {
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const target_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(target_root);
@@ -151,7 +151,7 @@ test "submitTorrentSync: writes during sweep stay dirty for next pass" {
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const target_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(target_root);
@@ -199,7 +199,7 @@ test "submitTorrentSync: resume completion rows wait for successful durability b
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const target_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(target_root);
@@ -271,7 +271,7 @@ test "submitTorrentSync: idempotent when sweep already in flight" {
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const target_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(target_root);
@@ -318,7 +318,7 @@ test "submitTorrentSync: force_even_if_clean fsyncs a clean torrent" {
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const target_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(target_root);
@@ -362,7 +362,7 @@ test "submitShutdownSync: returns count of dirty torrents" {
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(root);
@@ -402,7 +402,7 @@ test "submitTorrentSync: all-skipped fds (fd == -1) is no-op" {
     var el = try buildEventLoop(allocator);
     defer el.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const target_root = try tmp.dir.realpathAlloc(allocator, ".");
     defer allocator.free(target_root);

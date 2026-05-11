@@ -65,7 +65,7 @@ pub const Header = struct {
         if (ver != version) return null;
 
         // Validate packet type range.
-        const pkt_type: PacketType = std.meta.intToEnum(PacketType, @as(u4, @intCast(pkt_type_val))) catch return null;
+        const pkt_type: PacketType = std.enums.fromInt(PacketType, @as(u4, @intCast(pkt_type_val))) orelse return null;
 
         return .{
             .packet_type = pkt_type,
@@ -323,7 +323,7 @@ pub const UtpSocket = struct {
     timeout_close_pending: bool = false,
 
     /// Remote address (set on connect/accept).
-    remote_addr: std.net.Address = undefined,
+    remote_addr: @import("net_compat").Address = undefined,
 
     /// Allocator for owned packet buffers in the retransmission buffer.
     allocator: ?std.mem.Allocator = null,
@@ -1723,7 +1723,10 @@ test "timeout detection" {
 
 test "fuzz uTP header decode" {
     try std.testing.fuzz({}, struct {
-        fn run(_: void, input: []const u8) anyerror!void {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const len = smith.slice(&buf);
+            const input = buf[0..len];
             // Header.decode must not panic on any input
             _ = Header.decode(input);
 

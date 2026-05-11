@@ -6,7 +6,7 @@ const utp = varuna.net.utp;
 // ── Compile-time and runtime safety tests ───────────────────
 //
 // These tests catch regressions from past production bugs:
-// - 46MB stack overflow from passing std.net.Address (112 bytes) by value
+// - 46MB stack overflow from passing net_compat.Address (112 bytes) by value
 //   in a 4096-iteration loop
 // - UAF from UtpSocket retransmit storage leaving packet fields in an unsafe
 //   state across default initialization and teardown
@@ -16,9 +16,9 @@ const utp = varuna.net.utp;
 // 1. Large parameter size detection
 // ═══════════════════════════════════════════════════════════════
 
-test "std.net.Address is not passed by value in addressEql" {
+test "net_compat.Address is not passed by value in addressEql" {
     // addressEql must take pointers to avoid 112-byte copies in hot loops.
-    // Passing std.net.Address by value caused a 46MB stack overflow.
+    // Passing net_compat.Address by value caused a 46MB stack overflow.
     const fn_info = @typeInfo(@TypeOf(address.addressEql)).@"fn";
     inline for (fn_info.params) |p| {
         // Pointers are 8 bytes; the raw Address union is 112 bytes.
@@ -28,7 +28,7 @@ test "std.net.Address is not passed by value in addressEql" {
 }
 
 test "addressEql parameters are const pointers" {
-    // Verify the function signature is actually *const std.net.Address,
+    // Verify the function signature is actually *const net_compat.Address,
     // not just a small struct that happens to be <= 16 bytes.
     const fn_info = @typeInfo(@TypeOf(address.addressEql)).@"fn";
     inline for (fn_info.params) |p| {
@@ -76,10 +76,10 @@ test "UtpSocket inline state stays bounded" {
     try std.testing.expect(@sizeOf(utp.UtpSocket) <= 32 * 1024);
 }
 
-test "std.net.Address size is documented" {
-    // std.net.Address is a 112-byte union containing sockaddr_in, sockaddr_in6,
+test "net_compat.Address size is documented" {
+    // net_compat.Address is a 112-byte union containing sockaddr_in, sockaddr_in6,
     // and sockaddr_un. If this changes upstream, audit all by-value usage.
-    try std.testing.expect(@sizeOf(std.net.Address) <= 128);
+    try std.testing.expect(@sizeOf(@import("net_compat").Address) <= 128);
 }
 
 test "OutPacket stores pool handle plus small metadata" {
@@ -96,7 +96,7 @@ test "OutPacket stores pool handle plus small metadata" {
 /// Useful for detecting fd leaks in tests that create sockets, files, etc.
 /// Returns 0 if /proc is unavailable (non-Linux or restricted).
 pub fn countOpenFds() usize {
-    var dir = std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = @import("fs_compat").openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();
@@ -113,7 +113,7 @@ test "countOpenFds returns nonzero on Linux" {
 test "countOpenFds detects new file descriptors" {
     const before = countOpenFds();
     // Open a file to create a new fd.
-    const f = std.fs.openFileAbsolute("/dev/null", .{}) catch return;
+    const f = @import("fs_compat").openFileAbsolute("/dev/null", .{}) catch return;
     const after = countOpenFds();
     f.close();
     const after_close = countOpenFds();
@@ -132,7 +132,7 @@ test "countOpenFds detects new file descriptors" {
 /// Useful for detecting thread leaks in tests that spawn workers.
 /// Returns 0 if /proc is unavailable (non-Linux or restricted).
 pub fn countThreads() usize {
-    var dir = std.fs.openDirAbsolute("/proc/self/task", .{ .iterate = true }) catch return 0;
+    var dir = @import("fs_compat").openDirAbsolute("/proc/self/task", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();

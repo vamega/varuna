@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const torrent = @import("../torrent/root.zig");
 const FilePriority = torrent.file_priority.FilePriority;
@@ -66,7 +66,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
         session: *const torrent.session.Session,
         /// File handles indexed by file_index.  A null entry means the file was
         /// skipped (do_not_download) and has not been created yet.
-        files: []?std.fs.File,
+        files: []?@import("fs_compat").File,
 
         pub fn init(
             allocator: std.mem.Allocator,
@@ -87,7 +87,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
             io: *IO,
             file_priorities: ?[]const FilePriority,
         ) !Self {
-            const files = try allocator.alloc(?std.fs.File, session.manifest.files.len);
+            const files = try allocator.alloc(?@import("fs_compat").File, session.manifest.files.len);
             errdefer allocator.free(files);
 
             // Track which files we successfully created so errdefer cleanup
@@ -106,11 +106,11 @@ pub fn PieceStoreOf(comptime IO: type) type {
                     }
                 }
 
-                if (std.fs.path.dirname(file_entry.full_path)) |dirname| {
-                    try std.fs.cwd().makePath(dirname);
+                if (@import("fs_compat").path.dirname(file_entry.full_path)) |dirname| {
+                    try @import("fs_compat").cwd().makePath(dirname);
                 }
 
-                const file = try std.fs.cwd().createFile(file_entry.full_path, .{
+                const file = try @import("fs_compat").cwd().createFile(file_entry.full_path, .{
                     .read = true,
                     .truncate = false,
                 });
@@ -145,15 +145,15 @@ pub fn PieceStoreOf(comptime IO: type) type {
         ///
         /// `io` is used only for the one-time `fallocate` against the
         /// newly-opened file; the store does not retain the pointer.
-        pub fn ensureFileOpen(self: *Self, io: *IO, file_index: usize) !std.fs.File {
+        pub fn ensureFileOpen(self: *Self, io: *IO, file_index: usize) !@import("fs_compat").File {
             if (self.files[file_index]) |f| return f;
 
             const file_entry = self.session.manifest.files[file_index];
-            if (std.fs.path.dirname(file_entry.full_path)) |dirname| {
-                try std.fs.cwd().makePath(dirname);
+            if (@import("fs_compat").path.dirname(file_entry.full_path)) |dirname| {
+                try @import("fs_compat").cwd().makePath(dirname);
             }
 
-            const file = try std.fs.cwd().createFile(file_entry.full_path, .{
+            const file = try @import("fs_compat").cwd().createFile(file_entry.full_path, .{
                 .read = true,
                 .truncate = false,
             });
@@ -510,7 +510,7 @@ const PreallocCtx = struct {
     /// Same length and ordering as `lengths`. Indexed by `slot.file_index`
     /// so `slot.needs_truncate` decisions don't need to walk the slots
     /// array.
-    files: []const ?std.fs.File,
+    files: []const ?@import("fs_compat").File,
     /// Per-file lengths, parallel to `files`.
     lengths: []const u64,
     /// Overall flag set if any completion took the fallback path; lets
@@ -594,7 +594,7 @@ fn truncateCallback(
 fn preallocateAll(
     allocator: std.mem.Allocator,
     io: anytype,
-    files: []const ?std.fs.File,
+    files: []const ?@import("fs_compat").File,
     file_entries: []const @import("manifest.zig").Manifest.File,
 ) !void {
     var open_count: usize = 0;
@@ -681,7 +681,7 @@ fn preallocateAll(
 
 /// Submit a single fallocate and wait for it. Used by `ensureFileOpen`
 /// for late-opened files (the lazy `do_not_download → normal` path).
-fn preallocateOne(io: anytype, file: std.fs.File, length: u64) !void {
+fn preallocateOne(io: anytype, file: @import("fs_compat").File, length: u64) !void {
     var c = io_interface.Completion{};
     var ctx = OneShotCtx{ .pending = 1 };
     try io.fallocate(
@@ -764,10 +764,10 @@ test "write piece data across multiple files" {
     const input =
         "d4:infod5:filesl" ++ "d6:lengthi3e4:pathl5:alphaee" ++ "d6:lengthi7e4:pathl4:beta5:gammaeee" ++ "4:name4:root" ++ "12:piece lengthi4e" ++ "6:pieces60:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345678ee";
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try std.fs.path.join(std.testing.allocator, &.{
+    const target_root = try @import("fs_compat").path.join(std.testing.allocator, &.{
         ".zig-cache",
         "tmp",
         &tmp.sub_path,
@@ -803,10 +803,10 @@ test "read piece data across multiple files" {
     const input =
         "d4:infod5:filesl" ++ "d6:lengthi3e4:pathl5:alphaee" ++ "d6:lengthi7e4:pathl4:beta5:gammaeee" ++ "4:name4:root" ++ "12:piece lengthi4e" ++ "6:pieces60:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345678ee";
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try std.fs.path.join(std.testing.allocator, &.{
+    const target_root = try @import("fs_compat").path.join(std.testing.allocator, &.{
         ".zig-cache",
         "tmp",
         &tmp.sub_path,
@@ -838,10 +838,10 @@ test "skip file with do_not_download priority" {
     const input =
         "d4:infod5:filesl" ++ "d6:lengthi3e4:pathl5:alphaee" ++ "d6:lengthi7e4:pathl4:beta5:gammaeee" ++ "4:name4:root" ++ "12:piece lengthi4e" ++ "6:pieces60:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345678ee";
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try std.fs.path.join(std.testing.allocator, &.{
+    const target_root = try @import("fs_compat").path.join(std.testing.allocator, &.{
         ".zig-cache",
         "tmp",
         &tmp.sub_path,
@@ -870,10 +870,10 @@ test "ensureFileOpen creates skipped file on demand" {
     const input =
         "d4:infod5:filesl" ++ "d6:lengthi3e4:pathl5:alphaee" ++ "d6:lengthi7e4:pathl4:beta5:gammaeee" ++ "4:name4:root" ++ "12:piece lengthi4e" ++ "6:pieces60:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345678ee";
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
 
-    const target_root = try std.fs.path.join(std.testing.allocator, &.{
+    const target_root = try @import("fs_compat").path.join(std.testing.allocator, &.{
         ".zig-cache",
         "tmp",
         &tmp.sub_path,

@@ -38,7 +38,7 @@ pub const Request = struct {
 };
 
 pub const Peer = struct {
-    address: std.net.Address,
+    address: @import("net_compat").Address,
 };
 
 pub const Response = struct {
@@ -87,7 +87,7 @@ pub fn parseCompactPeers(allocator: std.mem.Allocator, bytes: []const u8) ![]Pee
         const chunk = bytes[index * 6 ..][0..6];
         const port = std.mem.readInt(u16, chunk[4..6], .big);
         peer.* = .{
-            .address = std.net.Address.initIp4(.{ chunk[0], chunk[1], chunk[2], chunk[3] }, port),
+            .address = @import("net_compat").Address.initIp4(.{ chunk[0], chunk[1], chunk[2], chunk[3] }, port),
         };
     }
 
@@ -107,7 +107,7 @@ pub fn parseCompactPeers6(allocator: std.mem.Allocator, bytes: []const u8) ![]Pe
         const chunk = bytes[index * 18 ..][0..18];
         const port = std.mem.readInt(u16, chunk[16..18], .big);
         peer.* = .{
-            .address = std.net.Address.initIp6(chunk[0..16].*, port, 0, 0),
+            .address = @import("net_compat").Address.initIp6(chunk[0..16].*, port, 0, 0),
         };
     }
 

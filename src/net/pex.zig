@@ -48,7 +48,7 @@ pub const PeerFlags = packed struct(u8) {
 
 /// A single peer entry from a PEX message.
 pub const PexPeer = struct {
-    address: std.net.Address,
+    address: @import("net_compat").Address,
     flags: PeerFlags = .{},
 };
 
@@ -88,11 +88,11 @@ pub const CompactPeer = struct {
     data: [18]u8 = @as([18]u8, @splat(0)),
     len: u8 = 0,
 
-    pub fn fromAddress(addr: std.net.Address) CompactPeer {
+    pub fn fromAddress(addr: @import("net_compat").Address) CompactPeer {
         var result = CompactPeer{};
         switch (addr.any.family) {
-            std.posix.AF.INET => {
-                const ip4 = @as(*const std.posix.sockaddr.in, @ptrCast(@alignCast(&addr.any)));
+            @import("posix_compat").AF.INET => {
+                const ip4 = @as(*const @import("posix_compat").sockaddr.in, @ptrCast(@alignCast(&addr.any)));
                 const ip_bytes = std.mem.asBytes(&ip4.addr);
                 @memcpy(result.data[0..4], ip_bytes);
                 // `ip4.port` is already in network byte order (BE) — copying
@@ -104,8 +104,8 @@ pub const CompactPeer = struct {
                 @memcpy(result.data[4..6], std.mem.asBytes(&ip4.port));
                 result.len = compact_ipv4_size;
             },
-            std.posix.AF.INET6 => {
-                const ip6 = @as(*const std.posix.sockaddr.in6, @ptrCast(@alignCast(&addr.any)));
+            @import("posix_compat").AF.INET6 => {
+                const ip6 = @as(*const @import("posix_compat").sockaddr.in6, @ptrCast(@alignCast(&addr.any)));
                 const ip_bytes = std.mem.asBytes(&ip6.addr);
                 @memcpy(result.data[0..16], ip_bytes);
                 @memcpy(result.data[16..18], std.mem.asBytes(&ip6.port));
@@ -116,7 +116,7 @@ pub const CompactPeer = struct {
         return result;
     }
 
-    pub fn toAddress(self: CompactPeer) ?std.net.Address {
+    pub fn toAddress(self: CompactPeer) ?@import("net_compat").Address {
         if (self.len == compact_ipv4_size) {
             return addressFromCompactIpv4(self.data[0..compact_ipv4_size]);
         } else if (self.len == compact_ipv6_size) {
@@ -140,14 +140,14 @@ pub const TorrentPexState = struct {
     }
 
     /// Register a peer as connected.
-    pub fn addPeer(self: *TorrentPexState, allocator: std.mem.Allocator, addr: std.net.Address, flags: PeerFlags) void {
+    pub fn addPeer(self: *TorrentPexState, allocator: std.mem.Allocator, addr: @import("net_compat").Address, flags: PeerFlags) void {
         const key = CompactPeer.fromAddress(addr);
         if (key.len == 0) return;
         self.connected_peers.put(allocator, key, flags) catch {};
     }
 
     /// Remove a peer (disconnected).
-    pub fn removePeer(self: *TorrentPexState, addr: std.net.Address) void {
+    pub fn removePeer(self: *TorrentPexState, addr: @import("net_compat").Address) void {
         const key = CompactPeer.fromAddress(addr);
         if (key.len == 0) return;
         _ = self.connected_peers.remove(key);
@@ -377,18 +377,18 @@ pub fn buildPexMessage(
 
 // ── Compact address helpers ─────────────────────────────
 
-fn addressFromCompactIpv4(data: *const [compact_ipv4_size]u8) ?std.net.Address {
+fn addressFromCompactIpv4(data: *const [compact_ipv4_size]u8) ?@import("net_compat").Address {
     const port = std.mem.readInt(u16, data[4..6], .big);
     if (port == 0) return null;
     // Filter 0.0.0.0
     if (data[0] == 0 and data[1] == 0 and data[2] == 0 and data[3] == 0) return null;
-    return std.net.Address.initIp4(data[0..4].*, port);
+    return @import("net_compat").Address.initIp4(data[0..4].*, port);
 }
 
-fn addressFromCompactIpv6(data: *const [compact_ipv6_size]u8) ?std.net.Address {
+fn addressFromCompactIpv6(data: *const [compact_ipv6_size]u8) ?@import("net_compat").Address {
     const port = std.mem.readInt(u16, data[16..18], .big);
     if (port == 0) return null;
-    return std.net.Address.initIp6(data[0..16].*, port, 0, 0);
+    return @import("net_compat").Address.initIp6(data[0..16].*, port, 0, 0);
 }
 
 // ── Tests ────────────────────────────────────────────────
@@ -470,7 +470,7 @@ test "parse PEX message filters 0.0.0.0" {
 }
 
 test "CompactPeer roundtrip IPv4" {
-    const addr = std.net.Address.initIp4(.{ 192, 168, 1, 100 }, 51413);
+    const addr = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 100 }, 51413);
     const compact = CompactPeer.fromAddress(addr);
     try std.testing.expectEqual(@as(u8, compact_ipv4_size), compact.len);
 
@@ -479,7 +479,7 @@ test "CompactPeer roundtrip IPv4" {
 }
 
 test "CompactPeer roundtrip IPv6" {
-    const addr = std.net.Address.initIp6(
+    const addr = @import("net_compat").Address.initIp6(
         .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
         51413,
         0,
@@ -500,8 +500,8 @@ test "build PEX message with added peers" {
     defer peer_pex.deinit(std.testing.allocator);
 
     // Add some peers to the torrent
-    const addr1 = std.net.Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
-    const addr2 = std.net.Address.initIp4(.{ 10, 0, 0, 1 }, 51413);
+    const addr1 = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
+    const addr2 = @import("net_compat").Address.initIp4(.{ 10, 0, 0, 1 }, 51413);
     torrent_pex.addPeer(std.testing.allocator, addr1, .{ .seed = true });
     torrent_pex.addPeer(std.testing.allocator, addr2, .{});
 
@@ -526,7 +526,7 @@ test "build PEX message with dropped peers" {
     defer peer_pex.deinit(std.testing.allocator);
 
     // First exchange: tell peer about addr1
-    const addr1 = std.net.Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
+    const addr1 = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
     torrent_pex.addPeer(std.testing.allocator, addr1, .{});
 
     const payload1 = try buildPexMessage(std.testing.allocator, &torrent_pex, &peer_pex) orelse
@@ -567,7 +567,7 @@ test "build PEX message returns null after sync" {
     var peer_pex = PexState{};
     defer peer_pex.deinit(std.testing.allocator);
 
-    const addr1 = std.net.Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
+    const addr1 = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
     torrent_pex.addPeer(std.testing.allocator, addr1, .{});
 
     // First exchange
@@ -595,7 +595,7 @@ test "TorrentPexState add and remove" {
     var state = TorrentPexState{};
     defer state.deinit(std.testing.allocator);
 
-    const addr = std.net.Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
+    const addr = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 1 }, 6881);
     state.addPeer(std.testing.allocator, addr, .{ .seed = true });
     try std.testing.expectEqual(@as(u32, 1), state.connected_peers.count());
 
@@ -613,7 +613,7 @@ test "max_added_per_message is respected" {
     // Add more peers than the limit
     for (0..max_added_per_message + 10) |i| {
         const port: u16 = @intCast(10000 + i);
-        const addr = std.net.Address.initIp4(.{ 192, 168, 1, 1 }, port);
+        const addr = @import("net_compat").Address.initIp4(.{ 192, 168, 1, 1 }, port);
         torrent_pex.addPeer(std.testing.allocator, addr, .{});
     }
 
@@ -637,7 +637,7 @@ test "capped dropped peers remain pending for later messages" {
 
     for (0..max_dropped_per_message + 10) |i| {
         const port: u16 = @intCast(10000 + i);
-        const addr = std.net.Address.initIp4(.{ 10, 0, 0, @intCast((i % 250) + 1) }, port);
+        const addr = @import("net_compat").Address.initIp4(.{ 10, 0, 0, @intCast((i % 250) + 1) }, port);
         try peer_pex.sent_peers.put(std.testing.allocator, CompactPeer.fromAddress(addr), {});
     }
 
@@ -674,7 +674,10 @@ test "parse PEX message with multiple IPv4 peers" {
 
 test "fuzz PEX message parser" {
     try std.testing.fuzz({}, struct {
-        fn run(_: void, input: []const u8) anyerror!void {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const len = smith.slice(&buf);
+            const input = buf[0..len];
             var msg = parsePexMessage(std.testing.allocator, input) catch return;
             msg.deinit(std.testing.allocator);
         }

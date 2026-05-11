@@ -64,7 +64,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
@@ -197,14 +197,14 @@ pub const BlockingOpPool = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
 
     // Submission queue: backend pushes (under EL thread), workers pop.
-    pending_mutex: std.Thread.Mutex = .{},
-    pending_cond: std.Thread.Condition = .{},
-    pending: std.ArrayListUnmanaged(PendingEntry) = .{},
+    pending_mutex: @import("sync_compat").Mutex = .{},
+    pending_cond: @import("sync_compat").Condition = .{},
+    pending: std.ArrayListUnmanaged(PendingEntry) = .empty,
     pending_capacity: u32,
 
     // Result queue: workers push, backend drains in `tick`.
-    completed_mutex: std.Thread.Mutex = .{},
-    completed: std.ArrayListUnmanaged(Completed) = .{},
+    completed_mutex: @import("sync_compat").Mutex = .{},
+    completed: std.ArrayListUnmanaged(Completed) = .empty,
 
     // In-flight count: pending entries dequeued by a worker but not yet
     // pushed onto `completed`. Surface for `hasPendingWork` so the
@@ -495,7 +495,7 @@ fn executeFsync(op: ifc.FsyncOp) anyerror!void {
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
         const rc = if (op.datasync) linux.fdatasync(op.fd) else linux.fsync(op.fd);
-        switch (linux.E.init(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => return,
             .IO => return error.InputOutput,
             .NOSPC => return error.NoSpaceLeft,
@@ -524,7 +524,7 @@ fn executeFallocate(op: ifc.FallocateOp) anyerror!void {
             @intCast(op.offset),
             @intCast(op.len),
         );
-        switch (linux.E.init(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => return,
             .NOSPC => return error.NoSpaceLeft,
             .OPNOTSUPP => return error.OperationNotSupported,
@@ -587,7 +587,7 @@ fn executeUnlinkAt(op: ifc.UnlinkAtOp) anyerror!void {
 fn executeStatx(op: ifc.StatxOp) anyerror!void {
     if (comptime builtin.target.os.tag == .linux) {
         const rc = std.os.linux.statx(op.dir_fd, op.path, op.flags, op.mask, op.buf);
-        return switch (std.os.linux.E.init(rc)) {
+        return switch (std.os.linux.errno(rc)) {
             .SUCCESS => {},
             else => |err| ifc.linuxErrnoToError(err),
         };
@@ -595,7 +595,7 @@ fn executeStatx(op: ifc.StatxOp) anyerror!void {
 
     const st = try posix.fstatatZ(op.dir_fd, op.path, op.flags);
     op.buf.* = std.mem.zeroes(std.os.linux.Statx);
-    op.buf.mask = op.mask & std.os.linux.STATX_BASIC_STATS;
+    op.buf.mask = op.mask;
     op.buf.blksize = @intCast(@max(st.blksize, 0));
     op.buf.nlink = @intCast(@max(st.nlink, 0));
     op.buf.uid = @intCast(st.uid);
@@ -609,13 +609,13 @@ fn executeStatx(op: ifc.StatxOp) anyerror!void {
 fn executeGetdents(op: ifc.GetdentsOp) anyerror!usize {
     if (comptime builtin.target.os.tag == .linux) {
         const rc = std.os.linux.getdents64(op.fd, op.buf.ptr, op.buf.len);
-        return switch (std.os.linux.E.init(rc)) {
+        return switch (std.os.linux.errno(rc)) {
             .SUCCESS => @intCast(rc),
             else => |err| ifc.linuxErrnoToError(err),
         };
     }
 
-    var dir: std.fs.Dir = .{ .fd = op.fd };
+    var dir: @import("fs_compat").Dir = .{ .fd = op.fd };
     var iter = dir.iterateAssumeFirstIteration();
     var out: usize = 0;
     var index: usize = 0;
@@ -647,7 +647,7 @@ fn executeCopyFileChunk(op: ifc.CopyFileChunkOp, scratch: []u8) anyerror!usize {
             var off_in: i64 = @intCast(op.src_offset + total);
             var off_out: i64 = @intCast(op.dst_offset + total);
             const rc = std.os.linux.copy_file_range(op.src_fd, &off_in, op.dst_fd, &off_out, remaining, 0);
-            switch (std.os.linux.E.init(rc)) {
+            switch (std.os.linux.errno(rc)) {
                 .SUCCESS => {
                     const n: usize = @intCast(rc);
                     if (n == 0) return total;
@@ -782,7 +782,7 @@ fn executeMmapSetup(op: MmapSetupOp) anyerror!MappedRegion {
     const mapped = try posix.mmap(
         null,
         file_len,
-        posix.PROT.READ | posix.PROT.WRITE,
+        .{ .READ = true, .WRITE = true },
         .{ .TYPE = .SHARED },
         op.fd,
         0,
@@ -800,7 +800,7 @@ fn setNonblockCloexec(fd: posix.fd_t) !void {
     _ = try posix.fcntl(fd, posix.F.SETFD, fdflags | posix.FD_CLOEXEC);
 }
 
-fn fileKindToDirentType(kind: std.fs.File.Kind) u8 {
+fn fileKindToDirentType(kind: @import("fs_compat").File.Kind) u8 {
     return switch (kind) {
         .block_device => std.os.linux.DT.BLK,
         .character_device => std.os.linux.DT.CHR,
@@ -898,7 +898,7 @@ test "BlockingOpPool: tryCancelPending removes a pending op and pushes Cancelled
     try pool.submit(.{ .fsync = .{ .fd = -1, .datasync = true } }, &c);
     try testing.expect(pool.tryCancelPending(&c));
 
-    var swap: std.ArrayListUnmanaged(Completed) = .{};
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
     defer swap.deinit(testing.allocator);
     try pool.drainCompletedInto(&swap);
     try testing.expectEqual(@as(usize, 1), swap.items.len);
@@ -921,7 +921,7 @@ test "BlockingOpPool: write then read round-trip via the worker" {
     });
     defer pool.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("pool_round_trip", .{ .read = true, .truncate = true });
     defer file.close();
@@ -936,13 +936,13 @@ test "BlockingOpPool: write then read round-trip via the worker" {
     } }, &write_c);
 
     // Wait for the write to land.
-    var swap: std.ArrayListUnmanaged(Completed) = .{};
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
     defer swap.deinit(testing.allocator);
     var attempts: u32 = 0;
     while (attempts < 200) : (attempts += 1) {
         try pool.drainCompletedInto(&swap);
         if (swap.items.len > 0) break;
-        std.Thread.sleep(1 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(usize, 1), swap.items.len);
     switch (swap.items[0].result) {
@@ -963,7 +963,7 @@ test "BlockingOpPool: write then read round-trip via the worker" {
     while (attempts < 200) : (attempts += 1) {
         try pool.drainCompletedInto(&swap);
         if (swap.items.len > 0) break;
-        std.Thread.sleep(1 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(usize, 1), swap.items.len);
     switch (swap.items[0].result) {
@@ -991,13 +991,13 @@ test "BlockingOpPool: bad fd surfaces as an error result (fault injection)" {
         .offset = 0,
     } }, &c);
 
-    var swap: std.ArrayListUnmanaged(Completed) = .{};
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
     defer swap.deinit(testing.allocator);
     var attempts: u32 = 0;
     while (attempts < 200) : (attempts += 1) {
         try pool.drainCompletedInto(&swap);
         if (swap.items.len > 0) break;
-        std.Thread.sleep(1 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(usize, 1), swap.items.len);
     switch (swap.items[0].result) {
@@ -1020,7 +1020,7 @@ test "BlockingOpPool: stress — N workers drain M ops from a small queue" {
     });
     defer pool.deinit();
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = @import("fs_compat").tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile("stress_target", .{ .read = true, .truncate = true });
     defer file.close();
@@ -1040,7 +1040,7 @@ test "BlockingOpPool: stress — N workers drain M ops from a small queue" {
         } }, &completions[i]);
     }
 
-    var swap: std.ArrayListUnmanaged(Completed) = .{};
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
     defer swap.deinit(testing.allocator);
     var seen: u32 = 0;
     var attempts: u32 = 0;
@@ -1054,7 +1054,7 @@ test "BlockingOpPool: stress — N workers drain M ops from a small queue" {
         }
         seen += @intCast(swap.items.len);
         swap.clearRetainingCapacity();
-        if (seen < total_ops) std.Thread.sleep(1 * std.time.ns_per_ms);
+        if (seen < total_ops) @import("thread_compat").sleep(1 * std.time.ns_per_ms);
     }
     try testing.expectEqual(total_ops, seen);
 }
@@ -1076,7 +1076,7 @@ test "BlockingOpPool: hasPendingWork tracks pending and in-flight" {
     // After cancel, an entry is on `completed`; still has pending work.
     try testing.expect(pool.hasPendingWork());
 
-    var swap: std.ArrayListUnmanaged(Completed) = .{};
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
     defer swap.deinit(testing.allocator);
     try pool.drainCompletedInto(&swap);
     try testing.expect(!pool.hasPendingWork());
@@ -1097,7 +1097,7 @@ test "BlockingOpPool: deinit cancels still-pending submissions" {
     // `completed` so the backend's final drain delivers
     // OperationCanceled. We can't observe that after deinit (the pool is
     // freed); instead we assert it via a manual drain BEFORE deinit:
-    var swap: std.ArrayListUnmanaged(Completed) = .{};
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
     defer swap.deinit(testing.allocator);
     pool.deinit();
     // The pool memory is gone — the test's purpose is to confirm `deinit`
@@ -1126,7 +1126,7 @@ test "BlockingOpPool: wakeup callback fires after each completion" {
 
     var attempts: u32 = 0;
     while (Box.hits.load(.acquire) == 0 and attempts < 200) : (attempts += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
+        @import("thread_compat").sleep(1 * std.time.ns_per_ms);
     }
     try testing.expect(Box.hits.load(.acquire) >= 1);
 }

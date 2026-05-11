@@ -1,5 +1,5 @@
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const HugePageCache = @import("../storage/huge_page_cache.zig").HugePageCache;
 
 pub const PieceBuffer = struct {

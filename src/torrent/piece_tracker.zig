@@ -13,8 +13,8 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 ///   the lowest-index eligible piece instead of the rarest, enabling streaming
 ///   playback while downloading.
 pub const PieceTracker = struct {
-    mutex: std.Thread.Mutex = .{},
-    progress_cond: std.Thread.Condition = .{},
+    mutex: @import("sync_compat").Mutex = .{},
+    progress_cond: @import("sync_compat").Condition = .{},
     complete: Bitfield,
     in_progress: Bitfield,
     /// Optional mask of pieces we actually want. null = want everything.

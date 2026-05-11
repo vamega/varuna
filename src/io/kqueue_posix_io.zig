@@ -89,7 +89,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -167,7 +167,7 @@ inline fn kqueueState(c: *Completion) *KqueueState {
     return c.backendStateAs(KqueueState);
 }
 
-fn fileKindToDirentType(kind: std.fs.File.Kind) u8 {
+fn fileKindToDirentType(kind: @import("fs_compat").File.Kind) u8 {
     return switch (kind) {
         .block_device => linux.DT.BLK,
         .character_device => linux.DT.CHR,
@@ -248,17 +248,17 @@ pub const KqueuePosixIO = struct {
 
     /// Staged kevent submissions awaiting flush in the next tick.
     /// Bounded by `cfg.pending_capacity`; allocated in `init`.
-    pending_changes: std.ArrayListUnmanaged(PendingChange) = .{},
+    pending_changes: std.ArrayListUnmanaged(PendingChange) = .empty,
 
     /// Completions ready to fire their callbacks. Drained at the end of
     /// each tick.
-    completed: std.ArrayListUnmanaged(CompletedEntry) = .{},
+    completed: std.ArrayListUnmanaged(CompletedEntry) = .empty,
 
     /// Min-heap of pending timers, keyed by absolute monotonic deadline.
     /// Bounded by `cfg.timer_capacity`. Heap operations bump the
     /// `timer_index` field on each entry's KqueueState so that `cancel`
     /// can locate it in O(1).
-    timers: std.ArrayListUnmanaged(TimerEntry) = .{},
+    timers: std.ArrayListUnmanaged(TimerEntry) = .empty,
 
     cfg: Config,
     allocator: std.mem.Allocator,
@@ -268,7 +268,7 @@ pub const KqueuePosixIO = struct {
     /// NOTE_TRIGGER on the registered EVFILT_USER kevent.
     pool: *BlockingOpPool,
     /// Scratch buffer reused across ticks for `pool.drainCompletedInto`.
-    pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .{},
+    pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .empty,
     /// Counts blocking ops in flight on the pool. Used by the kevent
     /// timeout calc so we wait for the EVFILT_USER wake when the
     /// readiness side has nothing else to do.
@@ -909,7 +909,7 @@ pub const KqueuePosixIO = struct {
             };
             // No SOCK_NONBLOCK on macOS, so accept() doesn't honour the
             // flag at the syscall level — we set it via fcntl above.
-            const accepted_addr = std.net.Address{ .any = @as(*posix.sockaddr, @ptrCast(@alignCast(&addr))).* };
+            const accepted_addr = @import("net_compat").Address{ .any = @as(*posix.sockaddr, @ptrCast(@alignCast(&addr))).* };
             self.pushCompleted(c, .{ .accept = .{ .fd = fd, .addr = accepted_addr } });
             // Multishot emulation: re-park on EVFILT_READ for the next.
             if (op.multishot) try self.parkOnFilter(c, op.fd, std.c.EVFILT.READ);
@@ -1181,7 +1181,7 @@ pub const KqueuePosixIO = struct {
 /// be circular. SimIO has its own logical clock; this code only runs on
 /// real macOS/BSD kqueue.
 inline fn monotonicNs() u64 {
-    return @intCast(std.time.nanoTimestamp());
+    return @intCast(@import("time_compat").nanoTimestamp());
 }
 
 fn makeKevent(ident: usize, filter: i16, udata: usize) posix.Kevent {
@@ -1272,10 +1272,10 @@ fn setNonblockCloexec(fd: posix.fd_t) !void {
 // PollOp helpers — small extensions used by the retry path. Defined out
 // of line so the contract type stays free of backend-specific helpers.
 fn opFilterIsRead(op: ifc.PollOp) bool {
-    return (op.events & std.posix.POLL.IN) != 0;
+    return (op.events & @import("posix_compat").POLL.IN) != 0;
 }
 fn opFilterIsWrite(op: ifc.PollOp) bool {
-    return (op.events & std.posix.POLL.OUT) != 0;
+    return (op.events & @import("posix_compat").POLL.OUT) != 0;
 }
 
 // ── Tests (mock-based; comptime-skip platform-specific ones) ─

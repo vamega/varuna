@@ -32,7 +32,7 @@ const slot_c: u16 = 3;
 // Stub address for tests that don't care about per-peer attribution
 // (the protocol-level algorithm doesn't depend on addresses; only the
 // EL-side smart-ban Phase 2 path reads `BlockInfo.delivered_address`).
-const test_address = std.net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+const test_address = @import("net_compat").Address.initIp4(.{ 0, 0, 0, 0 }, 0);
 
 const piece_size: u32 = 16 * 4 * 1024; // 64 KiB → 4 blocks of 16 KiB
 const block_count: u16 = 4;
@@ -206,7 +206,7 @@ test "multi-source: piece-completion lifecycle preserves attribution" {
     // contributing different blocks. The attribution snapshot
     // (`peer_policy.snapshotAttributionForSmartBan`) walks
     // `block_infos[i].peer_slot` and produces the
-    // `[]?std.net.Address` payload that `SmartBan.snapshotAttribution`
+    // `[]?@import("net_compat").Address` payload that `SmartBan.snapshotAttribution`
     // stores. This test confirms the snapshot input is intact.
     const allocator = testing.allocator;
     const dp = try makeDP(allocator);

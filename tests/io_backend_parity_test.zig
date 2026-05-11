@@ -8,7 +8,7 @@
 //! enforceable at the build, not just a doc-comment promise.
 
 const std = @import("std");
-const posix = std.posix;
+const posix = @import("posix_compat");
 const linux = std.os.linux;
 const testing = std.testing;
 
@@ -186,7 +186,7 @@ fn runDirectoryOpsRoundTrip(
                 .dir_fd = root_fd,
                 .path = "stage/file.tmp",
                 .flags = linux.AT.SYMLINK_NOFOLLOW,
-                .mask = linux.STATX_TYPE | linux.STATX_SIZE,
+                .mask = .{ .TYPE = true, .SIZE = true },
                 .buf = &st,
             },
             &c,
@@ -199,8 +199,8 @@ fn runDirectoryOpsRoundTrip(
             .statx => |r| try r,
             else => try testing.expect(false),
         }
-        try testing.expect(st.mask & linux.STATX_TYPE != 0);
-        try testing.expect(st.mask & linux.STATX_SIZE != 0);
+        try testing.expect(st.mask.TYPE);
+        try testing.expect(st.mask.SIZE);
         try testing.expectEqual(@as(u64, 0), st.size);
         try testing.expect((st.mode & linux.S.IFMT) == linux.S.IFREG);
     }
@@ -433,6 +433,6 @@ test "RealIO and SimIO both perform fd-relative directory ops" {
 
         var io = RealIO.init(.{ .entries = 16 }) catch return;
         defer io.deinit();
-        try runDirectoryOpsRoundTrip(RealIO, &io, tmp.dir.fd, drainReal);
+        try runDirectoryOpsRoundTrip(RealIO, &io, tmp.dir.handle, drainReal);
     }
 }

@@ -6,7 +6,7 @@ const utp_handler = @import("utp_handler.zig");
 
 /// Process a UDP datagram as a DHT/KRPC message.
 /// Called from the uTP recv handler when the first byte is 'd' (bencode dict).
-pub fn handleDhtRecv(self: anytype, data: []const u8, sender: std.net.Address) void {
+pub fn handleDhtRecv(self: anytype, data: []const u8, sender: @import("net_compat").Address) void {
     const engine = self.dht_engine orelse return;
     engine.handleIncoming(data, sender);
 

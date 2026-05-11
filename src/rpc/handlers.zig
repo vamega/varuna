@@ -1031,7 +1031,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             defer SessionManager.freePropertiesInfo(allocator, info);
 
             // Time active since added
-            const now = std.time.timestamp();
+            const now = @import("time_compat").timestamp();
             const time_active: i64 = now - info.added_on;
             const v2_hex = compat.formatInfoHashV2(info.info_hash_v2);
             const v2_str: []const u8 = if (v2_hex) |*hex| hex else "";
@@ -2054,7 +2054,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 signal.requestShutdown();
             } else {
                 el.draining = true;
-                el.drain_deadline = std.time.timestamp() + @as(i64, @intCast(timeout));
+                el.drain_deadline = @import("time_compat").timestamp() + @as(i64, @intCast(timeout));
                 signal.requestShutdown();
             }
 

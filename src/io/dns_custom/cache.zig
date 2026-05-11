@@ -43,7 +43,7 @@ pub const Cache = struct {
     };
 
     pub const Positive = struct {
-        address: std.net.Address,
+        address: @import("net_compat").Address,
         expires_at: i64,
     };
 
@@ -83,7 +83,7 @@ pub const Cache = struct {
         self: *Cache,
         allocator: std.mem.Allocator,
         host: []const u8,
-        address: std.net.Address,
+        address: @import("net_compat").Address,
         answer_ttl_s: u32,
         bounds: TtlBoundsType,
         now: i64,
@@ -103,7 +103,7 @@ pub const Cache = struct {
         self: *Cache,
         allocator: std.mem.Allocator,
         host: []const u8,
-        address: std.net.Address,
+        address: @import("net_compat").Address,
         expires_at: i64,
     ) std.mem.Allocator.Error!void {
         try self.put(allocator, host, .{ .positive = .{
@@ -223,7 +223,7 @@ test "Cache.get returns null on cold miss" {
 test "Cache.putPositive then get returns positive entry within TTL" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     try c.putPositive(testing.allocator, "a.test", addr, 600, TtlBounds.default, 1000);
 
     const got = c.get("a.test", 1500);
@@ -237,7 +237,7 @@ test "Cache.putPositive then get returns positive entry within TTL" {
 test "Cache TTL is clamped to bounds.cap" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     // answer_ttl 86400 (1 day) clamped to default cap 3600
     try c.putPositive(testing.allocator, "a.test", addr, 86400, TtlBounds.default, 1000);
     const got = c.get("a.test", 1000).?;
@@ -250,7 +250,7 @@ test "Cache TTL is clamped to bounds.cap" {
 test "Cache TTL is clamped to bounds.floor" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     // answer_ttl 0 (server returning 0 during a migration) clamped to floor 30
     try c.putPositive(testing.allocator, "a.test", addr, 0, TtlBounds.default, 1000);
     const got = c.get("a.test", 1000).?;
@@ -263,7 +263,7 @@ test "Cache TTL is clamped to bounds.floor" {
 test "Cache.get returns null on expired entry" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     try c.putPositive(testing.allocator, "a.test", addr, 60, TtlBounds.default, 1000);
     // bounds floor is 30, so TTL=60 is honored. Expires at 1060.
     try testing.expect(c.get("a.test", 1059) != null);
@@ -289,8 +289,8 @@ test "Cache.putNegative caches NXDOMAIN for floor seconds" {
 test "Cache.put updates existing entry without duplication" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr1 = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
-    const addr2 = std.net.Address.initIp4(.{ 5, 6, 7, 8 }, 0);
+    const addr1 = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr2 = @import("net_compat").Address.initIp4(.{ 5, 6, 7, 8 }, 0);
     try c.putPositive(testing.allocator, "a.test", addr1, 60, TtlBounds.default, 1000);
     try c.putPositive(testing.allocator, "a.test", addr2, 60, TtlBounds.default, 2000);
     try testing.expectEqual(@as(u32, 1), c.count());
@@ -304,7 +304,7 @@ test "Cache.put updates existing entry without duplication" {
 test "Cache.put evicts oldest at capacity" {
     var c = Cache.init(4);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
 
     try c.putPositive(testing.allocator, "a.test", addr, 30, TtlBounds.default, 1000);
     try c.putPositive(testing.allocator, "b.test", addr, 60, TtlBounds.default, 1000);
@@ -322,7 +322,7 @@ test "Cache.put evicts oldest at capacity" {
 test "Cache.invalidate removes entry" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     try c.putPositive(testing.allocator, "a.test", addr, 60, TtlBounds.default, 1000);
     try testing.expectEqual(@as(u32, 1), c.count());
     c.invalidate(testing.allocator, "a.test");
@@ -332,7 +332,7 @@ test "Cache.invalidate removes entry" {
 test "Cache.clearAll empties cache" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     try c.putPositive(testing.allocator, "a.test", addr, 60, TtlBounds.default, 1000);
     try c.putPositive(testing.allocator, "b.test", addr, 60, TtlBounds.default, 1000);
     try testing.expectEqual(@as(u32, 2), c.count());
@@ -343,7 +343,7 @@ test "Cache.clearAll empties cache" {
 test "Cache.sweepExpired drops expired entries" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     try c.putPositive(testing.allocator, "a.test", addr, 30, TtlBounds.default, 1000);
     try c.putPositive(testing.allocator, "b.test", addr, 60, TtlBounds.default, 1000);
     try c.putPositive(testing.allocator, "c.test", addr, 9000, TtlBounds.default, 1000);
@@ -358,7 +358,7 @@ test "Cache.sweepExpired drops expired entries" {
 test "Cache: positive then negative replaces entry kind" {
     var c = Cache.init(Cache.default_capacity);
     defer c.deinit(testing.allocator);
-    const addr = std.net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
+    const addr = @import("net_compat").Address.initIp4(.{ 1, 2, 3, 4 }, 0);
     try c.putPositive(testing.allocator, "x.test", addr, 60, TtlBounds.default, 1000);
     try c.putNegative(testing.allocator, "x.test", .nx_domain, TtlBounds.default, 2000);
     try testing.expectEqual(@as(u32, 1), c.count());
