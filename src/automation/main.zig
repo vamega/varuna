@@ -191,20 +191,15 @@ const TorrentSnapshot = struct {
     dl_speed: u64 = 0,
 };
 
-pub fn main(init: std.process.Init.Minimal) !void {
-    var gpa_state = std.heap.DebugAllocator(.{}){};
-    defer {
-        const status = gpa_state.deinit();
-        if (status != .ok) std.debug.panic("leaked memory in varuna-automation", .{});
-    }
-    const allocator = gpa_state.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
-    var shell = try Shell.init(allocator, init);
+    var shell = try Shell.init(allocator, init.minimal, init.io);
     defer shell.deinit();
 
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
-    const args = try allocArgs(args_arena.allocator(), init);
+    const args = try allocArgs(args_arena.allocator(), init.minimal);
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
         printUsage();
@@ -539,7 +534,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     const start_seconds = Shell.nowSeconds();
     if (!config.skip_build) try buildForBackend(shell, config.zig_exe, config.backend, config.build_extra_args);
 
-    const work_dir = config.work_dir orelse try shell.createTempDir("varuna-swarm");
+    const work_dir = if (config.work_dir) |dir| try shell.absPath(dir) else try shell.createTempDir("varuna-swarm");
     try shell.makePath(work_dir);
     const seed_root = try shell.path(&.{ work_dir, "seed-root" });
     const download_root = try shell.path(&.{ work_dir, "download-root" });
@@ -775,9 +770,21 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
     const start = Shell.nowSeconds();
     var final_snapshots: []TorrentSnapshot = &.{};
     defer freeSnapshots(shell.allocator, final_snapshots);
+    var snapshot_failures: u32 = 0;
     while (Shell.nowSeconds() - start < @as(f64, @floatFromInt(config.duration_seconds))) {
+        const next_snapshots = apiTorrentSnapshots(shell, config.api_port, sid) catch |err| {
+            snapshot_failures += 1;
+            std.debug.print(
+                "warning: torrent snapshot poll failed ({d}/10): {s}\n",
+                .{ snapshot_failures, @errorName(err) },
+            );
+            if (snapshot_failures >= 10) return err;
+            thread.sleep(std.time.ns_per_s);
+            continue;
+        };
+        snapshot_failures = 0;
         freeSnapshots(shell.allocator, final_snapshots);
-        final_snapshots = try apiTorrentSnapshots(shell, config.api_port, sid);
+        final_snapshots = next_snapshots;
         const elapsed = Shell.nowSeconds() - start;
         for (final_snapshots) |snapshot| {
             const line = try shell.fmt("{d:.3}\t{s}\t{s}\t{d:.6}\t{d}\t{d}\t{d}\n", .{
@@ -1045,9 +1052,21 @@ fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary
     const start = Shell.nowSeconds();
     var final_snapshots: []TorrentSnapshot = &.{};
     defer freeSnapshots(shell.allocator, final_snapshots);
+    var snapshot_failures: u32 = 0;
     while (Shell.nowSeconds() - start < @as(f64, @floatFromInt(config.duration_seconds))) {
+        const next_snapshots = apiTorrentSnapshots(shell, config.api_port, sid) catch |err| {
+            snapshot_failures += 1;
+            std.debug.print(
+                "warning: torrent snapshot poll failed ({d}/10): {s}\n",
+                .{ snapshot_failures, @errorName(err) },
+            );
+            if (snapshot_failures >= 10) return err;
+            thread.sleep(std.time.ns_per_s);
+            continue;
+        };
+        snapshot_failures = 0;
         freeSnapshots(shell.allocator, final_snapshots);
-        final_snapshots = try apiTorrentSnapshots(shell, config.api_port, sid);
+        final_snapshots = next_snapshots;
         const elapsed = Shell.nowSeconds() - start;
         for (final_snapshots) |snapshot| {
             const line = try shell.fmt("{d:.3}\t{s}\t{s}\t{d:.6}\t{d}\t{d}\t{d}\n", .{

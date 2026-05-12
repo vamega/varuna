@@ -17,6 +17,7 @@ const Shell = @This();
 
 allocator: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
+io: std.Io,
 root: []const u8,
 env: std.process.Environ.Map,
 
@@ -35,7 +36,7 @@ pub const RunOptions = struct {
     max_output_bytes: usize = 16 * 1024 * 1024,
 };
 
-pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal) !Shell {
+pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal, io: std.Io) !Shell {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
@@ -46,6 +47,7 @@ pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal
     return .{
         .allocator = allocator,
         .arena = arena,
+        .io = io,
         .root = root,
         .env = env,
     };
@@ -63,6 +65,11 @@ pub fn fmt(self: *Shell, comptime format: []const u8, args: anytype) ![]const u8
 
 pub fn path(self: *Shell, parts: []const []const u8) ![]const u8 {
     return try fs.path.join(self.arena.allocator(), parts);
+}
+
+pub fn absPath(self: *Shell, path_name: []const u8) ![]const u8 {
+    if (fs.path.isAbsolute(path_name)) return path_name;
+    return try self.path(&.{ self.root, path_name });
 }
 
 pub fn envOpt(self: *Shell, name: []const u8) ?[]const u8 {
@@ -118,7 +125,7 @@ pub fn exec(self: *Shell, argv: []const []const u8, options: RunOptions) !void {
 
 pub fn execCapture(self: *Shell, argv: []const []const u8, options: RunOptions) !RunResult {
     printCommand(argv);
-    const result = try std.process.run(self.allocator, processIo(), .{
+    const result = try std.process.run(self.allocator, self.io, .{
         .argv = argv,
         .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
         .environ_map = &self.env,
@@ -146,7 +153,7 @@ pub fn spawnLogged(
 ) !ManagedProcess {
     printCommand(argv);
     const argv_owned = try self.arena.allocator().dupe([]const u8, argv);
-    var child = try std.process.spawn(processIo(), .{
+    var child = try std.process.spawn(self.io, .{
         .argv = argv_owned,
         .cwd = if (cwd) |cwd_path| .{ .path = cwd_path } else .inherit,
         .environ_map = &self.env,
@@ -154,7 +161,7 @@ pub fn spawnLogged(
         .stdout = .pipe,
         .stderr = .pipe,
     });
-    errdefer child.kill(processIo());
+    errdefer child.kill(self.io);
 
     const stdout_path = try self.arena.allocator().dupe(u8, stdout_log_path);
     const stderr_path = try self.arena.allocator().dupe(u8, stderr_log_path);
@@ -171,6 +178,7 @@ pub fn spawnLogged(
 
     return .{
         .child = child,
+        .io = self.io,
         .stdout_thread = stdout_thread,
         .stderr_thread = stderr_thread,
         .alive = true,
@@ -179,8 +187,8 @@ pub fn spawnLogged(
 }
 
 pub fn waitForTcp(self: *Shell, host: []const u8, port: u16, timeout_ms: u64) !void {
-    const deadline = wallMilliTimestamp() + @as(i64, @intCast(timeout_ms));
-    while (wallMilliTimestamp() < deadline) {
+    const deadline = wallMilliTimestampFor(self.io) + @as(i64, @intCast(timeout_ms));
+    while (wallMilliTimestampFor(self.io) < deadline) {
         if (net.tcpConnectToHost(self.allocator, host, port)) |stream| {
             stream.close();
             return;
@@ -197,6 +205,7 @@ pub fn nowSeconds() f64 {
 
 pub const ManagedProcess = struct {
     child: std.process.Child,
+    io: std.Io,
     stdout_thread: std.Thread,
     stderr_thread: std.Thread,
     alive: bool,
@@ -204,7 +213,7 @@ pub const ManagedProcess = struct {
 
     pub fn stop(self: *ManagedProcess) void {
         if (self.alive) {
-            self.child.kill(processIo());
+            self.child.kill(self.io);
             self.alive = false;
         }
         if (!self.joined) {
@@ -215,7 +224,7 @@ pub const ManagedProcess = struct {
     }
 
     pub fn wait(self: *ManagedProcess) !std.process.Child.Term {
-        const term = try self.child.wait(processIo());
+        const term = try self.child.wait(self.io);
         self.alive = false;
         if (!self.joined) {
             self.stdout_thread.join();
@@ -226,12 +235,16 @@ pub const ManagedProcess = struct {
     }
 };
 
-fn processIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
+fn wallNowFor(io: std.Io) std.Io.Timestamp {
+    return std.Io.Timestamp.now(io, .real);
+}
+
+fn wallMilliTimestampFor(io: std.Io) i64 {
+    return wallNowFor(io).toMilliseconds();
 }
 
 fn wallNow() std.Io.Timestamp {
-    return std.Io.Timestamp.now(processIo(), .real);
+    return std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real);
 }
 
 fn wallMilliTimestamp() i64 {
