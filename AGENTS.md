@@ -103,6 +103,7 @@ Rules:
 - avoid adding new shell scripts for repeatable repo automation; add Zig code under `src/automation/` or a focused tool binary instead
 - when touching existing shell-driven workflows, prefer migrating them to `src/automation/` and calling them from `build.zig`
 - do not rely on direct-file `zig test src/...`; this repo is wired through `build.zig`
+- never hardcode a port that a test binds: bind port 0 and read it back, or use `shell.envPortOrFree` / `shell.portOrFree` in `src/automation/`
 - when a subsystem becomes a repeated hotspot, add a focused `zig build <step>` target for it
 - for tracker validation, prefer `zig build test-swarm` / `zig build perf-swarm-backends`
 - the packaged Ubuntu `opentracker` runs in whitelist mode; pass `--whitelist-hash <info-hash>` to `zig build tracker --`

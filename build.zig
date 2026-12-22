@@ -328,6 +328,12 @@ pub fn build(b: *std.Build) void {
     const test_delete_job_step = b.step("test-delete-job", "Run focused DeleteJob data-removal tests");
     test_delete_job_step.dependOn(&run_delete_job_tests.step);
 
+    const automation_tests = b.addTest(.{ .root_module = automation_exe.root_module });
+    const run_automation_tests = b.addRunArtifact(automation_tests);
+    const test_automation_step = b.step("test-automation", "Run automation harness unit tests");
+    test_automation_step.dependOn(&run_automation_tests.step);
+    test_step.dependOn(&run_automation_tests.step);
+
     const ctl_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/ctl/root.zig"),

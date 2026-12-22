@@ -13,6 +13,7 @@ const std = @import("std");
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const thread = @import("thread_compat");
+const PortAllocator = @import("PortAllocator.zig");
 const Shell = @This();
 
 allocator: std.mem.Allocator,
@@ -20,6 +21,7 @@ arena: std.heap.ArenaAllocator,
 io: std.Io,
 root: []const u8,
 env: std.process.Environ.Map,
+ports: PortAllocator,
 
 pub const RunResult = struct {
     stdout: []u8,
@@ -50,6 +52,7 @@ pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal
         .io = io,
         .root = root,
         .env = env,
+        .ports = .init(PortAllocator.systemRange(), randomInt(io)),
     };
 }
 
@@ -81,6 +84,29 @@ pub fn envInt(self: *Shell, comptime T: type, name: []const u8, default: T) !T {
     return try std.fmt.parseInt(T, raw, 10);
 }
 
+/// Reads a port the user set in the environment, or returns null.
+pub fn envPort(self: *Shell, name: []const u8) !?u16 {
+    const raw = self.envOpt(name) orelse return null;
+    return try std.fmt.parseInt(u16, raw, 10);
+}
+
+/// Returns the port the user set in the environment, or a free one.
+pub fn envPortOrFree(self: *Shell, name: []const u8) !u16 {
+    return self.portOrFree(try self.envPort(name));
+}
+
+/// Fails if the chosen port is taken. Otherwise the harness could go on to talk
+/// to the program that holds it.
+pub fn portOrFree(self: *Shell, chosen: ?u16) !u16 {
+    const port = chosen orelse return try self.ports.take();
+    if (!PortAllocator.isFree(port)) {
+        std.debug.print("port {d} is already in use; choose another or leave it unset\n", .{port});
+        return error.AddressInUse;
+    }
+    self.ports.reserve(port);
+    return port;
+}
+
 pub fn envString(self: *Shell, name: []const u8, default: []const u8) []const u8 {
     return self.envOpt(name) orelse default;
 }
@@ -94,10 +120,15 @@ pub fn removeTree(_: *Shell, path_name: []const u8) void {
 }
 
 pub fn createTempDir(self: *Shell, prefix: []const u8) ![]const u8 {
-    const now = wallNanoTimestamp();
-    const path_name = try self.fmt("/tmp/{s}-{d}", .{ prefix, now });
-    try fs.cwd().makePath(path_name);
-    return path_name;
+    while (true) {
+        const path_name = try self.fmt("/tmp/{s}-{x}", .{ prefix, randomInt(self.io) });
+        // Create only: runs that share a directory overwrite each other's files.
+        fs.cwd().makeDir(path_name) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        return path_name;
+    }
 }
 
 pub fn writeFile(_: *Shell, path_name: []const u8, bytes: []const u8) !void {
@@ -144,41 +175,54 @@ pub fn execCapture(self: *Shell, argv: []const []const u8, options: RunOptions) 
     };
 }
 
-pub fn spawnLogged(
-    self: *Shell,
-    argv: []const []const u8,
-    cwd: ?[]const u8,
-    stdout_log_path: []const u8,
-    stderr_log_path: []const u8,
-) !ManagedProcess {
+pub const SpawnOptions = struct {
+    cwd: ?[]const u8 = null,
+    /// Replaces HOME, to keep the child away from the user's own files.
+    home: ?[]const u8 = null,
+    stdout_log: []const u8,
+    stderr_log: []const u8,
+};
+
+pub fn spawnLogged(self: *Shell, argv: []const []const u8, options: SpawnOptions) !ManagedProcess {
     printCommand(argv);
-    const argv_owned = try self.arena.allocator().dupe([]const u8, argv);
+    const arena = self.arena.allocator();
+    const argv_owned = try arena.dupe([]const u8, argv);
+    const stdout_path = try arena.dupe(u8, options.stdout_log);
+    const stderr_path = try arena.dupe(u8, options.stderr_log);
+    const open_outputs = try arena.create(std.atomic.Value(u8));
+    open_outputs.* = .init(2);
+
+    var env = try self.env.clone(self.allocator);
+    defer env.deinit();
+    if (options.home) |home| try env.put("HOME", home);
+
     var child = try std.process.spawn(self.io, .{
         .argv = argv_owned,
-        .cwd = if (cwd) |cwd_path| .{ .path = cwd_path } else .inherit,
-        .environ_map = &self.env,
+        .cwd = if (options.cwd) |cwd_path| .{ .path = cwd_path } else .inherit,
+        .environ_map = &env,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
     });
     errdefer child.kill(self.io);
 
-    const stdout_path = try self.arena.allocator().dupe(u8, stdout_log_path);
-    const stderr_path = try self.arena.allocator().dupe(u8, stderr_log_path);
-
     const stdout_file: fs.File = .{ .handle = child.stdout.?.handle };
     const stderr_file: fs.File = .{ .handle = child.stderr.?.handle };
     child.stdout = null;
     child.stderr = null;
 
-    const stdout_thread = try std.Thread.spawn(.{}, drainToFile, .{ stdout_file, stdout_path });
+    const stdout_thread = try std.Thread.spawn(.{}, drainToFile, .{ stdout_file, stdout_path, open_outputs });
     errdefer stdout_thread.join();
-    const stderr_thread = try std.Thread.spawn(.{}, drainToFile, .{ stderr_file, stderr_path });
+    const stderr_thread = try std.Thread.spawn(.{}, drainToFile, .{ stderr_file, stderr_path, open_outputs });
     errdefer stderr_thread.join();
 
     return .{
         .child = child,
         .io = self.io,
+        .name = argv_owned[0],
+        .stdout_log = stdout_path,
+        .stderr_log = stderr_path,
+        .open_outputs = open_outputs,
         .stdout_thread = stdout_thread,
         .stderr_thread = stderr_thread,
         .alive = true,
@@ -186,17 +230,44 @@ pub fn spawnLogged(
     };
 }
 
-pub fn waitForTcp(self: *Shell, host: []const u8, port: u16, timeout_ms: u64) !void {
+/// Waits until `process` accepts TCP connections on a local port.
+///
+/// Fails as soon as the process exits, and prints the end of its logs. A plain
+/// connect loop would instead wait for the full timeout, or connect to an
+/// unrelated program that holds the port our process failed to bind.
+pub fn waitForService(self: *Shell, process: *ManagedProcess, port: u16, timeout_ms: u64) !void {
     const deadline = wallMilliTimestampFor(self.io) + @as(i64, @intCast(timeout_ms));
     while (wallMilliTimestampFor(self.io) < deadline) {
-        if (net.tcpConnectToHost(self.allocator, host, port)) |stream| {
+        const connected = if (net.tcpConnectToHost(self.allocator, "127.0.0.1", port)) |stream| blk: {
             stream.close();
-            return;
-        } else |_| {
-            thread.sleep(50 * std.time.ns_per_ms);
+            break :blk true;
+        } else |_| false;
+        if (process.hasExited()) {
+            process.stop();
+            std.debug.print("{s} exited before serving port {d}\n", .{ process.name, port });
+            process.printLogs();
+            return error.ServiceExited;
         }
+        if (connected) return;
+        thread.sleep(50 * std.time.ns_per_ms);
     }
+    std.debug.print("{s} did not serve port {d} within {d} ms\n", .{ process.name, port, timeout_ms });
+    process.printLogs();
     return error.Timeout;
+}
+
+pub fn printTail(path_name: []const u8, line_count: usize) void {
+    const bytes = fs.cwd().readFileAlloc(std.heap.page_allocator, path_name, 1024 * 1024) catch return;
+    defer std.heap.page_allocator.free(bytes);
+
+    var start: usize = bytes.len;
+    var lines: usize = 0;
+    while (start > 0 and lines < line_count) {
+        start -= 1;
+        if (bytes[start] == '\n') lines += 1;
+    }
+    if (start < bytes.len and bytes[start] == '\n') start += 1;
+    std.debug.print("--- tail {s} ---\n{s}\n", .{ path_name, bytes[start..] });
 }
 
 pub fn nowSeconds() f64 {
@@ -206,10 +277,25 @@ pub fn nowSeconds() f64 {
 pub const ManagedProcess = struct {
     child: std.process.Child,
     io: std.Io,
+    name: []const u8,
+    stdout_log: []const u8,
+    stderr_log: []const u8,
+    /// How many of stdout and stderr the process still holds open.
+    open_outputs: *const std.atomic.Value(u8),
     stdout_thread: std.Thread,
     stderr_thread: std.Thread,
     alive: bool,
     joined: bool,
+
+    /// Reports whether the process has closed both outputs. Does not reap it.
+    pub fn hasExited(self: *const ManagedProcess) bool {
+        return self.open_outputs.load(.acquire) == 0;
+    }
+
+    pub fn printLogs(self: *const ManagedProcess) void {
+        printTail(self.stdout_log, 20);
+        printTail(self.stderr_log, 20);
+    }
 
     pub fn stop(self: *ManagedProcess) void {
         if (self.alive) {
@@ -235,6 +321,12 @@ pub const ManagedProcess = struct {
     }
 };
 
+fn randomInt(io: std.Io) u64 {
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    return @bitCast(bytes);
+}
+
 fn wallNowFor(io: std.Io) std.Io.Timestamp {
     return std.Io.Timestamp.now(io, .real);
 }
@@ -255,7 +347,8 @@ fn wallNanoTimestamp() u64 {
     return @intCast(wallNow().toNanoseconds());
 }
 
-fn drainToFile(input_file: fs.File, output_path: []const u8) void {
+fn drainToFile(input_file: fs.File, output_path: []const u8, open_outputs: *std.atomic.Value(u8)) void {
+    defer _ = open_outputs.fetchSub(1, .release);
     var input = input_file;
     defer input.close();
 
@@ -298,4 +391,61 @@ fn checkTerm(argv: []const []const u8, term: std.process.Child.Term, stderr: []c
             return error.CommandFailed;
         },
     }
+}
+
+const testing = std.testing;
+const posix = @import("posix_compat");
+
+fn testShell() !Shell {
+    return .{
+        .allocator = testing.allocator,
+        .arena = .init(testing.allocator),
+        .io = testing.io,
+        .root = ".",
+        .env = .init(testing.allocator),
+        .ports = .init(PortAllocator.systemRange(), randomInt(testing.io)),
+    };
+}
+
+test "waitForService fails at once when the process exits, even if the port answers" {
+    var shell = try testShell();
+    defer shell.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try shell.fmt(".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    // An unrelated listener on the port the process was meant to serve.
+    const held = try PortAllocator.HeldPort.init(posix.SOCK.STREAM);
+    defer held.deinit();
+    try posix.listen(held.fd, 16);
+
+    var process = try shell.spawnLogged(&.{ "/bin/sh", "-c", "exit 1" }, .{
+        .stdout_log = try shell.path(&.{ dir, "stdout.log" }),
+        .stderr_log = try shell.path(&.{ dir, "stderr.log" }),
+    });
+    defer process.stop();
+    while (!process.hasExited()) thread.sleep(std.time.ns_per_ms);
+    try testing.expectError(error.ServiceExited, shell.waitForService(&process, held.port, 10_000));
+}
+
+test "a port set by the user is used as given, unless it is taken" {
+    var shell = try testShell();
+    defer shell.deinit();
+    const port = try shell.envPortOrFree("API_PORT");
+    try shell.env.put("API_PORT", try shell.fmt("{d}", .{port}));
+    try testing.expectEqual(port, try shell.envPortOrFree("API_PORT"));
+
+    const held = try PortAllocator.HeldPort.init(posix.SOCK.STREAM);
+    defer held.deinit();
+    try testing.expectError(error.AddressInUse, shell.portOrFree(held.port));
+}
+
+test "createTempDir never returns a directory twice" {
+    var shell = try testShell();
+    defer shell.deinit();
+    const first = try shell.createTempDir("varuna-test");
+    defer shell.removeTree(first);
+    const second = try shell.createTempDir("varuna-test");
+    defer shell.removeTree(second);
+    try testing.expect(!std.mem.eql(u8, first, second));
 }
