@@ -930,7 +930,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.allocator.free(bans);
             }
             for (bans) |info| {
-                db.saveBannedIp(info.ip_str, @intFromEnum(info.source), info.reason, info.created_at) catch {};
+                db.saveBannedIp(info.ip_str, @backingInt(info.source), info.reason, info.created_at) catch {};
             }
 
             // Save ranges
@@ -943,7 +943,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.allocator.free(ranges);
             }
             for (ranges) |info| {
-                db.saveBannedRange(info.start_str, info.end_str, @intFromEnum(info.source)) catch {};
+                db.saveBannedRange(info.start_str, info.end_str, @backingInt(info.source)) catch {};
             }
         }
 

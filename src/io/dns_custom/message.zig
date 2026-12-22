@@ -122,24 +122,24 @@ pub const Flags = struct {
     pub fn pack(self: Flags) u16 {
         var v: u16 = 0;
         if (self.qr) v |= 0x8000;
-        v |= (@as(u16, @intFromEnum(self.opcode)) & 0x0F) << 11;
+        v |= (@as(u16, @backingInt(self.opcode)) & 0x0F) << 11;
         if (self.aa) v |= 0x0400;
         if (self.tc) v |= 0x0200;
         if (self.rd) v |= 0x0100;
         if (self.ra) v |= 0x0080;
-        v |= @as(u16, @intFromEnum(self.rcode)) & 0x0F;
+        v |= @as(u16, @backingInt(self.rcode)) & 0x0F;
         return v;
     }
 
     pub fn unpack(v: u16) Flags {
         return .{
             .qr = (v & 0x8000) != 0,
-            .opcode = @enumFromInt(@as(u4, @intCast((v >> 11) & 0x0F))),
+            .opcode = @fromBackingInt(@intCast(@as(u4, @intCast((v >> 11) & 0x0F)))),
             .aa = (v & 0x0400) != 0,
             .tc = (v & 0x0200) != 0,
             .rd = (v & 0x0100) != 0,
             .ra = (v & 0x0080) != 0,
-            .rcode = @enumFromInt(@as(u4, @intCast(v & 0x0F))),
+            .rcode = @fromBackingInt(@intCast(@as(u4, @intCast(v & 0x0F)))),
         };
     }
 };
@@ -419,8 +419,8 @@ pub const Question = struct {
 pub fn encodeQuestion(out: []u8, name: []const u8, qtype: RrType) EncodeError!usize {
     var n = try encodeName(out, name);
     if (n + 4 > out.len) return error.NoSpaceLeft;
-    std.mem.writeInt(u16, out[n..][0..2], @intFromEnum(qtype), .big);
-    std.mem.writeInt(u16, out[n + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, out[n..][0..2], @backingInt(qtype), .big);
+    std.mem.writeInt(u16, out[n + 2 ..][0..2], @backingInt(RrClass.in), .big);
     n += 4;
     return n;
 }
@@ -432,8 +432,8 @@ pub fn readQuestion(data: []const u8, cursor: *usize, out: *Question) ParseError
     const qtype = std.mem.readInt(u16, data[cursor.*..][0..2], .big);
     const qclass = std.mem.readInt(u16, data[cursor.* + 2 ..][0..2], .big);
     cursor.* += 4;
-    out.qtype = @enumFromInt(qtype);
-    out.qclass = @enumFromInt(qclass);
+    out.qtype = @fromBackingInt(@intCast(qtype));
+    out.qclass = @fromBackingInt(@intCast(qclass));
 }
 
 // ── Resource records ─────────────────────────────────────
@@ -463,8 +463,8 @@ pub fn readRr(data: []const u8, cursor: *usize, out: *RrHeader) ParseError!void 
     const rdlength = std.mem.readInt(u16, data[cursor.* + 8 ..][0..2], .big);
     cursor.* += 10;
     if (rdlength > data.len - cursor.*) return error.MalformedDnsMessage;
-    out.rrtype = @enumFromInt(rrtype_v);
-    out.rrclass = @enumFromInt(rrclass_v);
+    out.rrtype = @fromBackingInt(@intCast(rrtype_v));
+    out.rrclass = @fromBackingInt(@intCast(rrclass_v));
     out.ttl = ttl;
     out.rdlength = rdlength;
     out.rdata_offset = cursor.*;
@@ -907,8 +907,8 @@ test "encodeQuery + extractAnswers round-trip A response" {
     buf[pos] = 0xC0;
     buf[pos + 1] = 0x0C;
     pos += 2;
-    std.mem.writeInt(u16, buf[pos..][0..2], @intFromEnum(RrType.a), .big);
-    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @backingInt(RrType.a), .big);
+    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @backingInt(RrClass.in), .big);
     std.mem.writeInt(u32, buf[pos + 4 ..][0..4], 300, .big);
     std.mem.writeInt(u16, buf[pos + 8 ..][0..2], 4, .big);
     pos += 10;
@@ -945,8 +945,8 @@ test "encodeQuery + extractAnswers round-trip AAAA response" {
     buf[pos] = 0xC0;
     buf[pos + 1] = 0x0C;
     pos += 2;
-    std.mem.writeInt(u16, buf[pos..][0..2], @intFromEnum(RrType.aaaa), .big);
-    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @backingInt(RrType.aaaa), .big);
+    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @backingInt(RrClass.in), .big);
     std.mem.writeInt(u32, buf[pos + 4 ..][0..4], 600, .big);
     std.mem.writeInt(u16, buf[pos + 8 ..][0..2], 16, .big);
     pos += 10;
@@ -1023,8 +1023,8 @@ test "extractAnswers follows CNAME chain" {
     buf[pos] = 0xC0;
     buf[pos + 1] = 0x0C;
     pos += 2;
-    std.mem.writeInt(u16, buf[pos..][0..2], @intFromEnum(RrType.cname), .big);
-    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @backingInt(RrType.cname), .big);
+    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @backingInt(RrClass.in), .big);
     std.mem.writeInt(u32, buf[pos + 4 ..][0..4], 300, .big);
     pos += 10; // skip rdlength placeholder; fill after writing target
     const rdlen_pos = pos - 2;
@@ -1047,8 +1047,8 @@ test "extractAnswers follows CNAME chain" {
     const a_owner_off: usize = pos;
     _ = a_owner_off;
     pos += try encodeName(buf[pos..], "ex.example.com");
-    std.mem.writeInt(u16, buf[pos..][0..2], @intFromEnum(RrType.a), .big);
-    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @backingInt(RrType.a), .big);
+    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @backingInt(RrClass.in), .big);
     std.mem.writeInt(u32, buf[pos + 4 ..][0..4], 60, .big);
     std.mem.writeInt(u16, buf[pos + 8 ..][0..2], 4, .big);
     pos += 10;
@@ -1082,8 +1082,8 @@ test "extractAnswers surfaces unresolved CNAME target" {
     buf[pos] = 0xC0;
     buf[pos + 1] = 0x0C;
     pos += 2;
-    std.mem.writeInt(u16, buf[pos..][0..2], @intFromEnum(RrType.cname), .big);
-    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @backingInt(RrType.cname), .big);
+    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @backingInt(RrClass.in), .big);
     std.mem.writeInt(u32, buf[pos + 4 ..][0..4], 300, .big);
     pos += 10;
     const rdlen_pos = pos - 2;
@@ -1114,8 +1114,8 @@ test "extractAnswers rejects A record with rdlength != 4" {
     buf[pos] = 0xC0;
     buf[pos + 1] = 0x0C;
     pos += 2;
-    std.mem.writeInt(u16, buf[pos..][0..2], @intFromEnum(RrType.a), .big);
-    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @backingInt(RrType.a), .big);
+    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @backingInt(RrClass.in), .big);
     std.mem.writeInt(u32, buf[pos + 4 ..][0..4], 60, .big);
     std.mem.writeInt(u16, buf[pos + 8 ..][0..2], 5, .big); // wrong!
     pos += 10;
@@ -1144,8 +1144,8 @@ test "extractAnswers handles every truncation length without panicking" {
     buf[pos] = 0xC0;
     buf[pos + 1] = 0x0C;
     pos += 2;
-    std.mem.writeInt(u16, buf[pos..][0..2], @intFromEnum(RrType.a), .big);
-    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @intFromEnum(RrClass.in), .big);
+    std.mem.writeInt(u16, buf[pos..][0..2], @backingInt(RrType.a), .big);
+    std.mem.writeInt(u16, buf[pos + 2 ..][0..2], @backingInt(RrClass.in), .big);
     std.mem.writeInt(u32, buf[pos + 4 ..][0..4], 60, .big);
     std.mem.writeInt(u16, buf[pos + 8 ..][0..2], 4, .big);
     pos += 10;

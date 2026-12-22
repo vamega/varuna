@@ -1306,7 +1306,7 @@ fn doConnectComplete(fd: posix.fd_t) anyerror!void {
         else => |e| return posix.unexpectedErrno(e),
     }
     if (err_val == 0) return;
-    const e: linux.E = @enumFromInt(err_val);
+    const e: linux.E = @fromBackingInt(@intCast(err_val));
     return switch (e) {
         .CONNREFUSED => error.ConnectionRefused,
         .CONNRESET => error.ConnectionResetByPeer,

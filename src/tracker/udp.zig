@@ -45,7 +45,7 @@ pub const ConnectRequest = struct {
     pub fn encode(self: ConnectRequest) [16]u8 {
         var buf: [16]u8 = undefined;
         std.mem.writeInt(u64, buf[0..8], protocol_id, .big);
-        std.mem.writeInt(u32, buf[8..12], @intFromEnum(Action.connect), .big);
+        std.mem.writeInt(u32, buf[8..12], @backingInt(Action.connect), .big);
         std.mem.writeInt(u32, buf[12..16], self.transaction_id, .big);
         return buf;
     }
@@ -89,14 +89,14 @@ pub const AnnounceRequest = struct {
     pub fn encode(self: AnnounceRequest) [98]u8 {
         var buf: [98]u8 = undefined;
         std.mem.writeInt(u64, buf[0..8], self.connection_id, .big);
-        std.mem.writeInt(u32, buf[8..12], @intFromEnum(Action.announce), .big);
+        std.mem.writeInt(u32, buf[8..12], @backingInt(Action.announce), .big);
         std.mem.writeInt(u32, buf[12..16], self.transaction_id, .big);
         @memcpy(buf[16..36], self.info_hash[0..]);
         @memcpy(buf[36..56], self.peer_id[0..]);
         std.mem.writeInt(u64, buf[56..64], self.downloaded, .big);
         std.mem.writeInt(u64, buf[64..72], self.left, .big);
         std.mem.writeInt(u64, buf[72..80], self.uploaded, .big);
-        std.mem.writeInt(u32, buf[80..84], @intFromEnum(self.event), .big);
+        std.mem.writeInt(u32, buf[80..84], @backingInt(self.event), .big);
         std.mem.writeInt(u32, buf[84..88], self.ip, .big);
         std.mem.writeInt(u32, buf[88..92], self.key, .big);
         std.mem.writeInt(i32, buf[92..96], self.num_want, .big);
@@ -165,7 +165,7 @@ pub const ScrapeRequest = struct {
         const total = 16 + self.info_hashes.len * 20;
         if (buf.len < total) return error.BufferTooSmall;
         std.mem.writeInt(u64, buf[0..8], self.connection_id, .big);
-        std.mem.writeInt(u32, buf[8..12], @intFromEnum(Action.scrape), .big);
+        std.mem.writeInt(u32, buf[8..12], @backingInt(Action.scrape), .big);
         std.mem.writeInt(u32, buf[12..16], self.transaction_id, .big);
         for (self.info_hashes, 0..) |hash, i| {
             @memcpy(buf[16 + i * 20 ..][0..20], hash[0..]);
@@ -177,7 +177,7 @@ pub const ScrapeRequest = struct {
     pub fn encodeSingle(connection_id: u64, transaction_id: u32, info_hash: [20]u8) [36]u8 {
         var buf: [36]u8 = undefined;
         std.mem.writeInt(u64, buf[0..8], connection_id, .big);
-        std.mem.writeInt(u32, buf[8..12], @intFromEnum(Action.scrape), .big);
+        std.mem.writeInt(u32, buf[8..12], @backingInt(Action.scrape), .big);
         std.mem.writeInt(u32, buf[12..16], transaction_id, .big);
         @memcpy(buf[16..36], info_hash[0..]);
         return buf;
@@ -363,7 +363,7 @@ pub const parseCompactPeers6 = types.parseCompactPeers6;
 /// Check if the first 4 bytes of a response indicate an error action.
 pub fn isErrorResponse(buf: []const u8) bool {
     if (buf.len < 4) return false;
-    return std.mem.readInt(u32, buf[0..4], .big) == @intFromEnum(Action.@"error");
+    return std.mem.readInt(u32, buf[0..4], .big) == @backingInt(Action.@"error");
 }
 
 /// Extract error message from an error response.
@@ -549,7 +549,7 @@ test "encode and decode scrape request single hash" {
     const buf = ScrapeRequest.encodeSingle(0x1122334455667788, 0xAABBCCDD, info_hash);
 
     try std.testing.expectEqual(@as(u64, 0x1122334455667788), std.mem.readInt(u64, buf[0..8], .big));
-    try std.testing.expectEqual(@intFromEnum(Action.scrape), std.mem.readInt(u32, buf[8..12], .big));
+    try std.testing.expectEqual(@backingInt(Action.scrape), std.mem.readInt(u32, buf[8..12], .big));
     try std.testing.expectEqual(@as(u32, 0xAABBCCDD), std.mem.readInt(u32, buf[12..16], .big));
     try std.testing.expectEqualSlices(u8, &info_hash, buf[16..36]);
 }

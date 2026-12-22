@@ -381,8 +381,8 @@ fn buildAResponse(
     const name_n = try message.encodeName(out[n..], name);
     const ans_start = n + name_n;
     if (ans_start + 10 + 4 > out.len) return error.NoSpaceLeft;
-    std.mem.writeInt(u16, out[ans_start..][0..2], @intFromEnum(message.RrType.a), .big);
-    std.mem.writeInt(u16, out[ans_start + 2 ..][0..2], @intFromEnum(message.RrClass.in), .big);
+    std.mem.writeInt(u16, out[ans_start..][0..2], @backingInt(message.RrType.a), .big);
+    std.mem.writeInt(u16, out[ans_start + 2 ..][0..2], @backingInt(message.RrClass.in), .big);
     std.mem.writeInt(u32, out[ans_start + 4 ..][0..4], ttl, .big);
     std.mem.writeInt(u16, out[ans_start + 8 ..][0..2], 4, .big);
     @memcpy(out[ans_start + 10 ..][0..4], &addr_v4);

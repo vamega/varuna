@@ -78,7 +78,7 @@ const detached_close_sentinel: u64 = std.math.maxInt(u64) - 2;
 const ready_capacity = 64;
 const splice_pipe_offset = std.math.maxInt(u64);
 const splice_f_nonblock: u32 = 0x02;
-const pipe_op: linux.IORING_OP = @enumFromInt(62);
+const pipe_op: linux.IORING_OP = @fromBackingInt(@intCast(62));
 const copy_pipe_flags: u32 = @bitCast(posix.O{ .CLOEXEC = true, .NONBLOCK = true });
 
 const ReadyEntry = struct {

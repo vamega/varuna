@@ -175,7 +175,7 @@ test "ApiServer: 32 seeds × random close-mid-flight strategies" {
 
         var op: u32 = 0;
         while (op < ops_this_seed) : (op += 1) {
-            const strategy: CloseStrategy = @enumFromInt(rng.random().uintLessThan(u8, 4));
+            const strategy: CloseStrategy = @fromBackingInt(@intCast(rng.random().uintLessThan(u8, 4)));
             try driveClient(&server, port, strategy, op);
         }
 

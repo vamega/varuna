@@ -34,7 +34,7 @@ pub fn encodeRequest(allocator: std.mem.Allocator, piece: u32) ![]u8 {
     defer allocator.free(entries);
 
     // Keys must be sorted: "msg_type" < "piece"
-    entries[0] = .{ .key = "msg_type", .value = .{ .integer = @intFromEnum(MsgType.request) } };
+    entries[0] = .{ .key = "msg_type", .value = .{ .integer = @backingInt(MsgType.request) } };
     entries[1] = .{ .key = "piece", .value = .{ .integer = @as(i64, piece) } };
 
     return bencode_encode.encode(allocator, .{ .dict = entries });
@@ -47,7 +47,7 @@ pub fn encodeData(allocator: std.mem.Allocator, piece: u32, total_size: u32) ![]
     defer allocator.free(entries);
 
     // Keys sorted: "msg_type" < "piece" < "total_size"
-    entries[0] = .{ .key = "msg_type", .value = .{ .integer = @intFromEnum(MsgType.data) } };
+    entries[0] = .{ .key = "msg_type", .value = .{ .integer = @backingInt(MsgType.data) } };
     entries[1] = .{ .key = "piece", .value = .{ .integer = @as(i64, piece) } };
     entries[2] = .{ .key = "total_size", .value = .{ .integer = @as(i64, total_size) } };
 
@@ -59,7 +59,7 @@ pub fn encodeReject(allocator: std.mem.Allocator, piece: u32) ![]u8 {
     var entries = try allocator.alloc(bencode.Value.Entry, 2);
     defer allocator.free(entries);
 
-    entries[0] = .{ .key = "msg_type", .value = .{ .integer = @intFromEnum(MsgType.reject) } };
+    entries[0] = .{ .key = "msg_type", .value = .{ .integer = @backingInt(MsgType.reject) } };
     entries[1] = .{ .key = "piece", .value = .{ .integer = @as(i64, piece) } };
 
     return bencode_encode.encode(allocator, .{ .dict = entries });
@@ -137,7 +137,7 @@ pub fn decode(allocator: std.mem.Allocator, payload: []const u8) DecodeError!Met
         if (std.mem.eql(u8, key, "msg_type")) {
             const value = try scanner.parseInteger();
             if (value < 0 or value > 2) return error.InvalidMsgType;
-            msg_type = @enumFromInt(@as(u8, @intCast(value)));
+            msg_type = @fromBackingInt(@intCast(@as(u8, @intCast(value))));
         } else if (std.mem.eql(u8, key, "piece")) {
             const value = try scanner.parseInteger();
             if (value < 0 or value > std.math.maxInt(u32)) return error.InvalidMessage;

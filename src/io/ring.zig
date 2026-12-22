@@ -191,7 +191,7 @@ pub const FeatureSupport = struct {
 /// supported".
 pub fn probeFeatures(ring: *linux.IoUring) FeatureSupport {
     const p = ring.get_probe() catch return FeatureSupport.none;
-    const io_uring_op_pipe: linux.IORING_OP = @enumFromInt(62);
+    const io_uring_op_pipe: linux.IORING_OP = @fromBackingInt(@intCast(62));
     return .{
         .supports_ftruncate = p.is_supported(.FTRUNCATE),
         .supports_bind = p.is_supported(.BIND),
@@ -388,16 +388,16 @@ test "checkCqe maps error codes correctly" {
     const success_cqe = linux.io_uring_cqe{ .user_data = 0, .res = 0, .flags = 0 };
     try checkCqe(success_cqe);
 
-    const refused_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @intFromEnum(linux.E.CONNREFUSED)), .flags = 0 };
+    const refused_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @backingInt(linux.E.CONNREFUSED)), .flags = 0 };
     try std.testing.expectError(error.ConnectionRefused, checkCqe(refused_cqe));
 
-    const reset_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @intFromEnum(linux.E.CONNRESET)), .flags = 0 };
+    const reset_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @backingInt(linux.E.CONNRESET)), .flags = 0 };
     try std.testing.expectError(error.ConnectionResetByPeer, checkCqe(reset_cqe));
 
-    const notconn_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @intFromEnum(linux.E.NOTCONN)), .flags = 0 };
+    const notconn_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @backingInt(linux.E.NOTCONN)), .flags = 0 };
     try std.testing.expectError(error.SocketNotConnected, checkCqe(notconn_cqe));
 
-    const pipe_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @intFromEnum(linux.E.PIPE)), .flags = 0 };
+    const pipe_cqe = linux.io_uring_cqe{ .user_data = 0, .res = -@as(i32, @backingInt(linux.E.PIPE)), .flags = 0 };
     try std.testing.expectError(error.BrokenPipe, checkCqe(pipe_cqe));
 }
 

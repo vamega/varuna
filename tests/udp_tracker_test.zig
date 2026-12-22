@@ -38,7 +38,7 @@ test "announce request roundtrip" {
 test "scrape single hash request is 36 bytes" {
     const buf = udp.ScrapeRequest.encodeSingle(0xAABB, 0xCCDD, @as([20]u8, @splat(0xFF)));
     try std.testing.expectEqual(@as(usize, 36), buf.len);
-    try std.testing.expectEqual(@as(u32, @intFromEnum(udp.Action.scrape)), std.mem.readInt(u32, buf[8..12], .big));
+    try std.testing.expectEqual(@as(u32, @backingInt(udp.Action.scrape)), std.mem.readInt(u32, buf[8..12], .big));
 }
 
 test "retransmit timeouts follow BEP 15 spec" {

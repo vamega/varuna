@@ -1268,21 +1268,21 @@ fn makeCancelledResult(op: Operation) Result {
 
 fn errnoFromCInt(errno_value: u32) anyerror {
     return switch (errno_value) {
-        @intFromEnum(posix.E.CONNREFUSED) => error.ConnectionRefused,
-        @intFromEnum(posix.E.CONNRESET) => error.ConnectionResetByPeer,
-        @intFromEnum(posix.E.NOTCONN) => error.SocketNotConnected,
-        @intFromEnum(posix.E.NETUNREACH) => error.NetworkUnreachable,
-        @intFromEnum(posix.E.HOSTUNREACH) => error.HostUnreachable,
-        @intFromEnum(posix.E.TIMEDOUT) => error.ConnectionTimedOut,
-        @intFromEnum(posix.E.PIPE) => error.BrokenPipe,
-        @intFromEnum(posix.E.CONNABORTED) => error.ConnectionAborted,
-        @intFromEnum(posix.E.DESTADDRREQ) => error.DestinationAddressRequired,
-        @intFromEnum(posix.E.AGAIN) => error.WouldBlock,
-        @intFromEnum(posix.E.BADF) => error.BadFileDescriptor,
-        @intFromEnum(posix.E.INTR) => error.Interrupted,
-        @intFromEnum(posix.E.INVAL) => error.InvalidArgument,
-        @intFromEnum(posix.E.IO) => error.InputOutput,
-        @intFromEnum(posix.E.NOSPC) => error.NoSpaceLeft,
+        @backingInt(posix.E.CONNREFUSED) => error.ConnectionRefused,
+        @backingInt(posix.E.CONNRESET) => error.ConnectionResetByPeer,
+        @backingInt(posix.E.NOTCONN) => error.SocketNotConnected,
+        @backingInt(posix.E.NETUNREACH) => error.NetworkUnreachable,
+        @backingInt(posix.E.HOSTUNREACH) => error.HostUnreachable,
+        @backingInt(posix.E.TIMEDOUT) => error.ConnectionTimedOut,
+        @backingInt(posix.E.PIPE) => error.BrokenPipe,
+        @backingInt(posix.E.CONNABORTED) => error.ConnectionAborted,
+        @backingInt(posix.E.DESTADDRREQ) => error.DestinationAddressRequired,
+        @backingInt(posix.E.AGAIN) => error.WouldBlock,
+        @backingInt(posix.E.BADF) => error.BadFileDescriptor,
+        @backingInt(posix.E.INTR) => error.Interrupted,
+        @backingInt(posix.E.INVAL) => error.InvalidArgument,
+        @backingInt(posix.E.IO) => error.InputOutput,
+        @backingInt(posix.E.NOSPC) => error.NoSpaceLeft,
         else => error.Unexpected,
     };
 }
@@ -1352,10 +1352,10 @@ test "KqueueMmapIO: makeCancelledResult preserves op tag" {
 }
 
 test "KqueueMmapIO: errnoFromCInt maps common errnos" {
-    try testing.expectEqual(error.ConnectionRefused, errnoFromCInt(@intFromEnum(posix.E.CONNREFUSED)));
-    try testing.expectEqual(error.SocketNotConnected, errnoFromCInt(@intFromEnum(posix.E.NOTCONN)));
-    try testing.expectEqual(error.DestinationAddressRequired, errnoFromCInt(@intFromEnum(posix.E.DESTADDRREQ)));
-    try testing.expectEqual(error.WouldBlock, errnoFromCInt(@intFromEnum(posix.E.AGAIN)));
+    try testing.expectEqual(error.ConnectionRefused, errnoFromCInt(@backingInt(posix.E.CONNREFUSED)));
+    try testing.expectEqual(error.SocketNotConnected, errnoFromCInt(@backingInt(posix.E.NOTCONN)));
+    try testing.expectEqual(error.DestinationAddressRequired, errnoFromCInt(@backingInt(posix.E.DESTADDRREQ)));
+    try testing.expectEqual(error.WouldBlock, errnoFromCInt(@backingInt(posix.E.AGAIN)));
     try testing.expectEqual(error.Unexpected, errnoFromCInt(99999));
 }
 

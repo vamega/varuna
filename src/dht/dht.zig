@@ -844,20 +844,20 @@ pub const DhtEngine = struct {
     fn respondAnnouncePeer(self: *DhtEngine, q: krpc.Query, sender: net.Address) void {
         // Validate token
         const announce_token = q.token orelse {
-            self.sendError(q.transaction_id, @intFromEnum(krpc.ErrorCode.protocol), "missing token", sender);
+            self.sendError(q.transaction_id, @backingInt(krpc.ErrorCode.protocol), "missing token", sender);
             return;
         };
 
         const ip_bytes = addressTokenBytes(sender);
         if (!self.tokens.validateToken(announce_token, ip_bytes.slice())) {
-            self.sendError(q.transaction_id, @intFromEnum(krpc.ErrorCode.protocol), "invalid token", sender);
+            self.sendError(q.transaction_id, @backingInt(krpc.ErrorCode.protocol), "invalid token", sender);
             return;
         }
 
         // The info_hash is required in announce_peer (BEP 5). Without
         // it we have nothing to key the announcement under.
         const info_hash = q.target orelse {
-            self.sendError(q.transaction_id, @intFromEnum(krpc.ErrorCode.protocol), "missing info_hash", sender);
+            self.sendError(q.transaction_id, @backingInt(krpc.ErrorCode.protocol), "missing info_hash", sender);
             return;
         };
 
@@ -868,7 +868,7 @@ pub const DhtEngine = struct {
         var peer_addr = sender;
         if (!q.implied_port) {
             const announced_port = q.port orelse {
-                self.sendError(q.transaction_id, @intFromEnum(krpc.ErrorCode.protocol), "missing port", sender);
+                self.sendError(q.transaction_id, @backingInt(krpc.ErrorCode.protocol), "missing port", sender);
                 return;
             };
             peer_addr.setPort(announced_port);

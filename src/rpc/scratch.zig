@@ -185,7 +185,7 @@ pub const TieredArena = struct {
         var cur = self.spill_head;
         while (cur) |node| {
             const node_addr = @intFromPtr(node);
-            const eff_align: std.mem.Alignment = @enumFromInt(node.log2_align);
+            const eff_align: std.mem.Alignment = @fromBackingInt(@intCast(node.log2_align));
             const header_size = std.mem.alignForward(usize, @sizeOf(SpillNode), eff_align.toByteUnits());
             const user_start = std.math.add(usize, node_addr, header_size) catch return false;
             const user_len = node.total_len - header_size;
@@ -205,7 +205,7 @@ pub const TieredArena = struct {
             const node_addr = @intFromPtr(node);
             const raw_ptr: [*]u8 = @ptrFromInt(node_addr);
             const raw_slice = raw_ptr[0..node.total_len];
-            const eff_align: std.mem.Alignment = @enumFromInt(node.log2_align);
+            const eff_align: std.mem.Alignment = @fromBackingInt(@intCast(node.log2_align));
             self.parent.rawFree(raw_slice, eff_align, @returnAddress());
             cur = next;
         }
@@ -252,7 +252,7 @@ pub const TieredArena = struct {
         node_ptr.* = .{
             .next = self.spill_head,
             .total_len = total,
-            .log2_align = @intFromEnum(eff_align),
+            .log2_align = @backingInt(eff_align),
         };
         self.spill_head = node_ptr;
         self.used_bytes += len;

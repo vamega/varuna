@@ -260,9 +260,9 @@ fn isPriorityUtpPacket(data: []const u8) bool {
     if (data.len < utp_mod.Header.size) return false;
     if ((data[0] & 0x0f) != utp_mod.version) return false;
     const packet_type = data[0] >> 4;
-    return packet_type == @intFromEnum(utp_mod.PacketType.st_state) or
-        packet_type == @intFromEnum(utp_mod.PacketType.st_reset) or
-        packet_type == @intFromEnum(utp_mod.PacketType.st_fin);
+    return packet_type == @backingInt(utp_mod.PacketType.st_state) or
+        packet_type == @backingInt(utp_mod.PacketType.st_reset) or
+        packet_type == @backingInt(utp_mod.PacketType.st_fin);
 }
 
 /// Drain the uTP send queue: submit the next queued packet.
@@ -1177,7 +1177,7 @@ test "uTP send queue prioritizes ACK/control packets" {
     };
     var ack = ack_header.encode();
     var data = ack;
-    data[0] = (@as(u8, @intFromEnum(utp_mod.PacketType.st_data)) << 4) | utp_mod.version;
+    data[0] = (@as(u8, @backingInt(utp_mod.PacketType.st_data)) << 4) | utp_mod.version;
 
     try std.testing.expect(isPriorityUtpPacket(&ack));
     try std.testing.expect(!isPriorityUtpPacket(&data));

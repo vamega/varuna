@@ -366,7 +366,7 @@ pub const UtpManager = struct {
         var remaining = payload;
         while (current_ext != .none) {
             if (remaining.len < 2) return null;
-            const next_ext: utp.Extension = @enumFromInt(remaining[0]);
+            const next_ext: utp.Extension = @fromBackingInt(@intCast(remaining[0]));
             const ext_len: usize = remaining[1];
             // Bound the per-extension length by the SACK cap so a
             // peer-controlled `len` of 36/.../252 (multiple of 4, > 32)
@@ -389,7 +389,7 @@ pub const UtpManager = struct {
         var remaining = payload;
         while (current_ext != .none) {
             if (remaining.len < 2) return null;
-            const next_ext: utp.Extension = @enumFromInt(remaining[0]);
+            const next_ext: utp.Extension = @fromBackingInt(@intCast(remaining[0]));
             const ext_len: usize = remaining[1];
             if (remaining.len < 2 + ext_len) return null;
             if (current_ext == .selective_ack) {
