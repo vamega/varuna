@@ -438,7 +438,7 @@ fn resolveBlocking(allocator: std.mem.Allocator, host: []const u8, port: u16) !n
 
     var result = Result{};
 
-    const host_z = try allocator.dupeZ(u8, host);
+    const host_z = try allocator.dupeSentinel(u8, host, 0);
     defer allocator.free(host_z);
 
     const thread = try std.Thread.spawn(.{}, struct {

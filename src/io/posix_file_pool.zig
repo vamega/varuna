@@ -523,7 +523,7 @@ fn executeFallocate(op: ifc.FallocateOp) anyerror!void {
         const linux = std.os.linux;
         const rc = linux.fallocate(
             op.fd,
-            op.mode,
+            @bitCast(op.mode),
             @intCast(op.offset),
             @intCast(op.len),
         );
@@ -611,7 +611,7 @@ fn executeStatx(op: ifc.StatxOp) anyerror!void {
 
 fn executeGetdents(op: ifc.GetdentsOp) anyerror!usize {
     if (comptime builtin.target.os.tag == .linux) {
-        const rc = std.os.linux.getdents64(op.fd, op.buf.ptr, op.buf.len);
+        const rc = std.os.linux.getdents64(op.fd, op.buf.ptr, @intCast(op.buf.len));
         return switch (std.os.linux.errno(rc)) {
             .SUCCESS => @intCast(rc),
             else => |err| ifc.linuxErrnoToError(err),

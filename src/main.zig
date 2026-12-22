@@ -492,7 +492,7 @@ const sqlite = varuna.storage.sqlite3;
 /// terminated pointer into `buf`, or null if the path cannot be determined.
 fn resolveDbPath(buf: *[1024]u8, config_path: ?[]const u8, filename: []const u8) ?[*:0]const u8 {
     if (config_path) |p| {
-        const z = std.fmt.bufPrintZ(buf, "{s}", .{p}) catch return null;
+        const z = std.fmt.bufPrintSentinel(buf, "{s}", .{p}, 0) catch return null;
         _ = z;
         // SQLite supports ":memory:" as a special path for in-memory databases.
         // Skip directory creation for it.
@@ -501,7 +501,7 @@ fn resolveDbPath(buf: *[1024]u8, config_path: ?[]const u8, filename: []const u8)
     }
     // Default: ~/.local/share/varuna/<filename>
     const home = posix.getenv("HOME") orelse return null;
-    const z = std.fmt.bufPrintZ(buf, "{s}/.local/share/varuna/{s}", .{ home, filename }) catch return null;
+    const z = std.fmt.bufPrintSentinel(buf, "{s}/.local/share/varuna/{s}", .{ home, filename }, 0) catch return null;
     _ = z;
     // Ensure parent directory exists (e.g. ~/.local/share/varuna/)
     const path_str = std.mem.span(@as([*:0]const u8, @ptrCast(buf)));

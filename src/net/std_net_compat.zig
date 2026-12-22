@@ -377,7 +377,7 @@ pub fn getAddressList(gpa: std.mem.Allocator, name: []const u8, port: u16) GetAd
     name_buf[name.len] = 0;
 
     var port_buf: [8:0]u8 = undefined;
-    const port_c = std.fmt.bufPrintZ(&port_buf, "{d}", .{port}) catch unreachable;
+    const port_c = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{port}, 0) catch unreachable;
 
     const hints: posix.addrinfo = .{
         .flags = .{ .NUMERICSERV = true },
@@ -392,7 +392,7 @@ pub fn getAddressList(gpa: std.mem.Allocator, name: []const u8, port: u16) GetAd
 
     var res: ?*posix.addrinfo = null;
     switch (posix.system.getaddrinfo(name_buf[0..name.len :0].ptr, port_c.ptr, &hints, &res)) {
-        @as(posix.system.EAI, @enumFromInt(0)) => {},
+        @as(posix.system.EAI, @fromBackingInt(@intCast(0))) => {},
         .ADDRFAMILY, .FAMILY => return error.AddressFamilyNotSupported,
         .AGAIN => return error.TemporaryNameServerFailure,
         .FAIL => return error.NameServerFailure,

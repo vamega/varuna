@@ -307,7 +307,7 @@ test "DHT persistence saves nodes before node ID on shutdown" {
     var persistence = try DhtPersistence.init(db.?);
     defer persistence.deinit();
 
-    var persisted_id: NodeId = [_]u8{0} ** 20;
+    var persisted_id: NodeId = @splat(0);
     persisted_id[19] = 1;
     const nodes = [_]NodeInfo{.{
         .id = persisted_id,
@@ -318,7 +318,7 @@ test "DHT persistence saves nodes before node ID on shutdown" {
 
     try persistence.saveNodes(&nodes);
 
-    var own_id: NodeId = [_]u8{9} ** 20;
+    var own_id: NodeId = @splat(9);
     try persistence.saveNodeId(own_id);
 
     const loaded_id = try persistence.loadNodeId();
@@ -345,9 +345,9 @@ test "DHT persistence saves after loading existing state" {
     );
     defer _ = sqlite.sqlite3_close(db.?);
 
-    const first_id: NodeId = [_]u8{1} ** 20;
-    var second_id: NodeId = [_]u8{2} ** 20;
-    const own_id: NodeId = [_]u8{3} ** 20;
+    const first_id: NodeId = @splat(1);
+    var second_id: NodeId = @splat(2);
+    const own_id: NodeId = @splat(3);
     const first_nodes = [_]NodeInfo{.{
         .id = first_id,
         .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),

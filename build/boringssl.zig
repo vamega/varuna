@@ -42,15 +42,13 @@ pub fn create(
     b: *std.Build,
     root: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) Libraries {
-    const manifest_path = std.fs.path.join(
-        b.allocator,
-        &.{ root.getPath(b), "gen", "sources.json" },
-    ) catch @panic("OOM");
-    defer b.allocator.free(manifest_path);
-
-    const data = readFileAlloc(b, manifest_path);
+    // Zig caches the configure phase, so files read here must be declared or
+    // a BoringSSL submodule bump would keep using the old source list.
+    const manifest = root.path(b, "gen/sources.json");
+    b.dependOnFileContents(manifest);
+    const data = readPackageFileAlloc(b, manifest.src_path.sub_path);
     defer b.allocator.free(data);
 
     const parsed = std.json.parseFromSlice(
@@ -118,8 +116,11 @@ pub fn create(
     };
 }
 
-fn readFileAlloc(b: *std.Build, path: []const u8) []u8 {
-    return std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.allocator, .unlimited) catch @panic("failed to read file");
+fn readPackageFileAlloc(b: *std.Build, sub_path: []const u8) []u8 {
+    const path = b.root.joinString(b.allocator, sub_path) catch @panic("OOM");
+    defer b.allocator.free(path);
+    return b.root.root_dir.handle.readFileAlloc(b.graph.io, path, b.allocator, .unlimited) catch |err|
+        std.debug.panic("failed to read {s}: {t}", .{ sub_path, err });
 }
 
 fn configureLibraryDefaults(

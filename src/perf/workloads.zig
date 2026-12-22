@@ -96,9 +96,9 @@ pub const Scenario = enum {
     utp_outbound_burst,
 
     pub fn parse(name: []const u8) ?Scenario {
-        inline for (std.meta.fields(Scenario)) |field| {
-            if (std.mem.eql(u8, name, field.name)) {
-                return @field(Scenario, field.name);
+        inline for (@typeInfo(Scenario).@"enum".field_names) |field_name| {
+            if (std.mem.eql(u8, name, field_name)) {
+                return @field(Scenario, field_name);
             }
         }
         return null;
@@ -821,7 +821,7 @@ fn runUtMetadataDecode(
 
     for (0..iterations) |_| {
         const msg = try varuna.net.ut_metadata.decode(allocator, payload);
-        checksum +%= @intFromEnum(msg.msg_type);
+        checksum +%= @backingInt(msg.msg_type);
         checksum +%= msg.piece;
         checksum +%= msg.total_size;
         checksum +%= msg.data_offset;

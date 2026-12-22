@@ -2,4 +2,4 @@
 cmake = "latest"
 ninja = "latest"
 node = "24.14.1"
-zig = "0.16.0"
+zig = "0.17.1"

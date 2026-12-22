@@ -130,7 +130,8 @@ pub fn hashPair(left: [32]u8, right: [32]u8) [32]u8 {
 pub const zero_hash: [32]u8 = blk: {
     @setEvalBranchQuota(10000);
     var digest: [32]u8 = undefined;
-    Sha256.hash(&.{}, &digest, .{});
+    // Evaluated at comptime, so it cannot call the BoringSSL backend.
+    std.crypto.hash.sha2.Sha256.hash(&.{}, &digest, .{});
     break :blk digest;
 };
 

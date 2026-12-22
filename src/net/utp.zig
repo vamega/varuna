@@ -43,8 +43,8 @@ pub const Header = struct {
     pub fn encode(self: Header) [size]u8 {
         var buf: [size]u8 = undefined;
         // type_ver: high nibble = type, low nibble = version
-        buf[0] = (@as(u8, @intFromEnum(self.packet_type)) << 4) | version;
-        buf[1] = @intFromEnum(self.extension);
+        buf[0] = (@as(u8, @backingInt(self.packet_type)) << 4) | version;
+        buf[1] = @backingInt(self.extension);
         std.mem.writeInt(u16, buf[2..4], self.connection_id, .big);
         std.mem.writeInt(u32, buf[4..8], self.timestamp_us, .big);
         std.mem.writeInt(u32, buf[8..12], self.timestamp_diff_us, .big);
@@ -70,7 +70,7 @@ pub const Header = struct {
 
         return .{
             .packet_type = pkt_type,
-            .extension = @enumFromInt(buf[1]),
+            .extension = @fromBackingInt(@intCast(buf[1])),
             .connection_id = std.mem.readInt(u16, buf[2..4], .big),
             .timestamp_us = std.mem.readInt(u32, buf[4..8], .big),
             .timestamp_diff_us = std.mem.readInt(u32, buf[8..12], .big),
@@ -105,7 +105,7 @@ pub const SelectiveAck = struct {
 
     pub fn encode(self: SelectiveAck, buf: []u8) usize {
         if (buf.len < 2 + self.len) return 0;
-        buf[0] = @intFromEnum(self.next_extension);
+        buf[0] = @backingInt(self.next_extension);
         buf[1] = self.len;
         @memcpy(buf[2 .. 2 + self.len], self.bitmask[0..self.len]);
         return 2 + @as(usize, self.len);
@@ -124,7 +124,7 @@ pub const SelectiveAck = struct {
         if (len == 0 or len > sack_bitmask_max or len % 4 != 0) return null;
         if (buf.len < 2 + @as(usize, len)) return null;
         var sack = SelectiveAck{
-            .next_extension = @enumFromInt(buf[0]),
+            .next_extension = @fromBackingInt(@intCast(buf[0])),
             .len = len,
         };
         @memcpy(sack.bitmask[0..len], buf[2 .. 2 + len]);
@@ -1105,8 +1105,8 @@ test "header decode rejects short buffer" {
 }
 
 test "header encodes all packet types" {
-    inline for (std.meta.fields(PacketType)) |field| {
-        const pt: PacketType = @enumFromInt(field.value);
+    inline for (@typeInfo(PacketType).@"enum".field_values) |field_value| {
+        const pt: PacketType = @fromBackingInt(@intCast(field_value));
         const hdr = Header{
             .packet_type = pt,
             .extension = .none,

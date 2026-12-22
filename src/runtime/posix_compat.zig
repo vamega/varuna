@@ -205,6 +205,31 @@ pub fn eventfd(count: u32, flags: u32) anyerror!fd_t {
     return @intCast(try check(linux.eventfd(count, flags)));
 }
 
+pub fn epoll_create1(flags: u32) anyerror!fd_t {
+    return @intCast(try check(linux.epoll_create1(flags)));
+}
+
+pub fn epoll_ctl(epfd: fd_t, op: u32, fd: fd_t, event: ?*linux.epoll_event) anyerror!void {
+    const rc = linux.epoll_ctl(epfd, op, fd, event);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .EXIST => error.FileDescriptorAlreadyPresentInSet,
+        else => |err| errnoToError(err),
+    };
+}
+
+/// Returns the number of ready events; 0 means the timeout elapsed.
+pub fn epoll_wait(epfd: fd_t, events: []linux.epoll_event, timeout_ms: i32) anyerror!usize {
+    while (true) {
+        const rc = linux.epoll_wait(epfd, events.ptr, @intCast(events.len), timeout_ms);
+        return switch (linux.errno(rc)) {
+            .SUCCESS => rc,
+            .INTR => continue,
+            else => |err| errnoToError(err),
+        };
+    }
+}
+
 pub fn pipe() anyerror![2]fd_t {
     var fds: [2]fd_t = undefined;
     try checkVoid(linux.pipe(&fds));
@@ -300,7 +325,7 @@ pub fn getsockoptError(fd: fd_t) anyerror!void {
     const rc = linux.getsockopt(fd, SOL.SOCKET, SO.ERROR, @ptrCast(&raw), &raw_len);
     try checkVoid(rc);
     if (raw == 0) return;
-    return errnoToError(@enumFromInt(raw));
+    return errnoToError(@fromBackingInt(@intCast(raw)));
 }
 
 pub fn kqueue() anyerror!fd_t {

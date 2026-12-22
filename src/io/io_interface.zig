@@ -726,17 +726,17 @@ test "Operation tag and Result tag are kept in lockstep" {
     // If a new operation is added without a matching Result variant the
     // dispatch contract breaks silently. The next assertion fails to compile
     // on tag-mismatch and forces both unions to evolve together.
-    const op_tags = std.meta.fields(@typeInfo(Operation).@"union".tag_type.?);
-    const res_tags = std.meta.fields(@typeInfo(Result).@"union".tag_type.?);
+    const op_tags = @typeInfo(@typeInfo(Operation).@"union".tag_type.?).@"enum".field_names;
+    const res_tags = @typeInfo(@typeInfo(Result).@"union".tag_type.?).@"enum".field_names;
 
     // `Operation` has a `none` variant that `Result` does not — every other
     // tag must be in both unions. `inline for` is required because
     // `EnumField.value: comptime_int` makes the slice comptime-only.
     inline for (op_tags) |o| {
-        if (!std.mem.eql(u8, o.name, "none")) {
+        if (!std.mem.eql(u8, o, "none")) {
             var found = false;
             inline for (res_tags) |r| {
-                if (std.mem.eql(u8, o.name, r.name)) {
+                if (std.mem.eql(u8, o, r)) {
                     found = true;
                 }
             }

@@ -142,7 +142,9 @@ pub fn build(b: *std.Build) void {
             varuna_mod.linkSystemLibrary("sqlite3", .{});
         },
         .bundled => {
-            std.Io.Dir.cwd().access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
+            const amalgamation = b.path("vendor/sqlite/sqlite3.c");
+            b.dependOnFileMetadata(amalgamation);
+            b.root.access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
                 @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; the repository does not vendor SQLite by default. Install system SQLite or pass --search-prefix for your SQLite package.");
             };
             varuna_mod.addCSourceFile(.{
@@ -192,8 +194,10 @@ pub fn build(b: *std.Build) void {
             varuna_mod.addIncludePath(boringssl_libs.include_path);
         },
         .system_boringssl => {
-            varuna_mod.linkSystemLibrary("ssl", .{});
-            varuna_mod.linkSystemLibrary("crypto", .{});
+            // OpenSSL owns the libssl/libcrypto pkg-config names, so pkg-config
+            // would link OpenSSL. Search library paths instead.
+            varuna_mod.linkSystemLibrary("ssl", .{ .use_pkg_config = .no });
+            varuna_mod.linkSystemLibrary("crypto", .{ .use_pkg_config = .no });
         },
         .none => {},
     }
@@ -293,7 +297,7 @@ pub fn build(b: *std.Build) void {
         const run_step = b.step("run", "Run the varuna daemon");
         const run_cmd = b.addRunArtifact(daemon_exe);
         run_cmd.step.dependOn(b.getInstallStep());
-        if (b.args) |args| run_cmd.addArgs(args);
+        run_cmd.addPassthruArgs();
         run_step.dependOn(&run_cmd.step);
     }
 
@@ -1618,84 +1622,84 @@ pub fn build(b: *std.Build) void {
     const perf_real_torrents_cmd = b.addRunArtifact(automation_exe);
     perf_real_torrents_cmd.addArgs(&.{ "real-torrents", "--skip-build", "--zig-exe", b.graph.zig_exe });
     perf_real_torrents_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| perf_real_torrents_cmd.addArgs(args);
+    perf_real_torrents_cmd.addPassthruArgs();
     perf_real_torrents_step.dependOn(&perf_real_torrents_cmd.step);
 
     const perf_real_torrent_parity_step = b.step("perf-real-torrent-parity", "Compare Varuna and qBittorrent public torrent downloads");
     const perf_real_torrent_parity_cmd = b.addRunArtifact(automation_exe);
     perf_real_torrent_parity_cmd.addArgs(&.{ "real-torrent-parity", "--skip-build", "--zig-exe", b.graph.zig_exe });
     perf_real_torrent_parity_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| perf_real_torrent_parity_cmd.addArgs(args);
+    perf_real_torrent_parity_cmd.addPassthruArgs();
     perf_real_torrent_parity_step.dependOn(&perf_real_torrent_parity_cmd.step);
 
     const tracker_step = b.step("tracker", "Run opentracker through varuna-automation");
     const tracker_cmd = b.addRunArtifact(automation_exe);
     tracker_cmd.addArg("tracker");
     tracker_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| tracker_cmd.addArgs(args);
+    tracker_cmd.addPassthruArgs();
     tracker_step.dependOn(&tracker_cmd.step);
 
     const setup_worktree_step = b.step("setup-worktree", "Prepare a git worktree for Varuna development");
     const setup_worktree_cmd = b.addRunArtifact(automation_exe);
     setup_worktree_cmd.addArg("setup-worktree");
     setup_worktree_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| setup_worktree_cmd.addArgs(args);
+    setup_worktree_cmd.addPassthruArgs();
     setup_worktree_step.dependOn(&setup_worktree_cmd.step);
 
     const validate_strace_step = b.step("validate-strace", "Validate strace -c output against the daemon IO policy");
     const validate_strace_cmd = b.addRunArtifact(automation_exe);
     validate_strace_cmd.addArg("validate-strace");
     validate_strace_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| validate_strace_cmd.addArgs(args);
+    validate_strace_cmd.addPassthruArgs();
     validate_strace_step.dependOn(&validate_strace_cmd.step);
 
     const large_transfer_step = b.step("test-large-transfer", "Run daemon transfer stress cases");
     const large_transfer_cmd = b.addRunArtifact(automation_exe);
     large_transfer_cmd.addArgs(&.{ "large-transfer", "--skip-build" });
     large_transfer_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| large_transfer_cmd.addArgs(args);
+    large_transfer_cmd.addPassthruArgs();
     large_transfer_step.dependOn(&large_transfer_cmd.step);
 
     const daemon_swarm_step = b.step("test-daemon-swarm", "Run tools-seeder to daemon-downloader smoke test");
     const daemon_swarm_cmd = b.addRunArtifact(automation_exe);
     daemon_swarm_cmd.addArgs(&.{ "daemon-swarm", "--skip-build" });
     daemon_swarm_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| daemon_swarm_cmd.addArgs(args);
+    daemon_swarm_cmd.addPassthruArgs();
     daemon_swarm_step.dependOn(&daemon_swarm_cmd.step);
 
     const daemon_seed_step = b.step("test-daemon-seed", "Verify daemon can serve after completing a download");
     const daemon_seed_cmd = b.addRunArtifact(automation_exe);
     daemon_seed_cmd.addArgs(&.{ "daemon-seed", "--skip-build" });
     daemon_seed_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| daemon_seed_cmd.addArgs(args);
+    daemon_seed_cmd.addPassthruArgs();
     daemon_seed_step.dependOn(&daemon_seed_cmd.step);
 
     const web_seed_e2e_step = b.step("test-web-seed-e2e", "Run BEP 19 web seed integration scenarios");
     const web_seed_e2e_cmd = b.addRunArtifact(automation_exe);
     web_seed_e2e_cmd.addArgs(&.{ "web-seed", "--skip-build" });
     web_seed_e2e_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| web_seed_e2e_cmd.addArgs(args);
+    web_seed_e2e_cmd.addPassthruArgs();
     web_seed_e2e_step.dependOn(&web_seed_e2e_cmd.step);
 
     const selective_download_step = b.step("test-selective-download", "Run selective file priority integration scenario");
     const selective_download_cmd = b.addRunArtifact(automation_exe);
     selective_download_cmd.addArgs(&.{ "selective-download", "--skip-build" });
     selective_download_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| selective_download_cmd.addArgs(args);
+    selective_download_cmd.addPassthruArgs();
     selective_download_step.dependOn(&selective_download_cmd.step);
 
     const e2e_downloads_step = b.step("test-e2e-downloads", "Run public-torrent daemon e2e checks");
     const e2e_downloads_cmd = b.addRunArtifact(automation_exe);
     e2e_downloads_cmd.addArgs(&.{ "e2e-downloads", "--skip-build" });
     e2e_downloads_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| e2e_downloads_cmd.addArgs(args);
+    e2e_downloads_cmd.addPassthruArgs();
     e2e_downloads_step.dependOn(&e2e_downloads_cmd.step);
 
     const docker_conformance_step = b.step("test-docker-conformance", "Run Docker qBittorrent cross-client conformance tests");
     const docker_conformance_cmd = b.addRunArtifact(automation_exe);
     docker_conformance_cmd.addArgs(&.{ "docker-conformance", "--skip-build" });
     docker_conformance_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| docker_conformance_cmd.addArgs(args);
+    docker_conformance_cmd.addPassthruArgs();
     docker_conformance_step.dependOn(&docker_conformance_cmd.step);
 
     // ── Benchmarks ────────────────────────────────────────
@@ -1725,39 +1729,49 @@ pub fn build(b: *std.Build) void {
     const perf_workload_step = b.step("perf-workload", "Run synthetic allocation and cache workload scenarios");
     const perf_workload_run = b.addRunArtifact(perf_workload_exe);
     perf_workload_run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| perf_workload_run.addArgs(args);
+    perf_workload_run.addPassthruArgs();
     perf_workload_step.dependOn(&perf_workload_run.step);
 
     // ── Profiling helpers ─────────────────────────────────
-    const installed_exe_path = b.getInstallPath(.bin, "varuna");
     const perf_exe_path = resolvePerfExecutable(b);
 
     const trace_step = b.step("trace-syscalls", "Run varuna under strace and write perf/output/strace.log");
     const trace_cmd = b.addSystemCommand(&.{
-        "strace", "-f", "-yy", "-s", "256", "-o", "perf/output/strace.log", installed_exe_path,
+        "strace", "-f", "-yy", "-s", "256", "-o", "perf/output/strace.log",
     });
+    trace_cmd.addArtifactArg(daemon_exe);
     trace_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| trace_cmd.addArgs(args);
+    trace_cmd.addPassthruArgs();
     trace_step.dependOn(&trace_cmd.step);
 
     const perf_stat_step = b.step("perf-stat", "Run varuna under perf stat and write perf/output/perf-stat.txt");
     const perf_stat_cmd = b.addSystemCommand(&.{
-        perf_exe_path, "stat", "-d", "--output", "perf/output/perf-stat.txt", installed_exe_path,
+        perf_exe_path, "stat", "-d", "--output", "perf/output/perf-stat.txt",
     });
+    perf_stat_cmd.addArtifactArg(daemon_exe);
     perf_stat_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| perf_stat_cmd.addArgs(args);
+    perf_stat_cmd.addPassthruArgs();
     perf_stat_step.dependOn(&perf_stat_cmd.step);
 
     const perf_record_step = b.step("perf-record", "Run varuna under perf record and write perf/output/perf.data");
     const perf_record_cmd = b.addSystemCommand(&.{
-        perf_exe_path, "record", "-o", "perf/output/perf.data", "--call-graph", "dwarf", installed_exe_path,
+        perf_exe_path, "record", "-o", "perf/output/perf.data", "--call-graph", "dwarf",
     });
+    perf_record_cmd.addArtifactArg(daemon_exe);
     perf_record_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| perf_record_cmd.addArgs(args);
+    perf_record_cmd.addPassthruArgs();
     perf_record_step.dependOn(&perf_record_cmd.step);
 }
 
 fn resolvePerfExecutable(b: *std.Build) []const u8 {
+    const path = findKernelPerf(b) orelse return "perf";
+    // The match depends on the running kernel and on host directories that the
+    // configure cache cannot track, so do not reuse this configuration.
+    b.graph.poisonCache();
+    return path;
+}
+
+fn findKernelPerf(b: *std.Build) ?[]const u8 {
     const uts = std.posix.uname();
     const release = std.mem.sliceTo(&uts.release, 0);
 
@@ -1772,7 +1786,7 @@ fn resolvePerfExecutable(b: *std.Build) []const u8 {
     if (findNewestPerfInDir(b, "/usr/lib/linux-tools")) |candidate| return candidate;
     if (findNewestPrefixedPerfInDir(b, "/usr/lib", "linux-tools-")) |candidate| return candidate;
 
-    return "perf";
+    return null;
 }
 
 fn findNewestPerfInDir(b: *std.Build, base_dir_path: []const u8) ?[]const u8 {
@@ -1972,7 +1986,7 @@ pub const CryptoBackend = enum {
     /// Zig standard library: std.crypto.hash.Sha1, std.crypto.hash.sha2.Sha256.
     /// RC4 falls back to our implementation (no stdlib RC4).
     stdlib,
-    /// BoringSSL: SHA1_Init/SHA256_Init/RC4_set_key via @cImport.
+    /// BoringSSL: SHA1_Init/SHA256_Init/RC4_set_key.
     /// Requires a BoringSSL-backed TLS mode so BoringSSL is linked.
     boringssl,
 };

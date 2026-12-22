@@ -107,7 +107,7 @@ test "normal startup skips recheck even when target file already exists" {
 
     const resume_db_path_raw = try std.fmt.allocPrint(allocator, "{s}/resume.db", .{save_path});
     defer allocator.free(resume_db_path_raw);
-    const resume_db_path = try allocator.dupeZ(u8, resume_db_path_raw);
+    const resume_db_path = try allocator.dupeSentinel(u8, resume_db_path_raw, 0);
     defer allocator.free(resume_db_path);
 
     var el = EventLoop.initBare(allocator, 0) catch |err| {

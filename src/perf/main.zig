@@ -78,8 +78,8 @@ fn printScenarioList() !void {
     var writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
     try stdout.print("scenarios:\n", .{});
-    inline for (std.meta.fields(workloads.Scenario)) |field| {
-        try stdout.print("  {s}\n", .{field.name});
+    inline for (@typeInfo(workloads.Scenario).@"enum".field_names) |field_name| {
+        try stdout.print("  {s}\n", .{field_name});
     }
     try stdout.flush();
 }

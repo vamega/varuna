@@ -71,7 +71,7 @@ test {
     _ = dns_custom.query;
     _ = dns_custom.resolver;
     _ = @import("dns_threadpool.zig");
-    // dns_cares.zig wraps `@cImport("ares.h")`. The header is only on
+    // dns_cares.zig needs the c-ares library, which is only linked
     // the include path when `-Ddns=c-ares`. Default build (threadpool)
     // would otherwise fail with "ares.h file not found". Gate the test
     // import to match.

@@ -99,7 +99,7 @@ pub const DeleteJob = struct {
     total_files: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     dirs_removed: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     errors_seen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    state_atomic: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.created)),
+    state_atomic: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.created)),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     error_mutex: sync.Mutex = .{},
@@ -183,8 +183,8 @@ pub const DeleteJob = struct {
         completion_cb: ?CompletionCallback,
     ) !void {
         const prev = self.state_atomic.cmpxchgStrong(
-            @intFromEnum(State.created),
-            @intFromEnum(State.running),
+            @backingInt(State.created),
+            @backingInt(State.running),
             .acq_rel,
             .acquire,
         );
@@ -482,7 +482,7 @@ pub const DeleteJob = struct {
         self.freeCurrentPath();
         self.freeDirFrames();
         self.event_stage = .done;
-        self.state_atomic.store(@intFromEnum(terminal), .release);
+        self.state_atomic.store(@backingInt(terminal), .release);
         if (self.completion_cb) |cb| cb(self.completion_ctx, self.id, terminal);
     }
 
@@ -506,7 +506,7 @@ pub const DeleteJob = struct {
         self.error_mutex.lock();
         defer self.error_mutex.unlock();
         return .{
-            .state = @enumFromInt(self.state_atomic.load(.acquire)),
+            .state = @fromBackingInt(@intCast(self.state_atomic.load(.acquire))),
             .files_done = self.files_done.load(.acquire),
             .total_files = self.total_files.load(.acquire),
             .dirs_removed = self.dirs_removed.load(.acquire),
@@ -579,7 +579,7 @@ fn freeOwnedPathList(allocator: std.mem.Allocator, paths: *std.ArrayList(OwnedPa
 fn joinPathZ(allocator: std.mem.Allocator, root: []const u8, relative_path: []const u8) ![:0]u8 {
     const joined = try fs.path.join(allocator, &.{ root, relative_path });
     defer allocator.free(joined);
-    return allocator.dupeZ(u8, joined);
+    return allocator.dupeSentinel(u8, joined, 0);
 }
 
 test "DeleteJob: event-loop deletes manifest files and prunes empty dirs without sibling damage" {

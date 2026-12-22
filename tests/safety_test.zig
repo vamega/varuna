@@ -22,10 +22,10 @@ test "net_compat.Address is not passed by value in addressEql" {
     // addressEql must take pointers to avoid 112-byte copies in hot loops.
     // Passing net_compat.Address by value caused a 46MB stack overflow.
     const fn_info = @typeInfo(@TypeOf(address.addressEql)).@"fn";
-    inline for (fn_info.params) |p| {
+    inline for (fn_info.param_types) |p| {
         // Pointers are 8 bytes; the raw Address union is 112 bytes.
         // Anything <= 16 bytes is fine (pointer, small struct).
-        try std.testing.expect(@sizeOf(p.type.?) <= 16);
+        try std.testing.expect(@sizeOf(p.?) <= 16);
     }
 }
 
@@ -33,8 +33,8 @@ test "addressEql parameters are const pointers" {
     // Verify the function signature is actually *const net_compat.Address,
     // not just a small struct that happens to be <= 16 bytes.
     const fn_info = @typeInfo(@TypeOf(address.addressEql)).@"fn";
-    inline for (fn_info.params) |p| {
-        const param_info = @typeInfo(p.type.?);
+    inline for (fn_info.param_types) |p| {
+        const param_info = @typeInfo(p.?);
         // Must be a pointer type (not a value type that happens to be small).
         try std.testing.expect(param_info == .pointer);
     }

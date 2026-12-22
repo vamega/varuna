@@ -376,18 +376,18 @@ pub const Config = struct {
             }
 
             // Map remaining fields using type-directed extraction.
-            inline for (@typeInfo(Network).@"struct".fields) |field| {
-                if (comptime std.mem.eql(u8, field.name, "transport")) continue;
+            inline for (@typeInfo(Network).@"struct".field_names) |field_name| {
+                if (comptime std.mem.eql(u8, field_name, "transport")) continue;
                 // Skip methods/decls, only process actual fields.
-                if (table.fetchRemove(field.name)) |entry| {
+                if (table.fetchRemove(field_name)) |entry| {
                     alloc.free(entry.key);
-                    if (comptime std.mem.eql(u8, field.name, "utp_packet_pool_initial_bytes") or
-                        std.mem.eql(u8, field.name, "utp_packet_pool_max_bytes"))
+                    if (comptime std.mem.eql(u8, field_name, "utp_packet_pool_initial_bytes") or
+                        std.mem.eql(u8, field_name, "utp_packet_pool_max_bytes"))
                     {
-                        @field(result, field.name) = parseByteSizeToml(entry.value) catch
+                        @field(result, field_name) = parseByteSizeToml(entry.value) catch
                             return error.InvalidValueType;
                     } else {
-                        setField(Network, &result, field.name, entry.value) catch
+                        setField(Network, &result, field_name, entry.value) catch
                             return error.InvalidValueType;
                     }
                 }

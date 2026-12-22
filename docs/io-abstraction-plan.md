@@ -30,6 +30,19 @@ SimIO ourselves anyway. We own the interface so that simulation is first-class r
 bolted on, the interface is exactly as thin as io_uring needs, and we carry no external
 dependency risk across Zig version upgrades.
 
+**Re-evaluated 2026-12-22 (Zig 0.17.1, ZIO 0.20.1) — conclusion unchanged:**
+
+- `std.Io.Evented` (io_uring) does not compile on Linux in Zig 0.17.1. On
+  0.18.0-dev.1936 it compiles, but TCP listen and connect return
+  `error.NetworkDown`. The interface also has no fallocate, fdatasync, multishot
+  accept, or splice, so callers cannot select the io_uring operations we rely on.
+- ZIO now supports Zig 0.17 with working io_uring networking and file I/O, but its
+  runtime owns scheduling, clock, and randomness and has no simulation backend.
+- `zio.coro` (stackful context switching only) can sit on top of our `Completion`
+  contract. A throwaway experiment ran the same blocking-style protocol code on
+  `SimIO` (same seed, identical event trace) and on `RealIO`. Memory and throughput
+  at realistic peer counts have not been measured.
+
 We take design inspiration from:
 - **libxev**: caller-owned completion structs, intrusive queue linkage, `CallbackAction`
 - **ZIO / std.Io**: IO context passed like an allocator through the call stack

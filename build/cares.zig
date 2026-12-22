@@ -119,7 +119,7 @@ const sources = [_][]const u8{
 pub fn create(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) Library {
     const lib = b.addLibrary(.{
         .name = "cares",

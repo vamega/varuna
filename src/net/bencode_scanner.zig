@@ -13,8 +13,8 @@ const std = @import("std");
 pub fn BencodeScanner(comptime ErrorSet: type) type {
     // Extract the single sentinel error value from the set so every
     // method can `return sentinel` instead of hard-coding an error name.
-    const set_info = @typeInfo(ErrorSet).error_set.?;
-    const sentinel: ErrorSet = @field(anyerror, set_info[0].name);
+    const set_info = @typeInfo(ErrorSet).error_set.error_names.?;
+    const sentinel: ErrorSet = @field(anyerror, set_info[0]);
 
     return struct {
         data: []const u8,

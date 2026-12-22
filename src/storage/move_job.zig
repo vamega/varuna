@@ -189,7 +189,7 @@ pub const MoveJob = struct {
     total_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     files_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     total_files: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    state_atomic: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(State.created)),
+    state_atomic: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.created)),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     used_rename: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -320,8 +320,8 @@ pub const MoveJob = struct {
         errdefer freeDirMetadataSlice(self.allocator, dir_metadata);
 
         const prev = self.state_atomic.cmpxchgStrong(
-            @intFromEnum(State.created),
-            @intFromEnum(State.running),
+            @backingInt(State.created),
+            @backingInt(State.running),
             .acq_rel,
             .acquire,
         );
@@ -430,13 +430,13 @@ pub const MoveJob = struct {
         }
 
         const src_parent = fs.path.dirname(self.src_path_z.?[0..self.src_path_z.?.len]) orelse self.src_root;
-        self.src_parent_z = try self.allocator.dupeZ(u8, src_parent);
+        self.src_parent_z = try self.allocator.dupeSentinel(u8, src_parent, 0);
         errdefer {
             if (self.src_parent_z) |path| self.allocator.free(path);
             self.src_parent_z = null;
         }
         const dst_parent = fs.path.dirname(self.dst_path_z.?[0..self.dst_path_z.?.len]) orelse self.dst_root;
-        self.dst_parent_z = try self.allocator.dupeZ(u8, dst_parent);
+        self.dst_parent_z = try self.allocator.dupeSentinel(u8, dst_parent, 0);
         errdefer {
             if (self.dst_parent_z) |path| self.allocator.free(path);
             self.dst_parent_z = null;
@@ -1099,7 +1099,7 @@ pub const MoveJob = struct {
     fn completeEventLoop(self: *MoveJob, terminal: State) void {
         self.freeEventLoopFileState();
         self.event_stage = .done;
-        self.state_atomic.store(@intFromEnum(terminal), .release);
+        self.state_atomic.store(@backingInt(terminal), .release);
         if (self.completion_cb) |cb| cb(self.completion_ctx, self.id, terminal);
     }
 
@@ -1165,7 +1165,7 @@ pub const MoveJob = struct {
     /// message — when present — is read under the error mutex.
     pub fn progress(self: *MoveJob) Progress {
         const state_byte = self.state_atomic.load(.acquire);
-        const state: State = @enumFromInt(state_byte);
+        const state: State = @fromBackingInt(@intCast(state_byte));
         var msg: ?[]const u8 = null;
         if (state == .failed) {
             self.error_mutex.lock();
@@ -1242,7 +1242,7 @@ pub const MoveJob = struct {
 fn joinPathZ(allocator: std.mem.Allocator, root: []const u8, relative_path: []const u8) ![:0]u8 {
     const joined = try fs.path.join(allocator, &.{ root, relative_path });
     defer allocator.free(joined);
-    return try allocator.dupeZ(u8, joined);
+    return try allocator.dupeSentinel(u8, joined, 0);
 }
 
 fn buildDirectoryPrefixes(allocator: std.mem.Allocator, directory_path: []const u8) ![][:0]u8 {
@@ -1258,11 +1258,11 @@ fn buildDirectoryPrefixes(allocator: std.mem.Allocator, directory_path: []const 
     while (cursor < directory_path.len) : (cursor += 1) {
         if (directory_path[cursor] == fs.path.sep) {
             if (cursor > 0) {
-                try paths.append(allocator, try allocator.dupeZ(u8, directory_path[0..cursor]));
+                try paths.append(allocator, try allocator.dupeSentinel(u8, directory_path[0..cursor], 0));
             }
         }
     }
-    try paths.append(allocator, try allocator.dupeZ(u8, directory_path));
+    try paths.append(allocator, try allocator.dupeSentinel(u8, directory_path, 0));
     return try paths.toOwnedSlice(allocator);
 }
 

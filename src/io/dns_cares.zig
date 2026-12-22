@@ -11,11 +11,99 @@ const TtlBounds = dns.TtlBounds;
 const Config = dns.Config;
 const applyBindDevice = @import("../net/socket.zig").applyBindDevice;
 
-const c = @cImport({
-    @cInclude("netdb.h");
-    @cInclude("sys/socket.h");
-    @cInclude("ares.h");
-});
+/// Hand-written subset of ares.h. `ares_options` is caller-allocated, so its
+/// layout must match the C header.
+const c = struct {
+    pub const ares_channel_t = opaque {};
+    pub const ares_socket_t = c_int;
+    pub const ARES_SOCKET_BAD: ares_socket_t = -1;
+    pub const ARES_GETSOCK_MAXNUM = 16;
+    pub const ARES_LIB_INIT_ALL: c_int = 1 << 0;
+    pub const ARES_OPT_TRIES: c_int = 1 << 2;
+    pub const ARES_OPT_TIMEOUTMS: c_int = 1 << 13;
+
+    pub const ARES_SUCCESS: c_int = 0;
+    pub const ARES_ENOTFOUND: c_int = 4;
+    pub const ARES_ENOTIMP: c_int = 5;
+    pub const ARES_EREFUSED: c_int = 6;
+    pub const ARES_ECONNREFUSED: c_int = 11;
+    pub const ARES_ETIMEOUT: c_int = 12;
+
+    pub const ares_options = extern struct {
+        flags: c_int,
+        timeout: c_int,
+        tries: c_int,
+        ndots: c_int,
+        udp_port: c_ushort,
+        tcp_port: c_ushort,
+        socket_send_buffer_size: c_int,
+        socket_receive_buffer_size: c_int,
+        servers: ?*anyopaque,
+        nservers: c_int,
+        domains: ?[*]?[*:0]u8,
+        ndomains: c_int,
+        lookups: ?[*:0]u8,
+        sock_state_cb: ?*const anyopaque,
+        sock_state_cb_data: ?*anyopaque,
+        sortlist: ?*anyopaque,
+        nsort: c_int,
+        ednspsz: c_int,
+        resolvconf_path: ?[*:0]u8,
+        hosts_path: ?[*:0]u8,
+        udp_max_queries: c_int,
+        maxtimeout: c_int,
+        qcache_max_ttl: c_uint,
+        evsys: c_uint,
+        server_failover_opts: extern struct {
+            retry_chance: c_ushort,
+            retry_delay: usize,
+        },
+    };
+
+    pub const ares_addrinfo_hints = extern struct {
+        ai_flags: c_int,
+        ai_family: c_int,
+        ai_socktype: c_int,
+        ai_protocol: c_int,
+    };
+
+    pub const ares_addrinfo_node = extern struct {
+        ai_ttl: c_int,
+        ai_flags: c_int,
+        ai_family: c_int,
+        ai_socktype: c_int,
+        ai_protocol: c_int,
+        ai_addrlen: posix.socklen_t,
+        ai_addr: ?*posix.sockaddr,
+        ai_next: ?*ares_addrinfo_node,
+    };
+
+    pub const ares_addrinfo = extern struct {
+        cnames: ?*anyopaque,
+        nodes: ?*ares_addrinfo_node,
+        name: ?[*:0]u8,
+    };
+
+    pub const ares_sock_create_callback = *const fn (ares_socket_t, c_int, ?*anyopaque) callconv(.c) c_int;
+    pub const ares_addrinfo_callback = *const fn (?*anyopaque, c_int, c_int, ?*ares_addrinfo) callconv(.c) void;
+
+    pub extern "c" fn ares_library_init(flags: c_int) c_int;
+    pub extern "c" fn ares_library_cleanup() void;
+    pub extern "c" fn ares_init_options(channel: *?*ares_channel_t, options: *const ares_options, optmask: c_int) c_int;
+    pub extern "c" fn ares_destroy(channel: *ares_channel_t) void;
+    pub extern "c" fn ares_set_socket_callback(channel: ?*ares_channel_t, callback: ares_sock_create_callback, user_data: ?*anyopaque) void;
+    pub extern "c" fn ares_getaddrinfo(
+        channel: *ares_channel_t,
+        node: [*:0]const u8,
+        service: ?[*:0]const u8,
+        hints: *const ares_addrinfo_hints,
+        callback: ares_addrinfo_callback,
+        arg: ?*anyopaque,
+    ) void;
+    pub extern "c" fn ares_freeaddrinfo(ai: *ares_addrinfo) void;
+    pub extern "c" fn ares_getsock(channel: *const ares_channel_t, socks: [*]ares_socket_t, numsocks: c_int) c_int;
+    pub extern "c" fn ares_process_fd(channel: *ares_channel_t, read_fd: ares_socket_t, write_fd: ares_socket_t) void;
+};
 
 /// Async DNS resolver backed by c-ares, integrated with io_uring via POLL_ADD.
 ///
@@ -90,7 +178,7 @@ pub const DnsResolver = struct {
 
         var channel: ?*c.ares_channel_t = null;
         const rc = c.ares_init_options(
-            @ptrCast(&channel),
+            &channel,
             &opts,
             c.ARES_OPT_TIMEOUTMS | c.ARES_OPT_TRIES,
         );
@@ -293,7 +381,7 @@ pub const DnsResolver = struct {
         // matches the prior ares_gethostbyname behavior (whichever family
         // the resolver returns first).
         var hints: c.ares_addrinfo_hints = std.mem.zeroes(c.ares_addrinfo_hints);
-        hints.ai_family = c.AF_UNSPEC;
+        hints.ai_family = posix.AF.UNSPEC;
 
         // Start the async query
         self.mutex.lock();
@@ -377,7 +465,7 @@ pub const DnsResolver = struct {
 
             // Wait for events
             var events: [max_ares_fds]linux.epoll_event = undefined;
-            const nev = posix.epoll_wait(epfd, &events, deadline_ms);
+            const nev = try posix.epoll_wait(epfd, &events, deadline_ms);
 
             if (nev == 0) {
                 // Timeout -- let c-ares process its own timeouts
@@ -432,7 +520,7 @@ pub const DnsResolver = struct {
         arg: ?*anyopaque,
         status: c_int,
         _timeouts: c_int,
-        ai: ?*c.struct_ares_addrinfo,
+        ai: ?*c.ares_addrinfo,
     ) callconv(.c) void {
         _ = _timeouts;
         const result: *QueryResult = @ptrCast(@alignCast(arg));
@@ -470,13 +558,13 @@ pub const DnsResolver = struct {
             return;
         };
 
-        if (node.*.ai_family == c.AF_INET) {
-            const sin: *const c.struct_sockaddr_in = @ptrCast(@alignCast(sa));
-            const bytes: *const [4]u8 = @ptrCast(&sin.sin_addr);
+        if (node.*.ai_family == posix.AF.INET) {
+            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(sa));
+            const bytes: *const [4]u8 = @ptrCast(&sin.addr);
             result.address = net.Address.initIp4(bytes.*, 0);
-        } else if (node.*.ai_family == c.AF_INET6) {
-            const sin6: *const c.struct_sockaddr_in6 = @ptrCast(@alignCast(sa));
-            const bytes: *const [16]u8 = @ptrCast(&sin6.sin6_addr);
+        } else if (node.*.ai_family == posix.AF.INET6) {
+            const sin6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+            const bytes: *const [16]u8 = @ptrCast(&sin6.addr);
             result.address = net.Address.initIp6(bytes.*, 0, 0, 0);
         } else {
             result.err = error.DnsResolutionFailed;
