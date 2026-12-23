@@ -13,6 +13,7 @@
 - `zig build test-tui-pty` now checks that every torrent is downloaded. It fails without the retry.
 
 ## Remaining
+- Removing a torrent while a tracker request is in flight hangs the daemon. This is older than this work. See Known Issues in `STATUS.md`.
 - A file that is skipped and wanted again before the torrent is complete stays broken. See Known Issues in `STATUS.md`.
 - A pooled connection that is dead without a reset or an end still costs the full 30 seconds, and the request is not repeated.
 - A reply that ends before its Content-Length still counts as a success.

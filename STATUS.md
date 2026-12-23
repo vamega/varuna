@@ -329,6 +329,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
+- **Removing a torrent during an announce or scrape hangs the daemon for good** (found 2026-12-23). `TorrentSession.stop` runs on the event-loop thread and sleeps in `waitForBackgroundNetworkJobs` until the request ends, but only that thread can end it. The daemon then ignores requests and SIGTERM. A tracker that needs three seconds to answer shows it every time. `zig build test-tui-pty` can hit it when it removes the torrent that it has just added.
 - **A file that is skipped and wanted again before the torrent is complete stays broken** (found 2026-12-23 with `varuna-tui`). When all wanted pieces are done, `peer_policy` frees the piece hashes (`pt.isComplete()` covers only the wanted pieces). Pieces that are wanted later cannot be verified, so the daemon bans the honest peer that sends them. Until then the torrent can show 100% and "seeding" with zeros on the disk. A file that was skipped when the torrent started also has no file handle in the event loop, and `disk_io.startPieceWrite` drops its data without an error.
 - **A restarted daemon does not list its torrents again** (found 2026-12-23). Nothing calls `SessionManager.addTorrent` at startup. Categories and tags come back.
 - Disk I/O that never completes (a hung NFS mount or a dying drive) is not detected: the torrent waits, and its requests keep their queue slots. A fix needs a deadline and a cancel for each disk operation.
