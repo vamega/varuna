@@ -1114,6 +1114,30 @@ test "AsyncRecheckOf(SimIO): verifies pure-v2 multi-piece file root" {
     try std.testing.expectEqual(@as(u64, file_bytes.len), result.bytes_complete);
 }
 
+test "a recheck finds the good pieces of a v2 file with a damaged one" {
+    const allocator = std.testing.allocator;
+    const piece_len = 32 * 1024;
+    var data: [piece_len + 16 * 1024 + 1]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i * 31 >> 3);
+
+    const layer = merkle.pieceHash(data[0..piece_len], 2) ++ merkle.pieceHash(data[piece_len..], 2);
+    const root = merkle.hashPair(layer[0..32].*, layer[32..64].*);
+    const without_layer = try buildSingleFileV2Torrent(allocator, root, "v2-recheck.bin", data.len, piece_len);
+    defer allocator.free(without_layer);
+    const torrent = try std.mem.concat(allocator, u8, &.{ without_layer[0 .. without_layer.len - 1], "12:piece layersd32:", &root, "64:", &layer, "ee" });
+    defer allocator.free(torrent);
+
+    for ([_][]const u8{ torrent, without_layer }) |bytes| {
+        const result = try runSingleFileV2SimRecheck(allocator, bytes, &data, null, 1);
+        try std.testing.expect(result.completed);
+        try std.testing.expectEqual(data.len, result.bytes_complete);
+    }
+    data[0] ^= 1;
+    const result = try runSingleFileV2SimRecheck(allocator, torrent, &data, null, 1);
+    try std.testing.expect(result.completed);
+    try std.testing.expectEqual(data.len - piece_len, result.bytes_complete);
+}
+
 test "AsyncRecheckOf(SimIO): pure-v2 multi-file Merkle recheck keeps completion file-scoped" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -1206,7 +1230,6 @@ test "pure-v2 multi-piece plan exposes deferred Merkle marker without sentinel h
 
     try std.testing.expect(plan.requires_v2_merkle_verification);
     try std.testing.expectEqualSlices(u8, &pieces_root, &plan.expected_hash_v2);
-    try std.testing.expectEqual(@as(u32, 2), plan.v2_file_piece_count);
 }
 
 test "AsyncRecheckOf(SimIO): partial known-complete v2 file rehashes whole file" {

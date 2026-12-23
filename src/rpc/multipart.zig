@@ -30,11 +30,12 @@ pub fn extractBoundary(content_type: []const u8) ?[]const u8 {
         if (std.mem.indexOfScalar(u8, boundary, '"')) |end| {
             boundary = boundary[0..end];
         }
+    } else if (std.mem.indexOfScalar(u8, boundary, ';')) |end| {
+        boundary = boundary[0..end];
     }
 
-    // Trim trailing whitespace/semicolons
+    // Trim trailing whitespace
     while (boundary.len > 0 and (boundary[boundary.len - 1] == ' ' or
-        boundary[boundary.len - 1] == ';' or
         boundary[boundary.len - 1] == '\r' or
         boundary[boundary.len - 1] == '\n'))
     {
@@ -227,6 +228,11 @@ pub fn findPart(parts: []const Part, name: []const u8) ?Part {
 }
 
 // ── Tests ─────────────────────────────────────────────────
+
+test "a parameter after the boundary does not belong to it" {
+    try std.testing.expectEqualStrings("abc", extractBoundary("multipart/form-data; boundary=abc; charset=utf-8").?);
+    try std.testing.expectEqualStrings("a;b", extractBoundary("multipart/form-data; boundary=\"a;b\"; charset=utf-8").?);
+}
 
 test "extract boundary from content-type" {
     try std.testing.expectEqualStrings(

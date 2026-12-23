@@ -26,7 +26,6 @@ const scenarios = [_]Scenario{
     .{
         .name = "goodbye",
         .run = runGoodbye,
-        .known_bug = .{ .err = error.StillListed, .reason = "an idle daemon stops without telling its trackers: tick sees no transfers and ends the loop before main can announce (src/io/event_loop.zig)" },
     },
     .{ .name = "halves", .run = runHalves },
     .{

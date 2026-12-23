@@ -186,6 +186,7 @@ fn runOneSeed(seed: u64, info_bytes: *const [info_dict_size]u8, info_hash: [20]u
         return err;
     };
     defer el.deinit();
+    el.encryption_mode = .disabled; // the scripted peers know no other
 
     const Ctx = struct {
         completed: bool = false,

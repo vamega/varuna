@@ -88,6 +88,11 @@ pub fn formatInfoHashV2(v2: ?[32]u8) ?[64]u8 {
     return null;
 }
 
+/// Empty for a torrent that has only a v2 hash, which starts with its name.
+pub fn infoHashV1(info_hash_hex: *const [40]u8, v2_hex: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, v2_hex, info_hash_hex)) "" else info_hash_hex;
+}
+
 fn writeField(writer: anytype, key: []const u8, value: anytype) !void {
     try writer.objectField(key);
     try writer.write(value);
@@ -111,7 +116,7 @@ const TorrentJsonBody = struct {
         try writer.beginObject();
         try writeField(writer, "name", json_body.text(stat.name));
         try writeField(writer, "hash", stat.info_hash_hex[0..]);
-        try writeField(writer, "infohash_v1", stat.info_hash_hex[0..]);
+        try writeField(writer, "infohash_v1", infoHashV1(&stat.info_hash_hex, self.infohash_v2));
         try writeField(writer, "infohash_v2", self.infohash_v2);
         try writeField(writer, "state", torrentStateString(stat));
         // Varuna extension: why the torrent is in the "error" state.

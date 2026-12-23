@@ -356,6 +356,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .{
                     .hash_type = plan.hash_type,
                     .expected_hash_v2 = plan.expected_hash_v2,
+                    .v2_leaf_count = plan.v2_leaf_count,
                     .is_recheck = true,
                 },
             ) catch {
@@ -525,7 +526,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 if (file_idx >= v2_files.len) continue;
 
                 const file_pieces = file.end_piece_exclusive - file.first_piece;
-                if (file_pieces <= 1) continue;
+                if (file_pieces <= 1 or v2_files[file_idx].piece_layer != null) continue;
 
                 const piece_hashes = try allocator.alloc([32]u8, file_pieces);
                 const seen = allocator.alloc(bool, file_pieces) catch |err| {
@@ -777,8 +778,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         fn requiresV2MerkleVerificationForSlot(self: *const Self, slot_idx: u16) bool {
             if (slot_idx >= max_in_flight) return false;
             const plan = self.slots[slot_idx].plan orelse return false;
-            return plan.hash_type == .sha256 and
-                (plan.requires_v2_merkle_verification or plan.v2_file_piece_count > 1);
+            return plan.requires_v2_merkle_verification;
         }
 
         fn recordV2PieceFailure(self: *Self, piece_index: u32) void {
@@ -827,7 +827,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             if (!state.readable) return;
 
             const hashes = state.piece_hashes orelse return;
-            const valid = verify.verifyV2MerkleRoot(self.allocator, state.pieces_root, hashes) catch |err| {
+            const valid = verify.verifyV2MerkleRoot(self.allocator, state.pieces_root, hashes, self.session.layout.piece_length) catch |err| {
                 log.warn("recheck: v2 Merkle root verification failed: {s}", .{@errorName(err)});
                 return;
             };

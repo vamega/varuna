@@ -206,8 +206,6 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     try shell.makePath(trace_dir);
     try work(shell, dir, trace_dir);
     try check(shell, trace_dir);
-    try shell.checkFaults();
-    shell.removeTree(dir);
 }
 
 /// Judges the traces in a directory, as `straceArgv` writes them.

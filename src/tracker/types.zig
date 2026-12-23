@@ -14,8 +14,6 @@ pub const Request = struct {
     key: ?[8]u8 = null,
     numwant: u32 = 200,
 
-    info_hash_v2: ?[32]u8 = null,
-
     pub const Event = enum {
         started,
         completed,

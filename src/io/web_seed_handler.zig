@@ -379,14 +379,6 @@ fn webSeedRangeCompleteFor(
                 return;
             }
 
-            // Mark the seed as idle immediately so the next piece can start
-            // downloading while these are being hash-verified and written.
-            if (el.getTorrentContext(slot.torrent_id)) |tc| {
-                if (tc.web_seed_manager) |wsm| {
-                    wsm.markSuccess(slot.seed_index, slot.total_bytes);
-                }
-            }
-
             submitPieces(el, slot, slotIndex(el, slot));
         }
     }.callback;
@@ -402,6 +394,7 @@ fn submitPieces(el: anytype, slot: *WebSeedSlot, slot_idx: u8) void {
     const pt = tc.piece_tracker orelse return;
     const run_buf = slot.buf orelse return;
 
+    var dropped = false;
     var offset: usize = 0;
     for (slot.first_piece..slot.first_piece + slot.piece_count) |i| {
         const piece_index: u32 = @intCast(i);
@@ -413,25 +406,28 @@ fn submitPieces(el: anytype, slot: *WebSeedSlot, slot_idx: u8) void {
             continue;
         }
         el.dropDownloadingPiece(slot.torrent_id, piece_index);
-        submitPiece(el, slot.torrent_id, piece_index, data, sess.layout.pieceHash(piece_index), slot_idx) catch |err| {
+        submitPiece(el, tc, slot.torrent_id, piece_index, data, slot_idx) catch |err| {
             log.debug("web seed: piece {d} is dropped: {s}", .{ piece_index, @errorName(err) });
             peer_policy.releaseArrived(el, slot.torrent_id, piece_index);
+            dropped = true;
         };
     }
+    // The next run can start while these pieces are hashed and written. But if
+    // one was dropped, the same would happen again at once.
+    const wsm = tc.web_seed_manager orelse return;
+    if (dropped) wsm.markFailure(slot.seed_index, el.clock.now()) else wsm.markSuccess(slot.seed_index, slot.total_bytes);
 }
 
-fn submitPiece(el: anytype, torrent_id: TorrentId, piece_index: u32, data: []const u8, expected: anytype, slot_idx: u8) !void {
-    const hash = (try expected)[0..20].*;
+fn submitPiece(el: anytype, tc: *const TorrentContext, torrent_id: TorrentId, piece_index: u32, data: []const u8, slot_idx: u8) !void {
+    const hash, const options = peer_policy.expectedHash(tc, piece_index) orelse return error.UnknownHash;
     const buf = try el.allocator.dupe(u8, data);
     if (el.hasher) |h| {
         errdefer el.allocator.free(buf);
         const sentinel_slot = @as(u16, 0xFFFF) - slot_idx;
-        return h.submitVerify(sentinel_slot, piece_index, buf, hash, torrent_id);
+        return h.submitVerifyEx(sentinel_slot, piece_index, buf, hash, torrent_id, options);
     }
     // Without hasher threads.
-    var actual: [20]u8 = undefined;
-    @import("../crypto/root.zig").Sha1.hash(buf, &actual, .{});
-    if (!std.mem.eql(u8, &actual, &hash)) {
+    if (!Hasher.isValid(buf, hash, options)) {
         el.allocator.free(buf);
         return error.WrongHash;
     }
@@ -694,17 +690,15 @@ const FakeHasher = struct {
     fails: bool = false,
     pieces: std.ArrayList(struct { index: u32, buf: []u8 }) = .empty,
 
-    fn submitVerify(
+    fn submitVerifyEx(
         self: *FakeHasher,
-        sentinel_slot: u16,
+        _: u16,
         piece_index: u32,
         piece_buf: []u8,
-        hash: [20]u8,
-        torrent_id: TorrentId,
+        _: [20]u8,
+        _: TorrentId,
+        _: Hasher.VerifyOptions,
     ) !void {
-        _ = sentinel_slot;
-        _ = hash;
-        _ = torrent_id;
         if (self.fails) {
             self.fails = false;
             return error.OutOfMemory;

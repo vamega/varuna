@@ -1,6 +1,7 @@
 const std = @import("std");
 const bencode = @import("bencode.zig");
 const info_hash = @import("info_hash.zig");
+const merkle = @import("merkle.zig");
 const file_tree = @import("file_tree.zig");
 
 /// Torrent version: v1 (BEP 3), v2 (BEP 52), or hybrid (both).
@@ -15,9 +16,15 @@ pub const V2File = struct {
     path: []const []const u8,
     length: u64,
     pieces_root: [32]u8, // SHA-256 Merkle root for this file
+    /// The hashes of its pieces, checked against the root. Null if the file
+    /// has one piece, whose hash is the root, or if the torrent does not say,
+    /// as after a magnet link. Borrowed from the input, like all strings.
+    piece_layer: ?[]const [32]u8 = null,
 };
 
 pub const Metainfo = struct {
+    /// Names the torrent and its swarm. As in qBittorrent, a pure v2 torrent
+    /// has the start of its v2 hash here (BEP 52), every other the SHA-1.
     info_hash: [20]u8,
     announce: ?[]const u8,
     announce_list: []const []const u8 = &.{},
@@ -176,7 +183,7 @@ pub fn parseWithOptions(
     input: []const u8,
     options: ParseOptions,
 ) !Metainfo {
-    const digest = try info_hash.compute(input);
+    const sha1 = try info_hash.compute(input);
     const root = try bencode.parse(allocator, input);
     defer bencode.freeValue(allocator, root);
 
@@ -226,6 +233,12 @@ pub fn parseWithOptions(
         if (file_tree_v2) |ft| file_tree.freeV2Files(allocator, ft);
     }
 
+    if (file_tree_v2) |v2_files| {
+        if (bencode.dictGet(root_dict, "piece layers")) |value| {
+            try addPieceLayers(allocator, v2_files, try expectDict(value), piece_length);
+        }
+    }
+
     // For pure v2, populate the v1 files array from the file tree for compatibility
     if (version == .v2) {
         if (file_tree_v2) |ft| {
@@ -273,7 +286,7 @@ pub fn parseWithOptions(
     } else null;
 
     return .{
-        .info_hash = digest,
+        .info_hash = if (version == .v2) info_hash_v2.?[0..20].* else sha1,
         .announce = if (bencode.dictGet(root_dict, "announce")) |value| try expectBytes(value) else null,
         .announce_list = announce_list,
         .url_list = url_list,
@@ -294,6 +307,25 @@ pub fn parseWithOptions(
         .lone_file_has_folder = files.len == 1 and
             (bencode.dictGet(info, "files") != null or (version == .v2 and files[0].path.len > 1)),
     };
+}
+
+fn addPieceLayers(allocator: std.mem.Allocator, v2_files: []V2File, layers: []const bencode.Value.Entry, piece_length: u32) !void {
+    var by_root: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer by_root.deinit(allocator);
+    for (layers) |layer| try by_root.put(allocator, layer.key, try expectBytes(layer.value));
+
+    const padding = merkle.emptyPieceHash(piece_length);
+    for (v2_files) |*file| {
+        if (file.length <= piece_length) continue;
+        const layer = by_root.get(&file.pieces_root) orelse continue;
+        if (layer.len % 32 != 0) return error.InvalidPieceLayer;
+        const hashes = std.mem.bytesAsSlice([32]u8, layer);
+        if (hashes.len != try std.math.divCeil(u64, file.length, piece_length)) return error.InvalidPieceLayer;
+        var tree = try merkle.MerkleTree.fromPieceHashesPadded(allocator, hashes, padding);
+        defer tree.deinit();
+        if (!std.mem.eql(u8, &tree.root(), &file.pieces_root)) return error.InvalidPieceLayer;
+        file.piece_layer = hashes;
+    }
 }
 
 fn parseAnnounceList(allocator: std.mem.Allocator, value: bencode.Value) ![]const []const u8 {
@@ -675,6 +707,25 @@ test "parse pure v2 torrent" {
 
     try std.testing.expect(!meta.hasV1());
     try std.testing.expect(meta.hasV2());
+    try std.testing.expectEqual(meta.info_hash_v2.?[0..20].*, meta.info_hash);
+}
+
+test "the piece layer of a v2 file must lead to its root" {
+    const layer = @as([32]u8, @splat('a')) ++ @as([32]u8, @splat('b')) ++ @as([32]u8, @splat('c'));
+    // Two blocks in a piece, so a piece beyond the end is not zero itself.
+    const root = merkle.hashPair(
+        merkle.hashPair(layer[0..32].*, layer[32..64].*),
+        merkle.hashPair(layer[64..96].*, merkle.hashPair(@splat(0), @splat(0))),
+    );
+    const with_layer = "d4:infod9:file treed1:ad0:d6:lengthi65537e11:pieces root32:" ++ root ++
+        "eee4:name1:a12:piece lengthi32768ee12:piece layersd32:" ++ root ++ "96:" ++ layer ++ "ee";
+    const meta = try parse(std.testing.allocator, with_layer);
+    defer freeMetainfo(std.testing.allocator, meta);
+    try std.testing.expectEqualSlices(u8, &layer, std.mem.sliceAsBytes(meta.file_tree_v2.?[0].piece_layer.?));
+
+    var wrong = with_layer.*;
+    wrong[wrong.len - 3] ^= 1;
+    try std.testing.expectError(error.InvalidPieceLayer, parse(std.testing.allocator, &wrong));
 }
 
 test "parse hybrid torrent" {
