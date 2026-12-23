@@ -435,23 +435,25 @@ test "a listener that was restarted at once accepts connections" {
         const s = try Swarm.create(.{ .pieces = 1, .seed = seed });
         defer s.destroy();
         s.el.port = 6881;
+        // Opening the new socket takes a few ticks. The end of the old accept
+        // has to come after that.
+        s.el.io.config.hostility.max_delay_ticks = 30;
         try s.el.startTcpListener();
         for (0..seed % 3) |_| try s.el.tick();
-        // The accept on the old socket may still be ending.
         s.el.stopTcpListener();
         try s.el.startTcpListener();
 
         var dialer: Dialer = .{};
         var c: ifc.Completion = .{};
         try s.el.io.socket(.{ .domain = posix.AF.INET, .sock_type = posix.SOCK.STREAM, .protocol = 0 }, &c, &dialer, Dialer.done);
-        try s.run();
+        for (0..5) |_| try s.run();
         try s.el.io.connect(.{ .fd = dialer.fd.?, .addr = .initIp4(.{ 127, 0, 0, 1 }, 6881) }, &c, &dialer, Dialer.done);
-        try s.run();
+        for (0..10) |_| try s.run();
         try testing.expect(dialer.connected);
         try testing.expectEqual(1, s.el.peer_count);
         s.el.io.closeSocket(dialer.fd.?);
         s.el.stopTcpListener();
-        try s.run();
+        for (0..5) |_| try s.run();
     }
 }
 
