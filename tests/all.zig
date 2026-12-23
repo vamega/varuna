@@ -16,8 +16,6 @@ test {
     _ = @import("api_sync_export_test.zig");
     _ = @import("api_tracker_edits_test.zig");
     _ = @import("bencode_scanner_buggify_test.zig");
-    _ = @import("clock_random_determinism_test.zig");
-    _ = @import("csprng_determinism_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
     _ = @import("dns_custom_integration_test.zig");
     _ = @import("event_loop_health_test.zig");
@@ -27,29 +25,23 @@ test {
     _ = @import("metadata_fetch_test.zig");
     _ = @import("peer_mode_regression_test.zig");
     _ = @import("piece_hash_lifecycle_test.zig");
-    _ = @import("piece_tracker_cache_buggify_test.zig");
+    _ = @import("mse_vectors_test.zig");
     _ = @import("private_torrent_dht_test.zig");
     _ = @import("private_tracker_test.zig");
     _ = @import("recheck_buggify_test.zig");
-    _ = @import("recheck_live_buggify_test.zig");
     _ = @import("recheck_test.zig");
-    _ = @import("resume_durability_buggify_test.zig");
     _ = @import("rpc_arena_buggify_test.zig");
     _ = @import("rpc_arena_test.zig");
     _ = @import("rpc_server_stress_test.zig");
     _ = @import("safety_test.zig");
     _ = @import("seed_serve_after_free_pieces_test.zig");
     _ = @import("sim_io_durability_test.zig");
-    _ = @import("sim_minimal_swarm_test.zig");
     _ = @import("sim_mse_handshake_test.zig");
     _ = @import("sim_multi_source_eventloop_test.zig");
     _ = @import("sim_multi_source_protocol_test.zig");
     _ = @import("sim_peer_test.zig");
     _ = @import("sim_resume_backend_test.zig");
-    _ = @import("sim_simulator_test.zig");
     _ = @import("sim_smart_ban_eventloop_test.zig");
-    _ = @import("sim_smart_ban_phase12_eventloop_test.zig");
-    _ = @import("sim_smart_ban_protocol_test.zig");
     _ = @import("sim_socketpair_test.zig");
     _ = @import("sim_swarm_test.zig");
     _ = @import("storage_writer_live_buggify_test.zig");
@@ -69,6 +61,15 @@ test {
         _ = @import("io_backend_parity_test.zig");
         _ = @import("kqueue_mmap_io_test.zig");
         _ = @import("kqueue_posix_io_test.zig");
+    _ = @import("clock_random_determinism_test.zig");
+    _ = @import("csprng_determinism_test.zig");
+    _ = @import("piece_tracker_cache_buggify_test.zig");
+    _ = @import("recheck_live_buggify_test.zig");
+    _ = @import("resume_durability_buggify_test.zig");
+    _ = @import("sim_minimal_swarm_test.zig");
+    _ = @import("sim_simulator_test.zig");
+    _ = @import("sim_smart_ban_phase12_eventloop_test.zig");
+    _ = @import("sim_smart_ban_protocol_test.zig");
     }
 }
 
