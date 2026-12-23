@@ -885,4 +885,22 @@
         .old = "self.encryption_mode == .preferred and !slot.closing",
         .new = "self.encryption_mode.initiates() and !slot.closing",
     },
+    .{
+        .name = "utp-encrypted-handshake-read-as-plaintext",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (!peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {",
+        .new = "if (false) {",
+    },
+    .{
+        .name = "utp-first-byte-of-a-key-lost",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (peer.handshake_offset > 0) deliverUtpMseData(",
+        .new = "if (false) deliverUtpMseData(",
+    },
+    .{
+        .name = "utp-plaintext-though-forced",
+        .file = "src/io/utp_handler.zig",
+        .old = ".plaintext => if (self.encryption_mode == .forced) {",
+        .new = ".plaintext => if (false) {",
+    },
 }

@@ -33,7 +33,7 @@ const cells = [_]Cell{
     .{ .name = "leech-utp-plain", .varuna = .leeches, .transport = .utp, .encryption = .off },
     .{ .name = "seed-tcp-encrypted", .varuna = .seeds },
     .{ .name = "seed-tcp-plain", .varuna = .seeds, .encryption = .off },
-    .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp, .known_bug = .{ .err = error.Stalled, .reason = "varuna cannot do this: its uTP side does not answer an encrypted handshake" } },
+    .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp },
     .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
     // The other properties one at a time, in both directions.
     .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = .{ .err = error.CommandFailed, .reason = "varuna writes the padding files of a torrent (BEP 47) into its folder" } },
