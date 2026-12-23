@@ -108,6 +108,7 @@ Core commands:
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build bench`
+- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`
 - `zig build test-swarm`
 - `zig build perf-swarm-backends`
 - `zig build perf-real-torrents -- ...`
@@ -197,7 +198,7 @@ Use `zig fmt`. Prefer small modules, explicit ownership, and low-allocation desi
 For the simulation-first testing model and the IO abstraction that backs it, see [STYLE.md](STYLE.md), [docs/simulation-roadmap.md](docs/simulation-roadmap.md), and [docs/io-abstraction-plan.md](docs/io-abstraction-plan.md).
 
 ## Testing
-Write unit tests inline with `test` blocks. Put broader scenarios under `tests/`. Prioritize protocol correctness, piece verification, persistence safety, and performance regressions. Name tests after behavior, for example `test "rejects invalid bencode length"`.
+Write unit tests inline with `test` blocks. Put broader scenarios under `tests/`. Prioritize protocol correctness, piece verification, persistence safety, and performance regressions. Name tests after behavior, for example `test "rejects invalid bencode length"`. A regression test must fail when its fix is reverted: check that, and add the bug to `tests/mutants.zon`.
 
 Keep the suite cheap to build and run:
 - List each new `tests/*_test.zig` file in `tests/all.zig`; a test fails if one is missing. Do not add another program to `test_step`: every test program compiles varuna again.

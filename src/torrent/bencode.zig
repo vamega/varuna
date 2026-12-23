@@ -442,13 +442,6 @@ test "reject invalid bencode byte sequences" {
     }
 }
 
-test "reject byte string length overflow" {
-    // Length that would overflow usize
-    if (parse(std.testing.allocator, "99999999999999999999:")) |value| {
-        freeValue(std.testing.allocator, value);
-    } else |_| {}
-}
-
 test "parse empty byte string" {
     const value = try parse(std.testing.allocator, "0:");
     defer freeValue(std.testing.allocator, value);
@@ -482,55 +475,23 @@ test "parse i64 min and max" {
 
 // ── Nesting depth limit tests ────────────────────────────
 
-test "list nested exactly at max depth succeeds" {
-    // Build "lll...li0ee...e" with exactly max_nesting_depth levels of 'l'.
-    const depth = max_nesting_depth;
-    var buf = std.testing.allocator.alloc(u8, depth + 3 + depth) catch return;
-    defer std.testing.allocator.free(buf);
-    @memset(buf[0..depth], 'l');
-    // Innermost value: "i0e"
-    buf[depth] = 'i';
-    buf[depth + 1] = '0';
-    buf[depth + 2] = 'e';
-    @memset(buf[depth + 3 ..], 'e');
-
-    const value = try parse(std.testing.allocator, buf);
-    freeValue(std.testing.allocator, value);
-}
-
-test "list nested one beyond max depth returns NestingTooDeep" {
-    // Build "lll...li0ee...e" with max_nesting_depth + 1 levels of 'l'.
-    const depth = max_nesting_depth + 1;
-    var buf = std.testing.allocator.alloc(u8, depth + 3 + depth) catch return;
-    defer std.testing.allocator.free(buf);
-    @memset(buf[0..depth], 'l');
-    buf[depth] = 'i';
-    buf[depth + 1] = '0';
-    buf[depth + 2] = 'e';
-    @memset(buf[depth + 3 ..], 'e');
-
-    try std.testing.expectError(error.NestingTooDeep, parse(std.testing.allocator, buf));
-}
-
-test "dict nested one beyond max depth returns NestingTooDeep" {
-    // Build "d1:ad1:a...d1:ade...e" with max_nesting_depth + 1 dict levels.
-    const depth = max_nesting_depth + 1;
-    // Each level: "d1:a" (4 bytes). Innermost value: "de" (2 bytes). Then depth closing 'e's.
-    const total = depth * 4 + 2 + depth;
-    var buf = std.testing.allocator.alloc(u8, total) catch return;
-    defer std.testing.allocator.free(buf);
-    for (0..depth) |i| {
-        buf[i * 4 + 0] = 'd';
-        buf[i * 4 + 1] = '1';
-        buf[i * 4 + 2] = ':';
-        buf[i * 4 + 3] = 'a';
+test "containers may nest to the limit and no deeper" {
+    const n = max_nesting_depth;
+    const lists: [n + 1]u8 = @splat('l');
+    const ends: [n + 1]u8 = @splat('e');
+    const dicts: [n + 1][4]u8 = @splat("d1:a".*);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ lists[0..n], lists[0 .. n + 1] },
+        // The innermost dict is empty.
+        .{ std.mem.asBytes(&dicts)[0 .. n * 4 - 3], std.mem.asBytes(&dicts)[0 .. n * 4 + 1] },
+    }) |pair| {
+        const ok = try std.mem.concat(std.testing.allocator, u8, &.{ pair[0], ends[0..n] });
+        defer std.testing.allocator.free(ok);
+        freeValue(std.testing.allocator, try parse(std.testing.allocator, ok));
+        const deep = try std.mem.concat(std.testing.allocator, u8, &.{ pair[1], &ends });
+        defer std.testing.allocator.free(deep);
+        try std.testing.expectError(error.NestingTooDeep, parse(std.testing.allocator, deep));
     }
-    const prefix_len = depth * 4;
-    buf[prefix_len] = 'd';
-    buf[prefix_len + 1] = 'e';
-    @memset(buf[prefix_len + 2 ..], 'e');
-
-    try std.testing.expectError(error.NestingTooDeep, parse(std.testing.allocator, buf));
 }
 
 test "max_container_elements constant is 500000" {
@@ -562,22 +523,12 @@ test "byte-string length prefix > 20 digits is rejected without overflow" {
     }
 }
 
-test "byte-string length near maxInt(usize) does not panic" {
-    // 20-digit length that fits in u64 but cannot fit in input.len.
-    // Saturating-subtraction form must catch this without overflow.
-    const inp = "99999999999999999999:abc"; // claims maxInt(u64)-ish bytes
-    if (parse(std.testing.allocator, inp)) |value| {
-        freeValue(std.testing.allocator, value);
-    } else |err| {
-        // Either Overflow (parseUnsigned saw a value > maxInt(usize) on
-        // some 32-bit platforms) or UnexpectedEndOfStream (length valid
-        // but body short). Both are clean rejections.
-        try std.testing.expect(
-            err == error.Overflow or
-                err == error.UnexpectedEndOfStream or
-                err == error.InvalidByteStringLength,
-        );
-    }
+test "byte-string length near maxInt(usize) does not wrap" {
+    // Fits in usize, but `index + length` does not.
+    try std.testing.expectError(
+        error.UnexpectedEndOfStream,
+        parse(std.testing.allocator, "18446744073709551610:abc"),
+    );
 }
 
 test "integer with > 21 chars is rejected without panic" {

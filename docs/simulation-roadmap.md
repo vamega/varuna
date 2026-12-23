@@ -19,8 +19,7 @@ What works today, deterministically under SimIO + BUGGIFY:
 - `SimSwarm` + `SimPeer` — N scripted peers around 1 daemon-under-test
 - `SimulatorOf(Driver)` (`src/sim/simulator.zig`) — owns logical clock,
   seeded PRNG, swarm, fault injection
-- 19 sim test files exercising the above — recheck-live BUGGIFY,
-  smart-ban, multi-source, etc.
+- Sim test files exercising the above: peer rules, smart-ban, multi-source, etc.
 
 What does NOT yet work deterministically:
 
@@ -110,11 +109,7 @@ remaining nondeterminism boundaries.
    `getrandom(2)` itself uses internally on Linux 5.18+.
 
    Sim tests can now use byte-equality assertions instead of
-   behavioural assertions on every previously-boundary path. See
-   `tests/csprng_determinism_test.zig` for the canonical proof:
-   one shared `*Random` reproduces every sensitive output (peer
-   ID, node ID, token secret, RPC SID, MSE DH private/public key)
-   byte-for-byte across two scenario runs.
+   behavioural assertions on every previously-boundary path.
 3. ~~**SimHasher** — make the hasher deterministic.~~ Closed
    2026-04-30. Tagged-union shape landed: `src/io/hasher.zig` exposes
    `Hasher = union(enum) { real: *RealHasher, sim: *SimHasher }` with

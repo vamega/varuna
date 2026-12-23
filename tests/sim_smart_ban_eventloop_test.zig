@@ -379,7 +379,7 @@ fn runOneSeedAgainstEventLoop(seed: u64, opts: BuggifyOpts) !SeedOutcome {
         // smart-ban threshold), which under the `-2`-per-fail rule
         // implies at least four hash failures were observed inside
         // the EventLoop. Exact trust arithmetic is unit-tested in
-        // `sim_smart_ban_protocol_test.zig` against the bare Peer.
+        // `src/io/peer_policy.zig` against the bare Peer.
         try testing.expect(ban_list.isBanned(syntheticAddr(corrupt_peer_index)));
     }
 

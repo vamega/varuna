@@ -17,6 +17,55 @@ pub const Fixed4 = struct {
     }
 };
 
+/// A string that may not be valid UTF-8, such as a name from a torrent, a peer
+/// or the disk. JSON cannot carry other bytes, and `std.json` would write a list
+/// of numbers instead, so each bad byte becomes U+FFFD.
+pub const Text = struct {
+    value: []const u8,
+
+    pub fn jsonStringify(self: Text, writer: anytype) !void {
+        try writer.beginWriteRaw();
+        try writer.writer.writeByte('"');
+        try self.writeEscaped(writer.writer);
+        try writer.writer.writeByte('"');
+        writer.endWriteRaw();
+    }
+
+    /// Writes the text as the name of a field.
+    pub fn writeField(self: Text, writer: anytype) !void {
+        try writer.beginObjectFieldRaw();
+        try writer.writer.writeByte('"');
+        try self.writeEscaped(writer.writer);
+        try writer.writer.writeByte('"');
+        writer.endObjectFieldRaw();
+    }
+
+    fn writeEscaped(self: Text, out: *std.Io.Writer) !void {
+        var rest = self.value;
+        while (rest.len > 0) {
+            const len = validPrefix(rest);
+            try std.json.Stringify.encodeJsonStringChars(rest[0..len], .{}, out);
+            if (len == rest.len) return;
+            try out.writeAll("\u{FFFD}");
+            rest = rest[len + 1 ..];
+        }
+    }
+
+    fn validPrefix(bytes: []const u8) usize {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return i;
+            if (len > bytes.len - i or !std.unicode.utf8ValidateSlice(bytes[i..][0..len])) return i;
+            i += len;
+        }
+        return i;
+    }
+};
+
+pub fn text(value: []const u8) Text {
+    return .{ .value = value };
+}
+
 pub fn append(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: anytype) !void {
     const body = try alloc(allocator, value);
     defer allocator.free(body);
@@ -54,6 +103,23 @@ test "alloc serializes structures and escapes string fields" {
     defer std.testing.allocator.free(body);
 
     try std.testing.expectEqualStrings("{\"status\":\"ok\",\"message\":\"file \\\"ready\\\"\"}", body);
+}
+
+test "any bytes become a JSON string" {
+    var bytes: [256]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @intCast(i);
+    const cases = [_][]const u8{ &bytes, "", "plain", "\xc3\xa9", "\xc3", "a\xffb\xe2\x82", "\xed\xa0\x80", "\"\\\n\x00\x7f" };
+    for (cases) |case| {
+        const body = try alloc(std.testing.allocator, .{ .field = text(case) });
+        defer std.testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(struct { field: []const u8 }, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        if (std.unicode.utf8ValidateSlice(case)) {
+            try std.testing.expectEqualStrings(case, parsed.value.field);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, parsed.value.field, "\u{FFFD}") != null);
+        }
+    }
 }
 
 test "Fixed4 preserves qBittorrent decimal formatting" {

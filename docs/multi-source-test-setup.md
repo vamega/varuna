@@ -236,30 +236,13 @@ Pattern: same as `sim_smart_ban_eventloop_test.zig`'s clean run, with
 the new test scenarios as separate `test "..." { ... }` blocks sharing
 a `runOneScenario(seed, scenario_config)` helper.
 
-### `tests/sim_smart_ban_phase12_eventloop_test.zig` (integration + safety, Phase 2B)
+### Smart ban (Phase 2B)
 
-Builds on the multi-source EL test:
+`tests/peer_rules_test.zig` covers these on the event loop, block by block:
 
-- **Algorithm test** (no faults, 8 seeds): the three Phase 2B
-  scenarios. Asserts:
-  - Single-corrupt-block: only the offender peer's address ends up in
-    `ban_list.isBanned`.
-  - Two-peer corruption: both offenders banned, the third peer not.
-  - Ambiguous attribution edge case: assert the algorithm's
-    documented behaviour (best-effort: penalise still-attributed
-    peers; don't penalise re-requested-and-verified blocks).
-
-- **Safety-under-faults test** (BUGGIFY + FaultConfig, 32 seeds):
-  same scenarios with randomized faults. Asserts the safety
-  invariant: an honest peer is never banned, regardless of fault
-  sequence — provable via the same chain as Phase 0
-  (`penalizePeerTrust` + `smartBanCorruptPeers` are the only
-  `bl.banIp` callers; both only fire on hash mismatch; honest peers
-  don't send mismatched data; therefore no fault sequence can frame
-  an honest peer).
-
-  Vacuous-pass guard: same shape as the Phase 0 BUGGIFY test —
-  require ≥ half the seeds observe an actual ban.
+- A peer that sent a bad block is banned after it left, and the peer that got its
+  slot is not.
+- Every peer that sent a bad block for a piece is banned, and no other.
 
 ---
 

@@ -1,0 +1,514 @@
+//! Rules a peer connection must follow, checked over the wire: a remote peer
+//! sends real frames into `EventLoopOf(SimIO)` and the tests look at what it gets
+//! back. Every test here catches a seeded bug that the rest of the suite missed.
+
+const std = @import("std");
+const testing = std.testing;
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const varuna = @import("varuna");
+
+const ifc = varuna.io.io_interface;
+const SimIO = varuna.io.sim_io.SimIO;
+const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
+const Hasher = varuna.io.hasher.Hasher;
+const Session = varuna.torrent.session.Session;
+const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
+const Bitfield = varuna.bitfield.Bitfield;
+const BanList = varuna.net.ban_list.BanList;
+const SmartBan = varuna.net.smart_ban.SmartBan;
+const Sha1 = varuna.crypto.Sha1;
+
+const block_size = 16 * 1024;
+const data_fd: posix.fd_t = 50;
+
+const Id = enum(u8) { choke = 0, unchoke = 1, interested = 2, have = 4, bitfield = 5, request = 6, piece = 7, extended = 20, _ };
+const Direction = enum { we_dialed, they_dialed };
+
+const Remote = struct {
+    slot: u16,
+    /// The event loop's end of the connection, and ours.
+    local: posix.fd_t,
+    far: posix.fd_t,
+    address: net.Address,
+    recv: ifc.Completion = .{},
+    buf: [64 * 1024]u8 = undefined,
+    inbox: std.ArrayList(u8) = .empty,
+
+    fn onRecv(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Remote = @ptrCast(@alignCast(ud.?));
+        const n = result.recv catch return .disarm;
+        if (n == 0) return .disarm;
+        self.inbox.appendSlice(testing.allocator, self.buf[0..n]) catch @panic("OOM");
+        return .rearm;
+    }
+
+    /// The `n`th message with this id that the event loop sent, without its id.
+    fn heard(self: *const Remote, id: Id, n: usize) ?[]const u8 {
+        var rest: []const u8 = self.inbox.items;
+        if (rest.len < 68) return null;
+        rest = rest[68..]; // handshake
+        var seen: usize = 0;
+        while (rest.len >= 4) {
+            const len = std.mem.readInt(u32, rest[0..4], .big);
+            if (rest.len < 4 + len) return null;
+            const msg = rest[4..][0..len];
+            rest = rest[4 + len ..];
+            if (len == 0 or msg[0] != @backingInt(id)) continue;
+            if (seen == n) return msg[1..];
+            seen += 1;
+        }
+        return null;
+    }
+
+    fn requestsFor(self: *const Remote, piece: u32) usize {
+        var count: usize = 0;
+        var i: usize = 0;
+        while (self.heard(.request, i)) |msg| : (i += 1) {
+            if (std.mem.readInt(u32, msg[0..4], .big) == piece) count += 1;
+        }
+        return count;
+    }
+};
+
+const Swarm = struct {
+    el: EventLoop,
+    tid: varuna.io.event_loop.TorrentId,
+    session: Session,
+    tracker: PieceTracker,
+    ban_list: BanList,
+    smart_ban: SmartBan,
+    data: []u8,
+    torrent: []u8,
+    piece_size: u32,
+    fds: [1]posix.fd_t = .{data_fd},
+    remotes: std.ArrayList(*Remote) = .empty,
+
+    const Options = struct {
+        pieces: u32,
+        piece_size: u32 = block_size,
+        /// Size of the last piece.
+        last_piece: ?u32 = null,
+        have: []const u32 = &.{},
+        private: bool = false,
+        /// The torrent holds only this byte.
+        fill: ?u8 = null,
+    };
+
+    fn create(opts: Options) !*Swarm {
+        const a = testing.allocator;
+        const self = try a.create(Swarm);
+        errdefer a.destroy(self);
+        const total = opts.piece_size * (opts.pieces - 1) + (opts.last_piece orelse opts.piece_size);
+
+        const data = try a.alloc(u8, total);
+        errdefer a.free(data);
+        for (data, 0..) |*b, i| b.* = opts.fill orelse @truncate(i *% 31 +% i / 256);
+
+        var torrent: std.ArrayList(u8) = .empty;
+        errdefer torrent.deinit(a);
+        try torrent.print(a, "d8:announce8:http://t4:infod6:lengthi{d}e4:name1:f12:piece lengthi{d}e6:pieces{d}:", .{ total, opts.piece_size, opts.pieces * 20 });
+        for (0..opts.pieces) |i| {
+            const start = i * opts.piece_size;
+            var hash: [20]u8 = undefined;
+            Sha1.hash(data[start..@min(start + opts.piece_size, total)], &hash, .{});
+            try torrent.appendSlice(a, &hash);
+        }
+        try torrent.appendSlice(a, if (opts.private) "7:privatei1eee" else "ee");
+
+        var complete = try Bitfield.init(a, opts.pieces);
+        defer complete.deinit(a);
+        for (opts.have) |i| try complete.set(i);
+
+        self.* = .{
+            .el = undefined,
+            .tid = undefined,
+            .session = undefined,
+            .tracker = undefined,
+            .ban_list = .init(a),
+            .smart_ban = .init(a),
+            .data = data,
+            .torrent = try torrent.toOwnedSlice(a),
+            .piece_size = opts.piece_size,
+        };
+        self.session = try Session.load(a, self.torrent, "/unused");
+        self.tracker = try PieceTracker.init(a, opts.pieces, opts.piece_size, total, &complete, 0);
+        self.el = try EventLoop.initBareWithIO(a, try SimIO.init(a, .{
+            .socket_capacity = 16,
+            .recv_queue_capacity_bytes = 256 * 1024,
+            .pending_capacity = 1024,
+        }), 0);
+        self.el.hasher = try Hasher.simInit(a, 0);
+        self.el.encryption_mode = .disabled;
+        self.el.clock = varuna.runtime.Clock.simAtSecs(1_000_000);
+        self.el.ban_list = &self.ban_list;
+        self.el.smart_ban = &self.smart_ban;
+        try self.el.io.setFileBytes(data_fd, data);
+        self.tid = try self.el.addTorrentWithKey(&self.session, &self.tracker, &self.fds, @splat('v'), null, opts.private);
+        self.el.setTorrentCompletePieces(self.tid, &self.tracker.complete);
+        return self;
+    }
+
+    fn destroy(self: *Swarm) void {
+        const a = testing.allocator;
+        self.el.deinit();
+        for (self.remotes.items) |r| {
+            r.inbox.deinit(a);
+            a.destroy(r);
+        }
+        self.remotes.deinit(a);
+        self.smart_ban.deinit();
+        self.ban_list.deinit();
+        self.tracker.deinit(a);
+        self.session.deinit(a);
+        a.free(self.torrent);
+        a.free(self.data);
+        a.destroy(self);
+    }
+
+    fn run(self: *Swarm) !void {
+        for (0..12) |_| try self.el.tick();
+    }
+
+    /// Connects a remote peer and finishes the BitTorrent handshake.
+    fn connect(self: *Swarm, direction: Direction) !*Remote {
+        return self.connectWithHash(direction, self.session.metainfo.info_hash);
+    }
+
+    fn connectWithHash(self: *Swarm, direction: Direction, info_hash: [20]u8) !*Remote {
+        const r = try self.open(direction);
+        try self.el.io.pushSocketRecvBytes(r.local, &handshakeFor(info_hash));
+        try self.run();
+        return r;
+    }
+
+    /// Opens the connection only.
+    fn open(self: *Swarm, direction: Direction) !*Remote {
+        const pair = try self.el.io.createSocketpair();
+        const r = try testing.allocator.create(Remote);
+        r.* = .{
+            .slot = undefined,
+            .local = pair[0],
+            .far = pair[1],
+            .address = .initIp4(.{ 10, 0, 0, @intCast(self.remotes.items.len + 1) }, 6881),
+        };
+        try self.remotes.append(testing.allocator, r);
+        r.slot = switch (direction) {
+            .we_dialed => try self.el.addConnectedPeerWithAddress(r.local, self.tid, r.address),
+            .they_dialed => try self.el.addInboundPeer(self.tid, r.local, r.address),
+        };
+        try self.el.io.recv(.{ .fd = r.far, .buf = &r.buf }, &r.recv, r, Remote.onRecv);
+        return r;
+    }
+
+    fn say(self: *Swarm, r: *Remote, id: Id, parts: []const []const u8) !void {
+        var len: u32 = 1;
+        for (parts) |p| len += @intCast(p.len);
+        var head: [5]u8 = undefined;
+        std.mem.writeInt(u32, head[0..4], len, .big);
+        head[4] = @backingInt(id);
+        try self.el.io.pushSocketRecvBytes(r.local, &head);
+        for (parts) |p| try self.el.io.pushSocketRecvBytes(r.local, p);
+        try self.run();
+    }
+
+    fn request(self: *Swarm, r: *Remote, piece: u32, offset: u32, len: u32) !void {
+        try self.say(r, .request, &.{ &be(piece), &be(offset), &be(len) });
+    }
+
+    /// Delivers the block. A corrupt one differs from the real data in one byte.
+    fn deliver(self: *Swarm, r: *Remote, piece: u32, block: u32, quality: enum { good, corrupt }) !void {
+        const start = piece * self.piece_size + block * block_size;
+        const bytes = try testing.allocator.dupe(u8, self.data[start..@min(start + block_size, self.data.len)]);
+        defer testing.allocator.free(bytes);
+        if (quality == .corrupt) bytes[7] ^= 0xff;
+        try self.say(r, .piece, &.{ &be(piece), &be(block * block_size), bytes });
+    }
+
+    fn hangUp(self: *Swarm, r: *Remote) !void {
+        self.el.io.closeSocket(r.far);
+        try self.run();
+    }
+
+    fn isConnected(self: *Swarm, r: *const Remote) bool {
+        return self.el.peers[r.slot].fd == r.local;
+    }
+
+    fn isBanned(self: *Swarm, r: *const Remote) bool {
+        return self.ban_list.isBanned(r.address);
+    }
+};
+
+fn handshakeFor(info_hash: [20]u8) [68]u8 {
+    var hs: [68]u8 = @splat(0);
+    hs[0] = 19;
+    @memcpy(hs[1..20], "BitTorrent protocol");
+    hs[25] = 0x10; // extension protocol
+    @memcpy(hs[28..48], &info_hash);
+    @memcpy(hs[48..68], "-XX0000-abcdefghijkl");
+    return hs;
+}
+
+fn be(x: u32) [4]u8 {
+    return std.mem.toBytes(std.mem.nativeToBig(u32, x));
+}
+
+// ── Serving ──────────────────────────────────────────────────
+
+test "REQUEST is answered whichever side opened the connection" {
+    // Regression for 3af560a: only peers that had dialed us were served.
+    for ([_]Direction{ .we_dialed, .they_dialed }) |direction| {
+        const s = try Swarm.create(.{ .pieces = 2, .have = &.{0} });
+        defer s.destroy();
+        const r = try s.connect(direction);
+        try s.say(r, .interested, &.{});
+        try s.request(r, 0, 0, block_size);
+        const answer = r.heard(.piece, 0) orelse return error.RequestIgnored;
+        try testing.expectEqualSlices(u8, s.data[0..block_size], answer[8..]);
+    }
+}
+
+test "a piece we have not verified is never served" {
+    const s = try Swarm.create(.{ .pieces = 2, .have = &.{0} });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .interested, &.{});
+    try s.request(r, 1, 0, block_size);
+    try testing.expectEqual(null, r.heard(.piece, 0));
+}
+
+test "a REQUEST past the end of a piece is not served" {
+    const s = try Swarm.create(.{ .pieces = 2, .last_piece = 1000, .have = &.{ 0, 1 } });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .interested, &.{});
+    try s.request(r, 0, 1, block_size);
+    try s.request(r, 0, block_size, 1);
+    try s.request(r, 1, 0, 1001);
+    try s.request(r, 1, std.math.maxInt(u32), 1000);
+    try testing.expectEqual(null, r.heard(.piece, 0));
+    // The very end of the short last piece is fine.
+    try s.request(r, 1, 999, 1);
+    try testing.expectEqualSlices(u8, s.data[s.data.len - 1 ..], r.heard(.piece, 0).?[8..]);
+}
+
+// ── Peer exchange ────────────────────────────────────────────
+
+test "a private torrent neither offers PEX nor learns peers from it" {
+    const added = "\x02d5:added6:\x01\x02\x03\x04\x1a\xe17:added.f1:\x00e";
+    for ([_]bool{ false, true }) |private| {
+        const s = try Swarm.create(.{ .pieces = 1, .private = private });
+        defer s.destroy();
+        const r = try s.connect(.they_dialed);
+        const offer = r.heard(.extended, 0) orelse return error.NoExtensionHandshake;
+        try testing.expectEqual(!private, std.mem.indexOf(u8, offer, "ut_pex") != null);
+
+        try s.say(r, .extended, &.{added});
+        const learned = s.el.peer_count > 1 or s.el.getTorrentContext(s.tid).?.peer_candidates.count() > 0;
+        try testing.expectEqual(!private, learned);
+    }
+}
+
+// ── Handshake ────────────────────────────────────────────────
+
+test "a peer we dialed must answer with our info-hash" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    try testing.expect(s.isConnected(try s.connect(.we_dialed)));
+    var other = s.session.metainfo.info_hash;
+    other[19] ^= 1;
+    try testing.expect(!s.isConnected(try s.connectWithHash(.we_dialed, other)));
+}
+
+test "an encrypted connection from libtorrent is answered" {
+    const recording = @import("mse_vectors_test.zig");
+    const s = try Swarm.create(.{ .pieces = 1, .fill = 'x' });
+    defer s.destroy();
+    try testing.expectEqual(recording.info_hash, s.session.metainfo.info_hash);
+    s.el.encryption_mode = .forced;
+    const r = try s.open(.they_dialed);
+    // The recording belongs to a known private key.
+    try s.el.io.pushSocketRecvBytes(r.local, recording.dialed[0..1]);
+    try s.run();
+    s.el.peers[r.slot].mse_responder.?.private_key = recording.private_key;
+    try s.el.io.pushSocketRecvBytes(r.local, recording.dialed[1..]);
+    try s.run();
+    try testing.expect(s.isConnected(r));
+    try testing.expectEqualStrings(recording.dialed_handshake[48..], &s.el.peers[r.slot].remote_peer_id);
+    try testing.expectEqual(.active_recv_header, s.el.peers[r.slot].state);
+}
+
+test "a handshake that follows the encryption handshake is answered" {
+    // Unlike libtorrent, some clients leave the initial payload empty.
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    s.el.encryption_mode = .forced;
+    const r = try s.open(.they_dialed);
+    var rng = varuna.runtime.Random.simRandom(1);
+    const info_hash = s.session.metainfo.info_hash;
+    var remote = varuna.crypto.mse.MseInitiatorHandshake.init(&rng, info_hash, .forced);
+    var read: usize = 0;
+    var action = remote.start();
+    while (true) switch (action) {
+        .send => |bytes| {
+            try s.el.io.pushSocketRecvBytes(r.local, bytes);
+            try s.run();
+            action = remote.feedSend();
+        },
+        .recv => |buf| {
+            const n = @min(buf.len, r.inbox.items.len - read);
+            if (n == 0) return error.NoAnswer;
+            @memcpy(buf[0..n], r.inbox.items[read..][0..n]);
+            read += n;
+            action = remote.feedRecv(n);
+        },
+        .complete => break,
+        .failed => return error.EncryptionHandshakeFailed,
+    };
+    var crypto = remote.result();
+    var hs = handshakeFor(info_hash);
+    crypto.encryptBuf(&hs);
+    try s.el.io.pushSocketRecvBytes(r.local, &hs);
+    try s.run();
+    try testing.expect(s.isConnected(r));
+    try testing.expectEqual(.active_recv_header, s.el.peers[r.slot].state);
+}
+
+// ── Availability ─────────────────────────────────────────────
+
+test "availability is the number of connected peers that have the piece" {
+    const s = try Swarm.create(.{ .pieces = 3 });
+    defer s.destroy();
+    const a = try s.connect(.they_dialed);
+    const b = try s.connect(.we_dialed);
+    try s.say(a, .bitfield, &.{&.{0b110_00000}});
+    try s.say(b, .have, &.{&be(1)});
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 0 }, s.tracker.availability);
+    // A peer may repeat itself. It is still one peer.
+    try s.say(b, .have, &.{&be(1)});
+    try s.say(a, .have, &.{&be(0)});
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 0 }, s.tracker.availability);
+    // A second BITFIELD replaces the first.
+    try s.say(a, .bitfield, &.{&.{0b011_00000}});
+    try testing.expectEqualSlices(u16, &.{ 0, 2, 1 }, s.tracker.availability);
+    try s.hangUp(a);
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 0 }, s.tracker.availability);
+    try s.hangUp(b);
+    try testing.expectEqualSlices(u16, &.{ 0, 0, 0 }, s.tracker.availability);
+}
+
+// ── Downloading ──────────────────────────────────────────────
+
+test "blocks lost to a choke are requested again" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{0x80}});
+    try s.say(r, .unchoke, &.{});
+    try testing.expectEqual(@as(usize, 2), r.requestsFor(0));
+    // A choking peer drops what it was asked for.
+    try s.say(r, .choke, &.{});
+    try s.say(r, .unchoke, &.{});
+    try testing.expectEqual(@as(usize, 4), r.requestsFor(0));
+}
+
+test "a peer is only asked for pieces it has" {
+    const s = try Swarm.create(.{ .pieces = 3, .piece_size = 2 * block_size });
+    defer s.destroy();
+    // The only peer with piece 0 leaves halfway.
+    const a = try s.connect(.they_dialed);
+    try s.say(a, .bitfield, &.{&.{0x80}});
+    try s.say(a, .unchoke, &.{});
+    try s.deliver(a, 0, 0, .good);
+    try s.hangUp(a);
+    // The next peer finishes what it has. The rest of piece 0 is not for it.
+    const b = try s.connect(.they_dialed);
+    try s.say(b, .bitfield, &.{&.{0x40}});
+    try s.say(b, .unchoke, &.{});
+    for (0..2) |block| try s.deliver(b, 1, @intCast(block), .good);
+    try testing.expect(s.tracker.isPieceComplete(1));
+    try testing.expectEqual(@as(usize, 0), b.requestsFor(0));
+    // But it is for a peer that does have it.
+    const c = try s.connect(.they_dialed);
+    try s.say(c, .bitfield, &.{&.{0x80}});
+    try s.say(c, .unchoke, &.{});
+    try testing.expectEqual(@as(usize, 1), c.requestsFor(0));
+}
+
+test "a piece that fails its hash is downloaded again" {
+    // Nobody has piece 1, so this is not the endgame, which would ask again anyway.
+    const s = try Swarm.create(.{ .pieces = 2 });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{0x80}});
+    try s.say(r, .unchoke, &.{});
+    try s.deliver(r, 0, 0, .corrupt);
+    try testing.expect(!s.tracker.isPieceComplete(0));
+    try testing.expectEqual(@as(usize, 2), r.requestsFor(0));
+    try s.deliver(r, 0, 0, .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+}
+
+test "a downloaded piece is recorded for resume only after it was synced" {
+    const s = try Swarm.create(.{ .pieces = 2 });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{0x80}});
+    try s.say(r, .unchoke, &.{});
+    try s.deliver(r, 0, 0, .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+
+    var recorded: std.ArrayList(u32) = .empty;
+    defer recorded.deinit(testing.allocator);
+    try s.el.drainDurableResumePieces(s.tid, testing.allocator, &recorded);
+    try testing.expectEqualSlices(u32, &.{}, recorded.items);
+    s.el.submitTorrentSync(s.tid, false);
+    try s.run();
+    try s.el.drainDurableResumePieces(s.tid, testing.allocator, &recorded);
+    try testing.expectEqualSlices(u32, &.{0}, recorded.items);
+}
+
+// ── Smart ban ────────────────────────────────────────────────
+
+/// Connects a peer that has the only piece and lets us download.
+fn seeder(s: *Swarm) !*Remote {
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{0x80}});
+    try s.say(r, .unchoke, &.{});
+    return r;
+}
+
+test "a peer that sent a bad block is banned after it left, not the peer in its slot" {
+    // Regression for 371582d: the ban looked up the slot after the fact.
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 3 * block_size });
+    defer s.destroy();
+    const bad = try seeder(s);
+    try s.deliver(bad, 0, 0, .corrupt);
+    try s.hangUp(bad);
+    const heir = try seeder(s);
+    try testing.expectEqual(bad.slot, heir.slot);
+    try s.deliver(heir, 0, 1, .good);
+    try s.deliver(heir, 0, 2, .good);
+    try testing.expect(!s.tracker.isPieceComplete(0));
+    for (0..3) |block| try s.deliver(heir, 0, @intCast(block), .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+    try testing.expect(s.isBanned(bad));
+    try testing.expect(!s.isBanned(heir));
+}
+
+test "every peer that sent a bad block for a piece is banned, and no other" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 3 * block_size });
+    defer s.destroy();
+    const bad = try seeder(s);
+    const also_bad = try seeder(s);
+    const honest = try seeder(s);
+    try s.deliver(bad, 0, 0, .corrupt);
+    try s.deliver(also_bad, 0, 1, .corrupt);
+    try s.deliver(honest, 0, 2, .good);
+    try testing.expect(!s.tracker.isPieceComplete(0));
+    for (0..3) |block| try s.deliver(honest, 0, @intCast(block), .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+    try testing.expect(s.isBanned(bad));
+    try testing.expect(s.isBanned(also_bad));
+    try testing.expect(!s.isBanned(honest));
+}
