@@ -1567,9 +1567,12 @@ test "categories and tags that cannot be read stop the start and stay on the tor
         errdefer std.debug.print("{s}\n", .{damage[0]});
         const arena = world.arena.allocator();
         // Reading this view fails after its first row, as a bad sector would.
+        // Without the triggers, SQLite would refuse the statements that write.
         try world.sql(try std.fmt.allocPrintSentinel(arena,
             \\ALTER TABLE {[0]s} RENAME TO kept;
             \\CREATE VIEW {[0]s} ({[1]s}) AS SELECT {[1]s} FROM kept UNION ALL SELECT {[2]s};
+            \\CREATE TRIGGER damaged_insert INSTEAD OF INSERT ON {[0]s} BEGIN SELECT 1; END;
+            \\CREATE TRIGGER damaged_delete INSTEAD OF DELETE ON {[0]s} BEGIN SELECT 1; END;
         , .{ damage[0], damage[1], damage[2] }, 0));
         try testing.expectError(error.SqliteRejected, Daemon.start(&world));
         try world.sql(try std.fmt.allocPrintSentinel(arena, "DROP VIEW {[0]s}; ALTER TABLE kept RENAME TO {[0]s};", .{damage[0]}, 0));
