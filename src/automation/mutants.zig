@@ -121,7 +121,11 @@ const Queue = struct {
                 std.debug.print("UNSURE    {s}: the property tests did not run, and no other test caught it\n", .{name});
                 return .unsure;
             }
-            std.debug.print("SURVIVED  {s}\n", .{name});
+            // A property test may catch a bug only with some seeds.
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const last = if (self.caught_by.map.get(name)) |by| by.name else "no test";
+            std.debug.print("SURVIVED  {s} with seed 0x{x}; last time caught by: {s}\n", .{ name, self.seed, last });
             return .survived;
         }
         const failed = try failedTests(arena, suite.stderr);
