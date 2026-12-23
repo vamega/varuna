@@ -231,7 +231,13 @@ pub fn check(shell: *Shell, trace_dir: []const u8) !void {
     defer traces.close();
     var files = traces.iterate();
     while (try files.next()) |file| {
-        try parseThread(arena, try traces.readFileAlloc(arena, file.name, 256 * 1024 * 1024), &calls);
+        const text = traces.readFileAlloc(arena, file.name, 256 * 1024 * 1024) catch |err| {
+            if (err != error.StreamTooLong) return err;
+            // A normal one has 10 MB.
+            std.debug.print("{s}/{s} is larger than 256 MB: this thread repeats a call without end\n", .{ trace_dir, file.name });
+            return error.ThreadSpins;
+        };
+        try parseThread(arena, text, &calls);
     }
     try judge(arena, calls.items);
 }
