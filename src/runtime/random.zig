@@ -72,8 +72,10 @@
 //! ```
 
 const std = @import("std");
+const sim = @import("posix_compat").sim;
 
 fn secureBytes(buf: []u8) void {
+    if (comptime sim) |s| return s.randomBytes(buf);
     std.Io.randomSecure(std.Io.Threaded.global_single_threaded.io(), buf) catch
         @panic("secure OS randomness unavailable");
 }

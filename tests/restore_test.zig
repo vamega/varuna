@@ -1370,7 +1370,10 @@ fn addWithoutFiles(world: *World, content: *const Content, how: Return, write: u
             try daemon.sm.resumeTorrent(&content.hex);
             try daemon.settle();
         }
-        if (!stats.has_metadata) return false;
+        if (!stats.has_metadata) {
+            try testing.expect(!over);
+            return false;
+        }
         const now = try daemon.sm.getStats(&content.hex);
         try testing.expectEqual(State.downloading, now.state);
         try testing.expectEqual(0, now.pieces_have);

@@ -46,6 +46,7 @@
 //! ```
 
 const std = @import("std");
+const sim = @import("posix_compat").sim;
 
 pub const Clock = union(enum) {
     real: void,
@@ -187,6 +188,7 @@ fn processIo() std.Io {
 }
 
 fn realNow() std.Io.Timestamp {
+    if (comptime sim) |s| return .fromNanoseconds(s.nowNs());
     return std.Io.Timestamp.now(processIo(), .real);
 }
 

@@ -5,6 +5,7 @@
 //! while broader architecture stays on the in-tree I/O abstraction.
 
 const std = @import("std");
+const sim = @import("posix_compat").sim;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -23,6 +24,7 @@ pub const Mutex = struct {
     inner: std.Io.Mutex = .init,
 
     pub fn lock(self: *Mutex) void {
+        if (comptime sim) |s| return s.lock(self);
         self.inner.lockUncancelable(io());
     }
 
@@ -39,10 +41,15 @@ pub const Condition = struct {
     inner: std.Io.Condition = .init,
 
     pub fn wait(self: *Condition, mutex: *Mutex) void {
+        if (comptime sim) |s| {
+            _ = s.waitForSignal(self, mutex, null);
+            return;
+        }
         self.inner.waitUncancelable(io(), &mutex.inner);
     }
 
     pub fn timedWait(self: *Condition, mutex: *Mutex, timeout_ns: u64) error{Timeout}!void {
+        if (comptime sim) |s| return if (s.waitForSignal(self, mutex, timeout_ns)) {} else error.Timeout;
         const op_io = io();
         const deadline = timeoutFromNanoseconds(timeout_ns).toDeadline(op_io);
         var epoch = self.inner.epoch.load(.acquire);
@@ -84,10 +91,12 @@ pub const Condition = struct {
     }
 
     pub fn signal(self: *Condition) void {
+        if (comptime sim) |s| return s.signal(self, 1);
         self.inner.signal(io());
     }
 
     pub fn broadcast(self: *Condition) void {
+        if (comptime sim) |s| return s.signal(self, std.math.maxInt(usize));
         self.inner.broadcast(io());
     }
 };
