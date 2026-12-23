@@ -374,13 +374,10 @@ pub const EpollMmapIO = struct {
             self.cancelWriteQueue(entry.value.write_head);
             self.cancelRegisteredCompletion(entry.value.poll);
         }
-        self.pool.submitDetached(.{ .mmap_close = .{
+        self.pool.closeFd(.{ .mmap_close = .{
             .fd = fd,
             .mapping = mapping,
-        } }) catch {
-            if (mapping) |m| posix.munmap(m.base[0..m.len]);
-            posix.close(fd);
-        };
+        } });
     }
 
     // ── Main loop ─────────────────────────────────────────
@@ -577,68 +574,75 @@ pub const EpollMmapIO = struct {
             const st = epollState(c);
             if (st.deadline_ns > self.cached_now_ns) break;
 
-            _ = self.timers.remove(c);
-            st.in_flight = false;
-            self.active -|= 1;
+            // A connect waits on its deadline and on the socket. The first
+            // of the two to happen ends the other.
+            const result: Result = switch (c.op) {
+                .connect => .{ .connect = error.ConnectionTimedOut },
+                else => .{ .timeout = {} },
+            };
+            if (st.epoll_registered) {
+                _ = try self.unregisterCompletion(c);
+            } else {
+                _ = self.timers.remove(c);
+                st.in_flight = false;
+                self.active -|= 1;
+            }
             fired.* += 1;
 
             const cb = c.callback orelse continue;
-            const action = cb(c.userdata, c, .{ .timeout = {} });
-            switch (action) {
+            switch (cb(c.userdata, c, result)) {
                 .disarm => {},
-                .rearm => switch (c.op) {
-                    .timeout => |t_op| try self.timeout(t_op, c, c.userdata, cb),
-                    else => {},
-                },
+                .rearm => try self.resubmit(c),
             }
         }
     }
 
+    /// Dispatch the completions that wait for `events` on `fd`. epoll stores
+    /// one user-data value per fd, but callers keep a recv and a send in
+    /// flight on the same socket, so readiness is split into lanes.
+    ///
+    /// Each lane is looked up after the previous callback has run: that
+    /// callback may close the socket, which ends the other operations.
     fn dispatchFdReady(self: *EpollMmapIO, fd: posix.fd_t, events: u32, fired: *u32) !void {
-        const reg = self.fd_registrations.getPtr(fd) orelse return;
-
-        var write_c: ?*Completion = null;
-        var read_c: ?*Completion = null;
-        var poll_c: ?*Completion = null;
-
-        if (reg.write_head != null) {
-            if ((events & (linux.EPOLL.OUT | linux.EPOLL.ERR | linux.EPOLL.HUP | linux.EPOLL.RDHUP)) != 0) {
-                write_c = writeQueuePop(reg);
-                if (write_c) |c| self.clearRegisteredCompletion(c);
-            }
+        for ([_]FdInterest{ .write, .read, .poll }) |lane| {
+            const reg = self.fd_registrations.getPtr(fd) orelse return;
+            const c = takeReady(reg, lane, events) orelse continue;
+            self.clearRegisteredCompletion(c);
+            try self.dispatchReadyCompletion(c, events, fired);
         }
-        if (reg.read) |c| {
-            if ((events & (linux.EPOLL.IN | linux.EPOLL.ERR | linux.EPOLL.HUP | linux.EPOLL.RDHUP)) != 0) {
-                read_c = c;
-                reg.read = null;
-                self.clearRegisteredCompletion(c);
-            }
-        }
-        if (reg.poll) |c| {
-            const poll_events = switch (c.op) {
-                .poll => |op| op.events,
-                else => 0,
-            };
-            if ((events & (poll_events | linux.EPOLL.ERR | linux.EPOLL.HUP | linux.EPOLL.RDHUP)) != 0) {
-                poll_c = c;
-                reg.poll = null;
-                self.clearRegisteredCompletion(c);
-            }
-        }
-
+        // EPOLLONESHOT has disarmed the fd for whatever still waits on it.
         try self.updateFdRegistration(fd);
-
-        if (write_c) |c| try self.dispatchReadyCompletion(c, events, fired);
-        if (read_c) |c| try self.dispatchReadyCompletion(c, events, fired);
-        if (poll_c) |c| try self.dispatchReadyCompletion(c, events, fired);
     }
 
+    fn takeReady(reg: *FdRegistration, lane: FdInterest, events: u32) ?*Completion {
+        const broken = linux.EPOLL.ERR | linux.EPOLL.HUP | linux.EPOLL.RDHUP;
+        switch (lane) {
+            .write => {
+                if (events & (linux.EPOLL.OUT | broken) == 0) return null;
+                return writeQueuePop(reg);
+            },
+            .read => {
+                if (events & (linux.EPOLL.IN | broken) == 0) return null;
+                defer reg.read = null;
+                return reg.read;
+            },
+            .poll => {
+                const c = reg.poll orelse return null;
+                if (events & (c.op.poll.events | broken) == 0) return null;
+                reg.poll = null;
+                return c;
+            },
+            .none => return null,
+        }
+    }
+
+    /// Perform the operation of one ready completion. The fd registration has
+    /// already been removed from the per-fd table before this is called.
     fn dispatchReadyCompletion(self: *EpollMmapIO, c: *Completion, events: u32, fired: *u32) !void {
         const st = epollState(c);
         const cb = c.callback orelse return;
         std.debug.assert(!st.epoll_registered);
         std.debug.assert(!st.in_flight);
-        fired.* += 1;
 
         const prioritize_requeue = fdInterestForCompletion(c) == .write;
         if (prioritize_requeue) self.requeue_write_front = c;
@@ -647,6 +651,11 @@ pub const EpollMmapIO = struct {
         };
 
         const result = performInline(c, events);
+        // Somebody else took the data, or an event was stale. Keep waiting:
+        // the caller asked for a result, not for readiness.
+        if (wouldBlock(result)) return self.resubmit(c);
+
+        fired.* += 1;
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
@@ -726,8 +735,18 @@ pub const EpollMmapIO = struct {
                 return;
             },
         }
-        try self.registerFd(c, op.fd, linux.EPOLL.OUT);
-        _ = op.deadline_ns;
+        if (op.deadline_ns) |ns| {
+            self.updateNow();
+            epollState(c).deadline_ns = self.cached_now_ns +| ns;
+            self.timers.push(c) catch |err| {
+                epollState(c).in_flight = false;
+                return err;
+            };
+        }
+        self.registerFd(c, op.fd, linux.EPOLL.OUT) catch |err| {
+            _ = self.timers.remove(c);
+            return err;
+        };
     }
 
     pub fn accept(self: *EpollMmapIO, op: ifc.AcceptOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -823,7 +842,7 @@ pub const EpollMmapIO = struct {
         const tst = epollState(target);
         var found = false;
 
-        if (tst.timer_heap_index != sentinel_index) {
+        if (tst.timer_heap_index != sentinel_index and !tst.epoll_registered) {
             if (self.timers.remove(target)) {
                 found = true;
                 tst.in_flight = false;
@@ -1272,6 +1291,7 @@ pub const EpollMmapIO = struct {
         st.registered_fd = -1;
         st.interest = .none;
         self.active -|= 1;
+        if (st.timer_heap_index != sentinel_index) _ = self.timers.remove(c);
     }
 
     fn fdInterestForCompletion(c: *const Completion) FdInterest {
@@ -1445,6 +1465,13 @@ fn doAccept(listen_fd: posix.fd_t) anyerror!ifc.Accepted {
     const fd = try posix.accept(listen_fd, @ptrCast(&addr_storage), &addr_len, flags);
     const addr = net.Address.initPosix(@ptrCast(@alignCast(&addr_storage)));
     return .{ .fd = fd, .addr = addr };
+}
+
+fn wouldBlock(result: Result) bool {
+    return switch (result) {
+        inline .recv, .send, .recvmsg, .sendmsg, .accept => |r| if (r) |_| false else |err| err == error.WouldBlock,
+        else => false,
+    };
 }
 
 fn performInline(c: *Completion, events: u32) Result {

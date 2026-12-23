@@ -41,9 +41,8 @@ const PoolCompleted = posix_file_pool.Completed;
 //   * `multishot`              — distinguishes multishot accept from
 //                                single-shot (multishot CQEs do not consume
 //                                the completion until F_MORE clears).
-//   * `has_link_timeout`       — connect with a deadline submits two SQEs;
-//                                the link_timeout CQE is consumed silently
-//                                (its user_data is `link_timeout_sentinel`).
+//   * `connect_parts`          — how many CQEs a connect with a deadline
+//                                still waits for (see `connectPartEnded`).
 //   * `deadline_ts`            — backing storage for the kernel timespec
 //                                referenced by the SQE. Must outlive submit.
 //
@@ -52,7 +51,9 @@ const PoolCompleted = posix_file_pool.Completed;
 pub const RealState = struct {
     in_flight: bool = false,
     multishot: bool = false,
-    has_link_timeout: bool = false,
+    deadline_expired: bool = false,
+    connect_parts: u8 = 0,
+    connect_result: i32 = 0,
     /// Kernel timespec used by `timeout` and the link_timeout for
     /// `connect`. Reading the SQE keeps this address; we store it in the
     /// completion so it survives until the CQE arrives.
@@ -68,10 +69,9 @@ inline fn realState(c: *Completion) *RealState {
     return c.backendStateAs(RealState);
 }
 
-/// Sentinel user_data for the link_timeout SQE that pairs with a
-/// deadline-bounded connect. The CQE for the timeout is silently consumed.
-/// (`@intFromPtr(null)` is 0 which would also collide with anything else.)
-const link_timeout_sentinel: u64 = std.math.maxInt(u64);
+/// Marks the user_data of the link_timeout that belongs to a connect. The
+/// rest is the address of the completion, whose lowest bit is always 0.
+const deadline_tag: u64 = 1;
 const pool_wakeup_sentinel: u64 = std.math.maxInt(u64) - 1;
 const detached_close_sentinel: u64 = std.math.maxInt(u64) - 2;
 const detached_cancel_sentinel: u64 = std.math.maxInt(u64) - 3;
@@ -209,15 +209,14 @@ pub const RealIO = struct {
             // No room to ask the ring. Shutdown wakes everything but polls.
             _ = linux.shutdown(fd, linux.SHUT.RDWR);
         };
-        if (self.feature_support.supports_close) {
+        // The pool has the operations that this kernel's ring does not know.
+        if (self.feature_support.supports_close and !self.pool.uses(fd)) {
             if (self.ring.close(detached_close_sentinel, fd)) |_| return else |_| {}
         }
         // The close below runs outside the ring, so the cancel must reach the
         // kernel first: afterwards the fd number may belong to another file.
         _ = self.ring.submit() catch 0;
-        self.pool.submitDetached(.{ .close = .{ .fd = fd } }) catch {
-            posix.close(fd);
-        };
+        self.pool.closeFd(.{ .close = .{ .fd = fd } });
     }
 
     fn cancelAllOn(self: *RealIO, fd: posix.fd_t) !void {
@@ -269,8 +268,6 @@ pub const RealIO = struct {
     }
 
     fn dispatchCqe(self: *RealIO, cqe: linux.io_uring_cqe) !u32 {
-        // Silently swallow link_timeout CQEs paired with connect.
-        if (cqe.user_data == link_timeout_sentinel) return 0;
         if (cqe.user_data == detached_close_sentinel) return 0;
         if (cqe.user_data == detached_cancel_sentinel) return 0;
         if (cqe.user_data == pool_wakeup_sentinel) {
@@ -281,8 +278,17 @@ pub const RealIO = struct {
             return fired;
         }
 
+        if (cqe.user_data & deadline_tag != 0) {
+            const c: *Completion = @ptrFromInt(cqe.user_data & ~deadline_tag);
+            realState(c).deadline_expired = cqe.err() == .TIME;
+            return self.connectPartEnded(c);
+        }
         const c: *Completion = @ptrFromInt(cqe.user_data);
         const callback = c.callback orelse return 0;
+        if (realState(c).connect_parts != 0) {
+            realState(c).connect_result = cqe.res;
+            return self.connectPartEnded(c);
+        }
 
         switch (c.op) {
             .open_copy_file_session => {
@@ -325,6 +331,29 @@ pub const RealIO = struct {
                 if (more) return 1; // multishot: next CQE comes from the kernel
                 try self.resubmit(c);
             },
+        }
+        return 1;
+    }
+
+    /// A connect with a deadline gets two CQEs, in either order: its own and
+    /// the one of its link_timeout. Only the second says if a canceled
+    /// connect ran out of time, and the completion stays in use until both
+    /// have arrived.
+    fn connectPartEnded(self: *RealIO, c: *Completion) !u32 {
+        const st = realState(c);
+        st.connect_parts -= 1;
+        if (st.connect_parts != 0) return 0;
+
+        const cqe: linux.io_uring_cqe = .{ .user_data = @intFromPtr(c), .res = st.connect_result, .flags = 0 };
+        const result: Result = if (cqe.err() == .CANCELED and st.deadline_expired)
+            .{ .connect = error.ConnectionTimedOut }
+        else
+            buildResult(c.op, cqe);
+        st.in_flight = false;
+        const callback = c.callback orelse return 0;
+        switch (callback(c.userdata, c, result)) {
+            .disarm => {},
+            .rearm => try self.resubmit(c),
         }
         return 1;
     }
@@ -887,18 +916,16 @@ pub const RealIO = struct {
         const sqe = try self.ring.connect(@intFromPtr(c), stored.fd, &stored.addr.any, addrlen);
 
         if (stored.deadline_ns) |ns| {
-            // Chain a link_timeout. The connect SQE must carry IO_LINK and
-            // be immediately followed by the link_timeout SQE. The
-            // link_timeout user_data is a sentinel — we silently swallow
-            // its CQE in dispatchCqe.
+            // The connect SQE must carry IO_LINK and be followed at once by
+            // the link_timeout SQE.
             sqe.flags |= linux.IOSQE_IO_LINK;
             const st = realState(c);
             st.deadline_ts = .{
                 .sec = @intCast(ns / std.time.ns_per_s),
                 .nsec = @intCast(ns % std.time.ns_per_s),
             };
-            st.has_link_timeout = true;
-            const lt_sqe = try self.ring.link_timeout(link_timeout_sentinel, &st.deadline_ts, 0);
+            st.connect_parts = 2;
+            const lt_sqe = try self.ring.link_timeout(@intFromPtr(c) | deadline_tag, &st.deadline_ts, 0);
             _ = lt_sqe;
         }
     }

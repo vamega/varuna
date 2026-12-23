@@ -352,9 +352,7 @@ pub const KqueuePosixIO = struct {
     /// callbacks run in a later `tick`.
     pub fn closeSocket(self: *KqueuePosixIO, fd: posix.fd_t) void {
         self.cancelAllOn(fd);
-        self.pool.submitDetached(.{ .close = .{ .fd = fd } }) catch {
-            posix.close(fd);
-        };
+        self.pool.closeFd(.{ .close = .{ .fd = fd } });
     }
 
     fn cancelAllOn(self: *KqueuePosixIO, fd: posix.fd_t) void {

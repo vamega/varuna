@@ -312,6 +312,7 @@ test "Simulator.runUntil hits step ceiling and returns false" {
 test "BUGGIFY at probability 1.0 hits at least once per step" {
     var sim = try Simulator.init(testing.allocator, .{
         .buggify = .{ .probability = 1.0 },
+        .sim_io = .{ .hostility = .none },
     }, StubDriver{});
     defer sim.deinit();
 

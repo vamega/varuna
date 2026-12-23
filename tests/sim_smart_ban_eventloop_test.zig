@@ -332,12 +332,7 @@ fn runOneSeedAgainstEventLoop(seed: u64, opts: BuggifyOpts) !SeedOutcome {
     // ones were already passed to disk-write). Force-close the SimPeer
     // connections to stop new piece downloads, then spin until the hasher
     // and pending-write queues are quiescent.
-    for (&peers) |*peer| {
-        if (peer.fd >= 0) {
-            el.io.closeSocket(peer.fd);
-            peer.fd = -1;
-        }
-    }
+    for (&peers) |*peer| peer.disconnect();
     var drain_ticks: u32 = 0;
     while (drain_ticks < 256) : (drain_ticks += 1) {
         const hasher_busy = if (el.hasher) |h| h.hasPendingWork() else false;

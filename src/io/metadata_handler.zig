@@ -66,6 +66,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         done: bool = false,
         destroy_requested: bool = false,
+        /// Decremented once this is gone, which can be long after `destroy`.
+        ending_count: ?*usize = null,
         lifecycle_depth: u32 = 0,
         result_bytes: ?[]const u8 = null,
         on_complete: ?*const fn (*Self) void = null,
@@ -1130,6 +1132,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             if (self.result_bytes) |bytes| self.allocator.free(bytes);
             self.peers.deinit(self.allocator);
+            if (self.ending_count) |count| count.* -= 1;
             self.allocator.destroy(self);
         }
 
