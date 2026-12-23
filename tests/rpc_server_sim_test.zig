@@ -28,6 +28,8 @@ const Client = struct {
     recv: ifc.Completion = .{},
     buf: [4096]u8 = undefined,
     received: usize = 0,
+    /// Everything that came, for tests that look at it. `testing.allocator` owns it.
+    text: std.ArrayList(u8) = .empty,
     connected: bool = false,
     done: bool = false,
 
@@ -55,15 +57,8 @@ const Client = struct {
             return .disarm;
         }
         self.received += n;
+        self.text.appendSlice(testing.allocator, self.buf[0..n]) catch @panic("out of memory");
         return .rearm;
-    }
-
-    /// Like `onRecv`, but what comes next does not overwrite what came.
-    fn onRecvKeep(ud: ?*anyopaque, c: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
-        const self: *Client = @ptrCast(@alignCast(ud.?));
-        const action = onRecv(ud, c, result);
-        if (action == .rearm) c.op.recv.buf = self.buf[self.received..];
-        return action;
     }
 };
 
@@ -135,35 +130,67 @@ test "nothing uses the server after deinit" {
 
 /// The answer is made of the bytes of the request.
 fn echo(_: std.mem.Allocator, request: rpc.Request) rpc.Response {
-    return .{ .body = request.path };
+    return .{ .body = if (request.body.len > 0) request.body else request.path };
 }
 
-test "a request stays whole when the next one has already come" {
+/// Sends `requests` one after the other, without waiting for an answer, and
+/// returns all that comes back. The caller frees it.
+fn echoed(requests: []const []const u8) ![]u8 {
     const a = testing.allocator;
     var io = try SimIO.init(a, .{});
     defer io.deinit();
-    const server = try a.create(Server);
-    defer a.destroy(server);
-    server.* = try Server.init(a, &io, "127.0.0.1", 0);
+    var server = try Server.init(a, &io, "127.0.0.1", 0);
     defer server.deinit();
     server.setHandler(echo);
-    const port = io.localAddress(server.listen_fd).?.getPort();
     try server.submitAccept();
+    var client: Client = .{ .fd = try Socket.open(&io) };
+    defer client.text.deinit(a);
+    defer {
+        io.closeSocket(client.fd);
+        io.endAll() catch unreachable;
+    }
+    try client.connect(&io, io.localAddress(server.listen_fd).?.getPort());
+    while (server.clients[0].fd < 0) try io.tick(1);
+    // The client reads nothing until it has sent all, so an answer that is larger
+    // than the socket takes is still being sent when the last bytes come.
+    for (requests) |part| {
+        try io.pushSocketRecvBytes(server.clients[0].fd, part);
+        for (0..8) |_| try io.tick(0);
+    }
+    try io.recv(.{ .fd = client.fd, .buf = &client.buf }, &client.recv, &client, Client.onRecv);
+    for (0..10_000) |_| {
+        if (client.done) return client.text.toOwnedSlice(a);
+        try io.tick(1);
+    }
+    return error.AnswerNotFinished;
+}
 
-    const client = try a.create(Client);
-    defer a.destroy(client);
-    client.* = .{ .fd = try Socket.open(&io) };
-    try client.connect(&io, port);
-    const requests = "GET /first HTTP/1.1\r\n\r\n" ++ "POST /second HTTP/1.1\r\n\r\n" ++ "PUT /3 HTTP/1.1\r\nConnection: close\r\n\r\n";
-    try io.send(.{ .fd = client.fd, .buf = requests }, &client.c, null, Client.ignore);
-    try io.recv(.{ .fd = client.fd, .buf = &client.buf }, &client.recv, client, Client.onRecvKeep);
-    for (0..100) |_| try io.tick(0);
-    io.closeSocket(client.fd);
-
-    const text = client.buf[0..client.received];
+test "a request stays whole when the next one has already come" {
+    const text = try echoed(&.{"GET /first HTTP/1.1\r\n\r\nPOST /second HTTP/1.1\r\n\r\nPUT /3 HTTP/1.1\r\nConnection: close\r\n\r\n"});
+    defer testing.allocator.free(text);
     for ([_][]const u8{ "/first", "/second", "/3" }) |path| {
         try testing.expectEqual(1, std.mem.count(u8, text, path));
     }
+}
+
+test "a request that comes during a large answer is answered next" {
+    const part: [40_000]u8 = @splat('x');
+    // The answer is in the receive buffer, and the next request begins behind it.
+    const text = try echoed(&.{
+        std.fmt.comptimePrint("POST / HTTP/1.1\r\nContent-Length: {d}\r\n\r\n", .{4 * part.len}),
+        &part,
+        &part,
+        &part,
+        &part ++ "GET /ne",
+        "xt HTTP/1.1\r\nConnection: ",
+        "close\r\n\r\n",
+    });
+    defer testing.allocator.free(text);
+    const start = std.mem.indexOf(u8, text, "\r\n\r\n").? + 4;
+    try testing.expect(std.mem.allEqual(u8, text[start..][0 .. 4 * part.len], 'x'));
+    const rest = text[start + 4 * part.len ..];
+    try testing.expect(std.mem.startsWith(u8, rest, "HTTP/1.1 200"));
+    try testing.expect(std.mem.endsWith(u8, rest, "\r\n\r\n/next"));
 }
 
 test "a client that reads slowly gets the whole answer" {
@@ -175,6 +202,7 @@ test "a client that reads slowly gets the whole answer" {
         server.setHandler(bigAnswer);
         try server.submitAccept();
         var client: Client = .{ .fd = try Socket.open(&io) };
+        defer client.text.deinit(testing.allocator);
         defer {
             io.closeSocket(client.fd);
             io.endAll() catch unreachable;
