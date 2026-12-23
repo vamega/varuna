@@ -7,8 +7,6 @@
 const std = @import("std");
 
 pub const Known = struct {
-    /// A piece is fetched again while it is hashed or written.
-    repeated_requests: bool = false,
     /// A call for a torrent that the daemon still restores after its start is
     /// answered with 200 and forgotten.
     early_calls: bool = false,

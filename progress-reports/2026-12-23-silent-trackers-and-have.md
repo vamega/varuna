@@ -11,7 +11,7 @@
 
 - The tests in `src/io/utp_handler.zig`, `src/io/http_chunked.zig` and `src/net/address.zig` never ran, because the `test` block of their `root.zig` did not name them. A new file with tests must be named there.
 - libtorrent asks the DHT for a magnet link until the metadata says that the torrent is private (`torrent::should_announce_dht`), and qBittorrent then clears the peer list. varuna does the same.
-- At the end of a download, varuna often fetches the last piece twice from the same peer, because a piece counts as open while it is hashed and written. Not changed here.
+- At the end of a download, varuna often fetches the last piece twice from the same peer, because a piece counts as open while it is hashed and written. Fixed later, see `2026-12-23-arrived-pieces.md`.
 
 ## Tests
 

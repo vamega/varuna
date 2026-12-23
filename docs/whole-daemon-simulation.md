@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 10 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 9 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -82,8 +82,8 @@ or a real bug, that makes the check fail.
 |---|---|---|---|---|
 | Add | The torrent is listed within 20 s | A valid torrent is refused, except while the files of the same torrent are deleted, at most 60 s | `torrent-lost`, `add-rejected` | see below |
 | Download | Complete at most 300 s after the last change without faults, 2400 s after faults stop. Every torrent has a seed and a tracker | Wrong bytes; a complete torrent without its files | `not-completed`, `wrong-content`, `file-missing` | B3, B4, B6, B9; write at a wrong offset; the bug with one-entry folders |
-| Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | `repeated_requests`: 91 times the size |
-| Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | `repeated_requests`; request twice the block length |
+| Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | two real bugs, one of them with 91 times the size |
+| Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | the same bugs; request twice the block length |
 | Verify | | A peer is banned although no peer sends wrong data | `honest-peer-banned` | stale pieces, recheck during a download |
 | Pause | Quiet after 60 s, or 300 s while UDP requests are repeated. Without faults, no tracker has it in the swarm after 60 s | Any request or announce later | `paused-but-active`, `still-in-swarm` | pause that only changes the answer; pause without `stopped` |
 | Delete | Not listed after 20 s; sessions, peers, request slots and descriptors are given back. Without faults, no tracker has it in the swarm after 60 s | Any traffic later; `stopped` to a tracker that does not have it, in runs without faults | `torrent-not-deleted`, `deleted-but-active`, `not-given-back`, `still-in-swarm`, `left-twice` | delete that keeps the session; peers not freed |
@@ -149,7 +149,8 @@ has both cases. Of about 65 seeded bugs in
 `prefetched-piece-not-finished`,
 `peer-slot-no-quarantine` and `layout-piece-offset-0`. One seed found
 `api-server-freed-in-flight` before the last merges, and none does now.
-`endgame-asks-again-and-again` is not found while `repeated_requests` is off. Of the 22 that came with
+`endgame-asks-again-and-again` is not found: a peer gets a block of another one only when it owes us
+nothing, so the bug no longer repeats a request ten times. Of the 22 that came with
 the restart work they found one, `magnet-metainfo-not-saved` (13 of these ran
 with only 46 seeds). The others are mostly about hostile peers, private torrents, encryption, uTP, web seeds, rate
 limits, login and disk errors, which the seeds do not have yet. Bugs in a short
@@ -191,7 +192,7 @@ stops the daemon at every write.
 | Torrents flap in the queue and announce each time | fixed | 15, 285, 307 |
 | A `files` list with one entry loses its folder | fixed | 9, 12, 15 with its switch |
 | One block is requested again and again: 91 times the size of a torrent downloaded | fixed | 2, 4, 5 |
-| A piece is fetched again while it is hashed or written | open, `repeated_requests` | 2, 5, 61 with its switch |
+| A piece is fetched again while it is hashed or written | fixed | 2, 5, 61 on 676e497, with its switch |
 | A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | open, `early_calls` | 73, 354 with its switch |
 | A tag or limit that is removed right after the torrent was added comes back (`adoptStarted`) | open, `cleared_settings` | 725 on 746e093 |
 | The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |

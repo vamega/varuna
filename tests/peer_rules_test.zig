@@ -662,6 +662,23 @@ test "in the endgame a block is asked of two peers at most, and once of each" {
     try testing.expect(s.tracker.isPieceComplete(0));
 }
 
+test "a block of a prefetched piece answers one request" {
+    const s = try Swarm.create(.{ .pieces = 2, .piece_size = 2 * block_size });
+    defer s.destroy();
+    const r = try seederOfAll(s);
+    const peer = &s.el.peers[r.slot];
+    const later = 1 - peer.current_piece.?;
+    try testing.expectEqual(4, peer.inflight_requests);
+
+    // Without a piece before it, as when somebody else has finished that one.
+    varuna.io.peer_policy.detachPeerFromDownloadingPiece(&s.el, peer);
+    peer.current_piece = null;
+    peer.piece_buf = null;
+    peer.inflight_requests = 2;
+    try s.deliver(r, later, 0, .good);
+    try testing.expectEqual(1, peer.inflight_requests);
+}
+
 test "a quick peer gets the free blocks of a piece before one that is owed" {
     const blocks = 240;
     const s = try Swarm.create(.{ .pieces = 1, .piece_size = blocks * block_size });

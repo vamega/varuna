@@ -723,7 +723,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
 
     const transfer_seconds = Shell.nowSeconds() - transfer_start;
     std.debug.print("{d} seeder(s): {d:.1} MiB/s\n", .{ config.seeders, @as(f64, @floatFromInt(payload_size)) / (1024 * 1024) / transfer_seconds });
-    try printReceived(shell, download_ports.api, download_sid, "swarm");
+    try expectReceivedOnce(shell, download_ports.api, download_sid, "swarm", config.seeders);
     try shell.exec(&.{ "cmp", payload_path, try shell.path(&.{ download_root, "fixture.bin" }) }, .{});
 
     return .{
@@ -738,14 +738,17 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     };
 }
 
-/// The torrent is complete. Show how much came more than once.
-fn printReceived(shell: *Shell, port: u16, sid: []const u8, label: []const u8) !void {
+/// The torrent is complete. Nothing was downloaded twice; only with several
+/// sources, the endgame may waste a little.
+fn expectReceivedOnce(shell: *Shell, port: u16, sid: []const u8, label: []const u8, sources: usize) !void {
     thread.sleep(std.time.ns_per_s); // for what is still on its way
     const snapshots = try apiTorrentSnapshots(shell, port, sid);
     defer freeSnapshots(shell.allocator, snapshots);
     if (snapshots.len != 1) return error.UnexpectedJson;
     const got = snapshots[0];
     std.debug.print("{s}: downloaded {d} + wasted {d} of {d} bytes\n", .{ label, got.downloaded, got.wasted, got.total_size });
+    const allowed = if (sources > 1) got.total_size / 10 else 0;
+    if (got.downloaded != got.total_size or got.wasted > allowed) return error.WrongByteCount;
 }
 
 fn parseRealConfig(shell: *Shell, args: []const []const u8) !ParsedRealConfig {
@@ -1813,7 +1816,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         shell.exec(&.{ "curl", "-s", try shell.fmt("http://127.0.0.1:{d}/_reset", .{web_seed_port}) }, .{}) catch {};
         try apiPostTorrent(shell, api_port, sid, torrent, try urlEncode(shell, download_root));
         try waitForFirstTorrentComplete(shell, api_port, sid, 120);
-        try printReceived(shell, api_port, sid, scenario.name);
+        try expectReceivedOnce(shell, api_port, sid, scenario.name, 1);
         try shell.exec(&.{ "diff", "-r", payload, try shell.path(&.{ download_root, scenario.name }) }, .{});
         tracker.stop();
         try deleteAllTorrents(shell, api_port, sid);

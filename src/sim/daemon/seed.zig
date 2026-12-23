@@ -219,7 +219,7 @@ const Connection = struct {
                 if (!self.choking) {
                     const times = self.asked.getOrPutValue(gpa, .{ index, begin }, 0) catch @panic("OOM");
                     times.value_ptr.* += 1;
-                    if (times.value_ptr.* > ask_limit and w.known.repeated_requests) w.fail("asked-again", "{d}.{d}.{d}.{d} asked {s} {d} times on one connection for piece {d}, offset {d}, of torrent {d}", .{
+                    if (times.value_ptr.* > ask_limit) w.fail("asked-again", "{d}.{d}.{d}.{d} asked {s} {d} times on one connection for piece {d}, offset {d}, of torrent {d}", .{
                         self.tcp.remote_ip[0], self.tcp.remote_ip[1], self.tcp.remote_ip[2], self.tcp.remote_ip[3],
                         self.seed.host.name,   times.value_ptr.*,     index,                 begin,
                         t.index,
