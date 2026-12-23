@@ -254,7 +254,8 @@ fn work(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
     try seeder.addAndCheck(fixture, 1);
     for ([_]*Node{ &over_tcp, &over_utp }) |node| try node.add(fixture);
     for ([_]*Node{ &over_tcp, &over_utp }) |node| {
-        try node.waitForProgress(1, 120);
+        // strace makes this slow: 60 to 150 s on a busy machine.
+        try node.waitForProgress(1, 450);
         try fixture.expectIn(shell, node.data_dir);
     }
     const hash = fixture.info_hash;
