@@ -100,6 +100,7 @@ SEED_DATA = bytes(i * 7 % 251 for i in range(300_000))
 SEED_NAME = 'probe "x" é.bin'
 SEED = Torrent(SEED_NAME, {None: SEED_DATA})
 MULTI = Torrent("multi", {"a.txt": b"a" * 20_000, "sub/b.bin": b"b" * 40_000})
+LONE = Torrent("folder", {"only.bin": b"o" * 20_000})
 SMALL = Torrent("small.bin", {None: b"s" * 1_000}, private=True)
 BY_URL = Torrent("by-url.bin", {None: b"u" * 1_000})
 FORM_TEXT = Torrent("form.bin", {None: b"f" * 1_000}, comment=f"&savepath={ROOT}/chosen by the comment&")
@@ -235,6 +236,9 @@ step("toggle speed limits mode", lambda: [client.transfer_toggle_speed_limits_mo
 os.makedirs(ROOT + "/data", exist_ok=True)
 with open(f"{ROOT}/data/{SEED_NAME}", "wb") as file:
     file.write(SEED_DATA)
+os.makedirs(ROOT + "/data/folder")
+with open(ROOT + "/data/folder/only.bin", "wb") as file:
+    file.write(b"o" * 20_000)
 
 step(
     "add a stopped file with every option",
@@ -278,6 +282,13 @@ step("old name for stopped", lambda: [settled(MULTI.hash), settled(SMALL.hash)])
 step("add a file that contains form text", lambda: added(client.torrents_add(torrent_files={"torrents": FORM_TEXT.data}, is_stopped=True)))
 step("form text in a file does nothing", lambda: wait_for(lambda: len(names()) == 4) and settled(FORM_TEXT.hash, "save_path"))
 step("delete the file that contains form text", lambda: client.torrents_delete(torrent_hashes=FORM_TEXT.hash))
+step("add a folder with one file", lambda: added(client.torrents_add(torrent_files={"torrents": LONE.data}, save_path=ROOT + "/data", is_stopped=True)))
+step("a folder with one file", lambda: wait_for(lambda: len(names()) == 4) and settled(LONE.hash, "content_path", "root_path"))
+step("files of a folder with one file", lambda: [f.name for f in client.torrents_files(torrent_hash=LONE.hash)])
+step("find the file in its folder", lambda: client.torrents_recheck(torrent_hashes=LONE.hash))
+step("found the file in its folder", lambda: wait_for(lambda: info(LONE.hash)["progress"] == 1) and settled(LONE.hash, "progress", "amount_left"))
+step("delete the folder with one file", lambda: client.torrents_delete(torrent_hashes=LONE.hash, delete_files=True))
+step("the folder is gone", lambda: wait_for(lambda: not os.path.exists(ROOT + "/data/folder")) and wait_for(lambda: len(names()) == 3))
 step("add a duplicate", lambda: client.torrents_add(torrent_files={"torrents": SEED.data}))
 step("add garbage", lambda: client.torrents_add(torrent_files={"torrents": b"nonsense"}))
 step("add nothing", lambda: status("POST", "torrents/add", data={"savepath": ROOT + "/data"}))

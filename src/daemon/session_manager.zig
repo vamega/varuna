@@ -1283,10 +1283,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             for (result.to_queue[0..result.queue_count]) |hash| {
                 if (self.sessions.get(&hash)) |session| {
-                    if (session.state == .downloading or session.state == .seeding) {
-                        session.pause();
-                        session.state = .queued;
-                    }
+                    session.pause();
+                    if (session.state == .paused) session.state = .queued;
                 }
             }
 

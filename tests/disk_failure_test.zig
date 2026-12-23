@@ -79,15 +79,25 @@ const World = struct {
 
     /// Add and start a torrent, and wait until it is attached.
     fn add(self: *World, name: []const u8) !*Torrent {
+        const t = try self.create(name, .file);
+        t.session.start();
+        try self.waitAttached(t);
+        return t;
+    }
+
+    fn create(self: *World, name: []const u8, layout: enum { file, folder }) !*Torrent {
         const arena = self.arena.allocator();
         const t = try arena.create(Torrent);
         t.* = .{ .session = undefined, .data = undefined };
         for (&t.data, 0..) |*b, i| b.* = @truncate(i *% 7 +% name[0]);
 
         var bytes = std.ArrayList(u8).empty;
-        try bytes.print(arena, "d4:infod6:lengthi{d}e4:name{d}:{s}12:piece lengthi{d}e6:pieces{d}:", .{
-            t.data.len, name.len, name, piece_size, piece_count * 20,
-        });
+        try bytes.appendSlice(arena, "d8:announce20:http://127.0.0.1:9/a4:infod");
+        switch (layout) {
+            .file => try bytes.print(arena, "6:lengthi{d}e", .{t.data.len}),
+            .folder => try bytes.print(arena, "5:filesld6:lengthi{d}e4:pathl5:a.bineee", .{t.data.len}),
+        }
+        try bytes.print(arena, "4:name{d}:{s}12:piece lengthi{d}e6:pieces{d}:", .{ name.len, name, piece_size, piece_count * 20 });
         for (0..piece_count) |i| {
             var hash: [20]u8 = undefined;
             Sha1.hash(t.data[i * piece_size ..][0..piece_size], &hash, .{});
@@ -100,8 +110,6 @@ const World = struct {
         t.session.shared_event_loop = &self.el;
         t.session.resume_db_path = self.db_path;
         try self.torrents.append(arena, t);
-        t.session.start();
-        try self.waitAttached(t);
         return t;
     }
 
@@ -366,6 +374,23 @@ test "pausing records only pieces that were synced, and loses none" {
     try testing.expectEqual(2, try w.piecesInResumeDb(t));
 }
 
+test "a finished torrent counts as finished while it is loaded again" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    for ([_]bool{ true, false }) |finished| {
+        const t = try w.add(if (finished) "finished.bin" else "partial.bin");
+        _ = if (finished) try w.connectSeeder(t) else try w.connectPeerWith(t, &.{0xc0});
+        try w.pump(20);
+        t.session.pause();
+        t.session.unpause();
+        try testing.expectEqual(.checking, t.session.state);
+        try testing.expectEqual(finished, t.session.isFinished());
+        try w.waitAttached(t);
+        try testing.expectEqual(finished, t.session.isFinished());
+    }
+}
+
 test "a write that outlives its torrent does not count for the next one" {
     var w: World = undefined;
     try w.init();
@@ -467,6 +492,72 @@ test "a download that ends during a recheck leaves the hashes for what the reche
     try w.pump(20);
     try testing.expectEqual(.seeding, t.stats().state);
     try testing.expectEqual(0, t.stats().total_wasted);
+}
+
+test "a download that ends during a recheck is announced as completed" {
+    for ([_]bool{ true, false }) |downloads| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const t = try w.add("check.bin");
+        const executor = try TorrentSession.HttpExecutor.create(testing.allocator, &w.el.io, .{});
+        defer executor.destroy();
+        if (!downloads) _ = try w.connectSeeder(t);
+        try w.pump(20);
+
+        w.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 40, .verify_result_delay_ticks_max = 40 });
+        if (downloads) try w.el.io.setFileBytes(t.fd, t.data[0..piece_size]);
+        try testing.expect(try t.session.forceRecheckLive());
+        try w.pump(4);
+        w.el.hasher.?.sim.setFaults(.{});
+        if (downloads) _ = try w.connectSeeder(t);
+        try w.pump(10);
+        try testing.expectEqual(1, w.el.rechecks.items.len);
+        try testing.expectEqual(null, t.session.unconfirmed_event);
+
+        t.session.tracker_executor = executor;
+        defer t.session.cancelTrackerRequests();
+        for (0..80) |_| {
+            if (w.el.rechecks.items.len == 0) break;
+            try w.pump(1);
+        }
+        try w.pump(1);
+        try testing.expectEqual(.seeding, t.stats().state);
+        // Nothing is announced for a torrent that was complete before.
+        const event: ?varuna.tracker.announce.Request.Event = if (downloads) .completed else null;
+        try testing.expectEqual(event, t.session.unconfirmed_event);
+    }
+}
+
+test "a file that an older version put outside its folder is left alone and not trusted" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.create("folder", .folder);
+    const old_path = try fs.path.join(w.arena.allocator(), &.{ t.session.save_path, "a.bin" });
+    try fs.cwd().makePath(t.session.save_path);
+    try fs.cwd().writeFile(.{ .sub_path = old_path, .data = &t.data });
+    {
+        var db = try ResumeDb.open(w.db_path);
+        defer db.close();
+        try db.replaceCompletePieces(t.session.info_hash, &.{ 0, 1, 2, 3 });
+    }
+    t.session.start();
+    try w.waitAttached(t);
+    try testing.expectEqual(0, t.stats().pieces_have);
+    try testing.expectEqual(0, try w.piecesInResumeDb(t));
+    try testing.expectEqualStrings("folder/a.bin", t.session.session.?.manifest.files[0].relative_path);
+    const old = try fs.cwd().readFileAlloc(w.arena.allocator(), old_path, 1024);
+    try testing.expectEqualSlices(u8, &t.data, old);
+
+    // The file that is in the right place now is trusted as usual.
+    _ = try w.connectSeeder(t);
+    try w.pump(40);
+    try testing.expectEqual(.seeding, t.stats().state);
+    t.session.pause();
+    t.session.unpause();
+    try w.waitAttached(t);
+    try testing.expectEqual(piece_count, t.stats().pieces_have);
 }
 
 test "a torrent can be removed while it is rechecked" {

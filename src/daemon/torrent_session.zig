@@ -3,6 +3,7 @@ const thread = @import("thread_compat");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const session_mod = @import("../torrent/session.zig");
+const fs = @import("fs_compat");
 const storage = @import("../storage/root.zig");
 const tracker = @import("../tracker/root.zig");
 const event_loop_mod = @import("../io/event_loop.zig");
@@ -225,7 +226,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         const Self = @This();
         const EventLoop = event_loop_mod.EventLoopOf(IO);
         const PieceStore = storage.writer.PieceStoreOf(IO);
-        const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
+        pub const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
         const AsyncRecheck = EventLoop.AsyncRecheck;
         const AsyncMetadataFetch = EventLoop.AsyncMetadataFetch;
@@ -333,6 +334,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Timestamp when the torrent completed downloading (all pieces have).
         /// 0 means not yet completed. Used to compute seeding time accurately.
         completion_on: i64 = 0,
+        /// What `isFinished` said when the piece tracker was freed.
+        was_finished: ?bool = null,
 
         // Sequential download mode (stored, but actual piece picking depends on workstream B)
         sequential_download: bool = false,
@@ -636,6 +639,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             // Flush resume state after thread has exited
             self.flushResume();
+        }
+
+        /// Whether nothing is left to download, as far as is known. A torrent that
+        /// is not loaded yet counts as what it was before.
+        pub fn isFinished(self: *Self) bool {
+            if (self.state == .seeding) return true;
+            if (self.piece_tracker) |*pt| return pt.isComplete();
+            return self.was_finished orelse (self.completion_on > 0);
         }
 
         /// Apply a stop that came during a check. The main loop calls this after
@@ -1237,6 +1248,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // In-place bitfield/bytes_complete update. Holds the
             // PieceTracker's own mutex internally so EL-side reads serialise
             // safely against this swap.
+            const downloaded_some = recheck.written.count > 0;
             const pt = &(self.piece_tracker orelse return);
             if (self.shared_event_loop) |sel| have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &recheck.complete_pieces);
             pt.applyRecheckResult(&recheck.complete_pieces, recheck_bytes_complete);
@@ -1247,13 +1259,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             if (recheck_bytes_complete == session.totalSize()) {
+                // Phase 2 of the piece-hash lifecycle: full verification means
+                // we don't need the SHA-1 table for the rest of the seed.
+                session.freePieces();
+                if (downloaded_some) {
+                    // The download ended during the recheck. The next
+                    // `checkSeedTransition` tells the tracker.
+                    self.state = .downloading;
+                    return;
+                }
                 self.state = .seeding;
                 if (self.completion_on == 0) {
                     self.completion_on = Clock.realClock().now();
                 }
-                // Phase 2 of the piece-hash lifecycle: full verification means
-                // we don't need the SHA-1 table for the rest of the seed.
-                session.freePieces();
                 log.info("force-recheck (live): all pieces valid, entering seed mode", .{});
             } else {
                 self.state = .downloading;
@@ -1779,6 +1797,23 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.background_init_done.store(false, .release);
         }
 
+        /// Versions before 2026-12-23 left out the folder of a torrent whose
+        /// `files` list has one entry. If its file is still there and not where it
+        /// belongs, say so, and forget its pieces: they are not in the new file.
+        fn checkFileWithoutFolder(self: *const Self, session: *const session_mod.Session) !void {
+            const old_path = try storage.manifest.pathWithoutFolder(self.allocator, session.manifest, session.metainfo) orelse return;
+            defer self.allocator.free(old_path);
+            const file = session.manifest.files[0];
+            if (fs.cwd().access(file.full_path, .{})) |_| return else |_| {}
+            const old = fs.cwd().statFile(old_path) catch return;
+            if (old.kind != .file or old.size != file.length) return;
+            std.log.warn("torrent {s}: its file belongs at {s} but is at {s}, where an older version put it. " ++
+                "It is not used there. Stop the torrent, move the file, and recheck.", .{ self.info_hash_hex, file.full_path, old_path });
+            var db = try ResumeDb.open(self.resume_db_path orelse return);
+            defer db.close();
+            try db.replaceCompletePieces(self.info_hash, &.{});
+        }
+
         /// Background thread phase: parse torrent, create PieceStore, load resume DB.
         /// Does NOT do piece verification (that moves to the event loop via AsyncRecheck)
         /// and does NOT do blocking tracker announces (those use the ring-based executors).
@@ -1788,6 +1823,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
             errdefer started.deinit(self.allocator);
             const session = &started.session;
+
+            try self.checkFileWithoutFolder(session);
 
             // PieceStore.init now routes its file pre-allocation (fallocate)
             // through the IO contract. The background worker has no
@@ -1860,6 +1897,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.store = null;
             }
             if (self.piece_tracker) |*pt| {
+                self.was_finished = pt.isComplete();
                 pt.deinit(self.allocator);
                 self.piece_tracker = null;
             }
@@ -2048,7 +2086,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         /// None of the callbacks runs after this.
-        fn cancelTrackerRequests(self: *Self) void {
+        pub fn cancelTrackerRequests(self: *Self) void {
             while (self.tracker_requests.pop()) |request| switch (request.handle) {
                 .http => |handle| self.tracker_executor.?.cancel(handle),
                 .udp => |handle| self.udp_tracker_executor.?.cancel(handle),

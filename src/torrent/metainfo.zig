@@ -45,6 +45,9 @@ pub const Metainfo = struct {
     info_hash_v2: ?[32]u8 = null, // SHA-256 info-hash (null for pure v1)
     file_tree_v2: ?[]V2File = null, // v2 per-file metadata
 
+    /// There is one file, and it is in a folder. See `isMultiFile`.
+    lone_file_has_folder: bool = false,
+
     pub const File = struct {
         length: u64,
         path: []const []const u8,
@@ -115,8 +118,10 @@ pub const Metainfo = struct {
         return total;
     }
 
+    /// Whether the files are in a folder with the name of the torrent. That
+    /// follows from the format (BEP 3), not from the number of files.
     pub fn isMultiFile(self: Metainfo) bool {
-        return self.files.len > 1;
+        return self.files.len > 1 or self.lone_file_has_folder;
     }
 
     /// Returns true if this torrent has v2 metadata (pure v2 or hybrid).
@@ -284,6 +289,10 @@ pub fn parseWithOptions(
         .version = version,
         .info_hash_v2 = info_hash_v2,
         .file_tree_v2 = file_tree_v2,
+        // A v2 torrent has no `files` list. As in libtorrent, one file at the
+        // top of its tree is the torrent itself.
+        .lone_file_has_folder = files.len == 1 and
+            (bencode.dictGet(info, "files") != null or (version == .v2 and files[0].path.len > 1)),
     };
 }
 
