@@ -76,6 +76,9 @@ const Entry = struct {
     unsure: bool = false,
     /// Bytes of blocks that seeds sent for it.
     received: u64 = 0,
+    /// The download limit that it has had since then, or 0.
+    down_limit: u64 = 0,
+    limited_since: u64 = 0,
     /// Whether anything happened that can make a download start over.
     disturbed: bool = false,
     /// What the last answer said, and how often the torrent went in or out of
@@ -501,6 +504,7 @@ pub const Run = struct {
                     client.post("/api/v2/torrents/addTags", "hashes={s}&tags=t{d}", .{ &t.hex, e.tag.? });
                     return;
                 }
+                if (which == 0) e.down_limit = 0;
                 self.said(i, "{s} sets limit {d} of {s} to {s} and back", .{ d.host.name, which, t.name, value });
                 for ([_][]const u8{ value, "0" }) |v| switch (which) {
                     0 => client.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit={s}", .{ &t.hex, v }),
@@ -559,7 +563,7 @@ pub const Run = struct {
                         limits_seeding = true;
                     };
                 }
-                hostile.undo(client, d.settings.queueing);
+                self.undoHostile(di);
                 // Such a limit may have stopped a torrent before it was undone.
                 if (limits_seeding) for (self.entries[di], self.torrents, 0..) |*x, other, k| if (x.present and !x.paused) {
                     self.change(di, k, false, .@"resume");
@@ -830,6 +834,9 @@ pub const Run = struct {
         const with_settings = (self.world.seed + ti + e.number) % 3 == 0;
         e.up_limit = if (with_settings) 1_000_000 + e.number else 0;
         e.tag = if (with_settings) e.number else null;
+        // So that the download takes about 15 seconds.
+        e.down_limit = if ((self.world.seed + ti + e.number) % 3 == 1) t.data.len / 15 + 1 else 0;
+        e.limited_since = self.world.now;
         e.seen = false;
         e.progress = 0;
         e.announces.clearRetainingCapacity();
@@ -841,6 +848,7 @@ pub const Run = struct {
             body.appendSlice(gpa, "savepath=") catch @panic("OOM");
             content.percent(&body, path);
             if (e.tag) |tag| body.print(gpa, "&upLimit={d}&tags=t{d}", .{ e.up_limit, tag }) catch @panic("OOM");
+            if (e.down_limit > 0) body.print(gpa, "&dlLimit={d}", .{e.down_limit}) catch @panic("OOM");
             body.appendSlice(gpa, "&urls=") catch @panic("OOM");
             content.percent(&body, t.magnet);
             self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = again, .done = addAnswered });
@@ -849,6 +857,7 @@ pub const Run = struct {
         self.world.count(.torrents_added);
         if (!with_settings and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
             // Some programs send only the file. No text in it is a parameter.
+            e.down_limit = 0;
             const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
             self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = t.bytes, .ctx = again, .done = addAnswered });
             return;
@@ -860,6 +869,7 @@ pub const Run = struct {
             body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"upLimit\"\r\n\r\n{d}\r\n", .{e.up_limit}) catch @panic("OOM");
             body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nt{d}\r\n", .{tag}) catch @panic("OOM");
         }
+        if (e.down_limit > 0) body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"dlLimit\"\r\n\r\n{d}\r\n", .{e.down_limit}) catch @panic("OOM");
         body.appendSlice(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n") catch @panic("OOM");
         body.appendSlice(gpa, t.bytes) catch @panic("OOM");
         body.appendSlice(gpa, "\r\n" ++ line ++ "--\r\n") catch @panic("OOM");
@@ -902,6 +912,12 @@ pub const Run = struct {
         if (status >= 300 or refused) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
     }
 
+    fn undoHostile(self: *Run, di: usize) void {
+        hostile.undo(self.clients[di], self.daemons[di].settings.queueing);
+        // It takes the download limits of all torrents away.
+        for (self.entries[di]) |*e| e.down_limit = 0;
+    }
+
     fn keepPieces(self: *Run, di: usize, age: u64) void {
         for (self.entries[di]) |*e| {
             for (e.kept, e.have_since) |*kept, since| kept.* = since != 0 and since + age <= self.world.now;
@@ -930,6 +946,12 @@ pub const Run = struct {
         const e, const d, const t = self.entryOf(ip, &torrent.hash) orelse return;
         if (what == .block) {
             e.received += what.block;
+            if (self.quiet and !e.disturbed and e.down_limit > 0) {
+                // A second's worth may come at once, and the last blocks from
+                // several peers.
+                const allowed = e.down_limit + e.down_limit * (self.world.now - e.limited_since) / sec + 4 * 16 * 1024;
+                if (e.received > allowed) self.world.fail("limit-exceeded", "{s} received {d} bytes from seeds for torrent {d}, but its download limit of {d} allows {d} by now", .{ d.host.name, e.received, t.index, e.down_limit, allowed });
+            }
             return;
         }
         if (self.mustBeQuiet(e, 60 * sec)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
@@ -1030,7 +1052,7 @@ pub const Run = struct {
             } else false;
             if (settled and e.unsure) {
                 // A strange value may have stayed.
-                if (self.hostile) hostile.undo(client, client.daemon.settings.queueing);
+                if (self.hostile) self.undoHostile(di);
                 e.shown = null;
                 e.category = gpa.dupe(u8, row.get("category").?.string) catch @panic("OOM");
                 e.unsure = false;
@@ -1213,7 +1235,7 @@ pub const Run = struct {
         for (self.crafted.items) |x| self.clients[x.di].post("/api/v2/torrents/delete", "hashes={s}&deleteFiles=true", .{&x.hex});
         for (self.clients, 0..) |c, i| {
             if (self.hostile) {
-                hostile.undo(c, self.daemons[i].settings.queueing);
+                self.undoHostile(i);
                 for (self.torrents) |t| hostile.undoFiles(c, t);
             }
             for (self.entries[i], 0..) |*e, k| {
@@ -1249,6 +1271,7 @@ pub const Run = struct {
             w.count(.downloads_completed);
             if (self.quiet and !e.disturbed) {
                 w.count(.clean_downloads);
+                if (e.down_limit > 0) w.count(.limited_downloads);
                 // The last blocks may come from several peers at once.
                 const allowed = t.data.len + t.data.len / 10 + 4 * @as(usize, t.piece_length);
                 if (e.received > allowed)

@@ -372,8 +372,8 @@
     .{
         .name = "ratelimit-uncapped",
         .file = "src/io/rate_limiter.zig",
-        .old = "self.tokens = @min(self.tokens +| add_clamped, self.capacity);",
-        .new = "self.tokens = self.tokens +| add_clamped;",
+        .old = "self.tokens += @intCast(@min(amount, room));",
+        .new = "self.tokens += @intCast(@min(amount, room + amount));",
     },
     .{
         .name = "smartban-attr-missing-slot",
@@ -452,6 +452,12 @@
         .file = "src/daemon/session_manager.zig",
         .old = "if (!self.store_writer.?.isDiskFull()) return; // `tickDeleteJobs` tries again.",
         .new = "",
+    },
+    .{
+        .name = "canceled-delete-leaves-directories-open",
+        .file = "src/storage/delete_job.zig",
+        .old = "            if (self.dir_frames.items[idx].fd >= 0) return idx;",
+        .new = "            if (self.dir_frames.items[idx].fd >= 0 and false) return idx;",
     },
     .{
         .name = "move-files-before-saved",
@@ -787,7 +793,7 @@
         .name = "choking-peer-keeps-piece",
         .file = "src/io/protocol.zig",
         .old = "policy.leaveCurrentPiece(self, peer);",
-        .new = "if (peer.downloading_piece) |dp| dp.releaseBlocksForPeer(slot);",
+        .new = "if (peer.downloading_piece) |dp| { _ = dp.releaseBlocksForPeer(slot); }",
     },
     .{
         .name = "waiting-peers-not-woken",
@@ -912,8 +918,8 @@
     .{
         .name = "endgame-block-lost-with-its-first-peer",
         .file = "src/io/downloading_piece.zig",
-        .old = "if (bi.peer_slot == peer_slot) bi.peer_slot = second else if (second != peer_slot) return;",
-        .new = "if (second != peer_slot and bi.peer_slot != peer_slot) return;",
+        .old = "if (bi.peer_slot == peer_slot) bi.peer_slot = second else if (second != peer_slot) return false;",
+        .new = "if (second != peer_slot and bi.peer_slot != peer_slot) return false;",
     },
     .{
         .name = "utp-reset-answers-reset",
@@ -1316,6 +1322,42 @@
         .file = "src/io/event_loop.zig",
         .old = "self.goodbyes_in_flight == 0 or self.clock.now() >= self.goodbye_deadline;",
         .new = "self.goodbyes_in_flight == 0;",
+    },
+    .{
+        .name = "web-seed-v2-pieces-as-v1",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "sess.layout.pieceOffset(first_piece) catch unreachable, // it has a size",
+        .new = "@as(u64, first_piece) * sess.layout.piece_length,",
+    },
+    .{
+        .name = "requests-do-not-count",
+        .file = "src/io/peer_policy.zig",
+        .old = "    self.spend(torrent_id, .download, bytes);\n",
+        .new = "    if (bytes == 0) self.spend(torrent_id, .download, bytes);\n",
+    },
+    .{
+        .name = "speed-limit-forgets-debt",
+        .file = "src/io/rate_limiter.zig",
+        .old = "@max(@as(i128, self.tokens) - amount, std.math.minInt(i64))",
+        .new = "@max(@as(i128, self.tokens) - amount, 0)",
+    },
+    .{
+        .name = "full-pipeline-for-one-token",
+        .file = "src/io/peer_policy.zig",
+        .old = "@min(peer.request_target_depth, peer.inflight_requests + allowed_requests)",
+        .new = "@min(peer.request_target_depth, peer.inflight_requests + allowed_requests * pipeline_depth)",
+    },
+    .{
+        .name = "limited-request-dropped",
+        .file = "src/io/seed_handler.zig",
+        .old = "    peer.waiting_requests.append(self.allocator, request) catch return;\n",
+        .new = "",
+    },
+    .{
+        .name = "web-seed-ignores-limit",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "            el.spend(torrent_id, .download, total_bytes);\n",
+        .new = "",
     },
     .{
         .name = "any-spelling-of-all",

@@ -233,7 +233,7 @@ test "BUGGIFY: computeMultiPieceRanges single-file is panic-free over random inp
             defer mgr.deinit();
 
             var buf: [1]web_seed.MultiPieceRange = undefined;
-            const result = mgr.computeMultiPieceRanges(first, count, piece_count, &buf);
+            const result = mgr.computeMultiPieceRanges(@as(u64, first) * piece_length, @as(u64, count) * piece_length, &buf);
             if (result) |ranges| {
                 if (ranges.len > 0) {
                     const r = ranges[0];
@@ -241,7 +241,7 @@ test "BUGGIFY: computeMultiPieceRanges single-file is panic-free over random inp
                     try testing.expectEqual(@as(u64, r.length), r.range_end - r.range_start + 1);
                 }
             } else |err| {
-                try testing.expect(err == error.InvalidPieceIndex or err == error.BufferTooSmall);
+                try testing.expect(err == error.InvalidRange or err == error.BufferTooSmall);
             }
         }
     }
@@ -404,13 +404,13 @@ test "computeMultiPieceRanges rejects runs > maxInt(u32) bytes (misconfigured ca
     // which overflows u32; the function must reject without panicking
     // on the inner @intCast.
     var buf: [1]web_seed.MultiPieceRange = undefined;
-    const r = mgr.computeMultiPieceRanges(0, piece_count, piece_count, &buf);
+    const r = mgr.computeMultiPieceRanges(0, total_size, &buf);
     try testing.expectError(error.RunTooLarge, r);
 
     // Smaller runs (within u32) still succeed — verifies we didn't
     // break the happy path.
     const ok_count: u32 = 16; // 16 × 64 MB = 1 GiB — fits in u32
-    const ok_r = try mgr.computeMultiPieceRanges(0, ok_count, piece_count, &buf);
+    const ok_r = try mgr.computeMultiPieceRanges(0, ok_count * piece_length, &buf);
     try testing.expectEqual(@as(usize, 1), ok_r.len);
     try testing.expectEqual(@as(u32, ok_count * piece_length), ok_r[0].length);
 }

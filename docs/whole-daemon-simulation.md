@@ -94,6 +94,7 @@ or a real bug, that makes the check fail.
 | Add | The torrent is listed within 20 s | A valid torrent is refused, except while the files of the same torrent are deleted, at most 60 s | `torrent-lost`, `add-rejected` | see below |
 | Download | Complete at most 300 s after the last change without faults, 2400 s after faults stop. Every torrent has a seed and a tracker | Wrong bytes; a complete torrent without its files | `not-completed`, `wrong-content`, `file-missing` | B3, B4, B6, B9; write at a wrong offset; the bug with one-entry folders |
 | Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | two real bugs, one of them with 91 times the size |
+| Download limit, no faults and no changes | | Seeds send more than the limit allows since the torrent was added: a second at once, the rest over time, and four blocks | `limit-exceeded` | requests that do not count |
 | Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | the same bugs; request twice the block length |
 | Verify | | A peer is banned although no peer sends wrong data | `honest-peer-banned` | stale pieces, recheck during a download |
 | Pause | Quiet after 60 s, or 300 s while UDP requests are repeated. Without faults, no tracker has it in the swarm after 60 s | Any request or announce later | `paused-but-active`, `still-in-swarm` | pause that only changes the answer; pause without `stopped` |
