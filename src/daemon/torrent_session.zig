@@ -321,6 +321,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// start, and between a stop and the next start.
         resume_pieces: ?Bitfield = null,
         dht_registered: bool = false, // whether DHT requestPeers has been called
+        dht_wants_peers: bool = false, // as the DHT engine knows it
         thread: ?thread.Worker = null,
         /// Requests that this session has with a tracker executor. Their
         /// callbacks use the session, so all of them are cancelled before it
@@ -726,6 +727,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (sel.dht_engine) |engine| {
                 if (!self.dhtRegisterPeers(engine)) return;
                 self.dht_registered = true;
+                self.dht_wants_peers = false;
+                self.tellDhtOfPeers();
                 std.log.info("DHT: registered {x} for peer search", .{self.info_hash[0..4].*});
             }
         }
@@ -1459,14 +1462,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Announce that we have this torrent on `self.port` to the DHT.
         /// **Gates on `is_private` (BEP 27)**: no-op for private torrents.
-        /// Returns `true` only when an announce was actually issued (the
-        /// underlying `engine.announcePeer` may itself fail downstream — those
-        /// errors are swallowed to mirror the existing call-site behaviour;
-        /// adjust call sites if you want them surfaced).
+        /// Returns `true` only when it was asked for.
         pub fn dhtAnnouncePeer(self: *const Self, engine: *DhtEngine) bool {
             if (self.is_private) return false;
             const v2_truncated = self.dhtV2HashTruncated();
-            engine.announcePeer(self.info_hash, v2_truncated, self.port) catch {};
+            engine.announcePeer(self.info_hash, v2_truncated, self.port);
             return true;
         }
 
@@ -3246,10 +3246,26 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.saveDoubt();
         }
 
-        fn stopDhtSearch(self: *Self) void {
+        /// A download without peers has its turn on the DHT sooner.
+        pub fn tellDhtOfPeers(self: *Self) void {
             if (!self.dht_registered) return;
+            const sel = self.shared_event_loop orelse return;
+            const engine = sel.dht_engine orelse return;
+            const wants_peers = switch (self.state) {
+                .metadata_fetching => true,
+                .downloading => if (self.torrent_id_in_shared) |id| sel.establishedPeerCountForTorrent(id) == 0 else true,
+                else => false,
+            };
+            if (wants_peers == self.dht_wants_peers) return;
+            self.dht_wants_peers = wants_peers;
+            engine.setWantsPeers(self.info_hash, self.dhtV2HashTruncated(), wants_peers);
+        }
+
+        fn stopDhtSearch(self: *Self) void {
+            // Also if not `dht_registered`: a requery or an announce registers too.
             self.dht_registered = false;
-            const engine = self.shared_event_loop.?.dht_engine orelse return;
+            const sel = self.shared_event_loop orelse return;
+            const engine = sel.dht_engine orelse return;
             engine.cancelPeers(self.info_hash, self.dhtV2HashTruncated());
         }
 
