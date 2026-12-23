@@ -49,6 +49,8 @@ pub const Client = struct {
     host: []const u8,
     port: u16,
     sid: ?[]const u8 = null,
+    /// Null for the executor's default.
+    max_response_size: ?usize = null,
 
     pub fn login(self: *Client, username: []const u8, password: []const u8) !void {
         const reply = try self.send(.{
@@ -85,10 +87,9 @@ pub const Client = struct {
         // The backend creates and closes sockets on this worker.
         var io = try CtlIO.init(self.arena, .{ .file_pool_workers = 1 });
         defer io.deinit();
-        const executor = try HttpExecutor.create(self.arena, &io, .{
-            .max_concurrent = 1,
-            .max_per_host = 1,
-        });
+        var config = HttpExecutor.Config{ .max_concurrent = 1, .max_per_host = 1 };
+        if (self.max_response_size) |max| config.max_response_size = max;
+        const executor = try HttpExecutor.create(self.arena, &io, config);
         defer {
             executor.destroy();
             // Its last operation ends in here on kqueue, and then frees it.
@@ -210,5 +211,17 @@ test "login reports refused credentials" {
         const server = try TestServer.init("password=p", reply);
         try testing.expectError(error.AuthenticationFailed, server.loginResult(&client, "p"));
         try testing.expectEqual(null, client.sid);
+    }
+}
+
+test "a client can set its own limit for the size of a reply" {
+    for ([_]?usize{ null, 1000 }) |limit| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var client = Client{ .arena = arena.allocator(), .host = "127.0.0.1", .port = 0, .max_response_size = limit };
+        const reply = "HTTP/1.1 200 OK\r\nSet-Cookie: SID=abc\r\nContent-Length: 2000\r\n\r\n" ++ @as([2000]u8, @splat('x'));
+        const server = try TestServer.init("password=p", reply);
+        const result = server.loginResult(&client, "p");
+        if (limit == null) try result else try testing.expectError(error.ResponseTooLarge, result);
     }
 }
