@@ -580,6 +580,12 @@
         .new = "return if (session.state == .seeding and session.isFinished()) &self.uploads",
     },
     .{
+        .name = "moving-torrent-holds-no-slot",
+        .file = "src/daemon/queue_manager.zig",
+        .old = "if (!session.resume_after_move) return null,",
+        .new = "return null,",
+    },
+    .{
         .name = "restored-torrent-queued-twice",
         .file = "src/daemon/queue_manager.zig",
         .old = "        if (self.getPosition(info_hash_hex)) |position| return position;\n",
