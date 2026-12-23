@@ -7,6 +7,7 @@ const posix = @import("posix_compat");
 const varuna = @import("varuna");
 
 const ext = varuna.net.extensions;
+const mse = varuna.crypto.mse;
 const ut_metadata = varuna.net.ut_metadata;
 const testing = std.testing;
 
@@ -28,7 +29,7 @@ pub const Listener = struct {
 
 /// Connections that a test server has accepted, with what it has read.
 pub const Connections = struct {
-    const Conn = struct { fd: posix.fd_t = -1, buf: [4096]u8 = undefined, len: usize = 0, greeted: bool = false };
+    const Conn = struct { fd: posix.fd_t = -1, buf: [4096]u8 = undefined, len: usize = 0, greeted: bool = false, responder: ?mse.MseResponderHandshake = null, wanted: []u8 = &.{}, crypto: ?mse.PeerCrypto = null };
 
     listener: Listener,
     all: [16]Conn = @splat(.{}),
@@ -52,7 +53,12 @@ pub const Connections = struct {
                 self.accepted += 1;
             }
             const n = posix.recv(conn.fd, conn.buf[conn.len..], 0) catch continue;
-            if (n == 0) self.close(conn) else conn.len += n;
+            if (n == 0) {
+                self.close(conn);
+                continue;
+            }
+            if (conn.crypto) |*crypto| crypto.decryptBuf(conn.buf[conn.len..][0..n]);
+            conn.len += n;
         }
     }
 
@@ -122,6 +128,11 @@ pub const Peer = struct {
     /// How far the peer goes before it says nothing more.
     stops_at: Stage = .never,
     pieces_sent: u32 = 0,
+    /// Refuses a plaintext handshake. Without it, the peer knows no other.
+    needs_encryption: bool = false,
+    /// Those that it knows.
+    hashes: [1][20]u8 = .{@splat(0)},
+    random: varuna.runtime.Random = .simRandom(1),
 
     const Stage = enum { handshake, extension_handshake, piece, never };
     const their_id = 7;
@@ -134,8 +145,10 @@ pub const Peer = struct {
     }
 
     fn answer(self: *Peer, conn: *Connections.Conn) !void {
+        if (self.needs_encryption and conn.crypto == null and !try self.negotiate(conn)) return;
         if (!conn.greeted) {
             if (conn.len < 68 or self.stops_at == .handshake) return;
+            if (!isHandshake(conn)) return error.NotAHandshake;
             conn.greeted = true;
             var hello: [68]u8 = conn.buf[0..68].*;
             hello[20 + ext.reserved_byte] = ext.reserved_mask;
@@ -154,6 +167,40 @@ pub const Peer = struct {
             if (len > 2 and conn.buf[4] == ext.msg_id and conn.buf[5] == their_id) try self.sendPiece(conn, conn.buf[6 .. 4 + len]);
             take(conn, 4 + len);
         }
+    }
+
+    fn isHandshake(conn: *const Connections.Conn) bool {
+        return std.mem.startsWith(u8, conn.buf[0..conn.len], "\x13BitTorrent protocol");
+    }
+
+    /// Go on with the MSE handshake. Returns whether it is complete.
+    fn negotiate(self: *Peer, conn: *Connections.Conn) !bool {
+        if (conn.responder == null) {
+            if (conn.len < 20) return false;
+            if (isHandshake(conn)) return error.NotEncrypted;
+            conn.responder = .init(&self.random, &self.hashes, .forced);
+            conn.wanted = conn.responder.?.start().recv;
+        }
+        const responder = &conn.responder.?;
+        while (conn.len > 0) {
+            const n = @min(conn.len, conn.wanted.len);
+            @memcpy(conn.wanted[0..n], conn.buf[0..n]);
+            take(conn, n);
+            next: switch (responder.feedRecv(n)) {
+                .recv => |buf| conn.wanted = buf,
+                .send => |bytes| {
+                    try send(conn, bytes);
+                    continue :next responder.feedSend();
+                },
+                .complete => {
+                    conn.crypto = responder.result();
+                    conn.crypto.?.decryptBuf(conn.buf[0..conn.len]);
+                    return true;
+                },
+                .failed => return error.MseFailed,
+            }
+        }
+        return false;
     }
 
     fn sendPiece(self: *Peer, conn: *Connections.Conn, message: []const u8) !void {
@@ -179,7 +226,11 @@ pub const Peer = struct {
     }
 
     fn send(conn: *Connections.Conn, bytes: []const u8) !void {
-        if (bytes.len > 0 and try posix.send(conn.fd, bytes, posix.MSG.NOSIGNAL) != bytes.len) return error.SendTooShort;
+        if (bytes.len == 0) return;
+        var buf: [ut_metadata.metadata_piece_size]u8 = undefined;
+        @memcpy(buf[0..bytes.len], bytes);
+        if (conn.crypto) |*crypto| crypto.encryptBuf(buf[0..bytes.len]);
+        if (try posix.send(conn.fd, buf[0..bytes.len], posix.MSG.NOSIGNAL) != bytes.len) return error.SendTooShort;
     }
 
     fn take(conn: *Connections.Conn, n: usize) void {

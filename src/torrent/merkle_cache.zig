@@ -206,7 +206,7 @@ pub const MerkleCache = struct {
         }
 
         // Build the tree
-        var tree = try merkle.MerkleTree.fromPieceHashes(self.allocator, piece_hashes);
+        var tree = try merkle.MerkleTree.fromPieceHashesPadded(self.allocator, piece_hashes, merkle.emptyPieceHash(self.layout.piece_length));
         errdefer tree.deinit();
 
         // Validate root against expected pieces_root. Don't `tree.deinit()`
