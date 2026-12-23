@@ -12,6 +12,7 @@ const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
 const disk_failure = @import("../io/disk_failure.zig");
 const disk_io = @import("../io/disk_io.zig");
+const have = @import("../io/have.zig");
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 const file_priority = @import("../torrent/file_priority.zig");
 const FilePriority = file_priority.FilePriority;
@@ -1237,6 +1238,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // PieceTracker's own mutex internally so EL-side reads serialise
             // safely against this swap.
             const pt = &(self.piece_tracker orelse return);
+            if (self.shared_event_loop) |sel| have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &recheck.complete_pieces);
             pt.applyRecheckResult(&recheck.complete_pieces, recheck_bytes_complete);
 
             // Free the AsyncRecheck struct (returns slot to the EL).
