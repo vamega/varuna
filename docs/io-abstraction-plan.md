@@ -43,6 +43,19 @@ dependency risk across Zig version upgrades.
   `SimIO` (same seed, identical event trace) and on `RealIO`. Memory and throughput
   at realistic peer counts have not been measured.
 
+**Correction 2026-12-23:** two reasons above no longer hold. The conclusion does.
+
+- "None provides simulation": Marionette (`sb2bg/marionette`) now simulates code
+  written against `std.Io`. It does not track memory lent to running operations,
+  which SimIO does.
+- "256 KB–8 MB of stack per fiber" is address space, not memory. 5,000 idle ZIO
+  tasks used about 9 KB each. The use grows with the deepest stack a task ever had.
+
+What still holds: missing operations (fallocate, fdatasync, socket options,
+multishot accept), the cost of rewriting the callback code, and the checks we would
+lose. Options, measurements and what would change the decision:
+[std-io-options.md](std-io-options.md).
+
 We take design inspiration from:
 - **libxev**: caller-owned completion structs, intrusive queue linkage, `CallbackAction`
 - **ZIO / std.Io**: IO context passed like an allocator through the call stack
