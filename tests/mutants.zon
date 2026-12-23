@@ -339,4 +339,46 @@
         .old = "(7 * @as(u64, self.srtt) + rtt_us)",
         .new = "(7 * self.srtt + rtt_us)",
     },
+    .{
+        .name = "seed-announces-completed",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "            if (self.state == .seeding or self.state == .downloading) {\n                self.scheduleStartedAnnounce()",
+        .new = "            if (self.state == .seeding or self.state == .downloading) {\n                self.scheduleWantedCompletionAnnounce()",
+    },
+    .{
+        .name = "delete-files-before-saved",
+        .file = "src/daemon/session_manager.zig",
+        .old = ".waiting => return, // `tickDeleteJobs` tries again.",
+        .new = ".waiting => {},",
+    },
+    .{
+        .name = "move-files-before-saved",
+        .file = "src/daemon/session_manager.zig",
+        .old = "                .waiting => return,\n                .saved => {},\n                // A cancelled",
+        .new = "                .waiting => {},\n                .saved => {},\n                // A cancelled",
+    },
+    .{
+        .name = "missing-disk-ignored",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.files_created and !some_exist)",
+        .new = "if (self.files_created and !some_exist and session.manifest.files.len == 0)",
+    },
+    .{
+        .name = "missing-file-ignored",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "                if (self.files_created) {\n                    failure.*",
+        .new = "                if (self.files_created and finished == 0) {\n                    failure.*",
+    },
+    .{
+        .name = "saved-doubt-ignored",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "if (saved.unverified_pieces.len > 0) {",
+        .new = "if (saved.unverified_pieces.len > 0 and saved.name.len == 0) {",
+    },
+    .{
+        .name = "move-commits-without-files",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (countMissingFiles(session, job) > 0) return error.FilesMissing;",
+        .new = "_ = countMissingFiles(session, job);",
+    },
 }

@@ -388,6 +388,26 @@ test "a missing disk stops the torrent, and the next start finds everything" {
     try testing.expectEqual(0, (try daemon.sm.getStats(&content.hex)).progress);
 }
 
+test "a missing disk stops a download that has no finished piece yet" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "new");
+    try world.apply(&.{.{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = content.metainfo },
+        .name = "new",
+        .save_path = world.path("disk"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }});
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(.@"error", (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expect(!world.exists("disk"));
+}
+
 test "pieces in doubt are read again, and only those" {
     var world = try World.init();
     defer world.deinit();
