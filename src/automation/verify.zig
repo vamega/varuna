@@ -65,6 +65,7 @@ const left_out = [_]LeftOut{
         "test-rpc-arena",
         "test-rpc-arena-buggify",
         "test-rpc-parser",
+        "test-rpc-server-sim",
         "test-rpc-server-stress",
         "test-safety",
         "test-seed-serve-after-free",

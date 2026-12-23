@@ -32,7 +32,6 @@ const scenarios = [_]Scenario{
     .{
         .name = "chain",
         .run = runChain,
-        .known_bug = .{ .err = error.Timeout, .reason = "varuna never sends HAVE for a piece it completes, so connected peers do not learn of it" },
     },
     .{ .name = "poison", .run = runPoison },
     .{
