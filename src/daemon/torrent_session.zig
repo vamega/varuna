@@ -323,6 +323,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// The event that no tracker has confirmed yet. The next announce
         /// repeats it.
         unconfirmed_event: ?tracker.announce.Request.Event = null,
+        /// The torrent became complete and no tracker has confirmed that. Another
+        /// announce can be in flight at that moment, or come first after a pause.
+        completion_unconfirmed: bool = false,
         /// Whether a tracker answered the current announce round.
         announce_answered: bool = false,
         /// Announce rounds since a tracker answered.
@@ -2222,14 +2225,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
         }
 
-        pub fn scheduleCompletedAnnounce(self: *Self) !void {
-            const request = self.makeAnnounceRequest(.completed) orelse return;
-            if (self.hasTrackerRequest(.announce)) return;
-            try self.scheduleAnnounceJobs(request);
-        }
-
         fn scheduleWantedCompletionAnnounce(self: *Self) !void {
-            const request = self.makeAnnounceRequest(self.trackerEventForWantedCompletion() orelse self.unconfirmed_event) orelse return;
+            const event = self.trackerEventForWantedCompletion();
+            if (event == .completed) self.completion_unconfirmed = true;
+            const request = self.makeAnnounceRequest(event orelse self.unconfirmed_event) orelse return;
             if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
@@ -2241,7 +2240,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn scheduleReannounce(self: *Self) !void {
-            const request = self.makeAnnounceRequest(self.unconfirmed_event) orelse return;
+            const event = if (self.unconfirmed_event == null and self.completion_unconfirmed) .completed else self.unconfirmed_event;
+            const request = self.makeAnnounceRequest(event) orelse return;
             if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
@@ -2357,6 +2357,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const el = self.shared_event_loop orelse return;
             self.announce_answered = true;
             self.failed_announces = 0;
+            if (self.unconfirmed_event == .completed) self.completion_unconfirmed = false;
             self.unconfirmed_event = null;
             self.recordAnnounceSchedule(Clock.realClock().now(), if (interval > 0) interval else self.announce_interval.load(.acquire));
             if (peers.len == 0) return;
@@ -2430,7 +2431,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.disable_trackers and !self.is_private) return;
 
             const now = Clock.realClock().now();
-            if (!self.periodicAnnounceDue(now)) return;
+            const completion_waited = self.completion_unconfirmed and self.unconfirmed_event == null and self.announce_answered;
+            if (!completion_waited and !self.periodicAnnounceDue(now)) return;
 
             self.scheduleReannounce() catch {};
         }
