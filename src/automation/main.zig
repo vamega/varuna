@@ -1924,7 +1924,10 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
 
-    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64 }{
+    // `at_root`: the URL is only the directory that holds the payload.
+    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64, at_root: bool = false, multi_file: bool = false }{
+        .{ .name = "one file.bin", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true },
+        .{ .name = "many files", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true, .multi_file = true },
         .{ .name = "scenario1.bin", .bytes = 1 * 1024 * 1024, .max_request = 8 * 1024 * 1024 },
         .{ .name = "scenario2.bin", .bytes = 4 * 1024 * 1024, .max_request = 1 * 1024 * 1024 },
         .{ .name = "scenario3.bin", .bytes = 8 * 1024 * 1024, .max_request = 512 * 1024 },
@@ -1934,9 +1937,13 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
     for (scenarios) |scenario| {
         try clearDir(download_root);
         const payload = try shell.path(&.{ seed_files, scenario.name });
-        try createPatternFile(payload, scenario.bytes);
+        if (scenario.multi_file) {
+            try shell.makePath(try shell.path(&.{ payload, "sub dir" }));
+            try createPatternFile(try shell.path(&.{ payload, "a b.bin" }), scenario.bytes);
+            try createPatternFile(try shell.path(&.{ payload, "sub dir", "c&d.bin" }), scenario.bytes + 7);
+        } else try createPatternFile(payload, scenario.bytes);
         const torrent = try shell.path(&.{ work_dir, try shell.fmt("{s}.torrent", .{fs.path.stem(scenario.name)}) });
-        const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}", .{ web_seed_port, scenario.name });
+        const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}", .{ web_seed_port, if (scenario.at_root) "" else scenario.name });
         try createTorrent(shell, payload, torrent, tracker_url, web_seed_url, 262144);
         const info_hash = try torrentInfoHash(shell, torrent);
         const tracker_dir = try shell.path(&.{ work_dir, try shell.fmt("tracker-{s}", .{fs.path.stem(scenario.name)}) });
@@ -1948,7 +1955,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         shell.exec(&.{ "curl", "-s", try shell.fmt("http://127.0.0.1:{d}/_reset", .{web_seed_port}) }, .{}) catch {};
         try apiPostTorrent(shell, api_port, sid, torrent, try urlEncode(shell, download_root));
         try waitForFirstTorrentComplete(shell, api_port, sid, 120);
-        try shell.exec(&.{ "cmp", payload, try shell.path(&.{ download_root, scenario.name }) }, .{});
+        try shell.exec(&.{ "diff", "-r", payload, try shell.path(&.{ download_root, scenario.name }) }, .{});
         tracker.stop();
         try deleteAllTorrents(shell, api_port, sid);
     }

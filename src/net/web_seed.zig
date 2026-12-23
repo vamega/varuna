@@ -180,21 +180,19 @@ pub const WebSeedManager = struct {
         const w = &url.writer;
         try url_mod.writeWithoutSpaces(w, base_url);
 
-        // Single-file: the URL is the complete file URL
-        if (!self.is_multi_file) return url.toOwnedSlice();
-
-        // Multi-file: append torrent_name/file_path to the base URL
-        if (file_index >= self.files.len) return error.InvalidFileIndex;
-        const file = self.files[file_index];
-
-        // Ensure base URL ends with '/'
-        if (base_url.len > 0 and base_url[base_url.len - 1] != '/') {
-            try w.writeByte('/');
+        // BEP 19: the URL of a multi-file torrent is the directory that holds
+        // `name/`. That of a single file names the file, unless it ends in `/`.
+        const is_directory = std.mem.endsWith(u8, base_url, "/");
+        if (!self.is_multi_file) {
+            if (is_directory) try http_text.percentEncode(w, self.torrent_name);
+            return url.toOwnedSlice();
         }
 
-        // Append file path components
-        for (file.path, 0..) |component, i| {
-            if (i > 0) try w.writeByte('/');
+        if (file_index >= self.files.len) return error.InvalidFileIndex;
+        if (!is_directory) try w.writeByte('/');
+        try http_text.percentEncode(w, self.torrent_name);
+        for (self.files[file_index].path) |component| {
+            try w.writeByte('/');
             try http_text.percentEncode(w, component);
         }
 
@@ -607,6 +605,20 @@ test "build file url for single-file torrent" {
     try std.testing.expectEqualStrings("http://example.com/file.bin", url);
 }
 
+test "build file url for a single file in a directory, with spaces" {
+    const urls = [_][]const u8{ "http://example.com/a b/", "http://example.com/a b/c d.bin" };
+    const path0 = [_][]const u8{"my file.bin"};
+    const files = [_]metainfo_mod.Metainfo.File{.{ .length = 1024, .path = &path0 }};
+    var mgr = try WebSeedManager.init(std.testing.allocator, &urls, "my file.bin", false, &files, 256, 1024);
+    defer mgr.deinit();
+
+    for ([_][]const u8{ "http://example.com/a%20b/my%20file.bin", "http://example.com/a%20b/c%20d.bin" }, 0..) |expected, i| {
+        const url = try mgr.buildFileUrl(std.testing.allocator, i, 0);
+        defer std.testing.allocator.free(url);
+        try std.testing.expectEqualStrings(expected, url);
+    }
+}
+
 test "build file url for multi-file torrent" {
     const urls = [_][]const u8{"http://example.com/torrent/"};
     const path0 = [_][]const u8{"alpha.bin"};
@@ -630,12 +642,12 @@ test "build file url for multi-file torrent" {
     // First file: simple path
     const url0 = try mgr.buildFileUrl(std.testing.allocator, 0, 0);
     defer std.testing.allocator.free(url0);
-    try std.testing.expectEqualStrings("http://example.com/torrent/alpha.bin", url0);
+    try std.testing.expectEqualStrings("http://example.com/torrent/mydir/alpha.bin", url0);
 
     // Second file: path with spaces gets percent-encoded
     const url1 = try mgr.buildFileUrl(std.testing.allocator, 0, 1);
     defer std.testing.allocator.free(url1);
-    try std.testing.expectEqualStrings("http://example.com/torrent/sub%20dir/beta%20file.bin", url1);
+    try std.testing.expectEqualStrings("http://example.com/torrent/mydir/sub%20dir/beta%20file.bin", url1);
 }
 
 test "build file url appends slash to base" {
@@ -658,7 +670,7 @@ test "build file url appends slash to base" {
 
     const url = try mgr.buildFileUrl(std.testing.allocator, 0, 0);
     defer std.testing.allocator.free(url);
-    try std.testing.expectEqualStrings("http://example.com/torrent/file.bin", url);
+    try std.testing.expectEqualStrings("http://example.com/torrent/mydir/file.bin", url);
 }
 
 test "compute piece ranges rejects out-of-bounds piece" {
