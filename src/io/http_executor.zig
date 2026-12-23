@@ -453,8 +453,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             self.host_active.deinit(self.allocator);
 
             // Ring is shared, not owned
-            if (self.dns_event_fd >= 0) posix.close(self.dns_event_fd);
+            // Joins the DNS workers, which write to the eventfd when done.
             self.dns_resolver.deinit(self.allocator);
+            if (self.dns_event_fd >= 0) posix.close(self.dns_event_fd);
             self.reapRetiredDnsJobs();
             if (comptime use_custom_dns) self.retired_dns_jobs.deinit(self.allocator);
             self.pending_jobs.deinit(self.allocator);
