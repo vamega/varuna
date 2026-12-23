@@ -48,6 +48,14 @@ pub fn dictGet(dict: []const Value.Entry, key: []const u8) ?Value {
     return null;
 }
 
+/// The text between `i` and `e`. `std.fmt.parseInt` alone also takes `+1` and
+/// `1_000`, which no other BitTorrent program accepts.
+pub fn parseDecimal(text: []const u8) error{ InvalidInteger, InvalidCharacter, Overflow }!i64 {
+    const digits = if (std.mem.startsWith(u8, text, "-")) text[1..] else text;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return error.InvalidInteger;
+    return std.fmt.parseInt(i64, text, 10);
+}
+
 const max_nesting_depth: u32 = 64;
 const max_container_elements: u32 = 500_000;
 
@@ -92,7 +100,7 @@ const Parser = struct {
         }
 
         self.index += 1;
-        return std.fmt.parseInt(i64, digits, 10);
+        return parseDecimal(digits);
     }
 
     fn parseBytes(self: *Parser) ParseError![]const u8 {
@@ -339,12 +347,14 @@ test "parse very long byte string" {
     try std.testing.expectEqual(@as(usize, length), value.bytes.len);
 }
 
-test "reject negative zero integer" {
-    // "i-0e" is invalid per bencode spec, but our parser may accept it.
-    // Either way it must not panic.
-    if (parse(std.testing.allocator, "i-0e")) |value| {
-        freeValue(std.testing.allocator, value);
-    } else |_| {}
+test "an integer has only digits and a minus sign" {
+    for ([_][]const u8{ "i+1e", "i1_0e", "i--1e", "i-+1e", "i 1e" }) |input| {
+        try std.testing.expectError(error.InvalidInteger, parse(std.testing.allocator, input));
+    }
+    // As in libtorrent.
+    for ([_][]const u8{ "i-0e", "i00e" }) |input| {
+        try std.testing.expectEqual(Value{ .integer = 0 }, try parse(std.testing.allocator, input));
+    }
 }
 
 test "parse negative integer" {

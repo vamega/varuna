@@ -89,20 +89,10 @@ fn parseDat(ban_list: *BanList, data: []const u8) ParseResult {
         if (parseDatLine(trimmed)) |entry| {
             if (entry.access_level > 127) continue; // not blocked
 
-            switch (entry.range) {
-                .v4 => |r| {
-                    ban_list.banRangeV4(r.start, r.end, .ipfilter) catch {
-                        errors += 1;
-                        continue;
-                    };
-                },
-                .v6 => |r| {
-                    ban_list.banRangeV6(r.start, r.end, .ipfilter) catch {
-                        errors += 1;
-                        continue;
-                    };
-                },
-            }
+            ban_list.banRange(entry.range, .ipfilter) catch {
+                errors += 1;
+                continue;
+            };
             imported += 1;
         } else {
             errors += 1;
@@ -192,20 +182,10 @@ fn parseP2p(ban_list: *BanList, data: []const u8) ParseResult {
         if (std.mem.startsWith(u8, trimmed, "//")) continue;
 
         if (parseP2pLine(trimmed)) |range| {
-            switch (range) {
-                .v4 => |r| {
-                    ban_list.banRangeV4(r.start, r.end, .ipfilter) catch {
-                        errors += 1;
-                        continue;
-                    };
-                },
-                .v6 => |r| {
-                    ban_list.banRangeV6(r.start, r.end, .ipfilter) catch {
-                        errors += 1;
-                        continue;
-                    };
-                },
-            }
+            ban_list.banRange(range, .ipfilter) catch {
+                errors += 1;
+                continue;
+            };
             imported += 1;
         } else {
             errors += 1;
@@ -217,10 +197,14 @@ fn parseP2p(ban_list: *BanList, data: []const u8) ParseResult {
 
 fn parseP2pLine(line: []const u8) ?BanList.CidrRange {
     // Format: description:startIP-endIP
-    // Find the last colon (description may contain colons for IPv6)
-    const colon_pos = std.mem.lastIndexOfScalar(u8, line, ':') orelse return null;
-    const range_str = std.mem.trim(u8, line[colon_pos + 1 ..], " \t");
-    return BanList.parseRange(range_str);
+    // The description may contain colons, and an IPv6 address does.
+    const longest_range = 100;
+    var start = line.len -| longest_range;
+    while (std.mem.indexOfScalarPos(u8, line, start, ':')) |colon| {
+        start = colon + 1;
+        if (BanList.parseRange(std.mem.trim(u8, line[start..], " \t"))) |range| return range;
+    }
+    return null;
 }
 
 /// Parse CIDR format (one CIDR per line).
@@ -401,4 +385,11 @@ test "clearSource before reimport" {
     // New range should be present
     const addr2 = net.Address.parseIp4("192.168.1.1", 0) catch unreachable;
     try std.testing.expect(bl.isBanned(addr2));
+}
+
+test "a P2P line can have IPv6 addresses" {
+    const range = parseP2pLine("a: name:2000::1-2000::5").?;
+    try std.testing.expectEqual(@as(u128, 0x2000 << 112 | 1), range.v6.start);
+    try std.testing.expectEqual(@as(u128, 0x2000 << 112 | 5), range.v6.end);
+    try std.testing.expect(parseP2pLine("a:1.2.3.4-1.2.3.9").? == .v4);
 }
