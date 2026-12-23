@@ -555,8 +555,10 @@ pub const Run = struct {
         e.added_before = true;
         e.number += 1;
         e.retrying = false;
-        e.up_limit = 0;
-        e.tag = null;
+        // Some users give the settings with the torrent.
+        const with_settings = (self.world.seed + ti + e.number) % 3 == 0;
+        e.up_limit = if (with_settings) 1_000_000 + e.number else 0;
+        e.tag = if (with_settings) e.number else null;
         e.seen = false;
         e.restored = false;
         e.progress = 0;
@@ -566,7 +568,9 @@ pub const Run = struct {
         if (magnet) {
             self.world.count(.magnets_added);
             var body: std.ArrayList(u8) = .empty;
-            body.print(gpa, "savepath={s}&urls=", .{path}) catch @panic("OOM");
+            body.print(gpa, "savepath={s}", .{path}) catch @panic("OOM");
+            if (e.tag) |tag| body.print(gpa, "&upLimit={d}&tags=t{d}", .{ e.up_limit, tag }) catch @panic("OOM");
+            body.appendSlice(gpa, "&urls=") catch @panic("OOM");
             content.percent(&body, t.magnet);
             self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = again, .done = addAnswered });
             return;
@@ -575,6 +579,10 @@ pub const Run = struct {
         const line = "--simulatedboundary";
         var body: std.ArrayList(u8) = .empty;
         body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"savepath\"\r\n\r\n{s}\r\n", .{path}) catch @panic("OOM");
+        if (e.tag) |tag| {
+            body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"upLimit\"\r\n\r\n{d}\r\n", .{e.up_limit}) catch @panic("OOM");
+            body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nt{d}\r\n", .{tag}) catch @panic("OOM");
+        }
         body.appendSlice(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n") catch @panic("OOM");
         body.appendSlice(gpa, t.bytes) catch @panic("OOM");
         body.appendSlice(gpa, "\r\n" ++ line ++ "--\r\n") catch @panic("OOM");
