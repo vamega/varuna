@@ -136,6 +136,7 @@ fn runCreate(
     var input_path: ?[]const u8 = null;
     var threads: u32 = 0;
     var hybrid = false;
+    var pad_files = false;
 
     var i: usize = 0;
     while (i < sub_args.len) : (i += 1) {
@@ -178,6 +179,8 @@ fn runCreate(
             if (threads == 0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--hybrid")) {
             hybrid = true;
+        } else if (std.mem.eql(u8, arg, "--pad-files")) {
+            pad_files = true;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             input_path = arg;
         } else {
@@ -198,6 +201,7 @@ fn runCreate(
         .web_seed = web_seed,
         .threads = threads,
         .hybrid = hybrid,
+        .pad_files = pad_files,
     };
 
     const is_dir = blk: {
@@ -328,6 +332,8 @@ fn writeUsage(writer: *std.Io.Writer) !void {
             "    -c, --comment <text>      Comment field\n" ++
             "    -s, --source <text>       Source field (private tracker identification)\n" ++
             "    --hybrid                  Create a hybrid v1+v2 torrent (BEP 52)\n" ++
+            "    --pad-files               Start each file at a piece, with padding files (BEP 47).\n" ++
+            "                              --hybrid does this too\n" ++
             "\n" ++
             "  varuna-tools inspect <torrent-file>\n" ++
             "  varuna-tools verify <torrent-file> <target-root>\n" ++

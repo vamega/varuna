@@ -696,8 +696,8 @@
     .{
         .name = "given-up-move-repeated",
         .file = "src/daemon/torrent_session.zig",
-        .old = "            if (!self.move_saved) return;\n",
-        .new = "            if (self.move_saved) return;\n",
+        .old = "            if (self.move_target.len == 0) return;\n",
+        .new = "            if (self.move_target.len != 0) return;\n",
     },
     .{
         .name = "deletion-takes-shared-files",
@@ -1236,8 +1236,8 @@
     .{
         .name = "announce-peers-of-wrong-swarm",
         .file = "src/daemon/torrent_session.zig",
-        .old = "el.enqueueAnnounceResult(tid, swarm_hash, addrs)",
-        .new = "el.enqueueAnnounceResult(tid, if (swarm_hash.len > 0) self.info_hash else swarm_hash, addrs)",
+        .old = "el.enqueueAnnounceResult(tid, request.swarm_hash, addrs)",
+        .new = "el.enqueueAnnounceResult(tid, self.info_hash, addrs)",
     },
     .{
         .name = "announce-only-one-swarm",
@@ -1356,8 +1356,62 @@
     .{
         .name = "web-seed-ignores-limit",
         .file = "src/io/web_seed_handler.zig",
-        .old = "            el.spend(torrent_id, .download, total_bytes);\n",
+        .old = "                el.spend(torrent_id, .download, range.length);\n",
         .new = "",
+    },
+    .{
+        .name = "failed-web-seed-keeps-limit",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "                el.giveBack(slot.torrent_id, .download, asked -| result.target_bytes_written);\n",
+        .new = "                _ = asked;\n",
+    },
+    .{
+        .name = "resume-forgets-a-move",
+        .file = "src/daemon/session_manager.zig",
+        .old = "return session.move_target.len > 0 and",
+        .new = "return session.move_target.len > 100_000 and",
+    },
+    .{
+        .name = "failed-move-forgets-moved-files",
+        .file = "src/daemon/session_manager.zig",
+        .old = "            if (job.split.load(.acquire)) {\n",
+        .new = "            if (job.split.load(.acquire) and job.files.len == 0) {\n",
+    },
+    .{
+        .name = "undone-move-overwrites-files",
+        .file = "src/storage/move_job.zig",
+        .old = "self.event_stage = if (self.back) .stat_kept_file else .rename_file;",
+        .new = "self.event_stage = .rename_file;",
+    },
+    .{
+        .name = "source-goes-before-copy-is-safe",
+        .file = "src/storage/move_job.zig",
+        .old = "                self.unfinished_copy = .at_dst_path;\n                self.startDirectorySync();",
+        .new = "                self.unfinished_copy = .at_dst_path;\n                self.event_stage = .unlink_src_file;",
+    },
+    .{
+        .name = "failed-unlink-deletes-the-copy",
+        .file = "src/storage/move_job.zig",
+        .old = "        self.unfinished_copy = .none;\n        self.split.store(true, .release);\n",
+        .new = "        self.split.store(true, .release);\n",
+    },
+    .{
+        .name = "rename-in-doubt-forgotten",
+        .file = "src/storage/move_job.zig",
+        .old = "if (err == error.InputOutput) self.split.store(true, .release);",
+        .new = "",
+    },
+    .{
+        .name = "repeated-copy-needs-every-source",
+        .file = "src/storage/move_job.zig",
+        .old = "                        // `renameat` looks at the file systems before the file.\n                        error.FileNotFound => {",
+        .new = "                        error.FileTooBig => {",
+    },
+    .{
+        .name = "directory-mode-stops-move",
+        .file = "src/storage/move_job.zig",
+        .old = ".close_dir_metadata => self.skipDirMetadata(err),",
+        .new = ".close_dir_metadata => if (self.id == 0) self.skipDirMetadata(err) else self.failEventLoop(io, err),",
     },
     .{
         .name = "any-spelling-of-all",
@@ -1380,8 +1434,74 @@
     .{
         .name = "goodbye-without-announce",
         .file = "src/daemon/torrent_session.zig",
-        .old = "_ = self.memberships.swapRemove(std.mem.findScalar(u64, self.memberships.items, key).?);",
-        .new = "_ = key;",
+        .old = "_ = self.memberships.swapRemove(std.mem.findScalar(u64, self.memberships.items, request.membership).?);",
+        .new = "",
+    },
+    .{
+        .name = "edit-without-goodbye",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "defer self.leaveTracker(orig_url);",
+        .new = "",
+    },
+    .{
+        .name = "removed-added-tracker-without-goodbye",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.leaveTracker(url);\n                    continue;",
+        .new = "continue;",
+    },
+    .{
+        .name = "removed-metainfo-tracker-without-goodbye",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "                }\n                self.leaveTracker(url);",
+        .new = "                }",
+    },
+    .{
+        .name = "new-tracker-disturbs-the-others",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (is_member and to == .new_trackers) continue;",
+        .new = "",
+    },
+    .{
+        .name = "one-tracker-takes-all-announces",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (membership) |key| if (request.membership != key) continue;",
+        .new = "_ = membership;",
+    },
+    .{
+        .name = "new-tracker-moves-the-round",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "            if (request.in_round) {",
+        .new = "            if (request.in_round or request.kind == .announce) {",
+    },
+    .{
+        .name = "removed-tracker-leaves-its-round-open",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (round_was_running) self.announceFailed();",
+        .new = "_ = round_was_running;",
+    },
+    .{
+        .name = "padding-is-not-hashed",
+        .file = "src/torrent/create.zig",
+        .old = "if (entry.padding > 0) {\n            @memset",
+        .new = "if (entry.padding > piece_length) {\n            @memset",
+    },
+    .{
+        .name = "no-padding-at-the-end",
+        .file = "src/torrent/create.zig",
+        .old = "            padded_size += entry.padding;\n",
+        .new = "            if (entry == &files.items[files.items.len - 1]) entry.padding = 0;\n            padded_size += entry.padding;\n",
+    },
+    .{
+        .name = "files-sorted-by-whole-path",
+        .file = "src/torrent/create.zig",
+        .old = "std.mem.splitScalar(u8, b.relative_path, fs.path.sep);\n",
+        .new = "std.mem.splitScalar(u8, b.relative_path, fs.path.sep);\n        if (a.size < std.math.maxInt(u64)) return std.mem.order(u8, a.relative_path, b.relative_path) == .lt;\n",
+    },
+    .{
+        .name = "same-file-twice-in-the-layers",
+        .file = "src/torrent/create.zig",
+        .old = "if (i > 0 and std.mem.eql(u8, &entry.pieces_root,",
+        .new = "if (i > entries.len and std.mem.eql(u8, &entry.pieces_root,",
     },
     .{
         .name = "goodbye-leaves-the-announce-behind",

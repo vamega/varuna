@@ -25,7 +25,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - The `eta` of a seed does not predict its share limit.
 - There is no limit on inactive seeding.
 - `setLocation` to a directory that cannot be created gives 200, and the daemon logs the error.
-- If a move ends halfway, the torrent gets the state `error`, and `error_msg` says how many files moved. Only varuna has this field, so the check ignores it.
+- If a move ends halfway, the torrent gets the state `error`, and `error_msg` says how many files moved. `start` moves the rest, `setLocation` to the old folder undoes the move, and any other folder gives 409. Only varuna has this field, so the check ignores it.
 
 ### Not in the check
 
@@ -167,7 +167,7 @@ to commit.
 |---|---|
 | `POST /api/v2/varuna/torrents/move` | Start a move. Body: `hashes=<info-hash>&location=<absolute-path>`. Returns `202 Accepted` with `{"id": <u64>}`. |
 | `GET /api/v2/varuna/torrents/move/<id>` | Snapshot progress. Returns `{"id":...,"state":"created\|running\|succeeded\|failed\|canceled","bytes_copied":...,"total_bytes":...,"files_done":...,"total_files":...,"used_rename":bool,"error":"..."}`. |
-| `POST /api/v2/varuna/torrents/move/<id>/cancel` | Request cancellation. Idempotent. Worker observes between files. |
+| `POST /api/v2/varuna/torrents/move/<id>/cancel` | Request cancellation. Idempotent. Worker observes between files. If some files have moved, starting the torrent moves the rest. |
 | `POST /api/v2/varuna/torrents/move/<id>/commit` | Apply the destination path to the torrent's `save_path` and unpause. Required after `succeeded` so that the daemon doesn't write to the new location while the move is still in flight. |
 | `DELETE /api/v2/varuna/torrents/move/<id>` | Forget a terminal job's bookkeeping. |
 

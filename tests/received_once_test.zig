@@ -243,6 +243,10 @@ const WebServer = struct {
     stalls: bool = false,
     /// Send wrong bytes.
     corrupts: bool = false,
+    /// Close the connection in the middle of an answer. Ends that by itself.
+    cuts: bool = false,
+    refuses: bool = false,
+    failures: u32 = 0,
     fd: posix.fd_t = -1,
     completion: ifc.Completion = .{},
     result: ?ifc.Result = null,
@@ -273,7 +277,7 @@ const WebServer = struct {
 
     fn stop(self: *WebServer, io: *SimIO) void {
         io.closeSocket(self.fd);
-        for (self.conns.items) |conn| io.closeSocket(conn.fd);
+        for (self.conns.items) |conn| if (conn.fd >= 0) io.closeSocket(conn.fd);
     }
 
     fn onAccept(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
@@ -341,6 +345,9 @@ const WebServer = struct {
             if (d.server.corrupts) for (@constCast(self.answer[self.answer.len - (last - first + 1) ..])) |*b| {
                 b.* ^= 1;
             };
+            if (d.server.refuses) self.answer = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n";
+            if (d.server.cuts) self.answer = self.answer[0 .. self.answer.len - (last - first + 1) / 2];
+            d.server.failures += @intFromBool(d.server.refuses or d.server.cuts);
             self.send();
         }
 
@@ -352,7 +359,12 @@ const WebServer = struct {
             const self: *Conn = @ptrCast(@alignCast(ud.?));
             const n = result.send catch return .disarm;
             self.answer = self.answer[n..];
-            if (self.answer.len > 0) self.send() else self.receive();
+            if (self.answer.len > 0) {
+                self.send();
+            } else if (self.download.server.cuts) {
+                self.download.el.io.closeSocket(self.fd);
+                self.fd = -1;
+            } else self.receive();
             return .disarm;
         }
     };
@@ -455,4 +467,31 @@ test "a web seed keeps to the download limit" {
     const count = d.tracker.completedCount();
     try testing.expect(count >= 11 and count <= 13);
     try d.finish();
+}
+
+test "what a web seed fails to send does not count against the download limit" {
+    for ([_]bool{ false, true }) |cuts| {
+        errdefer std.debug.print("cuts: {}\n", .{cuts});
+        var d: Download = undefined;
+        try d.init(.{ .pieces = 16, .piece_size = 4 * block_size, .web_seed = true });
+        defer d.deinit();
+        d.server.cuts = cuts;
+        d.server.refuses = !cuts;
+        const second = 16 * 4 * block_size;
+        d.el.setGlobalDlLimit(second);
+        const seed = &d.el.getTorrentContext(d.tid).?.web_seed_manager.?.seeds[0];
+        const start = d.el.clock.nowNs();
+        for (0..1_000) |_| {
+            if (seed.failed_requests > 0) break;
+            try d.pass();
+        } else return error.NothingFailed;
+        try testing.expectEqual(1, d.server.failures);
+        // Of the whole torrent, nothing arrived or one half.
+        const arrived: u64 = if (cuts) second / 2 else 0;
+        const left = d.el.allowance(d.tid, .download);
+        // Time brings new tokens too.
+        const refilled = second * (d.el.clock.nowNs() - start) / std.time.ns_per_s;
+        try testing.expect(left >= second - arrived);
+        try testing.expect(left <= @min(second, second - arrived + refilled));
+    }
 }

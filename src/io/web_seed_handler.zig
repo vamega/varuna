@@ -186,7 +186,10 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             // Submit one HTTP request per file range
             var submitted: u8 = 0;
             for (ranges) |range| {
+                // A failure gives back what does not come.
+                el.spend(torrent_id, .download, range.length);
                 submitMultiPieceRangeRequest(el, he, wsm, slot_idx, seed_index, range, run_buf) catch {
+                    el.giveBack(torrent_id, .download, range.length);
                     slot.ranges_failed = true;
                     slot.ranges_total -= 1; // nothing will report for it
                     continue;
@@ -199,7 +202,6 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 failSlot(el, slot);
                 continue;
             }
-            el.spend(torrent_id, .download, total_bytes);
 
             log.debug("web seed: assigned pieces {d}..{d} ({d} pieces, {d} bytes) to seed {d} ({d} ranges)", .{
                 first_piece,
@@ -359,6 +361,8 @@ fn webSeedRangeCompleteFor(
                     expected_range.range_end,
                 });
                 slot.ranges_failed = true;
+                const asked = range.end - range.start + 1;
+                el.giveBack(slot.torrent_id, .download, asked -| result.target_bytes_written);
 
                 // Classify the failure for backoff decisions
                 if (result.status == 404) {
@@ -766,6 +770,8 @@ const FakeEventLoop = struct {
     }
 
     pub fn spend(_: *FakeEventLoop, _: TorrentId, comptime _: anytype, _: u64) void {}
+
+    pub const giveBack = spend;
 
     pub fn getTorrentContext(self: *FakeEventLoop, torrent_id: TorrentId) ?*TorrentContext {
         if (torrent_id != self.torrent_id) return null;
