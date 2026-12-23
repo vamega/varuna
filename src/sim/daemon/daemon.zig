@@ -220,7 +220,8 @@ pub const Daemon = struct {
         self.program = null;
         self.running = false;
         const open = self.host.openFdCount();
-        if (open != 0) w.fail("descriptors-leaked", "{s} exited with {d} open descriptors", .{ self.host.name, open });
+        // Its socket closes with the process.
+        if (waiting) w.closeAll(self.host) else if (open != 0) w.fail("descriptors-leaked", "{s} exited with {d} open descriptors", .{ self.host.name, open });
         const blocks = self.memory.live.count();
         if (waiting) {
             self.memory.abandon();
