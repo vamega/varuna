@@ -10,6 +10,9 @@ const compat = @import("compat.zig");
 const mse = @import("../crypto/mse.zig");
 const session_manager_mod = @import("../daemon/session_manager.zig");
 const TorrentSession = @import("../daemon/torrent_session.zig");
+const BodyStream = @import("body_stream.zig").BodyStream;
+const torrent_list = @import("torrent_list.zig");
+const TorrentTrackerResponse = torrent_list.TorrentTrackerResponse;
 const backend = @import("../io/backend.zig");
 const metainfo_mod = @import("../torrent/metainfo.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
@@ -239,18 +242,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleTransferInfo(self: *const Self, allocator: std.mem.Allocator) server.Response {
-            const info = self.session_manager.getTransferInfo(allocator) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-
-            return json_response.response(allocator, 200, TransferInfoResponse{
-                .dht_nodes = info.dht_nodes,
-                .dl_info_speed = info.dl_speed,
-                .up_info_speed = info.ul_speed,
-                .dl_info_data = info.dl_data,
-                .up_info_data = info.ul_data,
-                .dl_rate_limit = info.dl_limit,
-                .up_rate_limit = info.ul_limit,
-            });
+            const sm = self.session_manager;
+            const walk = torrent_list.TransferWalk(SessionManager).create(sm.allocator, sm) catch
+                return BodyStream.failure(error.OutOfMemory);
+            return BodyStream.respond(sm.allocator, allocator, walk);
         }
 
         /// Requests that change something. A GET must not, because any web page
@@ -525,10 +520,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             errdefer hashes.deinit(allocator);
 
             if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, " \t\r\n"), "all")) {
-                const stats = try self.session_manager.getAllStats(allocator);
-                defer allocator.free(stats);
-                for (stats) |stat| try hashes.append(allocator, stat.info_hash_hex);
-                return hashes.toOwnedSlice(allocator);
+                return self.session_manager.listTorrents(allocator);
             }
 
             var iter = std.mem.splitScalar(u8, selection, '|');
@@ -542,78 +534,20 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleTorrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            return self.torrentsInfo(allocator, params) catch |err| switch (err) {
-                error.InvalidSortKey => .{ .status = 400, .body = "{\"error\":\"invalid sort\"}" },
-                error.OutOfMemory, error.WriteFailed => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
-            };
-        }
-
-        fn torrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const Params) !server.Response {
-            const stats = try self.session_manager.getAllStats(allocator);
-            defer allocator.free(stats);
-
-            const selected_hashes = if (params.getNonEmpty("hashes") orelse params.getNonEmpty("hash")) |selection|
-                try self.selectTorrents(allocator, selection)
-            else
-                null;
-            defer if (selected_hashes) |hashes| allocator.free(hashes);
-
-            const filter = params.get("filter") orelse "all";
-            const category = params.get("category");
-            const tag = params.get("tag");
-            const private = parseBoolParam(params, "private");
-
-            var matching: std.ArrayList(TorrentSession.Stats) = .empty;
-            defer matching.deinit(allocator);
-            try matching.ensureTotalCapacityPrecise(allocator, stats.len);
-            for (stats) |stat| {
-                if (!matchesHashSelection(selected_hashes, stat.info_hash_hex)) continue;
-                if (!matchesInfoFilter(stat, filter)) continue;
-                if (!matchesCategory(stat, category)) continue;
-                if (!matchesTag(stat, tag)) continue;
-                if (private) |wanted| if (!stat.has_metadata or stat.is_private != wanted) continue;
-                try matching.append(allocator, stat);
-            }
-
-            if (params.getNonEmpty("sort")) |key| {
-                try sortTorrentStats(matching.items, key, parseBoolParam(params, "reverse") orelse false);
-            }
-
-            const limit = parseOptionalI64(params, "limit") orelse -1;
-            const offset = parseOptionalI64(params, "offset") orelse 0;
-            const window = pagedWindow(matching.items.len, offset, limit);
-            const include_trackers = parseBoolParam(params, "includeTrackers") orelse false;
-
-            var json: std.ArrayList(u8) = .empty;
-            defer json.deinit(allocator);
-            try json.append(allocator, '[');
-            for (matching.items[window.start..window.end], 0..) |stat, i| {
-                if (i > 0) try json.append(allocator, ',');
-                try serializeTorrentInfo(allocator, &json, stat);
-                if (include_trackers) try self.appendTrackers(allocator, &json, &stat.info_hash_hex);
-            }
-            try json.append(allocator, ']');
-
-            const body = try json.toOwnedSlice(allocator);
-            return .{ .body = body, .owned_body = body };
-        }
-
-        /// Add the trackers to the JSON object that `json` ends with.
-        fn appendTrackers(self: *const Self, allocator: std.mem.Allocator, json: *std.ArrayList(u8), hash: []const u8) !void {
-            const trackers = self.session_manager.getSessionTrackers(allocator, hash) catch |err| switch (err) {
-                error.TorrentNotFound => return,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            defer SessionManager.freeTrackerInfos(allocator, trackers);
-            const rows = try allocator.alloc(TorrentTrackerResponse, trackers.len);
-            defer allocator.free(rows);
-            for (rows, trackers) |*row, tracker| row.* = .init(tracker);
-
-            const brace = json.pop();
-            std.debug.assert(brace == '}');
-            try json.appendSlice(allocator, ",\"trackers\":");
-            try json_response.append(allocator, json, rows);
-            try json.append(allocator, '}');
+            const sm = self.session_manager;
+            const walk = torrent_list.ListWalk(SessionManager).create(sm.allocator, sm, .{
+                .hashes = params.getNonEmpty("hashes") orelse params.getNonEmpty("hash"),
+                .filter = params.get("filter") orelse "all",
+                .category = params.get("category"),
+                .tag = params.get("tag"),
+                .private = parseBoolParam(params, "private"),
+                .sort = params.getNonEmpty("sort"),
+                .reverse = parseBoolParam(params, "reverse") orelse false,
+                .limit = parseOptionalI64(params, "limit") orelse -1,
+                .offset = parseOptionalI64(params, "offset") orelse 0,
+                .include_trackers = parseBoolParam(params, "includeTrackers") orelse false,
+            }) catch return BodyStream.failure(error.OutOfMemory);
+            return BodyStream.respond(sm.allocator, allocator, walk);
         }
 
         /// Replies "Ok." if anything was added and "Fails." if nothing was, such
@@ -1498,13 +1432,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleSyncMaindata(self: *Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const body = self.sync_state.computeDelta(
-                self.session_manager,
-                allocator,
-                parseRid(params),
-            ) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            return .{ .body = body, .owned_body = body };
+            const walk = sync_mod.SyncWalk(SessionManager).create(&self.sync_state, self.session_manager, parseRid(params)) catch
+                return BodyStream.failure(error.OutOfMemory);
+            return BodyStream.respond(self.sync_state.allocator, allocator, walk);
         }
 
         // ── Ban management handlers ────────────────────────────
@@ -1942,19 +1872,6 @@ const BuildInfoResponse = struct {
     bitness: u8 = @bitSizeOf(usize),
 };
 
-const TransferInfoResponse = struct {
-    connection_status: []const u8 = "connected",
-    dht_nodes: usize,
-    dl_info_speed: u64,
-    up_info_speed: u64,
-    dl_info_data: u64,
-    up_info_data: u64,
-    dl_rate_limit: u64,
-    up_rate_limit: u64,
-    last_external_address_v4: []const u8 = "",
-    last_external_address_v6: []const u8 = "",
-};
-
 const PreferencesResponse = struct {
     dl_limit: u64,
     up_limit: u64,
@@ -2037,43 +1954,6 @@ const TorrentFileResponse = struct {
     availability: json_response.Fixed4,
     is_seed: bool,
     piece_range: [2]u32,
-};
-
-const TorrentTrackerResponse = struct {
-    url: json_response.Text,
-    status: u8,
-    tier: i32,
-    num_peers: i64,
-    num_seeds: i64,
-    num_leeches: i64,
-    num_downloaded: i64,
-    msg: []const u8 = "",
-
-    fn init(tracker: anytype) TorrentTrackerResponse {
-        return .{
-            .url = json_response.text(tracker.url),
-            .status = tracker.status,
-            .tier = tracker.tier,
-            .num_peers = tracker.num_peers,
-            .num_seeds = tracker.num_seeds,
-            .num_leeches = tracker.num_leeches,
-            .num_downloaded = tracker.num_downloaded,
-            .msg = tracker.msg,
-        };
-    }
-
-    fn peerSource(name: []const u8, enabled: bool, is_private: bool) TorrentTrackerResponse {
-        return .{
-            .url = json_response.text(name),
-            .status = if (enabled and !is_private) 2 else 0,
-            .tier = -1,
-            .num_peers = 0,
-            .num_seeds = 0,
-            .num_leeches = 0,
-            .num_downloaded = 0,
-            .msg = if (is_private) "This torrent is private" else "",
-        };
-    }
 };
 
 const TorrentPropertiesResponse = struct {
@@ -2295,79 +2175,6 @@ fn torrentErrorStatus(err: anyerror) u16 {
     };
 }
 
-fn matchesHashSelection(selected_hashes: ?[]const [40]u8, hash: [40]u8) bool {
-    const hashes = selected_hashes orelse return true;
-    for (hashes) |selected| {
-        if (std.mem.eql(u8, selected[0..], hash[0..])) return true;
-    }
-    return false;
-}
-
-/// An unknown filter matches everything, as in qBittorrent.
-fn matchesInfoFilter(stat: TorrentSession.Stats, filter: []const u8) bool {
-    const Filter = enum {
-        all,
-        downloading,
-        seeding,
-        completed,
-        stopped,
-        paused,
-        running,
-        resumed,
-        active,
-        inactive,
-        stalled,
-        stalled_uploading,
-        stalled_downloading,
-        checking,
-        moving,
-        errored,
-    };
-    const running = stat.state == .downloading or stat.state == .seeding;
-    const complete = stat.progress >= 1.0 or stat.state == .seeding;
-    const stopped = stat.state == .paused or stat.state == .stopped;
-    const failed = stat.state == .@"error";
-    const active = stat.state == .metadata_fetching or
-        (running and (stat.force_start or stat.download_speed > 0 or stat.upload_speed > 0));
-    const state = compat.torrentStateString(stat);
-    const stalled_up = std.mem.eql(u8, state, "stalledUP");
-    const stalled_down = std.mem.eql(u8, state, "stalledDL");
-
-    return switch (std.meta.stringToEnum(Filter, filter) orelse .all) {
-        .all => true,
-        .downloading => !complete and !failed,
-        .seeding => complete and !stopped and !failed,
-        .completed => complete,
-        .stopped, .paused => stopped,
-        .running, .resumed => !stopped,
-        .active => active,
-        .inactive => !active,
-        .stalled => stalled_up or stalled_down,
-        .stalled_uploading => stalled_up,
-        .stalled_downloading => stalled_down,
-        .checking => stat.state == .checking,
-        .moving => stat.moving,
-        .errored => failed,
-    };
-}
-
-/// An empty category means the torrents without one. The same goes for tags.
-fn matchesCategory(stat: TorrentSession.Stats, category: ?[]const u8) bool {
-    return std.mem.eql(u8, stat.category, category orelse return true);
-}
-
-fn matchesTag(stat: TorrentSession.Stats, tag: ?[]const u8) bool {
-    const wanted = tag orelse return true;
-    if (wanted.len == 0) return stat.tags.len == 0;
-
-    var iter = std.mem.splitScalar(u8, stat.tags, ',');
-    while (iter.next()) |raw_tag| {
-        const current = std.mem.trim(u8, raw_tag, " ");
-        if (std.mem.eql(u8, current, wanted)) return true;
-    }
-    return false;
-}
-
 fn parseOptionalI64(params: *const Params, key: []const u8) ?i64 {
     const value = params.get(key) orelse return null;
     return std.fmt.parseInt(i64, value, 10) catch null;
@@ -2391,205 +2198,6 @@ fn parseLimit(text: []const u8) !u64 {
 fn parseRatioLimit(text: []const u8) !f64 {
     const ratio = try std.fmt.parseFloat(f64, text);
     return if (std.math.isFinite(ratio)) ratio else error.InvalidRatio;
-}
-
-const PageWindow = struct {
-    start: usize,
-    end: usize,
-};
-
-/// A negative offset counts from the end. An offset outside the list means 0,
-/// and a limit of 0 or less means no limit, as in qBittorrent.
-fn pagedWindow(len: usize, offset: i64, limit: i64) PageWindow {
-    const distance = @abs(offset);
-    var start: usize = 0;
-    if (offset > 0 and distance < len) start = @intCast(distance);
-    if (offset < 0 and distance <= len) start = len - @as(usize, @intCast(distance));
-    const count: usize = if (limit > 0) @intCast(@min(@abs(limit), len - start)) else len - start;
-    return .{ .start = start, .end = start + count };
-}
-
-test "a page stays inside the list" {
-    const limits = std.math.maxInt(i64);
-    const cases = [_]struct { i64, i64, usize, usize }{
-        .{ 0, 0, 0, 5 },
-        .{ 1, 2, 1, 3 },
-        .{ -2, -1, 3, 5 },
-        .{ 5, 1, 0, 1 },
-        .{ -6, 9, 0, 5 },
-        .{ limits, limits, 0, 5 },
-        .{ std.math.minInt(i64), std.math.minInt(i64), 0, 5 },
-    };
-    for (cases) |case| {
-        const offset, const limit, const start, const end = case;
-        try std.testing.expectEqual(PageWindow{ .start = start, .end = end }, pagedWindow(5, offset, limit));
-    }
-    try std.testing.expectEqual(PageWindow{ .start = 0, .end = 0 }, pagedWindow(0, -1, 1));
-}
-
-/// Sort by a field of the reply. The hash decides between equal values.
-fn sortTorrentStats(items: []TorrentSession.Stats, key: []const u8, reverse: bool) error{InvalidSortKey}!void {
-    const field = std.meta.stringToEnum(SortKey, key) orelse
-        return if (items.len > 0) error.InvalidSortKey;
-
-    const SortCtx = struct {
-        field: SortKey,
-        reverse: bool,
-
-        fn lessThan(ctx: @This(), lhs: TorrentSession.Stats, rhs: TorrentSession.Stats) bool {
-            var order = compareTorrentStats(ctx.field, lhs, rhs);
-            if (order == .eq) order = std.mem.order(u8, &lhs.info_hash_hex, &rhs.info_hash_hex);
-            return if (ctx.reverse) order == .gt else order == .lt;
-        }
-    };
-    std.mem.sort(TorrentSession.Stats, items, SortCtx{ .field = field, .reverse = reverse }, SortCtx.lessThan);
-}
-
-const SortKey = enum {
-    // Text.
-    name,
-    hash,
-    infohash_v1,
-    infohash_v2,
-    magnet_uri,
-    state,
-    category,
-    tags,
-    save_path,
-    content_path,
-    root_path,
-    tracker,
-    comment,
-    created_by,
-    // Numbers.
-    size,
-    total_size,
-    progress,
-    dlspeed,
-    upspeed,
-    priority,
-    num_seeds,
-    num_complete,
-    num_leechs,
-    num_incomplete,
-    ratio,
-    popularity,
-    eta,
-    seq_dl,
-    f_l_piece_prio,
-    force_start,
-    super_seeding,
-    private,
-    has_metadata,
-    added_on,
-    creation_date,
-    completion_on,
-    trackers_count,
-    dl_limit,
-    up_limit,
-    downloaded,
-    downloaded_session,
-    uploaded,
-    uploaded_session,
-    amount_left,
-    completed,
-    piece_size,
-    pieces_num,
-    pieces_have,
-    connections_count,
-    connections_limit,
-    total_wasted,
-    ratio_limit,
-    seeding_time_limit,
-    max_ratio,
-    max_seeding_time,
-    availability,
-    last_activity,
-    seeding_time,
-    time_active,
-    reannounce,
-    reannounce_in,
-    // The same for every torrent in varuna.
-    auto_tmm,
-    download_path,
-    seen_complete,
-    inactive_seeding_time_limit,
-    max_inactive_seeding_time,
-};
-
-fn compareTorrentStats(key: SortKey, lhs: TorrentSession.Stats, rhs: TorrentSession.Stats) std.math.Order {
-    if (sortText(key, &lhs)) |text| return std.mem.order(u8, text, sortText(key, &rhs).?);
-    return std.math.order(sortNumber(key, &lhs), sortNumber(key, &rhs));
-}
-
-fn sortText(key: SortKey, stat: *const TorrentSession.Stats) ?[]const u8 {
-    return switch (key) {
-        .name => stat.name,
-        .hash, .infohash_v1, .magnet_uri => &stat.info_hash_hex,
-        .infohash_v2 => if (stat.info_hash_v2) |*hash| hash else "",
-        .state => compat.torrentStateString(stat.*),
-        .category => stat.category,
-        .tags => stat.tags,
-        .save_path => stat.save_path,
-        .content_path => stat.content_name,
-        .root_path => stat.root_name,
-        .tracker => if (stat.trackers.len > 0) stat.trackers[0] else "",
-        .comment => stat.comment,
-        .created_by => stat.created_by,
-        else => null,
-    };
-}
-
-fn sortNumber(key: SortKey, stat: *const TorrentSession.Stats) f64 {
-    return switch (key) {
-        .size => toF64(compat.wantedSize(stat.*)),
-        .total_size => toF64(stat.total_size),
-        .progress => stat.progress,
-        .dlspeed => toF64(stat.download_speed),
-        .upspeed => toF64(stat.upload_speed),
-        .priority => toF64(stat.queue_position),
-        .num_seeds, .num_complete => toF64(stat.scrape_complete),
-        .num_leechs, .connections_count => toF64(stat.peers_connected),
-        .num_incomplete => toF64(stat.scrape_incomplete),
-        .ratio => stat.ratio,
-        .popularity => stat.popularity,
-        .eta => toF64(stat.eta orelse compat.unknown_eta),
-        .seq_dl => toF64(@intFromBool(stat.sequential_download)),
-        .f_l_piece_prio => toF64(@intFromBool(stat.first_last_piece_prio)),
-        .force_start => toF64(@intFromBool(stat.force_start)),
-        .super_seeding => toF64(@intFromBool(stat.super_seeding)),
-        .private => toF64(@intFromBool(stat.is_private)),
-        .has_metadata => toF64(@intFromBool(stat.has_metadata)),
-        .added_on => toF64(stat.added_on),
-        .time_active => -toF64(stat.added_on),
-        .creation_date => toF64(stat.creation_date orelse -1),
-        .completion_on => toF64(stat.completion_on),
-        .trackers_count => toF64(stat.trackers.len),
-        .dl_limit => toF64(stat.dl_limit),
-        .up_limit => toF64(stat.ul_limit),
-        .downloaded, .downloaded_session => toF64(stat.total_downloaded),
-        .uploaded, .uploaded_session => toF64(stat.total_uploaded),
-        .amount_left => toF64(compat.wantedSize(stat.*) -| stat.bytes_downloaded),
-        .completed => toF64(stat.bytes_downloaded),
-        .piece_size => toF64(stat.piece_size),
-        .pieces_num => toF64(stat.pieces_total),
-        .pieces_have => toF64(stat.pieces_have),
-        .connections_limit => toF64(stat.connections_limit),
-        .total_wasted => toF64(stat.total_wasted),
-        .ratio_limit => stat.ratio_limit,
-        .seeding_time_limit => toF64(stat.seeding_time_limit),
-        .max_ratio => stat.max_ratio,
-        .max_seeding_time => toF64(stat.max_seeding_time),
-        .availability => stat.availability,
-        .last_activity => toF64(stat.last_activity),
-        .seeding_time => toF64(stat.seeding_time),
-        .reannounce, .reannounce_in => toF64(stat.reannounce_in),
-        else => 0,
-    };
-}
-
-fn toF64(value: anytype) f64 {
-    return @floatFromInt(value);
 }
 
 fn parseRid(params: *const Params) u64 {

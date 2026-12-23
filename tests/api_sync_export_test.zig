@@ -11,7 +11,7 @@
 //! - `addPeers` actually queues into the event loop. Without one, the
 //!   SessionManager call is a no-op past the parse step; we test that
 //!   the request reaches the handler, parses, and returns 200.
-//! - `sync/maindata` builds its delta from `getAllStats` which works
+//! - `sync/maindata` builds its delta from `getStats` which works
 //!   regardless of started state, so we can fully test the rid
 //!   round-trip and delta semantics.
 
@@ -295,7 +295,7 @@ test "transfer info reports total peer connections from shared event loop" {
     el.peer_count = 7;
     ctx.sm.shared_event_loop = &el;
 
-    const info = try ctx.sm.getTransferInfo(std.testing.allocator);
+    const info = ctx.sm.withLoopInfo(.{});
     try std.testing.expectEqual(@as(u16, 7), info.total_peer_connections);
 }
 

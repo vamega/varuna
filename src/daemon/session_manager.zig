@@ -1208,7 +1208,24 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.startSessionLocked(session, false);
         }
 
-        /// Get stats for all torrents.
+        /// The hashes of all torrents.
+        pub fn listTorrents(self: *Self, allocator: std.mem.Allocator) ![][40]u8 {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const hashes = try allocator.alloc([40]u8, self.sessions.count());
+            var iter = self.sessions.keyIterator();
+            for (hashes) |*hash| hash.* = iter.next().?.*[0..40].*;
+            return hashes;
+        }
+
+        pub fn hasTorrent(self: *Self, hash: []const u8) bool {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            return self.sessions.contains(hash);
+        }
+
+        /// Stats of all torrents at once. A reply to a client must not use this,
+        /// because it takes long with many torrents.
         pub fn getAllStats(self: *Self, allocator: std.mem.Allocator) ![]Stats {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -1246,29 +1263,23 @@ pub fn SessionManagerOf(comptime IO: type) type {
             ul_limit: u64 = 0,
             dht_nodes: usize = 0,
             total_peer_connections: u16 = 0,
+
+            pub fn addTorrent(self: *TransferInfo, stat: Stats) void {
+                self.dl_speed += stat.download_speed;
+                self.ul_speed += stat.upload_speed;
+                self.dl_data += stat.total_downloaded;
+                self.ul_data += stat.total_uploaded;
+            }
         };
 
-        /// Aggregate per-torrent stats and global event loop state into a
-        /// single TransferInfo. Avoids duplicate logic in handlers.zig and sync.zig.
-        pub fn getTransferInfo(self: *Self, allocator: std.mem.Allocator) !TransferInfo {
-            const stats = try self.getAllStats(allocator);
-            defer allocator.free(stats);
-
-            var info = TransferInfo{};
-            for (stats) |stat| {
-                info.dl_speed += stat.download_speed;
-                info.ul_speed += stat.upload_speed;
-                info.dl_data += stat.total_downloaded;
-                info.ul_data += stat.total_uploaded;
-            }
-
-            if (self.shared_event_loop) |el| {
-                info.dl_limit = el.getGlobalDlLimit();
-                info.ul_limit = el.getGlobalUlLimit();
-                info.dht_nodes = el.getDhtNodeCount();
-                info.total_peer_connections = el.peer_count;
-            }
-
+        /// A sum over the torrents, with the values that belong to no torrent.
+        pub fn withLoopInfo(self: *Self, sum: TransferInfo) TransferInfo {
+            const el = self.shared_event_loop orelse return sum;
+            var info = sum;
+            info.dl_limit = el.getGlobalDlLimit();
+            info.ul_limit = el.getGlobalUlLimit();
+            info.dht_nodes = el.getDhtNodeCount();
+            info.total_peer_connections = el.peer_count;
             return info;
         }
 

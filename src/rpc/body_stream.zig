@@ -1,0 +1,91 @@
+//! A reply that is made in parts, so that a list of all torrents neither has to
+//! fit into the memory of a request nor holds up the event loop. The server
+//! asks for the next part when the last one is sent, or on the next pass of the
+//! event loop if a part was empty.
+
+const std = @import("std");
+const server = @import("server.zig");
+
+pub const BodyStream = struct {
+    allocator: std.mem.Allocator,
+    /// The part that is made or sent.
+    out: std.Io.Writer.Allocating,
+    walk: *anyopaque,
+    vtable: *const VTable,
+    /// Whether `out` holds the last part.
+    done: bool = false,
+
+    pub const Error = error{ OutOfMemory, WriteFailed, InvalidSortKey };
+
+    const VTable = struct {
+        next: *const fn (*anyopaque, *std.Io.Writer) Error!bool,
+        deinit: *const fn (*anyopaque) void,
+    };
+
+    /// How much a part may hold and how many torrents it may look at before it
+    /// must end. Both take about a millisecond.
+    pub const part_bytes = 128 * 1024;
+    pub const part_torrents = 512;
+
+    /// Takes over `walk`, which has a list `torrents` and these functions:
+    ///   - `next(*Walk, *std.Io.Writer) Error!bool` adds a part, which may be
+    ///     empty, and returns whether there is more
+    ///   - `deinit(*Walk) void` also frees the walk itself
+    /// A reply that one part holds becomes an ordinary one. A walk may end a part
+    /// between two stages, but with few torrents those are made together.
+    pub fn respond(allocator: std.mem.Allocator, request_allocator: std.mem.Allocator, walk: anytype) server.Response {
+        const self = allocator.create(BodyStream) catch {
+            walk.deinit();
+            return failure(error.OutOfMemory);
+        };
+        self.* = .{ .allocator = allocator, .out = .init(allocator), .walk = walk, .vtable = vtableOf(@TypeOf(walk.*)) };
+        const is_short = walk.torrents.len <= part_torrents;
+        while (true) {
+            self.next() catch |err| {
+                self.deinit();
+                return failure(err);
+            };
+            if (self.done or !is_short or self.out.written().len >= part_bytes) break;
+        }
+        if (!self.done) return .{ .stream = self };
+        defer self.deinit();
+        const body = request_allocator.dupe(u8, self.out.written()) catch return failure(error.OutOfMemory);
+        return .{ .body = body, .owned_body = body };
+    }
+
+    pub fn failure(err: Error) server.Response {
+        return switch (err) {
+            error.InvalidSortKey => .{ .status = 400, .body = "{\"error\":\"invalid sort\"}" },
+            error.OutOfMemory, error.WriteFailed => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
+        };
+    }
+
+    pub fn deinit(self: *BodyStream) void {
+        self.vtable.deinit(self.walk);
+        self.out.deinit();
+        self.allocator.destroy(self);
+    }
+
+    pub fn next(self: *BodyStream) Error!void {
+        self.done = !try self.vtable.next(self.walk, &self.out.writer);
+    }
+
+    /// The rest of the body at once, for a caller that has no event loop.
+    pub fn readAll(self: *BodyStream, allocator: std.mem.Allocator) Error![]u8 {
+        while (!self.done) try self.next();
+        return allocator.dupe(u8, self.out.written());
+    }
+
+    fn vtableOf(comptime Walk: type) *const VTable {
+        const functions = struct {
+            fn makePart(walk: *anyopaque, out: *std.Io.Writer) Error!bool {
+                return Walk.next(@ptrCast(@alignCast(walk)), out);
+            }
+            fn free(walk: *anyopaque) void {
+                Walk.deinit(@ptrCast(@alignCast(walk)));
+            }
+            const table: VTable = .{ .next = makePart, .deinit = free };
+        };
+        return &functions.table;
+    }
+};
