@@ -87,6 +87,20 @@ test "toggleSpeedLimitsMode returns 501 Not Implemented" {
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "intentionally unsupported") != null);
 }
 
+test "banPeers does not call its empty answer JSON" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    // The session manager frees it.
+    const bans = try std.testing.allocator.create(varuna.net.ban_list.BanList);
+    bans.* = .init(std.testing.allocator);
+    ctx.sm.ban_list = bans;
+    const resp = ctx.handle("POST", "/api/v2/transfer/banPeers", "peers=10.0.0.9%3A6881");
+    try std.testing.expectEqual(200, resp.status);
+    try std.testing.expectEqualStrings("", resp.body);
+    try std.testing.expectEqualStrings("text/plain", resp.content_type);
+    try std.testing.expect(bans.isBanned(varuna.net.ban_list.BanList.parseIpPort("10.0.0.9:1").?));
+}
+
 test "transfer/downloadLimit returns 0 without event loop" {
     var ctx = TestCtx.init();
     defer ctx.deinit();

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const World = @import("world.zig");
+const hostile = @import("hostile.zig");
 const gpa = World.gpa;
 
 pub const Torrent = struct {
@@ -147,6 +148,10 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
             out.append(gpa, 'e') catch @panic("OOM");
         }
         out.append(gpa, 'e') catch @panic("OOM");
+    }
+    if (r.uintLessThan(u8, 3) == 0) {
+        string(&out, "comment");
+        string(&out, hostile.words[r.uintLessThan(usize, hostile.words.len)]);
     }
     string(&out, "info");
     out.appendSlice(gpa, info.items) catch @panic("OOM");

@@ -1,5 +1,6 @@
 //! The disk of one simulated machine. Paths are absolute. What was written
-//! but not synced may be lost, page by page, when the machine crashes.
+//! but not synced may be lost, page by page, when the machine crashes. The disk
+//! can also be full or broken, see `Fault`.
 
 const std = @import("std");
 const varuna = @import("varuna");
@@ -9,8 +10,33 @@ const ifc = varuna.io.io_interface;
 const World = @import("world.zig");
 const gpa = World.gpa;
 
+/// What is wrong with a disk, or with one file on it.
+pub const Fault = enum {
+    /// One operation in four fails.
+    flaky,
+    /// Nothing can be read, written or synced.
+    broken,
+    /// Only syncs fail. The kernel then forgets that some pages were not written.
+    unsynced,
+    read_only,
+    /// Unplugged.
+    gone,
+};
+
+const page_size = 4096;
+
 pub const Disk = struct {
     host: *World.Host,
+    /// Small, because the files are in memory.
+    capacity: u64 = 64 << 20,
+    /// What other programs take of it.
+    taken: u64 = 0,
+    fault: ?Fault = null,
+    /// Only this file has the fault.
+    bad_file: ?[]const u8 = null,
+    /// Told of each operation that failed for the reasons above, and with null of
+    /// each write that worked.
+    onOutcome: ?*const fn (*Disk, []const u8, Kind, ?anyerror) void = null,
     files: std.StringArrayHashMapUnmanaged(*Inode) = .empty,
     dirs: std.StringArrayHashMapUnmanaged(void) = .empty,
     next_ino: u64 = 1,
@@ -19,6 +45,33 @@ pub const Disk = struct {
         ino: u64,
         data: std.ArrayList(u8) = .empty,
         durable: std.ArrayList(u8) = .empty,
+        /// Pages that a failed sync did not write and that the kernel takes for
+        /// written. When it needs the memory, the old content comes back.
+        lost: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
+        /// Where it was opened last.
+        path: []const u8 = "",
+
+        fn revert(inode: *Inode, page: u64) void {
+            const at: usize = @intCast(page * page_size);
+            if (at >= inode.data.items.len) return;
+            const now = inode.data.items[at..@min(at + page_size, inode.data.items.len)];
+            @memset(now, 0);
+            if (at < inode.durable.items.len) {
+                const have = inode.durable.items[at..@min(at + now.len, inode.durable.items.len)];
+                @memcpy(now[0..have.len], have);
+            }
+        }
+
+        fn dropLost(inode: *Inode) void {
+            for (inode.lost.keys()) |page| inode.revert(page);
+            inode.lost.clearRetainingCapacity();
+        }
+
+        fn isDirty(inode: *const Inode, at: usize) bool {
+            const now = inode.data.items[at..@min(at + page_size, inode.data.items.len)];
+            const have = if (at < inode.durable.items.len) inode.durable.items[at..@min(at + now.len, inode.durable.items.len)] else &.{};
+            return !std.mem.eql(u8, now, have);
+        }
     };
     pub const OpenFile = struct {
         inode: *Inode,
@@ -48,12 +101,68 @@ pub const Disk = struct {
         return self;
     }
 
+    pub fn free(self: *const Disk) u64 {
+        var used = self.taken;
+        for (self.files.values()) |inode| used += inode.data.items.len;
+        return self.capacity -| used;
+    }
+
+    pub const Kind = enum { read, write, sync, change };
+
+    /// Fails if the disk has a fault that `kind` runs into.
+    fn check(self: *Disk, path: []const u8, kind: Kind) !void {
+        const fault = self.fault orelse return;
+        if (self.bad_file) |bad| if (!std.mem.eql(u8, bad, path)) return;
+        const err: ?anyerror = switch (fault) {
+            .flaky => if (World.world.chance(25)) error.InputOutput else null,
+            .broken => error.InputOutput,
+            .unsynced => if (kind == .sync) error.InputOutput else null,
+            .read_only => if (kind == .read) null else error.ReadOnlyFileSystem,
+            .gone => error.NoDevice,
+        };
+        if (err) |e| return self.failed(path, kind, e);
+    }
+
+    fn failed(self: *Disk, path: []const u8, kind: Kind, err: anyerror) anyerror {
+        World.world.count(.disk_errors);
+        World.world.log("{s}: disk: {s}: {s}", .{ self.host.name, path, @errorName(err) });
+        if (self.onOutcome) |f| f(self, path, kind, err);
+        return err;
+    }
+
+    fn reserve(self: *Disk, path: []const u8, more: u64) !void {
+        if (more > self.free()) return self.failed(path, .write, error.NoSpaceLeft);
+    }
+
+    /// The end of a fault. What the kernel forgot is still lost.
+    pub fn repair(self: *Disk) void {
+        self.fault = null;
+        self.bad_file = null;
+        self.taken = 0;
+    }
+
+    /// Forget what is in memory and need not be written, as `fadvise` asks.
+    pub fn dropCleanPages(fd: posix.fd_t) void {
+        (file(fd) catch return).dropLost();
+    }
+
+    pub fn dropAllCleanPages(self: *Disk) void {
+        for (self.files.values()) |inode| inode.dropLost();
+    }
+
     fn dupe(bytes: []const u8) []u8 {
         return gpa.dupe(u8, bytes) catch @panic("OOM");
     }
 
     /// Absolute path without `.`, `..` and double slashes. Caller frees.
     fn resolve(self: *Disk, dir_fd: posix.fd_t, path: []const u8) ![]u8 {
+        const full = try self.resolveAny(dir_fd, path);
+        var parts = std.mem.splitScalar(u8, full, '/');
+        while (parts.next()) |part| if (part.len > 255) return error.NameTooLong;
+        return if (full.len >= 4096) error.NameTooLong else full;
+    }
+
+    fn resolveAny(self: *Disk, dir_fd: posix.fd_t, path: []const u8) ![]u8 {
         if (path.len > 0 and path[0] == '/') return std.fs.path.resolvePosix(gpa, &.{path}) catch @panic("OOM");
         if (dir_fd == posix.AT.FDCWD) return std.fs.path.resolvePosix(gpa, &.{ "/cwd", path }) catch @panic("OOM");
         const f = World.world.find(dir_fd) orelse return error.BadFileDescriptor;
@@ -75,6 +184,7 @@ pub const Disk = struct {
             if (end < full.len and full[end] != '/') continue;
             const part = full[0..end];
             if (self.files.contains(part)) return error.NotDir;
+            if (!self.dirs.contains(part)) try self.check(part, .change);
             if (!self.dirs.contains(part)) self.dirs.put(gpa, dupe(part), {}) catch @panic("OOM");
         }
     }
@@ -82,6 +192,7 @@ pub const Disk = struct {
     fn create(self: *Disk, full: []const u8) !*Inode {
         const parent = std.fs.path.dirnamePosix(full) orelse return error.IsDir;
         if (!self.dirs.contains(parent)) return if (self.files.contains(parent)) error.NotDir else error.FileNotFound;
+        try self.check(full, .change);
         const inode = gpa.create(Inode) catch @panic("OOM");
         inode.* = .{ .ino = self.next_ino };
         self.next_ino += 1;
@@ -89,7 +200,8 @@ pub const Disk = struct {
         return inode;
     }
 
-    fn openInode(self: *Disk, inode: *Inode) posix.fd_t {
+    fn openInode(self: *Disk, inode: *Inode, path: []const u8) posix.fd_t {
+        if (!std.mem.eql(u8, inode.path, path)) inode.path = dupe(path);
         const of = gpa.create(OpenFile) catch @panic("OOM");
         of.* = .{ .inode = inode };
         return self.host.openFd(.{ .file = of });
@@ -100,9 +212,10 @@ pub const Disk = struct {
         defer gpa.free(full);
         if (self.dirs.contains(full)) return error.IsDir;
         if (exclusive and self.files.contains(full)) return error.PathAlreadyExists;
+        if (self.files.contains(full)) try self.check(full, .change);
         const inode = self.files.get(full) orelse try self.create(full);
         if (truncating) inode.data.clearRetainingCapacity();
-        return self.openInode(inode);
+        return self.openInode(inode, full);
     }
 
     pub fn putFile(self: *Disk, path: []const u8, bytes: []const u8) void {
@@ -122,15 +235,10 @@ pub const Disk = struct {
     pub fn crash(self: *Disk, power_lost: bool) void {
         if (!power_lost) return;
         for (self.files.values()) |inode| {
-            const page = 4096;
+            inode.dropLost();
             var at: usize = 0;
-            while (at < inode.data.items.len) : (at += page) {
-                const end = @min(at + page, inode.data.items.len);
-                const now = inode.data.items[at..end];
-                const have = if (at < inode.durable.items.len) inode.durable.items[at..@min(end, inode.durable.items.len)] else &.{};
-                if (std.mem.eql(u8, now, have) or World.world.rng().boolean()) continue;
-                @memset(now, 0);
-                @memcpy(now[0..have.len], have);
+            while (at < inode.data.items.len) : (at += page_size) {
+                if (inode.isDirty(at) and !World.world.rng().boolean()) inode.revert(at / page_size);
             }
             inode.durable.clearRetainingCapacity();
             inode.durable.appendSlice(gpa, inode.data.items) catch @panic("OOM");
@@ -155,9 +263,13 @@ pub const Disk = struct {
             @memset(inode.data.items[old..], 0);
         }
         @memcpy(inode.data.items[offset..][0..bytes.len], bytes);
+        if (inode.lost.count() > 0 and bytes.len > 0) for (offset / page_size..(end - 1) / page_size + 1) |page| {
+            _ = inode.lost.swapRemove(page);
+        };
     }
 
-    pub fn read(_: *Disk, op: ifc.ReadOp) anyerror!usize {
+    pub fn read(self: *Disk, op: ifc.ReadOp) anyerror!usize {
+        try self.check((try file(op.fd)).path, .read);
         const n = try readAt(op.fd, op.buf, op.offset);
         if (n > 1 and World.world.faults and World.world.trouble.short_transfers and World.world.chance(10)) {
             World.world.count(.short_transfers);
@@ -166,20 +278,38 @@ pub const Disk = struct {
         return n;
     }
 
-    pub fn write(_: *Disk, op: ifc.WriteOp) anyerror!usize {
+    pub fn write(self: *Disk, op: ifc.WriteOp) anyerror!usize {
+        const inode = try file(op.fd);
+        try self.check(inode.path, .write);
+        try self.reserve(inode.path, (op.offset + op.buf.len) -| inode.data.items.len);
+        if (self.onOutcome) |f| f(self, inode.path, .write, null);
         var n = op.buf.len;
         if (n > 1 and World.world.faults and World.world.trouble.short_transfers and World.world.chance(10)) {
             World.world.count(.short_transfers);
             n = @intCast(World.world.between(1, n));
         }
-        writeAt(try file(op.fd), op.buf[0..n], op.offset);
+        writeAt(inode, op.buf[0..n], op.offset);
         return n;
     }
 
-    pub fn fsync(_: *Disk, op: ifc.FsyncOp) anyerror!void {
+    pub fn fsync(self: *Disk, op: ifc.FsyncOp) anyerror!void {
         const inode = file(op.fd) catch |err| return if (err == error.IsDir) {} else err;
-        inode.durable.clearRetainingCapacity();
-        inode.durable.appendSlice(gpa, inode.data.items) catch @panic("OOM");
+        self.check(inode.path, .sync) catch |err| {
+            var at: usize = 0;
+            while (at < inode.data.items.len) : (at += page_size) {
+                if (inode.isDirty(at) and World.world.rng().boolean()) inode.lost.put(gpa, at / page_size, {}) catch @panic("OOM");
+            }
+            return err;
+        };
+        const old = inode.durable.items.len;
+        inode.durable.resize(gpa, inode.data.items.len) catch @panic("OOM");
+        if (inode.durable.items.len > old) @memset(inode.durable.items[old..], 0);
+        var at: usize = 0;
+        while (at < inode.data.items.len) : (at += page_size) {
+            if (inode.lost.contains(at / page_size)) continue;
+            const end = @min(at + page_size, inode.data.items.len);
+            @memcpy(inode.durable.items[at..end], inode.data.items[at..end]);
+        }
     }
 
     fn setLength(inode: *Inode, len: u64) void {
@@ -188,18 +318,26 @@ pub const Disk = struct {
         if (len > old) @memset(inode.data.items[old..], 0);
     }
 
-    pub fn fallocate(_: *Disk, op: ifc.FallocateOp) anyerror!void {
+    pub fn fallocate(self: *Disk, op: ifc.FallocateOp) anyerror!void {
         const inode = try file(op.fd);
+        try self.check(inode.path, .write);
+        try self.reserve(inode.path, (op.offset +| op.len) -| inode.data.items.len);
         if (op.mode == 0 and op.offset + op.len > inode.data.items.len) setLength(inode, op.offset + op.len);
     }
 
-    pub fn truncate(_: *Disk, op: ifc.TruncateOp) anyerror!void {
-        setLength(try file(op.fd), op.length);
+    pub fn truncate(self: *Disk, op: ifc.TruncateOp) anyerror!void {
+        const inode = try file(op.fd);
+        try self.check(inode.path, .write);
+        // A real one would be sparse, but this one is in memory.
+        if (op.length > self.capacity) return error.FileTooBig;
+        setLength(inode, op.length);
     }
 
     pub fn openat(self: *Disk, op: ifc.OpenAtOp) anyerror!posix.fd_t {
         const full = try self.resolve(op.dir_fd, op.path);
         defer gpa.free(full);
+        const exists = self.files.contains(full) or self.dirs.contains(full);
+        if (exists) try self.check(full, if (op.flags.ACCMODE == .RDONLY) .read else .change);
         if (self.dirs.contains(full)) {
             if (op.flags.ACCMODE != .RDONLY) return error.IsDir;
             const dir = gpa.create(OpenDir) catch @panic("OOM");
@@ -210,10 +348,10 @@ pub const Disk = struct {
             if (op.flags.DIRECTORY) return error.NotDir;
             if (op.flags.CREAT and op.flags.EXCL) return error.PathAlreadyExists;
             if (op.flags.TRUNC) inode.data.clearRetainingCapacity();
-            return self.openInode(inode);
+            return self.openInode(inode, full);
         }
         if (!op.flags.CREAT) return error.FileNotFound;
-        return self.openInode(try self.create(full));
+        return self.openInode(try self.create(full), full);
     }
 
     pub fn mkdirat(self: *Disk, op: ifc.MkdirAtOp) anyerror!void {
@@ -222,6 +360,7 @@ pub const Disk = struct {
         if (self.dirs.contains(full) or self.files.contains(full)) return error.PathAlreadyExists;
         const parent = std.fs.path.dirnamePosix(full) orelse return error.PathAlreadyExists;
         if (!self.dirs.contains(parent)) return error.FileNotFound;
+        try self.check(full, .change);
         self.dirs.put(gpa, dupe(full), {}) catch @panic("OOM");
     }
 
@@ -253,6 +392,7 @@ pub const Disk = struct {
         defer gpa.free(full);
         const inode = self.files.get(full);
         if (inode == null and !self.dirs.contains(full)) return error.FileNotFound;
+        try self.check(full, .read);
         return .{
             .inode = if (inode) |i| i.ino else 1,
             .nlink = 1,
@@ -269,6 +409,7 @@ pub const Disk = struct {
     pub fn unlinkat(self: *Disk, op: ifc.UnlinkAtOp) anyerror!void {
         const full = try self.resolve(op.dir_fd, op.path);
         defer gpa.free(full);
+        if (self.files.contains(full) or self.dirs.contains(full)) try self.check(full, .change);
         if (op.flags & posix.AT.REMOVEDIR != 0) {
             if (!self.dirs.contains(full)) return if (self.files.contains(full)) error.NotDir else error.FileNotFound;
             if (!self.isEmpty(full)) return error.DirNotEmpty;
@@ -284,6 +425,10 @@ pub const Disk = struct {
         defer gpa.free(old);
         const new = try self.resolve(op.new_dir_fd, op.new_path);
         defer gpa.free(new);
+        if (self.files.contains(old) or self.dirs.contains(old)) {
+            try self.check(old, .change);
+            try self.check(new, .change);
+        }
         const no_replace = op.flags & 1 != 0;
         if (no_replace and (self.files.contains(new) or self.dirs.contains(new))) return error.PathAlreadyExists;
         const parent = std.fs.path.dirnamePosix(new) orelse return error.PathAlreadyExists;
@@ -291,13 +436,16 @@ pub const Disk = struct {
         if (self.files.get(old)) |inode| {
             if (self.dirs.contains(new)) return error.IsDir;
             _ = self.files.orderedRemove(old);
-            self.files.put(gpa, dupe(new), inode) catch @panic("OOM");
+            inode.path = dupe(new);
+            self.files.put(gpa, inode.path, inode) catch @panic("OOM");
             return;
         }
         if (!self.dirs.contains(old)) return error.FileNotFound;
         if (self.dirs.contains(new) and !self.isEmpty(new)) return error.DirNotEmpty;
-        for (self.files.keys()) |*k| if (below(k.*, old)) {
-            k.* = std.mem.concat(gpa, u8, &.{ new, k.*[old.len..] }) catch @panic("OOM");
+        for (self.files.keys(), 0..) |*k, i| if (below(k.*, old)) {
+            const inode = self.files.values()[i];
+            inode.path = std.mem.concat(gpa, u8, &.{ new, k.*[old.len..] }) catch @panic("OOM");
+            k.* = inode.path;
         };
         for (self.dirs.keys()) |*k| if (below(k.*, old) or std.mem.eql(u8, k.*, old)) {
             k.* = std.mem.concat(gpa, u8, &.{ new, k.*[old.len..] }) catch @panic("OOM");
@@ -321,6 +469,7 @@ pub const Disk = struct {
             defer gpa.free(full);
             inode = self.files.get(full);
             if (inode == null and !self.dirs.contains(full)) return error.FileNotFound;
+            try self.check(full, .read);
         }
         if (inode) |i| {
             op.buf.mode = linux.S.IFREG | 0o644;
@@ -357,11 +506,14 @@ pub const Disk = struct {
         return at;
     }
 
-    pub fn copy_file_chunk(_: *Disk, op: ifc.CopyFileChunkOp) anyerror!usize {
+    pub fn copy_file_chunk(self: *Disk, op: ifc.CopyFileChunkOp) anyerror!usize {
         const from = try file(op.src_fd);
         const to = try file(op.dst_fd);
+        try self.check(from.path, .read);
+        try self.check(to.path, .write);
         if (op.src_offset >= from.data.items.len) return 0;
         const n = @min(op.len, from.data.items.len - op.src_offset);
+        try self.reserve(to.path, (op.dst_offset + n) -| to.data.items.len);
         const copy = dupe(from.data.items[op.src_offset..][0..n]);
         defer gpa.free(copy);
         writeAt(to, copy, op.dst_offset);

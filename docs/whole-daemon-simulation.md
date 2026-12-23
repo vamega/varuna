@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 7 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 11 short seeds, each twice, 2 to 3 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -55,7 +55,10 @@ Simulated by `World` and `WorldIO`:
 - **Network:** segments are delayed and cut, connects fail or get no answer,
   hosts go silent, datagrams are lost, repeated and reordered.
 - **Disk:** written pages reach the durable layer only by a sync. A power cut
-  keeps a random part of the rest.
+  keeps a random part of the rest. A disk has 64 MiB and can be full. It, or one
+  file on it, can fail at random, always, only when it syncs, be read-only or be
+  gone. After a failed sync the kernel believes that the pages are written, so
+  they are lost when it needs the memory.
 - **Memory:** addresses are not reused, so a freed buffer that an operation
   still refers to is found at once, and so are double frees and leaks.
 - **Trackers** (HTTP and UDP), **seeds** and **API clients** are written for the
@@ -71,6 +74,14 @@ faults; then the faults stop and every torrent has to complete; then everything
 is deleted and has to be given back; then the daemons exit. One run in four has
 no faults, with stricter limits. Each run switches kinds of trouble on and off at
 random (swarm testing), because all kinds at once hide each other.
+
+**Hostile requests** (`hostile.zig`, half of the runs) put words from a dictionary
+(`&savepath=`, CR LF, `..`, quotes, NUL), broken UTF-8 and extreme integers into
+every parameter of every endpoint. Requests that change a torrent name one that
+does not exist, because otherwise the model would not know the right state.
+Names, categories, comments, save paths, preferences and whole .torrent files
+get such values too, and there the result is checked. Before the end the run sets
+the preferences back.
 
 ## Promises
 
@@ -96,9 +107,13 @@ or a real bug, that makes the check fail.
 | API call | A correct answer within 10 s while the daemon runs | Status 500, broken JSON, names that are not text, progress outside 0 to 1, the state "error" | `api-no-answer`, `api-bad-http`, `api-login-failed`, `api-internal-error`, `api-bad-json`, `api-name-not-text`, `api-bad-value`, `torrent-error` | B8; see below |
 | One pass of the main loop | Ends within 5 s | Polls without end | `thread-blocked`, `busy-loop` | B4; see below |
 | Exit | Within 40 s | Memory or descriptors left; leaks are not counted if a tracker request is open, because nothing runs after the loop | `exit-late`, `memory-leaked`, `descriptors-leaked` | B4 at exit; executors that stay |
+| Any request, any .torrent file | | A file or folder outside the save paths; a change to a file of someone else; a header made from a parameter | `wrote-outside`, `foreign-file-changed`, `injected-header` | B2; see below |
+| Name, category | They come back as they were sent, also after a restart; a name loses only its line ends | | `text-changed`, `setting-lost` | see below |
+| Disk error, full disk | A torrent that cannot write for 60 s shows an error. After a repair and a start it completes with the right bytes | Other torrents show an error; finished pieces that a failed sync lost count as good | `disk-error-hidden`, `torrent-error`, `wrong-content` | see below |
+| Delete with files | The files are gone at the end | | `file-not-deleted` | see below |
 | IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
 
-**Runs in which nothing happens do not pass.** Each run counts 36 kinds of events
+**Runs in which nothing happens do not pass.** Each run counts 42 kinds of events
 (`World.Counter`): completed downloads, restarts, kills, each fault, each API
 operation, checked files. `--require` fails a batch in which one of them never
 happened.
@@ -133,6 +148,29 @@ how many of them the check failed.
 | `prefetched-piece-not-finished` in `tests/mutants.zon` | `not-completed` 8, `freed-twice` 2 |
 | `peer-slot-no-quarantine` in `tests/mutants.zon` | `completion-overwritten` 57, `freed-in-flight` 3 |
 
+These ran in the second round with seeds 1 to 150, which pass without them:
+
+| Breakage | Check |
+|---|---|
+| Accept `..` in the paths of a torrent | `wrote-outside` 1, `not-given-back` 2 |
+| Accept any path in a torrent | `foreign-file-changed` 2, `wrote-outside` 1, `not-given-back` 4 |
+| Read an uploaded .torrent file as a form (B1) | `add-rejected` 98 |
+| Accept control bytes in tracker addresses and requests (B2) | `injected-header` 2, `bad-http-request` 3 |
+| Offset -2^63 overflows (B12) | crash 1 |
+| Do not report write errors | `disk-error-hidden` 1 |
+| Ignore sync errors, or take them as success | `wrong-content` 4 and 8, `honest-peer-banned` 2 and 1, `disk-error-hidden` 1 and 0 |
+| Do not doubt the pieces of a failed sync | `wrong-content` 6, `honest-peer-banned` 2 |
+| Check the pieces from the page cache after a disk error | `wrong-content` 6 |
+| A disk error stops another torrent too | `torrent-error` 2, crash 1 |
+| Delete all files but the last | `file-not-deleted` 147 |
+| A new name is not saved; a category is not restored | `setting-lost` 2; 1 |
+| Cut a name, or a category, at 10 bytes | `setting-lost` 2; `text-changed` 3 |
+| An empty answer called JSON; a ratio of `nan` accepted | `api-bad-json` 9; 2 |
+| A recheck starts a stopped torrent that has an error | `paused-but-active` 1 of the seeds 1001 to 1800 |
+
+No answer header contains text from a request today, so `injected-header` was seen
+to fail only for trackers.
+
 Not proven by a breakage: `deleted-but-active`, `memory-leaked` and
 `start-failed`. `file-missing`, `queue-flaps`,
 `api-name-not-text`, `asked-again` and `downloaded-too-much` failed on real bugs.
@@ -149,7 +187,8 @@ The simulator does not replace focused tests. Of about 65 seeded bugs in
 nothing, so the bug no longer repeats a request ten times. Of the 22 that came with
 the restart work they found one, `magnet-metainfo-not-saved` (13 of these ran
 with only 46 seeds). The others are mostly about hostile peers, private torrents, encryption, uTP, web seeds, rate
-limits, login and disk errors, which the seeds do not have yet. Bugs in a short
+limits and login, which the seeds do not have yet. This count is from the first
+round, before hostile requests and disk errors. Bugs in a short
 time window, such as `delete-files-before-saved`, need the focused test that
 stops the daemon at every write.
 
@@ -159,8 +198,8 @@ stops the daemon at every write.
 
 | Bug | Why the suite missed it | Cheapest check | Simulator |
 |---|---|---|---|
-| B1 a torrent file chooses its directory | No test sent such a comment | Fuzz the upload parser with dictionary words | No: needs hostile parameters |
-| B2 header injection by a tracker URL | The same | The same | No |
+| B1 a torrent file chooses its directory | No test sent such a comment | Fuzz the upload parser with dictionary words | Yes since the second round |
+| B2 header injection by a tracker URL | The same | The same | Yes since the second round |
 | B3 downloads stop for ever | Tests had one peer, or answers in order | Any run with choking peers that must complete | Unaimed |
 | B4 delete or exit hangs while a tracker is silent | No test had a silent tracker and a real session | Limit on one pass of the main loop | Unaimed |
 | B5 chunked replies | Test trackers always sent a length | A tracker that uses all of HTTP/1.1 | Yes, by the tracker's random framing |
@@ -170,7 +209,7 @@ stops the daemon at every write.
 | B9 magnets never start | Tests called the metadata fetch directly | Add a magnet through the API | Yes, by the operation |
 | B10 announce storm of a magnet | Hidden by B9 | `announce-flood` | Possible now, not seen since the fix |
 | B11 use after free when a magnet is deleted | Hidden by B9 | Lifetime checks | Possible now, not seen since the fix |
-| B12 panic at offset -2^63 | Numbers were small | Extreme integers in every parameter | No: only limits get extreme values |
+| B12 panic at offset -2^63 | Numbers were small | Extreme integers in every parameter | Yes since the second round, in 1 of 150 seeds |
 | Tracker slots lost after timeouts | Close ended a receive in SimIO, but not in Linux | Contract test on real io_uring | Only the effect: `not-given-back` |
 | HTTP executor, c-ares lifetimes | The same; c-ares was never simulated | Contract test, thread sanitizer | The old code was not measured; c-ares no |
 
@@ -191,6 +230,9 @@ stops the daemon at every write.
 | A piece is fetched again while it is hashed or written | fixed | 2, 5, 61 on 676e497, with its switch |
 | A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | fixed | 73, 354 |
 | A tag or limit that is removed right after the torrent was added comes back (`adoptStarted`) | fixed | 725 on 746e093 |
+| A torrent that a disk error stopped and the user then stopped starts after a recheck | fixed | 1066 without the fix |
+| `max_ratio` of `nan`, `inf` or `1e999` is accepted, and `/app/preferences` is no longer JSON | fixed | 43, 46 without the fix |
+| `banPeers` calls its empty answer JSON | fixed | 6, 26, 35 without the fix |
 | The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
 | Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
 | Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |
@@ -207,17 +249,16 @@ stops the daemon at every write.
 
 ## Not Done Yet
 
-Wanted for a second round, roughly by value:
+Roughly by value:
 
-1. Hostile requests: words from a dictionary (`&savepath=`, CR LF, `..`) and
-   extreme integers in every parameter. This reaches B1, B2 and B12.
-2. Disk errors and a full disk.
-3. Peers that send wrong data, and private torrents.
-4. v2 and hybrid torrents; this reaches part (a) of B3.
-5. uTP and DHT. Both are off.
-6. Web seeds, and seeds with encryption.
-7. SQLite after a power cut. A kill keeps all that SQLite wrote; its pages are
-   not lost as those of the torrent files are.
+1. Peers that send wrong data, and private torrents.
+2. v2 and hybrid torrents; this reaches part (a) of B3.
+3. uTP and DHT. Both are off.
+4. Web seeds, and seeds with encryption.
+5. SQLite after a power cut, and on a broken or full disk. It is in `/dev/shm`,
+   outside the simulated disk.
+6. Hostile parameters for torrents that exist, where the right result needs a
+   model of the endpoint.
 
 ## Ideas That Were Rejected
 
