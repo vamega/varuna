@@ -96,16 +96,22 @@ pub fn isFree(port: u16) bool {
     return canBind(posix.SOCK.STREAM, port) and canBind(posix.SOCK.DGRAM, port);
 }
 
+/// Also tries loopback, because with SO_REUSEADDR BSD systems allow the wildcard
+/// address next to a socket on a specific one.
+fn canBind(socket_type: u32, port: u16) bool {
+    return canBindTo(.{ 0, 0, 0, 0 }, socket_type, port) and canBindTo(.{ 127, 0, 0, 1 }, socket_type, port);
+}
+
 /// Sets SO_REUSEADDR for TCP only. There it accepts a port whose old connections
 /// are in TIME_WAIT, as the daemon does. For UDP it would share a port in use.
-fn canBind(socket_type: u32, port: u16) bool {
+fn canBindTo(ip: [4]u8, socket_type: u32, port: u16) bool {
     const fd = posix.socket(posix.AF.INET, socket_type | posix.SOCK.CLOEXEC, 0) catch return false;
     defer posix.close(fd);
     if (socket_type == posix.SOCK.STREAM) {
         const one: c_int = 1;
         posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch return false;
     }
-    const addr = net.Address.initIp4(.{ 0, 0, 0, 0 }, port);
+    const addr = net.Address.initIp4(ip, port);
     posix.bind(fd, &addr.any, addr.getOsSockLen()) catch return false;
     return true;
 }

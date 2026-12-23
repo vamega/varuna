@@ -38,7 +38,7 @@ const ResourceSnapshot = struct {
 
 /// Count open file descriptors for the current process.
 fn countOpenFds() usize {
-    var dir = fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = fs.openDirAbsolute("/dev/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
 
     var count: usize = 0;

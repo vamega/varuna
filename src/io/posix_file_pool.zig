@@ -596,7 +596,11 @@ fn executeStatx(op: ifc.StatxOp) anyerror!void {
         };
     }
 
-    const st = try posix.fstatatZ(op.dir_fd, op.path, op.flags);
+    // `StatxOp.flags` holds Linux values, which differ elsewhere.
+    const nofollow = std.os.linux.AT.SYMLINK_NOFOLLOW;
+    if (op.flags & ~@as(u32, nofollow) != 0) return error.InvalidArgument;
+    const flags: u32 = if (op.flags & nofollow != 0) posix.AT.SYMLINK_NOFOLLOW else 0;
+    const st = try posix.fstatatZ(op.dir_fd, op.path, flags);
     op.buf.* = std.mem.zeroes(std.os.linux.Statx);
     op.buf.mask = op.mask;
     op.buf.blksize = @intCast(@max(st.blksize, 0));

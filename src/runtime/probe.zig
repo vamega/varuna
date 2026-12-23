@@ -5,7 +5,11 @@ const config_mod = @import("../config.zig");
 const kernel = @import("kernel.zig");
 const requirements = @import("requirements.zig");
 
-const ring_mod = @import("../io/ring.zig");
+const ring_mod = if (builtin.os.tag == .linux) @import("../io/ring.zig") else struct {
+    fn probe() bool {
+        return false;
+    }
+};
 const posix = @import("posix_compat");
 const RuntimeIoBackend = config_mod.RuntimeIoBackend;
 

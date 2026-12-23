@@ -65,10 +65,20 @@
 //! below so the rest of the stack can stay on the `EventLoopOf(IO)` contract.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
-const real_io_mod = @import("real_io.zig");
-const epoll_posix_io_mod = @import("epoll_posix_io.zig");
-const epoll_mmap_io_mod = @import("epoll_mmap_io.zig");
+const is_linux = builtin.os.tag == .linux;
+// These three compile only on Linux. Elsewhere, placeholder types stand in for
+// them, so that the comparisons below still work.
+const real_io_mod = if (is_linux) @import("real_io.zig") else struct {
+    pub const RealIO = opaque {};
+};
+const epoll_posix_io_mod = if (is_linux) @import("epoll_posix_io.zig") else struct {
+    pub const EpollPosixIO = opaque {};
+};
+const epoll_mmap_io_mod = if (is_linux) @import("epoll_mmap_io.zig") else struct {
+    pub const EpollMmapIO = opaque {};
+};
 const kqueue_posix_io_mod = @import("kqueue_posix_io.zig");
 const kqueue_mmap_io_mod = @import("kqueue_mmap_io.zig");
 const sim_io_mod = @import("sim_io.zig");

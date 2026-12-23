@@ -104,9 +104,24 @@ fn runDaemonWithSelectedBackend(
 ) !void {
     switch (selected_backend) {
         .auto => unreachable,
-        .io_uring => return runDaemonWithBackend(varuna.io.backend.IoUringBackend, allocator, cfg, stdout),
-        .epoll_posix => return runDaemonWithBackend(varuna.io.backend.EpollPosixBackend, allocator, cfg, stdout),
-        .epoll_mmap => return runDaemonWithBackend(varuna.io.backend.EpollMmapBackend, allocator, cfg, stdout),
+        .io_uring => {
+            if (comptime builtin.os.tag == .linux) {
+                return runDaemonWithBackend(varuna.io.backend.IoUringBackend, allocator, cfg, stdout);
+            }
+            return error.UnsupportedIoBackend;
+        },
+        .epoll_posix => {
+            if (comptime builtin.os.tag == .linux) {
+                return runDaemonWithBackend(varuna.io.backend.EpollPosixBackend, allocator, cfg, stdout);
+            }
+            return error.UnsupportedIoBackend;
+        },
+        .epoll_mmap => {
+            if (comptime builtin.os.tag == .linux) {
+                return runDaemonWithBackend(varuna.io.backend.EpollMmapBackend, allocator, cfg, stdout);
+            }
+            return error.UnsupportedIoBackend;
+        },
         .kqueue_posix => {
             if (comptime builtin.os.tag == .macos) {
                 return runDaemonWithBackend(varuna.io.backend.KqueuePosixBackend, allocator, cfg, stdout);

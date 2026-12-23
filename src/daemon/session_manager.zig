@@ -2683,12 +2683,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
 pub const SessionManager = SessionManagerOf(backend.RealIO);
 
-test "session manager add and list" {
-    // This test needs io_uring for PieceStore, so skip if unavailable
-    var ring = std.os.linux.IoUring.init(4, 0) catch return error.SkipZigTest;
-    ring.deinit();
-}
-
 test "formatPeerIp emits bare IPv4 with no port" {
     const allocator = std.testing.allocator;
     const addr = net.Address.initIp4(.{ 192, 168, 1, 100 }, 6881);

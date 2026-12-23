@@ -94,11 +94,11 @@ test "OutPacket stores pool handle plus small metadata" {
 // 4. fd leak detection helper
 // ═══════════════════════════════════════════════════════════════
 
-/// Count open file descriptors via /proc/self/fd.
+/// Count open file descriptors via /dev/fd.
 /// Useful for detecting fd leaks in tests that create sockets, files, etc.
 /// Returns 0 if /proc is unavailable (non-Linux or restricted).
 pub fn countOpenFds() usize {
-    var dir = fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = fs.openDirAbsolute("/dev/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();
@@ -143,6 +143,7 @@ pub fn countThreads() usize {
 }
 
 test "countThreads returns at least 1" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     // The main thread always exists.
     const threads = countThreads();
     try std.testing.expect(threads >= 1);

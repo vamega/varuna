@@ -1326,7 +1326,8 @@ fn freeDirMetadataSlice(allocator: std.mem.Allocator, entries: []MoveJob.DirMeta
 // ── Tests ─────────────────────────────────────────────────
 
 const testing = std.testing;
-const RealIO = @import("../io/real_io.zig").RealIO;
+const backend = @import("../io/backend.zig");
+const RealIO = backend.RealIO;
 const SimIO = @import("../io/sim_io.zig").SimIO;
 const Completion = ifc.Completion;
 const Result = ifc.Result;
@@ -1647,7 +1648,7 @@ test "MoveJob: requestCancel before event-loop start has no effect on a fresh jo
 }
 
 test "MoveJob: event-loop manifest move relocates one file without sibling damage" {
-    var io = RealIO.init(.{ .entries = 32 }) catch return error.SkipZigTest;
+    var io = backend.initWithCapacity(testing.allocator, 32) catch return error.SkipZigTest;
     defer io.deinit();
 
     var tmp = fs.tmpDir(.{});

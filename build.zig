@@ -50,8 +50,8 @@ pub fn build(b: *std.Build) void {
     const io_backend = b.option(
         IoBackend,
         "io",
-        "IO backend: 'io_uring' (Linux, default; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O), 'kqueue_posix' / 'kqueue_mmap' (macOS/BSD), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
-    ) orelse .io_uring;
+        "IO backend: 'io_uring' (default, except on macOS; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O), 'kqueue_posix' (default on macOS) / 'kqueue_mmap' (macOS/BSD), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
+    ) orelse if (target.result.os.tag == .macos) IoBackend.kqueue_posix else IoBackend.io_uring;
 
     const cares_mode = b.option(
         enum { system, bundled },
@@ -216,17 +216,13 @@ pub fn build(b: *std.Build) void {
         .{ .name = "thread_compat", .module = thread_compat_mod },
     };
 
-    // The daemon (varuna) and the thin RPC client (varuna-ctl) now route
-    // through `src/io/backend.zig`, which dispatches on `-Dio=`. They
-    // build under Linux-targeting production backends (`io_uring`,
-    // `epoll_posix`, `epoll_mmap`). The kqueue variants compile the IO
-    // module + tests for cross-compile validation but the daemon source
-    // still has Linux-specific deps (IoUring imports, SQLite, etc.) that
-    // need a separate macOS-port round before the daemon binary can build
-    // under kqueue. `-Dio=sim` always skips — the daemon doesn't
-    // meaningfully run against the in-process simulator (sim is for tests).
-    const build_daemon = target.result.os.tag == .linux and
-        (io_backend == .io_uring or io_backend == .epoll_posix or io_backend == .epoll_mmap);
+    // The daemon (varuna) and the thin RPC client (varuna-ctl) run on any
+    // backend that the target system has. The simulator is only for tests.
+    const build_daemon = switch (io_backend) {
+        .io_uring, .epoll_posix, .epoll_mmap => target.result.os.tag == .linux,
+        .kqueue_posix, .kqueue_mmap => target.result.os.tag == .macos,
+        .sim => false,
+    };
 
     // varuna-tools and varuna-perf are CLI / benchmark binaries that
     // stay hard-coded to io_uring (`src/app.zig`, `src/storage/verify.zig`,
