@@ -1,6 +1,6 @@
 # qBittorrent WebAPI Compatibility
 
-Varuna implements a subset of the [qBittorrent WebAPI v2](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-4.1)) for compatibility with WebUI clients such as [qui](https://github.com/autobrr/qui) and Flood.
+Varuna implements a subset of the [qBittorrent WebAPI v2](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)) for compatibility with WebUI clients such as [qui](https://github.com/autobrr/qui) and Flood.
 
 This document tracks which endpoints are implemented, which return placeholder data, and which are explicitly unsupported.
 
@@ -33,7 +33,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
 - `skip_checking`, `contentLayout`, `autoTMM`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored. Existing files are not checked on add, so start a recheck to use them.
 - `torrents/delete` gives 409 while the files of the torrent are moving.
-- A magnet link is added and listed, but it never fetches its metadata. This is a known bug outside `src/rpc/`.
+- A magnet link that fetches its metadata. `zig build test-magnets` downloads from magnet links, also from and to qBittorrent.
 - qBittorrent 5.3.1 (WebAPI 2.16) was compared once. It differs further: a login gives 204, a wrong password 401, a duplicate torrent 409, and there are new fields for tracker errors and share limit actions.
 
 ## Implemented Endpoints
