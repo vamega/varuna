@@ -87,7 +87,7 @@ zio has two faces: its `std.Io` table (limited like the std column) and its own 
 | poll on a descriptor | Missing | Direct | Missing |
 | cancel one operation | Cancel its task. A batch can only be cancelled as a whole | Direct | Tasks |
 | `closeSocket` ends everything on it | Not promised | Not promised | Its own waiters do end |
-| registered buffers | Missing | Missing | Missing. We do not use them either: `FixedBufferPool` (`ring.zig:11`) has no caller except its test |
+| registered buffers | Missing | Missing | Missing. We do not use them either |
 | linking or batching requests | Hidden in the backend | Batched per loop pass; no public linking | None |
 
 ## Evidence
@@ -182,8 +182,7 @@ In order of value, all small and independent. None is needed soon.
 1. Correct `docs/io-abstraction-plan.md:20-33` and link it from `STATUS.md:32`, which gives no reason today.
 2. Borrow from Marionette, as ideas or MIT code: names that need a directory sync and torn sectors for our disk; a sweep over every crash point; "unmodeled" records.
 3. If a new, separate component would be clearer as straight code, try **(d1)** on it. An experiment with `zio.coro` on SimIO and RealIO already worked (`docs/io-abstraction-plan.md:41`). Good first candidate: the HTTP tracker client; a poor one: peers. The RPC server is harder than it looks, since its handlers touch the state of the main loop.
-4. Remove the unused `FixedBufferPool`.
-5. Marionette fits a *new* tool or library already written on `std.Io`, today.
+4. Marionette fits a *new* tool or library already written on `std.Io`, today.
 
 ## What Would Change This Recommendation
 
