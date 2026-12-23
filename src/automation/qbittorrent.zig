@@ -33,10 +33,9 @@ const utp_close: checks.KnownBug = .{
     .err = error.Stalled,
     .reason = "varuna never tells a uTP peer that it closes: cleanupPeer drops the RESET packet (src/io/event_loop.zig)",
 };
-const mixed_stream: checks.KnownBug = .{
-    .err = error.Stalled,
-    .sometimes = true,
-    .reason = "the rest of a partial send goes out after the next message, see the scenario slow-reader",
+const lost_pieces: checks.KnownBug = .{
+    .err = error.WrongByteCount,
+    .reason = "a clean stop does not sync or record the pieces of the last 30 s, so varuna downloads them again (src/main.zig, persistNewCompletions)",
 };
 
 const cells = [_]Cell{
@@ -45,23 +44,21 @@ const cells = [_]Cell{
     .{ .name = "leech-tcp-plain", .varuna = .leeches, .encryption = .off },
     .{ .name = "leech-utp-encrypted", .varuna = .leeches, .transport = .utp },
     .{ .name = "leech-utp-plain", .varuna = .leeches, .transport = .utp, .encryption = .off },
-    .{ .name = "seed-tcp-encrypted", .varuna = .seeds, .known_bug = mixed_stream },
-    .{ .name = "seed-tcp-plain", .varuna = .seeds, .encryption = .off, .known_bug = mixed_stream },
+    .{ .name = "seed-tcp-encrypted", .varuna = .seeds },
+    .{ .name = "seed-tcp-plain", .varuna = .seeds, .encryption = .off },
     .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp, .known_bug = .{ .err = error.Stalled, .reason = "varuna cannot do this: its uTP side does not answer an encrypted handshake" } },
     .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
     // The other properties one at a time, in both directions.
     .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = two_hashes },
     .{ .name = "leech-v2", .varuna = .leeches, .version = .v2, .known_bug = two_hashes },
-    .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "magnets never start (B9)" } },
-    .{ .name = "leech-restart", .varuna = .leeches, .restart = true, .known_bug = .{
-        .err = error.WrongByteCount,
-        .reason = "a clean stop does not sync or record the pieces of the last 30 s, so varuna downloads them again (src/main.zig, persistNewCompletions)",
-    } },
-    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
+    .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "varuna asks for metadata with a plaintext handshake, even with encryption forced, and a peer that needs encryption refuses it (src/io/metadata_handler.zig)" } },
+    .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
+    .{ .name = "leech-restart", .varuna = .leeches, .restart = true, .known_bug = lost_pieces },
+    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = lost_pieces },
     .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid, .known_bug = two_hashes },
     .{ .name = "seed-v2", .varuna = .seeds, .version = .v2, .known_bug = .{ .err = error.Timeout, .reason = "a recheck of a pure v2 torrent never ends" } },
-    .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet, .known_bug = mixed_stream },
-    .{ .name = "seed-restart", .varuna = .seeds, .restart = true, .known_bug = mixed_stream },
+    .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
+    .{ .name = "seed-restart", .varuna = .seeds, .restart = true },
     .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
 };
 

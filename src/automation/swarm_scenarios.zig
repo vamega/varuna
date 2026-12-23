@@ -38,12 +38,10 @@ const scenarios = [_]Scenario{
     .{
         .name = "reused-slot",
         .run = runReusedSlot,
-        .known_bug = .{ .err = error.BadHandshake, .reason = "a block read for a peer that left goes to the next peer in its slot: PendingPieceRead has only the slot number (src/io/seed_handler.zig)" },
     },
     .{
         .name = "slow-reader",
         .run = runSlowReader,
-        .known_bug = .{ .err = error.StreamBroken, .reason = "blocks for a slow peer mix: the rest of a partial send goes out after the next message (fixed on sim/whole-daemon)" },
     },
     .{
         .name = "torrent-list",
@@ -58,7 +56,6 @@ const scenarios = [_]Scenario{
     .{
         .name = "empty-file",
         .run = runEmptyFile,
-        .known_bug = .{ .err = error.TorrentFailed, .reason = "a torrent with an empty file never starts: fallocate refuses length 0 (src/storage/writer.zig)" },
     },
 };
 
