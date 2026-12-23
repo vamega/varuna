@@ -853,7 +853,7 @@
         .name = "lost-piece-counts-as-arrived",
         .file = "src/io/peer_policy.zig",
         .old = "    if (tc.piece_tracker) |pt| pt.forgetArrived(piece_index);\n",
-        .new = "",
+        .new = "    if (tc.piece_tracker == null) return;\n",
     },
     .{
         .name = "peers-send-what-a-web-seed-sent",
