@@ -475,4 +475,58 @@
         .old = "\n    refillWaitingPeers(self);\n",
         .new = "\n    if (self.active_peer_slots.items.len > 60_000) refillWaitingPeers(self);\n",
     },
+    .{
+        .name = "checking-torrent-holds-no-slot",
+        .file = "src/daemon/queue_manager.zig",
+        .old = "                .paused, .stopped, .@\"error\" => return null,\n                .checking, .metadata_fetching, .downloading",
+        .new = "                .paused, .stopped, .@\"error\", .checking, .metadata_fetching => return null,\n                .downloading",
+    },
+    .{
+        .name = "queued-seed-counts-as-download",
+        .file = "src/daemon/queue_manager.zig",
+        .old = "return if (session.isFinished()) &self.uploads",
+        .new = "return if (session.state == .seeding and session.isFinished()) &self.uploads",
+    },
+    .{
+        .name = "stopped-seed-counts-as-download",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "return self.was_finished orelse (self.completion_on > 0);",
+        .new = "return false;",
+    },
+    .{
+        .name = "lone-file-without-folder",
+        .file = "src/torrent/metainfo.zig",
+        .old = "return self.files.len > 1 or self.lone_file_has_folder;",
+        .new = "return self.files.len > 1;",
+    },
+    .{
+        .name = "misplaced-file-trusted",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "            try self.checkFileWithoutFolder(session);\n",
+        .new = "",
+    },
+    .{
+        .name = "web-seed-refused-piece-kept",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "            if (tc.piece_tracker) |pt| pt.releasePiece(piece_index);\n            continue;\n        };\n        submitted",
+        .new = "            continue;\n        };\n        submitted",
+    },
+    .{
+        .name = "unsent-request-keeps-block",
+        .file = "src/io/peer_policy.zig",
+        .old = "    self.refill_needed = true;\n    var i: usize = 0;",
+        .new = "    var i: usize = requests.len;",
+    },
+    .{
+        .name = "unsent-request-moves-cipher",
+        .file = "src/io/peer_policy.zig",
+        .old = "        peer.crypto.encrypt = cipher;\n",
+        .new = "        _ = cipher;\n",
+    },
+    .{
+        .name = "no-completed-after-recheck",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "const downloaded_some = recheck.written.count > 0;",
+        .new = "const downloaded_some = recheck.written.count > recheck.piece_count;",
+    },
 }
