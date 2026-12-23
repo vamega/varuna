@@ -1,0 +1,41 @@
+size 50x12
+--- text
+ ◆ varuna  ● online    ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
+╭ 2 Torrents · 12 ───────────────────────────────╮
+│   Name ▲                      Done        Down │
+│ ↑ archlinux-2026.12.01-x86…   100%             ┃
+│ ↑ Big Buck Bunny (2008) [1…   100%             ┃
+│ ! blender-open-movies-coll…  40.0%             ┃
+│ ↑ debian-13.2.0-amd64-neti…   100%             ┃
+│ ◇ evil�[2J�]0;owned��31m n…   0.0%             │
+│ ‖ fedora-workstation-43-x8…  12.0%             │
+│ ✓ librivox-war-and-peace-c…   100%             │
+╰────────────────────────────────────────────────╯
+ space pause/resume  a add  d remove      ? help
+--- styles
+.aaaaaaaa..bbcccccc....d.dddddddddd..e.eeeeeeeee
+ffaaaaaaaaaaaaaaafffffffffffffffffffffffffffffffff
+f...aaaa.f......................cccc........cccc.f
+fghggggggggggggggggggggggggggggghhhhgggggggggggggf
+f.e.............................cccc.............f
+f.i.jjjjjjjjjjjjjjjjjjjjjjjjj....................f
+f.e.............................cccc.............f
+f.k..............................................f
+f.l..............................................f
+f.m.............................cccc.............f
+ffffffffffffffffffffffffffffffffffffffffffffffffff
+.aaaaa.cccccccccccc..a.ccc..a.cccccc......a.cccc
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#7aa2f7
+g fg=#e4e9ff bg=#2f3f6b bold
+h fg=#7982a9 bg=#2f3f6b bold
+i fg=#f7768e bold
+j fg=#f7768e
+k fg=#bb9af7 bold
+l fg=#e0af68 bold
+m fg=#73daca bold

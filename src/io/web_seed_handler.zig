@@ -4,11 +4,11 @@ const log = std.log.scoped(.web_seed);
 
 const TorrentContext = @import("types.zig").TorrentContext;
 const TorrentId = @import("types.zig").TorrentId;
-const encodeUserData = @import("types.zig").encodeUserData;
 const WebSeedManager = @import("../net/web_seed.zig").WebSeedManager;
 const MultiPieceRange = @import("../net/web_seed.zig").MultiPieceRange;
 const Hasher = @import("hasher.zig").Hasher;
-const http = @import("http_parse.zig");
+const http_text = @import("../net/http_text.zig");
+const Url = @import("../net/url.zig").Url;
 const storage = @import("../storage/root.zig");
 const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const peer_handler = @import("peer_handler.zig");
@@ -230,9 +230,9 @@ fn submitMultiPieceRangeRequest(
     };
     defer el.allocator.free(url);
 
-    // Allocate a heap RangeContext so the callback can find us.
-    // Freed in the completion callback.
-    const ctx = el.allocator.create(RangeContext) catch return error.OutOfMemory;
+    // Heap RangeContext so the callback can find us. The callback frees it.
+    const ctx = try el.allocator.create(RangeContext);
+    errdefer el.allocator.destroy(ctx);
     ctx.* = .{
         .event_loop = el,
         .slot_index = slot_idx,
@@ -240,71 +240,24 @@ fn submitMultiPieceRangeRequest(
         .range_end = range.range_end,
     };
 
-    var job = HttpExecutor.Job{
-        .context = @ptrCast(ctx),
-        .on_complete = webSeedRangeCompleteFor(EventLoop, HttpExecutor),
-    };
+    var job = try HttpExecutor.Job.init(
+        @ptrCast(ctx),
+        webSeedRangeCompleteFor(EventLoop, HttpExecutor),
+        try Url.parse(url),
+    );
 
-    // Set the URL (job.url is a fixed-size array)
-    if (url.len > job.url.len) {
-        el.allocator.destroy(ctx);
-        return error.UrlTooLong;
-    }
-    @memcpy(job.url[0..url.len], url);
-    job.url_len = @intCast(url.len);
-
-    // Extract host from URL for the executor's per-host tracking
-    if (extractHost(url)) |host| {
-        if (host.len <= job.host.len) {
-            @memcpy(job.host[0..host.len], host);
-            job.host_len = @intCast(host.len);
-        }
-    }
-
-    // Set Range header
-    var range_hdr_buf: [128]u8 = undefined;
-    const range_hdr = std.fmt.bufPrint(&range_hdr_buf, "Range: bytes={d}-{d}", .{
+    var range_hdr_buf: [HttpExecutor.max_header_len]u8 = undefined;
+    const range_hdr = try std.fmt.bufPrint(&range_hdr_buf, "Range: bytes={d}-{d}", .{
         range.range_start,
         range.range_end,
-    }) catch {
-        el.allocator.destroy(ctx);
-        return error.RangeHeaderTooLong;
-    };
-    job.extra_headers[0] = HttpExecutor.ExtraHeader.set(range_hdr);
+    });
+    job.extra_headers[0] = try HttpExecutor.ExtraHeader.set(range_hdr);
 
-    // Set target buffer so the body is written directly into the run buffer
+    // The body is written directly into the run buffer.
     job.target_buf = run_buf;
     job.target_offset = range.buf_offset;
 
-    he.submit(job) catch |err| {
-        el.allocator.destroy(ctx);
-        return err;
-    };
-}
-
-/// Extract hostname from a URL (http://host:port/... -> host or host:port).
-fn extractHost(url: []const u8) ?[]const u8 {
-    // Skip scheme
-    const after_scheme = if (std.mem.indexOf(u8, url, "://")) |idx|
-        url[idx + 3 ..]
-    else
-        url;
-
-    // Find end of host (next '/' or end)
-    const end = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
-    if (end == 0) return null;
-
-    // Strip userinfo if present
-    const host_port = if (std.mem.indexOfScalar(u8, after_scheme[0..end], '@')) |at|
-        after_scheme[at + 1 .. end]
-    else
-        after_scheme[0..end];
-
-    // Strip port (host only, no :port)
-    if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |colon| {
-        return host_port[0..colon];
-    }
-    return host_port;
+    try he.submit(job);
 }
 
 const RangeResponse = struct {
@@ -327,7 +280,8 @@ fn validateRangeResponse(response: RangeResponse, expected: ExpectedRange) error
     if (response.target_bytes_written != expected_len) return error.InvalidRangeResponse;
 
     const headers = response.headers orelse return error.InvalidRangeResponse;
-    if (http.parseContentLength(headers)) |content_len| {
+    const content_length = http_text.contentLength(headers) catch return error.InvalidRangeResponse;
+    if (content_length) |content_len| {
         if (content_len != expected_len) return error.InvalidRangeResponse;
     }
 
@@ -346,7 +300,7 @@ fn validateRangeResponse(response: RangeResponse, expected: ExpectedRange) error
 }
 
 fn contentRangeMatches(headers: []const u8, expected: ExpectedRange) bool {
-    const value = extractHttpHeader(headers, "content-range") orelse return false;
+    const value = http_text.findHeader(headers, "content-range") orelse return false;
     if (!std.ascii.startsWithIgnoreCase(value, "bytes")) return false;
     if (value.len == "bytes".len) return false;
     if (value["bytes".len] != ' ' and value["bytes".len] != '\t') return false;
@@ -359,17 +313,6 @@ fn contentRangeMatches(headers: []const u8, expected: ExpectedRange) bool {
     const start = std.fmt.parseInt(u64, std.mem.trim(u8, byte_range[0..dash], " \t"), 10) catch return false;
     const end = std.fmt.parseInt(u64, std.mem.trim(u8, byte_range[dash + 1 ..], " \t"), 10) catch return false;
     return start == expected.range_start and end == expected.range_end;
-}
-
-fn extractHttpHeader(headers: []const u8, name: []const u8) ?[]const u8 {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (line[0..colon].len != name.len) continue;
-        if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) continue;
-        return std.mem.trim(u8, line[colon + 1 ..], " \t");
-    }
-    return null;
 }
 
 /// HttpExecutor completion callback for a single range request.
@@ -738,20 +681,6 @@ fn failSlot(el: anytype, slot: *WebSeedSlot) void {
 
 // ── Tests ────────────────────────────────────────────────
 
-test "extractHost parses http url" {
-    // extractHost returns the bare hostname, stripping any explicit port.
-    // (Origin-style port preservation was removed; per-host tracking now
-    // groups by hostname only.)
-    try std.testing.expectEqualStrings("example.com", extractHost("http://example.com/path/file").?);
-    try std.testing.expectEqualStrings("example.com", extractHost("http://example.com:8080/path/file").?);
-    try std.testing.expectEqualStrings("example.com", extractHost("https://example.com/").?);
-    try std.testing.expectEqualStrings("example.com", extractHost("http://example.com").?);
-}
-
-test "extractHost handles userinfo" {
-    try std.testing.expectEqualStrings("example.com", extractHost("http://user:pass@example.com/path").?);
-}
-
 test "WebSeedSlot reset" {
     var slot = WebSeedSlot{
         .state = .downloading,
@@ -881,7 +810,7 @@ const FakeWebSeedServer = struct {
     }
 
     fn parseFakeRange(line: []const u8) ?struct { start: usize, end: usize } {
-        const value = extractHttpHeader(line, "range") orelse return null;
+        const value = http_text.findHeader(line, "range") orelse return null;
         if (!std.ascii.startsWithIgnoreCase(value, "bytes=")) return null;
         const spec = value["bytes=".len..];
         const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return null;
@@ -915,21 +844,20 @@ const FakeHttpExecutor = struct {
         err: ?anyerror = null,
     };
 
+    pub const max_header_len = 256;
+
     pub const ExtraHeader = struct {
         data: [max_header_len]u8 = undefined,
         len: u16 = 0,
-
-        const max_header_len = 256;
 
         pub fn slice(self: *const ExtraHeader) []const u8 {
             return self.data[0..self.len];
         }
 
-        pub fn set(value: []const u8) ExtraHeader {
-            var h = ExtraHeader{};
-            const copy_len = @min(value.len, max_header_len);
-            @memcpy(h.data[0..copy_len], value[0..copy_len]);
-            h.len = @intCast(copy_len);
+        pub fn set(value: []const u8) error{TooLong}!ExtraHeader {
+            if (value.len > max_header_len) return error.TooLong;
+            var h = ExtraHeader{ .len = @intCast(value.len) };
+            @memcpy(h.data[0..value.len], value);
             return h;
         }
     };
@@ -937,16 +865,13 @@ const FakeHttpExecutor = struct {
     pub const Job = struct {
         context: *anyopaque,
         on_complete: CompletionFn,
-        url: [max_url_len]u8 = undefined,
-        url_len: u16 = 0,
-        host: [max_host_len]u8 = undefined,
-        host_len: u8 = 0,
         extra_headers: [max_extra_headers]ExtraHeader = @as([max_extra_headers]ExtraHeader, @splat(.{})),
         target_buf: ?[]u8 = null,
         target_offset: u32 = 0,
 
-        const max_host_len = 253;
-        const max_url_len = 2048;
+        pub fn init(context: *anyopaque, on_complete: CompletionFn, _: Url) error{UrlTooLong}!Job {
+            return .{ .context = context, .on_complete = on_complete };
+        }
     };
 
     pub fn submit(self: *FakeHttpExecutor, job: Job) !void {

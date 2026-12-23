@@ -8,18 +8,26 @@
 //! enforceable at the build, not just a doc-comment promise.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const linux = std.os.linux;
+const net = @import("net_compat");
+const thread = @import("thread_compat");
 const testing = std.testing;
 
 const varuna = @import("varuna");
 const ifc = varuna.io.io_interface;
-const RealIO = varuna.io.real_io.RealIO;
 const SimIO = varuna.io.sim_io.SimIO;
-const EpollPosixIO = varuna.io.epoll_posix_io.EpollPosixIO;
-const EpollMmapIO = varuna.io.epoll_mmap_io.EpollMmapIO;
 const KqueuePosixIO = varuna.io.kqueue_posix_io.KqueuePosixIO;
 const KqueueMmapIO = varuna.io.kqueue_mmap_io.KqueueMmapIO;
+
+const is_linux = builtin.os.tag == .linux;
+const RealIO = if (is_linux) varuna.io.real_io.RealIO else void;
+/// The backends of this system that wait for readiness.
+const ready_backends = if (is_linux)
+    .{ varuna.io.epoll_posix_io.EpollPosixIO, varuna.io.epoll_mmap_io.EpollMmapIO }
+else
+    .{ KqueuePosixIO, KqueueMmapIO };
 
 const Completion = ifc.Completion;
 const Result = ifc.Result;
@@ -65,10 +73,9 @@ fn requireBackendMethods(comptime IO: type) void {
 }
 
 comptime {
-    requireBackendMethods(RealIO);
+    if (is_linux) requireBackendMethods(RealIO);
     requireBackendMethods(SimIO);
-    requireBackendMethods(EpollPosixIO);
-    requireBackendMethods(EpollMmapIO);
+    for (ready_backends) |IO| requireBackendMethods(IO);
     requireBackendMethods(KqueuePosixIO);
     requireBackendMethods(KqueueMmapIO);
 }
@@ -378,10 +385,249 @@ fn runDirectoryOpsRoundTrip(
     }
 }
 
+/// `closeSocket` must complete a recv that is waiting on the socket, and the
+/// buffer must be the caller's again from then on.
+fn runCloseEndsRecv(comptime IO: type, io: *IO, fds: [2]posix.fd_t) !void {
+    var buf: [4]u8 = "keep".*;
+    var c = Completion{};
+    var counter = Counter{};
+    try io.recv(.{ .fd = fds[0], .buf = &buf }, &c, &counter, counterCallback);
+    try io.tick(0);
+    io.closeSocket(fds[0]);
+    try expectCanceled(io, &counter);
+
+    var send_c = Completion{};
+    var send_counter = Counter{};
+    try io.send(.{ .fd = fds[1], .buf = "late", .flags = posix.MSG.NOSIGNAL }, &send_c, &send_counter, counterCallback);
+    while (send_counter.fires == 0) try io.tick(1);
+    try testing.expectEqualStrings("keep", &buf);
+}
+
+fn tickUntil(io: anytype, fires: *const u32, expected: u32) !void {
+    for (0..1000) |_| {
+        if (fires.* >= expected) break;
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(expected, fires.*);
+}
+
+/// Run the loop for long enough that a stale event or timer would show up.
+fn settle(io: anytype) !void {
+    for (0..30) |_| {
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+}
+
+fn expectCanceled(io: anytype, counter: *Counter) !void {
+    try tickUntil(io, &counter.fires, 1);
+    switch (counter.last_result.?) {
+        inline .recv, .send, .recvmsg, .accept, .poll => |r| try testing.expectError(error.OperationCanceled, r),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+/// The same for the other operations that wait on a descriptor. An eventfd is
+/// included because `shutdown(2)` would not wake it. `tick_first` decides if
+/// the backend has handed the operations to the kernel before the close.
+fn runCloseEndsWaits(comptime IO: type, io: *IO, tick_first: bool) !void {
+    var counters: [5]Counter = @splat(.{});
+    var completions: [5]Completion = @splat(.{});
+
+    const listener = try boundSocket(posix.SOCK.STREAM);
+    try posix.listen(listener, 1);
+    try io.accept(.{ .fd = listener, .multishot = true }, &completions[0], &counters[0], counterCallback);
+
+    const datagram = try boundSocket(posix.SOCK.DGRAM);
+    var buf: [16]u8 = undefined;
+    var iov = [1]posix.iovec{.{ .base = &buf, .len = buf.len }};
+    var msg = std.mem.zeroes(posix.msghdr);
+    msg.iov = &iov;
+    msg.iovlen = 1;
+    try io.recvmsg(.{ .fd = datagram, .msg = &msg }, &completions[1], &counters[1], counterCallback);
+
+    const event = try posix.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+    try io.poll(.{ .fd = event, .events = posix.POLL.IN }, &completions[2], &counters[2], counterCallback);
+
+    // Two sends wait on the same socket.
+    const stream = try socketpair();
+    defer posix.close(stream[1]);
+    while (posix.send(stream[0], &@as([1024]u8, @splat('x')), 0)) |_| {} else |_| {}
+    for (completions[3..], counters[3..]) |*c, *counter| {
+        try io.send(.{ .fd = stream[0], .buf = &@as([1024]u8, @splat('x')) }, c, counter, counterCallback);
+    }
+
+    if (tick_first) try io.tick(0);
+    for (&counters) |counter| try testing.expectEqual(@as(u32, 0), counter.fires);
+    for ([_]posix.fd_t{ listener, datagram, event, stream[0] }) |fd| io.closeSocket(fd);
+    for (&counters) |*counter| try expectCanceled(io, counter);
+}
+
+/// Once `cancel` has ended a recv, readiness must not reach its completion.
+fn runCancelEndsRecv(comptime IO: type, io: *IO) !void {
+    const fds = try socketpair();
+    defer for (fds) |fd| posix.close(fd);
+
+    var buf: [4]u8 = "keep".*;
+    var c = Completion{};
+    var counter = Counter{};
+    try io.recv(.{ .fd = fds[0], .buf = &buf }, &c, &counter, counterCallback);
+    try io.tick(0);
+
+    var cancel_c = Completion{};
+    var cancel_counter = Counter{};
+    try io.cancel(.{ .target = &c }, &cancel_c, &cancel_counter, counterCallback);
+    try expectCanceled(io, &counter);
+    try tickUntil(io, &cancel_counter.fires, 1);
+
+    _ = try posix.send(fds[1], "late", 0);
+    try settle(io);
+    try testing.expectEqual(@as(u32, 1), counter.fires);
+    try testing.expectEqualStrings("keep", &buf);
+}
+
+const Listener = struct {
+    fd: posix.fd_t,
+    addr: net.Address,
+
+    fn init(backlog: u32) !Listener {
+        const fd = try boundSocket(posix.SOCK.STREAM);
+        try posix.listen(fd, backlog);
+        var self = Listener{ .fd = fd, .addr = undefined };
+        var len: posix.socklen_t = @sizeOf(net.Address);
+        try posix.getsockname(fd, &self.addr.any, &len);
+        return self;
+    }
+
+    /// Start a connection outside the backend under test.
+    fn dial(self: *const Listener) !posix.fd_t {
+        const fd = try boundSocket(posix.SOCK.STREAM);
+        posix.connect(fd, &self.addr.any, self.addr.getOsSockLen()) catch {};
+        return fd;
+    }
+};
+
+/// A connect that succeeds must not leave its deadline behind.
+fn runConnectBeforeDeadline(comptime IO: type, io: *IO) !void {
+    const listener = try Listener.init(1);
+    defer posix.close(listener.fd);
+    const fd = try boundSocket(posix.SOCK.STREAM);
+    defer posix.close(fd);
+
+    var c = Completion{};
+    var counter = Counter{};
+    try io.connect(.{ .fd = fd, .addr = listener.addr, .deadline_ns = 20 * std.time.ns_per_ms }, &c, &counter, counterCallback);
+    try tickUntil(io, &counter.fires, 1);
+    try counter.last_result.?.connect;
+    try settle(io);
+    try testing.expectEqual(@as(u32, 1), counter.fires);
+}
+
+/// A connect that reaches its deadline must get no event from the socket.
+fn runConnectAfterDeadline(comptime IO: type, io: *IO) !void {
+    // With a full backlog, the handshake stops until something is accepted.
+    const listener = try Listener.init(1);
+    defer posix.close(listener.fd);
+    var fillers: [8]posix.fd_t = undefined;
+    for (&fillers) |*fd| fd.* = try listener.dial();
+    defer for (fillers) |fd| posix.close(fd);
+
+    const fd = try boundSocket(posix.SOCK.STREAM);
+    defer posix.close(fd);
+    var c = Completion{};
+    var counter = Counter{};
+    try io.connect(.{ .fd = fd, .addr = listener.addr, .deadline_ns = std.time.ns_per_ms }, &c, &counter, counterCallback);
+    try tickUntil(io, &counter.fires, 1);
+    // io_uring does not say that it was the deadline.
+    const expected = if (is_linux) error.OperationCanceled else error.ConnectionTimedOut;
+    try testing.expectError(expected, counter.last_result.?.connect);
+
+    // The kernel tries again after about a second, and connects.
+    for (0..5000) |_| {
+        if (posix.accept(listener.fd, null, null, 0)) |conn| posix.close(conn) else |_| {}
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+        var peer: net.Address = undefined;
+        var peer_len: posix.socklen_t = @sizeOf(net.Address);
+        if (std.c.getpeername(fd, &peer.any, &peer_len) == 0) break;
+    } else return error.TestTimedOut;
+    try settle(io);
+    try testing.expectEqual(@as(u32, 1), counter.fires);
+}
+
+const AcceptLog = struct {
+    accepted: u32 = 0,
+    canceled: u32 = 0,
+    failed: u32 = 0,
+
+    fn callback(userdata: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
+        const self: *AcceptLog = @ptrCast(@alignCast(userdata.?));
+        if (result.accept) |accepted| {
+            posix.close(accepted.fd);
+            self.accepted += 1;
+        } else |err| if (err == error.OperationCanceled) {
+            self.canceled += 1;
+        } else {
+            self.failed += 1;
+        }
+        return .rearm;
+    }
+};
+
+/// A multishot accept delivers every connection, and ends once when its
+/// listener closes, although the callback always asks for more.
+fn runMultishotAccept(comptime IO: type, io: *IO) !void {
+    for ([_]bool{ true, false }) |tick_before_close| {
+        const listener = try Listener.init(8);
+        var clients: [3]posix.fd_t = @splat(-1);
+        defer for (clients) |fd| if (fd >= 0) posix.close(fd);
+        clients[0] = try listener.dial();
+        thread.sleep(10 * std.time.ns_per_ms);
+
+        var c = Completion{};
+        var log = AcceptLog{};
+        try io.accept(.{ .fd = listener.fd, .multishot = true }, &c, &log, AcceptLog.callback);
+        if (tick_before_close) {
+            for (clients[1..], 1..) |*fd, n| {
+                try tickUntil(io, &log.accepted, @intCast(n));
+                fd.* = try listener.dial();
+            }
+            try tickUntil(io, &log.accepted, 3);
+        }
+        // Without a tick, a backend may still hold the accepted connection.
+        io.closeSocket(listener.fd);
+        try tickUntil(io, &log.canceled, 1);
+        try settle(io);
+        try testing.expectEqual(AcceptLog{ .accepted = log.accepted, .canceled = 1 }, log);
+    }
+}
+
+fn socketpair() ![2]posix.fd_t {
+    const fds = try posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    for (fds) |fd| try posix.setNonblocking(fd);
+    return fds;
+}
+
+fn boundSocket(sock_type: u32) !posix.fd_t {
+    const fd = try posix.socket(posix.AF.INET, sock_type | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
+    const addr = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+    try posix.bind(fd, &addr.any, addr.getOsSockLen());
+    return fd;
+}
+
 // ── Drain helpers per backend ─────────────────────────────
 
 fn drainReal(io: *RealIO) !void {
     try io.tick(1);
+}
+
+fn drainReady(comptime IO: type) fn (io: *IO) anyerror!void {
+    return struct {
+        fn drain(io: *IO) !void {
+            try io.tick(1);
+        }
+    }.drain;
 }
 
 fn drainSim(io: *SimIO) !void {
@@ -390,34 +636,112 @@ fn drainSim(io: *SimIO) !void {
 
 // ── Tests ─────────────────────────────────────────────────
 
-test "RealIO and SimIO both deliver a single timeout" {
-    // SimIO branch — runs unconditionally.
+test "every backend delivers a single timeout" {
     {
         var io = try SimIO.init(testing.allocator, .{});
         defer io.deinit();
         try runTimeoutOnce(SimIO, &io, drainSim);
     }
-
-    // RealIO branch — skip if io_uring is unavailable.
-    {
-        var io = RealIO.init(.{ .entries = 16 }) catch return;
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
         defer io.deinit();
-        try runTimeoutOnce(RealIO, &io, drainReal);
+        try runTimeoutOnce(IO, &io, drainReady(IO));
+    }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return;
+    defer io.deinit();
+    try runTimeoutOnce(RealIO, &io, drainReal);
+}
+
+test "closeSocket ends every operation waiting on the descriptor" {
+    {
+        var io = try SimIO.init(testing.allocator, .{ .socket_capacity = 2 });
+        defer io.deinit();
+        try runCloseEndsRecv(SimIO, &io, try io.createSocketpair());
+    }
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runCloseEndsRecv(IO, &io, try socketpair());
+        for ([_]bool{ true, false }) |tick_first| try runCloseEndsWaits(IO, &io, tick_first);
+    }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try runCloseEndsRecv(RealIO, &io, try socketpair());
+    for ([_]bool{ true, false }) |tick_first| try runCloseEndsWaits(RealIO, &io, tick_first);
+}
+
+test "a canceled recv gets no later event" {
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runCancelEndsRecv(IO, &io);
+    }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try runCancelEndsRecv(RealIO, &io);
+}
+
+test "a connect that succeeds drops its deadline" {
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runConnectBeforeDeadline(IO, &io);
+    }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try runConnectBeforeDeadline(RealIO, &io);
+}
+
+test "a connect that reaches its deadline gets no later event" {
+    if (is_linux) { // the epoll backends ignore the deadline
+        var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+        defer io.deinit();
+        return runConnectAfterDeadline(RealIO, &io);
+    }
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runConnectAfterDeadline(IO, &io);
     }
 }
 
-test "RealIO and SimIO both report OperationNotFound for stray cancels" {
+test "closing a listener ends its multishot accept once" {
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runMultishotAccept(IO, &io);
+    }
+}
+
+test "RealIO queues more operations than its ring has entries" {
+    if (!is_linux) return error.SkipZigTest;
+    var io = RealIO.init(.{ .entries = 2 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    var counter = Counter{};
+    var completions: [5]Completion = @splat(.{});
+    for (&completions) |*c| try io.timeout(.{ .ns = 1 }, c, &counter, counterCallback);
+    while (counter.fires < completions.len) try io.tick(1);
+}
+
+test "every backend reports OperationNotFound for stray cancels" {
     {
         var io = try SimIO.init(testing.allocator, .{});
         defer io.deinit();
         try runCancelOfNothing(SimIO, &io, drainSim);
     }
-
-    {
-        var io = RealIO.init(.{ .entries = 16 }) catch return;
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
         defer io.deinit();
-        try runCancelOfNothing(RealIO, &io, drainReal);
+        try runCancelOfNothing(IO, &io, drainReady(IO));
     }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return;
+    defer io.deinit();
+    try runCancelOfNothing(RealIO, &io, drainReal);
 }
 
 test "RealIO and SimIO both perform fd-relative directory ops" {
@@ -426,13 +750,10 @@ test "RealIO and SimIO both perform fd-relative directory ops" {
         defer io.deinit();
         try runDirectoryOpsRoundTrip(SimIO, &io, posix.AT.FDCWD, drainSim);
     }
-
-    {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-
-        var io = RealIO.init(.{ .entries = 16 }) catch return;
-        defer io.deinit();
-        try runDirectoryOpsRoundTrip(RealIO, &io, tmp.dir.handle, drainReal);
-    }
+    if (!is_linux) return;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var io = RealIO.init(.{ .entries = 16 }) catch return;
+    defer io.deinit();
+    try runDirectoryOpsRoundTrip(RealIO, &io, tmp.dir.handle, drainReal);
 }

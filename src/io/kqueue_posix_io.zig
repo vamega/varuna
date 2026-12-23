@@ -37,8 +37,9 @@
 //!   2. On success or hard error, push a `(completion, result)` entry onto
 //!      `completed`. The next `tick()` invokes the callback.
 //!   3. On `EAGAIN`, register a one-shot `EVFILT_READ` / `EVFILT_WRITE`
-//!      kevent against the fd, store the completion pointer in `udata`,
-//!      and wait. When the kevent fires, retry the syscall and deliver.
+//!      kevent against the fd, list the completion in `waiters`
+//!      (`kqueue_waiters.zig`), and wait. When the kevent fires, retry the
+//!      syscall for every operation that waits for it, and deliver.
 //!
 //! `tick()` calls `kevent()` with the staged change-list, fills an event
 //! list with ready fds, retries each ready completion's syscall, drains the
@@ -63,9 +64,9 @@
 //! Implemented today:
 //!   - Lifecycle: init / deinit / tick / closeSocket
 //!   - Timers: heap-of-deadlines + `timeout` op
-//!   - Cancellation: best-effort `cancel` op (timer / kevent / pool)
+//!   - Cancellation: best-effort `cancel` op (timer / waiters / pool)
 //!   - Socket lifecycle: `socket` (pool-routed), `connect` (with deadline),
-//!     `accept` (single-shot + multishot emulation)
+//!     `accept` (multishot relies on the callback's `.rearm`)
 //!   - Stream IO: `recv`, `send`
 //!   - Datagram IO: `recvmsg`, `sendmsg`
 //!   - Readiness: `poll`
@@ -80,9 +81,7 @@
 //!
 //! Each `Completion._backend_state` carries a `KqueueState` with:
 //!   * `in_flight`        — guards against double submission
-//!   * `parked_filter`    — which kevent filter is parked (read/write)
-//!   * `multishot`        — accept multishot emulation flag
-//!   * `cancelled`        — best-effort cancel signal
+//!   * `closed`           — `closeSocket` closed the operation's fd
 //!   * `timer_index`      — index in timer heap (sentinel = not in heap)
 //!   * `deadline_ns`      — absolute monotonic deadline (for timeouts /
 //!                          connect-with-deadline)
@@ -101,6 +100,7 @@ const Operation = ifc.Operation;
 const Result = ifc.Result;
 const Callback = ifc.Callback;
 const CallbackAction = ifc.CallbackAction;
+const kqueue_waiters = @import("kqueue_waiters.zig");
 const posix_file_pool = @import("posix_file_pool.zig");
 const BlockingOpPool = posix_file_pool.BlockingOpPool;
 const BlockingOp = posix_file_pool.BlockingOp;
@@ -141,10 +141,8 @@ const is_kqueue_platform = switch (builtin.target.os.tag) {
 /// budget. Don't pack — see the SimIO note about packed-struct alignment.
 pub const KqueueState = struct {
     in_flight: bool = false,
-    multishot: bool = false,
-    cancelled: bool = false,
-    /// EVFILT_READ (=-1), EVFILT_WRITE (=-2), or 0 if not parked.
-    parked_filter: i16 = 0,
+    /// `closeSocket` closed the descriptor of this operation.
+    closed: bool = false,
     /// Index in the timer heap, `sentinel_index` if not in the heap.
     timer_index: u32 = sentinel_index,
     /// Absolute deadline in monotonic nanoseconds (timeouts and
@@ -199,24 +197,15 @@ pub const Config = struct {
     change_batch: u32 = 256,
 
     /// Number of worker threads in the blocking-op pool. Default 4 mirrors
-    /// `hasher.zig`. Set to 0 only in tests that want inline-mode op
-    /// execution.
+    /// `hasher.zig`. `init` rejects 0: file operations
+    /// would never complete.
     file_pool_workers: u32 = 4,
     /// Bound on outstanding blocking ops awaiting worker pickup. `submit`
     /// returns `error.PendingQueueFull` past this.
     file_pool_pending_capacity: u32 = 256,
 };
 
-// ── Pending change / completed entries ────────────────────
-
-/// A staged kevent submission that hasn't been handed to the kernel yet.
-const PendingChange = struct {
-    completion: *Completion,
-    /// EVFILT_READ or EVFILT_WRITE.
-    filter: i16,
-    /// Identifier — almost always the fd.
-    ident: usize,
-};
+// ── Completed entries ────────────────────
 
 /// A completion ready to fire its callback. The result is precomputed and
 /// stored verbatim so the callback receives the same shape regardless of
@@ -248,9 +237,8 @@ pub const KqueuePosixIO = struct {
     /// near 4G timers per process).
     seq_counter: u32 = 0,
 
-    /// Staged kevent submissions awaiting flush in the next tick.
-    /// Bounded by `cfg.pending_capacity`; allocated in `init`.
-    pending_changes: std.ArrayListUnmanaged(PendingChange) = .empty,
+    /// Operations that wait for a descriptor.
+    waiters: kqueue_waiters.Waiters,
 
     /// Completions ready to fire their callbacks. Drained at the end of
     /// each tick.
@@ -280,6 +268,7 @@ pub const KqueuePosixIO = struct {
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !KqueuePosixIO {
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
+        if (cfg.file_pool_workers == 0) return error.NoFilePoolWorkers;
 
         const kq = try posix.kqueue();
         errdefer posix.close(kq);
@@ -306,16 +295,19 @@ pub const KqueuePosixIO = struct {
         }};
         _ = try posix.kevent(kq, &change, &.{}, null);
 
+        var waiters = try kqueue_waiters.Waiters.init(allocator, cfg.pending_capacity);
+        errdefer waiters.deinit(allocator);
+
         var self = KqueuePosixIO{
             .kq = kq,
             .cfg = cfg,
             .allocator = allocator,
             .pool = pool,
+            .waiters = waiters,
         };
 
-        try self.pending_changes.ensureTotalCapacity(allocator, cfg.pending_capacity);
-        errdefer self.pending_changes.deinit(allocator);
-        try self.completed.ensureTotalCapacity(allocator, cfg.pending_capacity);
+        // Closing sockets can move every waiting operation here at once.
+        try self.completed.ensureTotalCapacity(allocator, 2 * cfg.pending_capacity + cfg.timer_capacity);
         errdefer self.completed.deinit(allocator);
         try self.timers.ensureTotalCapacity(allocator, cfg.timer_capacity);
 
@@ -350,17 +342,37 @@ pub const KqueuePosixIO = struct {
         if (comptime is_kqueue_platform) {
             if (self.kq >= 0) posix.close(self.kq);
         }
-        self.pending_changes.deinit(self.allocator);
+        self.waiters.deinit(self.allocator);
         self.completed.deinit(self.allocator);
         self.timers.deinit(self.allocator);
         self.* = undefined;
     }
 
-    /// Fire-and-forget fd close used by legacy socket teardown paths.
+    /// End every operation on `fd`, then close it on a pool worker. The
+    /// callbacks run in a later `tick`.
     pub fn closeSocket(self: *KqueuePosixIO, fd: posix.fd_t) void {
+        self.cancelAllOn(fd);
         self.pool.submitDetached(.{ .close = .{ .fd = fd } }) catch {
             posix.close(fd);
         };
+    }
+
+    fn cancelAllOn(self: *KqueuePosixIO, fd: posix.fd_t) void {
+        // These have a result already, but must not be submitted again.
+        for (self.completed.items) |entry| {
+            const key = kqueue_waiters.Key.of(entry.completion.op) orelse continue;
+            if (key.fd == fd) kqueueState(entry.completion).closed = true;
+        }
+        // The close removes the events from the kernel.
+        for ([_]i16{ std.c.EVFILT.READ, std.c.EVFILT.WRITE }) |filter| {
+            var next = self.waiters.take(.{ .fd = fd, .filter = filter });
+            while (next) |c| {
+                next = c.next;
+                _ = self.removeTimer(c);
+                kqueueState(c).closed = true;
+                self.pushCompleted(c, makeCancelledResult(c.op));
+            }
+        }
     }
 
     /// Drive the loop forward by one batch:
@@ -386,7 +398,7 @@ pub const KqueuePosixIO = struct {
         // completions go through `dispatchPoolEntry` (separate from
         // `drainCompleted` because pool entries already carry a
         // pre-resolved Result and are tracked in `pool_in_flight`, not
-        // `pending_changes`).
+        // `waiters`).
         try self.drainPool();
 
         // First drain pass — synchronous successes/failures.
@@ -395,15 +407,13 @@ pub const KqueuePosixIO = struct {
         // Build the kevent change-list from staged submissions.
         var change_buf: [256]posix.Kevent = undefined;
         const change_cap = @min(change_buf.len, self.cfg.change_batch);
-        const changes_to_submit = @min(self.pending_changes.items.len, change_cap);
-        for (self.pending_changes.items[0..changes_to_submit], 0..) |pc, i| {
-            change_buf[i] = makeKevent(pc.ident, pc.filter, @intFromPtr(pc.completion));
-        }
+        const changes = self.waiters.changes(change_buf[0..change_cap]);
+        const all_submitted = changes.len == self.waiters.staged.items.len;
 
         // Decide on the kevent timeout.
         var ts_storage: posix.timespec = undefined;
         const timeout_ptr: ?*const posix.timespec = blk: {
-            if (wait_at_least == 0 or self.fired >= wait_at_least) {
+            if (wait_at_least == 0 or self.fired >= wait_at_least or !all_submitted) {
                 ts_storage = .{ .sec = 0, .nsec = 0 };
                 break :blk &ts_storage;
             }
@@ -423,20 +433,12 @@ pub const KqueuePosixIO = struct {
         var event_buf: [256]posix.Kevent = undefined;
         const got = try posix.kevent(
             self.kq,
-            change_buf[0..changes_to_submit],
+            changes,
             &event_buf,
             timeout_ptr,
         );
 
-        // Successful submissions consumed; drop them from pending.
-        if (changes_to_submit > 0) {
-            // Slide the tail down in-place.
-            const remaining = self.pending_changes.items.len - changes_to_submit;
-            for (0..remaining) |i| {
-                self.pending_changes.items[i] = self.pending_changes.items[i + changes_to_submit];
-            }
-            self.pending_changes.shrinkRetainingCapacity(remaining);
-        }
+        self.waiters.flushed(changes.len);
 
         // Re-expire timers (kevent may have blocked through a deadline).
         try self.expireTimers(monotonicNs());
@@ -447,15 +449,12 @@ pub const KqueuePosixIO = struct {
             // workers have pushed results onto `pool.completed`; the
             // post-loop `drainPool` call below picks them up.
             if (ev.filter == evfilt_user and ev.ident == waker_ident) continue;
-            const c: *Completion = @ptrFromInt(ev.udata);
-            const st = kqueueState(c);
-            st.parked_filter = 0;
-            // Cancellation requested?
-            if (st.cancelled) {
-                self.pushCompleted(c, makeCancelledResult(c.op));
-                continue;
+            var next = self.waiters.take(.{ .fd = @intCast(ev.ident), .filter = ev.filter });
+            while (next) |c| {
+                next = c.next;
+                _ = self.removeTimer(c);
+                try self.retrySyscall(c, ev);
             }
-            try self.retrySyscall(c, ev);
         }
 
         // Drain the pool again — workers may have pushed between the
@@ -539,24 +538,20 @@ pub const KqueuePosixIO = struct {
     fn dispatch(self: *KqueuePosixIO, entry: CompletedEntry) void {
         const c = entry.completion;
         const callback = c.callback orelse return;
+        const closed = kqueueState(c).closed;
         // Clear in_flight before invoking — see `io_interface.zig` for
         // the rationale (callbacks may submit follow-on ops on the same
         // completion).
         kqueueState(c).in_flight = false;
         self.fired += 1;
         const action = callback(c.userdata, c, entry.result);
-        switch (action) {
-            .disarm => {},
-            .rearm => {
-                // For the MVP, .rearm only re-runs the same op via the
-                // generic resubmit path.
-                self.resubmit(c) catch {
-                    // Best-effort — surface the error through the same
-                    // result variant. This path is rare enough to avoid
-                    // adding an error channel just for it.
-                };
-            },
-        }
+        if (action == .disarm) return;
+        if (!closed) return self.resubmit(c) catch {};
+        // The descriptor is gone, and its number may name another file. The
+        // operation ends with a cancellation, unless that was this result.
+        if (isCancelled(entry.result)) return;
+        kqueueState(c).in_flight = true;
+        self.pushCompleted(c, makeCancelledResult(c.op));
     }
 
     fn resubmit(self: *KqueuePosixIO, c: *Completion) !void {
@@ -610,16 +605,9 @@ pub const KqueuePosixIO = struct {
 
     // ── Internal: kevent helpers ──────────────────────────
 
-    fn parkOnFilter(self: *KqueuePosixIO, c: *Completion, fd: posix.fd_t, filter: i16) !void {
-        if (self.pending_changes.items.len >= self.cfg.pending_capacity) {
-            return error.PendingQueueFull;
-        }
-        kqueueState(c).parked_filter = filter;
-        self.pending_changes.appendAssumeCapacity(.{
-            .completion = c,
-            .filter = filter,
-            .ident = @intCast(fd),
-        });
+    fn park(self: *KqueuePosixIO, c: *Completion) !void {
+        errdefer kqueueState(c).in_flight = false;
+        try self.waiters.add(c);
     }
 
     fn retrySyscall(self: *KqueuePosixIO, c: *Completion, ev: posix.Kevent) !void {
@@ -630,7 +618,7 @@ pub const KqueuePosixIO = struct {
         else
             false;
         const errno_payload: u32 = if (comptime is_kqueue_platform)
-            if ((ev.flags & std.c.EV.ERROR) != 0) @intCast(ev.fflags) else 0
+            if ((ev.flags & std.c.EV.ERROR) != 0) @intCast(ev.data) else 0
         else
             0;
 
@@ -717,16 +705,13 @@ pub const KqueuePosixIO = struct {
 
     fn expireTimers(self: *KqueuePosixIO, now_ns: u64) !void {
         while (self.timers.items.len > 0 and self.timers.items[0].deadline_ns <= now_ns) {
-            const entry = self.popMinTimer();
-            const c = entry.completion;
-            kqueueState(c).timer_index = sentinel_index;
+            const c = self.timers.items[0].completion;
+            _ = self.removeTimer(c);
             // Distinguish timeouts from connect-with-deadline by op tag.
             switch (c.op) {
                 .timeout => self.pushCompleted(c, .{ .timeout = {} }),
                 .connect => {
-                    // Deadline expired before the kevent fired; cancel the
-                    // socket parking and deliver a timeout.
-                    kqueueState(c).cancelled = true;
+                    _ = self.waiters.remove(self.kq, c);
                     self.pushCompleted(c, .{ .connect = error.ConnectionTimedOut });
                 },
                 else => {
@@ -739,6 +724,7 @@ pub const KqueuePosixIO = struct {
 
     fn pushTimer(self: *KqueuePosixIO, deadline_ns: u64, c: *Completion) !void {
         if (self.timers.items.len >= self.cfg.timer_capacity) {
+            kqueueState(c).in_flight = false;
             return error.PendingQueueFull;
         }
         const seq = self.seq_counter;
@@ -759,15 +745,15 @@ pub const KqueuePosixIO = struct {
         }
     }
 
-    fn popMinTimer(self: *KqueuePosixIO) TimerEntry {
-        const entry = self.timers.items[0];
-        const last = self.timers.pop().?;
-        if (self.timers.items.len > 0) {
-            self.timers.items[0] = last;
-            kqueueState(last.completion).timer_index = 0;
-            self.siftDown(0);
-        }
-        return entry;
+    /// Returns false if `c` has no timer.
+    fn removeTimer(self: *KqueuePosixIO, c: *Completion) bool {
+        const st = kqueueState(c);
+        const idx = st.timer_index;
+        // A completion that was never submitted is all zeros.
+        if (idx >= self.timers.items.len or self.timers.items[idx].completion != c) return false;
+        self.removeTimerAt(idx);
+        st.timer_index = sentinel_index;
+        return true;
     }
 
     fn removeTimerAt(self: *KqueuePosixIO, idx: u32) void {
@@ -883,11 +869,11 @@ pub const KqueuePosixIO = struct {
             return;
         } else |err| switch (err) {
             error.WouldBlock => {
-                // Park on EVFILT_WRITE; on readiness we probe SO_ERROR.
-                try self.parkOnFilter(c, op.fd, std.c.EVFILT.WRITE);
+                // Wait until writable; then SO_ERROR has the outcome.
+                try self.park(c);
                 if (op.deadline_ns) |ns| {
-                    const deadline = monotonicNs() +| ns;
-                    try self.pushTimer(deadline, c);
+                    errdefer _ = self.waiters.remove(self.kq, c);
+                    try self.pushTimer(monotonicNs() +| ns, c);
                 }
             },
             else => self.pushCompleted(c, .{ .connect = err }),
@@ -896,7 +882,6 @@ pub const KqueuePosixIO = struct {
 
     pub fn accept(self: *KqueuePosixIO, op: ifc.AcceptOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .accept = op }, ud, cb);
-        kqueueState(c).multishot = op.multishot;
         try self.tryAccept(op, c);
     }
 
@@ -914,10 +899,8 @@ pub const KqueuePosixIO = struct {
             // flag at the syscall level — we set it via fcntl above.
             const accepted_addr = net.Address{ .any = @as(*posix.sockaddr, @ptrCast(@alignCast(&addr))).* };
             self.pushCompleted(c, .{ .accept = .{ .fd = fd, .addr = accepted_addr } });
-            // Multishot emulation: re-park on EVFILT_READ for the next.
-            if (op.multishot) try self.parkOnFilter(c, op.fd, std.c.EVFILT.READ);
         } else |err| switch (err) {
-            error.WouldBlock => try self.parkOnFilter(c, op.fd, std.c.EVFILT.READ),
+            error.WouldBlock => try self.park(c),
             else => self.pushCompleted(c, .{ .accept = err }),
         }
     }
@@ -932,7 +915,7 @@ pub const KqueuePosixIO = struct {
         if (r) |n| {
             self.pushCompleted(c, .{ .recv = n });
         } else |err| switch (err) {
-            error.WouldBlock => try self.parkOnFilter(c, op.fd, std.c.EVFILT.READ),
+            error.WouldBlock => try self.park(c),
             else => self.pushCompleted(c, .{ .recv = err }),
         }
     }
@@ -947,7 +930,7 @@ pub const KqueuePosixIO = struct {
         if (r) |n| {
             self.pushCompleted(c, .{ .send = n });
         } else |err| switch (err) {
-            error.WouldBlock => try self.parkOnFilter(c, op.fd, std.c.EVFILT.WRITE),
+            error.WouldBlock => try self.park(c),
             else => self.pushCompleted(c, .{ .send = err }),
         }
     }
@@ -968,7 +951,7 @@ pub const KqueuePosixIO = struct {
             return;
         }
         switch (errno) {
-            .AGAIN => try self.parkOnFilter(c, op.fd, std.c.EVFILT.READ),
+            .AGAIN => try self.park(c),
             .NOTCONN => self.pushCompleted(c, .{ .recvmsg = error.SocketNotConnected }),
             else => |e| self.pushCompleted(c, .{ .recvmsg = posix.unexpectedErrno(e) }),
         }
@@ -990,7 +973,7 @@ pub const KqueuePosixIO = struct {
             return;
         }
         switch (errno) {
-            .AGAIN => try self.parkOnFilter(c, op.fd, std.c.EVFILT.WRITE),
+            .AGAIN => try self.park(c),
             .NOTCONN => self.pushCompleted(c, .{ .sendmsg = error.SocketNotConnected }),
             else => |e| self.pushCompleted(c, .{ .sendmsg = posix.unexpectedErrno(e) }),
         }
@@ -998,44 +981,31 @@ pub const KqueuePosixIO = struct {
 
     pub fn poll(self: *KqueuePosixIO, op: ifc.PollOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .poll = op }, ud, cb);
-        // Map POLL_IN→EVFILT_READ, POLL_OUT→EVFILT_WRITE. If both are set
-        // we currently only register the first; full multi-filter support
-        // is a nice-to-have follow-up.
         const wants_in = (op.events & posix.POLL.IN) != 0;
         const wants_out = (op.events & posix.POLL.OUT) != 0;
         if (!wants_in and !wants_out) {
             self.pushCompleted(c, .{ .poll = error.InvalidArgument });
             return;
         }
-        const filter: i16 = if (wants_in) std.c.EVFILT.READ else std.c.EVFILT.WRITE;
-        try self.parkOnFilter(c, op.fd, filter);
+        try self.park(c);
     }
 
     pub fn cancel(self: *KqueuePosixIO, op: ifc.CancelOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .cancel = op }, ud, cb);
         const target = op.target;
-        const tst = kqueueState(target);
 
-        // Best-effort. Four parking states to handle:
-        //   * In timer heap → remove, deliver OperationCanceled.
-        //   * Parked on kevent → mark cancelled; tick will deliver
-        //     OperationCanceled when the filter fires (or never, if it
-        //     doesn't — this is the "best-effort" gap from the design doc).
-        //   * Pending on the blocking-op pool → tryCancelPending pulls it
-        //     off the queue and pushes Cancelled. Workers that have
-        //     already picked up the op cannot be interrupted.
-        //   * Already completed / not in flight → OperationNotFound.
+        // The target is in one of these places:
+        //   * the timer heap, the waiters, or both (connect with a deadline):
+        //     remove it and deliver OperationCanceled.
+        //   * the queue of the blocking-op pool: tryCancelPending pulls it off
+        //     and pushes Cancelled. Workers that have already picked up the
+        //     op cannot be interrupted.
+        //   * nowhere, because it completed or never started:
+        //     OperationNotFound.
         var found = false;
-        if (tst.timer_index != sentinel_index) {
-            self.removeTimerAt(tst.timer_index);
-            tst.timer_index = sentinel_index;
-            self.pushCompleted(target, makeCancelledResult(target.op));
-            found = true;
-        } else if (tst.parked_filter != 0) {
-            tst.cancelled = true;
-            // Deliver immediately rather than waiting for the filter —
-            // matches the contract's "cancel callback fires next tick"
-            // shape used by RealIO.
+        const had_timer = self.removeTimer(target);
+        const waited = self.waiters.remove(self.kq, target);
+        if (had_timer or waited) {
             self.pushCompleted(target, makeCancelledResult(target.op));
             found = true;
         } else {
@@ -1188,19 +1158,9 @@ inline fn monotonicNs() u64 {
     return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).toNanoseconds());
 }
 
-fn makeKevent(ident: usize, filter: i16, udata: usize) posix.Kevent {
-    if (comptime is_kqueue_platform) {
-        return .{
-            .ident = ident,
-            .filter = filter,
-            .flags = std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.ONESHOT,
-            .fflags = 0,
-            .data = 0,
-            .udata = udata,
-        };
-    } else {
-        // Compile-time unreachable on Linux; we never call this body.
-        @compileError("kqueue helpers should only be invoked on a kqueue platform");
+fn isCancelled(result: Result) bool {
+    switch (result) {
+        inline else => |r| if (r) |_| return false else |err| return err == error.OperationCanceled,
     }
 }
 
@@ -1284,6 +1244,11 @@ fn opFilterIsWrite(op: ifc.PollOp) bool {
 // ── Tests (mock-based; comptime-skip platform-specific ones) ─
 
 const testing = std.testing;
+
+test "KqueuePosixIO rejects a file pool without workers" {
+    if (comptime !is_kqueue_platform) return error.SkipZigTest;
+    try std.testing.expectError(error.NoFilePoolWorkers, KqueuePosixIO.init(std.testing.allocator, .{ .file_pool_workers = 0 }));
+}
 
 test "KqueuePosixIO: state size and alignment fit the contract budget" {
     try testing.expect(@sizeOf(KqueueState) <= ifc.backend_state_size);

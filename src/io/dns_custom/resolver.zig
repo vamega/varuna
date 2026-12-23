@@ -121,9 +121,6 @@ pub fn DnsResolverOf(comptime IO: type) type {
             allocator: std.mem.Allocator,
             resolver: *Self,
             query: ?*Query = null,
-            retired_queries: [message.max_cname_hops + 4]?*Query =
-                @as([(message.max_cname_hops + 4)]?*Query, @splat(null)),
-            retired_queries_len: u8 = 0,
             callback: *const fn (?*anyopaque, *@This(), ResolveResult) void,
             caller_ctx: ?*anyopaque,
             host_buf: [max_host_len]u8 = undefined,
@@ -133,15 +130,10 @@ pub fn DnsResolverOf(comptime IO: type) type {
             cname_hops: u8 = 0,
             completed: bool = false,
 
+            /// Free the job, stopping it if it is still running. Must be
+            /// called exactly once, at the earliest from the callback.
             pub fn destroy(self: *ResolveJob) void {
-                if (self.query) |q| {
-                    q.destroy();
-                    self.query = null;
-                }
-                for (self.retired_queries[0..self.retired_queries_len]) |maybe_q| {
-                    if (maybe_q) |q| q.destroy();
-                }
-                self.retired_queries_len = 0;
+                if (self.query) |q| q.destroy();
                 self.allocator.destroy(self);
             }
 
@@ -182,10 +174,11 @@ pub fn DnsResolverOf(comptime IO: type) type {
                 result: query_mod.QueryResult,
             ) void {
                 const self: *ResolveJob = @ptrCast(@alignCast(ud.?));
-                if (self.query == query) {
-                    self.query = null;
-                }
-                self.retireQuery(query);
+                std.debug.assert(self.query == query);
+                self.query = null;
+                // We are in the query's own callback, so this only takes
+                // effect once `result` is no longer used.
+                query.destroy();
 
                 switch (result) {
                     .answers => |answers| {
@@ -244,21 +237,6 @@ pub fn DnsResolverOf(comptime IO: type) type {
                 self.completed = true;
                 self.callback(self.caller_ctx, self, result);
             }
-
-            fn retireQuery(self: *ResolveJob, query: *Query) void {
-                if (self.retired_queries_len < self.retired_queries.len) {
-                    self.retired_queries[self.retired_queries_len] = query;
-                    self.retired_queries_len += 1;
-                } else {
-                    // Should be unreachable with max_cname_hops plus A/AAAA
-                    // fallback, but leaking is safer than freeing while cancel
-                    // completions may still reference the query's fields.
-                    std.log.scoped(.dns_custom).warn(
-                        "dns: ResolveJob retired query storage exhausted; leaking completed query",
-                        .{},
-                    );
-                }
-            }
         };
 
         pub const ResolveCallback = *const fn (
@@ -270,8 +248,8 @@ pub fn DnsResolverOf(comptime IO: type) type {
         /// Start a custom DNS lookup through the IO contract. Numeric
         /// addresses and fresh cache hits return immediately; hostname
         /// misses return a pending job whose callback fires on the IO
-        /// backend's completion path. Callers destroy the returned job
-        /// after its callback has fired.
+        /// backend's completion path. Callers must destroy the returned job,
+        /// either from its callback or earlier to abandon the lookup.
         pub fn resolveAsync(
             self: *Self,
             host: []const u8,

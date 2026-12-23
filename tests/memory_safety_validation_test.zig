@@ -360,25 +360,16 @@ test "memory safety validation: metainfo allocation failure can clean up uniniti
 }
 
 test "memory safety validation: UDP tracker rejects host longer than fixed job buffer" {
-    const udp = varuna.tracker.udp;
     const UdpExecutor = varuna.tracker.udp_executor.UdpTrackerExecutorOf(SimIO);
 
-    const host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    comptime std.debug.assert(host.len == 300);
+    const text: [312]u8 = "udp://".* ++ @as([300]u8, @splat('a')) ++ ":6969/".*;
+    try std.testing.expectError(error.InvalidUrl, varuna.net.Url.parse(&text));
 
-    const parsed = udp.parseUdpUrl("udp://" ++ host ++ ":6969/announce").?;
     var job = UdpExecutor.Job{
         .context = undefined,
         .on_complete = undefined,
     };
-
-    try std.testing.expectEqual(@as(u16, 6969), parsed.port);
-    try std.testing.expectEqual(@as(usize, 300), parsed.host.len);
-    try std.testing.expectError(error.HostTooLong, job.setHost(parsed.host));
+    try std.testing.expectError(error.HostTooLong, job.setHost(text[6..306]));
 }
 
 test "memory safety validation: RPC Content-Length overflow returns request too large" {

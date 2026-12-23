@@ -194,7 +194,7 @@ test "multiple sends accumulate in partner queue" {
     }
 }
 
-test "closeSocket fails parked recv with ConnectionResetByPeer" {
+test "closeSocket cancels parked recv" {
     var io = try SimIO.init(testing.allocator, .{ .socket_capacity = 4 });
     defer io.deinit();
 
@@ -213,7 +213,7 @@ test "closeSocket fails parked recv with ConnectionResetByPeer" {
     try io.tick(0);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     switch (ctx.last_result.?) {
-        .recv => |r| try testing.expectError(error.ConnectionResetByPeer, r),
+        .recv => |r| try testing.expectError(error.OperationCanceled, r),
         else => try testing.expect(false),
     }
 }

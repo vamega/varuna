@@ -8,6 +8,8 @@ const ring_mod = @import("ring.zig");
 const dns_mod = @import("dns.zig");
 const ThreadpoolDnsJob = @import("../io/dns_threadpool.zig").DnsJob;
 const http = @import("http_parse.zig");
+const url_mod = @import("../net/url.zig");
+const Url = url_mod.Url;
 const TlsStream = @import("tls.zig").TlsStream;
 const build_options = @import("build_options");
 
@@ -25,7 +27,15 @@ const log = std.log.scoped(.http_executor);
 /// via eventfd), HTTPS uses BoringSSL's non-blocking BIO pairs, and all
 /// network I/O goes through io_uring SQEs.
 ///
-/// Compared to TrackerExecutor, this supports:
+/// Ownership: a slot, its completion and its buffers belong to the backend
+/// while `op_in_flight` is set. A request that ends early (timeout, error,
+/// `destroy`) reports to its owner at once and moves the slot to `.closing`;
+/// closing the socket ends the operation, and only its callback frees the
+/// slot. The caller's `target_buf` is never handed to the backend. It is
+/// filled by copying from `recv_tmp`, which stops when the request ends, so
+/// `on_complete` may free it.
+///
+/// Features beyond a plain GET:
 /// - Custom extra headers (e.g. Range for web seed downloads)
 /// - Response headers returned in the result
 /// - Optional target buffer for zero-copy body writes
@@ -41,10 +51,11 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         const CustomDnsResolver = dns_mod.dns_custom.resolver.DnsResolverOf(IO);
         const DnsResolver = if (use_custom_dns) CustomDnsResolver else dns_mod.DnsResolver;
         const DnsJob = if (use_custom_dns) CustomDnsResolver.ResolveJob else ThreadpoolDnsJob;
-        const RetiredDnsJobs = if (use_custom_dns) std.ArrayList(*DnsJob) else void;
 
         allocator: std.mem.Allocator,
         running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+        /// Set once `destroy` has asked for every completion to come back;
+        /// the last one frees the executor.
         destroying: bool = false,
 
         io: *IO,
@@ -53,6 +64,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         /// `dns_event_fd`. Re-armed indefinitely so DNS completions on
         /// background threads are observable on the event-loop thread.
         dns_poll_completion: io_interface.Completion = .{},
+        dns_poll_in_flight: bool = false,
 
         // Thread-safe job queue (producer: any thread, consumer: ring thread).
         queue_mutex: sync.Mutex = .{},
@@ -60,7 +72,6 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         // Request slots (ring-thread only, no synchronization needed).
         slots: []RequestSlot,
-        free_slot_count: u16,
 
         // Concurrency tracking (ring-thread only).
         host_active: std.StringHashMapUnmanaged(u16) = .{},
@@ -69,9 +80,6 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         max_per_host: u16,
 
         dns_resolver: DnsResolver,
-        retired_dns_jobs: RetiredDnsJobs,
-        custom_dns_pending: usize = 0,
-        custom_destroy_completion: io_interface.Completion = .{},
         pool: ConnectionPool = .{},
 
         // Periodic timeout tracking.
@@ -86,7 +94,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         pub const CompletionFn = *const fn (context: *anyopaque, result: RequestResult) void;
 
-        pub const max_host_len = 253;
+        pub const max_host_len = Url.max_host_len;
         pub const max_url_len = 2048;
         pub const max_method_len = 16;
         pub const max_content_type_len = 128;
@@ -110,6 +118,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             on_complete: CompletionFn,
             url: [max_url_len]u8 = undefined,
             url_len: u16 = 0,
+            /// `submit` takes the host from the URL. Callers do not set it.
             host: [max_host_len]u8 = undefined,
             host_len: u8 = 0,
             method: [max_method_len]u8 = @as([max_method_len]u8, @splat(0)),
@@ -131,6 +140,17 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             target_buf: ?[]u8 = null,
             target_offset: u32 = 0,
 
+            pub fn init(context: *anyopaque, on_complete: CompletionFn, url: Url) error{UrlTooLong}!Job {
+                if (url.text.len > max_url_len) return error.UrlTooLong;
+                var job = Job{
+                    .context = context,
+                    .on_complete = on_complete,
+                    .url_len = @intCast(url.text.len),
+                };
+                @memcpy(job.url[0..url.text.len], url.text);
+                return job;
+            }
+
             pub fn urlSlice(self: *const Job) []const u8 {
                 return self.url[0..self.url_len];
             }
@@ -151,22 +171,22 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return if (self.cookie_len == 0) null else self.cookie[0..self.cookie_len];
             }
 
-            pub fn setMethodOn(self: *Job, value: []const u8) void {
-                const copy_len = @min(value.len, max_method_len);
-                @memcpy(self.method[0..copy_len], value[0..copy_len]);
-                self.method_len = @intCast(copy_len);
+            pub fn setMethodOn(self: *Job, value: []const u8) error{TooLong}!void {
+                if (value.len > max_method_len) return error.TooLong;
+                @memcpy(self.method[0..value.len], value);
+                self.method_len = @intCast(value.len);
             }
 
-            pub fn setContentType(self: *Job, value: []const u8) void {
-                const copy_len = @min(value.len, max_content_type_len);
-                @memcpy(self.content_type[0..copy_len], value[0..copy_len]);
-                self.content_type_len = @intCast(copy_len);
+            pub fn setContentType(self: *Job, value: []const u8) error{TooLong}!void {
+                if (value.len > max_content_type_len) return error.TooLong;
+                @memcpy(self.content_type[0..value.len], value);
+                self.content_type_len = @intCast(value.len);
             }
 
-            pub fn setCookie(self: *Job, value: []const u8) void {
-                const copy_len = @min(value.len, max_cookie_len);
-                @memcpy(self.cookie[0..copy_len], value[0..copy_len]);
-                self.cookie_len = @intCast(copy_len);
+            pub fn setCookie(self: *Job, value: []const u8) error{TooLong}!void {
+                if (value.len > max_cookie_len) return error.TooLong;
+                @memcpy(self.cookie[0..value.len], value);
+                self.cookie_len = @intCast(value.len);
             }
         };
 
@@ -178,11 +198,10 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return self.data[0..self.len];
             }
 
-            pub fn set(value: []const u8) ExtraHeader {
-                var h = ExtraHeader{};
-                const copy_len = @min(value.len, max_header_len);
-                @memcpy(h.data[0..copy_len], value[0..copy_len]);
-                h.len = @intCast(copy_len);
+            pub fn set(value: []const u8) error{TooLong}!ExtraHeader {
+                if (value.len > max_header_len) return error.TooLong;
+                var h = ExtraHeader{ .len = @intCast(value.len) };
+                @memcpy(h.data[0..value.len], value);
                 return h;
             }
         };
@@ -203,22 +222,13 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             dns_test_txid_override: ?u16 = null,
         };
 
-        const CustomDnsContext = struct {
-            allocator: std.mem.Allocator,
-            executor: ?*Self,
-            slot_idx: u16,
-            generation: u32,
-        };
-
         const RequestSlot = struct {
             state: State = .free,
             fd: posix.fd_t = -1,
             job: Job = undefined,
             parsed: http.ParsedUrl = undefined,
-            address: net.Address = undefined,
+            address: net.Address = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0),
             dns_job: ?*DnsJob = null,
-            dns_ctx: ?*CustomDnsContext = null,
-            generation: u32 = 0,
             tls_stream: ?TlsStream = null,
             send_buf: std.ArrayList(u8) = std.ArrayList(u8).empty,
             send_offset: usize = 0,
@@ -239,9 +249,13 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// Only one io op is in flight per slot at a time, so a single
             /// completion is sufficient.
             completion: io_interface.Completion = .{},
+            /// The backend holds `completion` and the buffer of its operation.
+            op_in_flight: bool = false,
 
             const State = enum {
                 free,
+                /// The request is over. The slot waits for `completion`.
+                closing,
                 dns_resolving,
                 connecting,
                 tls_handshaking,
@@ -250,15 +264,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             };
 
             fn reset(self: *RequestSlot, allocator: std.mem.Allocator) void {
-                if (comptime use_custom_dns) {
-                    self.dns_job = null;
-                    self.dns_ctx = null;
-                } else {
-                    if (self.dns_job) |job| {
-                        job.release();
-                        self.dns_job = null;
-                    }
-                }
+                std.debug.assert(!self.op_in_flight and self.dns_job == null and self.fd < 0);
                 if (self.tls_stream) |*tls| {
                     tls.deinit();
                     self.tls_stream = null;
@@ -272,9 +278,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.tls_send_offset = 0;
                 self.tls_handshake_bytes_sent = 0;
                 self.tls_handshake_bytes_received = 0;
-                self.fd = -1;
                 self.state = .free;
-                self.generation +%= 1;
                 self.pooled = false;
                 self.target_written = 0;
                 self.headers_done = false;
@@ -392,9 +396,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .max_concurrent = config.max_concurrent,
                 .max_per_host = config.max_per_host,
                 .dns_resolver = try initDnsResolver(allocator, io, config),
-                .retired_dns_jobs = if (use_custom_dns) std.ArrayList(*DnsJob).empty else {},
                 .slots = undefined,
-                .free_slot_count = config.max_concurrent,
             };
             errdefer self.dns_resolver.deinit(allocator);
 
@@ -405,7 +407,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             // Register DNS eventfd poll on the io_interface ring for the
             // threadpool-compatible public resolver facade. Custom DNS
             // completions arrive directly through ResolveJob callbacks.
-            if (!use_custom_dns) self.submitDnsPoll();
+            if (!use_custom_dns) try self.submitDnsPoll();
 
             return self;
         }
@@ -421,74 +423,53 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             return DnsResolver.init(allocator, .{ .bind_device = config.bind_device });
         }
 
+        /// Stop the executor and give up ownership. Unfinished requests are
+        /// dropped without calling `on_complete`. The backend must be ticked
+        /// until the operations that were still in flight have completed;
+        /// the last one frees the memory.
         pub fn destroy(self: *Self) void {
             self.running.store(false, .release);
-            if (comptime use_custom_dns) {
-                self.destroying = true;
-                if (self.custom_dns_pending > 0) {
-                    return;
-                }
-            }
 
-            self.finishDestroy();
+            for (self.slots) |*slot| {
+                if (slot.state == .free) continue;
+                slot.state = .closing;
+                self.closeSlot(slot);
+            }
+            self.pool.closeAll(self.io);
+            // Joins the DNS workers, which write to the eventfd when done.
+            self.dns_resolver.deinit(self.allocator);
+            // Closing it also ends the poll on it.
+            if (self.dns_event_fd >= 0) self.io.closeSocket(self.dns_event_fd);
+
+            // Not earlier: the callbacks may run inside the calls above.
+            self.destroying = true;
+            self.freeIfUnused();
         }
 
-        fn finishDestroy(self: *Self) void {
-            std.debug.assert(!use_custom_dns or self.custom_dns_pending == 0);
-
-            // Clean up in-flight slots.
+        /// After this call `self` may be gone.
+        fn freeIfUnused(self: *Self) void {
+            if (!self.destroying or self.dns_poll_in_flight) return;
             for (self.slots) |*slot| {
-                if (slot.state != .free) {
-                    if (slot.fd >= 0) self.closeFd(slot.fd);
-                    self.detachDnsJob(slot, true);
-                    slot.reset(self.allocator);
-                }
+                if (slot.state != .free) return;
             }
             self.allocator.free(self.slots);
-
-            self.pool.closeAll(self.io);
-
             var iter = self.host_active.keyIterator();
             while (iter.next()) |key| self.allocator.free(key.*);
             self.host_active.deinit(self.allocator);
-
-            // Ring is shared, not owned
-            if (self.dns_event_fd >= 0) posix.close(self.dns_event_fd);
-            self.dns_resolver.deinit(self.allocator);
-            self.reapRetiredDnsJobs();
-            if (comptime use_custom_dns) self.retired_dns_jobs.deinit(self.allocator);
             self.pending_jobs.deinit(self.allocator);
             self.deferred_jobs.deinit(self.allocator);
             self.allocator.destroy(self);
         }
 
-        fn scheduleCustomDestroyReap(self: *Self) void {
-            if (comptime !use_custom_dns) return;
-            self.io.timeout(
-                .{ .ns = 0 },
-                &self.custom_destroy_completion,
-                self,
-                customDestroyReapComplete,
-            ) catch {
-                self.reapRetiredDnsJobs();
-                self.finishDestroy();
-            };
-        }
-
-        fn customDestroyReapComplete(
-            userdata: ?*anyopaque,
-            _: *io_interface.Completion,
-            _: io_interface.Result,
-        ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(userdata.?));
-            self.reapRetiredDnsJobs();
-            self.finishDestroy();
-            return .disarm;
-        }
-
-        /// Submit an HTTP(S) GET request. Thread-safe.
+        /// Submit an HTTP(S) request. Thread-safe.
         /// The callback is invoked on the ring thread when the response is ready.
-        pub fn submit(self: *Self, job: Job) !void {
+        /// On an error the callback is never invoked.
+        pub fn submit(self: *Self, request: Job) !void {
+            var job = request;
+            const host = (try http.parseUrl(job.urlSlice())).host;
+            @memcpy(job.host[0..host.len], host);
+            job.host_len = @intCast(host.len);
+
             self.queue_mutex.lock();
             defer self.queue_mutex.unlock();
             if (!self.running.load(.acquire)) return error.ExecutorStopped;
@@ -503,20 +484,21 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         /// Called from the main event loop's tick(). DNS completions come via
         /// CQEs on the shared ring (dns_event_fd polled with POLL_ADD).
         pub fn tick(self: *Self) void {
-            self.reapRetiredDnsJobs();
             self.drainJobQueue();
             self.startDeferredJobs();
             self.checkTimeouts();
         }
 
-        fn submitDnsPoll(self: *Self) void {
+        fn submitDnsPoll(self: *Self) !void {
             if (comptime use_custom_dns) return;
-            self.io.poll(
+            self.dns_poll_in_flight = true;
+            errdefer self.dns_poll_in_flight = false;
+            try self.io.poll(
                 .{ .fd = self.dns_event_fd, .events = linux.POLL.IN },
                 &self.dns_poll_completion,
                 self,
                 dnsPollComplete,
-            ) catch {};
+            );
         }
 
         /// Callback bound to `dns_poll_completion`. Drains the eventfd
@@ -527,16 +509,26 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             _: io_interface.Result,
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
+            if (!self.running.load(.acquire)) {
+                self.dns_poll_in_flight = false;
+                self.freeIfUnused();
+                return .disarm;
+            }
             var buf: [8]u8 = undefined;
             _ = posix.read(self.dns_event_fd, &buf) catch {};
             self.processDnsCompletions();
             return .rearm;
         }
 
-        /// Recover the slot index for a callback firing on `slot.completion`.
-        fn slotIdxFor(self: *const Self, slot: *const RequestSlot) u16 {
-            const offset = @intFromPtr(slot) - @intFromPtr(self.slots.ptr);
-            return @intCast(offset / @sizeOf(RequestSlot));
+        /// Every slot callback starts here. False means that the request ended
+        /// while the operation was in flight: the slot has been given back,
+        /// and neither it nor the executor may be touched again.
+        fn opFinished(self: *Self, slot: *RequestSlot) bool {
+            std.debug.assert(slot.op_in_flight);
+            slot.op_in_flight = false;
+            if (slot.state != .closing) return true;
+            self.releaseSlot(slot);
+            return false;
         }
 
         // ── Job queue draining ───────────────────────────────────
@@ -551,7 +543,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             for (jobs.items) |job| {
                 if (!self.tryStartJob(job)) {
-                    self.deferred_jobs.append(self.allocator, job) catch {};
+                    self.deferred_jobs.append(self.allocator, job) catch
+                        job.on_complete(job.context, .{ .err = error.OutOfMemory });
                 }
             }
         }
@@ -570,28 +563,23 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         fn tryStartJob(self: *Self, job: Job) bool {
             if (self.active_count >= self.max_concurrent) return false;
 
+            const host = job.hostSlice();
+            if ((self.host_active.get(host) orelse 0) >= self.max_per_host) return false;
             const slot_idx = self.claimSlot() orelse return false;
             const slot = &self.slots[slot_idx];
 
-            // Copy job into slot FIRST so slices reference stable memory.
+            // Occupy the slot first, so that `completeSlot` works from here on.
+            // `job` lives in a list that may move; use the copy in the slot.
             slot.job = job;
+            slot.state = .dns_resolving;
             slot.deadline = Clock.realClock().now() + request_timeout_s;
-
-            const host = slot.job.hostSlice();
-            const current = self.host_active.get(host) orelse 0;
-            if (current >= self.max_per_host) {
-                slot.state = .free;
-                self.free_slot_count += 1;
-                return false;
-            }
+            self.active_count += 1;
+            self.incrementHostActive(host);
 
             slot.parsed = http.parseUrl(slot.job.urlSlice()) catch {
                 self.completeSlot(slot_idx, .{ .err = error.InvalidUrl });
                 return true;
             };
-
-            self.active_count += 1;
-            self.incrementHostActive(host);
 
             // Check connection pool first.
             const now = Clock.realClock().now();
@@ -632,10 +620,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         slot.address = addr;
                         self.startConnect(slot, slot_idx);
                     },
-                    .pending => |dns_job| {
-                        slot.dns_job = dns_job;
-                        slot.state = .dns_resolving;
-                    },
+                    .pending => |dns_job| slot.dns_job = dns_job,
                 }
             }
 
@@ -645,48 +630,24 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         // ── DNS completion ───────────────────────────────────────
 
         fn startCustomDnsResolve(self: *Self, slot: *RequestSlot, slot_idx: u16, host: []const u8) void {
-            const ctx = self.allocator.create(CustomDnsContext) catch {
-                self.completeSlot(slot_idx, .{ .err = error.OutOfMemory });
-                return;
-            };
-            ctx.* = .{
-                .allocator = self.allocator,
-                .executor = self,
-                .slot_idx = slot_idx,
-                .generation = slot.generation,
-            };
-
             const result = self.dns_resolver.resolveAsync(
                 host,
                 slot.parsed.port,
-                ctx,
+                self,
                 customDnsComplete,
             ) catch {
-                self.allocator.destroy(ctx);
                 self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
                 return;
             };
 
             switch (result) {
                 .resolved => |addr| {
-                    self.allocator.destroy(ctx);
                     slot.address = addr;
                     self.startConnect(slot, slot_idx);
                 },
-                .nx_domain => {
-                    self.allocator.destroy(ctx);
-                    self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
-                },
-                .failed => |err| {
-                    self.allocator.destroy(ctx);
-                    self.completeSlot(slot_idx, .{ .err = err });
-                },
-                .pending => |dns_job| {
-                    self.custom_dns_pending += 1;
-                    slot.dns_job = dns_job;
-                    slot.dns_ctx = ctx;
-                    slot.state = .dns_resolving;
-                },
+                .nx_domain => self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed }),
+                .failed => |err| self.completeSlot(slot_idx, .{ .err = err }),
+                .pending => |dns_job| slot.dns_job = dns_job,
             }
         }
 
@@ -695,51 +656,21 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             dns_job: *DnsJob,
             result: dns_mod.dns_custom.resolver.ResolveResult,
         ) void {
-            const ctx: *CustomDnsContext = @ptrCast(@alignCast(userdata.?));
-            const maybe_self = ctx.executor;
-            if (maybe_self == null) {
-                // Executor teardown can abandon in-flight DNS. Full query
-                // cancellation is still a custom-DNS follow-up; leaking the
-                // completed job is safer than freeing query-owned completions
-                // while an IO backend may still deliver cancel CQEs.
-                ctx.allocator.destroy(ctx);
-                return;
-            }
-
-            const self = maybe_self.?;
-            defer self.allocator.destroy(ctx);
-            defer self.retireCompletedDnsJob(dns_job);
-
-            if (ctx.slot_idx >= self.slots.len) return;
-            const slot = &self.slots[ctx.slot_idx];
-            if (self.custom_dns_pending > 0) self.custom_dns_pending -= 1;
-            if (slot.state != .dns_resolving or
-                slot.generation != ctx.generation or
-                slot.dns_job != dns_job)
-            {
-                if (self.destroying and self.custom_dns_pending == 0) {
-                    self.scheduleCustomDestroyReap();
-                }
-                return;
-            }
-
-            slot.dns_job = null;
-            slot.dns_ctx = null;
-
-            if (self.destroying) {
-                if (self.custom_dns_pending == 0) {
-                    self.scheduleCustomDestroyReap();
-                }
-                return;
-            }
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            // A slot that gives up destroys its job, so the job has a slot.
+            const slot = for (self.slots) |*slot| {
+                if (slot.dns_job == dns_job) break slot;
+            } else unreachable;
+            const slot_idx = self.slotIndex(slot);
+            releaseDnsJob(slot);
 
             switch (result) {
                 .resolved => |addr| {
                     slot.address = addr;
-                    self.startConnect(slot, ctx.slot_idx);
+                    self.startConnect(slot, slot_idx);
                 },
-                .nx_domain => self.completeSlot(ctx.slot_idx, .{ .err = error.DnsResolutionFailed }),
-                .failed => |err| self.completeSlot(ctx.slot_idx, .{ .err = err }),
+                .nx_domain => self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed }),
+                .failed => |err| self.completeSlot(slot_idx, .{ .err = err }),
             }
         }
 
@@ -764,9 +695,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         slot.job.hostSlice(),
                         addr,
                     );
-                    // Release the DNS job.
-                    dns_job.release();
-                    slot.dns_job = null;
+                    releaseDnsJob(slot);
                     self.startConnect(slot, @intCast(i));
                 } else {
                     self.completeSlot(@intCast(i), .{ .err = error.DnsResolutionFailed });
@@ -774,38 +703,10 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             }
         }
 
-        fn detachDnsJob(self: *Self, slot: *RequestSlot, destroying_executor: bool) void {
-            if (comptime use_custom_dns) {
-                if (slot.dns_ctx) |ctx| {
-                    if (destroying_executor) ctx.executor = null;
-                    slot.dns_ctx = null;
-                }
-                slot.dns_job = null;
-            } else {
-                if (slot.dns_job) |dns_job| {
-                    dns_job.release();
-                    slot.dns_job = null;
-                }
-            }
-            _ = self;
-        }
-
-        fn retireCompletedDnsJob(self: *Self, dns_job: *DnsJob) void {
-            if (comptime use_custom_dns) {
-                self.retired_dns_jobs.append(self.allocator, dns_job) catch {
-                    std.log.scoped(.http_executor).warn(
-                        "custom DNS retired-job queue OOM; leaking completed DNS job",
-                        .{},
-                    );
-                };
-            } else {}
-        }
-
-        fn reapRetiredDnsJobs(self: *Self) void {
-            if (comptime use_custom_dns) {
-                for (self.retired_dns_jobs.items) |dns_job| dns_job.destroy();
-                self.retired_dns_jobs.clearRetainingCapacity();
-            }
+        fn releaseDnsJob(slot: *RequestSlot) void {
+            const dns_job = slot.dns_job orelse return;
+            slot.dns_job = null;
+            if (comptime use_custom_dns) dns_job.destroy() else dns_job.release();
         }
 
         // ── Connect ──────────────────────────────────────────────
@@ -814,12 +715,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const family: u32 = slot.address.any.family;
             slot.state = .connecting;
             // Submit async socket creation -- httpSocketComplete will chain the connect.
+            slot.op_in_flight = true;
             self.io.socket(
                 .{ .domain = family, .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, .protocol = posix.IPPROTO.TCP },
                 &slot.completion,
                 self,
                 httpSocketComplete,
             ) catch {
+                slot.op_in_flight = false;
                 self.completeSlot(slot_idx, .{ .err = error.SocketCreateFailed });
                 return;
             };
@@ -834,8 +737,15 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("completion", completion);
-            const slot_idx = self.slotIdxFor(slot);
-            if (slot.state != .connecting) return .disarm;
+            if (slot.state == .closing) {
+                // The request ended first. Nobody else knows this socket.
+                switch (result) {
+                    .socket => |r| if (r) |fd| self.closeFd(fd) else |_| {},
+                    else => {},
+                }
+            }
+            if (!self.opFinished(slot)) return .disarm;
+            const slot_idx = self.slotIndex(slot);
 
             const fd = switch (result) {
                 .socket => |r| r catch {
@@ -846,14 +756,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             };
             slot.fd = fd;
 
+            slot.op_in_flight = true;
             self.io.connect(
                 .{ .fd = fd, .addr = slot.address, .deadline_ns = connect_deadline_ns },
                 &slot.completion,
                 self,
                 httpConnectComplete,
             ) catch {
-                self.closeFd(fd);
-                slot.fd = -1;
+                slot.op_in_flight = false;
                 self.completeSlot(slot_idx, .{ .err = error.SubmitFailed });
             };
             return .disarm;
@@ -868,8 +778,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("completion", completion);
-            const slot_idx = self.slotIdxFor(slot);
-            if (slot.state != .connecting) return .disarm;
+            if (!self.opFinished(slot)) return .disarm;
+            const slot_idx = self.slotIndex(slot);
 
             switch (result) {
                 .connect => |r| r catch |err| {
@@ -937,8 +847,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.completeSlot(slot_idx, .{ .err = error.TlsWriteFailed });
                 return;
             });
-            self.buildRequest(slot) catch {
-                self.completeSlot(slot_idx, .{ .err = error.OutOfMemory });
+            self.buildRequest(slot) catch |err| {
+                self.completeSlot(slot_idx, .{ .err = err });
                 return;
             };
             // Encrypt the request.
@@ -964,14 +874,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             };
             if (n == 0) {
                 // Nothing to send -- need more data from peer.
-                self.io.recv(
-                    .{ .fd = slot.fd, .buf = &slot.recv_tmp },
-                    &slot.completion,
-                    self,
-                    httpRecvComplete,
-                ) catch {
-                    self.completeSlot(slot_idx, .{ .err = error.SubmitFailed });
-                };
+                self.submitRecv(slot, slot_idx);
                 return;
             }
             slot.tls_send_len = n;
@@ -980,12 +883,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         }
 
         fn submitTlsSend(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
+            slot.op_in_flight = true;
             self.io.send(
                 .{ .fd = slot.fd, .buf = slot.tls_send_buf[slot.tls_send_offset..slot.tls_send_len] },
                 &slot.completion,
                 self,
                 httpSendComplete,
             ) catch {
+                slot.op_in_flight = false;
                 self.completeSlot(slot_idx, .{ .err = error.SubmitFailed });
             };
         }
@@ -1010,9 +915,13 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 }
             }
 
+            var host_buf: [url_mod.max_host_header_len]u8 = undefined;
+            var host = std.Io.Writer.fixed(&host_buf);
+            try parsed.url.hostHeader(&host);
+
             try http.appendRequest(self.allocator, &slot.send_buf, .{
                 .method = slot.job.methodSlice(),
-                .host = slot.job.hostSlice(),
+                .host = host.buffered(),
                 .path = parsed.path,
                 .body = slot.job.body,
                 .content_type = slot.job.contentTypeSlice(),
@@ -1024,8 +933,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         }
 
         fn buildAndSendRequest(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
-            self.buildRequest(slot) catch {
-                self.completeSlot(slot_idx, .{ .err = error.OutOfMemory });
+            self.buildRequest(slot) catch |err| {
+                self.completeSlot(slot_idx, .{ .err = err });
                 return;
             };
             if (slot.send_buf.items.len == 0) {
@@ -1039,12 +948,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         fn submitSend(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             const remaining = slot.send_buf.items[slot.send_offset..];
+            slot.op_in_flight = true;
             self.io.send(
                 .{ .fd = slot.fd, .buf = remaining },
                 &slot.completion,
                 self,
                 httpSendComplete,
             ) catch {
+                slot.op_in_flight = false;
                 self.completeSlot(slot_idx, .{ .err = error.SubmitFailed });
             };
         }
@@ -1056,7 +967,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("completion", completion);
-            const slot_idx = self.slotIdxFor(slot);
+            if (!self.opFinished(slot)) return .disarm;
+            const slot_idx = self.slotIndex(slot);
             const n = switch (result) {
                 .send => |r| r catch |err| {
                     // If pooled connection was stale, retry with fresh connect.
@@ -1143,12 +1055,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         // ── HTTP response receiving ──────────────────────────────
 
         fn submitRecv(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
+            slot.op_in_flight = true;
             self.io.recv(
                 .{ .fd = slot.fd, .buf = &slot.recv_tmp },
                 &slot.completion,
                 self,
                 httpRecvComplete,
             ) catch {
+                slot.op_in_flight = false;
                 self.completeSlot(slot_idx, .{ .err = error.SubmitFailed });
             };
         }
@@ -1160,7 +1074,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("completion", completion);
-            const slot_idx = self.slotIdxFor(slot);
+            if (!self.opFinished(slot)) return .disarm;
+            const slot_idx = self.slotIndex(slot);
             const n = switch (result) {
                 .recv => |r| r catch |err| {
                     self.completeSlot(slot_idx, .{ .err = err });
@@ -1374,7 +1289,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                     tls_stream,
                     Clock.realClock().now(),
                 );
-                slot.fd = -1; // Prevent close in completeSlot.
+                slot.fd = -1; // Prevent close in closeSlot.
             }
 
             self.completeSlot(slot_idx, result);
@@ -1385,7 +1300,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         fn checkTimeouts(self: *Self) void {
             const now = Clock.realClock().now();
             for (self.slots, 0..) |*slot, i| {
-                if (slot.state == .free) continue;
+                if (slot.state == .free or slot.state == .closing) continue;
                 if (now >= slot.deadline) {
                     log.warn("request timed out (state={s}, host={s}, url={s}, addr={f}, tls_sent={d}, tls_recv={d})", .{
                         @tagName(slot.state),
@@ -1415,41 +1330,38 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             return @intCast((ptr - base) / @sizeOf(RequestSlot));
         }
 
+        /// Report the result and end the request. The slot can still be in use
+        /// by the backend afterwards; see `closeSlot`.
         fn completeSlot(self: *Self, slot_idx: u16, result: RequestResult) void {
             const slot = &self.slots[slot_idx];
-            if (slot.state == .free) return;
+            if (slot.state == .free or slot.state == .closing) return;
 
-            const host = slot.job.hostSlice();
-            const job = slot.job;
+            // From here on no callback touches the job or its target buffer.
+            slot.state = .closing;
+            // `result` may point into `recv_buf`, so report before closing.
+            slot.job.on_complete(slot.job.context, result);
+            self.closeSlot(slot);
+        }
 
-            // Copy the body before reset, because result.body references
-            // slot.recv_buf which reset() frees.
-            var owned_body: ?[]u8 = null;
-            defer if (owned_body) |b| self.allocator.free(b);
-            var owned_headers: ?[]u8 = null;
-            defer if (owned_headers) |h| self.allocator.free(h);
-            var result_copy = result;
-            if (result.body) |body| {
-                owned_body = self.allocator.dupe(u8, body) catch null;
-                result_copy.body = owned_body;
-            }
-            if (result.headers) |hdrs| {
-                owned_headers = self.allocator.dupe(u8, hdrs) catch null;
-                result_copy.headers = owned_headers;
-            }
-
-            // Close fd if not returned to pool.
+        fn closeSlot(self: *Self, slot: *RequestSlot) void {
+            std.debug.assert(slot.state == .closing);
+            releaseDnsJob(slot);
             if (slot.fd >= 0) {
-                self.closeFd(slot.fd);
+                const fd = slot.fd;
+                slot.fd = -1;
+                // Ends the operation in flight. Its callback may run in here.
+                self.closeFd(fd);
             }
-            self.detachDnsJob(slot, false);
-            slot.reset(self.allocator);
+            self.releaseSlot(slot);
+        }
 
+        /// Free a closing slot, unless the backend still holds it.
+        fn releaseSlot(self: *Self, slot: *RequestSlot) void {
+            if (slot.state != .closing or slot.op_in_flight) return;
             self.active_count -= 1;
-            self.decrementHostActive(host);
-
-            // Invoke callback with the owned copy.
-            job.on_complete(job.context, result_copy);
+            self.decrementHostActive(slot.job.hostSlice());
+            slot.reset(self.allocator);
+            self.freeIfUnused();
         }
 
         fn closeFd(self: *Self, fd: posix.fd_t) void {
@@ -1496,11 +1408,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .dns_event_fd = -1,
                 .pending_jobs = std.ArrayList(Job).empty,
                 .slots = slots,
-                .free_slot_count = 0,
                 .max_concurrent = 1,
                 .max_per_host = 1,
                 .dns_resolver = try DnsResolver.init(allocator, .{}),
-                .retired_dns_jobs = {},
                 .deferred_jobs = std.ArrayList(Job).empty,
             };
             defer {
@@ -1532,6 +1442,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             self.incrementHostActive(host);
 
             slots[0].state = .connecting;
+            slots[0].op_in_flight = true;
             slots[0].job = .{
                 .context = &callback_state,
                 .on_complete = CallbackState.complete,
@@ -1732,16 +1643,13 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .dns_event_fd = -1,
                 .pending_jobs = std.ArrayList(Job).empty,
                 .slots = slots,
-                .free_slot_count = 0,
                 .max_concurrent = 1,
                 .max_per_host = 1,
                 .dns_resolver = try initDnsResolver(allocator, &io, .{}),
-                .retired_dns_jobs = if (use_custom_dns) std.ArrayList(*DnsJob).empty else {},
                 .deferred_jobs = std.ArrayList(Job).empty,
             };
             defer {
                 self.dns_resolver.deinit(allocator);
-                if (comptime use_custom_dns) self.retired_dns_jobs.deinit(allocator);
                 self.host_active.deinit(allocator);
             }
 

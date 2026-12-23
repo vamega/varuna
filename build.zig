@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
+const tui = @import("build/tui.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -309,6 +310,16 @@ pub fn build(b: *std.Build) void {
         "Run only tests whose name contains this text (repeatable)",
     ) orelse &.{};
 
+    // ── varuna-tui (terminal client) ──────────────────────
+    tui.add(b, .{
+        .target = target,
+        .optimize = optimize,
+        .varuna_import = &varuna_import,
+        .daemon = daemon_exe,
+        .tools = tools_exe,
+        .test_filters = test_filters,
+    });
+
     const mod_tests = b.addTest(.{ .root_module = varuna_mod, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
@@ -334,6 +345,32 @@ pub fn build(b: *std.Build) void {
     run_combined_tests.setCwd(b.path("."));
     test_step.dependOn(&run_combined_tests.step);
     test_step.dependOn(&run_daemon_tests.step);
+
+    // The SHA-1 assembly and its CPU detection depend on the optimize mode, on
+    // whether libc is linked, and on the CPU features the compiler may assume.
+    // Twelve builds, so not part of `test`, which covers the default combination.
+    if (target.result.cpu.arch == .aarch64) {
+        const test_sha1_step = b.step("test-sha1-aarch64", "Run SHA-1 tests across optimize modes, libc linkage and CPU baselines");
+        var baseline_query = target.query;
+        baseline_query.cpu_model = .baseline;
+        baseline_query.cpu_features_add = .empty;
+        const sha1_targets = [_]std.Build.ResolvedTarget{ target, b.resolveTargetQuery(baseline_query) };
+        for (sha1_targets) |sha1_target| {
+            for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe, .ReleaseFast }) |mode| {
+                for ([_]bool{ true, false }) |link_libc| {
+                    const sha1_tests = b.addTest(.{
+                        .root_module = b.createModule(.{
+                            .root_source_file = b.path("src/crypto/sha1.zig"),
+                            .target = sha1_target,
+                            .optimize = mode,
+                            .link_libc = link_libc,
+                        }),
+                    });
+                    test_sha1_step.dependOn(&b.addRunArtifact(sha1_tests).step);
+                }
+            }
+        }
+    }
 
     const move_job_tests = b.addTest(.{
         .root_module = varuna_mod,
@@ -491,6 +528,18 @@ pub fn build(b: *std.Build) void {
         "Run Phase F end-to-end integration tests for the custom DNS library",
     );
     test_dns_custom_integration_step.dependOn(&run_dns_custom_integration_tests.step);
+
+    // ── c-ares DNS backend tests ─────────────────────────────
+    // Also part of `test`, which runs every test of the active backend.
+    if (dns_backend == .c_ares) {
+        const dns_cares_tests = b.addTest(.{
+            .root_module = varuna_mod,
+            .filters = &.{"c-ares"},
+        });
+        const run_dns_cares_tests = b.addRunArtifact(dns_cares_tests);
+        const test_dns_cares_step = b.step("test-dns-cares", "Run focused c-ares DNS backend tests (needs -Ddns=c_ares)");
+        test_dns_cares_step.dependOn(&run_dns_cares_tests.step);
+    }
 
     // ── SO_BINDTODEVICE tests ────────────────────────────────
     const bind_device_tests = b.addTest(.{
@@ -1604,6 +1653,12 @@ pub fn build(b: *std.Build) void {
     web_seed_e2e_cmd.step.dependOn(b.getInstallStep());
     web_seed_e2e_cmd.addPassthruArgs();
     web_seed_e2e_step.dependOn(&web_seed_e2e_cmd.step);
+
+    const ctl_e2e_step = b.step("test-ctl-e2e", "Run varuna-ctl against a real daemon");
+    const ctl_e2e_cmd = b.addRunArtifact(automation_exe);
+    ctl_e2e_cmd.addArg("ctl");
+    ctl_e2e_cmd.step.dependOn(b.getInstallStep());
+    ctl_e2e_step.dependOn(&ctl_e2e_cmd.step);
 
     const selective_download_step = b.step("test-selective-download", "Run selective file priority integration scenario");
     const selective_download_cmd = b.addRunArtifact(automation_exe);

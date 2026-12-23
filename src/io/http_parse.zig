@@ -1,21 +1,23 @@
 const std = @import("std");
+const http_text = @import("../net/http_text.zig");
+const url_mod = @import("../net/url.zig");
+const Url = url_mod.Url;
 
-/// Parsed components of an HTTP/HTTPS URL.
+/// `Url` as `HttpExecutor` reads it. Other code uses `Url` directly.
 pub const ParsedUrl = struct {
+    url: Url,
     host: []const u8,
     port: u16,
     path: []const u8,
     is_https: bool,
 };
 
-pub const Header = struct {
-    name: []const u8,
-    value: []const u8,
-};
+pub const Header = http_text.Header;
 
 pub const Request = struct {
     method: []const u8 = "GET",
     host: []const u8,
+    /// `Url.target`. A leading slash is added if there is none.
     path: []const u8,
     body: []const u8 = "",
     content_type: ?[]const u8 = null,
@@ -31,12 +33,42 @@ pub const ParsedResponse = struct {
     body: []const u8,
 
     pub fn headerValue(self: ParsedResponse, name: []const u8) ?[]const u8 {
-        return findHeaderValue(self.headers, name);
+        return http_text.findHeader(self.headers, name);
     }
 };
 
-pub fn appendRequest(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), request: Request) !void {
-    try buf.print(allocator, "{s} {s} HTTP/1.1\r\n", .{ request.method, request.path });
+/// Rejects a value that could end its line early and so add a header, or
+/// split the request line. Every request that varuna sends is written here.
+fn validateRequest(request: Request) error{InvalidRequest}!void {
+    if (request.method.len == 0 or request.host.len == 0) return error.InvalidRequest;
+    for ([_][]const u8{ request.method, request.path, request.host }) |token| {
+        for (token) |c| if (c <= ' ' or c == 0x7f) return error.InvalidRequest;
+    }
+    try validateHeader("Connection", request.connection);
+    try validateHeader("User-Agent", request.user_agent);
+    if (request.content_type) |value| try validateHeader("Content-Type", value);
+    if (request.cookie) |value| try validateHeader("Cookie", value);
+    for (request.extra_headers) |header| {
+        if (header.name.len == 0) continue;
+        try validateHeader(header.name, header.value);
+    }
+}
+
+fn validateHeader(name: []const u8, value: []const u8) error{InvalidRequest}!void {
+    for (name) |c| if (c <= ' ' or c == 0x7f or c == ':') return error.InvalidRequest;
+    // A value may contain spaces and tabs.
+    for (value) |c| if ((c < ' ' and c != '\t') or c == 0x7f) return error.InvalidRequest;
+}
+
+/// Writes nothing if the request is invalid.
+pub fn appendRequest(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    request: Request,
+) error{ InvalidRequest, OutOfMemory }!void {
+    try validateRequest(request);
+    const slash = if (std.mem.startsWith(u8, request.path, "/")) "" else "/";
+    try buf.print(allocator, "{s} {s}{s} HTTP/1.1\r\n", .{ request.method, slash, request.path });
     try buf.print(allocator, "Host: {s}\r\n", .{request.host});
     try buf.print(allocator, "Connection: {s}\r\n", .{request.connection});
     try buf.print(allocator, "User-Agent: {s}\r\n", .{request.user_agent});
@@ -57,64 +89,17 @@ pub fn appendRequest(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), requ
     try buf.appendSlice(allocator, request.body);
 }
 
-/// Parse an HTTP or HTTPS URL into its components.
-/// The returned slices point into the input `url` — no allocation.
-pub fn parseUrl(url: []const u8) !ParsedUrl {
-    var is_https = false;
-    var default_port: u16 = 80;
-
-    const after_scheme = if (std.mem.startsWith(u8, url, "https://")) blk: {
-        is_https = true;
-        default_port = 443;
-        break :blk url[8..];
-    } else if (std.mem.startsWith(u8, url, "http://"))
-        url[7..]
-    else
-        url;
-
-    // Split host:port from path
-    const path_start = std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len;
-    const host_port = after_scheme[0..path_start];
-    const path = if (path_start < after_scheme.len) after_scheme[path_start..] else "/";
-
-    // Split host and port
-    if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |colon| {
-        const port_str = host_port[colon + 1 ..];
-        const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidPort;
-        return .{
-            .host = host_port[0..colon],
-            .port = port,
-            .path = path,
-            .is_https = is_https,
-        };
-    }
-
+/// The returned slices point into `text`.
+pub fn parseUrl(text: []const u8) error{InvalidUrl}!ParsedUrl {
+    const url = try Url.parse(text);
+    if (url.scheme == .udp) return error.InvalidUrl;
     return .{
-        .host = host_port,
-        .port = default_port,
-        .path = path,
-        .is_https = is_https,
+        .url = url,
+        .host = url.host,
+        .port = url.port,
+        .path = url.target,
+        .is_https = url.scheme == .https,
     };
-}
-
-test "parseUrl http with port" {
-    const p = try parseUrl("http://tracker.example.com:8080/announce");
-    try std.testing.expectEqualStrings("tracker.example.com", p.host);
-    try std.testing.expectEqual(@as(u16, 8080), p.port);
-    try std.testing.expectEqualStrings("/announce", p.path);
-    try std.testing.expect(!p.is_https);
-}
-
-test "parseUrl https default port" {
-    const p = try parseUrl("https://tracker.example.com/announce");
-    try std.testing.expectEqualStrings("tracker.example.com", p.host);
-    try std.testing.expectEqual(@as(u16, 443), p.port);
-    try std.testing.expect(p.is_https);
-}
-
-test "parseUrl http default port" {
-    const p = try parseUrl("http://example.com/path");
-    try std.testing.expectEqual(@as(u16, 80), p.port);
 }
 
 // ── HTTP response parsing ─────────────────────────────────
@@ -131,16 +116,11 @@ pub fn findBodyStart(data: []const u8) ?usize {
     return null;
 }
 
-/// Parse the Content-Length header value from raw HTTP headers.
+/// Null for a missing length and for a bad one. New code should use
+/// `http_text.contentLength`, which tells them apart.
 pub fn parseContentLength(headers: []const u8) ?usize {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
-            const value = std.mem.trim(u8, line["content-length:".len..], " ");
-            return std.fmt.parseInt(usize, value, 10) catch null;
-        }
-    }
-    return null;
+    const length = http_text.contentLength(headers) catch return null;
+    return std.math.cast(usize, length orelse return null);
 }
 
 pub fn bodyEndOffset(body_start: usize, content_length: usize) ?usize {
@@ -149,14 +129,8 @@ pub fn bodyEndOffset(body_start: usize, content_length: usize) ?usize {
 
 /// Check if the Connection header is set to "close".
 pub fn parseConnectionClose(headers: []const u8) bool {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
-            const value = std.mem.trim(u8, line["connection:".len..], " ");
-            return std.ascii.eqlIgnoreCase(value, "close");
-        }
-    }
-    return false;
+    const value = http_text.findHeader(headers, "connection") orelse return false;
+    return std.ascii.eqlIgnoreCase(value, "close");
 }
 
 /// Parse the HTTP status code from the response status line.
@@ -166,17 +140,6 @@ pub fn parseStatusCode(data: []const u8) ?u16 {
     const space1 = std.mem.indexOfScalar(u8, data, ' ') orelse return null;
     if (space1 + 4 > data.len) return null;
     return std.fmt.parseInt(u16, data[space1 + 1 .. space1 + 4], 10) catch null;
-}
-
-pub fn findHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const key = std.mem.trim(u8, line[0..colon], " ");
-        if (!std.ascii.eqlIgnoreCase(key, name)) continue;
-        return std.mem.trim(u8, line[colon + 1 ..], " ");
-    }
-    return null;
 }
 
 pub fn parseResponse(data: []const u8) !ParsedResponse {
@@ -242,6 +205,129 @@ test "appendRequest includes method body content type cookie and custom headers"
             "dht=false",
         buf.items,
     );
+}
+
+test "appendRequest rejects every control byte and space outside header values" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+
+    const good = Request{ .host = "h", .path = "/p" };
+    for (0..256) |byte| {
+        const c: u8 = @intCast(byte);
+        const text = [_]u8{ 'a', c, 'b' };
+        const is_control = c < ' ' or c == 0x7f;
+
+        var in_token = [_]Request{ good, good, good };
+        in_token[0].method = &text;
+        in_token[1].path = &text;
+        in_token[2].host = &text;
+        for (in_token) |request| {
+            buf.clearRetainingCapacity();
+            if (is_control or c == ' ') {
+                try std.testing.expectError(error.InvalidRequest, appendRequest(allocator, &buf, request));
+                try std.testing.expectEqual(0, buf.items.len);
+            } else try appendRequest(allocator, &buf, request);
+        }
+
+        var in_value = [_]Request{ good, good, good, good, good };
+        in_value[0].content_type = &text;
+        in_value[1].cookie = &text;
+        in_value[2].connection = &text;
+        in_value[3].user_agent = &text;
+        in_value[4].extra_headers = &.{.{ .name = "X", .value = &text }};
+        for (in_value) |request| {
+            buf.clearRetainingCapacity();
+            if (is_control and c != '\t') {
+                try std.testing.expectError(error.InvalidRequest, appendRequest(allocator, &buf, request));
+            } else try appendRequest(allocator, &buf, request);
+        }
+    }
+    try std.testing.expectError(error.InvalidRequest, appendRequest(allocator, &buf, .{
+        .host = "h",
+        .path = "/p",
+        .extra_headers = &.{.{ .name = "X: y\r\nZ", .value = "" }},
+    }));
+}
+
+test "a URL from a torrent, magnet or redirect cannot add a header" {
+    const announce = @import("../tracker/announce.zig");
+    const magnet = @import("../torrent/magnet.zig");
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const evil = "http://t:1/x HTTP/1.1\r\nX-Injected: yes\r\nX-Rest: ";
+    const uri = "magnet:?xt=urn:btih:0102030405060708091011121314151617181920" ++
+        "&tr=http://t:1/x%20HTTP/1.1%0D%0AX-Injected:%20yes%0D%0AX-Rest:%20";
+    const from_magnet = (try magnet.parse(arena, uri)).trackers[0];
+    try std.testing.expectEqualStrings(evil, from_magnet);
+    const announce_url = try announce.buildUrl(arena, .{
+        .announce_url = from_magnet,
+        .info_hash = @splat(0),
+        .peer_id = @splat(0),
+        .port = 1,
+        .left = 1,
+    });
+
+    var buf = std.ArrayList(u8).empty;
+    for ([_][]const u8{ announce_url, evil, "http://t:1/redirected\nX-Injected: yes" }) |text| {
+        try std.testing.expectError(error.InvalidUrl, Url.parse(text));
+        try std.testing.expectError(error.InvalidRequest, appendRequest(arena, &buf, .{ .host = "t", .path = text }));
+    }
+}
+
+test "no accepted URL changes the lines of a request" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+
+    const seeds = [_][]const u8{
+        "http://t.example:81/announce?k=v#f",
+        "https://user:pw@[2001:db8::1]:444/a%0d%0ab",
+        "t.example?x=http://y/",
+    };
+    const special = "\r\n\t \x00\x7f:/?#@[]%&+";
+    var prng = std.Random.DefaultPrng.init(0x7572_6c);
+    const random = prng.random();
+    var accepted: usize = 0;
+    for (0..20_000) |_| {
+        var text_buf: [64]u8 = undefined;
+        const seed = seeds[random.uintLessThan(usize, seeds.len)];
+        const text = text_buf[0..seed.len];
+        @memcpy(text, seed);
+        for (0..random.uintAtMost(usize, 3)) |_| {
+            text[random.uintLessThan(usize, text.len)] = if (random.boolean())
+                special[random.uintLessThan(usize, special.len)]
+            else
+                random.int(u8);
+        }
+        const url = Url.parse(text) catch continue;
+        accepted += 1;
+
+        var host_buf: [url_mod.max_host_header_len]u8 = undefined;
+        var host = std.Io.Writer.fixed(&host_buf);
+        try url.hostHeader(&host);
+        buf.clearRetainingCapacity();
+        try appendRequest(allocator, &buf, .{ .host = host.buffered(), .path = url.target });
+
+        var lines = std.mem.splitSequence(u8, buf.items, "\r\n");
+        const start_line = lines.next().?;
+        try std.testing.expect(std.mem.startsWith(u8, start_line, "GET /"));
+        try std.testing.expectEqual(2, std.mem.countScalar(u8, start_line, ' '));
+        for ([_][]const u8{ "Host: ", "Connection: ", "User-Agent: " }) |name| {
+            try std.testing.expect(std.mem.startsWith(u8, lines.next().?, name));
+        }
+        try std.testing.expectEqualStrings("\r\n", lines.rest());
+        for (buf.items, 0..) |c, i| switch (c) {
+            '\r' => try std.testing.expectEqual('\n', buf.items[i + 1]),
+            '\n' => try std.testing.expectEqual('\r', buf.items[i - 1]),
+            else => try std.testing.expect(c >= ' ' and c != 0x7f),
+        };
+    }
+    // The mutations must leave enough URLs that parse.
+    try std.testing.expect(accepted > 2000);
 }
 
 test "parseResponse returns status headers and complete body" {

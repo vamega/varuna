@@ -1,0 +1,129 @@
+//! Sends the requests of `model.State` to the daemon from worker threads, so a
+//! slow answer never stops the screen. Three workers: the list, the details of
+//! one torrent, and actions. Each keeps its own order.
+const std = @import("std");
+const api = @import("tui").api;
+const api_client = @import("ctl_api");
+
+const Allocator = std.mem.Allocator;
+const max_torrent_file = 32 << 20;
+
+pub const Net = struct {
+    gpa: Allocator,
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    home: []const u8,
+    context: *anyopaque,
+    /// Takes ownership of the response. Called on a worker thread.
+    deliver: *const fn (*anyopaque, api.Response) void,
+
+    mutex: std.Io.Mutex = .init,
+    sid: [128]u8 = undefined,
+    sid_len: usize = 0,
+    queues: [3]Queue = @splat(.{}),
+
+    const Queue = struct {
+        items: std.ArrayList(api.Request) = .empty,
+        ready: std.Io.Condition = .init,
+    };
+
+    pub fn start(self: *Net) !void {
+        for (0..self.queues.len) |i| {
+            // They end with the process. A request can take 30 seconds, and
+            // quitting must not wait for that.
+            (try std.Thread.spawn(.{}, work, .{ self, i })).detach();
+        }
+    }
+
+    /// Takes ownership of `request`.
+    pub fn send(self: *Net, request: api.Request) Allocator.Error!void {
+        const q = &self.queues[
+            switch (request.kind) {
+                .login, .sync => 0,
+                .general, .files, .trackers, .peers => 1,
+                .action => 2,
+            }
+        ];
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try q.items.append(self.gpa, request);
+        q.ready.signal(self.io);
+    }
+
+    fn work(self: *Net, i: usize) void {
+        const q = &self.queues[i];
+        while (true) {
+            const request = blk: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                while (q.items.items.len == 0) q.ready.waitUncancelable(self.io, &self.mutex);
+                break :blk q.items.orderedRemove(0);
+            };
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            const result: api.Result = self.perform(arena.allocator(), request) catch |err| .{ .offline = reason(err) };
+            self.deliver(self.context, .{ .request = request, .arena = arena.state, .result = result });
+        }
+    }
+
+    fn perform(self: *Net, arena: Allocator, request: api.Request) !api.Result {
+        var body = request.body;
+        var content_type: []const u8 = "application/x-www-form-urlencoded";
+        if (request.file) |name| {
+            const path = if (std.mem.startsWith(u8, name, "~/")) try std.fs.path.join(arena, &.{ self.home, name[2..] }) else name;
+            const data = std.Io.Dir.cwd().readFileAlloc(self.io, path, arena, .limited(max_torrent_file)) catch |err|
+                return .{ .refused = try std.fmt.allocPrint(arena, "cannot read {s} ({t})", .{ path, err }) };
+            const m = try api.multipart(arena, request.fields, std.fs.path.basename(path), data);
+            body = m.body;
+            content_type = m.content_type;
+        }
+        var response = try self.exchange(arena, request, request.path, body, content_type);
+        if (response.status == 404) if (request.old_path) |old| {
+            // A missing endpoint and a missing torrent both answer 404. The old
+            // name then gives the same answer again, so this is safe.
+            response = try self.exchange(arena, request, old, body, content_type);
+        };
+        const result = try api.decode(arena, request.kind, response.status, response.body);
+        if (result == .login_ok) {
+            const cookie = response.headerValue("set-cookie") orelse "";
+            const at = std.mem.indexOf(u8, cookie, "SID=") orelse return .{ .login_failed = "The daemon sent no session." };
+            const value = cookie[at + 4 ..];
+            const sid = value[0 .. std.mem.indexOfScalar(u8, value, ';') orelse value.len];
+            if (sid.len > self.sid.len) return .{ .login_failed = "The daemon sent a session that is too long." };
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            @memcpy(self.sid[0..sid.len], sid);
+            self.sid_len = sid.len;
+        }
+        return result;
+    }
+
+    fn exchange(self: *Net, arena: Allocator, request: api.Request, path: []const u8, body: []const u8, content_type: []const u8) !api_client.Response {
+        var client: api_client.Client = .init(arena, self.host, self.port);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.sid_len > 0) client.sid = try arena.dupe(u8, self.sid[0..self.sid_len]);
+        }
+        return client.request(.{
+            .method = @tagName(request.method),
+            .path = path,
+            .body = body,
+            .content_type = if (request.method == .POST) content_type else null,
+            .authenticated = request.kind != .login,
+        });
+    }
+};
+
+fn reason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ConnectionRefused => "connection refused",
+        error.ConnectionClosed, error.SocketClosed, error.UnexpectedEndOfStream => "the connection was closed",
+        error.RequestTimedOut => "no answer within 30 seconds",
+        error.DnsResolutionFailed => "the host name is unknown",
+        error.SocketCreateFailed => "the host cannot be reached",
+        error.ResponseTooLarge => "the answer is larger than 8 MiB",
+        error.OutOfMemory => "out of memory",
+        else => @errorName(err),
+    };
+}

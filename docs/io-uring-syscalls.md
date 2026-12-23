@@ -15,7 +15,7 @@ This document tracks which syscalls the `varuna` **daemon** uses, which are rout
 | `recv()` | `IORING_OP_RECV` | `peer_wire` via `Ring.recv_exact` | Done |
 | `connect()` | `IORING_OP_CONNECT` | `transport.tcpConnect` via `Ring.connect` | Done |
 | `accept()` | `IORING_OP_ACCEPT` | `transport.tcpAccept` via `Ring.accept` | Done |
-| `socket()` | `IORING_OP_SOCKET` | Peer connections (`addPeerForTorrent`, `reconnectPeer`), HTTP tracker (`TrackerExecutor.startConnect`), UDP tracker (`UdpTrackerExecutor.startUdpRequest`) | Done |
+| `socket()` | `IORING_OP_SOCKET` | Peer connections (`addPeerForTorrent`, `reconnectPeer`), HTTP tracker (`HttpExecutor.startConnect`), UDP tracker (`UdpTrackerExecutor.startUdpRequest`) | Done |
 | `fdatasync()` | `IORING_OP_FSYNC` + `DATASYNC` | `PieceStore.sync` via `Ring.fdatasync` | Done |
 | `fallocate()` | `IORING_OP_FALLOCATE` | `PieceStore.init` via `Ring.fallocate` | Done |
 | `shutdown()` | `IORING_OP_SHUTDOWN` | `Ring.shutdown` -- clean peer disconnects | Done |
