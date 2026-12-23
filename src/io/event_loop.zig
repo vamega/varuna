@@ -670,6 +670,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             }
 
+            self.resetAllUtpConnections();
+
             // ── Phase 1: Close all file descriptors ──────────────────
             // Close peer fds, listen fd, and UDP fd so the kernel cancels
             // pending io_uring operations that reference our buffers.
@@ -681,15 +683,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.timeout_pending) self.cancelForShutdown(&self.wake_timeout_completion, &self.shutdown_timer_cancels[0]);
             if (self.timer_pending) self.cancelForShutdown(&self.tick_timeout_completion, &self.shutdown_timer_cancels[1]);
             for (self.peers, 0..) |*peer, slot_index| {
-                // Clean up uTP slot state
-                if (peer.transport == .utp) {
-                    if (peer.utp_slot) |utp_slot| {
-                        if (self.utp_manager) |mgr| {
-                            const now_us = self.clock.nowUs32();
-                            _ = mgr.reset(utp_slot, now_us);
-                        }
-                    }
-                }
                 if (peer.fd >= 0) {
                     const slot: u16 = @intCast(slot_index);
                     self.abandonPendingSends(slot);
@@ -858,6 +851,21 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             // ── Phase 4: Tear down the ring ──────────────────────────
             self.io.deinit();
+        }
+
+        /// Tell the peers on uTP that we leave, before their socket is closed.
+        fn resetAllUtpConnections(self: *Self) void {
+            for (self.peers) |*peer| {
+                if (peer.state == .free or peer.transport != .utp) continue;
+                const utp_slot = peer.utp_slot orelse continue;
+                peer.utp_slot = null;
+                utp_handler.resetUtpConnection(self, utp_slot);
+            }
+            // The end of a send starts the next one in the queue.
+            var rounds: u32 = 0;
+            while (self.utp_send_inflight > 0 and rounds < 1000) : (rounds += 1) {
+                self.io.tick(1) catch break;
+            }
         }
 
         /// Drain pending CQEs from the io_interface ring after fds are closed.
@@ -3529,12 +3537,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         fn cleanupPeer(self: *Self, peer: *Peer) void {
             // Clean up uTP slot if this is a uTP peer
             if (peer.transport == .utp) {
-                if (peer.utp_slot) |utp_slot| {
-                    if (self.utp_manager) |mgr| {
-                        const now_us = self.clock.nowUs32();
-                        _ = mgr.reset(utp_slot, now_us);
-                    }
-                }
+                if (peer.utp_slot) |utp_slot| utp_handler.resetUtpConnection(self, utp_slot);
             }
             if (peer.fd >= 0) {
                 // Clean TCP shutdown before close -- signal peer we are done,

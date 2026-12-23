@@ -666,7 +666,25 @@
     .{
         .name = "utp-reset-answers-reset",
         .file = "src/net/utp_manager.zig",
-        .old = "if (hdr.packet_type == .st_reset) return null;",
+        .old = "orelse return null;\n            }\n            return self.makeResetResponse",
+        .new = "orelse return self.makeResetResponse(hdr, remote, now_us);\n            }\n            return self.makeResetResponse",
+    },
+    .{
+        .name = "utp-foreign-reset-ignored",
+        .file = "src/net/utp_manager.zig",
+        .old = "break :find self.findBySendIdRemote(hdr.connection_id, remote) orelse return null;",
+        .new = "break :find @as(?u16, null) orelse return null;",
+    },
+    .{
+        .name = "utp-end-not-told",
+        .file = "src/io/utp_handler.zig",
+        .old = "const packet = mgr.reset(utp_slot, self.clock.nowUs32()) orelse return;\n    utpSendPacket(self, &packet, remote);",
+        .new = "_ = mgr.reset(utp_slot, self.clock.nowUs32()) orelse return;\n    _ = remote;",
+    },
+    .{
+        .name = "utp-end-of-one-hides-another",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (!std.mem.eql(u8, queued.data[2..4], data[2..4])) continue;",
         .new = "",
     },
 }

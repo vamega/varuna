@@ -232,6 +232,8 @@ fn queueUtpPacket(self: anytype, data: []const u8, remote: net.Address) void {
     if (priority) {
         for (self.utp_send_queue.items) |*queued| {
             if (!queued.remote.eql(remote)) continue;
+            // Another connection to the same address has its own packets.
+            if (!std.mem.eql(u8, queued.data[2..4], data[2..4])) continue;
             if (!isPriorityUtpPacket(queued.data[0..queued.len])) continue;
             queued.* = pkt;
             return;
@@ -254,6 +256,15 @@ pub fn utpSendPacket(self: anytype, data: []const u8, remote: net.Address) void 
             log.warn("uTP send failed: {s}", .{@errorName(err)});
         },
     };
+}
+
+/// End a connection, and tell the other side. Otherwise it keeps the connection
+/// until its own timeout, and until then does not connect to us again.
+pub fn resetUtpConnection(self: anytype, utp_slot: u16) void {
+    const mgr = self.utp_manager orelse return;
+    const remote = mgr.getRemoteAddress(utp_slot) orelse return;
+    const packet = mgr.reset(utp_slot, self.clock.nowUs32()) orelse return;
+    utpSendPacket(self, &packet, remote);
 }
 
 fn isPriorityUtpPacket(data: []const u8) bool {
@@ -566,43 +577,27 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
         // Reject inbound uTP connections during graceful shutdown drain
         if (self.draining) {
             log.debug("rejected inbound uTP connection: shutting down", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         }
 
         // Reject inbound uTP if transport disposition disables it
         if (!self.transport_disposition.incoming_utp) {
             log.debug("rejected inbound uTP connection: incoming_utp disabled", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         }
 
         // Enforce global connection limit
         if (self.peer_count >= self.max_connections) {
             log.warn("rejecting inbound uTP connection: global limit reached", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         }
 
         const peer_slot = self.allocSlot() orelse {
             log.warn("rejecting inbound uTP connection: no peer slots", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         };
 
@@ -1061,11 +1056,9 @@ pub fn findPeerByUtpSlot(self: anytype, utp_slot: u16) ?u16 {
     return null;
 }
 
-fn failUnconfirmedUtpConnect(self: anytype, utp_slot: u16, now_us: u32) void {
+fn failUnconfirmedUtpConnect(self: anytype, utp_slot: u16) void {
     const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse {
-        if (self.utp_manager) |mgr| {
-            _ = mgr.reset(utp_slot, now_us);
-        }
+        resetUtpConnection(self, utp_slot);
         return;
     };
 
@@ -1097,7 +1090,7 @@ pub fn utpTick(self: anytype) void {
     var connect_timeout_buf: [utp_mgr.max_connections]u16 = undefined;
     const connect_timeout_count = mgr.checkUnconfirmedConnectTimeouts(now_us, &connect_timeout_buf);
     for (connect_timeout_buf[0..connect_timeout_count]) |utp_slot| {
-        failUnconfirmedUtpConnect(self, utp_slot, now_us);
+        failUnconfirmedUtpConnect(self, utp_slot);
     }
 
     var timeout_buf: [64]u16 = undefined;
@@ -1109,12 +1102,7 @@ pub fn utpTick(self: anytype) void {
         const sock = mgr.getSocket(utp_slot) orelse continue;
         if (!sock.timeout_close_pending) continue;
 
-        const remote = mgr.getRemoteAddress(utp_slot);
-        if (mgr.reset(utp_slot, now_us)) |rst| {
-            if (remote) |addr| {
-                utpSendPacket(self, &rst, addr);
-            }
-        }
+        resetUtpConnection(self, utp_slot);
         // Remove the associated peer.
         if (findPeerByUtpSlot(self, utp_slot)) |peer_slot| {
             self.removePeer(peer_slot);
@@ -1218,6 +1206,50 @@ test "one uTP peer after the other gets our metadata size and bitfield" {
         receiveTestPacket(&el, remote, end, id + 1, 3, 0, "");
         try std.testing.expectEqual(0, el.peer_count);
     }
+}
+
+test "the other side of a uTP connection learns that we end it" {
+    const allocator = std.testing.allocator;
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0);
+    defer el.deinit();
+    const manager = try allocator.create(utp_mgr.UtpManager); // owned by the event loop
+    manager.* = .init(allocator);
+    el.utp_manager = manager;
+    // All that we send stays in the queue.
+    el.udp_fd = 1;
+    for (&el.utp_send_slots) |*slot| slot.active = true;
+    defer {
+        el.udp_fd = -1;
+        for (&el.utp_send_slots) |*slot| slot.active = false;
+    }
+
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
+    receiveTestPacket(&el, remote, .st_syn, 100, 1, 0, "");
+    receiveTestPacket(&el, remote, .st_syn, 200, 1, 0, "");
+    try std.testing.expectEqual(2, el.peer_count);
+    el.removePeer(0);
+    el.removePeer(1);
+    try expectQueuedResets(&el, &.{ 100, 200 });
+
+    // One that is refused at once.
+    el.utp_send_queue.clearRetainingCapacity();
+    el.draining = true;
+    receiveTestPacket(&el, remote, .st_syn, 300, 1, 0, "");
+    try std.testing.expectEqual(0, el.peer_count);
+    try expectQueuedResets(&el, &.{300});
+}
+
+fn expectQueuedResets(el: anytype, ids: []const u16) !void {
+    var count: usize = 0;
+    for (el.utp_send_queue.items) |*packet| {
+        const header = utp_mod.Header.decode(packet.data[0..packet.len]).?;
+        if (header.packet_type != .st_reset) continue;
+        try std.testing.expect(std.mem.findScalar(u16, ids, header.connection_id) != null);
+        count += 1;
+    }
+    try std.testing.expectEqual(ids.len, count);
 }
 
 fn receiveTestPacket(el: anytype, remote: net.Address, packet_type: utp_mod.PacketType, id: u16, seq_nr: u16, ack_nr: u16, payload: []const u8) void {
