@@ -8,6 +8,8 @@ const ring_mod = @import("ring.zig");
 const dns_mod = @import("dns.zig");
 const ThreadpoolDnsJob = @import("../io/dns_threadpool.zig").DnsJob;
 const http = @import("http_parse.zig");
+const http_text = @import("../net/http_text.zig");
+const ChunkedDecoder = @import("http_chunked.zig").ChunkedDecoder;
 const url_mod = @import("../net/url.zig");
 const Url = url_mod.Url;
 const TlsStream = @import("tls.zig").TlsStream;
@@ -249,12 +251,23 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             target_written: u32 = 0,
             /// Whether headers have been fully received (body start found).
             headers_done: bool = false,
+            /// Known once `headers_done` is set.
+            framing: Framing = .until_close,
+            /// Bytes arrived after the end of the response.
+            surplus: bool = false,
             /// Caller-owned completion used for socket / connect / send / recv.
             /// Only one io op is in flight per slot at a time, so a single
             /// completion is sufficient.
             completion: io_interface.Completion = .{},
             /// The backend holds `completion` and the buffer of its operation.
             op_in_flight: bool = false,
+
+            const Framing = union(enum) {
+                until_close,
+                /// Bytes that are still missing.
+                length: u64,
+                chunked: ChunkedDecoder,
+            };
 
             const State = enum {
                 free,
@@ -286,6 +299,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.pooled = false;
                 self.target_written = 0;
                 self.headers_done = false;
+                self.framing = .until_close;
+                self.surplus = false;
                 self.request_sent = false;
             }
         };
@@ -1148,7 +1163,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         return;
                     };
                 }
-                if (self.isResponseComplete(slot)) {
+                if (isResponseComplete(slot)) {
                     self.finishResponse(slot, slot_idx);
                 } else {
                     self.submitRecv(slot, slot_idx);
@@ -1167,50 +1182,63 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return;
             };
 
-            if (self.isResponseComplete(slot)) {
+            if (isResponseComplete(slot)) {
                 self.finishResponse(slot, slot_idx);
             } else {
                 self.submitRecv(slot, slot_idx);
             }
         }
 
-        /// Append received data, routing body bytes to target_buf when set.
+        /// Take received bytes: the head goes into `recv_buf`, the decoded body
+        /// into `target_buf` or behind the head.
         fn appendRecvData(self: *Self, slot: *RequestSlot, data: []const u8) !void {
-            if (slot.job.target_buf == null) {
-                // No target buffer -- accumulate everything in recv_buf as before.
-                if (slot.recv_buf.items.len > max_response_size or
-                    data.len > max_response_size - slot.recv_buf.items.len)
-                {
-                    return error.ResponseTooLarge;
-                }
-                try slot.recv_buf.appendSlice(self.allocator, data);
-                return;
-            }
+            if (slot.headers_done) return self.appendBody(slot, data);
 
-            if (!slot.headers_done) {
-                // Haven't found the end of headers yet -- accumulate in recv_buf.
-                if (slot.recv_buf.items.len > max_response_size or
-                    data.len > max_response_size - slot.recv_buf.items.len)
-                {
-                    return error.ResponseTooLarge;
-                }
-                try slot.recv_buf.appendSlice(self.allocator, data);
+            try self.appendRecvBuf(slot, data);
+            const body_start = http.findBodyStart(slot.recv_buf.items) orelse return;
+            slot.headers_done = true;
+            // The head ends in `data`, so the start of the body is there too.
+            const body = data[data.len - (slot.recv_buf.items.len - body_start) ..];
+            slot.recv_buf.shrinkRetainingCapacity(body_start);
 
-                // Check if headers are now complete.
-                if (http.findBodyStart(slot.recv_buf.items)) |body_start| {
-                    slot.headers_done = true;
-                    // Any body bytes already in recv_buf need to go to target_buf.
-                    const body_bytes = slot.recv_buf.items[body_start..];
-                    if (body_bytes.len > 0) {
-                        self.writeToTargetBuf(slot, body_bytes);
-                    }
-                    // Trim recv_buf to just the headers (keep for finishResponse).
-                    slot.recv_buf.shrinkRetainingCapacity(body_start);
-                }
-            } else {
-                // Headers done -- write body bytes directly to target buffer.
-                self.writeToTargetBuf(slot, data);
+            const headers = slot.recv_buf.items;
+            slot.framing = if (try http_text.isChunked(headers))
+                .{ .chunked = .{} }
+            else if (http.parseContentLength(headers)) |length|
+                .{ .length = length }
+            else
+                .until_close;
+            try self.appendBody(slot, body);
+        }
+
+        fn appendBody(self: *Self, slot: *RequestSlot, data: []const u8) !void {
+            var rest = data;
+            switch (slot.framing) {
+                .until_close => return self.storeBody(slot, data),
+                .length => |*left| {
+                    const n: usize = @intCast(@min(left.*, data.len));
+                    try self.storeBody(slot, data[0..n]);
+                    left.* -= n;
+                    rest = data[n..];
+                },
+                .chunked => |*decoder| {
+                    while (try decoder.next(&rest)) |run| try self.storeBody(slot, run);
+                },
             }
+            if (rest.len > 0) slot.surplus = true;
+        }
+
+        fn storeBody(self: *Self, slot: *RequestSlot, data: []const u8) !void {
+            if (slot.job.target_buf != null) self.writeToTargetBuf(slot, data) else try self.appendRecvBuf(slot, data);
+        }
+
+        fn appendRecvBuf(self: *Self, slot: *RequestSlot, data: []const u8) !void {
+            if (slot.recv_buf.items.len > max_response_size or
+                data.len > max_response_size - slot.recv_buf.items.len)
+            {
+                return error.ResponseTooLarge;
+            }
+            try slot.recv_buf.appendSlice(self.allocator, data);
         }
 
         /// Write body bytes into the job's target buffer.
@@ -1225,32 +1253,25 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             }
         }
 
-        fn isResponseComplete(self: *Self, slot: *RequestSlot) bool {
-            _ = self;
-            const data = slot.recv_buf.items;
-            const body_start = http.findBodyStart(data) orelse return false;
-
-            if (slot.job.target_buf != null) {
-                // With target_buf: headers are in recv_buf, body is in target_buf.
-                // Content-Length check uses target_written.
-                if (http.parseContentLength(data[0..body_start])) |cl| {
-                    return slot.target_written >= cl;
-                }
-                return false;
-            }
-
-            // Without target_buf: everything is in recv_buf.
-            if (http.parseContentLength(data[0..body_start])) |cl| {
-                const body_end = http.bodyEndOffset(body_start, cl) orelse return false;
-                return data.len >= body_end;
-            }
-            // No Content-Length -- check for Connection: close pattern (wait for EOF).
-            return false;
+        fn isResponseComplete(slot: *const RequestSlot) bool {
+            if (!slot.headers_done) return false;
+            return switch (slot.framing) {
+                .until_close => false,
+                .length => |left| left == 0,
+                .chunked => |decoder| decoder.state == .done,
+            };
         }
 
         /// The server closed the connection before the response was complete.
         fn connectionClosed(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
-            if (http.findBodyStart(slot.recv_buf.items) == null) return self.connectionFailed(slot, slot_idx, error.ConnectionClosed);
+            if (!slot.headers_done) return self.connectionFailed(slot, slot_idx, error.ConnectionClosed);
+            switch (slot.framing) {
+                .chunked => |decoder| if (!decoder.hasWholeBody()) {
+                    self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
+                    return;
+                },
+                .until_close, .length => {},
+            }
             self.finishResponse(slot, slot_idx);
         }
 
@@ -1281,11 +1302,11 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             }
 
             // Check if connection is reusable BEFORE completing (which frees the slot).
-            const reusable = if (body_start) |bs|
-                !http.parseConnectionClose(data[0..bs]) and
-                    http.parseContentLength(data[0..bs]) != null
-            else
-                false;
+            const reusable = isResponseComplete(slot) and !slot.surplus and
+                !http.parseConnectionClose(data[0..body_start.?]) and
+                // Both a length and chunks: someone on the way may disagree
+                // about where this response ends.
+                (slot.framing != .chunked or http_text.findHeader(data[0..body_start.?], "content-length") == null);
 
             // Return connection (and, for HTTPS, the established TLS stream)
             // to the pool before completing the slot.

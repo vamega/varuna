@@ -132,3 +132,11 @@ const peers_reply = "d8:intervali1800e5:peers6:\x0a\x00\x00\x01\x1a\xe1e";
 test "every torrent gets its peers when the tracker closes idle connections" {
     try expectPeers("HTTP/1.1 200 OK\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{peers_reply.len}) ++ "\r\n\r\n", peers_reply);
 }
+
+test "a chunked tracker reply gives the peers" {
+    try expectPeers(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        std.fmt.comptimePrint("{x};why=not\r\n", .{8}) ++ peers_reply[0..8] ++
+            std.fmt.comptimePrint("\r\n{x}\r\n", .{peers_reply.len - 8}) ++ peers_reply[8..] ++ "\r\n0\r\nExpires: 0\r\n\r\n",
+    );
+}
