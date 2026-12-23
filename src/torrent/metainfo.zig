@@ -110,7 +110,7 @@ pub const Metainfo = struct {
     pub fn totalSize(self: Metainfo) u64 {
         var total: u64 = 0;
         for (self.files) |file| {
-            total +%= file.length;
+            total += file.length;
         }
         return total;
     }
@@ -226,6 +226,14 @@ pub fn parseWithOptions(
         if (file_tree_v2) |ft| {
             files = try filesFromV2Tree(allocator, ft);
         }
+    }
+
+    // Offsets in a file are signed 64-bit numbers, and rounding the size up to a
+    // piece must not overflow either.
+    var total: u64 = 0;
+    for (files) |file| {
+        total = std.math.add(u64, total, file.length) catch return error.TorrentTooLarge;
+        if (total > std.math.maxInt(i64)) return error.TorrentTooLarge;
     }
 
     // v2 info-hash (SHA-256)
