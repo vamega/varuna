@@ -10,10 +10,10 @@ const manifest = @import("../storage/manifest.zig");
 ///   - `loadForDownload`: parses pieces, copies into `pieces` heap buffer,
 ///     points `layout.piece_hashes` at it.
 ///   - `loadForSeeding`: skips pieces parsing entirely; `pieces == null`.
-///   - During download, `zeroPieceHash(i)` clobbers the 20-byte hash for
-///     verified piece `i` (Phase 1 piece-by-piece).
-///   - When all pieces verify, `freePieces()` releases the heap buffer
-///     and clears `layout.piece_hashes` (Phase 1 endgame).
+///   - When every piece is on disk, `freePieces()` releases the heap
+///     buffer and clears `layout.piece_hashes`. Skipped files count as
+///     missing: they may be wanted later. Until then the hashes stay
+///     intact, because a recheck may need the hash of a finished piece.
 ///   - On operator-triggered recheck against a seeding-only session,
 ///     `loadPiecesForRecheck()` re-parses pieces from `torrent_bytes`.
 pub const Session = struct {
@@ -38,15 +38,8 @@ pub const Session = struct {
     pieces: ?[]u8 = null,
 
     /// gpa used to allocate `pieces`. Stored so `freePieces` /
-    /// `loadPiecesForRecheck` / `zeroPieceHash` don't need an extra
-    /// argument. Equals `Session.deinit`'s allocator argument by contract.
+    /// `loadPiecesForRecheck` don't need an extra argument. Equals `Session.deinit`'s allocator argument by contract.
     pieces_allocator: std.mem.Allocator = undefined,
-
-    /// Tracks which pieces have had their hash zeroed via `zeroPieceHash`.
-    /// Lazily allocated on first call (cold path; only touched on piece
-    /// completion). Lets `allHashesVerified()` answer the Phase 1 endgame
-    /// question without iterating the hash bytes.
-    verified_hashes: ?std.bit_set.DynamicBitSetUnmanaged = null,
 
     /// Standard load: parses metainfo (including the v1 `pieces` field for
     /// v1/hybrid), builds the layout, and dupes pieces into a session-
@@ -114,8 +107,7 @@ pub const Session = struct {
 
         // For full-fat loads with v1/hybrid pieces, dupe the bencode-aliased
         // pieces slice into a separately-allocated heap buffer. This lets
-        // freePieces() / zeroPieceHash() mutate or release the storage
-        // without touching the arena.
+        // freePieces() release the storage without touching the arena.
         var pieces_buf: ?[]u8 = null;
         errdefer if (pieces_buf) |buf| allocator.free(buf);
         if (!opts.seeding_only and parsed.pieces.len > 0) {
@@ -142,10 +134,6 @@ pub const Session = struct {
     pub fn deinit(self: Session, allocator: std.mem.Allocator) void {
         if (self.pieces) |buf| {
             self.pieces_allocator.free(buf);
-        }
-        if (self.verified_hashes) |vh| {
-            var local = vh;
-            local.deinit(self.pieces_allocator);
         }
         if (self.arena_state) |arena_state| {
             var arena = arena_state;
@@ -182,53 +170,7 @@ pub const Session = struct {
         return self.pieces != null;
     }
 
-    /// Phase 1 piece-by-piece: clobber the 20-byte SHA-1 for a verified
-    /// piece. Idempotent; no-op when pieces is null (already freed) or
-    /// when the layout has no v1 hashes (pure v2). Records the verified
-    /// state in `verified_hashes` so callers can ask `allHashesVerified()`.
-    ///
-    /// Caller must hold any external invariants — typically called only
-    /// after `PieceTracker.completePiece` returns true (first completion,
-    /// disk write done) so smart-ban has already finished its per-piece
-    /// records (it consumes them in `processHashResults` before disk
-    /// writes are submitted).
-    pub fn zeroPieceHash(self: *Session, piece_index: u32) void {
-        if (piece_index >= self.layout.piece_count) return;
-        // No-op for pure v2 (no flat hash table) and for sessions whose
-        // pieces have already been freed.
-        if (self.layout.version == .v2) return;
-        if (self.pieces == null) return;
-
-        const pieces = self.pieces.?;
-        const start = @as(usize, piece_index) * 20;
-        if (start + 20 > pieces.len) return;
-        @memset(pieces[start .. start + 20], 0);
-
-        // Lazily allocate the verified bitset on first call.
-        if (self.verified_hashes == null) {
-            const bs = std.bit_set.DynamicBitSetUnmanaged.initEmpty(
-                self.pieces_allocator,
-                self.layout.piece_count,
-            ) catch return;
-            self.verified_hashes = bs;
-        }
-        if (self.verified_hashes) |*vh| {
-            vh.set(piece_index);
-        }
-    }
-
-    /// True when every piece's hash has been zeroed via `zeroPieceHash`.
-    /// Used to drive Phase 1's endgame `freePieces` from the EL.
-    pub fn allHashesVerified(self: *const Session) bool {
-        // No pieces means already freed / never materialised — treat as
-        // "yes" so callers don't double-free or oscillate.
-        if (self.pieces == null) return true;
-        const vh = self.verified_hashes orelse return false;
-        return vh.count() == self.layout.piece_count;
-    }
-
-    /// Phase 1 endgame: discard the v1 piece hash table once all pieces
-    /// are verified. After this, `layout.pieceHash` returns
+    /// Discard the v1 piece hash table once every piece is on disk. After this, `layout.pieceHash` returns
     /// `error.PiecesNotLoaded`. Idempotent.
     pub fn freePieces(self: *Session) void {
         if (self.pieces) |buf| {
@@ -239,18 +181,14 @@ pub const Session = struct {
         // metainfo.pieces still aliases the freed buffer; clear so any
         // stray reader can't UAF. The arena's torrent_bytes is unaffected.
         self.metainfo.pieces = "";
-        if (self.verified_hashes) |*vh| {
-            vh.deinit(self.pieces_allocator);
-            self.verified_hashes = null;
-        }
     }
 
     /// Phase 3: re-materialise the v1 piece hash table from
-    /// `torrent_bytes` for an operator-triggered recheck. Also brings back
-    /// the hashes that `zeroPieceHash` cleared: with those, every piece
-    /// downloaded so far would fail. Returns `error.UnsupportedForV2` for
-    /// pure v2 torrents.
+    /// `torrent_bytes` for an operator-triggered recheck. Safe to call
+    /// when pieces is already loaded (no-op). Returns
+    /// `error.UnsupportedForV2` for pure v2 torrents.
     pub fn loadPiecesForRecheck(self: *Session) !void {
+        if (self.pieces != null) return; // already loaded
         if (self.layout.version == .v2) return error.UnsupportedForV2;
 
         // Re-parse to get the bencode-aliased pieces slice. We don't keep
@@ -262,15 +200,6 @@ pub const Session = struct {
 
         const reparsed = try metainfo.parse(tmp_arena.allocator(), self.torrent_bytes);
         if (reparsed.pieces.len == 0) return error.PiecesNotLoaded;
-
-        if (self.verified_hashes) |*vh| {
-            vh.deinit(self.pieces_allocator);
-            self.verified_hashes = null;
-        }
-        if (self.pieces) |buf| {
-            @memcpy(buf, reparsed.pieces);
-            return;
-        }
 
         const buf = try self.pieces_allocator.alloc(u8, reparsed.pieces.len);
         errdefer self.pieces_allocator.free(buf);
@@ -402,31 +331,9 @@ test "loadPiecesForRecheck restores the hash table from torrent_bytes" {
     const h0 = try sess.layout.pieceHash(0);
     try std.testing.expectEqualStrings("abcdefghijklmnopqrst", h0);
 
-    // Again, after a piece was downloaded: its hash comes back.
-    sess.zeroPieceHash(0);
+    // Re-call is a no-op (already loaded).
     try sess.loadPiecesForRecheck();
-    try std.testing.expectEqualStrings("abcdefghijklmnopqrst", try sess.layout.pieceHash(0));
-    try std.testing.expect(!sess.allHashesVerified());
-}
-
-test "zeroPieceHash clobbers per-piece bytes and tracks verified state" {
-    const input =
-        "d4:infod6:lengthi10e4:name8:test.bin12:piece lengthi4e6:pieces60:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345678ee";
-
-    var sess = try Session.loadForDownload(std.testing.allocator, input, "/srv/torrents");
-    defer sess.deinit(std.testing.allocator);
-
-    sess.zeroPieceHash(1);
-    const after = try sess.layout.pieceHash(1);
-    try std.testing.expectEqualSlices(u8, &(@as([20]u8, @splat(0))), after);
-    // Other piece hashes are untouched.
-    try std.testing.expectEqualStrings("abcdefghijklmnopqrst", try sess.layout.pieceHash(0));
-
-    try std.testing.expect(!sess.allHashesVerified());
-
-    sess.zeroPieceHash(0);
-    sess.zeroPieceHash(2);
-    try std.testing.expect(sess.allHashesVerified());
+    try std.testing.expect(sess.hasPieceHashes());
 }
 
 test "pure v2 sessions have no piece hashes regardless of load mode" {
@@ -440,8 +347,6 @@ test "pure v2 sessions have no piece hashes regardless of load mode" {
     try std.testing.expect(sess.pieces == null);
     try std.testing.expect(sess.layout.piece_hashes == null);
 
-    // zeroPieceHash is a safe no-op on v2.
-    sess.zeroPieceHash(0);
     // freePieces is a safe no-op on v2.
     sess.freePieces();
     // loadPiecesForRecheck rejects v2.
