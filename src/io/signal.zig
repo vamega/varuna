@@ -24,6 +24,28 @@ pub fn installHandlers() void {
     setDisposition(handleSignal);
 }
 
+/// Blocks SIGINT and SIGTERM on the calling thread and on every thread that it
+/// starts from now on. Call it before the daemon starts any thread: the kernel
+/// gives a signal to any thread that does not block it, and then `createSignalFd`
+/// never sees it.
+pub fn blockSignals() void {
+    if (comptime builtin.os.tag != .linux) return;
+    changeMask(posix.SIG.BLOCK);
+}
+
+/// Lets the handlers of `installHandlers` run on the calling thread again.
+pub fn unblockSignals() void {
+    if (comptime builtin.os.tag != .linux) return;
+    changeMask(posix.SIG.UNBLOCK);
+}
+
+fn changeMask(how: u32) void {
+    var mask = posix.sigemptyset();
+    std.posix.sigaddset(&mask, posix.SIG.INT);
+    std.posix.sigaddset(&mask, posix.SIG.TERM);
+    std.posix.sigprocmask(how, &mask, null);
+}
+
 /// Create a signalfd for SIGINT and SIGTERM, and block those signals on
 /// the calling thread so they are delivered to the signalfd instead of
 /// invoking the default handler. Returns the signalfd file descriptor.

@@ -138,7 +138,9 @@ pub const UtpManager = struct {
 
         // For non-SYN packets, look up by connection_id matching recv_id.
         const slot = self.findByRecvIdRemote(hdr.connection_id, remote) orelse {
-            // Unknown connection -- send RESET.
+            // Unknown connection -- send RESET, but not for a RESET: the other
+            // end may not know the connection either, and would answer again.
+            if (hdr.packet_type == .st_reset) return null;
             return self.makeResetResponse(hdr, remote, now_us);
         };
 
@@ -542,6 +544,27 @@ test "manager resets unknown connection_id" {
     // Should get a RESET response.
     const resp = Header.decode(&result.?.response.?).?;
     try std.testing.expectEqual(utp.PacketType.st_reset, resp.packet_type);
+}
+
+test "manager does not answer a reset of an unknown connection" {
+    var mgr = UtpManager.init(std.testing.allocator);
+    defer mgr.deinit();
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const unknown: Header = .{
+        .packet_type = .st_data,
+        .extension = .none,
+        .connection_id = 9999,
+        .timestamp_us = 0,
+        .timestamp_diff_us = 0,
+        .wnd_size = 0,
+        .seq_nr = 1,
+        .ack_nr = 0,
+    };
+    const first = mgr.processPacket(&unknown.encode(), remote, 1_000_000).?;
+    // The other end has forgotten the connection too. If each reset gets a reset,
+    // the two never stop.
+    const reset_packet = first.response.?[0..first.response_len];
+    try std.testing.expect(mgr.processPacket(reset_packet, remote, 1_000_000) == null);
 }
 
 test "manager full handshake between two managers" {
