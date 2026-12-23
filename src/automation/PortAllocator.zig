@@ -7,13 +7,16 @@
 //! - They come from outside the kernel's ephemeral range, where any outgoing
 //!   connection could take a port between the probe and the daemon's bind.
 //! - The search starts at a random offset, so concurrent runs rarely meet.
+//! - A run claims its ports until it ends, so concurrent runs never share one,
+//!   even before the daemon has bound it.
 //! - A port must be free for TCP and UDP on every address, because the peer
 //!   port listens on both.
 //!
-//! Another process can still take a port after the probe. Callers must therefore
+//! An unrelated process can still take a port after the probe. Callers must therefore
 //! wait with `Shell.waitForService`, which reports a child that failed to bind.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
@@ -45,8 +48,9 @@ pub fn init(range: Range, seed: u64) PortAllocator {
     return .{ .range = range, .next = prng.random().uintLessThan(u32, range.len()) };
 }
 
-/// Marks a port the user chose, so `take` never returns it.
+/// Marks a port the user chose, so `take` never returns it, here or in another run.
 pub fn reserve(self: *PortAllocator, port: u16) void {
+    if (!self.used.isSet(port)) _ = claim(port);
     self.used.set(port);
 }
 
@@ -56,8 +60,10 @@ pub fn take(self: *PortAllocator) error{NoFreePort}!u16 {
         const port: u16 = @intCast(self.range.first + self.next);
         self.next = (self.next + 1) % self.range.len();
         if (self.used.isSet(port)) continue;
-        if (!isFree(port)) continue;
+        // The claim comes first: a run that ends gives up its claim last.
+        if (!claim(port)) continue;
         self.used.set(port);
+        if (!isFree(port)) continue;
         return port;
     }
     return error.NoFreePort;
@@ -90,6 +96,24 @@ fn rangeOutside(ephemeral: ?Range) Range {
     if (taken.first >= min_port + min_range_len) return .{ .first = min_port, .last = taken.first - 1 };
     if (max_port - taken.last >= min_range_len) return .{ .first = @max(min_port, taken.last + 1), .last = max_port };
     return all;
+}
+
+/// Returns false if a run on this machine has the port. The claim is an abstract
+/// Unix socket, which the kernel removes when this process ends in any way, so
+/// it stays open on purpose. Other systems than Linux have no such sockets, and
+/// there every claim succeeds.
+fn claim(port: u16) bool {
+    if (comptime builtin.os.tag != .linux) return true;
+    const fd = posix.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0) catch return true;
+    var addr: std.posix.sockaddr.un = .{ .path = @splat(0) };
+    // The zero byte at the start makes the name abstract.
+    const name = std.fmt.bufPrint(addr.path[1..], "varuna-automation-port-{d}", .{port}) catch unreachable;
+    const len: posix.socklen_t = @intCast(@offsetOf(std.posix.sockaddr.un, "path") + 1 + name.len);
+    posix.bind(fd, @ptrCast(&addr), len) catch {
+        posix.close(fd);
+        return false;
+    };
+    return true;
 }
 
 pub fn isFree(port: u16) bool {
@@ -145,6 +169,24 @@ test "take skips ports held by another socket" {
         var ports = PortAllocator.init(.{ .first = held.port, .last = held.port }, 0);
         try testing.expectError(error.NoFreePort, ports.take());
     }
+}
+
+test "two runs never get the same port" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // The same seed, so that both start at the same port.
+    var first = PortAllocator.init(systemRange(), 2);
+    var second = PortAllocator.init(systemRange(), 2);
+    var seen: std.StaticBitSet(65_536) = .empty;
+    for (0..8) |_| {
+        for ([_]*PortAllocator{ &first, &second }) |ports| {
+            const port = try ports.take();
+            try testing.expect(!seen.isSet(port));
+            seen.set(port);
+        }
+    }
+    // Nobody listens on the port yet, but it is spoken for.
+    const port = try first.take();
+    try testing.expect(isFree(port) and !claim(port));
 }
 
 test "take never repeats a port or returns a reserved one" {
