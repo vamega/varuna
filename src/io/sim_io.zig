@@ -1542,35 +1542,34 @@ pub const SimIO = struct {
             const written = partner.recv_queue.append(op.buf);
             assert(written <= op.buf.len);
 
-            // Wake a parked recv on the partner side, if any.
-            if (partner.parked_recv) |waiter| {
-                partner.parked_recv = null;
-                const wst = simState(waiter);
-                assert(wst.in_flight);
-                assert(wst.parked_socket_index == sock.partner_index);
-                wst.parked_socket_index = sentinel_index;
-                switch (waiter.op) {
-                    .recv => |recv_op| {
-                        const want = @min(recv_op.buf.len, partner.recv_queue.count);
-                        // The partner just received bytes; if want is 0
-                        // the queue must be empty and the parked recv
-                        // would not have been parked. Defensive assert.
-                        assert(want > 0 or partner.recv_queue.count == 0);
-                        const got = if (want > 0)
-                            partner.recv_queue.consume(recv_op.buf[0..want])
-                        else
-                            @as(usize, 0);
-                        try self.schedule(waiter, .{ .recv = got }, self.config.faults.recv_latency_ns);
-                    },
-                    else => unreachable, // only recv ops park on a socket
-                }
-            }
-
+            try self.wakeParkedRecv(sock.partner_index);
             return self.schedule(c, .{ .send = written }, self.config.faults.send_latency_ns);
         }
 
         // Legacy fd: zero-byte success (matches pre-socket behaviour).
         return self.schedule(c, .{ .send = @as(usize, 0) }, self.config.faults.send_latency_ns);
+    }
+
+    /// Completes the recv that waits on this socket, if there is one.
+    fn wakeParkedRecv(self: *SimIO, socket_index: u32) !void {
+        const sock = &self.sockets[socket_index];
+        if (sock.parked_recv) |waiter| {
+            sock.parked_recv = null;
+            const wst = simState(waiter);
+            assert(wst.in_flight);
+            assert(wst.parked_socket_index == socket_index);
+            wst.parked_socket_index = sentinel_index;
+            switch (waiter.op) {
+                .recv => |recv_op| {
+                    const want = @min(recv_op.buf.len, sock.recv_queue.count);
+                    // Bytes just arrived: an empty queue parks no recv here.
+                    assert(want > 0);
+                    const got = sock.recv_queue.consume(recv_op.buf[0..want]);
+                    try self.schedule(waiter, .{ .recv = got }, self.config.faults.recv_latency_ns);
+                },
+                else => unreachable, // only recv ops park on a socket
+            }
+        }
     }
 
     pub fn recvmsg(self: *SimIO, op: ifc.RecvmsgOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -1589,7 +1588,20 @@ pub const SimIO = struct {
         if (r.float(f32) < self.config.faults.send_error_probability) {
             return self.schedule(c, .{ .sendmsg = error.BrokenPipe }, self.config.faults.send_latency_ns);
         }
-        return self.schedule(c, .{ .sendmsg = @as(usize, 0) }, self.config.faults.send_latency_ns);
+        var written: usize = 0;
+        if (self.slotForFd(op.fd)) |slot| {
+            const sock = &self.sockets[slot];
+            if (sock.closed or sock.partner_index == sentinel_index or self.sockets[sock.partner_index].closed) {
+                return self.schedule(c, .{ .sendmsg = error.BrokenPipe }, 0);
+            }
+            for (op.msg.iov[0..@intCast(op.msg.iovlen)]) |part| {
+                const n = self.sockets[sock.partner_index].recv_queue.append(part.base[0..part.len]);
+                written += n;
+                if (n < part.len) break;
+            }
+            if (written > 0) try self.wakeParkedRecv(sock.partner_index);
+        }
+        return self.schedule(c, .{ .sendmsg = written }, self.config.faults.send_latency_ns);
     }
 
     pub fn read(self: *SimIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
