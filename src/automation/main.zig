@@ -2,6 +2,7 @@ const std = @import("std");
 const Shell = @import("shell.zig");
 const api_compat = @import("api_compat.zig");
 const mutants = @import("mutants.zig");
+const restart = @import("restart.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
@@ -46,7 +47,7 @@ const TorrentSource = struct {
     source: []const u8,
 };
 
-const DaemonPorts = struct {
+pub const DaemonPorts = struct {
     peer: u16,
     api: u16,
 };
@@ -287,6 +288,8 @@ pub fn main(init: std.process.Init) !void {
         try runWebSeed(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "ctl")) {
         try runCtl(&shell);
+    } else if (std.mem.eql(u8, args[1], "restart")) {
+        try restart.run(&shell);
     } else if (std.mem.eql(u8, args[1], "selective-download")) {
         try runSelectiveDownload(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "e2e-downloads")) {
@@ -330,6 +333,7 @@ fn printUsage() void {
         \\  daemon-seed    verify daemon can serve after completing a download
         \\  web-seed       run the BEP 19 web seed integration scenarios
         \\  ctl            run varuna-ctl against a real daemon
+        \\  restart        end daemons in the middle of a download and start them again
         \\  selective-download run selective file priority integration scenario
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
@@ -1205,7 +1209,7 @@ fn buildForBackend(shell: *Shell, zig_exe: []const u8, backend: []const u8, extr
     try shell.exec(argv.items, .{ .cwd = shell.root });
 }
 
-fn createTorrent(
+pub fn createTorrent(
     shell: *Shell,
     input_path: []const u8,
     output_path: []const u8,
@@ -1354,7 +1358,7 @@ fn findExecutable(shell: *Shell, name: []const u8) !?[]const u8 {
     return null;
 }
 
-fn writeDaemonConfig(
+pub fn writeDaemonConfig(
     shell: *Shell,
     daemon_dir: []const u8,
     data_dir: []const u8,
@@ -1398,7 +1402,7 @@ fn writeDaemonConfig(
     }));
 }
 
-fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, strace_dir: ?[]const u8) !Shell.ManagedProcess {
+pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, strace_dir: ?[]const u8) !Shell.ManagedProcess {
     const varuna_path = try shell.path(&.{ shell.root, "zig-out/bin/varuna" });
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(shell.allocator);
@@ -1432,7 +1436,7 @@ fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, strace_
 }
 
 /// Starts opentracker for one torrent and waits until it accepts connections.
-fn startTracker(shell: *Shell, tracker_dir: []const u8, port: u16, info_hash: []const u8) !Shell.ManagedProcess {
+pub fn startTracker(shell: *Shell, tracker_dir: []const u8, port: u16, info_hash: []const u8) !Shell.ManagedProcess {
     const config_path = try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", port, &.{info_hash});
     var tracker = try shell.spawnLogged(try opentrackerArgv(shell, config_path), .{
         .cwd = tracker_dir,
@@ -1454,7 +1458,7 @@ fn parseInfoHash(shell: *Shell, inspect_output: []const u8) ![]const u8 {
     return error.MissingInfoHash;
 }
 
-fn apiLogin(shell: *Shell, port: u16) ![]const u8 {
+pub fn apiLogin(shell: *Shell, port: u16) ![]const u8 {
     return try apiLoginHostRequired(shell, "127.0.0.1", port, "admin", "adminadmin");
 }
 
@@ -1480,14 +1484,14 @@ fn apiLoginHost(shell: *Shell, host: []const u8, port: u16, username: []const u8
     return null;
 }
 
-fn apiPostTorrent(shell: *Shell, port: u16, sid: []const u8, torrent_path: []const u8, encoded_save_path: []const u8) !void {
+pub fn apiPostTorrent(shell: *Shell, port: u16, sid: []const u8, torrent_path: []const u8, encoded_save_path: []const u8) !void {
     const url = try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/add?savepath={s}", .{ port, encoded_save_path });
     const cookie = try shell.fmt("SID={s}", .{sid});
     const data_arg = try shell.fmt("@{s}", .{torrent_path});
     try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "--data-binary", data_arg }, .{});
 }
 
-fn apiPostForm(shell: *Shell, port: u16, sid: []const u8, path: []const u8, body: []const u8) !void {
+pub fn apiPostForm(shell: *Shell, port: u16, sid: []const u8, path: []const u8, body: []const u8) !void {
     const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
     const cookie = try shell.fmt("SID={s}", .{sid});
     try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-d", body }, .{});
@@ -1530,7 +1534,7 @@ fn dupeJsonString(allocator: std.mem.Allocator, value: ?std.json.Value) ![]const
     return "";
 }
 
-fn jsonFloat(value: ?std.json.Value) f64 {
+pub fn jsonFloat(value: ?std.json.Value) f64 {
     const v = value orelse return 0;
     return switch (v) {
         .float => |f| f,
@@ -2376,7 +2380,7 @@ fn dumpComposeLogs(shell: *Shell, compose_file: []const u8, tail: []const u8) vo
     if (result.stderr.len > 0) std.debug.print("{s}\n", .{result.stderr});
 }
 
-fn createPatternFile(path: []const u8, bytes: u64) !void {
+pub fn createPatternFile(path: []const u8, bytes: u64) !void {
     var file = try fs.cwd().createFile(path, .{ .truncate = true });
     defer file.close();
     var buf: [8192]u8 = undefined;
@@ -2393,7 +2397,7 @@ fn createPatternFile(path: []const u8, bytes: u64) !void {
     }
 }
 
-fn torrentInfoHash(shell: *Shell, torrent_path: []const u8) ![]const u8 {
+pub fn torrentInfoHash(shell: *Shell, torrent_path: []const u8) ![]const u8 {
     const inspect = try shell.execCapture(&.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "inspect", torrent_path }, .{});
     defer inspect.deinit(shell.allocator);
     return try parseInfoHash(shell, inspect.stdout);
@@ -2493,7 +2497,7 @@ fn argsContain(args: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn urlEncode(shell: *Shell, input: []const u8) ![]const u8 {
+pub fn urlEncode(shell: *Shell, input: []const u8) ![]const u8 {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(shell.arena.allocator());
     for (input) |c| {
