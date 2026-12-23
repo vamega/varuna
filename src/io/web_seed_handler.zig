@@ -8,7 +8,7 @@ const encodeUserData = @import("types.zig").encodeUserData;
 const WebSeedManager = @import("../net/web_seed.zig").WebSeedManager;
 const MultiPieceRange = @import("../net/web_seed.zig").MultiPieceRange;
 const Hasher = @import("hasher.zig").Hasher;
-const http = @import("http_parse.zig");
+const http_text = @import("../net/http_text.zig");
 const storage = @import("../storage/root.zig");
 const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const peer_handler = @import("peer_handler.zig");
@@ -327,7 +327,8 @@ fn validateRangeResponse(response: RangeResponse, expected: ExpectedRange) error
     if (response.target_bytes_written != expected_len) return error.InvalidRangeResponse;
 
     const headers = response.headers orelse return error.InvalidRangeResponse;
-    if (http.parseContentLength(headers)) |content_len| {
+    const content_length = http_text.contentLength(headers) catch return error.InvalidRangeResponse;
+    if (content_length) |content_len| {
         if (content_len != expected_len) return error.InvalidRangeResponse;
     }
 
@@ -346,7 +347,7 @@ fn validateRangeResponse(response: RangeResponse, expected: ExpectedRange) error
 }
 
 fn contentRangeMatches(headers: []const u8, expected: ExpectedRange) bool {
-    const value = extractHttpHeader(headers, "content-range") orelse return false;
+    const value = http_text.findHeader(headers, "content-range") orelse return false;
     if (!std.ascii.startsWithIgnoreCase(value, "bytes")) return false;
     if (value.len == "bytes".len) return false;
     if (value["bytes".len] != ' ' and value["bytes".len] != '\t') return false;
@@ -359,17 +360,6 @@ fn contentRangeMatches(headers: []const u8, expected: ExpectedRange) bool {
     const start = std.fmt.parseInt(u64, std.mem.trim(u8, byte_range[0..dash], " \t"), 10) catch return false;
     const end = std.fmt.parseInt(u64, std.mem.trim(u8, byte_range[dash + 1 ..], " \t"), 10) catch return false;
     return start == expected.range_start and end == expected.range_end;
-}
-
-fn extractHttpHeader(headers: []const u8, name: []const u8) ?[]const u8 {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (line[0..colon].len != name.len) continue;
-        if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) continue;
-        return std.mem.trim(u8, line[colon + 1 ..], " \t");
-    }
-    return null;
 }
 
 /// HttpExecutor completion callback for a single range request.
@@ -881,7 +871,7 @@ const FakeWebSeedServer = struct {
     }
 
     fn parseFakeRange(line: []const u8) ?struct { start: usize, end: usize } {
-        const value = extractHttpHeader(line, "range") orelse return null;
+        const value = http_text.findHeader(line, "range") orelse return null;
         if (!std.ascii.startsWithIgnoreCase(value, "bytes=")) return null;
         const spec = value["bytes=".len..];
         const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return null;

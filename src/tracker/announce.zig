@@ -1,6 +1,7 @@
 const std = @import("std");
 const bencode = @import("../torrent/bencode.zig");
 const types = @import("types.zig");
+const http_text = @import("../net/http_text.zig");
 
 const net = @import("net_compat");
 pub const Request = types.Request;
@@ -12,34 +13,35 @@ pub fn freeResponse(allocator: std.mem.Allocator, response: Response) void {
 }
 
 pub fn buildUrl(allocator: std.mem.Allocator, request: Request) ![]u8 {
-    var url = std.ArrayList(u8).empty;
-    defer url.deinit(allocator);
+    var url = std.Io.Writer.Allocating.init(allocator);
+    defer url.deinit();
+    const w = &url.writer;
 
-    try url.appendSlice(allocator, request.announce_url);
-    try url.append(allocator, if (std.mem.indexOfScalar(u8, request.announce_url, '?') == null) '?' else '&');
+    try w.writeAll(request.announce_url);
+    try w.writeByte(if (std.mem.indexOfScalar(u8, request.announce_url, '?') == null) '?' else '&');
 
-    try appendQueryParam(allocator, &url, "info_hash", request.info_hash[0..]);
-    try appendQueryParam(allocator, &url, "peer_id", request.peer_id[0..]);
-    try appendQueryInt(allocator, &url, "port", request.port);
-    try appendQueryInt(allocator, &url, "uploaded", request.uploaded);
-    try appendQueryInt(allocator, &url, "downloaded", request.downloaded);
-    try appendQueryInt(allocator, &url, "left", request.left);
-    try appendQueryInt(allocator, &url, "compact", 1);
-    if (request.event) |event| {
-        try appendQueryParam(allocator, &url, "event", @tagName(event));
-    }
-    if (request.key) |key| {
-        try appendQueryParam(allocator, &url, "key", &key);
-    }
-    try appendQueryInt(allocator, &url, "numwant", request.numwant);
+    var query = http_text.FormWriter{ .w = w };
+    try query.field("info_hash", &request.info_hash);
+    try query.field("peer_id", &request.peer_id);
+    try intField(&query, "port", request.port);
+    try intField(&query, "uploaded", request.uploaded);
+    try intField(&query, "downloaded", request.downloaded);
+    try intField(&query, "left", request.left);
+    try query.field("compact", "1");
+    if (request.event) |event| try query.field("event", @tagName(event));
+    if (request.key) |key| try query.field("key", &key);
+    try intField(&query, "numwant", request.numwant);
 
     // BEP 52: for hybrid torrents, include the truncated v2 info-hash as a
     // second info_hash parameter so v2-aware trackers can match both swarms.
-    if (request.info_hash_v2) |v2_hash| {
-        try appendQueryParam(allocator, &url, "info_hash", v2_hash[0..20]);
-    }
+    if (request.info_hash_v2) |v2_hash| try query.field("info_hash", v2_hash[0..20]);
 
-    return url.toOwnedSlice(allocator);
+    return url.toOwnedSlice();
+}
+
+fn intField(query: *http_text.FormWriter, name: []const u8, value: u64) !void {
+    var buffer: [20]u8 = undefined;
+    try query.field(name, std.fmt.bufPrint(&buffer, "{d}", .{value}) catch unreachable);
 }
 
 pub fn parseResponse(allocator: std.mem.Allocator, input: []const u8) !Response {
@@ -99,32 +101,6 @@ fn parsePeerList(allocator: std.mem.Allocator, values: []const bencode.Value) ![
     }
 
     return peers;
-}
-
-fn appendQueryParam(
-    allocator: std.mem.Allocator,
-    url: *std.ArrayList(u8),
-    key: []const u8,
-    value: []const u8,
-) !void {
-    if (url.items[url.items.len - 1] != '?' and url.items[url.items.len - 1] != '&') {
-        try url.append(allocator, '&');
-    }
-
-    try url.appendSlice(allocator, key);
-    try url.append(allocator, '=');
-    try types.appendPercentEncoded(allocator, url, value);
-}
-
-fn appendQueryInt(
-    allocator: std.mem.Allocator,
-    url: *std.ArrayList(u8),
-    key: []const u8,
-    value: anytype,
-) !void {
-    var buffer: [32]u8 = undefined;
-    const rendered = try std.fmt.bufPrint(&buffer, "{}", .{value});
-    try appendQueryParam(allocator, url, key, rendered);
 }
 
 fn getRequired(dict: []const bencode.Value.Entry, key: []const u8) !bencode.Value {

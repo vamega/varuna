@@ -2,6 +2,7 @@ const std = @import("std");
 const log = std.log.scoped(.web_seed);
 const layout_mod = @import("../torrent/layout.zig");
 const metainfo_mod = @import("../torrent/metainfo.zig");
+const http_text = @import("http_text.zig");
 
 pub const max_parallel_requests_per_seed: u8 = 3;
 
@@ -182,22 +183,23 @@ pub const WebSeedManager = struct {
         if (file_index >= self.files.len) return error.InvalidFileIndex;
         const file = self.files[file_index];
 
-        var url_buf = std.ArrayList(u8).empty;
-        defer url_buf.deinit(allocator);
+        var url = std.Io.Writer.Allocating.init(allocator);
+        defer url.deinit();
+        const w = &url.writer;
 
         // Ensure base URL ends with '/'
-        try url_buf.appendSlice(allocator, base_url);
+        try w.writeAll(base_url);
         if (base_url.len > 0 and base_url[base_url.len - 1] != '/') {
-            try url_buf.append(allocator, '/');
+            try w.writeByte('/');
         }
 
         // Append file path components
         for (file.path, 0..) |component, i| {
-            if (i > 0) try url_buf.append(allocator, '/');
-            try appendUrlEncoded(&url_buf, allocator, component);
+            if (i > 0) try w.writeByte('/');
+            try http_text.percentEncode(w, component);
         }
 
-        return url_buf.toOwnedSlice(allocator);
+        return url.toOwnedSlice();
     }
 
     /// Compute the byte range within a file for a given piece.
@@ -373,24 +375,6 @@ pub const MultiPieceRange = struct {
     /// Number of bytes in this range.
     length: u32,
 };
-
-/// URL-encode a path component (percent-encode non-unreserved characters).
-fn appendUrlEncoded(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, input: []const u8) !void {
-    for (input) |c| {
-        if (isUnreserved(c)) {
-            try buf.append(allocator, c);
-        } else {
-            try buf.append(allocator, '%');
-            const hex = "0123456789ABCDEF";
-            try buf.append(allocator, hex[c >> 4]);
-            try buf.append(allocator, hex[c & 0x0F]);
-        }
-    }
-}
-
-fn isUnreserved(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
-}
 
 // ── Tests ────────────────────────────────────────────────
 
@@ -676,13 +660,6 @@ test "build file url appends slash to base" {
     const url = try mgr.buildFileUrl(std.testing.allocator, 0, 0);
     defer std.testing.allocator.free(url);
     try std.testing.expectEqualStrings("http://example.com/torrent/file.bin", url);
-}
-
-test "url encoding of special characters" {
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(std.testing.allocator);
-    try appendUrlEncoded(&buf, std.testing.allocator, "hello world/foo+bar");
-    try std.testing.expectEqualStrings("hello%20world%2Ffoo%2Bbar", buf.items);
 }
 
 test "compute piece ranges rejects out-of-bounds piece" {

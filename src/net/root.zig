@@ -3,6 +3,7 @@ pub const ban_list = @import("ban_list.zig");
 pub const smart_ban = @import("smart_ban.zig");
 pub const bencode_scanner = @import("bencode_scanner.zig");
 pub const extensions = @import("extensions.zig");
+pub const http_text = @import("http_text.zig");
 pub const hash_exchange = @import("hash_exchange.zig");
 pub const ipfilter_parser = @import("ipfilter_parser.zig");
 pub const metadata_progress = @import("metadata_progress.zig");
@@ -28,6 +29,7 @@ test {
     _ = bencode_scanner;
     _ = extensions;
     _ = hash_exchange;
+    _ = http_text;
     _ = ipfilter_parser;
     _ = ledbat;
     _ = metadata_progress;

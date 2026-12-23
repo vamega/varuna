@@ -1,6 +1,6 @@
 const std = @import("std");
 const bencode = @import("../torrent/bencode.zig");
-const types = @import("types.zig");
+const http_text = @import("../net/http_text.zig");
 
 /// Tracker scrape result: swarm statistics for a single info_hash.
 pub const ScrapeResult = struct {
@@ -41,15 +41,15 @@ pub fn buildScrapeUrl(allocator: std.mem.Allocator, announce_url: []const u8, in
     const base = try deriveScrapeUrl(allocator, announce_url) orelse return error.ScrapeNotSupported;
     defer allocator.free(base);
 
-    var url = std.ArrayList(u8).empty;
-    defer url.deinit(allocator);
+    var url = std.Io.Writer.Allocating.init(allocator);
+    defer url.deinit();
 
-    try url.appendSlice(allocator, base);
-    try url.append(allocator, if (std.mem.indexOfScalar(u8, base, '?') == null) '?' else '&');
-    try url.appendSlice(allocator, "info_hash=");
-    try types.appendPercentEncoded(allocator, &url, info_hash[0..]);
+    try url.writer.writeAll(base);
+    try url.writer.writeByte(if (std.mem.indexOfScalar(u8, base, '?') == null) '?' else '&');
+    var query = http_text.FormWriter{ .w = &url.writer };
+    try query.field("info_hash", &info_hash);
 
-    return url.toOwnedSlice(allocator);
+    return url.toOwnedSlice();
 }
 
 // ── Response parsing ─────────────────────────────────────

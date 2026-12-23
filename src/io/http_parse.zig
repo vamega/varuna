@@ -1,4 +1,5 @@
 const std = @import("std");
+const http_text = @import("../net/http_text.zig");
 
 /// Parsed components of an HTTP/HTTPS URL.
 pub const ParsedUrl = struct {
@@ -8,10 +9,7 @@ pub const ParsedUrl = struct {
     is_https: bool,
 };
 
-pub const Header = struct {
-    name: []const u8,
-    value: []const u8,
-};
+pub const Header = http_text.Header;
 
 pub const Request = struct {
     method: []const u8 = "GET",
@@ -31,7 +29,7 @@ pub const ParsedResponse = struct {
     body: []const u8,
 
     pub fn headerValue(self: ParsedResponse, name: []const u8) ?[]const u8 {
-        return findHeaderValue(self.headers, name);
+        return http_text.findHeader(self.headers, name);
     }
 };
 
@@ -160,16 +158,11 @@ pub fn findBodyStart(data: []const u8) ?usize {
     return null;
 }
 
-/// Parse the Content-Length header value from raw HTTP headers.
+/// Null for a missing length and for a bad one. New code should use
+/// `http_text.contentLength`, which tells them apart.
 pub fn parseContentLength(headers: []const u8) ?usize {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
-            const value = std.mem.trim(u8, line["content-length:".len..], " ");
-            return std.fmt.parseInt(usize, value, 10) catch null;
-        }
-    }
-    return null;
+    const length = http_text.contentLength(headers) catch return null;
+    return std.math.cast(usize, length orelse return null);
 }
 
 pub fn bodyEndOffset(body_start: usize, content_length: usize) ?usize {
@@ -178,14 +171,8 @@ pub fn bodyEndOffset(body_start: usize, content_length: usize) ?usize {
 
 /// Check if the Connection header is set to "close".
 pub fn parseConnectionClose(headers: []const u8) bool {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
-            const value = std.mem.trim(u8, line["connection:".len..], " ");
-            return std.ascii.eqlIgnoreCase(value, "close");
-        }
-    }
-    return false;
+    const value = http_text.findHeader(headers, "connection") orelse return false;
+    return std.ascii.eqlIgnoreCase(value, "close");
 }
 
 /// Parse the HTTP status code from the response status line.
@@ -195,17 +182,6 @@ pub fn parseStatusCode(data: []const u8) ?u16 {
     const space1 = std.mem.indexOfScalar(u8, data, ' ') orelse return null;
     if (space1 + 4 > data.len) return null;
     return std.fmt.parseInt(u16, data[space1 + 1 .. space1 + 4], 10) catch null;
-}
-
-pub fn findHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
-    var iter = std.mem.splitSequence(u8, headers, "\r\n");
-    while (iter.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const key = std.mem.trim(u8, line[0..colon], " ");
-        if (!std.ascii.eqlIgnoreCase(key, name)) continue;
-        return std.mem.trim(u8, line[colon + 1 ..], " ");
-    }
-    return null;
 }
 
 pub fn parseResponse(data: []const u8) !ParsedResponse {

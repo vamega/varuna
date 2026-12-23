@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const varuna = @import("varuna");
 
 const http = varuna.io.http_parse;
+const http_text = varuna.net.http_text;
 const CtlIO = if (builtin.os.tag == .linux)
     varuna.io.backend.EpollPosixBackend
 else
@@ -20,7 +21,7 @@ pub const Response = struct {
     }
 
     pub fn headerValue(self: Response, name: []const u8) ?[]const u8 {
-        return http.findHeaderValue(self.headers, name);
+        return http_text.findHeader(self.headers, name);
     }
 };
 
@@ -170,22 +171,12 @@ fn setExtraHeaders(job: *HttpExecutor.Job, headers: []const http.Header) !void {
 }
 
 fn extractSidFromSetCookie(allocator: std.mem.Allocator, headers: []const u8) ?[]u8 {
-    var line_start: usize = 0;
-    while (line_start < headers.len) {
-        const line_end = std.mem.indexOfPos(u8, headers, line_start, "\r\n") orelse headers.len;
-        const line = headers[line_start..line_end];
-
-        if (line.len > "Set-Cookie:".len and std.ascii.eqlIgnoreCase(line[0.."Set-Cookie:".len], "Set-Cookie:")) {
-            const value = std.mem.trimStart(u8, line["Set-Cookie:".len..], " ");
-            if (std.mem.startsWith(u8, value, "SID=")) {
-                const sid_tail = value["SID=".len..];
-                const sid_end = std.mem.indexOfScalar(u8, sid_tail, ';') orelse sid_tail.len;
-                return allocator.dupe(u8, sid_tail[0..sid_end]) catch null;
-            }
-        }
-
-        if (line_end >= headers.len) break;
-        line_start = line_end + 2;
+    var it = http_text.HeaderIterator.init(headers);
+    while (it.next()) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "set-cookie")) continue;
+        if (!std.mem.startsWith(u8, header.value, "SID=")) continue;
+        const sid = std.mem.sliceTo(header.value["SID=".len..], ';');
+        return allocator.dupe(u8, sid) catch null;
     }
     return null;
 }

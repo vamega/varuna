@@ -20,6 +20,7 @@ const session_mod = @import("../torrent/session.zig");
 const move_job_mod = @import("../storage/move_job.zig");
 const delete_job_mod = @import("../storage/delete_job.zig");
 const http_parse = @import("../io/http_parse.zig");
+const http_text = @import("../net/http_text.zig");
 pub const MoveJob = move_job_mod.MoveJob;
 pub const MoveJobId = move_job_mod.JobId;
 pub const MoveJobState = move_job_mod.State;
@@ -566,7 +567,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (isRedirectStatus(result.status)) {
                 if (ctx.redirects_remaining > 0) {
                     if (result.headers) |headers| {
-                        if (http_parse.findHeaderValue(headers, "Location")) |location| {
+                        if (http_text.findHeader(headers, "Location")) |location| {
                             const redirected = Self.resolveTorrentUrlRedirect(self.allocator, ctx.url, location) catch |err| {
                                 log.warn("torrent URL redirect from {s} has unusable Location: {s}", .{ ctx.url, @errorName(err) });
                                 self.retireTorrentUrlFetchContext(ctx);
