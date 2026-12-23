@@ -41,7 +41,9 @@ pub const QueueManager = struct {
     }
 
     /// Add a torrent to the bottom of the queue. Returns its 1-based position.
+    /// A torrent that is restored after a restart already has its place.
     pub fn addTorrent(self: *QueueManager, info_hash_hex: [40]u8) !u32 {
+        if (self.getPosition(info_hash_hex)) |position| return position;
         try self.queue.append(self.allocator, info_hash_hex);
         return @intCast(self.queue.items.len);
     }
@@ -627,4 +629,24 @@ test "the queue changes a torrent once per user action or finished download" {
             q.enforce();
         }
     }
+}
+
+test "a torrent that is restored after a restart has one place in the queue" {
+    var db = try ResumeDb.open(":memory:");
+    defer db.close();
+    const first: [40]u8 = @splat('a');
+    const second: [40]u8 = @splat('b');
+    {
+        var before = QueueManager.init(std.testing.allocator);
+        defer before.deinit();
+        _ = try before.addTorrent(first);
+        _ = try before.addTorrent(second);
+        before.saveToDb(&db);
+    }
+    var after = QueueManager.init(std.testing.allocator);
+    defer after.deinit();
+    after.loadFromDb(&db);
+    try std.testing.expectEqual(2, try after.addTorrent(second));
+    try std.testing.expectEqual(1, try after.addTorrent(first));
+    try std.testing.expectEqual(2, after.queue.items.len);
 }
