@@ -67,7 +67,11 @@ pub const Hooks = struct {
 
     /// Not that of the machine: a seed has to give the same run everywhere.
     pub fn freeSpace() u64 {
-        return 1 << 40;
+        return disk().free();
+    }
+
+    pub fn dropCleanPages(fd: posix.fd_t) void {
+        Disk.dropCleanPages(fd);
     }
 
     pub fn randomBytes(buf: []u8) void {

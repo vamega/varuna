@@ -1465,7 +1465,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             // Persist to SQLite (background thread)
             self.session_manager.persistBanList();
 
-            return .{ .body = "" };
+            return .{ .body = "", .content_type = "text/plain" };
         }
 
         /// POST /api/v2/transfer/unbanPeers -- Varuna extension.
@@ -2126,6 +2126,17 @@ const PreferencesUpdate = struct {
     /// Reads JSON, sent in the field `json` or as the whole body, or form fields.
     /// On failure `problem` names the field.
     fn parse(arena: std.mem.Allocator, params: *const Params, problem: *[]const u8) !PreferencesUpdate {
+        const update = try parseFields(arena, params, problem);
+        // `nan` and `inf` are valid floats but not valid JSON, and `1e999` is
+        // valid JSON but becomes `inf`.
+        if (update.max_ratio) |ratio| if (!std.math.isFinite(ratio)) {
+            problem.* = "max_ratio";
+            return error.InvalidRatio;
+        };
+        return update;
+    }
+
+    fn parseFields(arena: std.mem.Allocator, params: *const Params, problem: *[]const u8) !PreferencesUpdate {
         const body = std.mem.trim(u8, params.body, " \t\r\n");
         if (params.get("json") orelse if (params_mod.looksLikeJson(body)) body else null) |json| {
             return std.json.parseFromSliceLeaky(PreferencesUpdate, arena, json, .{ .ignore_unknown_fields = true });
@@ -2146,6 +2157,21 @@ const PreferencesUpdate = struct {
         return update;
     }
 };
+
+test "a ratio that JSON cannot hold is refused" {
+    for ([_][]const u8{
+        "max_ratio=nan",                      "max_ratio=inf", "max_ratio=-inf", "max_ratio=1e999",
+        "json=%7B%22max_ratio%22%3A1e999%7D",
+    }) |body| {
+        var params = try Params.parse(std.testing.allocator, .{ .method = "POST", .path = "/", .body = body });
+        defer params.deinit();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var problem: []const u8 = "json";
+        try std.testing.expectError(error.InvalidRatio, PreferencesUpdate.parse(arena.allocator(), &params, &problem));
+        try std.testing.expectEqualStrings("max_ratio", problem);
+    }
+}
 
 /// Build a `server.Response` carrying a JSON error body.
 /// `owned_body` is set so the caller's arena or response-send path can free it.

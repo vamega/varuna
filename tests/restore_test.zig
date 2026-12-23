@@ -784,6 +784,32 @@ test "a torrent that a disk error stopped waits for the user" {
     try testing.expect(!saved.needs_recheck);
 }
 
+test "a recheck does not start a torrent that the user stopped after a disk error" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "full");
+    try content.write(world.tmp.dir, "data");
+    try world.apply(&.{.{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = content.metainfo },
+        .name = "full",
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .error_message = "disk full",
+        .files_created = true,
+    } } }});
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try daemon.sm.pauseTorrent(&content.hex);
+    try testing.expectEqual(.@"error", (try daemon.sm.getStats(&content.hex)).state);
+    try daemon.sm.forceRecheck(&content.hex);
+    try daemon.settle();
+    try testing.expect(daemon.checks_seen);
+    try testing.expectEqual(.paused, (try daemon.sm.getStats(&content.hex)).state);
+}
+
 test "a removed torrent leaves nothing behind for when it is added again" {
     var world = try World.init();
     defer world.deinit();

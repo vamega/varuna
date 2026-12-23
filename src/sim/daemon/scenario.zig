@@ -17,6 +17,9 @@ const daemon_mod = @import("daemon.zig");
 const client_mod = @import("api_client.zig");
 const Client = client_mod.Client;
 const Torrent = content.Torrent;
+const hostile = @import("hostile.zig");
+const Disk = @import("disk.zig").Disk;
+const Fault = @import("disk.zig").Fault;
 const Known = @import("known.zig").Known;
 const gpa = World.gpa;
 const sec = World.sec;
@@ -76,6 +79,19 @@ const Entry = struct {
     was_done: bool = false,
     was_busy: bool = false,
     flips: u32 = 0,
+    /// What the user called it and where it is filed. Null: never set.
+    shown: ?[]const u8 = null,
+    category: []const u8 = "",
+    /// Before a move that a disk error may undo.
+    old_path: []const u8 = "",
+    next_path: []const u8 = "",
+    /// The last time the disk failed for one of its files.
+    disk_error_at: u64 = 0,
+    /// The last time the user started it.
+    resumed_at: u64 = 0,
+    /// Since when no write worked.
+    writes_fail_since: u64 = 0,
+    stopped_by_disk: bool = false,
 };
 
 const OpKind = enum {
@@ -94,6 +110,12 @@ const OpKind = enum {
     silence_tracker,
     silence_seed,
     wait,
+    hostile_call,
+    hostile_preference,
+    crafted_torrent,
+    name,
+    break_disk,
+    fill_disk,
 };
 
 var run_state: *Run = undefined;
@@ -109,6 +131,13 @@ pub const Run = struct {
     entries: [][]Entry,
     /// No faults at all in this run, so everything has to be quick.
     quiet: bool,
+    /// Clients send strange requests.
+    hostile: bool,
+    bad_disks: bool,
+    crafted: std.ArrayList(Crafted) = .empty,
+    /// Of torrents that the model does not know: their states, to see a change.
+    strangers: []u64,
+    disk_error_at: []u64,
     polling: bool = true,
     last_silence: u64 = 0,
     operations: std.ArrayList([]u8) = .empty,
@@ -152,6 +181,10 @@ pub const Run = struct {
             .torrents = alloc(*Torrent, r.intRangeAtMost(usize, 1, 5)),
             .entries = undefined,
             .quiet = quiet,
+            .hostile = r.boolean(),
+            .bad_disks = !quiet and r.boolean(),
+            .strangers = undefined,
+            .disk_error_at = undefined,
             .restart_at = undefined,
             .stop_by = undefined,
         };
@@ -160,6 +193,10 @@ pub const Run = struct {
         self.entries = alloc([]Entry, self.daemons.len);
         self.restart_at = alloc(?u64, self.daemons.len);
         self.stop_by = alloc(?u64, self.daemons.len);
+        self.strangers = alloc(u64, self.daemons.len);
+        self.disk_error_at = alloc(u64, self.daemons.len);
+        @memset(self.strangers, 0);
+        @memset(self.disk_error_at, 0);
         @memset(self.restart_at, null);
         @memset(self.stop_by, null);
         for (self.daemons, 0..) |*d, i| {
@@ -170,6 +207,8 @@ pub const Run = struct {
                 .utp = false,
                 .queueing = r.uintLessThan(u8, 4) == 0,
             }, options.db_dir);
+            d.*.disk.onOutcome = onDisk;
+            for (foreign_files) |path| d.*.disk.putFile(path, path);
             self.clients[i] = Client.create(w, d.*);
             self.entries[i] = alloc(Entry, self.torrents.len);
             @memset(self.entries[i], .{});
@@ -279,6 +318,7 @@ pub const Run = struct {
             e.changed = now;
             e.queued = null;
             e.seen = false;
+            e.writes_fail_since = 0;
             e.restarted_at = now;
             e.complete = false;
             e.disturbed = true;
@@ -331,9 +371,11 @@ pub const Run = struct {
         const e = &self.entries[di][ti];
         const client = self.clients[di];
         const weights = [_]struct { OpKind, u8 }{
-            .{ .add, 28 },    .{ .add_magnet, 12 }, .{ .pause, 6 },           .{ .@"resume", 6 },    .{ .delete, 10 },
-            .{ .recheck, 5 }, .{ .reannounce, 5 },  .{ .move, 4 },            .{ .limits, 3 },       .{ .query, 8 },
-            .{ .restart, 3 }, .{ .kill, 2 },        .{ .silence_tracker, 4 }, .{ .silence_seed, 3 }, .{ .wait, 3 },
+            .{ .add, 28 },          .{ .add_magnet, 12 },        .{ .pause, 6 },           .{ .@"resume", 6 },    .{ .delete, 10 },
+            .{ .recheck, 5 },       .{ .reannounce, 5 },         .{ .move, 4 },            .{ .limits, 3 },       .{ .query, 8 },
+            .{ .restart, 3 },       .{ .kill, 2 },               .{ .silence_tracker, 4 }, .{ .silence_seed, 3 }, .{ .wait, 3 },
+            .{ .hostile_call, 25 }, .{ .hostile_preference, 6 }, .{ .crafted_torrent, 8 }, .{ .name, 6 },         .{ .break_disk, 12 },
+            .{ .fill_disk, 6 },
         };
         var total: u32 = 0;
         for (weights) |x| total += x[1];
@@ -359,6 +401,8 @@ pub const Run = struct {
                 _ = self.spin(time, null);
                 return;
             },
+            .hostile_call, .hostile_preference, .crafted_torrent, .name => if (!self.hostile) return,
+            .break_disk, .fill_disk => if (!self.bad_disks) return,
             else => {},
         }
         if (d.program == null or d.stopping) return;
@@ -379,7 +423,7 @@ pub const Run = struct {
                 if (e.present) return;
                 const magnet = kind == .add_magnet;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
-                self.add(di, ti, daemon_mod.save_root, magnet);
+                self.add(di, ti, if (self.hostile and r.boolean()) self.oddPath(r) else daemon_mod.save_root, magnet);
             },
             .pause => {
                 if (!e.present) return;
@@ -421,13 +465,14 @@ pub const Run = struct {
             },
             .move => {
                 if (!e.present) return;
-                const path = std.fmt.allocPrint(gpa, "{s}/moved{d}", .{ daemon_mod.save_root, r.uintLessThan(u8, 3) }) catch @panic("OOM");
+                const path = if (self.hostile and r.boolean()) self.oddPath(r) else std.fmt.allocPrint(gpa, "{s}/moved{d}", .{ daemon_mod.save_root, r.uintLessThan(u8, 3) }) catch @panic("OOM");
                 self.said(i, "{s} moves {s} to {s}", .{ d.host.name, t.name, path });
                 self.change(di, ti, false, .move);
                 e.moved_at = w.now;
+                e.next_path = path;
                 const req = gpa.create(Request) catch @panic("OOM");
                 req.* = .{ .run = self, .entry = e, .path = path };
-                client.call(.{ .method = "POST", .path = "/api/v2/torrents/setLocation", .ctx = req, .done = moveAnswered, .body = std.fmt.allocPrint(gpa, "hashes={s}&location={s}", .{ &t.hex, path }) catch @panic("OOM") });
+                client.call(.{ .method = "POST", .path = "/api/v2/torrents/setLocation", .ctx = req, .done = moveAnswered, .body = form("hashes", &t.hex, "location", path) });
                 w.count(.moves);
             },
             .limits => {
@@ -487,8 +532,201 @@ pub const Run = struct {
                 self.restart_at[di] = w.now + r.intRangeAtMost(u64, 0, 20 * sec);
                 w.count(.kills);
             },
+            .hostile_call, .hostile_preference => {
+                self.forgetFlips(di);
+                e.changed = w.now;
+                e.disturbed = true;
+                const tracker = self.trackers[r.uintLessThan(usize, self.trackers.len)].host.ip;
+                var limits_seeding = false;
+                for (0..r.intRangeAtMost(usize, 1, 6)) |_| {
+                    const text = if (kind == .hostile_call)
+                        hostile.send(client, r, if (e.present) &t.hex else null, tracker)
+                    else
+                        hostile.setPreference(client, r);
+                    self.said(i, "{s} is sent {s}", .{ d.host.name, text });
+                    for ([_][]const u8{ "ShareLimits", "ratio", "seeding" }) |word| if (std.mem.indexOf(u8, text, word) != null) {
+                        limits_seeding = true;
+                    };
+                }
+                hostile.undo(client, d.settings.queueing);
+                // Such a limit may have stopped a torrent before it was undone.
+                if (limits_seeding) for (self.entries[di], self.torrents, 0..) |*x, other, k| if (x.present and !x.paused) {
+                    self.change(di, k, false, .@"resume");
+                    client.post("/api/v2/torrents/resume", "hashes={s}", .{&other.hex});
+                };
+                if (e.present) hostile.undoFiles(client, t);
+            },
+            .crafted_torrent => {
+                self.said(i, "{s} is sent a crafted torrent file", .{d.host.name});
+                self.forgetFlips(di);
+                const tracker = self.trackers[r.uintLessThan(usize, self.trackers.len)].host.ip;
+                const hex = hostile.upload(client, r, tracker, t.name);
+                self.crafted.append(gpa, .{ .di = di, .hex = hex }) catch @panic("OOM");
+            },
+            .name => {
+                if (!e.present) return;
+                const word = hostile.words[r.uintLessThan(usize, hostile.words.len)];
+                const naming = gpa.create(Naming) catch @panic("OOM");
+                naming.* = .{ .run = self, .entry = e, .number = e.number, .text = word };
+                e.changed = w.now;
+                if (r.boolean()) {
+                    self.said(i, "{s} calls {s} {f}", .{ d.host.name, t.name, std.json.fmt(word, .{}) });
+                    client.call(.{ .method = "POST", .path = "/api/v2/torrents/rename", .ctx = naming, .done = renamed, .body = form("hash", &t.hex, "name", word) });
+                } else {
+                    self.said(i, "{s} files {s} under {f}", .{ d.host.name, t.name, std.json.fmt(word, .{}) });
+                    client.call(.{ .method = "POST", .path = "/api/v2/torrents/createCategory", .ctx = naming, .done = categoryMade, .body = form("category", word, "savePath", word) });
+                    client.call(.{ .method = "POST", .path = "/api/v2/torrents/setCategory", .ctx = naming, .done = categorized, .body = form("hashes", &t.hex, "category", word) });
+                    client.call(.{ .method = "GET", .path = "/api/v2/torrents/categories", .ctx = naming, .done = categoriesListed });
+                }
+            },
+            .break_disk => {
+                const fault = r.enumValue(Fault);
+                const file: ?[]const u8 = if (e.present and r.boolean())
+                    std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, t.files[r.uintLessThan(usize, t.files.len)].path }) catch @panic("OOM")
+                else
+                    null;
+                const time = r.intRangeAtMost(u64, sec, 200 * sec);
+                self.said(i, "{s} of {s} is {s} for {d} s", .{ file orelse "the disk", d.host.name, @tagName(fault), time / sec });
+                d.disk.fault = fault;
+                d.disk.bad_file = file;
+                w.after(time, d.disk, Disk.repair);
+                // An idle disk has nothing to fail with.
+                if (!e.present) self.add(di, ti, daemon_mod.save_root, false);
+            },
+            .fill_disk => {
+                const left = r.uintLessThan(u64, 600_000);
+                const time = r.intRangeAtMost(u64, sec, 200 * sec);
+                self.said(i, "the disk of {s} has {d} bytes left for {d} s", .{ d.host.name, left, time / sec });
+                d.disk.taken += d.disk.free() -| left;
+                w.count(.full_disks);
+                w.after(time, d.disk, Disk.repair);
+                if (!e.present) self.add(di, ti, daemon_mod.save_root, false);
+            },
             .silence_tracker, .silence_seed, .wait => unreachable,
         }
+    }
+
+    // ── Strange text ────────────────────────────────────────
+
+    /// These may not change, whatever the daemon is asked to do.
+    const foreign_files = [_][]const u8{ "/etc/passwd", "/data/keep", "/evil/keep" };
+
+    const Crafted = struct { di: usize, hex: [40]u8 };
+    const Naming = struct { run: *Run, entry: *Entry, number: u32, text: []const u8, made: bool = false };
+
+    /// A folder below the save path with a name that must come back unchanged.
+    fn oddPath(_: *Run, r: std.Random) []const u8 {
+        const names = [_][]const u8{ "a&savepath=/evil", "a\r\nb", "%2e%2e%2f", "a+b c", "é日本", "100%", "\"]}", "\\n", "a|b,c;d=e", "'--", "$(x)`y`" };
+        return std.fmt.allocPrint(gpa, "{s}/odd{s}{s}", .{ daemon_mod.save_root, if (r.boolean()) "/" else " ", names[r.uintLessThan(usize, names.len)] }) catch @panic("OOM");
+    }
+
+    fn form(a: []const u8, a_value: []const u8, b: []const u8, b_value: []const u8) []const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        out.print(gpa, "{s}=", .{a}) catch @panic("OOM");
+        content.percent(&out, a_value);
+        out.print(gpa, "&{s}=", .{b}) catch @panic("OOM");
+        content.percent(&out, b_value);
+        return out.items;
+    }
+
+    fn renamed(_: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
+        const n: *Naming = @ptrCast(@alignCast(call.ctx.?));
+        if (status != 200 or n.entry.number != n.number) return;
+        // A name is one line.
+        const text = std.mem.replaceOwned(u8, gpa, std.mem.trim(u8, n.text, " \t\r\n"), "\r\n", " ") catch @panic("OOM");
+        std.mem.replaceScalar(u8, text, '\n', ' ');
+        n.entry.shown = text;
+    }
+
+    fn categoryMade(_: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
+        const n: *Naming = @ptrCast(@alignCast(call.ctx.?));
+        n.made = status == 200;
+    }
+
+    fn categorized(_: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
+        const n: *Naming = @ptrCast(@alignCast(call.ctx.?));
+        if (status == 200 and n.entry.number == n.number) n.entry.category = n.text;
+    }
+
+    fn categoriesListed(client: *Client, call: client_mod.Call, _: u16, body: []const u8) void {
+        const n: *Naming = @ptrCast(@alignCast(call.ctx.?));
+        if (!n.made) return;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch unreachable;
+        defer parsed.deinit();
+        if (parsed.value.object.get(n.text) == null)
+            client.world.fail("text-changed", "{s}: the category {f} is not in {s}", .{ client.daemon.host.name, std.json.fmt(n.text, .{}), body });
+    }
+
+    /// Every file and folder must be where the user put a torrent.
+    fn checkFolders(self: *Run) void {
+        const w = self.world;
+        for (self.daemons) |d| {
+            for (foreign_files) |path| if (!std.mem.eql(u8, d.disk.contents(path) orelse "", path))
+                w.fail("foreign-file-changed", "{s} changed {s}, which is not its own", .{ d.host.name, path });
+            for (d.disk.files.keys()) |path| if (!self.belongs(path) and !isOneOf(&foreign_files, path))
+                w.fail("wrote-outside", "{s} made the file {f}", .{ d.host.name, std.json.fmt(path, .{}) });
+            for (d.disk.dirs.keys()) |path| if (!self.belongs(path) and !isOneOf(&.{ "/", "/etc", "/evil", daemon_mod.save_root }, path))
+                w.fail("wrote-outside", "{s} made the folder {f}", .{ d.host.name, std.json.fmt(path, .{}) });
+        }
+    }
+
+    fn isOneOf(list: []const []const u8, path: []const u8) bool {
+        for (list) |x| if (std.mem.eql(u8, x, path)) return true;
+        return false;
+    }
+
+    fn belongs(self: *Run, path: []const u8) bool {
+        if (std.mem.eql(u8, path, hostile.crafted_root) or std.mem.startsWith(u8, path, hostile.crafted_root ++ "/")) return true;
+        const root = daemon_mod.save_root ++ "/";
+        if (!std.mem.startsWith(u8, path, root)) return false;
+        const below = path[root.len..];
+        for ([_][]const u8{ "moved", "odd" }) |own| if (std.mem.startsWith(u8, below, own)) return true;
+        for (self.torrents) |t| {
+            const top = std.mem.sliceTo(t.files[0].path, '/');
+            if (std.mem.startsWith(u8, below, top)) return true;
+        }
+        return false;
+    }
+
+    // ── Disks ───────────────────────────────────────────────
+
+    fn onDisk(disk: *Disk, path: []const u8, kind: Disk.Kind, err: ?anyerror) void {
+        const self = run_state;
+        const now = self.world.now;
+        for (self.daemons, 0..) |d, i| if (d.disk == disk) {
+            if (err != null) self.disk_error_at[i] = now;
+            for (self.entries[i], self.torrents) |*e, t| {
+                const what = owns(e, t, path);
+                if (what == .no) continue;
+                if (err == null) {
+                    e.writes_fail_since = 0;
+                    continue;
+                }
+                e.disk_error_at = now;
+                e.disturbed = true;
+                if (kind != .read and what == .file and e.writes_fail_since == 0) e.writes_fail_since = now;
+                @memset(e.have_since, 0);
+                @memset(e.kept, false);
+            }
+        };
+    }
+
+    /// Whether an error state is right: the disk failed since the user started
+    /// the torrent. What was on its way then is tried for 6 more seconds.
+    fn diskMayStop(self: *Run, e: *const Entry) bool {
+        return e.disk_error_at != 0 and (self.world.now < e.resumed_at + 20 * sec or e.disk_error_at + 10 * sec > e.resumed_at);
+    }
+
+    /// Whether the path is one of its files, or a folder on the way to one.
+    fn owns(e: *const Entry, t: *const Torrent, path: []const u8) enum { no, folder, file } {
+        for ([_][]const u8{ e.path, e.next_path, e.old_path }) |root| for (t.files) |f| {
+            if (root.len == 0) continue;
+            const full = std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, f.path }) catch @panic("OOM");
+            defer gpa.free(full);
+            if (std.mem.eql(u8, full, path)) return .file;
+            if (std.mem.startsWith(u8, full, path) and full[path.len] == '/') return .folder;
+        };
+        return .no;
     }
 
     fn speakAgain(host: *World.Host) void {
@@ -511,7 +749,12 @@ pub const Run = struct {
             e.announces.clearRetainingCapacity();
             switch (what) {
                 .pause => e.paused = true,
-                .@"resume" => e.paused = false,
+                .@"resume" => {
+                    e.paused = false;
+                    e.resumed_at = self.world.now;
+                    e.writes_fail_since = 0;
+                    e.stopped_by_disk = false;
+                },
                 .delete => {
                     e.present = false;
                     e.paused = false;
@@ -533,6 +776,7 @@ pub const Run = struct {
     fn moveAnswered(_: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
         const req: *Request = @ptrCast(@alignCast(call.ctx.?));
         if (status < 300) {
+            req.entry.old_path = req.entry.path;
             req.entry.path = req.path;
             req.entry.moving = true;
         }
@@ -552,6 +796,16 @@ pub const Run = struct {
         e.added_before = true;
         e.number += 1;
         e.retrying = false;
+        e.shown = null;
+        e.old_path = "";
+        e.next_path = "";
+        e.category = "";
+        e.disk_error_at = 0;
+        e.resumed_at = self.world.now;
+        e.writes_fail_since = 0;
+        e.stopped_by_disk = false;
+        // Sooner or later the memory of the files is needed for something else.
+        self.daemons[di].disk.dropAllCleanPages();
         // Some users give the settings with the torrent.
         const with_settings = (self.world.seed + ti + e.number) % 3 == 0;
         e.up_limit = if (with_settings) 1_000_000 + e.number else 0;
@@ -564,7 +818,8 @@ pub const Run = struct {
         if (magnet) {
             self.world.count(.magnets_added);
             var body: std.ArrayList(u8) = .empty;
-            body.print(gpa, "savepath={s}", .{path}) catch @panic("OOM");
+            body.appendSlice(gpa, "savepath=") catch @panic("OOM");
+            content.percent(&body, path);
             if (e.tag) |tag| body.print(gpa, "&upLimit={d}&tags=t{d}", .{ e.up_limit, tag }) catch @panic("OOM");
             body.appendSlice(gpa, "&urls=") catch @panic("OOM");
             content.percent(&body, t.magnet);
@@ -572,6 +827,12 @@ pub const Run = struct {
             return;
         }
         self.world.count(.torrents_added);
+        if (!with_settings and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
+            // Some programs send only the file. No text in it is a parameter.
+            const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
+            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = t.bytes, .ctx = again, .done = addAnswered });
+            return;
+        }
         const line = "--simulatedboundary";
         var body: std.ArrayList(u8) = .empty;
         body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"savepath\"\r\n\r\n{s}\r\n", .{path}) catch @panic("OOM");
@@ -607,7 +868,9 @@ pub const Run = struct {
         // The files of the same torrent must be gone first.
         // A magnet link is refused with 200 and "Fails.", as in qBittorrent.
         const refused = status == 409 or std.mem.eql(u8, body, "Fails.");
-        if (refused and e.files_deleted_at != 0 and w.now < e.files_deleted_at + 60 * sec) {
+        // A broken disk may delay that.
+        const deleted_at = if (e.files_deleted_at == 0) 0 else @max(e.files_deleted_at, again.run.disk_error_at[again.di]);
+        if (refused and deleted_at != 0 and w.now < deleted_at + 60 * sec) {
             w.count(.adds_refused);
             // Someone deleted it again meanwhile, or the daemon has it already.
             if (e.number != again.number or !e.present) return;
@@ -679,8 +942,8 @@ pub const Run = struct {
         for (self.clients, self.daemons) |c, d| {
             const p = d.program orelse continue;
             if (d.stopping) continue;
-            if (p.sessions.ban_list) |bans| if (bans.ruleCount() > 0)
-                w.fail("honest-peer-banned", "{s} banned a peer, but no peer ever sends wrong data", .{d.host.name});
+            if (p.sessions.ban_list) |bans| for (w.hosts.items) |h| if (bans.isBanned(.initIp4(h.ip, 0)))
+                w.fail("honest-peer-banned", "{s} banned {s}, but no peer ever sends wrong data", .{ d.host.name, h.name });
             if (d.stopping) continue;
             c.call(.{ .method = "GET", .path = "/api/v2/torrents/info", .ctx = self, .done = listed });
         }
@@ -694,6 +957,7 @@ pub const Run = struct {
         const parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch unreachable;
         defer parsed.deinit();
         if (parsed.value != .array) w.fail("api-bad-json", "torrents/info is not a list: {s}", .{body});
+        self.lookAtStrangers(di, parsed.value.array.items);
         for (self.entries[di], self.torrents) |*e, t| {
             const settled = w.now > e.changed + 20 * sec;
             const row = for (parsed.value.array.items) |v| {
@@ -712,6 +976,10 @@ pub const Run = struct {
                 if (std.mem.startsWith(u8, row.get("state").?.string, s)) break true;
             } else false;
             if (settled and e.unsure) {
+                // A strange value may have stayed.
+                if (self.hostile) hostile.undo(client, client.daemon.settings.queueing);
+                e.shown = null;
+                e.category = gpa.dupe(u8, row.get("category").?.string) catch @panic("OOM");
                 e.unsure = false;
                 e.present = true;
                 e.paused = stopped_now;
@@ -735,7 +1003,24 @@ pub const Run = struct {
                 else => w.fail("api-bad-json", "progress is not a number", .{}),
             };
             if (e.progress < 0 or e.progress > 1) w.fail("api-bad-value", "progress is {d}", .{e.progress});
-            if (std.mem.eql(u8, state, "error")) w.fail("torrent-error", "{s} reports an error for torrent {d}, but nothing is wrong with it", .{ client.daemon.host.name, t.index });
+            if (std.mem.eql(u8, state, "error") and self.diskMayStop(e)) {
+                if (!e.stopped_by_disk) w.count(.torrents_stopped);
+                e.stopped_by_disk = true;
+                self.forgetFlips(di);
+                // It may show pieces that it will read again.
+                @memset(e.have_since, 0);
+                e.writes_fail_since = 0;
+                e.complete = false;
+                continue;
+            } else if (std.mem.eql(u8, state, "error")) {
+                // The answer can be about the torrent before it was added again.
+                if (!settled) continue;
+                w.fail("torrent-error", "{s} reports an error for torrent {d}, but nothing is wrong with it", .{ client.daemon.host.name, t.index });
+            }
+            const loads = std.mem.eql(u8, state, "downloading") or std.mem.eql(u8, state, "stalledDL");
+            // Without a peer nothing is written, and so nothing fails.
+            if (loads and e.writes_fail_since != 0 and e.disk_error_at > e.writes_fail_since + 60 * sec)
+                w.fail("disk-error-hidden", "{s} still downloads torrent {d}, but no write worked for {d} s", .{ client.daemon.host.name, t.index, (w.now - e.writes_fail_since) / sec });
             const queued = std.mem.startsWith(u8, state, "queued");
             // A torrent that is checked, moved or stopped leaves a place free.
             const busy = for ([_][]const u8{ "checking", "moving", "stopped", "paused" }) |s| {
@@ -774,12 +1059,34 @@ pub const Run = struct {
         const tag = if (e.tag) |n| std.fmt.bufPrint(&buf, "t{d}", .{n}) catch unreachable else "";
         const tags = row.get("tags").?.string;
         if (!std.mem.eql(u8, tags, tag)) w.fail("setting-lost", "{s}: the tags of torrent {d} are \"{s}\", but the user set \"{s}\"", .{ name, t.index, tags, tag });
+        const category = row.get("category").?.string;
+        if (!std.mem.eql(u8, category, e.category)) w.fail("setting-lost", "{s}: the category of torrent {d} is {f}, but the user set {f}", .{ name, t.index, std.json.fmt(category, .{}), std.json.fmt(e.category, .{}) });
+        if (e.shown) |shown| {
+            const got = row.get("name").?.string;
+            if (!std.mem.eql(u8, got, shown)) w.fail("setting-lost", "{s}: the name of torrent {d} is {f}, but the user set {f}", .{ name, t.index, std.json.fmt(got, .{}), std.json.fmt(shown, .{}) });
+            w.count(.texts_kept);
+        }
         // A move stops and starts the torrent, and it takes time.
         if (w.now < e.moved_at + 120 * sec) return;
+        // A move that the disk stopped leaves it where it was.
+        if (e.disk_error_at + 10 * sec > e.moved_at and std.mem.eql(u8, save_path, e.old_path)) e.path = e.old_path;
+        if (self.diskMayStop(e)) return;
         if (stopped_now != e.paused) w.fail("wrong-run-state", "{s}: torrent {d} is {s}, but the user {s} it", .{
             name, t.index, row.get("state").?.string, if (e.paused) "stopped" else "started",
         });
         if (!std.mem.eql(u8, save_path, e.path)) w.fail("wrong-path", "{s}: torrent {d} is in {s}, but the user put it in {s}", .{ name, t.index, save_path, e.path });
+    }
+
+    /// A torrent that the model does not know takes a place in the queue too.
+    fn lookAtStrangers(self: *Run, di: usize, rows: []const std.json.Value) void {
+        var sum: u64 = 0;
+        next: for (rows) |v| {
+            const hash = v.object.get("hash").?.string;
+            for (self.torrents) |t| if (std.mem.eql(u8, hash, &t.hex)) continue :next;
+            for ([_][]const u8{ hash, v.object.get("state").?.string }) |text| sum = std.hash.Wyhash.hash(sum, text);
+        }
+        if (sum != self.strangers[di]) self.forgetFlips(di);
+        self.strangers[di] = sum;
     }
 
     fn pieces(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
@@ -840,8 +1147,16 @@ pub const Run = struct {
         for (w.hosts.items) |h| h.silent = false;
         _ = self.spin(60 * sec, allRun);
         _ = self.spin(60 * sec, sure);
+        for (self.daemons) |d| d.disk.repair();
+        // The last retries.
+        if (self.bad_disks) _ = self.spin(15 * sec, null);
         w.log("no more faults", .{});
+        for (self.crafted.items) |x| self.clients[x.di].post("/api/v2/torrents/delete", "hashes={s}&deleteFiles=true", .{&x.hex});
         for (self.clients, 0..) |c, i| {
+            if (self.hostile) {
+                hostile.undo(c, self.daemons[i].settings.queueing);
+                for (self.torrents) |t| hostile.undoFiles(c, t);
+            }
             for (self.entries[i], 0..) |*e, k| {
                 if (!e.present and w.rng().boolean()) self.add(i, k, daemon_mod.save_root, false);
             }
@@ -867,6 +1182,9 @@ pub const Run = struct {
             };
         }
         _ = self.spin(60 * sec, null);
+        self.checkFolders();
+        // What is only in memory because a sync failed does not count.
+        for (self.daemons) |d| d.disk.dropAllCleanPages();
         for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| {
             if (!e.present) continue;
             w.count(.downloads_completed);
@@ -895,11 +1213,15 @@ pub const Run = struct {
     /// Delete everything. The daemon has to give back all that it took.
     fn clean(self: *Run) void {
         const w = self.world;
+        var to_go: std.ArrayList(struct { *Daemon, []const u8 }) = .empty;
         for (self.clients, 0..) |c, i| {
             const any = for (self.entries[i]) |*e| {
                 if (e.present) break true;
             } else false;
             if (!any) continue;
+            for (self.entries[i], self.torrents) |*e, t| if (e.present and !e.moving) for (t.files) |f| {
+                to_go.append(gpa, .{ self.daemons[i], std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, f.path }) catch @panic("OOM") }) catch @panic("OOM");
+            };
             self.change(i, 0, true, .delete);
             c.post("/api/v2/torrents/delete", "hashes=all&deleteFiles=true", .{});
         }
@@ -908,6 +1230,9 @@ pub const Run = struct {
         _ = self.spin(10 * sec, callsDone);
         for (self.clients) |c| _ = c.forget();
         _ = self.spin(5 * sec, null);
+        self.checkFolders();
+        for (to_go.items) |x| if (x[0].disk.contents(x[1]) != null)
+            w.fail("file-not-deleted", "{s} was told to delete {f}, but it is still there", .{ x[0].host.name, std.json.fmt(x[1], .{}) });
         for (self.daemons) |d| {
             const p = d.program.?;
             const name = d.host.name;
