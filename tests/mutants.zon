@@ -808,6 +808,30 @@
         .new = "",
     },
     .{
+        .name = "endgame-asks-again-and-again",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (endgame) dp.markBlockStolen(block, slot) else",
+        .new = "if (endgame) {} else",
+    },
+    .{
+        .name = "endgame-before-free-blocks",
+        .file = "src/io/peer_policy.zig",
+        .old = "for ([_]bool{ false, true }) |endgame|",
+        .new = "for ([_]bool{true}) |endgame|",
+    },
+    .{
+        .name = "endgame-block-not-cancelled",
+        .file = "src/io/peer_policy.zig",
+        .old = "        protocol.submitMessage(self, debtor, 8, message[5..])",
+        .new = "        if (debtor == slot) protocol.submitMessage(self, debtor, 8, message[5..])",
+    },
+    .{
+        .name = "endgame-block-lost-with-its-first-peer",
+        .file = "src/io/downloading_piece.zig",
+        .old = "if (bi.peer_slot == peer_slot) bi.peer_slot = second else if (second != peer_slot) return;",
+        .new = "if (second != peer_slot and bi.peer_slot != peer_slot) return;",
+    },
+    .{
         .name = "utp-reset-answers-reset",
         .file = "src/net/utp_manager.zig",
         .old = "orelse return null;\n            }\n            return self.makeResetResponse",

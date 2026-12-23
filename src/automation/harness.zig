@@ -18,6 +18,7 @@ pub const TorrentSnapshot = struct {
     name: []const u8 = "",
     progress: f64 = 0,
     downloaded: u64 = 0,
+    wasted: u64 = 0,
     total_size: u64 = 0,
     dl_speed: u64 = 0,
     state: []const u8 = "",
@@ -324,6 +325,7 @@ pub fn apiTorrentSnapshots(shell: *Shell, port: u16, sid: []const u8) ![]Torrent
             snapshot.name = try dupeJsonString(shell.allocator, object.get("name"));
             snapshot.progress = jsonFloat(object.get("progress"));
             snapshot.downloaded = jsonU64(object.get("downloaded"));
+            snapshot.wasted = jsonU64(object.get("total_wasted"));
             snapshot.total_size = jsonU64(object.get("size"));
             snapshot.dl_speed = jsonU64(object.get("dlspeed"));
             snapshot.state = try dupeJsonString(shell.allocator, object.get("state"));

@@ -216,24 +216,6 @@ const FileMapping = struct {
 
 const FileMappingTable = std.AutoHashMapUnmanaged(posix.fd_t, FileMapping);
 
-// ── Darwin F_PREALLOCATE plumbing ─────────────────────────
-//
-// macOS has no `fallocate(2)`; the closest call is `fcntl(F_PREALLOCATE)`
-// with an `fstore_t` argument. Layout copied verbatim from
-// `reference-codebases/tigerbeetle/src/io/darwin.zig:fs_allocate`.
-
-const F_ALLOCATECONTIG: c_uint = 0x2;
-const F_ALLOCATEALL: c_uint = 0x4;
-const F_PEOFPOSMODE: c_int = 3;
-
-const fstore_t = extern struct {
-    fst_flags: c_uint,
-    fst_posmode: c_int,
-    fst_offset: posix.off_t,
-    fst_length: posix.off_t,
-    fst_bytesalloc: posix.off_t,
-};
-
 // ── KqueueMmapIO ──────────────────────────────────────────
 
 pub const KqueueMmapIO = struct {
@@ -1399,18 +1381,6 @@ test "KqueueMmapIO: errnoFromCInt maps common errnos" {
     try testing.expectEqual(error.DestinationAddressRequired, errnoFromCInt(@backingInt(posix.E.DESTADDRREQ)));
     try testing.expectEqual(error.WouldBlock, errnoFromCInt(@backingInt(posix.E.AGAIN)));
     try testing.expectEqual(error.Unexpected, errnoFromCInt(99999));
-}
-
-test "KqueueMmapIO: fstore_t layout matches Darwin's struct" {
-    // Tigerbeetle's reference declaration uses these exact field types
-    // and order. A drift here would silently mis-encode the F_PREALLOCATE
-    // request and produce inscrutable EINVALs on macOS.
-    //
-    // Darwin's struct is 32 bytes total: 4-byte fst_flags, 4-byte
-    // fst_posmode, then three 8-byte off_t fields. The struct align is
-    // 8 (the off_t alignment dominates).
-    try testing.expectEqual(@as(usize, 4 + 4 + 8 + 8 + 8), @sizeOf(fstore_t));
-    try testing.expectEqual(@as(usize, @alignOf(posix.off_t)), @alignOf(fstore_t));
 }
 
 test "KqueueMmapIO: init succeeds and deinit closes kq (skipped on non-kqueue platforms)" {
