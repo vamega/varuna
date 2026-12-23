@@ -218,6 +218,9 @@ test "an idle daemon that stops says goodbye to its tracker, but not for long" {
             try testing.expect(w.el.running);
             try testing.expect(w.el.goodbye_deadline < w.el.drain_deadline);
             w.el.goodbye_deadline = 0;
+            // Now it stops at once, not when the request or the drain times out.
+            for (0..10) |_| if (!signal.isShutdownRequested()) try w.tick();
+            try testing.expect(signal.isShutdownRequested());
         } else return error.TestTimedOut;
         try testing.expectEqual(2, w.tracker.announces);
         try testing.expect(std.mem.indexOf(u8, w.tracker.request(), "event=stopped") != null);

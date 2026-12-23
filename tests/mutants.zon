@@ -907,7 +907,7 @@
         .name = "stop-before-the-goodbye",
         .file = "src/io/event_loop.zig",
         .old = "if (was_draining) {",
-        .new = "if (self.draining) {",
+        .new = "if (was_draining or self.draining) {",
     },
     .{
         .name = "stop-without-waiting-for-the-goodbye",
