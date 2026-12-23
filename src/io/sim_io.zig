@@ -1030,7 +1030,8 @@ pub const SimIO = struct {
     }
 
     /// What `fadvise(DONTNEED)` does: reads of clean pages go to the disk
-    /// again. The daemon calls it on the real file, so a test has to call this.
+    /// again. The daemon does it to the real file, so a test has to call this
+    /// when `posix_compat.takePageDrop` says so.
     pub fn dropPageCache(self: *SimIO, fd: posix.fd_t) void {
         if (self.file_state.getPtr(fd)) |file| file.dropLost();
     }
