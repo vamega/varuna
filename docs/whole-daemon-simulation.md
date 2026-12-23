@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 15 short seeds, each twice, about 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 16 short seeds, each twice, about 3 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |

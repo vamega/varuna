@@ -1433,7 +1433,12 @@ pub const Run = struct {
                 });
             };
         }
-        _ = self.spin(60 * sec, null);
+        // `checkSettings` learns only then where a move has ended.
+        var settled = w.now + 60 * sec;
+        for (self.entries) |list| for (list) |e| {
+            if (e.moved_at != 0) settled = @max(settled, e.moved_at + 130 * sec);
+        };
+        _ = self.spin(settled - w.now, null);
         self.checkFolders();
         // What is only in memory because a sync failed does not count.
         for (self.daemons) |d| d.disk.dropAllCleanPages();
