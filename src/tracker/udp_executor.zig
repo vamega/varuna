@@ -12,6 +12,7 @@ const build_options = @import("build_options");
 
 const io_interface = @import("../io/io_interface.zig");
 const backend = @import("../io/backend.zig");
+const RequestQueueOf = @import("../io/request_queue.zig").RequestQueueOf;
 const RealIO = backend.RealIO;
 
 const log = std.log.scoped(.udp_tracker_executor);
@@ -19,6 +20,8 @@ const log = std.log.scoped(.udp_tracker_executor);
 /// Async io_uring-based UDP tracker executor (BEP 15).
 ///
 /// Multiplexes multiple UDP tracker requests on a single io_uring ring.
+/// Requests wait in a `RequestQueue`: see there how a tracker that is down is
+/// kept from holding up the others.
 /// Each request goes through the BEP 15 state machine:
 ///   idle -> dns_resolving -> connecting -> announcing/scraping -> done
 ///
@@ -64,8 +67,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         queue_mutex: sync.Mutex = .{},
         pending_jobs: std.ArrayList(Job),
         last_handle: u64 = 0,
-        /// Jobs that wait for a free slot (ring-thread only).
-        deferred_jobs: std.ArrayList(Job) = .empty,
+        /// Jobs that wait for their turn (ring-thread only).
+        queue: Queue,
+        clock: Clock = .real,
 
         // Request slots (ring-thread only).
         slots: []RequestSlot,
@@ -77,6 +81,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         dns_resolver: DnsResolver,
 
         const max_response_size: usize = udp.max_response_size;
+        const Queue = RequestQueueOf(Job);
 
         /// Names one request of this executor. A handle is never used again,
         /// so it stays harmless after its request has ended.
@@ -132,9 +137,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         };
 
         pub const Config = struct {
-            /// A tracker that is down keeps its slot for two minutes. Others must
-            /// not have to wait for that.
+            /// A tracker that is down keeps a slot for two minutes.
             max_slots: u16 = 32,
+            max_per_host: u16 = 8,
             /// Optional `SO_BINDTODEVICE` interface name applied to DNS
             /// sockets created by the underlying `DnsResolver` (c-ares
             /// backend only — the threadpool backend stores it but cannot
@@ -152,6 +157,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             state: State = .free,
             fd: posix.fd_t = -1,
             job: Job = undefined,
+            server: ?*Queue.Server = null,
+            /// `server.answers` when the request started.
+            answers_before: u32 = 0,
             address: net.Address = undefined,
             dns_job: ?*DnsJob = null,
 
@@ -204,6 +212,17 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 scraping, // BEP 15 scrape
             };
 
+            /// The request failed because the tracker cannot be reached or says
+            /// nothing. Nothing is wrong with the request, or on this side.
+            fn isSilent(self: *const RequestSlot, err: anyerror) bool {
+                const server = self.server orelse return false;
+                if (server.answers != self.answers_before) return false;
+                return switch (err) {
+                    error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory => false,
+                    else => true,
+                };
+            }
+
             fn inFlight(self: *const RequestSlot) bool {
                 return self.socket_in_flight or self.connect_in_flight or
                     self.send_in_flight or self.recv_in_flight;
@@ -228,6 +247,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 .random = random,
                 .dns_event_fd = dns_event_fd,
                 .pending_jobs = std.ArrayList(Job).empty,
+                .queue = .{ .limit = config.max_per_host },
                 .max_slots = config.max_slots,
                 .dns_resolver = try initDnsResolver(allocator, io, config),
                 .slots = undefined,
@@ -286,7 +306,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
             self.allocator.free(self.slots);
             self.pending_jobs.deinit(self.allocator);
-            self.deferred_jobs.deinit(self.allocator);
+            self.queue.deinit(self.allocator);
             self.allocator.destroy(self);
         }
 
@@ -316,7 +336,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 defer self.queue_mutex.unlock();
                 if (removeJob(&self.pending_jobs, handle)) return;
             }
-            if (removeJob(&self.deferred_jobs, handle)) return;
+            if (self.queue.cancel(self.allocator, handle)) return;
             for (self.slots) |*slot| {
                 if (slot.state == .free or slot.state == .closing or slot.job.handle != handle) continue;
                 slot.state = .closing;
@@ -338,7 +358,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         pub fn tick(self: *Self) void {
             self.drainJobQueue();
-            self.startDeferredJobs();
+            self.startJobs();
             self.checkTimeoutsAndRetransmit();
         }
 
@@ -479,30 +499,33 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         // ── Job queue draining ───────────────────────────────────
 
-        /// Move the jobs of other threads to the list of this one. If there is
-        /// no memory for that, they stay until the next tick.
+        /// Move the jobs of other threads to the queue of this one. Those that
+        /// there is no memory for stay until the next tick.
         fn drainJobQueue(self: *Self) void {
             self.queue_mutex.lock();
             defer self.queue_mutex.unlock();
-            self.deferred_jobs.appendSlice(self.allocator, self.pending_jobs.items) catch return;
-            self.pending_jobs.clearRetainingCapacity();
+            const jobs = self.pending_jobs.items;
+            const moved = for (jobs, 0..) |*job, i| {
+                self.queue.add(self.allocator, job.hostSlice(), job.port, job) catch break i;
+            } else jobs.len;
+            self.pending_jobs.replaceRangeAssumeCapacity(0, moved, &.{});
         }
 
-        fn startDeferredJobs(self: *Self) void {
-            while (self.deferred_jobs.items.len > 0) {
-                const slot_idx = self.claimSlot() orelse return;
-                // Remove it first: a request that fails at once runs a
-                // callback, which may cancel others in this list.
-                self.startJob(slot_idx, self.deferred_jobs.orderedRemove(0));
+        fn startJobs(self: *Self) void {
+            while (self.claimSlot()) |slot_idx| {
+                self.startJob(slot_idx, self.queue.take(self.allocator) orelse return);
             }
         }
 
-        fn startJob(self: *Self, slot_idx: u16, job: Job) void {
+        fn startJob(self: *Self, slot_idx: u16, turn: Queue.Turn) void {
             const slot = &self.slots[slot_idx];
+            const job = turn.job;
 
             slot.job = job;
+            slot.server = turn.server;
+            slot.answers_before = turn.server.answers;
             slot.state = .dns_resolving;
-            slot.deadline = Clock.realClock().now() + 120; // 2 minute overall deadline
+            slot.deadline = self.clock.now() + 120; // 2 minute overall deadline
             slot.attempt = 0;
 
             // Resolve DNS (async)
@@ -687,7 +710,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         /// Send the packet of the current state, and wait for the answer.
         fn sendRequest(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
-            slot.last_send_time = Clock.realClock().now();
+            slot.last_send_time = self.clock.now();
             slot.resend = slot.send_in_flight;
             if (!slot.resend) {
                 slot.send_len = encodeRequest(slot);
@@ -819,6 +842,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
 
             slot.recv_len = n;
+            if (slot.server) |server| server.answers +%= 1;
 
             // Check for error response
             if (udp.isErrorResponse(slot.recv_buf[0..n])) {
@@ -908,7 +932,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── Timeout and retransmission ───────────────────────────
 
         fn checkTimeoutsAndRetransmit(self: *Self) void {
-            const now = Clock.realClock().now();
+            const now = self.clock.now();
             for (self.slots, 0..) |*slot, i| {
                 switch (slot.state) {
                     .free, .closing, .dns_resolving => continue,
@@ -969,11 +993,16 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
             if (slot.state == .free or slot.state == .closing) return;
 
+            const server_is_down = if (result.err) |err| slot.isSilent(err) else false;
             slot.state = .closing;
             // `result` may point into `recv_buf`, so report before closing.
             var report = result;
             report.handle = slot.job.handle;
             slot.job.on_complete(slot.job.context, report);
+            // Before closing: the slot keeps `server`.
+            if (server_is_down) while (self.queue.takeFrom(self.allocator, slot.server.?)) |job| {
+                job.on_complete(job.context, .{ .handle = job.handle, .err = result.err });
+            };
             self.closeSlot(slot);
         }
 
@@ -992,6 +1021,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         /// Free a closing slot, unless the backend still holds it.
         fn releaseSlot(self: *Self, slot: *RequestSlot) void {
             if (slot.state != .closing or slot.inFlight()) return;
+            if (slot.server) |server| self.queue.finished(self.allocator, server);
             slot.* = .{};
             self.freeIfUnused();
         }
@@ -1021,6 +1051,7 @@ test "UdpTrackerExecutor uses independent send and recv completions" {
         .dns_event_fd = -1,
         .pending_jobs = .empty,
         .slots = slots[0..],
+        .queue = .{ .limit = 1 },
         .max_slots = 1,
         .dns_resolver = try Executor.initDnsResolver(allocator, &io, .{}),
     };

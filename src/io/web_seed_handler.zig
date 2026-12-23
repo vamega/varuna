@@ -14,6 +14,7 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 
 pub const max_web_seed_slots: usize = 16;
+const max_ranges: usize = 16;
 
 /// Tracks one in-flight web seed download that may span multiple pieces.
 /// A multi-piece request uses a single HTTP Range request and a single
@@ -36,25 +37,43 @@ pub const WebSeedSlot = struct {
     ranges_total: u8 = 0,
     ranges_completed: u8 = 0,
     ranges_failed: bool = false,
+    ranges: [max_ranges]Range = @splat(.{}),
     /// Number of individual pieces submitted to the hasher.
     pieces_hashed: u32 = 0,
 
     pub const State = enum { free, downloading, hashing };
+
+    /// One HTTP request, and the context of its callback.
+    const Range = struct {
+        event_loop: *anyopaque = undefined,
+        slot_index: u8 = 0,
+        start: u64 = 0,
+        end: u64 = 0,
+        /// Set while the HTTP executor may still report.
+        running: bool = false,
+        /// Of the HTTP executor.
+        handle: u64 = 0,
+    };
 
     fn reset(self: *WebSeedSlot) void {
         self.* = .{};
     }
 };
 
-/// Context pointer embedded in each HttpExecutor.Job to identify
-/// which web seed slot and event loop a range completion belongs to.
-fn RangeContextOf(comptime EventLoop: type) type {
-    return struct {
-        event_loop: *EventLoop,
-        slot_index: u8,
-        range_start: u64,
-        range_end: u64,
-    };
+/// End the downloads of a torrent that goes away.
+pub fn cancelTorrent(el: anytype, torrent_id: TorrentId) void {
+    for (&el.web_seed_slots) |*slot| {
+        if (slot.state != .downloading or slot.torrent_id != torrent_id) continue;
+        // Without an executor its requests are gone too.
+        if (el.http_executor) |he| for (&slot.ranges) |*range| {
+            if (range.running) he.cancel(@fromBackingInt(range.handle));
+        };
+        if (el.getTorrentContext(torrent_id)) |tc| {
+            if (tc.piece_tracker) |pt| releaseRunPieces(pt, slot.first_piece, slot.piece_count);
+        }
+        if (slot.buf) |buf| el.allocator.free(buf);
+        slot.reset();
+    }
 }
 
 /// Called each tick from the event loop. Scans torrents for available
@@ -130,7 +149,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             };
 
             // Compute the multi-piece file ranges
-            var ranges_buf: [16]MultiPieceRange = undefined;
+            var ranges_buf: [max_ranges]MultiPieceRange = undefined;
             const ranges = wsm.computeMultiPieceRanges(
                 first_piece,
                 run_count,
@@ -169,6 +188,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             for (ranges) |range| {
                 submitMultiPieceRangeRequest(el, he, wsm, slot_idx, seed_index, range, run_buf) catch {
                     slot.ranges_failed = true;
+                    slot.ranges_total -= 1; // nothing will report for it
                     continue;
                 };
                 submitted += 1;
@@ -220,7 +240,6 @@ fn submitMultiPieceRangeRequest(
 ) !void {
     const EventLoop = @TypeOf(el.*);
     const HttpExecutor = @TypeOf(he.*);
-    const RangeContext = RangeContextOf(EventLoop);
 
     const url = wsm.buildFileUrl(el.allocator, seed_index, range.file_index) catch |err| {
         log.warn("web seed: buildFileUrl failed: {s}", .{@errorName(err)});
@@ -228,15 +247,17 @@ fn submitMultiPieceRangeRequest(
     };
     defer el.allocator.free(url);
 
-    // Heap RangeContext so the callback can find us. The callback frees it.
-    const ctx = try el.allocator.create(RangeContext);
-    errdefer el.allocator.destroy(ctx);
+    const ctx = for (&el.web_seed_slots[slot_idx].ranges) |*r| {
+        if (!r.running) break r;
+    } else unreachable;
     ctx.* = .{
         .event_loop = el,
         .slot_index = slot_idx,
-        .range_start = range.range_start,
-        .range_end = range.range_end,
+        .start = range.range_start,
+        .end = range.range_end,
+        .running = true,
     };
+    errdefer ctx.running = false;
 
     var job = try HttpExecutor.Job.init(
         @ptrCast(ctx),
@@ -255,7 +276,7 @@ fn submitMultiPieceRangeRequest(
     job.target_buf = run_buf;
     job.target_offset = range.buf_offset;
 
-    _ = try he.submit(job);
+    ctx.handle = @backingInt(try he.submit(job));
 }
 
 const RangeResponse = struct {
@@ -320,19 +341,12 @@ fn webSeedRangeCompleteFor(
 ) *const fn (*anyopaque, HttpExecutor.RequestResult) void {
     return struct {
         fn callback(context: *anyopaque, result: HttpExecutor.RequestResult) void {
-            const RangeContext = RangeContextOf(EventLoop);
-            const ctx: *RangeContext = @ptrCast(@alignCast(context));
-            const el = ctx.event_loop;
-            const slot_idx = ctx.slot_index;
-            const expected_range = ExpectedRange{
-                .range_start = ctx.range_start,
-                .range_end = ctx.range_end,
-            };
-            el.allocator.destroy(ctx);
-
-            if (slot_idx >= max_web_seed_slots) return;
-            const slot = &el.web_seed_slots[slot_idx];
-            if (slot.state != .downloading) return;
+            const range: *WebSeedSlot.Range = @ptrCast(@alignCast(context));
+            const el: *EventLoop = @ptrCast(@alignCast(range.event_loop));
+            range.running = false;
+            const expected_range = ExpectedRange{ .range_start = range.start, .range_end = range.end };
+            const slot = &el.web_seed_slots[range.slot_index];
+            std.debug.assert(slot.state == .downloading);
 
             const range_valid = if (result.err == null) blk: {
                 validateRangeResponse(.{
@@ -424,6 +438,9 @@ fn submitPiecesToHasher(el: anytype, slot: *WebSeedSlot, slot_idx: u8) void {
             // Should not happen -- we validated during claim
             continue;
         };
+        defer buf_offset += piece_size;
+        var queued = false;
+        defer if (!queued) if (tc.piece_tracker) |pt| pt.releasePiece(piece_index);
 
         const expected_hash = sess.layout.pieceHash(piece_index) catch {
             continue;
@@ -450,8 +467,8 @@ fn submitPiecesToHasher(el: anytype, slot: *WebSeedSlot, slot_idx: u8) void {
             continue;
         };
 
+        queued = true;
         submitted += 1;
-        buf_offset += piece_size;
     }
 
     slot.pieces_hashed = submitted;
@@ -767,9 +784,10 @@ const FakeHttpExecutor = struct {
         }
     };
 
-    pub fn submit(self: *FakeHttpExecutor, job: Job) !void {
+    pub fn submit(self: *FakeHttpExecutor, job: Job) !enum(u64) { only } {
         self.submit_count += 1;
         self.server.handle(job);
+        return .only;
     }
 };
 
@@ -840,6 +858,7 @@ const FakeEventLoop = struct {
     tc: *TorrentContext,
     hasher: ?*FakeHasher = null,
     accounted_download_bytes: u64 = 0,
+    has_new_pieces: bool = false,
     draining: bool = false,
     rechecks: std.ArrayList(*@import("recheck.zig").AsyncRecheck) = .empty,
     /// The pieces that the handler wanted to write to disk.

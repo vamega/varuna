@@ -47,6 +47,7 @@ const utp_handler = @import("utp_handler.zig");
 const dht_handler = @import("dht_handler.zig");
 const metadata_handler = @import("metadata_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
+const have = @import("have.zig");
 const peer_candidates_mod = @import("peer_candidates.zig");
 
 // ── Re-exported type definitions (moved to types.zig) ────
@@ -252,6 +253,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         free_torrent_ids: std.ArrayList(TorrentId),
         active_torrent_ids: std.ArrayList(TorrentId),
         torrents_with_peers: std.ArrayList(TorrentId),
+        /// Some torrent has `new_pieces` that a peer may not know about.
+        has_new_pieces: bool = false,
         info_hash_to_torrent: std.AutoHashMap([20]u8, TorrentId),
         mse_req2_to_hash: std.AutoHashMap([20]u8, [20]u8),
         torrent_count: TorrentId = 0,
@@ -833,6 +836,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     }
                     tc.pending_resume_durability.deinit(self.allocator);
                     tc.durable_resume_pieces.deinit(self.allocator);
+                    tc.new_pieces.deinit(self.allocator);
                     tc.peer_candidates.deinit(self.allocator);
                     tc.peer_slots.deinit(self.allocator);
                 }
@@ -1111,6 +1115,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             // this torrent (otherwise they'd leak).
             if (self.smart_ban) |sb| sb.clearTorrent(torrent_id);
 
+            web_seed_handler.cancelTorrent(self, torrent_id);
+
             // Disconnect all peers for this torrent
             var to_remove = std.ArrayList(u16).empty;
             defer to_remove.deinit(self.allocator);
@@ -1144,6 +1150,11 @@ pub fn EventLoopOf(comptime IO: type) type {
                     self.allocator.destroy(ss);
                     tc.super_seed = null;
                 }
+                if (tc.web_seed_manager) |wsm| {
+                    wsm.deinit();
+                    self.allocator.destroy(wsm);
+                    tc.web_seed_manager = null;
+                }
                 // Clean up BEP 52 Merkle tree cache
                 if (tc.merkle_cache) |mc| {
                     mc.deinit();
@@ -1158,6 +1169,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
                 tc.pending_resume_durability.deinit(self.allocator);
                 tc.pending_resume_durability = std.ArrayList(u32).empty;
+                tc.new_pieces.deinit(self.allocator);
+                tc.new_pieces = .empty;
                 tc.durable_resume_pieces.deinit(self.allocator);
                 tc.durable_resume_pieces = std.ArrayList(u32).empty;
                 tc.peer_candidates.deinit(self.allocator);
@@ -1200,6 +1213,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 peer.torrent_peer_index = null;
                 return;
             };
+
+            peer.new_pieces_told = @intCast(tc.new_pieces.items.len);
 
             if (tc.peer_slots.items.len == 1) {
                 tc.torrent_peer_list_index = @intCast(self.torrents_with_peers.items.len);
@@ -2200,6 +2215,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             peer_policy.recalculateUnchokes(self);
             peer_policy.tryAssignPieces(self);
             web_seed_handler.tryAssignWebSeedPieces(self);
+            have.tellPeers(self);
             peer_policy.updateSpeedCounters(self);
             peer_policy.sendKeepAlives(self);
             peer_policy.checkPex(self);

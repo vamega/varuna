@@ -44,6 +44,9 @@ const World = struct {
     /// What the files hold while the torrent is closed.
     closed_files: ?[file_sizes.len][]const u8 = null,
     peers: u8 = 0,
+    last_peer: *SimPeer = undefined,
+    /// The test has damaged the files.
+    damaged: bool = false,
 
     fn init(self: *World) !void {
         self.* = .{
@@ -155,6 +158,7 @@ const World = struct {
             .rng = &self.rng,
         });
         self.peers += 1;
+        self.last_peer = peer;
         _ = try self.el.addConnectedPeerWithAddress(fds[1], self.session.torrent_id_in_shared.?, .initIp4(.{ 10, 0, 0, self.peers }, 0));
     }
 
@@ -179,6 +183,7 @@ const World = struct {
             for (1..@as(usize, self.peers) + 1) |i| {
                 try testing.expect(!self.ban_list.isBanned(.initIp4(.{ 10, 0, 0, @intCast(i) }, 0)));
             }
+            if (self.damaged) continue;
             const pt = &(s.piece_tracker orelse continue);
             for (0..piece_count) |i| if (pt.isPieceComplete(@intCast(i))) try self.expectOnDisk(i);
         }
@@ -342,7 +347,94 @@ test "the last piece may arrive during a recheck" {
         try testing.expect(try w.session.forceRecheckLive());
         try w.pump(40);
         try w.expectWholeTorrent();
+        try testing.expectEqual(2, w.el.peer_count);
     }
+}
+
+test "a recheck keeps the pieces that arrive after it looked for them" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(normal);
+    defer w.deinit();
+    try w.connect(&.{0b1000_0000});
+    const leecher = w.last_peer;
+    try w.pump(10);
+    // It reads now, and gets to know the result in ten seconds.
+    w.el.io.config.hostility.late_effect = 0;
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    try testing.expect(try w.session.forceRecheckLive());
+    try w.pump(1);
+    w.el.io.config.faults.read_latency_ns = 0;
+    try w.connect(&all_pieces);
+    try w.pump(20);
+    try testing.expectEqual(.checking, w.session.state);
+    try w.expectPieces(&.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    const downloaded = w.session.getStats().total_downloaded;
+    try w.pump(40);
+    try w.expectWholeTorrent();
+    try testing.expectEqual(downloaded, w.session.getStats().total_downloaded);
+    try testing.expectEqual(2, w.el.peer_count);
+    try testing.expectEqual(0b1111_1110, leecher.told.mask);
+}
+
+test "peers are told about each new piece that they do not have" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(normal);
+    defer w.deinit();
+    try w.connect(&.{0b1000_1000});
+    const leecher = w.last_peer;
+    try w.pump(10);
+    try w.connect(&all_pieces);
+    const seeder = w.last_peer;
+    try w.pump(40);
+    try w.expectWholeTorrent();
+    try testing.expectEqual(0b1110_1110, leecher.told.mask);
+    try testing.expectEqual(0, seeder.told.mask);
+}
+
+test "a recheck of a running torrent tells the peers what it finds" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(normal);
+    defer w.deinit();
+    try w.connect(&.{0b1000_0000});
+    const peer = w.last_peer;
+    try w.pump(10);
+    try w.expectPieces(&.{0});
+
+    // Somebody copies the files into place.
+    try w.el.io.setFileBytes(w.fds[0], w.data[0..file_sizes[0]]);
+    try w.el.io.setFileBytes(w.fds[1], w.data[file_sizes[0]..]);
+    try testing.expect(try w.session.forceRecheckLive());
+    try w.pump(10);
+    try w.expectPieces(&.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    try testing.expectEqual(0b1111_1110, peer.told.mask);
+    try testing.expectEqual(1, w.el.peer_count);
+}
+
+test "a recheck that misses pieces ends the connections of those who were promised them" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(normal);
+    defer w.deinit();
+    try w.connect(&all_pieces);
+    try w.pump(40);
+    try w.connect(&.{0});
+    try w.pump(10);
+    try testing.expect(w.el.peer_count > 0);
+
+    w.damaged = true;
+    try w.el.io.setFileBytes(w.fds[0], &@as([file_sizes[0]]u8, @splat(0)));
+    try testing.expect(try w.session.forceRecheckLive());
+    try w.pump(10);
+    try testing.expect(!w.session.piece_tracker.?.isPieceComplete(0));
+    try testing.expectEqual(0, w.el.peer_count);
+    w.damaged = false;
+
+    try w.connect(&all_pieces);
+    try w.pump(40);
+    try w.expectWholeTorrent();
 }
 
 test "a piece that cannot be stored stops the torrent instead of being claimed" {

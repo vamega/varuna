@@ -567,4 +567,40 @@
         .old = "\n    refillWaitingPeers(self);\n",
         .new = "\n    if (self.active_peer_slots.items.len > 60_000) refillWaitingPeers(self);\n",
     },
+    .{
+        .name = "silent-tracker-takes-all-slots",
+        .file = "src/io/request_queue.zig",
+        .old = "if (server.active >= if (server.answers > 0) self.limit else 1) continue;",
+        .new = "",
+    },
+    .{
+        .name = "silent-tracker-asked-for-each-torrent",
+        .file = "src/io/http_executor.zig",
+        .old = "if (server_is_down) while",
+        .new = "if (server_is_down and self.slots.len == 0) while",
+    },
+    .{
+        .name = "peers-not-told-new-pieces",
+        .file = "src/io/peer_policy.zig",
+        .old = "    have.note(self, tc, piece_index);\n",
+        .new = "",
+    },
+    .{
+        .name = "peers-not-told-what-recheck-found",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &recheck.complete_pieces);",
+        .new = "have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &pt.complete);",
+    },
+    .{
+        .name = "web-seed-outlives-torrent",
+        .file = "src/io/event_loop.zig",
+        .old = "            web_seed_handler.cancelTorrent(self, torrent_id);\n",
+        .new = "",
+    },
+    .{
+        .name = "utp-peer-outlives-connection",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);",
+        .new = "",
+    },
 }
