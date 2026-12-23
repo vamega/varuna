@@ -60,6 +60,19 @@ Reasoning:
 Follow-up triggers:
 - If the call shows up in a latency profile, move it to a worker thread.
 
+### 2026-12-23: C Struct Layouts Come From The Headers
+
+Context:
+`struct statfs` was written down in Zig 8 bytes too short, so the kernel wrote past it and release builds crashed. Its size differs between systems.
+
+Decision:
+- `build.zig` translates the headers in `src/c_headers/` for the target. Code imports the result as `system_c`, `cares_c` or `boringssl_c`. No C struct is declared by hand.
+- Linux uses the struct of the kernel (`asm/statfs.h`) with the system call, because the C libraries differ and the translation of musl's `statvfs` has no fields. macOS uses `statvfs`.
+
+Reasoning:
+- A check of the size when the daemon starts would find the mistake later than the build does, and would still need the right number from somewhere.
+- `-Dcares=system` links whatever c-ares version is installed, and `ares_options` grows between versions.
+
 ### 2026-12-23: Do Not Split The Large Files Yet
 
 Context:

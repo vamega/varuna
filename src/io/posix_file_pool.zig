@@ -652,25 +652,15 @@ fn executeFallocate(op: ifc.FallocateOp) anyerror!void {
         // F_PREALLOCATE plumbing — same shape as kqueue_mmap_io's
         // emulation. Fallback is the daemon's existing
         // OperationNotSupported → ftruncate path.
-        const F_ALLOCATECONTIG: c_uint = 0x2;
-        const F_ALLOCATEALL: c_uint = 0x4;
-        const F_PEOFPOSMODE: c_int = 3;
-        const fstore_t = extern struct {
-            fst_flags: c_uint,
-            fst_posmode: c_int,
-            fst_offset: posix.off_t,
-            fst_length: posix.off_t,
-            fst_bytesalloc: posix.off_t,
-        };
-        var store = fstore_t{
-            .fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL,
-            .fst_posmode = F_PEOFPOSMODE,
+        const system_c = @import("system_c");
+        var store = system_c.fstore_t{
+            .fst_flags = system_c.F_ALLOCATECONTIG | system_c.F_ALLOCATEALL,
+            .fst_posmode = system_c.F_PEOFPOSMODE,
             .fst_offset = 0,
             .fst_length = @intCast(op.offset + op.len),
             .fst_bytesalloc = 0,
         };
-        // F_PREALLOCATE = 42 on darwin.
-        const rc = std.c.fcntl(op.fd, 42, &store);
+        const rc = std.c.fcntl(op.fd, system_c.F_PREALLOCATE, &store);
         if (rc == 0) return posix.ftruncate(op.fd, op.offset + op.len);
         return error.OperationNotSupported;
     }

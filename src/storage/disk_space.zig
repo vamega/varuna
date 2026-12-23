@@ -2,31 +2,33 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const system_c = @import("system_c");
 
 /// Free bytes at a path. The directory may not exist yet, so its nearest existing parent counts.
 pub fn available(path: []const u8) ?u64 {
-    if (builtin.os.tag != .linux or @sizeOf(usize) != 8) return null;
-    // struct statfs of the 64-bit kernel ABI.
-    const Statfs = extern struct {
-        type: isize,
-        bsize: isize,
-        blocks: u64,
-        bfree: u64,
-        bavail: u64,
-        rest: [9]u64,
-    };
     var dir = path;
     while (dir.len > 0) {
         const dir_z = std.posix.toPosixPath(dir) catch return null;
-        var info: Statfs = undefined;
-        const rc = linux.syscall2(.statfs, @intFromPtr(&dir_z), @intFromPtr(&info));
-        switch (linux.errno(rc)) {
-            .SUCCESS => return info.bavail * @as(u64, @intCast(info.bsize)),
+        var info: FileSystem = undefined;
+        switch (read(&dir_z, &info)) {
+            .SUCCESS => {
+                // Blocks are counted in fragments. Linux leaves that size 0 where it equals the block size.
+                const unit = if (info.f_frsize != 0) info.f_frsize else info.f_bsize;
+                return @as(u64, @intCast(info.f_bavail)) *| @as(u64, @intCast(unit));
+            },
             .NOENT => dir = std.fs.path.dirname(dir) orelse return null,
             else => return null,
         }
     }
     return null;
+}
+
+// The system fills in this struct, and would write past one that is too small.
+const FileSystem = if (builtin.os.tag == .linux) system_c.struct_statfs else system_c.struct_statvfs;
+
+fn read(path: [*:0]const u8, info: *FileSystem) std.posix.E {
+    if (builtin.os.tag == .linux) return linux.errno(linux.syscall2(.statfs, @intFromPtr(path), @intFromPtr(info)));
+    return std.posix.errno(system_c.statvfs(path, info));
 }
 
 pub const Missing = struct {
@@ -52,4 +54,17 @@ pub fn missing(fd: std.posix.fd_t, length: u64) ?Missing {
         .device = @as(u64, info.dev_major) << 32 | info.dev_minor,
         .bytes = length -| present,
     };
+}
+
+test "a directory that does not exist yet has the free space of its parent" {
+    const free = available("/").?;
+    try std.testing.expect(free > 0);
+    try std.testing.expect(available("/no such directory/at all") != null);
+    try std.testing.expectEqual(null, available(""));
+}
+
+test "the system writes no more than the struct holds" {
+    var buffer: [4096]u8 align(@alignOf(FileSystem)) = @splat(0xa5);
+    try std.testing.expectEqual(.SUCCESS, read("/", @ptrCast(&buffer)));
+    try std.testing.expect(std.mem.allEqual(u8, buffer[@sizeOf(FileSystem)..], 0xa5));
 }

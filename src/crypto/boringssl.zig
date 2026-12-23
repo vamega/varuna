@@ -6,42 +6,9 @@
 const std = @import("std");
 const build_options = @import("build_options");
 
+// Callers own the contexts, so their size must be that of the linked library.
 const ssl_c = if (build_options.tls_backend != .none)
-    // Hand-written subset of openssl/sha.h, openssl/sha2.h and openssl/rc4.h.
-    // Struct layouts must match the C headers because callers own the storage.
-    struct {
-        pub const SHA_CTX = extern struct {
-            h: [5]u32,
-            Nl: u32,
-            Nh: u32,
-            data: [64]u8,
-            num: c_uint,
-        };
-        pub const SHA256_CTX = extern struct {
-            h: [8]u32,
-            Nl: u32,
-            Nh: u32,
-            data: [64]u8,
-            num: c_uint,
-            md_len: c_uint,
-        };
-        pub const RC4_KEY = extern struct {
-            x: u32,
-            y: u32,
-            data: [256]u32,
-        };
-
-        pub extern "c" fn SHA1_Init(sha: *SHA_CTX) c_int;
-        pub extern "c" fn SHA1_Update(sha: *SHA_CTX, data: [*]const u8, len: usize) c_int;
-        pub extern "c" fn SHA1_Final(out: *[20]u8, sha: *SHA_CTX) c_int;
-        pub extern "c" fn SHA1(data: [*]const u8, len: usize, out: *[20]u8) [*]u8;
-        pub extern "c" fn SHA256_Init(sha: *SHA256_CTX) c_int;
-        pub extern "c" fn SHA256_Update(sha: *SHA256_CTX, data: [*]const u8, len: usize) c_int;
-        pub extern "c" fn SHA256_Final(out: *[32]u8, sha: *SHA256_CTX) c_int;
-        pub extern "c" fn SHA256(data: [*]const u8, len: usize, out: *[32]u8) [*]u8;
-        pub extern "c" fn RC4_set_key(key: *RC4_KEY, len: c_uint, data: [*]const u8) void;
-        pub extern "c" fn RC4(key: *RC4_KEY, len: usize, in: [*]const u8, out: [*]u8) void;
-    }
+    @import("boringssl_c")
 else
     @compileError("BoringSSL crypto backend requires -Dtls=boringssl or -Dtls=system_boringssl");
 
