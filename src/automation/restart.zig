@@ -154,6 +154,8 @@ fn runOne(shell: *Shell, work_dir: []const u8, signal: posix.SIG) !void {
     try leech.post("/api/v2/torrents/addTags", "hashes={s}&tags=one,two", .{small.hash});
     try leech.post("/api/v2/torrents/add", "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A{s}%26dn%3Dlink", .{magnet_hash});
     try leech.add(big.torrent);
+    // A fast machine would finish before the daemons end.
+    try leech.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit={d}", .{ big.hash, 32 << 20 });
     try leech.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit=123000", .{small.hash});
     try leech.waitFor(big.hash, .{ .progress = 0.2 });
     seeder.end(signal);
@@ -187,6 +189,7 @@ fn runOne(shell: *Shell, work_dir: []const u8, signal: posix.SIG) !void {
     std.debug.print("the download had {d} bytes when saved, {d} at the end, and {d} after\n", .{ settled, had, has });
     if (has < if (signal == .KILL) settled else had) return error.DownloadLostPieces;
 
+    try leech.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit=0", .{big.hash});
     try seeder.launch();
     try leech.waitFor(big.hash, .{ .progress = 1 });
     try shell.exec(&.{ "cmp", big.payload, try shell.path(&.{ leech.data_dir, "big.bin" }) }, .{});
