@@ -26,6 +26,9 @@ const max_file_bytes = 4 * 1024 * 1024;
 const suite_timeout = "900";
 /// For one test. The longest takes about 45 s.
 const test_timeout_ms = 300 * std.time.ms_per_s;
+/// For a test while looking for one that fails. If it was only slow, it is found
+/// to prove nothing, and the whole suite runs it again.
+const search_timeout_ms = 120 * std.time.ms_per_s;
 /// How often a test must fail with a bug and pass without it.
 const rounds = 3;
 /// Set for the tests of a mutant. Its own edit no longer applies there, and the
@@ -199,7 +202,7 @@ const Attempt = struct {
         for (tests) |index| if (!self.isDoubtful(.{ .binary = binary, .index = index })) try left.append(self.arena, index);
         const mutated = try self.open(self.dir, binary);
         while (left.items.len > 0) {
-            const failure = (try mutated.run(io, left.items, test_timeout_ms)).failure orelse return null;
+            const failure = (try mutated.run(io, left.items, search_timeout_ms)).failure orelse return null;
             const index = left.items[failure.position];
             const place: Place = .{ .binary = binary, .index = index };
             const evidence = try confirm(Pair{ .io = io, .original = try self.open(self.queue.base, binary), .mutated = mutated, .index = index });
