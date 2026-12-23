@@ -653,7 +653,8 @@ test "crafted metadata stops only its own magnet link" {
     const crafted = [_][]const u8{
         deep,
         "d6:lengthi4e4:name18446744073709551610:real12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe",
-        "d5:filesl" ++ huge_file ++ huge_file ++ huge_file ++
+        // The sum is 2^64 + 4: it fits the one piece if it wraps.
+        "d5:filesl" ++ huge_file ++ huge_file ++ "d6:lengthi6e4:pathl1:bee" ++
             "e4:name4:real12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe",
     };
     for (crafted, 0..) |info, i| {
