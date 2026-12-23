@@ -21,6 +21,10 @@ test {
     _ = @import("dht_krpc_buggify_test.zig");
     _ = @import("dns_custom_integration_test.zig");
     _ = @import("event_loop_health_test.zig");
+    _ = @import("executor_lifetime_test.zig");
+    _ = @import("io_backend_parity_test.zig");
+    _ = @import("kqueue_mmap_io_test.zig");
+    _ = @import("kqueue_posix_io_test.zig");
     _ = @import("memory_safety_validation_test.zig");
     _ = @import("metadata_fetch_live_buggify_test.zig");
     _ = @import("metadata_fetch_shared_test.zig");
@@ -66,10 +70,6 @@ test {
         _ = @import("bind_device_test.zig");
         _ = @import("epoll_mmap_io_test.zig");
         _ = @import("epoll_posix_io_test.zig");
-        _ = @import("executor_lifetime_test.zig");
-        _ = @import("io_backend_parity_test.zig");
-        _ = @import("kqueue_mmap_io_test.zig");
-        _ = @import("kqueue_posix_io_test.zig");
     }
 }
 

@@ -163,14 +163,13 @@ fn serveAnnounce(h: UdpHarness, server: Server, outcome: *const Outcome) !void {
         var buf: [256]u8 = undefined;
         var from: net.Address = undefined;
         var from_len: posix.socklen_t = @sizeOf(net.Address);
-        const rc = std.os.linux.recvfrom(server.fd, &buf, buf.len, 0, &from.any, &from_len);
-        if (std.os.linux.errno(rc) != .SUCCESS) continue;
+        if (std.c.recvfrom(server.fd, &buf, buf.len, 0, &from.any, &from_len) < 0) continue;
         const action = std.mem.readInt(u32, buf[8..12], .big);
         var reply: [20]u8 = @splat(0);
         std.mem.writeInt(u32, reply[0..4], action, .big);
         @memcpy(reply[4..8], buf[12..16]); // transaction id
         const len: usize = if (action == 0) 16 else 20;
-        _ = std.os.linux.sendto(server.fd, &reply, len, 0, &from.any, from_len);
+        _ = std.c.sendto(server.fd, &reply, len, 0, &from.any, from_len);
     }
     return error.TestTimedOut;
 }
@@ -337,7 +336,7 @@ fn expectSocketClosed(h: anytype, outcome: *Outcome, job: anytype) !void {
 }
 
 fn nextFd() !posix.fd_t {
-    const fd = try posix.eventfd(0, 0);
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
     posix.close(fd);
     return fd;
 }
