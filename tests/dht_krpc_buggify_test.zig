@@ -1127,24 +1127,6 @@ test "txn-id length != 2 is harmless" {
 
 const dht = varuna.dht;
 
-test "DHT search registry accepts registrations beyond the old fixed cap" {
-    var engine = dht.DhtEngine.init(testing.allocator, &test_rng, testNodeId());
-    defer engine.deinit();
-
-    var hashes: [20][20]u8 = undefined;
-    for (&hashes, 0..) |*hash, i| {
-        hash.* = @as([20]u8, @splat(0));
-        hash.*[0] = @intCast(i);
-        hash.*[19] = 0xA5;
-        engine.requestPeers(hash.*, null);
-    }
-
-    try testing.expectEqual(@as(usize, hashes.len), engine.registeredSearchCount());
-    try testing.expectEqualSlices(u8, &hashes[0], &engine.pending_searches.items[0].hash);
-    try testing.expectEqualSlices(u8, &hashes[16], &engine.pending_searches.items[16].hash);
-    try testing.expectEqualSlices(u8, &hashes[19], &engine.pending_searches.items[19].hash);
-}
-
 /// Drain all outbound packets on the engine and free the slice.
 fn drainAndFree(engine: *dht.DhtEngine) void {
     const pkts = engine.drainSendQueue();

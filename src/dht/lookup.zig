@@ -204,6 +204,20 @@ pub const Lookup = struct {
         return self.state == .done;
     }
 
+    /// Whether the K closest nodes that are alive have all answered.
+    pub fn closestAnswered(self: *const Lookup) bool {
+        var answered: usize = 0;
+        for (self.candidates[0..self.candidate_count]) |c| switch (c.state) {
+            .failed => {},
+            .pending, .queried => return false,
+            .responded => {
+                answered += 1;
+                if (answered == K) return true;
+            },
+        };
+        return false;
+    }
+
     /// Get the K closest responded nodes (for announce_peer follow-up).
     pub fn getClosestResponded(self: *const Lookup, buf: *[K]NodeInfo) u8 {
         var count: u8 = 0;

@@ -139,11 +139,7 @@ test "public torrent does register DHT requestPeers" {
 
     try std.testing.expect(did_register);
     try std.testing.expectEqual(@as(usize, 1), engine.registeredSearchCount());
-    try std.testing.expectEqualSlices(
-        u8,
-        &sess.info_hash,
-        &engine.pending_searches.items[0].hash,
-    );
+    try std.testing.expect(engine.searches.contains(sess.info_hash));
 }
 
 // ── T2.2: forceRequery gating ──────────────────────────────────
@@ -183,7 +179,7 @@ test "public torrent does forceRequery the DHT" {
     try std.testing.expect(did_requery);
     // forceRequery on an unknown hash registers it fresh.
     try std.testing.expectEqual(@as(usize, 1), engine.registeredSearchCount());
-    try std.testing.expect(!engine.pending_searches.items[0].done);
+    try std.testing.expectEqual(.new, engine.searches.get(sess.info_hash).?.queue);
 }
 
 // ── T2.3: announcePeer gating ──────────────────────────────────
@@ -204,9 +200,7 @@ test "private torrent does not announcePeer to the DHT" {
     const did_announce = sess.dhtAnnouncePeer(engine);
 
     try std.testing.expect(!did_announce);
-    // announcePeer would have started a get_peers lookup as its
-    // first phase. Verify the engine has no active lookups whose
-    // target matches our private info-hash.
+    try std.testing.expectEqual(0, engine.registeredSearchCount());
     for (&engine.active_lookups) |maybe_lk| {
         if (maybe_lk) |lk| {
             try std.testing.expect(!std.mem.eql(u8, &lk.target, &sess.info_hash));
@@ -284,6 +278,6 @@ test "public hybrid (v2) torrent registers BOTH v1 and v2 hashes" {
     var truncated_v2: [20]u8 = undefined;
     @memcpy(&truncated_v2, sess.info_hash_v2.?[0..20]);
 
-    try std.testing.expectEqualSlices(u8, &sess.info_hash, &engine.pending_searches.items[0].hash);
-    try std.testing.expectEqualSlices(u8, &truncated_v2, &engine.pending_searches.items[1].hash);
+    try std.testing.expect(engine.searches.contains(sess.info_hash));
+    try std.testing.expect(engine.searches.contains(truncated_v2));
 }
