@@ -164,6 +164,10 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 const block_offset = std.mem.readInt(u32, payload[4..8], .big);
                 const block_data = payload[8..];
                 const block_size: u32 = 16 * 1024;
+                var used = false;
+                defer if (!used) {
+                    if (self.getTorrentContext(peer.torrent_id)) |tc| tc.wasted_bytes += block_data.len;
+                };
                 // `block_index` is `u16` because `markBlockReceived` /
                 // `DownloadingPiece.block_infos` are keyed by u16.
                 // `block_offset` is peer-controlled u32 — without the
@@ -181,8 +185,15 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 // Consume download tokens for rate limiting accounting
                 _ = self.consumeDownloadTokens(peer.torrent_id, block_data.len);
 
-                // Decrement shared inflight counter for any received block
-                if (peer.inflight_requests > 0) peer.inflight_requests -= 1;
+                const piece_dp = if (peer.current_piece == piece_index)
+                    peer.downloading_piece
+                else if (policy.prefetchSlotForPiece(peer, piece_index)) |i|
+                    policy.prefetchDownloadingPiece(peer, i)
+                else
+                    null;
+                // For a `DownloadingPiece`, `settleRequests` does this.
+                const asked = if (piece_dp) |dp| dp.askedPeers(block_index) else .{ null, null };
+                if (peer.downloading_piece == null) peer.inflight_requests -|= 1;
                 peer.last_piece_received_at = self.clock.now();
                 peer.request_started_at = if (peer.inflight_requests > 0) peer.last_piece_received_at else 0;
 
@@ -191,9 +202,11 @@ pub fn processMessage(self: anytype, slot: u16) void {
                         // Multi-source path: write through DownloadingPiece
                         const delivered_now = dp.markBlockReceived(block_index, slot, peer.address, block_offset, block_data);
                         if (delivered_now) {
+                            policy.settleRequests(self, dp, asked, block_index, slot);
                             peer.blocks_received += 1;
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
+                            used = true;
 
                             if (dp.isComplete()) {
                                 policy.completePieceDownload(self, slot);
@@ -226,6 +239,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                             peer.blocks_received += 1;
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
+                            used = true;
 
                             if (peer.blocks_received >= peer.blocks_expected) {
                                 policy.completePieceDownload(self, slot);
@@ -240,9 +254,11 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     // Block arrived early for the pre-fetched next piece
                     if (policy.prefetchDownloadingPiece(peer, prefetch_idx)) |next_dp| {
                         if (next_dp.markBlockReceived(block_index, slot, peer.address, block_offset, block_data)) {
+                            policy.settleRequests(self, next_dp, asked, block_index, slot);
                             policy.incrementPrefetchBlocksReceived(peer, prefetch_idx);
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
+                            used = true;
                             if (next_dp.isComplete()) {
                                 policy.completePrefetchedPiece(self, slot, prefetch_idx);
                             } else {
@@ -257,6 +273,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                             policy.incrementPrefetchBlocksReceived(peer, prefetch_idx);
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
+                            used = true;
                             // Refill pipeline with more blocks for next_piece or claim further piece
                             policy.tryFillPipeline(self, slot) catch {};
                         }

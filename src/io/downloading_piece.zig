@@ -20,6 +20,9 @@ pub const BlockInfo = struct {
     /// attribution — that needs the address (slot indices reuse on
     /// peer churn). See `delivered_address` below.
     peer_slot: u16 = 0,
+    /// In the endgame, the second peer that was asked for this block and has
+    /// not answered yet. Only set while `state` is `.requested`.
+    second_slot: ?u16 = null,
     /// Address of the peer that delivered this block. Populated in
     /// `markBlockReceived` from the live peer's address at receive
     /// time, NOT looked up from the peer slot at snapshot time. The
@@ -103,6 +106,7 @@ pub const DownloadingPiece = struct {
         }
         bi.state = .received;
         bi.peer_slot = peer_slot;
+        bi.second_slot = null;
         bi.delivered_address = peer_address;
         self.blocks_received += 1;
         return true;
@@ -115,21 +119,22 @@ pub const DownloadingPiece = struct {
 
     /// Release all blocks owned by a specific peer (requested but not
     /// yet received).  Used when a peer is choked, disconnects, or is
-    /// removed.  Already-received blocks are kept.
+    /// removed.  Already-received blocks are kept. A block that a second
+    /// peer still owes us stays requested, from that peer.
     pub fn releaseBlocksForPeer(self: *DownloadingPiece, peer_slot: u16) void {
-        for (self.block_infos) |*bi| {
-            if (bi.peer_slot == peer_slot and bi.state == .requested) {
-                bi.state = .none;
-                bi.peer_slot = 0;
-                if (self.blocks_requested > 0) self.blocks_requested -= 1;
-            }
-        }
+        for (0..self.block_infos.len) |i| self.releaseBlock(@intCast(i), peer_slot);
     }
 
     /// Release one block, if it is requested from this peer.
     pub fn releaseBlock(self: *DownloadingPiece, block_index: u32, peer_slot: u16) void {
         const bi = &self.block_infos[block_index];
-        if (bi.state != .requested or bi.peer_slot != peer_slot) return;
+        if (bi.state != .requested) return;
+        if (bi.second_slot) |second| {
+            if (bi.peer_slot == peer_slot) bi.peer_slot = second else if (second != peer_slot) return;
+            bi.second_slot = null;
+            return;
+        }
+        if (bi.peer_slot != peer_slot) return;
         bi.state = .none;
         bi.peer_slot = 0;
         if (self.blocks_requested > 0) self.blocks_requested -= 1;
@@ -169,29 +174,33 @@ pub const DownloadingPiece = struct {
         return count;
     }
 
-    /// Returns the first block in `.requested` state attributed to a peer
-    /// other than `exclude_peer_slot`, or null if every `.requested`
-    /// block belongs to that peer (or no blocks are `.requested`).
-    /// Used by the multi-source picker for **block-stealing**: when a
-    /// peer joins a DP that's fully claimed but incomplete, it issues
-    /// duplicate requests for blocks another peer already claimed.
-    /// Whichever peer delivers first wins attribution via
-    /// `markBlockReceived` (which returns false for the loser's
-    /// duplicate; the data is dropped).
-    ///
-    /// The exclude bound prevents self-stealing: a peer's own
-    /// outstanding requests don't count as stealable since duplicate
-    /// requests against your own outstanding ones are pure overhead.
-    /// Does not mutate state — block-stealing leaves attribution at
-    /// the original requester until delivery, since either peer might
-    /// win the race.
-    pub fn nextStealableBlock(self: *const DownloadingPiece, exclude_peer_slot: u16) ?u16 {
-        for (self.block_infos, 0..) |bi, i| {
-            if (bi.state == .requested and bi.peer_slot != exclude_peer_slot) {
-                return @intCast(i);
-            }
+    /// A block that `peer_slot` may be asked for although another peer owes
+    /// it to us: only one has been asked, and it is not this one. The last
+    /// such block, because peers answer in order, so that is the one that
+    /// would take the longest.
+    pub fn nextStealableBlock(self: *const DownloadingPiece, peer_slot: u16) ?u16 {
+        var i = self.block_infos.len;
+        while (i > 0) {
+            i -= 1;
+            const bi = self.block_infos[i];
+            if (bi.state == .requested and bi.second_slot == null and bi.peer_slot != peer_slot) return @intCast(i);
         }
         return null;
+    }
+
+    /// Record that a second peer was asked for a block.
+    pub fn markBlockStolen(self: *DownloadingPiece, block_index: u16, peer_slot: u16) void {
+        const bi = &self.block_infos[block_index];
+        std.debug.assert(bi.state == .requested and bi.second_slot == null and bi.peer_slot != peer_slot);
+        bi.second_slot = peer_slot;
+    }
+
+    /// The peers that were asked for a block and have not answered yet.
+    pub fn askedPeers(self: *const DownloadingPiece, block_index: u16) [2]?u16 {
+        if (block_index >= self.blocks_total) return .{ null, null };
+        const bi = self.block_infos[block_index];
+        if (bi.state != .requested) return .{ null, null };
+        return .{ bi.peer_slot, bi.second_slot };
     }
 };
 
@@ -358,6 +367,30 @@ test "releaseBlocksForPeer frees requested blocks" {
     // back to .none." Three started requested, block 1 was released =>
     // 2 still on the counter.)
     try testing.expectEqual(@as(u16, 2), dp.blocks_requested);
+}
+
+test "a block is asked of two peers at most, and stays requested until both are gone" {
+    const allocator = testing.allocator;
+    const dp = try createDownloadingPiece(allocator, 0, 0, 64 * 1024, 4);
+    defer destroyDownloadingPieceFull(allocator, dp);
+    for (0..3) |i| _ = dp.markBlockRequested(@intCast(i), 10);
+
+    try testing.expectEqual(null, dp.nextStealableBlock(10));
+    try testing.expectEqual(2, dp.nextStealableBlock(20));
+    dp.markBlockStolen(2, 20);
+    try testing.expectEqual(1, dp.nextStealableBlock(20));
+    dp.markBlockStolen(1, 30);
+    try testing.expectEqual(0, dp.nextStealableBlock(40));
+    try testing.expectEqual([2]?u16{ 10, 20 }, dp.askedPeers(2));
+
+    // The second one leaves, then the first one.
+    dp.releaseBlocksForPeer(30);
+    try testing.expectEqual(1, dp.nextStealableBlock(20));
+    dp.releaseBlocksForPeer(10);
+    try testing.expectEqual(BlockState.none, dp.block_infos[0].state);
+    try testing.expectEqual(BlockState.none, dp.block_infos[1].state);
+    try testing.expectEqual([2]?u16{ 20, null }, dp.askedPeers(2));
+    try testing.expectEqual(1, dp.blocks_requested);
 }
 
 test "unrequestedCount tracks available blocks" {
