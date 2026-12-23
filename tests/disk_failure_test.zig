@@ -409,6 +409,61 @@ test "a write cut short is not continued after its torrent is gone" {
     try testing.expect(w.el.io.file_state.get(t.fd).?.pending_dirty.count() <= piece_count * piece_size / 4);
 }
 
+test "a recheck keeps what was downloaded before it and during it" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("check.bin");
+    const first = try w.connectPeerWith(t, &.{0x80});
+    try w.pump(20);
+    try testing.expectEqual(1, t.stats().pieces_have);
+    w.el.removePeer(first);
+
+    // The recheck finds nothing of the other pieces, but takes a while.
+    w.el.io.config.faults.read_latency_ns = 5 * std.time.ns_per_s;
+    try testing.expect(try t.session.forceRecheckLive());
+    try w.pump(1);
+    _ = try w.connectPeerWith(t, &.{0xe0});
+    try w.pump(10);
+    try testing.expectEqual(1, w.el.rechecks.items.len);
+    try testing.expectEqual(3, t.stats().pieces_have);
+    try w.pump(80);
+    try testing.expectEqual(0, w.el.rechecks.items.len);
+    try testing.expectEqual(3, t.stats().pieces_have);
+    try testing.expectEqual(0, t.stats().total_wasted);
+
+    _ = try w.connectSeeder(t);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, t.stats().state);
+    try testing.expectEqual(piece_count, try w.piecesInResumeDb(t));
+}
+
+test "a download that ends during a recheck leaves the hashes for what the recheck finds broken" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("check.bin");
+    const first = try w.connectPeerWith(t, &.{0x80});
+    try w.pump(20);
+    w.el.removePeer(first);
+
+    try w.el.io.setFileBytes(t.fd, &@as([piece_size]u8, @splat(0xee)));
+    w.el.io.config.faults.read_latency_ns = 5 * std.time.ns_per_s;
+    try testing.expect(try t.session.forceRecheckLive());
+    try w.pump(1);
+    const second = try w.connectSeeder(t);
+    try w.pump(10);
+    try testing.expectEqual(piece_count, t.stats().pieces_have);
+    w.el.removePeer(second);
+    try w.pump(80);
+    try testing.expectEqual(piece_count - 1, t.stats().pieces_have);
+
+    _ = try w.connectSeeder(t);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, t.stats().state);
+    try testing.expectEqual(0, t.stats().total_wasted);
+}
+
 test "a torrent can be removed while it is rechecked" {
     var w: World = undefined;
     try w.init();

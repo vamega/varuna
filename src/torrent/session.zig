@@ -246,11 +246,11 @@ pub const Session = struct {
     }
 
     /// Phase 3: re-materialise the v1 piece hash table from
-    /// `torrent_bytes` for an operator-triggered recheck. Safe to call
-    /// when pieces is already loaded (no-op). Returns
-    /// `error.UnsupportedForV2` for pure v2 torrents.
+    /// `torrent_bytes` for an operator-triggered recheck. Also brings back
+    /// the hashes that `zeroPieceHash` cleared: with those, every piece
+    /// downloaded so far would fail. Returns `error.UnsupportedForV2` for
+    /// pure v2 torrents.
     pub fn loadPiecesForRecheck(self: *Session) !void {
-        if (self.pieces != null) return; // already loaded
         if (self.layout.version == .v2) return error.UnsupportedForV2;
 
         // Re-parse to get the bencode-aliased pieces slice. We don't keep
@@ -262,6 +262,15 @@ pub const Session = struct {
 
         const reparsed = try metainfo.parse(tmp_arena.allocator(), self.torrent_bytes);
         if (reparsed.pieces.len == 0) return error.PiecesNotLoaded;
+
+        if (self.verified_hashes) |*vh| {
+            vh.deinit(self.pieces_allocator);
+            self.verified_hashes = null;
+        }
+        if (self.pieces) |buf| {
+            @memcpy(buf, reparsed.pieces);
+            return;
+        }
 
         const buf = try self.pieces_allocator.alloc(u8, reparsed.pieces.len);
         errdefer self.pieces_allocator.free(buf);
@@ -393,9 +402,11 @@ test "loadPiecesForRecheck restores the hash table from torrent_bytes" {
     const h0 = try sess.layout.pieceHash(0);
     try std.testing.expectEqualStrings("abcdefghijklmnopqrst", h0);
 
-    // Re-call is a no-op (already loaded).
+    // Again, after a piece was downloaded: its hash comes back.
+    sess.zeroPieceHash(0);
     try sess.loadPiecesForRecheck();
-    try std.testing.expect(sess.hasPieceHashes());
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrst", try sess.layout.pieceHash(0));
+    try std.testing.expect(!sess.allHashesVerified());
 }
 
 test "zeroPieceHash clobbers per-piece bytes and tracks verified state" {

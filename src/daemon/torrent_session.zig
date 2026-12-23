@@ -1126,11 +1126,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             // Phase 3 of the piece-hash lifecycle: re-materialise the v1 hash
-            // table if a previous `freePieces` (steady-state seed) dropped it.
+            // table. Seeding dropped it, and downloading cleared the hash of
+            // each finished piece.
             const session = &self.session.?;
-            if (!session.hasPieceHashes()) {
-                try session.loadPiecesForRecheck();
-            }
+            try session.loadPiecesForRecheck();
 
             self.state = .checking;
             sel.startRecheck(
@@ -2896,7 +2895,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             var durable_pieces = std.ArrayList(u32).empty;
             defer durable_pieces.deinit(self.allocator);
             sel.drainDurableResumePieces(tid, self.allocator, &durable_pieces) catch return;
-            for (durable_pieces.items) |piece_index| rw.recordPiece(piece_index) catch {};
+            const pt = &(self.piece_tracker orelse return);
+            for (durable_pieces.items) |piece_index| {
+                // A recheck may have found it broken since it was written.
+                if (!pt.isPieceComplete(piece_index)) continue;
+                rw.recordPiece(piece_index) catch {};
+            }
         }
 
         /// Flush pending resume writes to SQLite, including lifetime

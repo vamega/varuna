@@ -1767,6 +1767,13 @@ pub fn onPieceVerifiedAndPersisted(
     const sess: *session_mod.Session = @constCast(sess_const);
     const pt = tc.piece_tracker orelse return;
 
+    var rechecking = false;
+    for (self.rechecks.items) |rc| {
+        if (rc.session != sess_const) continue;
+        rc.notePieceWritten(piece_index);
+        rechecking = true;
+    }
+
     sess.zeroPieceHash(piece_index);
 
     // v2/hybrid analog: drop any cached Merkle tree for the file containing
@@ -1788,8 +1795,11 @@ pub fn onPieceVerifiedAndPersisted(
     // gate on `pt.isComplete()` so do_not_download (selective) torrents
     // also trigger the free when the *wanted* set is exhausted.
     if (pt.isComplete() and sess.hasPieceHashes()) {
-        sess.freePieces();
-        log.info("piece-hash lifecycle: freed pieces table for torrent {d} (Phase 1 endgame)", .{torrent_id});
+        // A recheck still needs them, and may find pieces to download again.
+        if (!rechecking) {
+            sess.freePieces();
+            log.info("piece-hash lifecycle: freed pieces table for torrent {d} (Phase 1 endgame)", .{torrent_id});
+        }
 
         // Torrent completion sync: flush every dirty piece to disk so a
         // post-completion crash doesn't leave the torrent half-on-disk.
