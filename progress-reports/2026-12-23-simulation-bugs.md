@@ -14,10 +14,6 @@
 - A number that is used again needs a check in every place that keeps it. A number that is never used again needs none.
 - A recheck started at startup has torrent id 0. Match rechecks by session, not by id.
 
-## Remaining
-- `web_seed_handler.submitPiecesToHasher` skips a piece on an error without moving on in the buffer or releasing the piece. Found by reading, not reproduced.
-- Blocks stay claimed if their request cannot be queued.
-- A download that ends during a recheck goes to seeding without a "completed" announce.
-- Still open from the simulation: queueing that stops and starts torrents, and the folder of a torrent whose `files` list has one entry.
+What was open here is fixed in `2026-12-23-simulation-bugs-2.md`.
 
 Tests: `tests/peer_rules_test.zig`, `tests/disk_failure_test.zig`. Seven seeded bugs in `tests/mutants.zon`.
