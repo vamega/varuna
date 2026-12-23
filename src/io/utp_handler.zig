@@ -319,6 +319,10 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
     // so DHT and uTP code can treat them uniformly.
     const remote = normalizeMappedAddr(slot.addr);
 
+    handleDatagram(self, data, remote);
+}
+
+fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void {
     // Demux DHT vs uTP: bencode dicts start with 'd' (0x64), uTP starts with version nibble 0x01
     if (data[0] == 'd') {
         const dht_handler = @import("dht_handler.zig");
@@ -327,7 +331,7 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
     }
 
     const mgr = self.utp_manager orelse return;
-    if (datagram_len < utp_mod.Header.size) return; // too short for a uTP header
+    if (data.len < utp_mod.Header.size) return; // too short for a uTP header
 
     // Get microsecond timestamp for uTP
     const now_us = self.clock.nowUs32();
@@ -338,6 +342,12 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
     // Send response packet if any
     if (result.response) |resp| {
         utpSendPacket(self, resp[0..result.response_len], result.remote);
+    }
+
+    if (result.closed) {
+        // Else the next connection in this slot would be taken for this peer.
+        if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);
+        return;
     }
 
     // Handle new inbound connections
@@ -803,7 +813,7 @@ fn processUtpOutboundHandshake(self: anytype, peer_slot: u16) void {
     if (peer.extensions_supported) {
         // Send extension handshake over uTP.
         peer.state = .extension_handshake_send;
-        submitUtpExtensionHandshake(self, peer_slot) catch {
+        protocol.submitExtensionHandshake(self, peer_slot) catch {
             // Extension handshake failed; fall through to interested.
             sendUtpInterestedAndGoActive(self, peer_slot);
             return;
@@ -933,14 +943,14 @@ fn handleUtpSendComplete(self: anytype, peer_slot: u16) void {
     switch (peer.state) {
         // ── Outbound connection flow ──
         .extension_handshake_send => {
-            // BEP 10: extension handshake sent. Now send interested and go active.
+            // BEP 10: extension handshake sent. Now the bitfield and interested.
             sendUtpInterestedAndGoActive(self, peer_slot);
         },
         // ── Inbound connection flow ──
         .inbound_handshake_send => {
             if (peer.extensions_supported) {
                 peer.state = .inbound_extension_handshake_send;
-                submitUtpExtensionHandshake(self, peer_slot) catch {
+                protocol.submitExtensionHandshake(self, peer_slot) catch {
                     sendUtpInboundBitfieldOrUnchoke(self, peer_slot);
                     return;
                 };
@@ -977,10 +987,18 @@ fn handleUtpSendComplete(self: anytype, peer_slot: u16) void {
     }
 }
 
-/// Send interested message and transition an outbound uTP peer to active
+/// Send our bitfield and interested, and transition an outbound uTP peer to active
 /// download mode. This is the uTP equivalent of protocol.sendInterestedAndGoActive.
 fn sendUtpInterestedAndGoActive(self: anytype, peer_slot: u16) void {
     const peer = &self.peers[peer_slot];
+    // The other side may want something from us, too.
+    const pieces = if (self.getTorrentContext(peer.torrent_id)) |tc| tc.complete_pieces else null;
+    if (pieces orelse self.complete_pieces) |ours| if (ours.count > 0) {
+        utpSendMessage(self, peer_slot, 5, ours.bits) catch {
+            self.removePeer(peer_slot);
+            return;
+        };
+    };
     peer.am_interested = true;
     // Message ID 2 = interested
     utpSendMessage(self, peer_slot, 2, &.{}) catch {
@@ -990,17 +1008,6 @@ fn sendUtpInterestedAndGoActive(self: anytype, peer_slot: u16) void {
     peer.state = .active_recv_header;
     peer.header_offset = 0;
     // uTP peers don't need a recv SQE -- data arrives via deliverUtpData
-}
-
-/// Send a BEP 10 extension handshake over uTP.
-fn submitUtpExtensionHandshake(self: anytype, peer_slot: u16) !void {
-    const peer = &self.peers[peer_slot];
-    const is_private = if (self.getTorrentContext(peer.torrent_id)) |tc| tc.is_private else false;
-    const ext_payload = try ext.encodeExtensionHandshake(self.allocator, self.port, is_private);
-    defer self.allocator.free(ext_payload);
-    const frame = try ext.serializeExtensionMessage(self.allocator, ext.handshake_sub_id, ext_payload);
-    defer self.allocator.free(frame);
-    try utpSendData(self, peer_slot, frame);
 }
 
 /// Send bitfield or unchoke for an inbound uTP peer.
@@ -1162,6 +1169,74 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
     deliverUtpData(&el, 7, &handshake);
 
     try std.testing.expectEqual(event_loop_mod.PeerState.free, el.peers[slot].state);
+}
+
+test "one uTP peer after the other gets our metadata size and bitfield" {
+    const allocator = std.testing.allocator;
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    const Bitfield = @import("../bitfield.zig").Bitfield;
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0);
+    defer el.deinit();
+    const manager = try allocator.create(utp_mgr.UtpManager); // owned by the event loop
+    manager.* = .init(allocator);
+    el.utp_manager = manager;
+    // All that we send stays in the queue.
+    el.udp_fd = 1;
+    for (&el.utp_send_slots) |*slot| slot.active = true;
+    defer {
+        el.udp_fd = -1;
+        for (&el.utp_send_slots) |*slot| slot.active = false;
+    }
+
+    const torrent = "d8:announce8:http://t4:infod6:lengthi9e4:name1:f12:piece lengthi9e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee";
+    const session = try @import("../torrent/session.zig").Session.load(allocator, torrent, "unused");
+    defer session.deinit(allocator);
+    var pieces = try Bitfield.init(allocator, 1);
+    defer pieces.deinit(allocator);
+    try pieces.set(0);
+    const torrent_id = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &.{},
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat('p'),
+        .complete_pieces = &pieces,
+    });
+
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
+    for (0..3) |i| {
+        // A new connection gets the number of the one before.
+        const id: u16 = @intCast(100 * (i + 1));
+        el.utp_send_queue.clearRetainingCapacity();
+        receiveTestPacket(&el, remote, .st_syn, id, 1, 0, "");
+        receiveTestPacket(&el, remote, .st_data, id + 1, 2, 0, &pw.serializeHandshake(session.metainfo.info_hash, @splat('q')));
+        try std.testing.expectEqual(1, el.peer_count);
+        try std.testing.expectEqual(1, el.peerCountForTorrent(torrent_id));
+        var sent: std.ArrayList(u8) = .empty;
+        defer sent.deinit(allocator);
+        for (el.utp_send_queue.items) |*packet| try sent.appendSlice(allocator, packet.data[utp_mod.Header.size..packet.len]);
+        try std.testing.expect(std.mem.find(u8, sent.items, "13:metadata_sizei71e") != null);
+        try std.testing.expect(std.mem.find(u8, sent.items, "\x00\x00\x00\x02\x05\x80") != null);
+        const end: utp_mod.PacketType = if (i == 0) .st_fin else .st_reset;
+        receiveTestPacket(&el, remote, end, id + 1, 3, 0, "");
+        try std.testing.expectEqual(0, el.peer_count);
+    }
+}
+
+fn receiveTestPacket(el: anytype, remote: net.Address, packet_type: utp_mod.PacketType, id: u16, seq_nr: u16, ack_nr: u16, payload: []const u8) void {
+    var packet: [200]u8 = undefined;
+    packet[0..utp_mod.Header.size].* = (utp_mod.Header{
+        .packet_type = packet_type,
+        .extension = .none,
+        .connection_id = id,
+        .timestamp_us = 0,
+        .timestamp_diff_us = 0,
+        .wnd_size = 1 << 20,
+        .seq_nr = seq_nr,
+        .ack_nr = ack_nr,
+    }).encode();
+    @memcpy(packet[utp_mod.Header.size..][0..payload.len], payload);
+    handleDatagram(el, packet[0 .. utp_mod.Header.size + payload.len], remote);
 }
 
 test "uTP send queue prioritizes ACK/control packets" {

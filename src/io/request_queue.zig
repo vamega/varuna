@@ -167,6 +167,18 @@ test "servers take turns, and a silent one gets one request" {
     try testing.expectEqual(6, takeHandle(&queue));
 }
 
+test "a server that answers does not go before the others" {
+    var queue = TestQueue{ .limit = 3 };
+    defer queue.deinit(testing.allocator);
+    for (1..4) |i| try addTestJob(&queue, "a", 1, i);
+    for (4..6) |i| try addTestJob(&queue, "b", 1, i);
+    for ([_]u64{ 1, 4, 2, 5, 3 }) |expected| {
+        const turn = queue.take(testing.allocator).?;
+        turn.server.answers += 1;
+        try testing.expectEqual(expected, @backingInt(turn.job.handle));
+    }
+}
+
 test "a server leaves the queue with its last request" {
     var queue = TestQueue{ .limit = 2 };
     defer queue.deinit(testing.allocator);

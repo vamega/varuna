@@ -90,6 +90,7 @@ test {
     _ = downloading_piece;
     _ = event_loop;
     _ = hasher;
+    _ = http_chunked;
     _ = http_parse;
     _ = http_executor;
     _ = io_interface;
@@ -104,10 +105,12 @@ test {
     _ = kqueue_posix_io;
     _ = kqueue_mmap_io;
     _ = recheck;
+    _ = request_queue;
     _ = seed_handler;
     _ = sim_io;
     _ = super_seed;
     _ = tls;
+    _ = utp_handler;
     _ = web_seed_handler;
 
     if (builtin.os.tag == .linux) {
