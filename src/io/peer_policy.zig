@@ -1713,7 +1713,7 @@ pub fn recalculateUnchokes(self: anytype) void {
 // ── Re-announce ─────────────────────────────────────────
 
 /// Pick up peers discovered by daemon tracker sessions.
-/// The standalone announce thread was removed — all announces go through TrackerExecutor.
+/// The standalone announce thread was removed — all announces go through HttpExecutor.
 pub fn checkReannounce(self: anytype) void {
     const results = blk: {
         self.announce_mutex.lock();

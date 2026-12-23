@@ -44,7 +44,7 @@ pub fn buildScrapeUrl(allocator: std.mem.Allocator, announce_url: []const u8, in
     var url = std.Io.Writer.Allocating.init(allocator);
     defer url.deinit();
 
-    try url.writer.writeAll(base);
+    try url.writer.writeAll(std.mem.sliceTo(base, '#'));
     try url.writer.writeByte(if (std.mem.indexOfScalar(u8, base, '?') == null) '?' else '&');
     var query = http_text.FormWriter{ .w = &url.writer };
     try query.field("info_hash", &info_hash);

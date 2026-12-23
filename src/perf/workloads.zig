@@ -25,7 +25,7 @@ const IoUring = linux.IoUring;
 const mse_mod = varuna.crypto.mse;
 const tracker_announce = varuna.tracker.announce;
 const SessionManager = varuna.daemon.session_manager.SessionManager;
-const TrackerExecutor = varuna.tracker.executor.TrackerExecutor;
+const HttpExecutor = varuna.io.http_executor.HttpExecutor;
 const RealIO = varuna.io.real_io.RealIO;
 const TorrentSession = varuna.daemon.torrent_session.TorrentSession;
 const peer_policy = varuna.io.peer_policy;
@@ -1229,7 +1229,7 @@ fn runTrackerAnnounceExecutor(
 
     var perf_io = try RealIO.init(.{ .entries = 32 });
     defer perf_io.deinit();
-    const executor = try TrackerExecutor.create(allocator, &perf_io, .{});
+    const executor = try HttpExecutor.create(allocator, &perf_io, .{});
     defer executor.destroy();
 
     thread_compat.sleep(10 * std.time.ns_per_ms);
@@ -1242,20 +1242,13 @@ fn runTrackerAnnounceExecutor(
 
     const url = try tracker_announce.buildUrl(allocator, state.request);
     defer allocator.free(url);
-    const parsed = try http_parse.parseUrl(url);
+    const parsed = try varuna.net.Url.parse(url);
 
     alloc_counter.stats = .{};
     var timer = try BenchTimer.start();
 
     for (0..iterations) |_| {
-        var job = TrackerExecutor.Job{
-            .context = @ptrCast(&state),
-            .on_complete = trackerExecutorBenchCallback,
-            .url_len = @intCast(url.len),
-            .host_len = @intCast(parsed.host.len),
-        };
-        @memcpy(job.url[0..url.len], url);
-        @memcpy(job.host[0..parsed.host.len], parsed.host);
+        const job = try HttpExecutor.Job.init(@ptrCast(&state), trackerExecutorBenchCallback, parsed);
         try executor.submit(job);
     }
 
@@ -1269,7 +1262,7 @@ fn runTrackerAnnounceExecutor(
     return makeResult("tracker_announce_executor", iterations, &timer, checksum, alloc_counter);
 }
 
-fn trackerExecutorBenchCallback(context: *anyopaque, result: TrackerExecutor.RequestResult) void {
+fn trackerExecutorBenchCallback(context: *anyopaque, result: HttpExecutor.RequestResult) void {
     const state: *TrackerExecutorBenchState = @ptrCast(@alignCast(context));
 
     if (result.body) |body| {

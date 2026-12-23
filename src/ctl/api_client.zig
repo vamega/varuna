@@ -87,24 +87,14 @@ pub const Client = struct {
 
         var url_buf: [HttpExecutor.max_url_len]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}{s}", .{ self.host, self.port, options.path });
-        if (self.host.len > HttpExecutor.max_host_len) return error.HostTooLong;
-
-        var job = HttpExecutor.Job{
-            .context = undefined,
-            .on_complete = SyncRequest.onComplete,
-            .url_len = @intCast(url.len),
-            .host_len = @intCast(self.host.len),
-            .body = options.body,
-        };
-        @memcpy(job.url[0..url.len], url);
-        @memcpy(job.host[0..self.host.len], self.host);
-        job.setMethodOn(options.method);
-        if (options.content_type) |content_type| job.setContentType(content_type);
-        if (cookie) |cookie_value| job.setCookie(cookie_value);
-        try setExtraHeaders(&job, options.extra_headers);
 
         var request_ctx = SyncRequest{ .allocator = self.allocator };
-        job.context = &request_ctx;
+        var job = try HttpExecutor.Job.init(&request_ctx, SyncRequest.onComplete, try varuna.net.Url.parse(url));
+        job.body = options.body;
+        try job.setMethodOn(options.method);
+        if (options.content_type) |content_type| try job.setContentType(content_type);
+        if (cookie) |cookie_value| try job.setCookie(cookie_value);
+        try setExtraHeaders(&job, options.extra_headers);
 
         // The backend creates and closes sockets on this worker.
         var io = try CtlIO.init(self.allocator, .{ .file_pool_workers = 1 });
@@ -166,7 +156,7 @@ fn setExtraHeaders(job: *HttpExecutor.Job, headers: []const http.Header) !void {
         if (header.name.len == 0) continue;
         var line_buf: [HttpExecutor.max_header_len]u8 = undefined;
         const line = try std.fmt.bufPrint(&line_buf, "{s}: {s}", .{ header.name, header.value });
-        job.extra_headers[i] = HttpExecutor.ExtraHeader.set(line);
+        job.extra_headers[i] = try HttpExecutor.ExtraHeader.set(line);
     }
 }
 

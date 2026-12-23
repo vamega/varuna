@@ -17,7 +17,7 @@ pub fn buildUrl(allocator: std.mem.Allocator, request: Request) ![]u8 {
     defer url.deinit();
     const w = &url.writer;
 
-    try w.writeAll(request.announce_url);
+    try w.writeAll(std.mem.sliceTo(request.announce_url, '#'));
     try w.writeByte(if (std.mem.indexOfScalar(u8, request.announce_url, '?') == null) '?' else '&');
 
     var query = http_text.FormWriter{ .w = w };

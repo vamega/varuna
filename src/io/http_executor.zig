@@ -8,6 +8,8 @@ const ring_mod = @import("ring.zig");
 const dns_mod = @import("dns.zig");
 const ThreadpoolDnsJob = @import("../io/dns_threadpool.zig").DnsJob;
 const http = @import("http_parse.zig");
+const url_mod = @import("../net/url.zig");
+const Url = url_mod.Url;
 const TlsStream = @import("tls.zig").TlsStream;
 const build_options = @import("build_options");
 
@@ -25,7 +27,7 @@ const log = std.log.scoped(.http_executor);
 /// via eventfd), HTTPS uses BoringSSL's non-blocking BIO pairs, and all
 /// network I/O goes through io_uring SQEs.
 ///
-/// Compared to TrackerExecutor, this supports:
+/// Features beyond a plain GET:
 /// - Custom extra headers (e.g. Range for web seed downloads)
 /// - Response headers returned in the result
 /// - Optional target buffer for zero-copy body writes
@@ -86,7 +88,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         pub const CompletionFn = *const fn (context: *anyopaque, result: RequestResult) void;
 
-        pub const max_host_len = 253;
+        pub const max_host_len = Url.max_host_len;
         pub const max_url_len = 2048;
         pub const max_method_len = 16;
         pub const max_content_type_len = 128;
@@ -110,6 +112,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             on_complete: CompletionFn,
             url: [max_url_len]u8 = undefined,
             url_len: u16 = 0,
+            /// `submit` takes the host from the URL. Callers do not set it.
             host: [max_host_len]u8 = undefined,
             host_len: u8 = 0,
             method: [max_method_len]u8 = @as([max_method_len]u8, @splat(0)),
@@ -131,6 +134,17 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             target_buf: ?[]u8 = null,
             target_offset: u32 = 0,
 
+            pub fn init(context: *anyopaque, on_complete: CompletionFn, url: Url) error{UrlTooLong}!Job {
+                if (url.text.len > max_url_len) return error.UrlTooLong;
+                var job = Job{
+                    .context = context,
+                    .on_complete = on_complete,
+                    .url_len = @intCast(url.text.len),
+                };
+                @memcpy(job.url[0..url.text.len], url.text);
+                return job;
+            }
+
             pub fn urlSlice(self: *const Job) []const u8 {
                 return self.url[0..self.url_len];
             }
@@ -151,22 +165,22 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return if (self.cookie_len == 0) null else self.cookie[0..self.cookie_len];
             }
 
-            pub fn setMethodOn(self: *Job, value: []const u8) void {
-                const copy_len = @min(value.len, max_method_len);
-                @memcpy(self.method[0..copy_len], value[0..copy_len]);
-                self.method_len = @intCast(copy_len);
+            pub fn setMethodOn(self: *Job, value: []const u8) error{TooLong}!void {
+                if (value.len > max_method_len) return error.TooLong;
+                @memcpy(self.method[0..value.len], value);
+                self.method_len = @intCast(value.len);
             }
 
-            pub fn setContentType(self: *Job, value: []const u8) void {
-                const copy_len = @min(value.len, max_content_type_len);
-                @memcpy(self.content_type[0..copy_len], value[0..copy_len]);
-                self.content_type_len = @intCast(copy_len);
+            pub fn setContentType(self: *Job, value: []const u8) error{TooLong}!void {
+                if (value.len > max_content_type_len) return error.TooLong;
+                @memcpy(self.content_type[0..value.len], value);
+                self.content_type_len = @intCast(value.len);
             }
 
-            pub fn setCookie(self: *Job, value: []const u8) void {
-                const copy_len = @min(value.len, max_cookie_len);
-                @memcpy(self.cookie[0..copy_len], value[0..copy_len]);
-                self.cookie_len = @intCast(copy_len);
+            pub fn setCookie(self: *Job, value: []const u8) error{TooLong}!void {
+                if (value.len > max_cookie_len) return error.TooLong;
+                @memcpy(self.cookie[0..value.len], value);
+                self.cookie_len = @intCast(value.len);
             }
         };
 
@@ -178,11 +192,10 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return self.data[0..self.len];
             }
 
-            pub fn set(value: []const u8) ExtraHeader {
-                var h = ExtraHeader{};
-                const copy_len = @min(value.len, max_header_len);
-                @memcpy(h.data[0..copy_len], value[0..copy_len]);
-                h.len = @intCast(copy_len);
+            pub fn set(value: []const u8) error{TooLong}!ExtraHeader {
+                if (value.len > max_header_len) return error.TooLong;
+                var h = ExtraHeader{ .len = @intCast(value.len) };
+                @memcpy(h.data[0..value.len], value);
                 return h;
             }
         };
@@ -486,9 +499,15 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             return .disarm;
         }
 
-        /// Submit an HTTP(S) GET request. Thread-safe.
+        /// Submit an HTTP(S) request. Thread-safe.
         /// The callback is invoked on the ring thread when the response is ready.
-        pub fn submit(self: *Self, job: Job) !void {
+        /// On an error the callback is never invoked.
+        pub fn submit(self: *Self, request: Job) !void {
+            var job = request;
+            const host = (try http.parseUrl(job.urlSlice())).host;
+            @memcpy(job.host[0..host.len], host);
+            job.host_len = @intCast(host.len);
+
             self.queue_mutex.lock();
             defer self.queue_mutex.unlock();
             if (!self.running.load(.acquire)) return error.ExecutorStopped;
@@ -1010,9 +1029,13 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 }
             }
 
+            var host_buf: [url_mod.max_host_header_len]u8 = undefined;
+            var host = std.Io.Writer.fixed(&host_buf);
+            try parsed.url.hostHeader(&host);
+
             try http.appendRequest(self.allocator, &slot.send_buf, .{
                 .method = slot.job.methodSlice(),
-                .host = slot.job.hostSlice(),
+                .host = host.buffered(),
                 .path = parsed.path,
                 .body = slot.job.body,
                 .content_type = slot.job.contentTypeSlice(),

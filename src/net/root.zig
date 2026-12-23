@@ -12,6 +12,8 @@ pub const peer_wire = @import("peer_wire.zig");
 pub const pex = @import("pex.zig");
 pub const socket = @import("socket.zig");
 pub const ut_metadata = @import("ut_metadata.zig");
+pub const url = @import("url.zig");
+pub const Url = url.Url;
 pub const utp = @import("utp.zig");
 pub const utp_packet_pool = @import("utp_packet_pool.zig");
 pub const utp_settings = @import("utp_settings.zig");
@@ -38,6 +40,7 @@ test {
     _ = pex;
     _ = smart_ban;
     _ = socket;
+    _ = url;
     _ = ut_metadata;
     _ = utp;
     _ = utp_packet_pool;
