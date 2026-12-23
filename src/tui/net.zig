@@ -7,6 +7,9 @@ const api_client = @import("ctl_api");
 
 const Allocator = std.mem.Allocator;
 const max_torrent_file = 32 << 20;
+/// The daemon is ours, and the first list of a daemon with many torrents is
+/// large: about 1.5 KiB for each.
+const max_answer_mib = 256;
 
 pub const Net = struct {
     gpa: Allocator,
@@ -96,7 +99,7 @@ pub const Net = struct {
     }
 
     fn exchange(self: *Net, arena: Allocator, request: api.Request, path: []const u8, body: []const u8, content_type: []const u8) !api_client.Response {
-        var client: api_client.Client = .{ .arena = arena, .host = self.host, .port = self.port };
+        var client: api_client.Client = .{ .arena = arena, .host = self.host, .port = self.port, .max_response_size = max_answer_mib << 20 };
         if (request.kind != .login) {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -121,7 +124,7 @@ fn reason(err: anyerror) []const u8 {
         error.RequestTimedOut => "no answer within 30 seconds",
         error.DnsResolutionFailed => "the host name is unknown",
         error.SocketCreateFailed => "the host cannot be reached",
-        error.ResponseTooLarge => "the answer is larger than 8 MiB",
+        error.ResponseTooLarge => std.fmt.comptimePrint("the answer is larger than {d} MiB", .{max_answer_mib}),
         error.OutOfMemory => "out of memory",
         else => @errorName(err),
     };

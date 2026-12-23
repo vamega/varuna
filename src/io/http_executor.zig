@@ -80,6 +80,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         active_count: u16 = 0,
         max_concurrent: u16,
         max_per_host: u16,
+        max_response_size: usize,
 
         dns_resolver: DnsResolver,
         pool: ConnectionPool = .{},
@@ -103,7 +104,6 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         pub const max_cookie_len = 512;
         pub const max_header_len = 256;
         pub const max_extra_headers = 4;
-        pub const max_response_size = 8 * 1024 * 1024;
 
         pub const RequestResult = struct {
             status: u16 = 0,
@@ -211,6 +211,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         pub const Config = struct {
             max_concurrent: u16 = 8,
             max_per_host: u16 = 3,
+            /// Largest reply, headers included, that is held in memory. Trackers
+            /// and web seeds are strangers, so it is small by default.
+            max_response_size: usize = 8 * 1024 * 1024,
             /// Optional `SO_BINDTODEVICE` interface name applied to DNS
             /// sockets created by the underlying `DnsResolver` (c-ares
             /// backend only — the threadpool backend stores it but cannot
@@ -415,6 +418,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .deferred_jobs = std.ArrayList(Job).empty,
                 .max_concurrent = config.max_concurrent,
                 .max_per_host = config.max_per_host,
+                .max_response_size = config.max_response_size,
                 .dns_resolver = try initDnsResolver(allocator, io, config),
                 .slots = undefined,
             };
@@ -1233,8 +1237,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         }
 
         fn appendRecvBuf(self: *Self, slot: *RequestSlot, data: []const u8) !void {
-            if (slot.recv_buf.items.len > max_response_size or
-                data.len > max_response_size - slot.recv_buf.items.len)
+            if (slot.recv_buf.items.len > self.max_response_size or
+                data.len > self.max_response_size - slot.recv_buf.items.len)
             {
                 return error.ResponseTooLarge;
             }
@@ -1446,6 +1450,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .slots = slots,
                 .max_concurrent = 1,
                 .max_per_host = 1,
+                .max_response_size = 1024,
                 .dns_resolver = try DnsResolver.init(allocator, .{}),
                 .deferred_jobs = std.ArrayList(Job).empty,
             };
@@ -1681,6 +1686,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .slots = slots,
                 .max_concurrent = 1,
                 .max_per_host = 1,
+                .max_response_size = 1024,
                 .dns_resolver = try initDnsResolver(allocator, &io, .{}),
                 .deferred_jobs = std.ArrayList(Job).empty,
             };

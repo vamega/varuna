@@ -67,6 +67,8 @@ pub const Torrent = struct {
     tracker: []const u8 = "",
     save_path: []const u8 = "",
     state: State = .unknown,
+    /// Empty when the daemon gives no reason. Read it through `failure`.
+    error_msg: []const u8 = "",
     size: i64 = 0,
     progress: f64 = 0,
     dlspeed: i64 = 0,
@@ -85,7 +87,7 @@ pub const Torrent = struct {
     marked: bool = false,
     seen: bool = false,
 
-    const strings = .{ "name", "category", "tags", "tracker", "save_path" };
+    const strings = .{ "name", "category", "tags", "tracker", "save_path", "error_msg" };
 
     fn deinit(self: *Torrent, gpa: Allocator) void {
         inline for (strings) |f| gpa.free(@field(self, f));
@@ -106,6 +108,11 @@ pub const Torrent = struct {
         }) |f| if (@field(patch, f)) |new| {
             @field(self, f) = new;
         };
+    }
+
+    /// Why the torrent is in the error state, or an empty string.
+    pub fn failure(self: *const Torrent) []const u8 {
+        return if (self.state == .failed) self.error_msg else "";
     }
 
     /// The host name in the tracker URL.
@@ -268,6 +275,18 @@ test "a full update drops unknown torrents and keeps marks" {
     try testing.expectEqual(null, s.get(h1.*));
     try testing.expect(s.get(h2.*).?.marked);
     try testing.expectEqualStrings("c", s.get(h3.*).?.name);
+}
+
+test "the reason of a failure arrives and goes away" {
+    var s: Store = .init(testing.allocator);
+    defer s.deinit();
+    try applyJson(&s, "{\"rid\":1,\"full_update\":true,\"torrents\":{\"" ++ h1 ++ "\":{\"state\":\"error\"}}}");
+    const t = s.get(h1.*).?;
+    try testing.expectEqualStrings("", t.failure());
+    try applyJson(&s, "{\"rid\":2,\"torrents\":{\"" ++ h1 ++ "\":{\"error_msg\":\"disk full\"}}}");
+    try testing.expectEqualStrings("disk full", t.failure());
+    try applyJson(&s, "{\"rid\":3,\"torrents\":{\"" ++ h1 ++ "\":{\"error_msg\":\"\"}}}");
+    try testing.expectEqualStrings("", t.failure());
 }
 
 test "tracker host" {

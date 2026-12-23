@@ -26,7 +26,8 @@ const usage =
     \\  --out FILE         default: standard output, or zig-out/tui/screen.png
     \\  --colour MODE      rgb (the default), 256, none
     \\  --daemon KIND      the imitation of the daemon in memory: demo (the default),
-    \\                     empty, many, offline, silent, login (the password is secret)
+    \\                     empty, many, offline, silent, login (the password is secret),
+    \\                     error (keys: / "blender" enter)
     \\  --real [ADDRESS]   run the real varuna-tui in a pseudo-terminal instead.
     \\                     Set VARUNA_PASSWORD to sign in.
     \\
@@ -195,6 +196,7 @@ fn parse(arena: std.mem.Allocator, init: std.process.Init) !Options {
                 .{ "many", tui.fixture.Daemon{ .extra = 5000 } },
                 .{ "offline", tui.fixture.Daemon{ .mode = .down } },
                 .{ "silent", tui.fixture.Daemon{ .mode = .silent } },
+                .{ "error", tui.fixture.Daemon{ .failure = tui.fixture.disk_gone } },
                 .{ "login", tui.fixture.Daemon{ .password = "secret" } },
             });
             o.daemon = kinds.get(value) orelse return error.Usage;
