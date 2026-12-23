@@ -196,6 +196,7 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.zigBuild("epoll-mmap-types", &.{ "check-all", "-Dio=epoll_mmap" });
     try list.zigBuild("options-types", &.{ "check-all", "-Ddns=custom", "-Dcrypto=stdlib", "-Dtls=none" });
     try list.zigBuild("test-dns-cares", &.{ "test-dns-cares", "-Ddns=c_ares", "-Dcares=system" });
+    try list.zigBuild("boringssl-hashes", &.{ "test", "-Dcrypto=boringssl", "-Dtls=system_boringssl", "-Dtest-filter=SHA" });
     try list.step("test-tui-pty");
     try list.step("test-daemon-swarm");
     try list.step("test-selective-download");
