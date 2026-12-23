@@ -59,7 +59,7 @@
 //!
 //! ## Pattern reference
 //!
-//! Mirrors `tests/recheck_live_buggify_test.zig`'s shape: 32 canonical
+//! Mirrors `tests/metadata_fetch_live_buggify_test.zig`'s shape: 32 canonical
 //! seeds, per-tick BUGGIFY roll, per-op `FaultConfig` for parallel
 //! injection paths, vacuous-pass guards on the summary statistics.
 //! The per-tick injection is wired through `SimIO.pre_tick_hook`

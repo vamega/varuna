@@ -15,6 +15,7 @@ const steps = [_]Step{
     .{ .name = "run-tui", .part = .client, .description = "Run varuna-tui (pass options after --)" },
     .{ .name = "test-tui", .part = .client, .description = "Run the terminal client's in-memory tests (TUI_ACCEPT=1 accepts new screens)" },
     .{ .name = "test-tui-pty", .part = .harness, .description = "Run varuna-tui in a pseudo-terminal and check it with a terminal emulator" },
+    .{ .name = "measure-tui", .part = .harness, .description = "Measure time and memory of varuna-tui with a long list (-- [torrents] [deltas])" },
     .{ .name = "tui-screen", .part = .harness, .description = "Print or save the client's screen after a list of keys (see AGENTS.md)" },
 };
 
@@ -135,6 +136,23 @@ pub fn add(b: *std.Build, options: Options) void {
     pty_step.dependOn(&b.addRunArtifact(pty_tests).step);
     pty_step.dependOn(&run_real.step);
 
+    const load = b.addExecutable(.{ .name = "tui-load", .root_module = harness.module(b, options, "src/tui/harness/load.zig", options.varuna_import) });
+    for (harness_imports) |i| load.root_module.addImport(i.name, i.module);
+    const measure = b.addRunArtifact(load);
+    measure.has_side_effects = true;
+    measure.stdio = .inherit;
+    measure.addArtifactArg(client);
+    measure.addPassthruArgs();
+    b.step("measure-tui", steps[4].description).dependOn(&measure.step);
+    // The same program as a test: a list that is larger than the default limit
+    // for a reply, and a few deltas.
+    const long_list = b.addRunArtifact(load);
+    long_list.has_side_effects = true;
+    long_list.stdio = .inherit;
+    long_list.addArtifactArg(client);
+    long_list.addArgs(&.{ "10000", "2" });
+    pty_step.dependOn(&long_list.step);
+
     const screen = b.addExecutable(.{ .name = "tui-screen", .root_module = harness.module(b, options, "src/tui/harness/screen.zig", &harness_imports) });
     b.step("install-tui-screen", "Build varuna-tui and tui-screen into zig-out/bin").dependOn(&b.addInstallArtifact(screen, .{}).step);
     const run_screen = b.addRunArtifact(screen);
@@ -143,5 +161,5 @@ pub fn add(b: *std.Build, options: Options) void {
     run_screen.addArg("--program");
     run_screen.addArtifactArg(client);
     run_screen.addPassthruArgs();
-    b.step("tui-screen", steps[4].description).dependOn(&run_screen.step);
+    b.step("tui-screen", steps[5].description).dependOn(&run_screen.step);
 }

@@ -114,6 +114,7 @@ Core commands:
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build bench`
+- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`
 - `zig build test-swarm`
 - `zig build perf-swarm-backends`
 - `zig build perf-real-torrents -- ...`
@@ -135,10 +136,11 @@ An agent can look at `varuna-tui` without a terminal:
 - `zig build tui-screen -- --keys 'j j d' --size 80x24` prints the screen after these keys. The daemon is an imitation in memory with fixed torrents.
 - `--format snapshot` also shows colours and attributes, one letter per cell. `--format png --out FILE` draws a picture; run it in `nix develop .#tui`, then open the file and look at it.
 - `--keys` takes keys (`j`, `enter`, `ctrl-r`), `"typed text"`, `paste:"text"`, `resize:80x24`, `wait:"text"`, `gone:"text"` and `shot:NAME`. `zig build tui-screen -- --help` lists everything.
-- `--daemon empty|many|offline|silent|login` shows other situations.
+- `--daemon empty|many|offline|silent|login|error` shows other situations.
 - `--real 127.0.0.1:8080` starts the real program in a pseudo-terminal and reads its output with Ghostty's emulator. Set `VARUNA_PASSWORD` to sign in, and begin the keys with `wait:"online"`.
 - `zig build test-tui` checks the logic and compares whole screens with `tests/tui/snapshots/`. A failure shows the changed rows, columns and styles. After an intended change: `TUI_ACCEPT=1 zig build test-tui`, then read the diff of the snapshots before you commit.
 - `zig build test-tui-pty` runs the real program against two daemons and a tracker on the loopback interface.
+- `zig build measure-tui -Doptimize=safe -- 10000` reports the time and memory that the real program needs for a long list. `test-tui-pty` runs it with two deltas of each kind.
 - `zig build build-tui` installs `zig-out/bin/varuna-tui`; `zig build run-tui -- 127.0.0.1:8080` runs it.
 
 These steps start a second build with `-Dtui=client` or `-Dtui=harness`, so other builds never fetch or compile the terminal packages. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
@@ -203,7 +205,7 @@ Use `zig fmt`. Prefer small modules, explicit ownership, and low-allocation desi
 For the simulation-first testing model and the IO abstraction that backs it, see [STYLE.md](STYLE.md), [docs/simulation-roadmap.md](docs/simulation-roadmap.md), and [docs/io-abstraction-plan.md](docs/io-abstraction-plan.md).
 
 ## Testing
-Write unit tests inline with `test` blocks. Put broader scenarios under `tests/`. Prioritize protocol correctness, piece verification, persistence safety, and performance regressions. Name tests after behavior, for example `test "rejects invalid bencode length"`.
+Write unit tests inline with `test` blocks. Put broader scenarios under `tests/`. Prioritize protocol correctness, piece verification, persistence safety, and performance regressions. Name tests after behavior, for example `test "rejects invalid bencode length"`. A regression test must fail when its fix is reverted: check that, and add the bug to `tests/mutants.zon`.
 
 Keep the suite cheap to build and run:
 - List each new `tests/*_test.zig` file in `tests/all.zig`; a test fails if one is missing. Do not add another program to `test_step`: every test program compiles varuna again.

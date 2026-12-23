@@ -11,7 +11,7 @@ size 60x14
 │   m M             mark, mark all shown                   │
 │   esc             drop the marks, then the filter        │
 │ Torrent, or all marked ones                              │
-│   space           pause or resume                        │
+│   space           pause or resume, or try again after a… │
 ╰──────────────────────────────────────────────────────────╯
 
 --- styles
@@ -26,7 +26,7 @@ f...ggg.............cccccccccccccccccccccccc...............f
 f...ggg.............cccccccccccccccccccc...................f
 f...ggg.............ccccccccccccccccccccccccccccccc........f
 f.aaaaaaaaaaaaaaaaaaaaaaaaaaa..............................f
-f...ggggg...........ccccccccccccccc........................f
+f...ggggg...........cccccccccccccccccccccccccccccccccccccc.f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
 --- legend

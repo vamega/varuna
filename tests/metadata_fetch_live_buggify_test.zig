@@ -1,6 +1,6 @@
 //! Live-pipeline BUGGIFY harness for `AsyncMetadataFetchOf(SimIO)`.
 //!
-//! Same 32-seed shape as `tests/recheck_live_buggify_test.zig` and the
+//! Same 32-seed shape as the
 //! smart-ban EventLoop BUGGIFY test, but driving the BEP 9 metadata
 //! fetch state machine instead. Per-tick `SimIO.injectRandomFault`
 //! plus per-op `FaultConfig` (recv 0.005, send 0.005) over 32
@@ -57,8 +57,7 @@ const posix = @import("posix_compat");
 
 const EL_SimIO = event_loop_mod.EventLoopOf(SimIO);
 
-/// Same canonical seed list as `tests/recheck_live_buggify_test.zig`
-/// and `tests/sim_smart_ban_eventloop_test.zig`. Failing seeds reproduce
+/// Same canonical seed list as `tests/sim_smart_ban_eventloop_test.zig`. Failing seeds reproduce
 /// with the same hex prefix in any harness's diagnostics.
 const seeds = [_]u64{
     0x0000_0001, 0xDEAD_BEEF, 0xFEED_FACE, 0xCAFE_BABE,
