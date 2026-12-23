@@ -538,8 +538,14 @@ pub fn submitExtensionHandshake(self: anytype, slot: u16) !void {
     defer self.allocator.free(ext_payload);
 
     // Build the full framed message: 4-byte len | msg_id=20 | sub_id=0 | payload
-    var frame_owned: ?[]u8 = try ext.serializeExtensionMessage(self.allocator, ext.handshake_sub_id, ext_payload);
-    const frame = frame_owned.?;
+    try submitFrames(self, slot, try ext.serializeExtensionMessage(self.allocator, ext.handshake_sub_id, ext_payload));
+}
+
+/// Send whole messages. Takes `frames`, also on an error.
+pub fn submitFrames(self: anytype, slot: u16, frames: []u8) !void {
+    const peer = &self.peers[slot];
+    var frame_owned: ?[]u8 = frames;
+    const frame = frames;
 
     // uTP peers: route through the uTP byte stream.
     if (peer.transport == .utp) {
