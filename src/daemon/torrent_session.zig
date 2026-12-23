@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const session_mod = @import("../torrent/session.zig");
+const fs = @import("fs_compat");
 const storage = @import("../storage/root.zig");
 const tracker = @import("../tracker/root.zig");
 const event_loop_mod = @import("../io/event_loop.zig");
@@ -1798,6 +1799,23 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             var started: Started = .{
                 .session = try .load(self.allocator, self.torrent_bytes, self.save_path),
             };
+        /// Versions before 2026-12-23 left out the folder of a torrent whose
+        /// `files` list has one entry. If its file is still there and not where it
+        /// belongs, say so, and forget its pieces: they are not in the new file.
+        fn checkFileWithoutFolder(self: *const Self, session: *const session_mod.Session) !void {
+            const old_path = try storage.manifest.pathWithoutFolder(self.allocator, session.manifest, session.metainfo) orelse return;
+            defer self.allocator.free(old_path);
+            const file = session.manifest.files[0];
+            if (fs.cwd().access(file.full_path, .{})) |_| return else |_| {}
+            const old = fs.cwd().statFile(old_path) catch return;
+            if (old.kind != .file or old.size != file.length) return;
+            std.log.warn("torrent {s}: its file belongs at {s} but is at {s}, where an older version put it. " ++
+                "It is not used there. Stop the torrent, move the file, and recheck.", .{ self.info_hash_hex, file.full_path, old_path });
+            var db = try ResumeDb.open(self.resume_db_path orelse return);
+            defer db.close();
+            try db.replaceCompletePieces(self.info_hash, &.{});
+        }
+
             errdefer started.deinit(self.allocator);
             const session = &started.session;
 
@@ -1808,6 +1826,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // backend.initOneshotFor — that picks the right `init` shape for
             // whichever -Dio= backend the build selected. Cost: one
             // ring/epoll/kqueue setup + teardown per torrent (~tens of µs);
+            try self.checkFileWithoutFolder(session);
+
             // benefit: every disk I/O in the daemon is uniformly
             // contract-routed and BUGGIFY-injectable from sim tests.
             var init_io = try backend.initOneshotFor(IO, self.allocator);
