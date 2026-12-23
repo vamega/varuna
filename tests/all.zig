@@ -27,6 +27,8 @@ test {
     _ = @import("peer_rules_test.zig");
     _ = @import("piece_hash_lifecycle_test.zig");
     _ = @import("mse_vectors_test.zig");
+    _ = @import("piece_tracker_property_test.zig");
+    _ = @import("property.zig");
     _ = @import("private_torrent_dht_test.zig");
     _ = @import("private_tracker_test.zig");
     _ = @import("recheck_buggify_test.zig");
@@ -64,7 +66,6 @@ test {
         _ = @import("kqueue_posix_io_test.zig");
     _ = @import("clock_random_determinism_test.zig");
     _ = @import("csprng_determinism_test.zig");
-    _ = @import("piece_tracker_cache_buggify_test.zig");
     _ = @import("recheck_live_buggify_test.zig");
     _ = @import("resume_durability_buggify_test.zig");
     _ = @import("sim_minimal_swarm_test.zig");

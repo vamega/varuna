@@ -251,6 +251,48 @@ fn benchBitfieldOps(stdout: *std.Io.Writer) !void {
     try printResult(stdout, "bitfield_scan_10k", iterations, timer.read(), total_ops, checksum);
 }
 
+/// Downloads a whole torrent from 50 peers and reports the time per claimed piece.
+/// `share` is the part of the pieces, in percent, that each peer starts with.
+fn benchPiecePicker(stdout: *std.Io.Writer, name: []const u8, share: u8) !void {
+    const Bitfield = varuna.bitfield.Bitfield;
+    const allocator = std.heap.page_allocator;
+    const piece_count: u32 = 20_000;
+
+    var prng = std.Random.DefaultPrng.init(1);
+    const random = prng.random();
+    var none = try Bitfield.init(allocator, piece_count);
+    defer none.deinit(allocator);
+    var tracker = try varuna.torrent.piece_tracker.PieceTracker.init(allocator, piece_count, 1, piece_count, &none, 0);
+    defer tracker.deinit(allocator);
+
+    var peers: [50]Bitfield = undefined;
+    for (&peers) |*peer| {
+        peer.* = try Bitfield.init(allocator, piece_count);
+        for (0..piece_count) |i| {
+            if (random.uintLessThan(u8, 100) < share) try peer.set(@intCast(i));
+        }
+        tracker.addBitfieldAvailability(peer);
+    }
+    defer for (&peers) |*peer| peer.deinit(allocator);
+
+    var claimed: usize = 0;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..piece_count * 2) |_| {
+        const peer = &peers[random.uintLessThan(usize, peers.len)];
+        // Leechers gain pieces while we download.
+        const news = random.uintLessThan(u32, piece_count);
+        if (!peer.has(news)) {
+            try peer.set(news);
+            tracker.addAvailability(news);
+        }
+        const piece = tracker.claimPiece(peer) orelse continue;
+        if (tracker.completePiece(piece, 1)) claimed += 1;
+        checksum +%= piece * claimed;
+    }
+    try printResult(stdout, name, claimed, timer.read(), null, checksum);
+}
+
 pub fn main() !void {
     var writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
@@ -260,4 +302,6 @@ pub fn main() !void {
     try benchSha1(stdout);
     try benchMetainfoParse(stdout);
     try benchBitfieldOps(stdout);
+    try benchPiecePicker(stdout, "piece_picker_20k_seeds", 100);
+    try benchPiecePicker(stdout, "piece_picker_20k_leechers", 50);
 }

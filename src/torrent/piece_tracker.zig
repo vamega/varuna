@@ -37,8 +37,8 @@ pub const PieceTracker = struct {
     /// Lowest piece index known to be unclaimed (not complete and not in-progress).
     /// Scans in claimPiece start here instead of 0, skipping the fully-claimed prefix.
     scan_hint: u32 = 0,
-    /// Tracked minimum availability among unclaimed pieces. Pieces with availability
-    /// above this value cannot be the rarest, allowing early-exit when we find a match.
+    /// No unclaimed piece is rarer than this. It may be too low, never too high, so
+    /// claimPiece may stop at the first piece it finds with this availability.
     min_availability: u16 = 0,
     /// When true, claimPiece uses sequential (lowest-index) selection instead of
     /// rarest-first. This allows streaming playback while downloading.
@@ -239,6 +239,7 @@ pub const PieceTracker = struct {
         while (index < self.piece_count) : (index += 1) {
             if (bitfield_data.has(index) and self.availability[index] > 0) {
                 self.availability[index] -= 1;
+                self.min_availability = @min(self.min_availability, self.availability[index]);
             }
         }
     }
@@ -278,6 +279,7 @@ pub const PieceTracker = struct {
         var best_availability: u16 = std.math.maxInt(u16);
         var has_unassigned = false;
         var new_hint: u32 = self.piece_count;
+        var rarest: u16 = std.math.maxInt(u16);
 
         var index: u32 = self.scan_hint;
         while (index < self.piece_count) : (index += 1) {
@@ -286,16 +288,20 @@ pub const PieceTracker = struct {
                 if (index < new_hint) new_hint = index;
                 has_unassigned = true;
 
-                if (peer_has) |bf| {
-                    if (!bf.has(index)) continue;
-                }
                 const avail = self.availability[index];
+                rarest = @min(rarest, avail);
                 if (avail < best_availability) {
+                    if (peer_has) |bf| {
+                        if (!bf.has(index)) continue;
+                    }
                     best_availability = avail;
                     best_index = index;
                     if (avail <= self.min_availability) break;
                 }
             }
+        } else {
+            // Every unclaimed piece was looked at, so this is exact.
+            self.min_availability = rarest;
         }
 
         if (best_index) |idx| {
@@ -307,7 +313,6 @@ pub const PieceTracker = struct {
             } else {
                 self.scan_hint = new_hint;
             }
-            self.min_availability = best_availability;
             return idx;
         }
 
@@ -424,12 +429,8 @@ pub const PieceTracker = struct {
         if (piece_index < self.scan_hint) {
             self.scan_hint = piece_index;
         }
-        // The released piece may have lower availability than current min.
         if (piece_index < self.piece_count) {
-            const avail = self.availability[piece_index];
-            if (avail < self.min_availability) {
-                self.min_availability = avail;
-            }
+            self.min_availability = @min(self.min_availability, self.availability[piece_index]);
         }
     }
 
