@@ -145,7 +145,7 @@ pub const QueueManager = struct {
         for (self.queue.items) |hash| {
             const session = sessions.get(&hash) orelse continue;
             const given = slots.give(session) orelse continue;
-            if (session == target) has_slot = given else if (session.state != .queued) room.take(session);
+            if (session == target) has_slot = given else if (session.state != .queued or session.resume_after_move) room.take(session);
         }
         return has_slot and (target.force_start or room.has(target));
     }
@@ -173,9 +173,10 @@ pub const QueueManager = struct {
         for (self.queue.items) |hash| {
             const session = sessions.get(&hash) orelse continue;
             const has_slot = slots.give(session) orelse continue;
-            if (session.state == .queued) continue;
-            // A check cannot be stopped, so its end must be waited for.
-            if (has_slot or session.state == .checking or result.queue_count == result.to_queue.len) {
+            if (session.state == .queued and !session.resume_after_move) continue;
+            // A check and a move cannot be stopped, so their end must be waited for.
+            const busy = session.state == .checking or session.resume_after_move;
+            if (has_slot or busy or result.queue_count == result.to_queue.len) {
                 room.take(session);
                 continue;
             }
@@ -187,7 +188,7 @@ pub const QueueManager = struct {
         for (self.queue.items) |hash| {
             const session = sessions.get(&hash) orelse continue;
             const has_slot = slots.give(session) orelse continue;
-            if (!has_slot or session.state != .queued or !room.has(session)) continue;
+            if (!has_slot or session.state != .queued or session.resume_after_move or !room.has(session)) continue;
             if (result.start_count == result.to_start.len) break;
             room.take(session);
             result.to_start[result.start_count] = hash;
@@ -229,11 +230,13 @@ pub const QueueManager = struct {
         }
 
         /// Whether the next torrent in the queue gets a slot. Null if it does
-        /// not want one: it is forced, stopped or failed.
+        /// not want one: it is forced, stopped or failed. One that starts again
+        /// when its files have moved is not stopped.
         fn give(self: *Slots, session: anytype) ?bool {
             if (session.force_start) return null;
             switch (session.state) {
-                .paused, .stopped, .@"error" => return null,
+                .paused, .stopped => if (!session.resume_after_move) return null,
+                .@"error" => return null,
                 .checking, .metadata_fetching, .downloading, .seeding, .queued => {},
             }
             if (!self.has(session)) return false;
@@ -479,6 +482,7 @@ const FakeSession = struct {
     force_start: bool = false,
     finished: bool = false,
     is_magnet: bool = false,
+    resume_after_move: bool = false,
     changes: u32 = 0,
 
     pub fn isFinished(self: *const FakeSession) bool {
@@ -516,6 +520,17 @@ const FakeQueue = struct {
     fn deinit(self: *FakeQueue) void {
         self.sessions.deinit();
         self.qm.deinit();
+    }
+
+    /// What `SessionManager.startSessionLocked` does when a move ends.
+    fn endMove(self: *FakeQueue, i: usize) void {
+        const session = &self.all[i];
+        if (!session.resume_after_move) return;
+        session.state = .queued;
+        if (self.qm.shouldBeActive(self.hashes[i], &self.sessions)) {
+            session.state = .checking;
+        } else session.changes += 1;
+        session.resume_after_move = false;
     }
 
     /// What `SessionManager.runQueueEnforcementLocked` does.
@@ -563,6 +578,33 @@ test "a torrent that is checked or fetches its metadata holds its slot" {
     }
 }
 
+test "a torrent holds its slot while its files move" {
+    var q: FakeQueue = undefined;
+    try q.init(.{ .max_active_downloads = 1 });
+    defer q.deinit();
+    q.all[0] = .{ .state = .paused, .resume_after_move = true };
+    for (0..2) |_| {
+        const result = q.qm.enforce(&q.sessions);
+        try std.testing.expectEqual(0, result.start_count);
+        try std.testing.expectEqual(0, result.queue_count);
+        // It was queued when the move began, and may start when it ends.
+        q.all[0].state = .queued;
+    }
+    q.endMove(0);
+    try std.testing.expectEqual(.checking, q.all[0].state);
+
+    // Another torrent goes first now, but cannot start before the move ends.
+    q.all[0] = .{ .state = .paused, .resume_after_move = true };
+    q.qm.moveToTop(q.hashes[1]);
+    q.enforce();
+    try std.testing.expectEqual(.paused, q.all[0].state);
+    try std.testing.expectEqual(.queued, q.all[1].state);
+    q.endMove(0);
+    q.enforce();
+    try std.testing.expectEqual(.queued, q.all[0].state);
+    try std.testing.expectEqual(.checking, q.all[1].state);
+}
+
 test "stopped, failed and forced torrents hold no slot" {
     for ([_]FakeSession{
         .{ .state = .paused },
@@ -600,7 +642,10 @@ test "the queue changes a torrent once per user action or finished download" {
         for (0..12) |_| {
             for (0..12) |_| {
                 q.enforce();
-                for (&q.all) |*s| s.advance(random);
+                for (&q.all, 0..) |*s, i| {
+                    s.advance(random);
+                    if (random.uintLessThan(u8, 4) == 0) q.endMove(i);
+                }
                 if (config.max_active_downloads >= 0) try std.testing.expect(q.running(false) <= config.max_active_downloads);
                 if (config.max_active_uploads >= 0) try std.testing.expect(q.running(true) <= config.max_active_uploads);
             }
@@ -610,14 +655,19 @@ test "the queue changes a torrent once per user action or finished download" {
             }
             const i = random.uintLessThan(usize, q.all.len);
             const s = &q.all[i];
-            switch (random.uintLessThan(u8, 5)) {
+            switch (random.uintLessThan(u8, 6)) {
                 0 => q.qm.moveToTop(q.hashes[i]),
                 1 => q.qm.decreasePriority(q.hashes[i]),
                 2 => if (s.state != .checking) {
                     s.state = .paused;
+                    s.resume_after_move = false;
                 },
-                3 => if (s.state == .paused) {
+                3 => if (s.state == .paused and !s.resume_after_move) {
                     s.state = .queued;
+                },
+                4 => if (s.state == .downloading or s.state == .seeding) {
+                    s.state = .paused;
+                    s.resume_after_move = true;
                 },
                 else => if (s.state == .downloading) {
                     s.finished = true;
