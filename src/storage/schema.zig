@@ -6,9 +6,10 @@
 //! not live with needs a new version and a step in `upgrade`.
 
 const std = @import("std");
+const piece_sets = @import("piece_sets.zig");
 const sqlite = @import("sqlite3.zig");
 
-pub const version = 1;
+pub const version = 2;
 
 /// Several connections write to this file. Without a timeout, a write that
 /// meets another one fails at once, and the caller loses it.
@@ -31,6 +32,9 @@ pub fn open(path: [*:0]const u8) !*sqlite.Db {
     // The journal mode stays in the file. It cannot change in a transaction.
     sqlite.exec(db, "PRAGMA journal_mode=wal") catch return error.SqlitePragmaFailed;
     try upgrade(db);
+    // Give back the space of what the upgrade dropped. Without it, as on a full
+    // disk, SQLite uses that space for new rows.
+    sqlite.exec(db, "VACUUM") catch {};
     return db;
 }
 
@@ -54,8 +58,12 @@ fn upgrade(db: *sqlite.Db) !void {
         for (tables) |sql| sqlite.exec(db, sql) catch return error.SqliteSchemaFailed;
         try addWastedColumn(db);
     }
-    comptime std.debug.assert(version == 1);
-    sqlite.exec(db, "PRAGMA user_version = 1") catch return error.SqliteSchemaFailed;
+    if (found < 2) {
+        sqlite.exec(db, piece_sets.table) catch return error.SqliteSchemaFailed;
+        piece_sets.takeOver(db) catch return error.SqliteSchemaFailed;
+    }
+    comptime std.debug.assert(version == 2);
+    sqlite.exec(db, "PRAGMA user_version = 2") catch return error.SqliteSchemaFailed;
     sqlite.exec(db, "COMMIT") catch return error.SqliteSchemaFailed;
 }
 
@@ -67,6 +75,7 @@ fn addWastedColumn(db: *sqlite.Db) !void {
     };
 }
 
+/// The tables of version 1.
 const tables = [_][*:0]const u8{
     \\CREATE TABLE IF NOT EXISTS pieces (
     \\  info_hash BLOB NOT NULL,

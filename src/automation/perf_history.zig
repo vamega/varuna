@@ -545,7 +545,7 @@ fn procFile(shell: *Shell, node: *const Node, name: []const u8) ![]const u8 {
 }
 
 /// User and system time of all threads.
-fn cpuSeconds(shell: *Shell, node: *const Node) !f64 {
+pub fn cpuSeconds(shell: *Shell, node: *const Node) !f64 {
     const text = try procFile(shell, node, "stat");
     // The name of the program may hold spaces, so count from its end.
     var words = std.mem.tokenizeScalar(u8, text[(std.mem.lastIndexOfScalar(u8, text, ')') orelse return error.BadProcStat) + 1 ..], ' ');
@@ -556,7 +556,7 @@ fn cpuSeconds(shell: *Shell, node: *const Node) !f64 {
     return @as(f64, @floatFromInt(user + system)) / 100;
 }
 
-fn statusMib(shell: *Shell, node: *const Node, key: []const u8) !f64 {
+pub fn statusMib(shell: *Shell, node: *const Node, key: []const u8) !f64 {
     const text = try procFile(shell, node, "status");
     const begin = (std.mem.indexOf(u8, text, key) orelse return error.BadProcStatus) + key.len;
     var words = std.mem.tokenizeAny(u8, text[begin..], " \t");

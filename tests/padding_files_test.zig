@@ -180,7 +180,7 @@ fn downloadFromWebSeed(run_length: u32) !void {
     const seeds = try testing.allocator.create(WebSeedManager); // owned by the event loop
     const meta = &world.session.metainfo;
     seeds.* = try .init(testing.allocator, &.{url}, meta.name, meta.isMultiFile(), meta.files, piece_length, world.data.len);
-    world.el.getTorrentContext(id).?.web_seed_manager = seeds;
+    try world.el.setWebSeeds(id, seeds);
 
     for (0..5000) |_| {
         if (world.pieces.completedCount() == piece_count) break;

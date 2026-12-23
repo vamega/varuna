@@ -211,6 +211,9 @@ const Manager = struct {
         ul_limit: u64 = 0,
         dht_nodes: usize = 0,
         total_peer_connections: u16 = 0,
+
+        /// The load is about the lists, so the sums stay 0.
+        pub fn addTorrent(_: *TransferInfo, _: Stats) void {}
     };
 
     fn init(gpa: std.mem.Allocator, count: usize) !Manager {
@@ -250,11 +253,24 @@ const Manager = struct {
         for (0..changed) |i| self.stats[i * (self.stats.len / changed)].upload_speed = self.round * 1000 + i;
     }
 
-    pub fn getAllStats(self: *Manager, gpa: std.mem.Allocator) ![]Stats {
-        return gpa.dupe(Stats, self.stats);
+    pub fn listTorrents(self: *Manager, gpa: std.mem.Allocator) ![][40]u8 {
+        const hashes = try gpa.alloc([40]u8, self.stats.len);
+        for (hashes, self.stats) |*hash, stat| hash.* = stat.info_hash_hex;
+        return hashes;
     }
 
-    pub fn getTransferInfo(self: *Manager, _: std.mem.Allocator) !TransferInfo {
-        return .{ .dht_nodes = self.nodes };
+    /// `init` makes the hash from the index.
+    pub fn getStats(self: *Manager, hash: []const u8) !Stats {
+        return self.stats[(try std.fmt.parseInt(usize, hash[24..], 16)) - 1];
+    }
+
+    pub fn hasTorrent(_: *Manager, _: []const u8) bool {
+        return true;
+    }
+
+    pub fn withLoopInfo(self: *Manager, sum: TransferInfo) TransferInfo {
+        var info = sum;
+        info.dht_nodes = self.nodes;
+        return info;
     }
 };

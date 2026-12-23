@@ -101,7 +101,7 @@ const left_out = [_]LeftOut{
     .{ .reason = "looks for new bugs as long as it may; `sim-daemon` runs fixed seeds", .steps = &.{ "sim-daemon-long", "sim-daemon-build" }, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "uses public swarms, so its result depends on others", .steps = &.{ "perf-real-torrents", "perf-real-torrent-parity", "test-e2e-downloads" } },
     .{ .reason = "needs Docker; the qBittorrent cells cover more", .steps = &.{"test-docker-conformance"} },
-    .{ .reason = "a measurement, which other checks would disturb", .steps = &.{ "bench", "perf-workload", "perf-swarm-backends", "perf-stat", "perf-record", "trace-syscalls", "measure-tui", "perf-history" } },
+    .{ .reason = "a measurement, which other checks would disturb", .steps = &.{ "bench", "perf-workload", "perf-swarm-backends", "perf-stat", "perf-record", "trace-syscalls", "measure-tui", "perf-history", "perf-large-install" } },
     .{ .reason = "judges the tests, not a change: one full test run for each seeded bug", .steps = &.{"test-mutants"} },
     .{ .reason = "a tool, not a check", .steps = &.{ "uninstall", "run", "run-tui", "tui-screen", "tracker", "setup-worktree", "validate-strace", "verify" } },
 };

@@ -1537,7 +1537,7 @@ pub fn build(b: *std.Build) void {
         // Short seeds in which every kind of event happens (`--pick` names them),
         // each run twice: the same seed must give the same run.
         const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
-        sim_short_cmd.addArgs(&.{ "--seeds", "335,176,101,299,204,317,155,243,235", "--jobs", "4", "--twice", "--require" });
+        sim_short_cmd.addArgs(&.{ "--seeds", "335,106,101,320,129,204,242,235,156,138", "--jobs", "4", "--twice", "--require" });
         b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
         test_step.dependOn(&sim_short_cmd.step);
 
@@ -1622,6 +1622,13 @@ pub fn build(b: *std.Build) void {
     perf_history_cmd.step.dependOn(b.getInstallStep());
     perf_history_cmd.addPassthruArgs();
     perf_history_step.dependOn(&perf_history_cmd.step);
+
+    const perf_large_install_step = b.step("perf-large-install", "Add many small torrents to a daemon, and measure how long its event loop pauses");
+    const perf_large_install_cmd = b.addRunArtifact(automation_exe);
+    perf_large_install_cmd.addArg("large-install");
+    perf_large_install_cmd.step.dependOn(b.getInstallStep());
+    perf_large_install_cmd.addPassthruArgs();
+    perf_large_install_step.dependOn(&perf_large_install_cmd.step);
 
     const perf_real_torrents_step = b.step("perf-real-torrents", "Measure real public torrent downloads through the Zig automation harness");
     const perf_real_torrents_cmd = b.addRunArtifact(automation_exe);

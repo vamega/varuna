@@ -363,7 +363,30 @@ test "only the session cookie we issued is accepted" {
     try std.testing.expectEqual(@as(u16, 403), ctx.handle("GET", "/api/v2/app/defaultSavePath", "").status);
 }
 
-test "six thousand torrents fit in the memory of one request" {
+fn addStoppedMagnets(ctx: *TestCtx, count: usize) !void {
+    for (0..count) |i| {
+        var buf: [160]u8 = undefined;
+        const magnet = try std.fmt.bufPrint(&buf, "magnet:?xt=urn:btih:{x:0>40}&dn=a+name+of+usual+length+for+a+torrent-{d}", .{ i + 1, i });
+        _ = try ctx.sm.addMagnet(magnet, "/data/torrents/of/some/category", .{ .stopped = true });
+    }
+}
+
+/// Reads a reply that comes in parts, and checks that no part is long.
+fn readParts(allocator: std.mem.Allocator, response: server_mod.Response) ![]u8 {
+    const stream = response.stream orelse return error.TestExpectedParts;
+    defer stream.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    while (true) {
+        const part = stream.out.written();
+        try std.testing.expect(part.len < 2 * @TypeOf(stream.*).part_bytes);
+        try body.appendSlice(allocator, part);
+        if (stream.done) return body.items;
+        stream.out.clearRetainingCapacity();
+        try stream.next();
+    }
+}
+
+test "a long list of torrents is made in parts" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;
         return err;
@@ -373,18 +396,128 @@ test "six thousand torrents fit in the memory of one request" {
     defer ctx.deinit();
     defer ctx.handler.sync_state.deinit();
     ctx.sm.shared_event_loop = &el;
-    for (0..6_000) |i| {
-        var buf: [160]u8 = undefined;
-        const magnet = try std.fmt.bufPrint(&buf, "magnet:?xt=urn:btih:{x:0>40}&dn=a+name+of+usual+length+for+a+torrent-{d}", .{ i + 1, i });
-        _ = try ctx.sm.addMagnet(magnet, "/data/torrents/of/some/category", .{ .stopped = true });
+    const count = 1_500;
+    try addStoppedMagnets(&ctx, count);
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        const body = try readParts(a, ctx.handle("GET", "/api/v2/torrents/info?sort=hash&reverse=true", ""));
+        const rows = try std.json.parseFromSliceLeaky([]const struct { hash: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(count, rows.len);
+        for (rows, 0..) |row, i| try std.testing.expectEqual(count - i, try std.fmt.parseInt(u160, row.hash, 16));
     }
-    for ([_][]const u8{ "/api/v2/torrents/info", "/api/v2/sync/maindata" }) |path| {
-        var arena = try varuna.rpc.scratch.TieredArena.init(std.testing.allocator, server_mod.request_arena_slab, server_mod.request_arena_capacity);
-        defer arena.deinit();
-        const response = ctx.handler.handle(arena.allocator(), .{ .method = "GET", .path = path, .body = "", .cookie_sid = &ctx.sid });
-        errdefer std.debug.print("{s}: {d} bytes used\n", .{ path, arena.used_bytes });
-        try std.testing.expectEqual(200, response.status);
-        try std.testing.expect(std.mem.find(u8, response.body, "torrent-5999") != null);
+    {
+        const body = try readParts(a, ctx.handle("GET", "/api/v2/sync/maindata", ""));
+        const data = try std.json.parseFromSliceLeaky(struct { rid: u64, torrents: std.json.ArrayHashMap(std.json.Value) }, a, body, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(1, data.rid);
+        try std.testing.expectEqual(count, data.torrents.map.count());
+    }
+    {
+        const body = try readParts(a, ctx.handle("GET", "/api/v2/transfer/info", ""));
+        try std.testing.expect(std.mem.find(u8, body, "\"connection_status\":\"connected\"") != null);
+    }
+}
+
+test "a torrent that goes while a list is made does not spoil the list" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    defer ctx.handler.sync_state.deinit();
+    ctx.sm.shared_event_loop = &el;
+    const count = 600;
+    try addStoppedMagnets(&ctx, count);
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "/api/v2/torrents/info?sort=hash", "/api/v2/sync/maindata" }) |path| {
+        const response = ctx.handle("GET", path, "");
+        // Only the first 512 were looked at so far.
+        const last = try std.fmt.allocPrint(a, "{x:0>40}", .{count});
+        if (ctx.sm.hasTorrent(last)) try ctx.sm.removeTorrent(last);
+        const body = try readParts(a, response);
+        _ = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        try std.testing.expect(std.mem.find(u8, body, last) == null);
+    }
+}
+
+test "many torrents in one request are added a few at a time" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const count = 30;
+    for ([_]struct { links: usize = 0, damaged: ?usize = null, status: u16, added: usize }{
+        .{ .links = 25, .damaged = 20, .status = 415, .added = 25 + 20 },
+        // The links and the first 20 files are there already.
+        .{ .links = 25, .status = 200, .added = 25 + count },
+        .{ .damaged = 0, .status = 415, .added = 25 + count },
+    }) |case| {
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n");
+        for (0..case.links) |i| try body.print(a, "magnet:?xt=urn:btih:{x:0>40}\n", .{i + 1});
+        try body.appendSlice(a, "\r\n");
+        for (0..count) |i| {
+            const torrent = if (i == case.damaged) "junk" else try std.fmt.allocPrint(a, "d4:infod6:lengthi4e4:name2:{d:0>2}12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee", .{i});
+            try body.print(a, "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n{s}\r\n", .{torrent});
+        }
+        try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n--b--\r\n");
+        var response = ctx.handler.handle(a, .{
+            .method = "POST",
+            .path = "/api/v2/torrents/add",
+            .content_type = "multipart/form-data; boundary=b",
+            .body = body.items,
+            .cookie_sid = &ctx.sid,
+        });
+        // The walk must not use the request any more.
+        @memset(body.items, 'x');
+        if (response.stream) |stream| {
+            defer stream.deinit();
+            try std.testing.expectEqualStrings("text/plain", response.content_type);
+            while (!stream.done) {
+                try std.testing.expectEqual(0, stream.out.written().len);
+                const before = ctx.sm.sessions.count();
+                stream.next() catch |err| {
+                    response = stream.failureOf(err);
+                    break;
+                };
+                try std.testing.expect(ctx.sm.sessions.count() - before <= 16);
+            }
+            if (stream.done) try std.testing.expectEqualStrings("Ok.", stream.out.written());
+        } else try std.testing.expectEqual(0, case.damaged.?);
+        try std.testing.expectEqual(case.status, response.status);
+        try std.testing.expectEqual(case.added, ctx.sm.sessions.count());
+    }
+}
+
+test "turning the queue off lets go of what waits in it" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    for ([_]bool{ true, false }) |enabled| {
+        const body = if (enabled) "json={\"queueing_enabled\":true}" else "json={\"queueing_enabled\":false}";
+        try std.testing.expectEqual(200, ctx.handle("POST", "/api/v2/app/setPreferences", body).status);
+        try std.testing.expectEqual(enabled, ctx.sm.queue_manager.config.enabled);
+        try std.testing.expectEqual(!enabled, ctx.sm.starts_waiting);
     }
 }
 
