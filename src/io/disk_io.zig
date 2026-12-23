@@ -10,6 +10,7 @@ const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const io_interface = @import("io_interface.zig");
 const disk_failure = @import("disk_failure.zig");
 const Failure = disk_failure.Failure;
+const file_space = @import("file_space.zig");
 const types = @import("types.zig");
 const TorrentId = types.TorrentId;
 const peer_policy = @import("peer_policy.zig");
@@ -28,6 +29,8 @@ pub fn DiskOpOf(comptime EL: type) type {
         piece_index: u32,
         file_index: u32,
         fd: posix.fd_t,
+        /// See `WriteOp`.
+        may_lack_space: bool = false,
         /// `offset` and `data` advance as the span is transferred.
         offset: u64,
         data: Data,
@@ -49,7 +52,7 @@ pub fn DiskOpOf(comptime EL: type) type {
                     onCompletion,
                 ),
                 .write => |buf| self.el.io.write(
-                    .{ .fd = self.fd, .buf = buf, .offset = self.offset },
+                    .{ .fd = self.fd, .buf = buf, .offset = self.offset, .may_lack_space = self.may_lack_space },
                     &self.completion,
                     self,
                     onCompletion,
@@ -224,6 +227,7 @@ pub fn startPieceWrite(
             .piece_index = piece_index,
             .file_index = span.file_index,
             .fd = tc.shared_fds[span.file_index],
+            .may_lack_space = file_space.mayLackSpace(tc.file_space, span.file_index),
             .offset = span.file_offset,
             .data = .{ .write = buf[span.piece_offset..][0..span.length] },
             .owner_id = write_id,

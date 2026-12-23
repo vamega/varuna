@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub const Operation = enum { open, read, write, sync };
+pub const Operation = enum { open, allocate, read, write, sync };
 
 pub const Class = enum {
     /// Our own queue was full or the op was cancelled. Says nothing about

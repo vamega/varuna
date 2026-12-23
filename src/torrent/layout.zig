@@ -220,6 +220,15 @@ pub const Layout = struct {
         return error.InvalidPieceIndex;
     }
 
+    /// Where the file holds `piece_index`, which must be one of its pieces.
+    pub fn pieceInFile(self: Layout, file: File, piece_index: u32) struct { start: u64, end: u64 } {
+        // The pieces of a v2 file begin with it.
+        const piece = if (self.version == .v2) piece_index - file.first_piece else piece_index;
+        const offset = if (self.version == .v2) 0 else file.torrent_offset;
+        const start = @as(u64, piece) * self.piece_length;
+        return .{ .start = start -| offset, .end = @min(start + self.piece_length - offset, file.length) };
+    }
+
     pub fn renderRelativePath(
         self: Layout,
         allocator: std.mem.Allocator,
@@ -606,6 +615,42 @@ test "v2 mapPiece returns single-file spans" {
     try std.testing.expectEqual(@as(u32, 1), p2[0].file_index);
     try std.testing.expectEqual(@as(u64, 0), p2[0].file_offset);
     try std.testing.expectEqual(@as(u32, 3), p2[0].length);
+}
+
+test "each file knows where it holds a piece" {
+    const files = [_]metainfo.Metainfo.File{
+        .{ .length = 3, .path = &.{"a"} },
+        .{ .length = 9, .path = &.{"b"} },
+        .{ .length = 1, .path = &.{"c"} },
+        .{ .length = 2, .path = &.{"d"} },
+    };
+    var v2_files: [files.len]metainfo.V2File = undefined;
+    for (&v2_files, files) |*v2, file| v2.* = .{ .path = file.path, .length = file.length, .pieces_root = @splat(0) };
+    for ([_]metainfo.TorrentVersion{ .v1, .v2 }) |version| {
+        const built = try build(std.testing.allocator, &.{
+            .info_hash = @splat(0),
+            .announce = null,
+            .created_by = null,
+            .comment = null,
+            .name = "root",
+            .piece_length = 4,
+            .pieces = if (version == .v1) &@as([80]u8, @splat('a')) else "",
+            .files = @constCast(&files),
+            .version = version,
+            .file_tree_v2 = if (version == .v2) &v2_files else null,
+        });
+        defer freeLayout(std.testing.allocator, built);
+        for (0..built.piece_count) |piece| {
+            var buffer: [files.len]Layout.Span = undefined;
+            const spans = try built.mapPiece(@intCast(piece), &buffer);
+            try std.testing.expect(spans.len > 0);
+            for (spans) |span| {
+                const part = built.pieceInFile(built.files[span.file_index], @intCast(piece));
+                try std.testing.expectEqual(span.file_offset, part.start);
+                try std.testing.expectEqual(span.file_offset + span.length, part.end);
+            }
+        }
+    }
 }
 
 test "v2 pieceSpanCount is always 1" {
