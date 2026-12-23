@@ -70,6 +70,7 @@ pub const msync = std.posix.msync;
 pub const madvise = std.posix.madvise;
 pub const fdatasync = std.posix.fdatasync;
 pub const setsockopt = std.posix.setsockopt;
+pub const raise = std.posix.raise;
 pub const sigaction = std.posix.sigaction;
 pub const sigemptyset = std.posix.sigemptyset;
 pub const uname = std.posix.uname;
@@ -259,8 +260,23 @@ pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) anyerror!usize {
     return @intCast(try check(sys.fcntl(fd, cmd, arg)));
 }
 
+/// Takes Linux `EFD` flags. A descriptor from this function is only for wakeups:
+/// write 8 bytes to make it readable, read 8 bytes to take a wakeup.
 pub fn eventfd(count: u32, flags: u32) anyerror!fd_t {
-    return @intCast(try check(linux.eventfd(count, flags)));
+    if (is_linux) return @intCast(try check(linux.eventfd(count, flags)));
+
+    // Elsewhere, a UDP socket connected to itself is the closest single
+    // descriptor. Unlike an eventfd, it needs one read per write.
+    std.debug.assert(count == 0);
+    std.debug.assert(flags == linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+    const fd = try socket(AF.INET, SOCK.DGRAM | SOCK.NONBLOCK | SOCK.CLOEXEC, 0);
+    errdefer close(fd);
+    var addr: sockaddr.in = .{ .port = 0, .addr = mem.nativeToBig(u32, 0x7f00_0001) };
+    var len: socklen_t = @sizeOf(sockaddr.in);
+    try bind(fd, @ptrCast(&addr), len);
+    try getsockname(fd, @ptrCast(&addr), &len);
+    try connect(fd, @ptrCast(&addr), len);
+    return fd;
 }
 
 pub fn epoll_create1(flags: u32) anyerror!fd_t {

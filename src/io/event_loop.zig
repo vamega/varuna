@@ -545,6 +545,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const signal = @import("signal.zig");
+            signal.consume(self.signal_fd);
             if (self.draining) {
                 log.info("second shutdown signal received, forcing immediate exit", .{});
                 self.running = false;
@@ -693,6 +694,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.udp_fd = -1;
             }
             if (self.signal_fd >= 0) {
+                @import("signal.zig").releaseSignalFd();
                 self.io.closeSocket(self.signal_fd);
                 self.signal_fd = -1;
             }

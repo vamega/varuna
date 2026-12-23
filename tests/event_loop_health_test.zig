@@ -6,9 +6,9 @@ const thread = @import("thread_compat");
 const EventLoop = varuna.io.event_loop.EventLoop;
 const posix = @import("posix_compat");
 
-/// Count open file descriptors via /proc/self/fd.
+/// Count open file descriptors via /dev/fd.
 fn countOpenFds() usize {
-    var dir = fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    var dir = fs.openDirAbsolute("/dev/fd", .{ .iterate = true }) catch return 0;
     defer dir.close();
     var count: usize = 0;
     var it = dir.iterate();
@@ -37,7 +37,7 @@ test "event loop init and deinit does not leak fds" {
     el.deinit();
 
     const fds_after = countOpenFds();
-    // Allow +/- 1 for the /proc/self/fd iteration itself
+    // Allow +/- 1 for the /dev/fd iteration itself
     try std.testing.expect(fds_after <= fds_before + 1);
 }
 
@@ -134,6 +134,37 @@ test "EventLoop's IO ticks once with a self-fired timeout under the selected bac
     const fds_after = countOpenFds();
     // Allow +/- 4 for /proc iteration and any small DNS-pool drift.
     try std.testing.expect(fds_after <= fds_before + 4);
+}
+
+test "the first shutdown signal starts a drain, the second one stops the loop" {
+    const signal = varuna.io.signal;
+    var el = EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    el.shutdown_timeout = 60;
+
+    try el.installSignalFd();
+    defer signal.uninstallForTest();
+
+    try posix.raise(posix.SIG.TERM);
+    try tickFor(&el, 50);
+    try std.testing.expect(el.draining);
+    try std.testing.expect(el.running);
+    try std.testing.expect(!signal.isShutdownRequested());
+
+    try posix.raise(posix.SIG.TERM);
+    try tickFor(&el, 50);
+    try std.testing.expect(!el.running);
+    try std.testing.expect(signal.isShutdownRequested());
+}
+
+fn tickFor(el: *EventLoop, ms: u32) !void {
+    for (0..ms) |_| {
+        try el.io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
 }
 
 test "EL.deinit drains hasher.completed_results without leaking valid bufs" {
