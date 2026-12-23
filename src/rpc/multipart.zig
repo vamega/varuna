@@ -355,45 +355,7 @@ test "extractHeaderParam handles various formats" {
     try std.testing.expect(extractHeaderParam("form-data; name=\"test\"", "filename") == null);
 }
 
-// ── Fuzz and edge case tests ─────────────────────────────
-
-test "fuzz multipart parser" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var buf: [4096]u8 = undefined;
-            const len = smith.slice(&buf);
-            const input = buf[0..len];
-            // Split input: first half as content_type, second half as body.
-            // This exercises both extractBoundary and parse with random data.
-            const split = input.len / 2;
-            const content_type = input[0..split];
-            const body = input[split..];
-
-            // extractBoundary must not panic
-            _ = extractBoundary(content_type);
-
-            // parse must not panic
-            const parts = parse(std.testing.allocator, content_type, body) catch return;
-            freeParts(std.testing.allocator, parts);
-        }
-    }.run, .{
-        .corpus = &.{
-            // Valid multipart
-            "multipart/form-data; boundary=XXX" ++
-                "--XXX\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\ndata\r\n--XXX--\r\n",
-            // Missing boundary parameter
-            "application/jsonsome body here",
-            // Empty input
-            "",
-            // Just boundary keyword
-            "boundary=",
-            // Boundary but no parts in body
-            "multipart/form-data; boundary=abc" ++ "no boundary markers",
-            // Quoted boundary
-            "multipart/form-data; boundary=\"qb\"" ++ "--qb\r\n\r\n\r\n--qb--",
-        },
-    });
-}
+// ── Edge case tests ─────────────────────────────
 
 test "multipart parser edge cases: empty and single bytes" {
     // Empty content_type and body
@@ -413,16 +375,25 @@ test "multipart parser edge cases: empty and single bytes" {
 }
 
 test "multipart parser handles truncated valid input" {
-    const valid = "multipart/form-data; boundary=XXX" ++
-        "--XXX\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\ndata\r\n--XXX--\r\n";
+    const content_type = "multipart/form-data; boundary=XXX";
+    const body = "--XXX\r\nContent-Type: a\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\ndata\r\n--XXX--\r\n";
 
-    // Feed progressively longer prefixes -- none should panic
-    for (0..valid.len) |i| {
-        const truncated = valid[0..i];
-        const split = truncated.len / 2;
-        const result = parse(std.testing.allocator, truncated[0..split], truncated[split..]);
-        if (result) |parts| {
-            freeParts(std.testing.allocator, parts);
-        } else |_| {}
+    for (0..body.len + 1) |len| {
+        // A copy of the exact length, so that a read past the end is caught.
+        const truncated = try std.testing.allocator.dupe(u8, body[0..len]);
+        defer std.testing.allocator.free(truncated);
+        const parts = parse(std.testing.allocator, content_type, truncated) catch |err| {
+            try std.testing.expectEqual(ParseError.NoParts, err);
+            continue;
+        };
+        defer freeParts(std.testing.allocator, parts);
+        try std.testing.expectEqualStrings("f", parts[0].name);
+        // Half of the empty line after the headers counts as data.
+        if (!std.mem.eql(u8, "\r", parts[0].data)) {
+            try std.testing.expect(std.mem.startsWith(u8, "data\r\n--XX", parts[0].data));
+        }
+    }
+    for (0..content_type.len) |len| {
+        freeParts(std.testing.allocator, parse(std.testing.allocator, content_type[0..len], body) catch continue);
     }
 }

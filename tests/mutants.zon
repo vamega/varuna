@@ -381,4 +381,28 @@
         .old = "if (file_entries[file_index].length == 0) continue;",
         .new = "",
     },
+    .{
+        .name = "pex-flags-not-bounded",
+        .file = "src/net/pex.zig",
+        .old = "if (added6_flags != null and i < added6_flags.?.len)",
+        .new = "if (added6_flags != null)",
+    },
+    .{
+        .name = "announce-error-leaks-peers",
+        .file = "src/tracker/announce.zig",
+        .old = "errdefer allocator.free(peers);\n\n    // Merge",
+        .new = "// Merge",
+    },
+    .{
+        .name = "multipart-end-not-bounded",
+        .file = "src/rpc/multipart.zig",
+        .old = "if (pos + 2 <= body.len and std.mem.eql",
+        .new = "if (std.mem.eql",
+    },
+    .{
+        .name = "scrape-stats-type-trusted",
+        .file = "src/tracker/scrape.zig",
+        .old = ".dict => |d| d,\n                else => return error.UnexpectedBencodeType,\n            };\n\n            return",
+        .new = ".dict => |d| d,\n                else => unreachable,\n            };\n\n            return",
+    },
 }
