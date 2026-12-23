@@ -392,6 +392,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         max_half_open: u32 = 50,
         peer_connect_timeout_ns: u64 = peer_handler.default_peer_connect_timeout_ns,
         half_open_count: u32 = 0,
+        has_stalled_sends: bool = false,
 
         // Re-announce result handoff: daemon tracker sessions enqueue
         // per-torrent peer results here; the event loop drains them on tick.
@@ -1505,7 +1506,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             peer.connect_pending = true;
             self.peer_count += 1;
-            self.half_open_count += 1;
+            self.startHalfOpen(peer);
             self.markActivePeer(slot);
             self.attachPeerToTorrent(torrent_id, slot);
 
@@ -1773,7 +1774,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             };
             self.storePeerSwarmHash(peer, selected_hash);
             self.peer_count += 1;
-            self.half_open_count += 1;
+            self.startHalfOpen(peer);
             self.markActivePeer(peer_slot);
             self.attachPeerToTorrent(torrent_id, peer_slot);
 
@@ -2070,14 +2071,24 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
+        pub fn startHalfOpen(self: *Self, peer: *Peer) void {
+            if (peer.half_open) return;
+            peer.half_open = true;
+            self.half_open_count += 1;
+        }
+
+        /// The connection exists now, or never will.
+        pub fn endHalfOpen(self: *Self, peer: *Peer) void {
+            if (!peer.half_open) return;
+            peer.half_open = false;
+            self.half_open_count -= 1;
+        }
+
         pub fn removePeer(self: *Self, slot: u16) void {
             const peer = &self.peers[slot];
             if (peer.state == .disconnecting) return;
             self.slot_generations[slot] +%= 1;
-            // Track half-open connection cleanup
-            if (peer.state == .connecting and self.half_open_count > 0) {
-                self.half_open_count -= 1;
-            }
+            self.endHalfOpen(peer);
             // Detach from DownloadingPiece (releases requested blocks, manages lifecycle)
             if (peer.downloading_piece != null) {
                 peer_policy.detachPeerFromDownloadingPiece(self, peer);
@@ -2188,6 +2199,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             self.closeRetiredStores();
+            self.retryStalledSends();
             peer_policy.processHashResults(self);
             peer_policy.processMerkleResults(self);
             peer_policy.checkPeerTimeouts(self);
@@ -3280,13 +3292,35 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Only one send of a connection is in flight at a time. A send can be
         /// short, and the kernel gives no order to sends that wait for space
         /// in the socket, so a second one could end up inside the first.
-        pub fn submitPendingSend(self: *Self, ps: *PendingSend) !void {
+        ///
+        /// This also encrypts it, now that nothing can fail any more. A message
+        /// that is encrypted but never sent breaks the stream, because the peer
+        /// then decrypts everything after it with the wrong key bytes.
+        pub fn submitPendingSend(self: *Self, ps: *PendingSend) void {
             const peer = &self.peers[ps.slot];
-            if (peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) {
-                peer.send_pending = true;
-                return;
+            switch (ps.storage) {
+                .owned => |owned| peer.crypto.encryptBuf(owned.buf),
+                .vectored => std.debug.assert(!peer.crypto.isEncrypted()),
+                .free => unreachable, // active PendingSend can't be in `free` state
             }
-            try self.startPendingSend(ps);
+            peer.send_pending = true;
+            if (peer.send_stalled or peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) return;
+            self.startPendingSend(ps) catch {
+                peer.send_stalled = true;
+                self.has_stalled_sends = true;
+            };
+        }
+
+        /// The queue of the backend was full, or the like. A peer whose send is
+        /// refused again is dropped.
+        fn retryStalledSends(self: *Self) void {
+            if (!self.has_stalled_sends) return;
+            self.has_stalled_sends = false;
+            for (self.peers, 0..) |*peer, slot| {
+                if (!peer.send_stalled) continue;
+                peer.send_stalled = false;
+                self.submitNextPendingSend(@intCast(slot)) catch self.removePeer(@intCast(slot));
+            }
         }
 
         /// Start the oldest send that waits for its turn, once the one before

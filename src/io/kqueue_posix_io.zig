@@ -95,6 +95,7 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const FailedRearms = @import("failed_rearms.zig").FailedRearms;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
 const Result = ifc.Result;
@@ -150,6 +151,8 @@ pub const KqueueState = struct {
     deadline_ns: u64 = 0,
     /// Sequence number used to break heap ties deterministically.
     seq: u32 = 0,
+    /// See `FailedRearms`.
+    rearm_error: anyerror = error.Unexpected,
 };
 
 const PosixCopyFileSessionState = struct {
@@ -249,6 +252,7 @@ pub const KqueuePosixIO = struct {
     /// `timer_index` field on each entry's KqueueState so that `cancel`
     /// can locate it in O(1).
     timers: std.ArrayListUnmanaged(TimerEntry) = .empty,
+    failed_rearms: FailedRearms(KqueueState) = .{},
 
     cfg: Config,
     allocator: std.mem.Allocator,
@@ -356,6 +360,7 @@ pub const KqueuePosixIO = struct {
     }
 
     fn cancelAllOn(self: *KqueuePosixIO, fd: posix.fd_t) void {
+        self.failed_rearms.cancelOn(fd);
         // These have a result already, but must not be submitted again.
         for (self.completed.items) |entry| {
             const key = kqueue_waiters.Key.of(entry.completion.op) orelse continue;
@@ -387,6 +392,7 @@ pub const KqueuePosixIO = struct {
         self.fired = 0;
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
 
+        self.drainFailedRearms();
         const now = monotonicNs();
         // Expire any timers whose deadline has passed.
         try self.expireTimers(now);
@@ -489,28 +495,7 @@ pub const KqueuePosixIO = struct {
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
-            .rearm => switch (c.op) {
-                .read => |op| self.read(op, c, c.userdata, cb) catch {},
-                .write => |op| self.write(op, c, c.userdata, cb) catch {},
-                .fsync => |op| self.fsync(op, c, c.userdata, cb) catch {},
-                .close => |op| self.close(op, c, c.userdata, cb) catch {},
-                .fallocate => |op| self.fallocate(op, c, c.userdata, cb) catch {},
-                .truncate => |op| self.truncate(op, c, c.userdata, cb) catch {},
-                .openat => |op| self.openat(op, c, c.userdata, cb) catch {},
-                .mkdirat => |op| self.mkdirat(op, c, c.userdata, cb) catch {},
-                .renameat => |op| self.renameat(op, c, c.userdata, cb) catch {},
-                .unlinkat => |op| self.unlinkat(op, c, c.userdata, cb) catch {},
-                .statx => |op| self.statx(op, c, c.userdata, cb) catch {},
-                .getdents => |op| self.getdents(op, c, c.userdata, cb) catch {},
-                .copy_file_chunk => |op| self.copy_file_chunk(op, c, c.userdata, cb) catch {},
-                .fchown => |op| self.fchown(op, c, c.userdata, cb) catch {},
-                .fchmod => |op| self.fchmod(op, c, c.userdata, cb) catch {},
-                .socket => |op| self.socket(op, c, c.userdata, cb) catch {},
-                .bind => |op| self.bind(op, c, c.userdata, cb) catch {},
-                .listen => |op| self.listen(op, c, c.userdata, cb) catch {},
-                .setsockopt => |op| self.setsockopt(op, c, c.userdata, cb) catch {},
-                else => {}, // callback overwrote c.op with a non-file op
-            },
+            .rearm => self.rearm(c),
         }
     }
 
@@ -544,12 +529,26 @@ pub const KqueuePosixIO = struct {
         self.fired += 1;
         const action = callback(c.userdata, c, entry.result);
         if (action == .disarm) return;
-        if (!closed) return self.resubmit(c) catch {};
+        if (!closed) return self.rearm(c);
         // The descriptor is gone, and its number may name another file. The
         // operation ends with a cancellation, unless that was this result.
         if (isCancelled(entry.result)) return;
         kqueueState(c).in_flight = true;
         self.pushCompleted(c, makeCancelledResult(c.op));
+    }
+
+    fn drainFailedRearms(self: *KqueuePosixIO) void {
+        // Those that fail again wait for the next tick.
+        for (0..self.failed_rearms.len) |_| {
+            const c, const result = self.failed_rearms.pop().?;
+            self.fired += 1;
+            if (c.callback.?(c.userdata, c, result) == .rearm) self.rearm(c);
+        }
+    }
+
+    /// Submit an operation again after its callback asked for that.
+    fn rearm(self: *KqueuePosixIO, c: *Completion) void {
+        self.resubmit(c) catch |err| self.failed_rearms.add(c, err);
     }
 
     fn resubmit(self: *KqueuePosixIO, c: *Completion) !void {
@@ -635,28 +634,28 @@ pub const KqueuePosixIO = struct {
                     self.pushCompleted(c, .{ .send = errnoFromCInt(errno_payload) });
                     return;
                 }
-                self.trySend(op, c) catch {};
+                self.trySend(op, c) catch |err| self.pushCompleted(c, ifc.failedResult(c.op, err));
             },
             .recvmsg => |op| {
                 if (errno_payload != 0) {
                     self.pushCompleted(c, .{ .recvmsg = errnoFromCInt(errno_payload) });
                     return;
                 }
-                self.tryRecvmsg(op, c) catch {};
+                self.tryRecvmsg(op, c) catch |err| self.pushCompleted(c, ifc.failedResult(c.op, err));
             },
             .sendmsg => |op| {
                 if (errno_payload != 0) {
                     self.pushCompleted(c, .{ .sendmsg = errnoFromCInt(errno_payload) });
                     return;
                 }
-                self.trySendmsg(op, c) catch {};
+                self.trySendmsg(op, c) catch |err| self.pushCompleted(c, ifc.failedResult(c.op, err));
             },
             .accept => |op| {
                 if (errno_payload != 0) {
                     self.pushCompleted(c, .{ .accept = errnoFromCInt(errno_payload) });
                     return;
                 }
-                self.tryAccept(op, c) catch {};
+                self.tryAccept(op, c) catch |err| self.pushCompleted(c, ifc.failedResult(c.op, err));
             },
             .connect => |op| {
                 // EOF on the write filter without errno typically means the
@@ -1138,7 +1137,7 @@ pub const KqueuePosixIO = struct {
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
-            .rearm => self.resubmit(c) catch {},
+            .rearm => self.rearm(c),
         }
     }
 };

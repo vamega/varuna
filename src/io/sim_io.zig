@@ -1030,7 +1030,8 @@ pub const SimIO = struct {
     }
 
     /// What `fadvise(DONTNEED)` does: reads of clean pages go to the disk
-    /// again. The daemon calls it on the real file, so a test has to call this.
+    /// again. The daemon does it to the real file, so a test has to call this
+    /// when `posix_compat.takePageDrop` says so.
     pub fn dropPageCache(self: *SimIO, fd: posix.fd_t) void {
         if (self.file_state.getPtr(fd)) |file| file.dropLost();
     }
@@ -1158,6 +1159,12 @@ pub const SimIO = struct {
             .rearm => {
                 if (self.isInFlight(c)) loan.fail("its callback submitted a new operation and also returned .rearm", .{});
                 if (isCanceled(result)) loan.fail("it was canceled, and its callback returned .rearm", .{});
+                if (self.chance(self.config.hostility.submit_failure)) {
+                    self.resubmitting = true;
+                    defer self.resubmitting = false;
+                    try self.armCompletion(c, c.op, c.userdata, c.callback.?);
+                    return self.schedule(c, ifc.failedResult(c.op, error.SubmissionQueueFull), 0);
+                }
                 try self.resubmit(c);
             },
         }
