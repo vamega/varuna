@@ -17,7 +17,11 @@ pub const PieceTracker = struct {
     mutex: sync.Mutex = .{},
     progress_cond: sync.Condition = .{},
     complete: Bitfield,
+    /// Somebody downloads the piece, or it has arrived. Nobody else may claim it.
     in_progress: Bitfield,
+    /// All bytes of the piece are in memory, and wait for their hash or for the
+    /// disk. A subset of `in_progress`.
+    arrived: Bitfield,
     /// Optional mask of pieces we actually want. null = want everything.
     wanted: ?Bitfield,
     /// Number of pieces we need (wanted.count when selective, else piece_count).
@@ -63,6 +67,9 @@ pub const PieceTracker = struct {
         var in_progress = try Bitfield.init(allocator, piece_count);
         errdefer in_progress.deinit(allocator);
 
+        var arrived = try Bitfield.init(allocator, piece_count);
+        errdefer arrived.deinit(allocator);
+
         const availability = try allocator.alloc(u16, piece_count);
         errdefer allocator.free(availability);
         @memset(availability, 0);
@@ -74,6 +81,7 @@ pub const PieceTracker = struct {
         return .{
             .complete = complete,
             .in_progress = in_progress,
+            .arrived = arrived,
             .wanted = null,
             .wanted_count = piece_count,
             // No `wanted` mask yet, so every complete piece counts as wanted.
@@ -92,6 +100,7 @@ pub const PieceTracker = struct {
         allocator.free(self.availability);
         self.complete.deinit(allocator);
         self.in_progress.deinit(allocator);
+        self.arrived.deinit(allocator);
         if (self.wanted) |*w| w.deinit(allocator);
         allocator.free(self.preferred);
         self.* = undefined;
@@ -170,7 +179,7 @@ pub const PieceTracker = struct {
             if (self.in_progress.has(idx) and new_complete.has(idx)) {
                 // Rare race: piece was in-flight but the recheck found
                 // verified bytes on disk. Caller must also abandon the DP.
-                self.in_progress.clear(idx);
+                self.clearInProgress(idx);
             }
             // All other rows of the truth table leave in_progress unchanged.
         }
@@ -275,8 +284,8 @@ pub const PieceTracker = struct {
     ///
     /// Pieces outside the `wanted` mask are never claimed.
     ///
-    /// In endgame mode (all remaining wanted pieces are in-progress),
-    /// allows claiming pieces already assigned to other workers.
+    /// The caller is then the only owner of the piece. In the endgame, others
+    /// may help with it, but they never claim it (`peer_policy.zig`).
     pub fn claimPiece(self: *PieceTracker, peer_has: ?*const Bitfield) ?u32 {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -342,30 +351,15 @@ pub const PieceTracker = struct {
             self.scan_hint = new_hint;
         }
 
-        // Endgame mode: all remaining wanted pieces are in-progress.
-        if (!has_unassigned and self.wantedRemaining() > 0) {
-            index = 0;
-            while (index < self.piece_count) : (index += 1) {
-                if (!self.isEligible(index)) continue;
-                if (peer_has) |bf| {
-                    if (!bf.has(index)) continue;
-                }
-                return index;
-            }
-        }
-
         return null;
     }
 
     /// Sequential selection: pick the lowest-index eligible unclaimed piece.
     fn claimSequentialLocked(self: *PieceTracker, peer_has: ?*const Bitfield) ?u32 {
-        var has_unassigned = false;
-
         var index: u32 = self.scan_hint;
         while (index < self.piece_count) : (index += 1) {
             if (!self.isEligible(index)) continue;
             if (self.in_progress.has(index)) continue;
-            has_unassigned = true;
 
             if (peer_has) |bf| {
                 if (!bf.has(index)) continue;
@@ -377,18 +371,6 @@ pub const PieceTracker = struct {
             while (next < self.piece_count and (!self.isEligible(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
             self.scan_hint = next;
             return index;
-        }
-
-        // Endgame: all remaining wanted pieces are in-progress.
-        if (!has_unassigned and self.wantedRemaining() > 0) {
-            index = 0;
-            while (index < self.piece_count) : (index += 1) {
-                if (!self.isEligible(index)) continue;
-                if (peer_has) |bf| {
-                    if (!bf.has(index)) continue;
-                }
-                return index;
-            }
         }
 
         return null;
@@ -409,16 +391,41 @@ pub const PieceTracker = struct {
         return true;
     }
 
+    /// All bytes of a piece are in memory. Returns false if another copy came
+    /// first; then the caller must drop its own. Until `completePiece` or
+    /// `releasePiece`, nobody downloads the piece again.
+    pub fn markArrived(self: *PieceTracker, piece_index: u32) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.complete.has(piece_index) or self.arrived.has(piece_index)) return false;
+        self.in_progress.set(piece_index) catch return false;
+        self.arrived.set(piece_index) catch return false;
+        return true;
+    }
+
+    pub fn hasArrived(self: *PieceTracker, piece_index: u32) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.arrived.has(piece_index);
+    }
+
+    /// The bytes of an arrived piece are lost. It stays claimed, for whoever
+    /// still downloads it.
+    pub fn forgetArrived(self: *PieceTracker, piece_index: u32) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.arrived.clear(piece_index);
+    }
+
     /// Mark a piece as fully downloaded and verified.
-    /// Returns true if this was the first completion (not a duplicate from endgame).
+    /// Returns false if it was complete before.
     pub fn completePiece(self: *PieceTracker, piece_index: u32, piece_length: u32) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         if (self.complete.has(piece_index)) {
-            return false; // Duplicate completion from endgame mode
+            return false;
         }
-        // Clear in_progress so scan_hint and endgame detection stay correct
         self.clearInProgress(piece_index);
         self.complete.set(piece_index) catch return false;
         self.bytes_complete += piece_length;
@@ -642,6 +649,7 @@ pub const PieceTracker = struct {
 
     fn clearInProgress(self: *PieceTracker, piece_index: u32) void {
         self.in_progress.clear(piece_index);
+        self.arrived.clear(piece_index);
     }
 };
 
@@ -790,7 +798,7 @@ test "addBitfieldAvailability updates counts" {
     try std.testing.expectEqual(@as(u16, 1), tracker.availability[4]);
 }
 
-test "endgame mode allows duplicate claims" {
+test "a claimed piece is not claimed again" {
     var bf = try Bitfield.init(std.testing.allocator, 3);
     defer bf.deinit(std.testing.allocator);
 
@@ -807,12 +815,19 @@ test "endgame mode allows duplicate claims" {
     const first_claim = tracker.claimPiece(null);
     try std.testing.expectEqual(@as(?u32, 2), first_claim);
 
-    // All remaining pieces are in-progress -> endgame mode
-    // Second claim should also return piece 2
-    const endgame_claim = tracker.claimPiece(null);
-    try std.testing.expectEqual(@as(?u32, 2), endgame_claim);
+    try std.testing.expectEqual(null, tracker.claimPiece(null));
 
-    // First completion wins
+    // Of two copies, the first one counts, also before it is complete.
+    try std.testing.expect(tracker.markArrived(2));
+    try std.testing.expect(!tracker.markArrived(2));
+    try std.testing.expectEqual(null, tracker.claimPiece(null));
+
+    // Lost on its way to the disk: it can be downloaded again.
+    tracker.releasePiece(2);
+    try std.testing.expect(!tracker.hasArrived(2));
+    try std.testing.expectEqual(2, tracker.claimPiece(null));
+    try std.testing.expect(tracker.markArrived(2));
+
     try std.testing.expect(tracker.completePiece(2, 4));
     // Duplicate completion returns false
     try std.testing.expect(!tracker.completePiece(2, 4));
@@ -838,12 +853,7 @@ test "wanted mask skips unwanted pieces" {
     const second = tracker.claimPiece(null);
     try std.testing.expectEqual(@as(?u32, 3), second);
 
-    // All wanted pieces are now in-progress -> claimPiece enters endgame
-    // mode and may return an already-claimed wanted piece for duplicate
-    // work. Production endgame behavior; test pins the shape.
-    const third = tracker.claimPiece(null);
-    try std.testing.expect(third != null);
-    try std.testing.expect(third.? == 0 or third.? == 3);
+    try std.testing.expectEqual(null, tracker.claimPiece(null));
 
     // Complete both wanted pieces -> isComplete should be true
     _ = tracker.completePiece(0, 4);
@@ -908,26 +918,6 @@ test "sequential mode respects wanted mask" {
 
     const third = tracker.claimPiece(null);
     try std.testing.expectEqual(@as(?u32, 5), third);
-}
-
-test "sequential endgame allows duplicate claims" {
-    var bf = try Bitfield.init(std.testing.allocator, 2);
-    defer bf.deinit(std.testing.allocator);
-
-    var tracker = try PieceTracker.init(std.testing.allocator, 2, 4, 8, &bf, 0);
-    defer tracker.deinit(std.testing.allocator);
-
-    tracker.setSequential(true);
-
-    _ = tracker.completePiece(0, 4);
-
-    // Claim piece 1
-    const first = tracker.claimPiece(null);
-    try std.testing.expectEqual(@as(?u32, 1), first);
-
-    // Endgame: piece 1 is in-progress, should still return it
-    const endgame = tracker.claimPiece(null);
-    try std.testing.expectEqual(@as(?u32, 1), endgame);
 }
 
 test "isComplete with wanted mask ignores unwanted pieces" {

@@ -55,7 +55,9 @@ pub const DownloadingPiece = struct {
     blocks_requested: u16 = 0,
     /// Number of peers currently referencing this DownloadingPiece
     /// (via `downloading_piece` or `next_downloading_piece`).
-    peer_count: u8 = 0,
+    peer_count: u16 = 0,
+    /// Second at which the download of this piece began.
+    started_at: i64 = 0,
 
     /// Return the index of the next unrequested block, or null if all
     /// blocks have been requested or received.

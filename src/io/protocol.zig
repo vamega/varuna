@@ -193,7 +193,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     null;
                 // For a `DownloadingPiece`, `settleRequests` does this.
                 const asked = if (piece_dp) |dp| dp.askedPeers(block_index) else .{ null, null };
-                if (peer.downloading_piece == null) peer.inflight_requests -|= 1;
+                if (piece_dp == null and peer.downloading_piece == null) peer.inflight_requests -|= 1;
                 peer.last_piece_received_at = self.clock.now();
                 peer.request_started_at = if (peer.inflight_requests > 0) peer.last_piece_received_at else 0;
 

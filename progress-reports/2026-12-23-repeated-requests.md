@@ -61,7 +61,7 @@ before and 21 fail now. Seed 280 passes. Without the switch, seeds 1..300 pass.
 - The 21 seeds report `asked-again` or `downloaded-too-much`. In an earlier run,
   22 such seeds were looked at: each repeat came after the block had arrived, or
   crossed it. A piece still counts as open while it is hashed and written, so the
-  whole piece is fetched again. This is the next change.
+  whole piece is fetched again. Fixed later, see `2026-12-23-arrived-pieces.md`.
 - The same thing may turn the uTP cells of `zig build test-qbittorrent` red on a
   busy machine: they allow 10% too much, and one `verify -- --full` measured 23%.
   Alone, they pass with 1%. `integration` without this change reached 8% once.

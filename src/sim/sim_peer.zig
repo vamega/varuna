@@ -141,6 +141,10 @@ pub const SimPeer = struct {
     /// `p` lives at `block_mask[p * block_count + b]`.
     block_mask: ?[]const bool = null,
 
+    /// Counts how often each block was sent, with the same index as
+    /// `block_mask`. Peers can share it.
+    sent: ?[]u32 = null,
+
     state: ProtocolState = .await_handshake,
 
     recv_buf: [recv_buf_size]u8 = undefined,
@@ -194,6 +198,8 @@ pub const SimPeer = struct {
         rng: *std.Random.DefaultPrng,
         /// Optional per-block service mask. See `SimPeer.block_mask`.
         block_mask: ?[]const bool = null,
+        /// See `SimPeer.sent`.
+        sent: ?[]u32 = null,
     };
 
     pub fn init(self: *SimPeer, opts: InitOpts) !void {
@@ -212,6 +218,7 @@ pub const SimPeer = struct {
             .bitfield = opts.bitfield,
             .piece_data = opts.piece_data,
             .block_mask = opts.block_mask,
+            .sent = opts.sent,
         };
         // Always arm a recv first so we capture the inbound handshake.
         try self.armRecv();
@@ -444,6 +451,7 @@ pub const SimPeer = struct {
         }
         try self.submitSend(self.send_buf[0..total]);
         self.blocks_sent += 1;
+        if (self.sent) |sent| sent[self.globalBlockIndex(req.piece_index, req.block_offset)] += 1;
     }
 
     fn submitSend(self: *SimPeer, buf: []const u8) !void {

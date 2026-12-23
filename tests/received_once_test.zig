@@ -1,0 +1,345 @@
+//! A download fetches each block once. Peers, a web seed and both together
+//! serve torrents with small and large pieces, while hashes and disk writes
+//! are slow. Every block that a source sends is counted.
+
+const std = @import("std");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const testing = std.testing;
+const varuna = @import("varuna");
+const ifc = varuna.io.io_interface;
+const SimIO = varuna.io.sim_io.SimIO;
+const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
+const HttpExecutor = EventLoop.HttpExecutor;
+const Hasher = varuna.io.hasher.Hasher;
+const SimPeer = varuna.sim.SimPeer;
+const Session = varuna.torrent.session.Session;
+const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
+const WebSeedManager = varuna.net.web_seed.WebSeedManager;
+const Bitfield = varuna.bitfield.Bitfield;
+const Sha1 = varuna.crypto.Sha1;
+
+const block_size = 16 * 1024;
+const file: posix.fd_t = 50;
+const pass_ns = std.time.ns_per_ms;
+
+const Options = struct {
+    pieces: u32,
+    piece_size: u32,
+    peers: u8 = 0,
+    web_seed: bool = false,
+    seed: u64 = 1,
+};
+
+const Download = struct {
+    arena: std.heap.ArenaAllocator,
+    opts: Options,
+    data: []u8,
+    /// How often each block was sent to us.
+    sent: []u32,
+    rng: std.Random.DefaultPrng,
+    session: Session,
+    tracker: PieceTracker,
+    el: EventLoop,
+    fds: [1]posix.fd_t = .{file},
+    tid: varuna.io.event_loop.TorrentId,
+    server: WebServer,
+    executor: ?*HttpExecutor = null,
+    peers: std.ArrayList(*SimPeer) = .empty,
+    /// Of the peers, in the event loop.
+    slots: std.ArrayList(u16) = .empty,
+    /// Of a peer with every piece.
+    bitfield: []const u8 = &.{},
+
+    fn init(self: *Download, opts: Options) !void {
+        const a = testing.allocator;
+        self.* = .{
+            .arena = .init(a),
+            .opts = opts,
+            .data = undefined,
+            .sent = undefined,
+            .rng = .init(opts.seed),
+            .session = undefined,
+            .tracker = undefined,
+            .el = undefined,
+            .tid = undefined,
+            .server = .{ .download = self },
+        };
+        const arena = self.arena.allocator();
+        const total = opts.pieces * opts.piece_size;
+        self.data = try arena.alloc(u8, total);
+        self.rng.random().bytes(self.data);
+        self.sent = try arena.alloc(u32, try std.math.divCeil(u32, opts.piece_size, block_size) * opts.pieces);
+        @memset(self.sent, 0);
+
+        var torrent: std.ArrayList(u8) = .empty;
+        try torrent.print(arena, "d8:announce8:http://t4:infod6:lengthi{d}e4:name1:f12:piece lengthi{d}e6:pieces{d}:", .{ total, opts.piece_size, opts.pieces * 20 });
+        for (0..opts.pieces) |i| {
+            var hash: [20]u8 = undefined;
+            Sha1.hash(self.data[i * opts.piece_size ..][0..opts.piece_size], &hash, .{});
+            try torrent.appendSlice(arena, &hash);
+        }
+        try torrent.appendSlice(arena, "ee");
+        self.session = try Session.load(a, torrent.items, "/unused");
+        var none = try Bitfield.init(a, opts.pieces);
+        defer none.deinit(a);
+        self.tracker = try PieceTracker.init(a, opts.pieces, opts.piece_size, total, &none, 0);
+
+        self.el = try EventLoop.initBareWithIO(a, try SimIO.init(a, .{
+            .socket_capacity = 64,
+            .seed = opts.seed,
+            .recv_queue_capacity_bytes = 8 * 1024 * 1024,
+            .pending_capacity = 16384,
+            .faults = .{ .recv_latency_ns = pass_ns, .write_latency_ns = 10 * pass_ns },
+        }), 0);
+        self.el.hasher = try Hasher.simInit(a, opts.seed);
+        self.el.hasher.?.sim.faults = .{ .verify_result_delay_ticks_min = 5, .verify_result_delay_ticks_max = 5 };
+        self.el.encryption_mode = .disabled;
+        self.el.clock = varuna.runtime.Clock.simAtSecs(1_000_000);
+        self.tid = try self.el.addTorrent(&self.session, &self.tracker, &self.fds, @splat('v'));
+
+        const every_piece = try arena.alloc(u8, (opts.pieces + 7) / 8);
+        @memset(every_piece, 0xff);
+        if (opts.pieces % 8 != 0) every_piece[every_piece.len - 1] <<= @intCast(8 - opts.pieces % 8);
+        self.bitfield = every_piece;
+        for (0..opts.peers) |_| try self.addPeer(.honest);
+        if (opts.web_seed) {
+            const port = try self.server.start(&self.el.io);
+            self.executor = try HttpExecutor.create(a, &self.el.io, .{});
+            self.el.http_executor = self.executor;
+            const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/f", .{port});
+            const seeds = try a.create(WebSeedManager); // owned by the event loop
+            seeds.* = try WebSeedManager.init(a, &.{url}, "f", false, self.session.metainfo.files, opts.piece_size, total);
+            self.el.getTorrentContext(self.tid).?.web_seed_manager = seeds;
+        }
+    }
+
+    fn addPeer(self: *Download, behavior: varuna.sim.sim_peer.Behavior) !void {
+        const arena = self.arena.allocator();
+        const i = self.peers.items.len;
+        const pair = try self.el.io.createSocketpair();
+        const peer = try arena.create(SimPeer);
+        try self.peers.append(arena, peer);
+        try peer.init(.{
+            .io = &self.el.io,
+            .fd = pair[0],
+            .role = .seeder,
+            .behavior = behavior,
+            .info_hash = self.session.metainfo.info_hash,
+            .peer_id = @splat(@intCast(i)),
+            .piece_count = self.opts.pieces,
+            .piece_size = self.opts.piece_size,
+            .bitfield = self.bitfield,
+            .piece_data = self.data,
+            .rng = &self.rng,
+            .sent = self.sent,
+        });
+        const slot = try self.el.addConnectedPeerWithAddress(pair[1], self.tid, .initIp4(.{ 10, 0, 0, @intCast(i + 1) }, 6881));
+        try self.slots.append(arena, slot);
+    }
+
+    fn deinit(self: *Download) void {
+        const a = testing.allocator;
+        if (self.executor) |executor| {
+            executor.destroy();
+            self.el.http_executor = null;
+            self.server.stop(&self.el.io);
+        }
+        for (self.peers.items) |peer| peer.disconnect();
+        for (0..10) |_| self.el.io.advance(pass_ns) catch {};
+        self.el.deinit();
+        self.tracker.deinit(a);
+        self.session.deinit(a);
+        self.arena.deinit();
+    }
+
+    fn passes(self: *Download, count: usize) !void {
+        for (0..count) |_| try self.pass();
+    }
+
+    fn pass(self: *Download) !void {
+        try self.el.tick();
+        self.el.clock.advanceNs(pass_ns);
+        try self.el.io.advance(pass_ns);
+    }
+
+    /// Download everything, and wait for what is still on its way.
+    fn finish(self: *Download) !void {
+        for (0..20_000) |_| {
+            if (self.tracker.isComplete()) break;
+            try self.pass();
+        } else return error.DownloadStalled;
+        try self.passes(100);
+        const disk = try self.arena.allocator().alloc(u8, self.data.len);
+        _ = self.el.io.file_state.getPtr(file).?.readUnion(0, disk);
+        try testing.expectEqualSlices(u8, self.data, disk);
+    }
+
+    /// How many blocks were sent for nothing.
+    fn repeated(self: *const Download) u32 {
+        var count: u32 = 0;
+        for (self.sent) |n| count += n - 1;
+        return count;
+    }
+};
+
+/// Answers range requests, one after the other, on every connection.
+const WebServer = struct {
+    download: *Download,
+    /// Never answer.
+    stalls: bool = false,
+    fd: posix.fd_t = -1,
+    completion: ifc.Completion = .{},
+    result: ?ifc.Result = null,
+    conns: std.ArrayList(*Conn) = .empty,
+
+    fn onDone(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *WebServer = @ptrCast(@alignCast(ud.?));
+        self.result = result;
+        return .disarm;
+    }
+
+    fn wait(self: *WebServer, io: *SimIO) !ifc.Result {
+        while (self.result == null) try io.advance(pass_ns);
+        defer self.result = null;
+        return self.result.?;
+    }
+
+    fn start(self: *WebServer, io: *SimIO) !u16 {
+        try io.socket(.{ .domain = posix.AF.INET, .sock_type = posix.SOCK.STREAM, .protocol = 0 }, &self.completion, self, onDone);
+        self.fd = try (try self.wait(io)).socket;
+        try io.bind(.{ .fd = self.fd, .addr = .initIp4(.{ 127, 0, 0, 1 }, 0) }, &self.completion, self, onDone);
+        try (try self.wait(io)).bind;
+        try io.listen(.{ .fd = self.fd }, &self.completion, self, onDone);
+        try (try self.wait(io)).listen;
+        try io.accept(.{ .fd = self.fd, .multishot = true }, &self.completion, self, onAccept);
+        return io.localAddress(self.fd).?.getPort();
+    }
+
+    fn stop(self: *WebServer, io: *SimIO) void {
+        io.closeSocket(self.fd);
+        for (self.conns.items) |conn| io.closeSocket(conn.fd);
+    }
+
+    fn onAccept(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *WebServer = @ptrCast(@alignCast(ud.?));
+        const accepted = result.accept catch return .disarm;
+        const arena = self.download.arena.allocator();
+        const conn = arena.create(Conn) catch @panic("out of memory");
+        self.conns.append(arena, conn) catch @panic("out of memory");
+        conn.* = .{ .download = self.download, .fd = accepted.fd };
+        conn.receive();
+        return .rearm;
+    }
+
+    const Conn = struct {
+        download: *Download,
+        fd: posix.fd_t,
+        recv_c: ifc.Completion = .{},
+        send_c: ifc.Completion = .{},
+        request: [2048]u8 = undefined,
+        len: usize = 0,
+        answer: []const u8 = &.{},
+
+        fn receive(self: *Conn) void {
+            self.download.el.io.recv(.{ .fd = self.fd, .buf = self.request[self.len..] }, &self.recv_c, self, onRecv) catch @panic("recv");
+        }
+
+        fn onRecv(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+            const self: *Conn = @ptrCast(@alignCast(ud.?));
+            const n = result.recv catch return .disarm;
+            if (n == 0) return .disarm;
+            self.len += n;
+            if (std.mem.find(u8, self.request[0..self.len], "\r\n\r\n") == null) {
+                self.receive();
+                return .disarm;
+            }
+            self.respond() catch @panic("bad request");
+            return .disarm;
+        }
+
+        fn respond(self: *Conn) !void {
+            const d = self.download;
+            if (d.server.stalls) return;
+            const text = self.request[0..self.len];
+            const range = (std.mem.find(u8, text, "bytes=") orelse return error.NoRange) + "bytes=".len;
+            var numbers = std.mem.splitScalar(u8, std.mem.sliceTo(text[range..], '\r'), '-');
+            const first = try std.fmt.parseInt(usize, numbers.first(), 10);
+            const last = try std.fmt.parseInt(usize, numbers.next().?, 10);
+            var at = first;
+            while (at <= last) : (at += @min(block_size, d.opts.piece_size)) d.sent[at / @min(block_size, d.opts.piece_size)] += 1;
+            self.len = 0;
+            self.answer = try std.fmt.allocPrint(
+                d.arena.allocator(),
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\nContent-Range: bytes {d}-{d}/{d}\r\n\r\n{s}",
+                .{ last - first + 1, first, last, d.data.len, d.data[first .. last + 1] },
+            );
+            self.send();
+        }
+
+        fn send(self: *Conn) void {
+            self.download.el.io.send(.{ .fd = self.fd, .buf = self.answer }, &self.send_c, self, onSent) catch @panic("send");
+        }
+
+        fn onSent(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+            const self: *Conn = @ptrCast(@alignCast(ud.?));
+            const n = result.send catch return .disarm;
+            self.answer = self.answer[n..];
+            if (self.answer.len > 0) self.send() else self.receive();
+            return .disarm;
+        }
+    };
+};
+
+test "a clean download gets each block once, and in the endgame twice at most" {
+    const sizes = [_]struct { u32, u32 }{ .{ 1, block_size }, .{ 8, 32 }, .{ 64, block_size }, .{ 16, 4 * block_size }, .{ 5, 1024 * 1024 }, .{ 3, 4 * 1024 * 1024 } };
+    const sources = [_]struct { u8, bool }{ .{ 1, false }, .{ 3, false }, .{ 8, false }, .{ 0, true }, .{ 1, true }, .{ 3, true } };
+    for (sizes) |size| for (sources) |from| {
+        errdefer std.debug.print("{d} pieces of {d} bytes, {d} peers, web seed: {}\n", .{ size[0], size[1], from[0], from[1] });
+        var d: Download = undefined;
+        try d.init(.{ .pieces = size[0], .piece_size = size[1], .peers = from[0], .web_seed = from[1] });
+        defer d.deinit();
+        try d.finish();
+        // Only peers help each other before they are slow.
+        const allowed: u32 = if (from[0] > 1) 2 else 1;
+        for (d.sent) |n| try testing.expect(n >= 1 and n <= allowed);
+        // With three peers, the endgame is a small part of a large torrent.
+        if (from[0] <= 3 and d.sent.len >= 64) try testing.expect(d.repeated() <= d.sent.len / 10);
+    };
+}
+
+test "a peer helps when a web seed is slow" {
+    var d: Download = undefined;
+    try d.init(.{ .pieces = 4, .piece_size = 2 * block_size, .web_seed = true });
+    defer d.deinit();
+    d.server.stalls = true;
+    try d.passes(100);
+    try testing.expectEqual(4, d.tracker.in_progress.count);
+    try d.addPeer(.honest);
+    try d.passes(8_000);
+    try testing.expectEqual(0, d.tracker.completedCount());
+    try d.passes(3_000);
+    try testing.expect(d.tracker.isComplete());
+}
+
+test "a web seed takes the pieces that peers are slow with or have left" {
+    for ([_]varuna.sim.sim_peer.Behavior{ .greedy, .{ .disconnect_after = .{ .blocks = 1 } } }) |behavior| {
+        var d: Download = undefined;
+        try d.init(.{ .pieces = 2, .piece_size = 4 * block_size, .web_seed = true });
+        defer d.deinit();
+        d.el.http_executor = null;
+        try d.addPeer(behavior);
+        try d.passes(100);
+        d.el.http_executor = d.executor;
+        if (behavior == .greedy) {
+            try testing.expectEqual(8, d.el.peers[d.slots.items[0]].inflight_requests);
+            try d.passes(8_000);
+            try testing.expectEqual(0, d.tracker.completedCount());
+            try d.passes(3_000);
+            try testing.expectEqual(0, d.el.peers[d.slots.items[0]].inflight_requests);
+        } else try d.passes(1_000);
+        try testing.expect(d.tracker.isComplete());
+        // The block that the other one sent before it left came for nothing.
+        try testing.expectEqual(@intFromBool(behavior != .greedy), d.repeated());
+    }
+}
