@@ -19,7 +19,7 @@ const Theme = theme_mod.Theme;
 pub fn draw(state: *State, win: Window, arena: std.mem.Allocator, theme: Theme) void {
     win.clear();
     win.hideCursor();
-    var c: Context = .{ .state = state, .arena = arena, .theme = theme };
+    var c: Context = .{ .state = state, .arena = arena, .theme = theme, .method = win.screen.width_method };
     if (win.width < 20 or win.height < 4) {
         _ = put(win, 0, 0, "Window too small", theme.warn(), win.width);
         return;
@@ -119,6 +119,7 @@ const Context = struct {
     state: *State,
     arena: std.mem.Allocator,
     theme: Theme,
+    method: vaxis.gwidth.Method,
 
     /// Text that lives as long as the frame.
     fn fmt(self: *Context, comptime f: []const u8, args: anytype) []const u8 {
@@ -709,6 +710,57 @@ const Context = struct {
         return if (value > 0) self.fmt("limit {s}", .{self.with(text.rate, value)}) else "no limit";
     }
 
+    /// Breaks `str` into at most `max` lines, after a space where there is one
+    /// near the end of the line. Text that does not fit loses its middle: an
+    /// error starts with what happened and ends with the cause.
+    fn wrap(self: *Context, str: []const u8, w: usize, max: usize) []const []const text.Grapheme {
+        if (str.len == 0 or w < 2 or max == 0) return &.{};
+        return self.wrapOrFail(str, w, max) catch &.{};
+    }
+
+    fn wrapOrFail(self: *Context, str: []const u8, w: usize, max: usize) ![]const []const text.Grapheme {
+        var all: std.ArrayList(text.Grapheme) = .empty;
+        var it: text.Graphemes = .init(str, self.method);
+        while (it.next()) |g| try all.append(self.arena, g);
+        const lines = try self.arena.alloc([]const text.Grapheme, max);
+        if (breakLines(all.items, w, lines)) |n| return lines[0..n];
+        var keep = @min(all.items.len, w * max) - 1;
+        const buffer = try self.arena.alloc(text.Grapheme, keep + 1);
+        while (keep > 0) : (keep -= 1) {
+            const cut = buffer[0 .. keep + 1];
+            const tail = keep / 2;
+            @memcpy(cut[0 .. keep - tail], all.items[0 .. keep - tail]);
+            cut[keep - tail] = .{ .bytes = "…", .width = 1 };
+            @memcpy(cut[keep - tail + 1 ..], all.items[all.items.len - tail ..]);
+            if (breakLines(cut, w, lines)) |n| return lines[0..n];
+        }
+        return &.{};
+    }
+
+    /// Returns the number of lines, or null when they are not enough.
+    fn breakLines(all: []const text.Grapheme, w: usize, lines: [][]const text.Grapheme) ?usize {
+        var rest = all;
+        for (lines, 1..) |*line, n| {
+            var used: usize = 0;
+            var end: usize = 0;
+            while (end < rest.len and used + rest[end].width <= w) : (end += 1) used += rest[end].width;
+            var next = end;
+            if (end < rest.len) {
+                // The space itself may hang over the edge.
+                var i = end;
+                while (i > end * 2 / 3) : (i -= 1) if (rest[i].bytes[0] == ' ') {
+                    end = i;
+                    next = i + 1;
+                    break;
+                };
+            }
+            line.* = rest[0..end];
+            rest = rest[next..];
+            if (rest.len == 0) return n;
+        }
+        return null;
+    }
+
     fn general(self: *Context, win: Window, x: *const store.Torrent) void {
         const s = self.state;
         const t = self.theme;
@@ -749,7 +801,16 @@ const Context = struct {
         };
         // Fill the first column, then the second.
         const columns: usize = if (w >= 76) 2 else 1;
-        const first: usize = if (win.height >= 11) 3 else 2;
+        const roomy = win.height >= 11;
+        const reason = self.wrap(x.failure(), w -| 2, if (roomy) 3 else (@as(usize, win.height) -| 1) / 2);
+        for (reason, 2..) |line, y| {
+            var at_x: usize = 1;
+            for (line) |g| {
+                cell(win, at_x, y, g, t.bad());
+                at_x += g.width;
+            }
+        }
+        const first: usize = @as(usize, if (roomy) 3 else 2) + reason.len;
         const rows = @as(usize, win.height) -| first;
         if (rows == 0) return;
         const per_column = if (columns == 2) (facts.len + 1) / 2 else facts.len;
@@ -969,7 +1030,7 @@ const Context = struct {
             .{ "m M", "mark, mark all shown" },
             .{ "esc", "drop the marks, then the filter" },
             .{ "", "Torrent, or all marked ones" },
-            .{ "space", "pause or resume" },
+            .{ "space", "pause or resume, or try again after an error" },
             .{ "d", "remove, with or without the files" },
             .{ "r", "recheck the data" },
             .{ "R", "ask the trackers for peers" },

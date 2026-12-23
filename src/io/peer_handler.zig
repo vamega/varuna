@@ -1090,17 +1090,7 @@ fn continueInboundHandshake(self: anytype, slot: u16) void {
     @memcpy(peer.handshake_buf[0..68], &buf);
     // MSE/PE: encrypt handshake before sending
     peer.crypto.encryptBuf(peer.handshake_buf[0..68]);
-    self.io.send(
-        .{ .fd = peer.fd, .buf = peer.handshake_buf[0..68] },
-        &peer.send_completion,
-        self,
-        peerSendCompleteFor(@TypeOf(self.*)),
-    ) catch {
-        self.removePeer(slot);
-        return;
-    };
-    peer.untracked_send_pending = true;
-    peer.send_pending = true;
+    submitUntrackedSend(self, slot, peer.handshake_buf[0..68]) catch self.removePeer(slot);
 }
 
 /// Execute an MseAction returned by the async state machine.

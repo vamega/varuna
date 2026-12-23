@@ -17,7 +17,7 @@ size 120x36
 │  no category     1 ┃│ ↓ │   m M             mark, mark all shown                           │                       ∞ │
 │  archive         2 ┃│   │   esc             drop the marks, then the filter                │                         │
 │  audio           1 ┃│   │ Torrent, or all marked ones                                      │                         │
-│  linux           5 ┃│   │   space           pause or resume                                │                         │
+│  linux           5 ┃│   │   space           pause or resume, or try again after an error   │                         │
 │  video           3 ┃│   │   d               remove, with or without the files              │                         │
 │                    ┃│   │   r               recheck the data                               │                         │
 │ TAGS               ││   │   R               ask the trackers for peers                     │                         │
@@ -54,7 +54,7 @@ f.cccccccccc.........fg.n.g...mmm.............cccccccccccccccccccccccc..........
 f..ccccccccccc.....c.fg.q.g...mmm.............cccccccccccccccccccc...........................g.........................g
 f..................c.fg...g...mmm.............ccccccccccccccccccccccccccccccc................g.........................g
 f..................c.fg...g.aaaaaaaaaaaaaaaaaaaaaaaaaaa......................................g.........................g
-f..................c.fg...g...mmmmm...........ccccccccccccccc................................g.........................g
+f..................c.fg...g...mmmmm...........cccccccccccccccccccccccccccccccccccccccccccc...g.........................g
 f..................c.fg...g...m...............ccccccccccccccccccccccccccccccccc..............g.........................g
 f....................fg...g...m...............cccccccccccccccc...............................g.........................g
 f.cccc...............fg...g...m...............cccccccccccccccccccccccccc.....................g.........................g

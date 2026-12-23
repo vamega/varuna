@@ -436,3 +436,18 @@ test "pure v2 sessions have no piece hashes regardless of load mode" {
     // loadPiecesForRecheck rejects v2.
     try std.testing.expectError(error.UnsupportedForV2, sess.loadPiecesForRecheck());
 }
+
+test "file lengths whose sum does not fit are an error" {
+    const huge = "d6:lengthi9223372036854775807e4:pathl1:aee";
+    const end = "e4:name1:x12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee";
+    const torrents = [_][]const u8{
+        // The sum wraps to 1 byte, which is one piece, as `pieces` says.
+        "d4:infod5:filesl" ++ huge ++ huge ++ "d6:lengthi3e4:pathl1:bee" ++ end,
+        // The sum fits in 64 bits, but not when it is rounded up to a piece.
+        "d4:infod5:filesl" ++ huge ++ huge ++ end,
+    };
+    for (torrents) |torrent| {
+        try std.testing.expectError(error.TorrentTooLarge, Session.loadForDownload(std.testing.allocator, torrent, "/srv/torrents"));
+        try std.testing.expectError(error.TorrentTooLarge, Session.loadForSeeding(std.testing.allocator, torrent, "/srv/torrents"));
+    }
+}

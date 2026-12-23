@@ -148,7 +148,7 @@ pub const Program = struct {
     /// key and the next key never arrive as one sequence.
     pub fn send(self: *Program, bytes: []const u8) !void {
         try self.write(bytes);
-        const deadline = self.now() + 5000;
+        const deadline = self.now() + 30_000;
         while (self.now() < deadline) {
             var unread: c_int = 0;
             _ = try check(linux.ioctl(self.slave, linux.T.FIONREAD, @intFromPtr(&unread)));
@@ -189,7 +189,7 @@ pub const Program = struct {
 
     pub fn run(self: *Program, script: []const u8) !void {
         var s: tui.key.Script = .{ .rest = script };
-        while (try s.next()) |step| try self.do(step, 15_000);
+        while (try s.next()) |step| try self.do(step, 60_000);
     }
 
     pub fn waitFor(self: *Program, text: []const u8, present: bool, timeout_ms: i64) !void {

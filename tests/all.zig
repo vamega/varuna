@@ -60,6 +60,7 @@ test {
     _ = @import("storage_writer_test.zig");
     _ = @import("torrent_session_test.zig");
     _ = @import("torrent_sync_test.zig");
+    _ = @import("tracker_announce_test.zig");
     _ = @import("transfer_integration_test.zig");
     _ = @import("transport_disposition_test.zig");
     _ = @import("udp_tracker_test.zig");

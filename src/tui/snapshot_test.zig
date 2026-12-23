@@ -2,6 +2,7 @@
 //! every screen. To accept new screens: TUI_ACCEPT=1 zig build test-tui
 const std = @import("std");
 const api = @import("api.zig");
+const fixture = @import("fixture.zig");
 const grid = @import("grid.zig");
 const session = @import("session.zig");
 const Session = session.Session;
@@ -50,6 +51,11 @@ const cases = [_]Case{
     .{ .name = "tags-new", .keys = "t n \"seed box\"" },
     .{ .name = "no-torrents", .options = .{ .daemon = .{ .empty = true } } },
     .{ .name = "offline", .options = .{ .daemon = .{ .mode = .down } } },
+    .{ .name = "error-no-reason", .keys = "/ \"blender\" enter" },
+    .{ .name = "error", .keys = "/ \"blender\" enter", .options = .{ .daemon = .{ .failure = fixture.disk_full } } },
+    .{ .name = "error-80x24", .cols = 80, .rows = 24, .keys = "/ \"blender\" enter", .options = .{ .daemon = .{ .failure = fixture.disk_full } } },
+    .{ .name = "error-long", .keys = "/ \"blender\" enter", .options = .{ .daemon = .{ .failure = fixture.disk_gone } } },
+    .{ .name = "error-long-80x24", .cols = 80, .rows = 24, .keys = "/ \"blender\" enter", .options = .{ .daemon = .{ .failure = fixture.disk_gone } } },
     .{ .name = "login", .options = .{ .daemon = .{ .password = "secret" } }, .keys = "\"wrong\" enter" },
 };
 

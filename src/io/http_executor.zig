@@ -8,6 +8,8 @@ const ring_mod = @import("ring.zig");
 const dns_mod = @import("dns.zig");
 const ThreadpoolDnsJob = @import("../io/dns_threadpool.zig").DnsJob;
 const http = @import("http_parse.zig");
+const http_text = @import("../net/http_text.zig");
+const ChunkedDecoder = @import("http_chunked.zig").ChunkedDecoder;
 const url_mod = @import("../net/url.zig");
 const Url = url_mod.Url;
 const TlsStream = @import("tls.zig").TlsStream;
@@ -78,6 +80,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         active_count: u16 = 0,
         max_concurrent: u16,
         max_per_host: u16,
+        max_response_size: usize,
 
         dns_resolver: DnsResolver,
         pool: ConnectionPool = .{},
@@ -101,7 +104,6 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         pub const max_cookie_len = 512;
         pub const max_header_len = 256;
         pub const max_extra_headers = 4;
-        pub const max_response_size = 8 * 1024 * 1024;
 
         pub const RequestResult = struct {
             status: u16 = 0,
@@ -209,6 +211,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         pub const Config = struct {
             max_concurrent: u16 = 8,
             max_per_host: u16 = 3,
+            /// Largest reply, headers included, that is held in memory. Trackers
+            /// and web seeds are strangers, so it is small by default.
+            max_response_size: usize = 8 * 1024 * 1024,
             /// Optional `SO_BINDTODEVICE` interface name applied to DNS
             /// sockets created by the underlying `DnsResolver` (c-ares
             /// backend only — the threadpool backend stores it but cannot
@@ -240,17 +245,32 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             tls_handshake_bytes_sent: usize = 0,
             tls_handshake_bytes_received: usize = 0,
             deadline: i64 = 0,
+            /// The connection came from the pool, so the server may have closed
+            /// it already. See `retryOnFreshConnection`.
             pooled: bool = false,
+            /// The server may have some of the request.
+            request_sent: bool = false,
             /// Tracks how many body bytes have been written into target_buf.
             target_written: u32 = 0,
             /// Whether headers have been fully received (body start found).
             headers_done: bool = false,
+            /// Known once `headers_done` is set.
+            framing: Framing = .until_close,
+            /// Bytes arrived after the end of the response.
+            surplus: bool = false,
             /// Caller-owned completion used for socket / connect / send / recv.
             /// Only one io op is in flight per slot at a time, so a single
             /// completion is sufficient.
             completion: io_interface.Completion = .{},
             /// The backend holds `completion` and the buffer of its operation.
             op_in_flight: bool = false,
+
+            const Framing = union(enum) {
+                until_close,
+                /// Bytes that are still missing.
+                length: u64,
+                chunked: ChunkedDecoder,
+            };
 
             const State = enum {
                 free,
@@ -282,6 +302,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.pooled = false;
                 self.target_written = 0;
                 self.headers_done = false;
+                self.framing = .until_close;
+                self.surplus = false;
+                self.request_sent = false;
             }
         };
 
@@ -395,6 +418,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .deferred_jobs = std.ArrayList(Job).empty,
                 .max_concurrent = config.max_concurrent,
                 .max_per_host = config.max_per_host,
+                .max_response_size = config.max_response_size,
                 .dns_resolver = try initDnsResolver(allocator, io, config),
                 .slots = undefined,
             };
@@ -591,7 +615,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         self.closeFd(slot.fd);
                         slot.fd = -1;
                         slot.pooled = false;
-                        self.startConnect(slot, slot_idx);
+                        self.resolveAndConnect(slot, slot_idx);
                         return true;
                     };
                     self.buildAndSendTlsRequest(slot, slot_idx);
@@ -602,28 +626,54 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 }
             }
 
-            // Resolve DNS (async).
-            if (comptime use_custom_dns) {
-                self.startCustomDnsResolve(slot, slot_idx, host);
-            } else {
-                const result = self.dns_resolver.resolveAsync(
-                    host,
-                    slot.parsed.port,
-                    self.dns_event_fd,
-                ) catch {
-                    self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
-                    return true;
-                };
+            self.resolveAndConnect(slot, slot_idx);
+            return true;
+        }
 
-                switch (result) {
-                    .resolved => |addr| {
-                        slot.address = addr;
-                        self.startConnect(slot, slot_idx);
-                    },
-                    .pending => |dns_job| slot.dns_job = dns_job,
-                }
+        fn resolveAndConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
+            const host = slot.job.hostSlice();
+            slot.state = .dns_resolving;
+            if (comptime use_custom_dns) return self.startCustomDnsResolve(slot, slot_idx, host);
+
+            const result = self.dns_resolver.resolveAsync(host, slot.parsed.port, self.dns_event_fd) catch {
+                self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
+                return;
+            };
+            switch (result) {
+                .resolved => |addr| {
+                    slot.address = addr;
+                    self.startConnect(slot, slot_idx);
+                },
+                .pending => |dns_job| slot.dns_job = dns_job,
             }
+        }
 
+        /// Ends a request whose connection failed, or sends it again.
+        fn connectionFailed(self: *Self, slot: *RequestSlot, slot_idx: u16, err: anyerror) void {
+            if (self.retryOnFreshConnection(slot, slot_idx)) return;
+            self.completeSlot(slot_idx, .{ .err = err });
+        }
+
+        /// A server may close an idle connection at any time, and we learn of
+        /// it only when we use it. So a request that fails on a pooled
+        /// connection before any part of the response is sent once more on a
+        /// new one, within the same deadline. The server may have acted on it
+        /// although it did not answer. That does no harm for GET, but another
+        /// method is repeated only if none of it was sent.
+        fn retryOnFreshConnection(self: *Self, slot: *RequestSlot, slot_idx: u16) bool {
+            if (!slot.pooled or slot.recv_buf.items.len > 0) return false;
+            if (slot.request_sent and !std.mem.eql(u8, slot.job.methodSlice(), "GET")) return false;
+            self.closeFd(slot.fd);
+            slot.fd = -1;
+            slot.pooled = false;
+            slot.request_sent = false;
+            if (slot.tls_stream) |*tls| {
+                tls.deinit();
+                slot.tls_stream = null;
+            }
+            slot.tls_send_len = 0;
+            slot.tls_send_offset = 0;
+            self.resolveAndConnect(slot, slot_idx);
             return true;
         }
 
@@ -853,7 +903,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             };
             // Encrypt the request.
             _ = tls.writePlaintext(slot.send_buf.items) catch {
-                self.completeSlot(slot_idx, .{ .err = error.TlsWriteFailed });
+                self.connectionFailed(slot, slot_idx, error.TlsWriteFailed);
                 return;
             };
             slot.state = .sending;
@@ -971,29 +1021,16 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const slot_idx = self.slotIndex(slot);
             const n = switch (result) {
                 .send => |r| r catch |err| {
-                    // If pooled connection was stale, retry with fresh connect.
-                    if (slot.pooled and slot.state == .sending and slot.send_offset == 0) {
-                        self.closeFd(slot.fd);
-                        slot.fd = -1;
-                        slot.pooled = false;
-                        if (slot.tls_stream) |*tls| {
-                            tls.deinit();
-                            slot.tls_stream = null;
-                        }
-                        slot.tls_send_len = 0;
-                        slot.tls_send_offset = 0;
-                        self.startConnect(slot, slot_idx);
-                        return .disarm;
-                    }
-                    self.completeSlot(slot_idx, .{ .err = err });
+                    self.connectionFailed(slot, slot_idx, err);
                     return .disarm;
                 },
                 else => return .disarm,
             };
             if (n == 0) {
-                self.completeSlot(slot_idx, .{ .err = error.ConnectionClosed });
+                self.connectionFailed(slot, slot_idx, error.ConnectionClosed);
                 return .disarm;
             }
+            if (slot.state == .sending) slot.request_sent = true;
 
             if (slot.parsed.is_https and slot.state == .tls_handshaking) {
                 slot.tls_handshake_bytes_sent += n;
@@ -1078,7 +1115,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const slot_idx = self.slotIndex(slot);
             const n = switch (result) {
                 .recv => |r| r catch |err| {
-                    self.completeSlot(slot_idx, .{ .err = err });
+                    self.connectionFailed(slot, slot_idx, err);
                     return .disarm;
                 },
                 else => return .disarm,
@@ -1109,19 +1146,19 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             // HTTPS receiving: decrypt.
             if (slot.parsed.is_https and slot.tls_stream != null) {
                 if (n == 0) {
-                    self.tryCompleteResponse(slot, true);
+                    self.connectionClosed(slot, slot_idx);
                     return;
                 }
                 var tls = &(slot.tls_stream orelse return);
                 tls.feedRecv(slot.recv_tmp[0..n]) catch {
-                    self.completeSlot(slot_idx, .{ .err = error.TlsReadFailed });
+                    self.connectionFailed(slot, slot_idx, error.TlsReadFailed);
                     return;
                 };
                 // Read all available plaintext.
                 var plaintext_buf: [8192]u8 = undefined;
                 while (true) {
                     const pn = tls.readPlaintext(&plaintext_buf) catch {
-                        self.completeSlot(slot_idx, .{ .err = error.TlsReadFailed });
+                        self.connectionFailed(slot, slot_idx, error.TlsReadFailed);
                         return;
                     };
                     if (pn == 0) break;
@@ -1130,7 +1167,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         return;
                     };
                 }
-                if (self.isResponseComplete(slot)) {
+                if (isResponseComplete(slot)) {
                     self.finishResponse(slot, slot_idx);
                 } else {
                     self.submitRecv(slot, slot_idx);
@@ -1140,7 +1177,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             // Plain HTTP receiving.
             if (n == 0) {
-                self.tryCompleteResponse(slot, true);
+                self.connectionClosed(slot, slot_idx);
                 return;
             }
 
@@ -1149,50 +1186,63 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return;
             };
 
-            if (self.isResponseComplete(slot)) {
+            if (isResponseComplete(slot)) {
                 self.finishResponse(slot, slot_idx);
             } else {
                 self.submitRecv(slot, slot_idx);
             }
         }
 
-        /// Append received data, routing body bytes to target_buf when set.
+        /// Take received bytes: the head goes into `recv_buf`, the decoded body
+        /// into `target_buf` or behind the head.
         fn appendRecvData(self: *Self, slot: *RequestSlot, data: []const u8) !void {
-            if (slot.job.target_buf == null) {
-                // No target buffer -- accumulate everything in recv_buf as before.
-                if (slot.recv_buf.items.len > max_response_size or
-                    data.len > max_response_size - slot.recv_buf.items.len)
-                {
-                    return error.ResponseTooLarge;
-                }
-                try slot.recv_buf.appendSlice(self.allocator, data);
-                return;
-            }
+            if (slot.headers_done) return self.appendBody(slot, data);
 
-            if (!slot.headers_done) {
-                // Haven't found the end of headers yet -- accumulate in recv_buf.
-                if (slot.recv_buf.items.len > max_response_size or
-                    data.len > max_response_size - slot.recv_buf.items.len)
-                {
-                    return error.ResponseTooLarge;
-                }
-                try slot.recv_buf.appendSlice(self.allocator, data);
+            try self.appendRecvBuf(slot, data);
+            const body_start = http.findBodyStart(slot.recv_buf.items) orelse return;
+            slot.headers_done = true;
+            // The head ends in `data`, so the start of the body is there too.
+            const body = data[data.len - (slot.recv_buf.items.len - body_start) ..];
+            slot.recv_buf.shrinkRetainingCapacity(body_start);
 
-                // Check if headers are now complete.
-                if (http.findBodyStart(slot.recv_buf.items)) |body_start| {
-                    slot.headers_done = true;
-                    // Any body bytes already in recv_buf need to go to target_buf.
-                    const body_bytes = slot.recv_buf.items[body_start..];
-                    if (body_bytes.len > 0) {
-                        self.writeToTargetBuf(slot, body_bytes);
-                    }
-                    // Trim recv_buf to just the headers (keep for finishResponse).
-                    slot.recv_buf.shrinkRetainingCapacity(body_start);
-                }
-            } else {
-                // Headers done -- write body bytes directly to target buffer.
-                self.writeToTargetBuf(slot, data);
+            const headers = slot.recv_buf.items;
+            slot.framing = if (try http_text.isChunked(headers))
+                .{ .chunked = .{} }
+            else if (http.parseContentLength(headers)) |length|
+                .{ .length = length }
+            else
+                .until_close;
+            try self.appendBody(slot, body);
+        }
+
+        fn appendBody(self: *Self, slot: *RequestSlot, data: []const u8) !void {
+            var rest = data;
+            switch (slot.framing) {
+                .until_close => return self.storeBody(slot, data),
+                .length => |*left| {
+                    const n: usize = @intCast(@min(left.*, data.len));
+                    try self.storeBody(slot, data[0..n]);
+                    left.* -= n;
+                    rest = data[n..];
+                },
+                .chunked => |*decoder| {
+                    while (try decoder.next(&rest)) |run| try self.storeBody(slot, run);
+                },
             }
+            if (rest.len > 0) slot.surplus = true;
+        }
+
+        fn storeBody(self: *Self, slot: *RequestSlot, data: []const u8) !void {
+            if (slot.job.target_buf != null) self.writeToTargetBuf(slot, data) else try self.appendRecvBuf(slot, data);
+        }
+
+        fn appendRecvBuf(self: *Self, slot: *RequestSlot, data: []const u8) !void {
+            if (slot.recv_buf.items.len > self.max_response_size or
+                data.len > self.max_response_size - slot.recv_buf.items.len)
+            {
+                return error.ResponseTooLarge;
+            }
+            try slot.recv_buf.appendSlice(self.allocator, data);
         }
 
         /// Write body bytes into the job's target buffer.
@@ -1207,36 +1257,26 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             }
         }
 
-        fn isResponseComplete(self: *Self, slot: *RequestSlot) bool {
-            _ = self;
-            const data = slot.recv_buf.items;
-            const body_start = http.findBodyStart(data) orelse return false;
-
-            if (slot.job.target_buf != null) {
-                // With target_buf: headers are in recv_buf, body is in target_buf.
-                // Content-Length check uses target_written.
-                if (http.parseContentLength(data[0..body_start])) |cl| {
-                    return slot.target_written >= cl;
-                }
-                return false;
-            }
-
-            // Without target_buf: everything is in recv_buf.
-            if (http.parseContentLength(data[0..body_start])) |cl| {
-                const body_end = http.bodyEndOffset(body_start, cl) orelse return false;
-                return data.len >= body_end;
-            }
-            // No Content-Length -- check for Connection: close pattern (wait for EOF).
-            return false;
+        fn isResponseComplete(slot: *const RequestSlot) bool {
+            if (!slot.headers_done) return false;
+            return switch (slot.framing) {
+                .until_close => false,
+                .length => |left| left == 0,
+                .chunked => |decoder| decoder.state == .done,
+            };
         }
 
-        fn tryCompleteResponse(self: *Self, slot: *RequestSlot, eof: bool) void {
-            const slot_idx = self.slotIndex(slot);
-            if (eof or self.isResponseComplete(slot)) {
-                self.finishResponse(slot, slot_idx);
-            } else {
-                self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
+        /// The server closed the connection before the response was complete.
+        fn connectionClosed(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
+            if (!slot.headers_done) return self.connectionFailed(slot, slot_idx, error.ConnectionClosed);
+            switch (slot.framing) {
+                .chunked => |decoder| if (!decoder.hasWholeBody()) {
+                    self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
+                    return;
+                },
+                .until_close, .length => {},
             }
+            self.finishResponse(slot, slot_idx);
         }
 
         fn finishResponse(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
@@ -1266,11 +1306,11 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             }
 
             // Check if connection is reusable BEFORE completing (which frees the slot).
-            const reusable = if (body_start) |bs|
-                !http.parseConnectionClose(data[0..bs]) and
-                    http.parseContentLength(data[0..bs]) != null
-            else
-                false;
+            const reusable = isResponseComplete(slot) and !slot.surplus and
+                !http.parseConnectionClose(data[0..body_start.?]) and
+                // Both a length and chunks: someone on the way may disagree
+                // about where this response ends.
+                (slot.framing != .chunked or http_text.findHeader(data[0..body_start.?], "content-length") == null);
 
             // Return connection (and, for HTTPS, the established TLS stream)
             // to the pool before completing the slot.
@@ -1410,6 +1450,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .slots = slots,
                 .max_concurrent = 1,
                 .max_per_host = 1,
+                .max_response_size = 1024,
                 .dns_resolver = try DnsResolver.init(allocator, .{}),
                 .deferred_jobs = std.ArrayList(Job).empty,
             };
@@ -1645,6 +1686,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .slots = slots,
                 .max_concurrent = 1,
                 .max_per_host = 1,
+                .max_response_size = 1024,
                 .dns_resolver = try initDnsResolver(allocator, &io, .{}),
                 .deferred_jobs = std.ArrayList(Job).empty,
             };

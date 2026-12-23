@@ -205,9 +205,6 @@ pub const Hostility = struct {
     /// the kernel does. Otherwise it gets a number that was never used, and
     /// then `SimIO` notices when somebody still uses the old one.
     fd_reuse: f32 = 0,
-    /// After a failed fsync, reads still return the lost bytes from the page
-    /// cache, as on ext4 and XFS. Otherwise the bytes are gone at once.
-    stale_cache: f32 = 0,
 
     /// A tidy kernel, for tests that check the exact behaviour of `SimIO`.
     pub const none: Hostility = .{};
@@ -222,7 +219,6 @@ pub const Hostility = struct {
         .cancel_loses = 0.5,
         .inline_callback = 0.2,
         .fd_reuse = 0.5,
-        .stale_cache = 1,
     };
 
     /// Also fails operations. Only for simulations that check safety, or
@@ -547,6 +543,13 @@ pub const SimFile = struct {
     /// An fsync failed: nothing written so far will reach the disk.
     fn losePending(self: *SimFile) void {
         self.lost.setUnion(self.pending_dirty);
+    }
+
+    /// Forget the lost bytes, which only the page cache still holds.
+    fn dropLost(self: *SimFile) void {
+        var it = self.lost.iterator(.{});
+        while (it.next()) |i| self.pending_dirty.unset(i);
+        self.lost.unsetAll();
     }
 
     fn writePendingBytes(
@@ -1024,6 +1027,12 @@ pub const SimIO = struct {
         while (it.next()) |entry| entry.value_ptr.dropPending();
         var path_it = self.path_file_state.iterator();
         while (path_it.next()) |entry| entry.value_ptr.dropPending();
+    }
+
+    /// What `fadvise(DONTNEED)` does: reads of clean pages go to the disk
+    /// again. The daemon calls it on the real file, so a test has to call this.
+    pub fn dropPageCache(self: *SimIO, fd: posix.fd_t) void {
+        if (self.file_state.getPtr(fd)) |file| file.dropLost();
     }
 
     /// Enqueue `fd` so the next `socket()` submission returns it
@@ -2340,9 +2349,7 @@ pub const SimIO = struct {
         if (r.float(f32) < self.config.faults.fsync_error_probability) fault = error.InputOutput;
         if (self.takeFdFault(op.fd, "fsync")) |err| fault = err;
         if (fault) |err| {
-            if (self.fileStatePtrForFd(op.fd) catch null) |sf| {
-                if (self.rng.random().float(f32) < self.config.hostility.stale_cache) sf.losePending() else sf.dropPending();
-            }
+            if (self.fileStatePtrForFd(op.fd) catch null) |sf| sf.losePending();
             return err;
         }
         // Success: promote dirty pending bytes into durable. This is
