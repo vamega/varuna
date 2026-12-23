@@ -11,102 +11,9 @@ const TtlBounds = dns.TtlBounds;
 const Config = dns.Config;
 const applyBindDevice = @import("../net/socket.zig").applyBindDevice;
 
-/// Hand-written subset of ares.h. `ares_options` is caller-allocated, so its
-/// layout must match the C header.
-const c = struct {
-    pub const ares_channel_t = opaque {};
-    pub const ares_socket_t = c_int;
-    pub const ARES_SOCKET_BAD: ares_socket_t = -1;
-    pub const ARES_GETSOCK_MAXNUM = 16;
-    pub const ARES_LIB_INIT_ALL: c_int = 1 << 0;
-    pub const ARES_OPT_TRIES: c_int = 1 << 2;
-    pub const ARES_OPT_TIMEOUTMS: c_int = 1 << 13;
-
-    pub const ARES_SUCCESS: c_int = 0;
-    pub const ARES_ENOTFOUND: c_int = 4;
-    pub const ARES_ENOTIMP: c_int = 5;
-    pub const ARES_EREFUSED: c_int = 6;
-    pub const ARES_ECONNREFUSED: c_int = 11;
-    pub const ARES_ETIMEOUT: c_int = 12;
-
-    pub const ares_options = extern struct {
-        flags: c_int,
-        timeout: c_int,
-        tries: c_int,
-        ndots: c_int,
-        udp_port: c_ushort,
-        tcp_port: c_ushort,
-        socket_send_buffer_size: c_int,
-        socket_receive_buffer_size: c_int,
-        servers: ?*anyopaque,
-        nservers: c_int,
-        domains: ?[*]?[*:0]u8,
-        ndomains: c_int,
-        lookups: ?[*:0]u8,
-        sock_state_cb: ?*const anyopaque,
-        sock_state_cb_data: ?*anyopaque,
-        sortlist: ?*anyopaque,
-        nsort: c_int,
-        ednspsz: c_int,
-        resolvconf_path: ?[*:0]u8,
-        hosts_path: ?[*:0]u8,
-        udp_max_queries: c_int,
-        maxtimeout: c_int,
-        qcache_max_ttl: c_uint,
-        evsys: c_uint,
-        server_failover_opts: extern struct {
-            retry_chance: c_ushort,
-            retry_delay: usize,
-        },
-    };
-
-    pub const ares_addrinfo_hints = extern struct {
-        ai_flags: c_int,
-        ai_family: c_int,
-        ai_socktype: c_int,
-        ai_protocol: c_int,
-    };
-
-    pub const ares_addrinfo_node = extern struct {
-        ai_ttl: c_int,
-        ai_flags: c_int,
-        ai_family: c_int,
-        ai_socktype: c_int,
-        ai_protocol: c_int,
-        ai_addrlen: posix.socklen_t,
-        ai_addr: ?*posix.sockaddr,
-        ai_next: ?*ares_addrinfo_node,
-    };
-
-    pub const ares_addrinfo = extern struct {
-        cnames: ?*anyopaque,
-        nodes: ?*ares_addrinfo_node,
-        name: ?[*:0]u8,
-    };
-
-    pub const ares_sock_create_callback = *const fn (ares_socket_t, c_int, ?*anyopaque) callconv(.c) c_int;
-    pub const ares_addrinfo_callback = *const fn (?*anyopaque, c_int, c_int, ?*ares_addrinfo) callconv(.c) void;
-
-    pub extern "c" fn ares_library_init(flags: c_int) c_int;
-    pub extern "c" fn ares_library_cleanup() void;
-    pub extern "c" fn ares_init_options(channel: *?*ares_channel_t, options: *const ares_options, optmask: c_int) c_int;
-    pub extern "c" fn ares_destroy(channel: *ares_channel_t) void;
-    pub extern "c" fn ares_set_socket_callback(channel: ?*ares_channel_t, callback: ares_sock_create_callback, user_data: ?*anyopaque) void;
-    pub extern "c" fn ares_getaddrinfo(
-        channel: *ares_channel_t,
-        node: [*:0]const u8,
-        service: ?[*:0]const u8,
-        hints: *const ares_addrinfo_hints,
-        callback: ares_addrinfo_callback,
-        arg: ?*anyopaque,
-    ) void;
-    pub extern "c" fn ares_freeaddrinfo(ai: *ares_addrinfo) void;
-    pub extern "c" fn ares_getsock(channel: *const ares_channel_t, socks: [*]ares_socket_t, numsocks: c_int) c_int;
-    pub extern "c" fn ares_process_fd(channel: *ares_channel_t, read_fd: ares_socket_t, write_fd: ares_socket_t) void;
-    // Used only by tests.
-    pub extern "c" fn ares_set_servers_ports_csv(channel: *ares_channel_t, servers: [*:0]const u8) c_int;
-    pub extern "c" fn ares_queue_active_queries(channel: *const ares_channel_t) usize;
-};
+/// `ares_options` is allocated here and read by the library, and has grown over
+/// time. So its layout comes from the headers of the library that is linked.
+const c = @import("cares_c");
 
 /// Async DNS resolver backed by c-ares, integrated with io_uring via POLL_ADD.
 ///
@@ -186,7 +93,7 @@ pub const DnsResolver = struct {
         const lib_rc = c.ares_library_init(c.ARES_LIB_INIT_ALL);
         if (lib_rc != c.ARES_SUCCESS) return error.CaresLibraryInitFailed;
 
-        var opts: c.ares_options = std.mem.zeroes(c.ares_options);
+        var opts: c.struct_ares_options = std.mem.zeroes(c.struct_ares_options);
         opts.timeout = default_query_timeout_ms;
         opts.tries = 2;
 
@@ -392,7 +299,7 @@ pub const DnsResolver = struct {
         // ares_getaddrinfo wants a hints struct; AF_UNSPEC + flags = 0
         // matches the prior ares_gethostbyname behavior (whichever family
         // the resolver returns first).
-        var hints: c.ares_addrinfo_hints = std.mem.zeroes(c.ares_addrinfo_hints);
+        var hints: c.struct_ares_addrinfo_hints = std.mem.zeroes(c.struct_ares_addrinfo_hints);
         hints.ai_family = posix.AF.UNSPEC;
 
         const request = try self.allocator.create(Request);
@@ -555,7 +462,7 @@ pub const DnsResolver = struct {
         arg: ?*anyopaque,
         status: c_int,
         _timeouts: c_int,
-        ai: ?*c.ares_addrinfo,
+        ai: [*c]c.struct_ares_addrinfo,
     ) callconv(.c) void {
         _ = _timeouts;
         const request: *Request = @ptrCast(@alignCast(arg));
@@ -579,12 +486,12 @@ pub const DnsResolver = struct {
             return;
         }
 
-        const info = ai orelse {
+        const info: *c.struct_ares_addrinfo = ai orelse {
             request.err = error.DnsResolutionFailed;
             request.done = true;
             return;
         };
-        const node = info.nodes orelse {
+        const node: *c.struct_ares_addrinfo_node = info.nodes orelse {
             request.err = error.DnsResolutionFailed;
             request.done = true;
             return;
@@ -623,13 +530,14 @@ fn caresGetSock(
     read_fds: *[DnsResolver.max_ares_fds]c.ares_socket_t,
     write_fds: *[DnsResolver.max_ares_fds]c.ares_socket_t,
 ) usize {
-    var raw_fds: [c.ARES_GETSOCK_MAXNUM]c.ares_socket_t = undefined;
+    const max_sockets: usize = c.ARES_GETSOCK_MAXNUM;
+    var raw_fds: [max_sockets]c.ares_socket_t = undefined;
     const bitmask: c_uint = @bitCast(c.ares_getsock(channel, &raw_fds, c.ARES_GETSOCK_MAXNUM));
 
     var count: usize = 0;
-    for (0..c.ARES_GETSOCK_MAXNUM) |i| {
+    for (0..max_sockets) |i| {
         const has_read = (bitmask & (@as(c_uint, 1) << @intCast(i))) != 0;
-        const has_write = (bitmask & (@as(c_uint, 1) << @intCast(i + c.ARES_GETSOCK_MAXNUM))) != 0;
+        const has_write = (bitmask & (@as(c_uint, 1) << @intCast(i + max_sockets))) != 0;
 
         if (!has_read and !has_write) continue;
         if (count >= DnsResolver.max_ares_fds) break;
