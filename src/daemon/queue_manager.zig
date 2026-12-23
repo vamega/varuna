@@ -529,6 +529,18 @@ const FakeQueue = struct {
         }
         return count;
     }
+
+    /// The most that may run after the next pass. When a download finishes, it
+    /// can take the upload slot of a torrent that is still checked, and a check
+    /// cannot be stopped. Until it ends there is one too many, but no other
+    /// torrent starts.
+    fn mostRunning(self: *const FakeQueue, finished: bool, limit: i32) i32 {
+        if (limit < 0) return std.math.maxInt(i32);
+        for (&self.all) |*s| {
+            if (s.state == .checking and s.finished == finished) return @max(limit, self.running(finished));
+        }
+        return limit;
+    }
 };
 
 test "a torrent that is checked or fetches its metadata holds its slot" {
@@ -574,6 +586,23 @@ test "a torrent holds its slot while its files move" {
     try std.testing.expectEqual(.checking, q.all[1].state);
 }
 
+test "a finished download waits for a check that it takes the upload slot of" {
+    var q: FakeQueue = undefined;
+    try q.init(.{ .max_active_uploads = 1 });
+    defer q.deinit();
+    for (&q.all) |*s| s.* = .{ .state = .queued, .finished = true };
+    q.all[0].state = .seeding;
+    q.all[1].state = .checking;
+    q.enforce();
+    // The check goes on, and nothing else starts.
+    try std.testing.expectEqual(2, q.running(true));
+    try std.testing.expectEqual(.seeding, q.all[0].state);
+    q.all[1].state = .seeding;
+    q.enforce();
+    try std.testing.expectEqual(.queued, q.all[1].state);
+    try std.testing.expectEqual(1, q.running(true));
+}
+
 test "stopped, failed and forced torrents hold no slot" {
     for ([_]FakeSession{
         .{ .state = .paused },
@@ -610,13 +639,15 @@ test "the queue changes a torrent once per user action or finished download" {
         }
         for (0..12) |_| {
             for (0..12) |_| {
+                const most_downloads = q.mostRunning(false, config.max_active_downloads);
+                const most_uploads = q.mostRunning(true, config.max_active_uploads);
                 q.enforce();
                 for (&q.all, 0..) |*s, i| {
                     s.advance(random);
                     if (random.uintLessThan(u8, 4) == 0) q.endMove(i);
                 }
-                if (config.max_active_downloads >= 0) try std.testing.expect(q.running(false) <= config.max_active_downloads);
-                if (config.max_active_uploads >= 0) try std.testing.expect(q.running(true) <= config.max_active_uploads);
+                try std.testing.expect(q.running(false) <= most_downloads);
+                try std.testing.expect(q.running(true) <= most_uploads);
             }
             for (&q.all) |*s| {
                 try std.testing.expect(s.changes <= 1);

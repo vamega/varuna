@@ -265,6 +265,7 @@ const FaultKnobs = struct {
     send_error_probability: f32 = 0.0,
     recv_latency_ns: u64 = 0,
     send_latency_ns: u64 = 0,
+    encryption_mode: mse.EncryptionMode = .preferred,
 };
 
 fn runSimultaneous(seed: u64) !RunResult {
@@ -294,7 +295,7 @@ fn runSimultaneousFaults(seed: u64, knobs: FaultKnobs) !RunResult {
     };
     defer el.deinit();
     el.random = Random.simRandom(seed);
-    el.encryption_mode = .preferred;
+    el.encryption_mode = knobs.encryption_mode;
     el.hasher = try Hasher.simInit(allocator, seed ^ 0xa5a5);
 
     // ── Torrent context (info-hash registration drives the MSE
@@ -362,10 +363,10 @@ fn runSimultaneousFaults(seed: u64, knobs: FaultKnobs) !RunResult {
     // `addInboundPeer` parks the EL slot in `.inbound_handshake_recv`
     // with a recv submitted on peer.handshake_buf. The peer's
     // initiator drives Ya + PadA into the socket; the EL detects the
-    // non-BT first byte via `detectAndHandleInboundMse` and starts
-    // the MSE responder. Both halves of the socketpair must be live
-    // before `addInboundPeer` arms the recv (otherwise the partner
-    // is closed when the recv parks).
+    // key by its first bytes and starts the MSE responder. Both
+    // halves of the socketpair must be live before `addInboundPeer`
+    // arms the recv (otherwise the partner is closed when the recv
+    // parks).
     const in_addr = net.Address.initIp4(.{ 10, 0, 0, 2 }, 6881);
     const in_slot = try el.addInboundPeer(tid, in_local, in_addr);
 
@@ -434,6 +435,24 @@ test "MSE simultaneous inbound+outbound handshake completes (single seed sanity)
     try testing.expectEqual(PeerMseDriver.Outcome.complete, result.in_outcome);
     try testing.expect(result.el_outbound_completed);
     try testing.expect(result.el_inbound_completed);
+}
+
+/// The first seed whose inbound peer has a key with this first byte.
+fn seedWithKeyByte(byte: u8) u64 {
+    var seed: u64 = 1;
+    while (true) : (seed += 1) {
+        var random = Random.simRandom(seed ^ 0xbeef_0002);
+        if (mse.MseInitiatorHandshake.init(&random, @splat(0), .forced).public_key[0] == byte) return seed;
+    }
+}
+
+test "an encrypted peer is accepted when its key starts like a plaintext handshake" {
+    const seed = seedWithKeyByte(varuna.net.peer_wire.protocol_length);
+    for ([_]mse.EncryptionMode{ .forced, .preferred, .enabled }) |mode| {
+        const result = try runSimultaneousFaults(seed, .{ .encryption_mode = mode });
+        try testing.expectEqual(.complete, result.in_outcome);
+        try testing.expect(result.el_inbound_completed);
+    }
 }
 
 test "MSE removePeer during in-flight handshake — does not crash or corrupt next slot" {

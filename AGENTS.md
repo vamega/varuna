@@ -102,13 +102,20 @@ Reference repos under `reference-codebases/`:
 - `libxev` - mitchellh/libxev
 - `zio` - lalinsky/zio
 
+Before you hand over a change, run `zig build verify` (1 to 3 minutes on 12 idle cores, 10 when they are busy and everything must be compiled; `-- --full` runs every check, and a machine with fewer than 4 cores gets the smaller `-- --small` set). It runs at most three checks at a time (`JOBS=n` changes that), prints one line for each at the end with its result, time and log, and exits non-zero if one fails. It also compiles what `zig build` and `zig build test` leave out: the terminal client, the soak test, and the epoll and macOS code. A new build step must be added to `src/automation/verify.zig`, either to run or to leave out with a reason. A `known bug` is a check that a daemon bug fails today; it turns into a failure when the bug is fixed, and then its `known_bug` mark must go.
+
 Core commands:
+- `zig build verify`
+- `zig build compile-all` / `zig build check-all` - compile or only type-check every program and test
+- `zig build test-scenarios` - harder transfers between daemons (`-- <name>` runs one)
+- `zig build test-qbittorrent` - transfers with a real qBittorrent (`-- <cell>` runs one; needs `nix develop .#performance-tools`)
 - `zig build`
 - `zig build test`
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build bench`
-- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`
+- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`, which only checks that the entries still fit the source
+- `zig build perf-history -- --runs 7` - measures a transfer and idle torrents, and compares with earlier runs on this machine (`perf/README.md`)
 - `zig build test-swarm`
 - `zig build perf-swarm-backends`
 - `zig build perf-real-torrents -- ...`
@@ -117,6 +124,10 @@ Core commands:
 - `zig build sim-daemon -- --seed N` / `--shrink N` (repeat or shorten a failure of the whole-daemon simulation)
 - `zig build sim-daemon-long` (new seeds for 10 minutes; run it after changes to sessions, peers or trackers)
 - `zig build test-ctl-e2e`
+- `zig build test-syscalls`
+- `zig build test-api-compat` - compares the WebAPI with a real qBittorrent (needs `nix develop .#performance-tools`)
+- `zig build test-magnets` - magnet links with varuna and a real qBittorrent (needs `nix develop .#performance-tools`)
+- `zig build test-restart-e2e` - stops and kills real daemons, and checks that their torrents come back
 - `zig build validate-strace -- <strace-summary-file>`
 - `zig build trace-syscalls -- ...`
 - `zig build perf-stat -- ...`
@@ -170,9 +181,10 @@ Daemon paths that must use `io_uring`:
 `varuna-ctl`, `varuna-tui` and `varuna-tools` are different: standard library I/O is acceptable there.
 
 Allowed daemon exceptions (background threads only):
-- SQLite operations -- the resume database (`src/storage/state_db.zig`) is opened with `SQLITE_OPEN_FULLMUTEX`, so SQLite's own internal mutex serialises concurrent access. The shared `ResumeDb` connection (held in `SessionManager.resume_db`) is intentionally accessed concurrently from worker threads (`TorrentSession.startWorker` background init), RPC handlers (settings / tracker-overrides loads), and the `QueueManager` (queue position persistence). The single hard invariant: never call SQLite from the event-loop thread, since SQLite syscalls block.
+- SQLite operations -- SQLite blocks, so never call it on the event-loop thread while the loop runs. The resume database has one writer: `src/storage/torrent_store_writer.zig`. The event loop queues a change there and gets a ticket; wait for the ticket before you delete or move files. `src/daemon/torrent_restorer.zig` reads the torrents of the last run on its own thread, and the thread that starts a new torrent reads its old settings. Each opens its own connection. Direct use is fine before the event loop starts and after it ends.
 - CPU-bound piece hashing -- the hasher thread pool in `src/io/hasher.zig`
 - one-time file creation, directory setup, and truncation during `PieceStore.init`
+- one-time `stat` of a torrent's files before they are created, on the thread that starts it (`TorrentSession.checkFiles`)
 - stdout logging
 - test helpers that simulate peers or trackers
 - `uname` for runtime probing
@@ -180,7 +192,7 @@ Allowed daemon exceptions (background threads only):
 
 **Do not spawn background threads for I/O.** If something needs to happen concurrently, submit it as io_uring SQEs. Background threads are only for CPU-bound work (hashing) and APIs that cannot use io_uring (SQLite, DNS without c-ares). The multi-tracker announce thread pool and the `startWorker` blocking-I/O patterns are known violations being removed.
 
-When adding daemon I/O, use the ring or event loop and verify with `strace -f -yy -c` that it routes through `io_uring_enter`.
+When adding daemon I/O, use the ring or event loop and run `zig build test-syscalls`: it traces daemons in a real transfer and names every file or network call outside `io_uring`, with its stack. A new exception needs a rule in `src/automation/syscall_policy.zig` and a line in this section.
 
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 

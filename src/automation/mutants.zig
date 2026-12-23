@@ -10,8 +10,9 @@ const Edit = struct { name: []const u8, file: []const u8, old: []const u8, new: 
 /// What a build of the daemon and its tests reads, apart from `vendor`.
 const copied = [_][]const u8{ "build", "build.zig", "build.zig.zon", "src", "tests", "testdata", "test", "scripts" };
 const max_file_bytes = 4 * 1024 * 1024;
-/// A mutant may hang. The unmodified suite takes well under a minute.
-const test_timeout = "300";
+/// A mutant may hang. The build and the unmodified suite take about 400 s on a
+/// busy machine.
+const test_timeout = "900";
 
 const Verdict = enum { caught, survived, stale, failed_to_run };
 

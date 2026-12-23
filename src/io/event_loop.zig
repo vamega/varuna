@@ -3925,6 +3925,33 @@ test "peer candidates persist when connection capacity is exhausted" {
     try std.testing.expectEqual(@as(u32, 0), el.half_open_count);
 }
 
+test "a peer that closes the connection is dialed again after 30 seconds" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .socket_capacity = 4 }), 0);
+    defer el.deinit();
+    el.clock = Clock.simAtSecs(1000);
+    el.encryption_mode = .disabled;
+    el.transport_disposition = .tcp_only;
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0xA1), .peer_id = @splat(0xB2) });
+    try std.testing.expect(try el.enqueuePeerCandidate(net.Address.initIp4(.{ 127, 0, 0, 10 }, 6882), tid, .tracker));
+
+    el.processPeerCandidates();
+    try std.testing.expectEqual(@as(u32, 1), el.peer_count);
+    // libtorrent does this while it still has the connection of the time before
+    // a restart, so the first attempt of a restarted seed can fail.
+    el.removePeer(el.getTorrentContext(tid).?.peer_slots.items[0]);
+    for (0..4) |_| try el.tick();
+    try std.testing.expectEqual(@as(u32, 0), el.peer_count);
+
+    el.clock.advanceSecs(29);
+    el.processPeerCandidates();
+    try std.testing.expectEqual(@as(u32, 0), el.peer_count);
+    el.clock.advanceSecs(1);
+    el.processPeerCandidates();
+    try std.testing.expectEqual(@as(u32, 1), el.peer_count);
+}
+
 test "established peer count excludes half-open candidates" {
     var el = try EventLoop.initBare(std.testing.allocator, 0);
     defer el.deinit();
