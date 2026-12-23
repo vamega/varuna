@@ -83,6 +83,7 @@ Reference repos under `reference-codebases/`:
 Core commands:
 - `zig build`
 - `zig build test`
+- `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build bench`
 - `zig build test-swarm`
@@ -159,6 +160,12 @@ For the simulation-first testing model and the IO abstraction that backs it, see
 
 ## Testing
 Write unit tests inline with `test` blocks. Put broader scenarios under `tests/`. Prioritize protocol correctness, piece verification, persistence safety, and performance regressions. Name tests after behavior, for example `test "rejects invalid bencode length"`.
+
+Keep the suite cheap to build and run:
+- List each new `tests/*_test.zig` file in `tests/all.zig`; a test fails if one is missing. Do not add another program to `test_step`: every test program compiles varuna again.
+- Wait for the event a test needs instead of sleeping. `tests/rpc_poll.zig` does this for `ApiServer` tests.
+- Simulation tests use `Hasher.simInit`, not hasher threads, so that results do not depend on machine speed.
+- Do not pass `-fno-llvm` on aarch64: Zig 0.17.1 then uses memory without limit.
 
 ## Commits And PRs
 Use short imperative commit subjects, for example `storage: add piece file mapper`. Keep commits scoped to one subsystem. PRs should include intent, design tradeoffs, test coverage, and benchmark deltas for performance-sensitive changes.

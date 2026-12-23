@@ -6,10 +6,10 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const rpc_poll = @import("rpc_poll.zig");
 
 const fs = @import("fs_compat");
 const net = @import("net_compat");
-const thread = @import("thread_compat");
 const bencode = varuna.torrent.bencode;
 const metainfo = varuna.torrent.metainfo;
 const rpc_server = varuna.rpc.server;
@@ -130,14 +130,6 @@ const TrackingFailAllocator = struct {
         }
     }
 };
-
-fn pollFor(server: *rpc_server.ApiServer, ms: u32) void {
-    var i: u32 = 0;
-    while (i < ms / 5) : (i += 1) {
-        _ = server.poll() catch break;
-        thread.sleep(5 * std.time.ns_per_ms);
-    }
-}
 
 fn listenPort(server: *const rpc_server.ApiServer) !u16 {
     var addr: posix.sockaddr = undefined;
@@ -418,7 +410,10 @@ test "memory safety validation: RPC Content-Length overflow returns request too 
     );
     _ = try posix.write(client_fd, request);
 
-    pollFor(&server, 200);
+    try rpc_poll.untilReadable(&server, client_fd);
+    var response_buf: [256]u8 = undefined;
+    const n = try posix.read(client_fd, &response_buf);
+    try std.testing.expect(std.mem.startsWith(u8, response_buf[0..n], "HTTP/1.1 413"));
 }
 
 test "memory safety validation: HTTP executor Content-Length arithmetic rejects overflowing response size" {

@@ -29,10 +29,10 @@
 
 const std = @import("std");
 const net = @import("net_compat");
-const thread = @import("thread_compat");
 const linux = std.os.linux;
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const rpc_poll = @import("rpc_poll.zig");
 const rpc_server = varuna.rpc.server;
 const rpc_handlers = varuna.rpc.handlers;
 const rpc_sync = varuna.rpc.sync;
@@ -48,14 +48,6 @@ fn echoHandler(allocator: std.mem.Allocator, request: rpc_server.Request) rpc_se
         request.body.len,
     }) catch return .{ .status = 500, .body = "{\"error\":\"alloc\"}" };
     return .{ .body = body, .owned_body = body };
-}
-
-fn pollFor(server: *rpc_server.ApiServer, ms: u32) void {
-    var i: u32 = 0;
-    while (i < ms / 5) : (i += 1) {
-        _ = server.poll() catch break;
-        thread.sleep(5 * std.time.ns_per_ms);
-    }
 }
 
 fn listenPort(server: *const rpc_server.ApiServer) !u16 {
@@ -107,7 +99,7 @@ fn driveClient(server: *rpc_server.ApiServer, port: u16, strategy: CloseStrategy
     }
 
     // Give the server a chance to accept the connection.
-    pollFor(server, 30);
+    rpc_poll.settle(server);
 
     if (strategy == .close_mid_request) {
         // Write only part of the request line (no terminator). The
@@ -115,7 +107,7 @@ fn driveClient(server: *rpc_server.ApiServer, port: u16, strategy: CloseStrategy
         // submits a fresh recv. Closing the socket then triggers EOF
         // on that pending recv.
         _ = posix.write(client_fd, "GET /api/v2/probe") catch {};
-        pollFor(server, 30);
+        rpc_poll.settle(server);
         return;
     }
 
@@ -131,31 +123,17 @@ fn driveClient(server: *rpc_server.ApiServer, port: u16, strategy: CloseStrategy
         // Don't read; close while the server's send is in flight.
         // The server's send_op completion may still fire; the
         // generation filter on the next recv will handle it.
-        pollFor(server, 30);
+        rpc_poll.settle(server);
         return;
     }
 
-    // Happy path: poll until the server has had time to handle, then
-    // drain the response with a non-blocking read.
-    pollFor(server, 100);
+    // Happy path: wait for the response, then drain it.
+    try rpc_poll.untilReadable(server, client_fd);
 
     var resp_buf: [4096]u8 = undefined;
-    var attempts: u32 = 0;
-    while (attempts < 10) : (attempts += 1) {
-        const n = posix.read(client_fd, &resp_buf) catch |err| switch (err) {
-            error.WouldBlock => {
-                pollFor(server, 30);
-                continue;
-            },
-            else => return,
-        };
-        if (n == 0) break;
-        if (n > 0) {
-            // Sanity-check: response starts with the HTTP/1.1 status line.
-            try std.testing.expect(std.mem.startsWith(u8, resp_buf[0..n], "HTTP/1.1 "));
-            break;
-        }
-    }
+    const n = posix.read(client_fd, &resp_buf) catch return;
+    // Sanity-check: response starts with the HTTP/1.1 status line.
+    if (n > 0) try std.testing.expect(std.mem.startsWith(u8, resp_buf[0..n], "HTTP/1.1 "));
 }
 
 test "ApiServer: 32 seeds × random close-mid-flight strategies" {
@@ -181,13 +159,13 @@ test "ApiServer: 32 seeds × random close-mid-flight strategies" {
 
         // Drain between seeds so any in-flight client_op trackers
         // are reaped before the next seed exercises the slot.
-        pollFor(&server, 100);
+        rpc_poll.settle(&server);
     }
 
     // Final long drain — any in-flight ops must complete (or be
     // filtered as stale) before the server is deinit'd. The GPA leak
     // detector enforces no embedded ClientOp mishandling.
-    pollFor(&server, 300);
+    rpc_poll.settle(&server);
 }
 
 test "ApiServer: rapid connect-reconnect exercises generation filter on slot reuse" {
@@ -211,7 +189,7 @@ test "ApiServer: rapid connect-reconnect exercises generation filter on slot reu
     while (iter < 16) : (iter += 1) {
         try driveClient(&server, port, .happy_path, iter);
     }
-    pollFor(&server, 300);
+    rpc_poll.settle(&server);
 }
 
 // ── Real-handler routing tests (T3) ─────────────────────────────
@@ -304,7 +282,7 @@ const RoutingTestCtx = struct {
     fn deinit(self: *RoutingTestCtx) void {
         const allocator = std.testing.allocator;
         // Drain any in-flight CQEs before tearing down.
-        pollFor(self.server, 200);
+        rpc_poll.settle(self.server);
         self.server.deinit();
         allocator.destroy(self.server);
         self.test_io.deinit();
@@ -355,7 +333,7 @@ fn doRequest(
         else => return err,
     };
 
-    pollFor(server, 30);
+    rpc_poll.settle(server);
 
     var req_buf: [8192]u8 = undefined;
     const req = try std.fmt.bufPrint(
@@ -367,7 +345,7 @@ fn doRequest(
     while (write_off < req.len) {
         const n = posix.write(client_fd, req[write_off..]) catch |err| switch (err) {
             error.WouldBlock => {
-                pollFor(server, 30);
+                rpc_poll.settle(server);
                 continue;
             },
             else => return err,
@@ -376,38 +354,19 @@ fn doRequest(
         write_off += n;
     }
 
-    pollFor(server, 200);
-
-    // Read the response. Loop until we either see EOF or have
-    // accumulated enough bytes that the headers + body parse out.
+    // Read until the server closes the connection.
     var raw = try std.ArrayList(u8).initCapacity(allocator, 4096);
     errdefer raw.deinit(allocator);
 
-    var attempts: u32 = 0;
-    while (attempts < 60) : (attempts += 1) {
+    while (true) {
+        try rpc_poll.untilReadable(server, client_fd);
         var chunk: [4096]u8 = undefined;
         const n = posix.read(client_fd, &chunk) catch |err| switch (err) {
-            error.WouldBlock => {
-                pollFor(server, 30);
-                continue;
-            },
+            error.WouldBlock => continue,
             else => break,
         };
         if (n == 0) break;
         try raw.appendSlice(allocator, chunk[0..n]);
-        // If we already have a full response (EOF will close), stop polling.
-        if (std.mem.indexOf(u8, raw.items, "\r\n\r\n") != null and raw.items.len > 0) {
-            // Read once more to catch any straggler bytes, then break.
-            const n2 = posix.read(client_fd, &chunk) catch |err| switch (err) {
-                error.WouldBlock => {
-                    pollFor(server, 30);
-                    continue;
-                },
-                else => break,
-            };
-            if (n2 == 0) break;
-            try raw.appendSlice(allocator, chunk[0..n2]);
-        }
     }
 
     const owned = try raw.toOwnedSlice(allocator);

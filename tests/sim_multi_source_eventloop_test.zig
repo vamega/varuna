@@ -55,6 +55,7 @@ const ifc = varuna.io.io_interface;
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
 const event_loop_mod = varuna.io.event_loop;
+const Hasher = varuna.io.hasher.Hasher;
 const SimPeer = varuna.sim.SimPeer;
 const SimPeerBehavior = varuna.sim.sim_peer.Behavior;
 const Sha1 = varuna.crypto.Sha1;
@@ -66,14 +67,14 @@ const BanList = varuna.net.ban_list.BanList;
 
 const num_peers: u8 = 3;
 const piece_count: u32 = 1;
-// Single-piece torrent of 4 MiB → 256 blocks of 16 KiB each. Larger
+// Single-piece torrent of 2 MiB → 128 blocks of 16 KiB each. Larger
 // than `peer_policy.pipeline_depth=64`, so a single peer cannot claim
 // every block at once — when another peer's tryFillPipeline runs, the
 // shared `DownloadingPiece` still has unrequested blocks for it to
 // pick up. That's the picker behaviour Phase 2A is exercising; a
 // piece sized at or below the pipeline depth would race-to-completion
 // on the first responder and miss the multi-source path entirely.
-const piece_size: u32 = 4 * 1024 * 1024;
+const piece_size: u32 = 2 * 1024 * 1024;
 const block_size: u32 = 16 * 1024;
 
 const max_ticks: u32 = 4096;
@@ -112,6 +113,8 @@ const ScenarioOpts = struct {
     disconnect_peer_after: ?struct { peer_index: u8, blocks: u32 } = null,
 };
 
+var cached_piece_hash: ?[20]u8 = null;
+
 fn runScenario(seed: u64, opts: ScenarioOpts) !void {
     const allocator = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -121,7 +124,12 @@ fn runScenario(seed: u64, opts: ScenarioOpts) !void {
     var piece_data: [piece_size]u8 = undefined;
     for (&piece_data, 0..) |*b, i| b.* = @as(u8, @intCast(i & 0xff));
     var piece_hash: [20]u8 = undefined;
-    Sha1.hash(&piece_data, &piece_hash, .{});
+    // The data is the same for every seed, and hashing it is slow in Debug.
+    if (cached_piece_hash == null) {
+        Sha1.hash(&piece_data, &piece_hash, .{});
+        cached_piece_hash = piece_hash;
+    }
+    piece_hash = cached_piece_hash.?;
 
     // ── 2. Build the torrent metainfo and load it ──────────────
     const torrent_bytes = try buildTorrentBytes(arena.allocator(), &piece_hash);
@@ -181,8 +189,10 @@ fn runScenario(seed: u64, opts: ScenarioOpts) !void {
         .pending_capacity = 16384,
         .faults = .{ .recv_latency_ns = 1_000_000 },
     });
-    var el = try EL_SimIO.initBareWithIO(allocator, sim_io, 1);
+    var el = try EL_SimIO.initBareWithIO(allocator, sim_io, 0);
     defer el.deinit();
+    // Hash on this thread, so the result does not depend on machine speed.
+    el.hasher = try Hasher.simInit(allocator, seed);
 
     var ban_list = BanList.init(allocator);
     defer ban_list.deinit();
@@ -237,21 +247,10 @@ fn runScenario(seed: u64, opts: ScenarioOpts) !void {
     }
 
     // ── 5. Drive ticks ─────────────────────────────────────────
-    //
-    // `posix.sched_yield()` after each tick gives the real
-    // hasher OS thread CPU time even under parallel-test-runner
-    // contention (`zig build test` running many test binaries
-    // concurrently). Without the yield, the main loop's tight
-    // iteration burns through `max_ticks` faster than the
-    // hasher's SHA-1 thread gets scheduled, and `isPieceComplete`
-    // never flips true. Once `SimHasher` lands (STATUS Next), this
-    // can drop the yield and the test becomes deterministic
-    // end-to-end.
     var ticks: u32 = 0;
     var disconnected: bool = false;
     while (ticks < max_ticks) : (ticks += 1) {
         try el.tick();
-        _ = std.os.linux.sched_yield(); // give the real hasher OS thread CPU time
 
         // Advance the SimIO clock so latency-throttled completions
         // (recv_latency_ns = 1ms) become eligible on the next tick.
@@ -303,7 +302,6 @@ fn runScenario(seed: u64, opts: ScenarioOpts) !void {
         const writes_pending = el.pending_writes.count() > 0;
         if (!hasher_busy and !writes_pending) break;
         try el.tick();
-        _ = std.os.linux.sched_yield(); // give the real hasher OS thread CPU time
     }
 
     // ── 7. Liveness + safety assertions ────────────────────────

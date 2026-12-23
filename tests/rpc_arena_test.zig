@@ -11,10 +11,10 @@
 
 const std = @import("std");
 const net = @import("net_compat");
-const thread = @import("thread_compat");
 const linux = std.os.linux;
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const rpc_poll = @import("rpc_poll.zig");
 const rpc_server = varuna.rpc.server;
 const rpc_handlers = varuna.rpc.handlers;
 const rpc_sync = varuna.rpc.sync;
@@ -224,14 +224,6 @@ fn parentOwnedResponseHandler(allocator: std.mem.Allocator, request: rpc_server.
     };
 }
 
-fn pollFor(server: *rpc_server.ApiServer, ms: u32) void {
-    var i: u32 = 0;
-    while (i < ms / 5) : (i += 1) {
-        _ = server.poll() catch break;
-        thread.sleep(5 * std.time.ns_per_ms);
-    }
-}
-
 fn listenPort(server: *const rpc_server.ApiServer) !u16 {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
@@ -261,7 +253,7 @@ test "ApiServer routes handler allocations through per-slot arena" {
 
     // First request.
     _ = try posix.write(client_fd, req);
-    pollFor(&server, 500);
+    try rpc_poll.untilReadable(&server, client_fd);
     try std.testing.expect(HandlerProbe.calls >= 1);
     const first_ptr = HandlerProbe.last_body_ptr;
 
@@ -289,7 +281,7 @@ test "ApiServer routes handler allocations through per-slot arena" {
     // arena, reset between calls. The bump-pointer offset for the response
     // body should be identical (no leftover state in the arena).
     _ = try posix.write(client_fd, req);
-    pollFor(&server, 500);
+    try rpc_poll.untilReadable(&server, client_fd);
     try std.testing.expect(HandlerProbe.calls >= 2);
     try std.testing.expectEqual(first_ptr, HandlerProbe.last_body_ptr);
 
@@ -301,7 +293,7 @@ test "ApiServer routes handler allocations through per-slot arena" {
     // once more so the recv completion observes EOF before deinit.
     posix.close(client_fd);
     client_closed = true;
-    pollFor(&server, 200);
+    rpc_poll.settle(&server);
 }
 
 test "ApiServer frees parent-owned response allocations while arena exists" {
@@ -332,7 +324,7 @@ test "ApiServer frees parent-owned response allocations while arena exists" {
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     _ = try posix.write(client_fd, "GET /parent-owned HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    pollFor(&server, 500);
+    try rpc_poll.untilReadable(&server, client_fd);
 
     var resp_buf: [2048]u8 = undefined;
     const n = try posix.read(client_fd, &resp_buf);
@@ -343,7 +335,10 @@ test "ApiServer frees parent-owned response allocations while arena exists" {
 
     posix.close(client_fd);
     client_closed = true;
-    pollFor(&server, 200);
+    for (0..1000) |_| {
+        rpc_poll.settle(&server);
+        if (counting_parent.active_allocations == baseline_allocations) break;
+    }
 
     try std.testing.expectEqual(baseline_allocations, counting_parent.active_allocations);
     try std.testing.expectEqual(baseline_bytes, counting_parent.active_bytes);
@@ -599,7 +594,7 @@ test "ApiServer surfaces 500 on arena cap exceeded — no leak" {
     try posix.connect(client_fd, &connect_addr.any, connect_addr.getOsSockLen());
 
     _ = try posix.write(client_fd, "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    pollFor(&server, 500);
+    try rpc_poll.untilReadable(&server, client_fd);
 
     var resp_buf: [4096]u8 = undefined;
     const n = try posix.read(client_fd, &resp_buf);
@@ -610,5 +605,5 @@ test "ApiServer surfaces 500 on arena cap exceeded — no leak" {
     // Drain the pending embedded recv op before deinit.
     posix.close(client_fd);
     client_closed = true;
-    pollFor(&server, 200);
+    rpc_poll.settle(&server);
 }

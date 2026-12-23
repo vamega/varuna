@@ -48,6 +48,7 @@ const ifc = varuna.io.io_interface;
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
 const event_loop_mod = varuna.io.event_loop;
+const Hasher = varuna.io.hasher.Hasher;
 const clock_mod = varuna.runtime.clock;
 const SimPeer = varuna.sim.SimPeer;
 const SimPeerBehavior = varuna.sim.sim_peer.Behavior;
@@ -200,8 +201,10 @@ fn runOneSeedAgainstEventLoop(seed: u64, opts: BuggifyOpts) !SeedOutcome {
         .max_ops_per_tick = max_ops_per_tick,
         .faults = fault_config,
     });
-    var el = try EL_SimIO.initBareWithIO(allocator, sim_io, 1);
+    var el = try EL_SimIO.initBareWithIO(allocator, sim_io, 0);
     defer el.deinit();
+    // Hash on this thread, so the result does not depend on machine speed.
+    el.hasher = try Hasher.simInit(allocator, seed);
 
     // Smart-ban needs a real BanList — penalizePeerTrust → bl.banIp.
     // Without one, the corrupt peer is removed but is_banned() always

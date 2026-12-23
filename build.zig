@@ -302,7 +302,13 @@ pub fn build(b: *std.Build) void {
     }
 
     // ── Tests ─────────────────────────────────────────────
-    const mod_tests = b.addTest(.{ .root_module = varuna_mod });
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only tests whose name contains this text (repeatable)",
+    ) orelse &.{};
+
+    const mod_tests = b.addTest(.{ .root_module = varuna_mod, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
     const daemon_tests = b.addTest(.{ .root_module = daemon_exe.root_module });
@@ -310,6 +316,22 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run the full test suite");
     test_step.dependOn(&run_mod_tests.step);
+
+    // Every file in `tests/`, in one program. The per-file steps below exist for
+    // focused runs and are not part of the full suite.
+    const combined_tests = b.addTest(.{
+        .name = "integration-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/all.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &varuna_import,
+        }),
+        .filters = test_filters,
+    });
+    const run_combined_tests = b.addRunArtifact(combined_tests);
+    run_combined_tests.setCwd(b.path("."));
+    test_step.dependOn(&run_combined_tests.step);
     test_step.dependOn(&run_daemon_tests.step);
 
     const move_job_tests = b.addTest(.{
@@ -371,18 +393,6 @@ pub fn build(b: *std.Build) void {
     const test_web_seed_source_step = b.step("test-web-seed", "Run focused web seed source tests");
     test_web_seed_source_step.dependOn(&run_web_seed_source_tests.step);
 
-    // ── Hardening tests (adversarial peer, private tracker) ─
-    const adversarial_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/adversarial_peer_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_adversarial_tests = b.addRunArtifact(adversarial_tests);
-    test_step.dependOn(&run_adversarial_tests.step);
-
     // Regression tests for commit 3af560a (large-20m-64k stall): protocol
     // handlers misusing peer.mode as the swarm role. Deterministic — drives
     // processMessage directly with constructed bodies, no network.
@@ -395,7 +405,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_peer_mode_tests = b.addRunArtifact(peer_mode_tests);
-    test_step.dependOn(&run_peer_mode_tests.step);
     const test_peer_mode_step = b.step("test-peer-mode-regression", "Run peer mode protocol regression tests");
     test_peer_mode_step.dependOn(&run_peer_mode_tests.step);
 
@@ -415,50 +424,6 @@ pub fn build(b: *std.Build) void {
     const test_peer_unchoke_step = b.step("test-peer-unchoke", "Run peer unchoke scheduling tests");
     test_peer_unchoke_step.dependOn(&run_peer_unchoke_tests.step);
 
-    const private_tracker_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/private_tracker_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_private_tracker_tests = b.addRunArtifact(private_tracker_tests);
-    test_step.dependOn(&run_private_tracker_tests.step);
-
-    const private_torrent_dht_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/private_torrent_dht_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_private_torrent_dht_tests = b.addRunArtifact(private_torrent_dht_tests);
-    test_step.dependOn(&run_private_torrent_dht_tests.step);
-
-    const clock_random_determinism_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/clock_random_determinism_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_clock_random_determinism_tests = b.addRunArtifact(clock_random_determinism_tests);
-    test_step.dependOn(&run_clock_random_determinism_tests.step);
-
-    const csprng_determinism_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/csprng_determinism_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_csprng_determinism_tests = b.addRunArtifact(csprng_determinism_tests);
-    test_step.dependOn(&run_csprng_determinism_tests.step);
-
     const sim_mse_handshake_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/sim_mse_handshake_test.zig"),
@@ -470,18 +435,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_mse_handshake_tests = b.addRunArtifact(sim_mse_handshake_tests);
     const test_sim_mse_handshake_step = b.step("test-sim-mse-handshake", "Run SimIO MSE handshake race/regression tests");
     test_sim_mse_handshake_step.dependOn(&run_sim_mse_handshake_tests.step);
-    test_step.dependOn(&run_sim_mse_handshake_tests.step);
-
-    const udp_tracker_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/udp_tracker_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_udp_tracker_tests = b.addRunArtifact(udp_tracker_tests);
-    test_step.dependOn(&run_udp_tracker_tests.step);
 
     const torrent_session_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -511,7 +464,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_piece_hash_lifecycle_tests = b.addRunArtifact(piece_hash_lifecycle_tests);
-    test_step.dependOn(&run_piece_hash_lifecycle_tests.step);
     const test_piece_hash_step = b.step(
         "test-piece-hash-lifecycle",
         "Run piece hash lifecycle tests (loadForSeeding/freePieces/loadPiecesForRecheck)",
@@ -538,7 +490,6 @@ pub fn build(b: *std.Build) void {
         "Run Phase F end-to-end integration tests for the custom DNS library",
     );
     test_dns_custom_integration_step.dependOn(&run_dns_custom_integration_tests.step);
-    test_step.dependOn(&run_dns_custom_integration_tests.step);
 
     // ── SO_BINDTODEVICE tests ────────────────────────────────
     const bind_device_tests = b.addTest(.{
@@ -552,7 +503,6 @@ pub fn build(b: *std.Build) void {
     const run_bind_device_tests = b.addRunArtifact(bind_device_tests);
     const test_bind_device_step = b.step("test-bind-device", "Run SO_BINDTODEVICE socket option tests");
     test_bind_device_step.dependOn(&run_bind_device_tests.step);
-    test_step.dependOn(&run_bind_device_tests.step);
 
     // ── Safety tests (compile-time + runtime regression guards) ─
     const safety_tests = b.addTest(.{
@@ -566,7 +516,6 @@ pub fn build(b: *std.Build) void {
     const run_safety_tests = b.addRunArtifact(safety_tests);
     const test_safety_step = b.step("test-safety", "Run compile-time and runtime safety regression tests");
     test_safety_step.dependOn(&run_safety_tests.step);
-    test_step.dependOn(&run_safety_tests.step);
 
     // ── Memory-safety regressions ───────────────────────────
     //
@@ -587,7 +536,6 @@ pub fn build(b: *std.Build) void {
         "Run memory-safety regression tests",
     );
     test_memory_safety_step.dependOn(&run_memory_safety_tests.step);
-    test_step.dependOn(&run_memory_safety_tests.step);
 
     const memory_seed_span_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -745,7 +693,6 @@ pub fn build(b: *std.Build) void {
     const run_io_parity = b.addRunArtifact(io_parity_tests);
     const test_io_parity_step = b.step("test-io-parity", "Run IO backend parity tests (RealIO vs SimIO)");
     test_io_parity_step.dependOn(&run_io_parity.step);
-    test_step.dependOn(&run_io_parity.step);
 
     const io_contract_tests = b.addTest(.{
         .root_module = varuna_mod,
@@ -782,7 +729,6 @@ pub fn build(b: *std.Build) void {
     const run_epoll_posix_io_tests = b.addRunArtifact(epoll_posix_io_tests);
     const test_epoll_posix_io_step = b.step("test-epoll-posix-io", "Run EpollPosixIO smoke tests (real socketpair + real epoll)");
     test_epoll_posix_io_step.dependOn(&run_epoll_posix_io_tests.step);
-    test_step.dependOn(&run_epoll_posix_io_tests.step);
 
     // ── EpollMmapIO smoke tests (mmap-backed file ops) ──────────────
     //
@@ -803,7 +749,6 @@ pub fn build(b: *std.Build) void {
     const run_epoll_mmap_io_tests = b.addRunArtifact(epoll_mmap_io_tests);
     const test_epoll_mmap_io_step = b.step("test-epoll-mmap-io", "Run EpollMmapIO smoke tests (mmap remap + msync coverage)");
     test_epoll_mmap_io_step.dependOn(&run_epoll_mmap_io_tests.step);
-    test_step.dependOn(&run_epoll_mmap_io_tests.step);
 
     // ── KqueuePosixIO MVP tests ────────────────────────────
     // Standalone target: compiles `src/io/kqueue_posix_io.zig` directly,
@@ -862,7 +807,6 @@ pub fn build(b: *std.Build) void {
         "Run KqueuePosixIO bridge tests via varuna_mod (Linux-only by construction)",
     );
     test_kqueue_posix_io_bridge_step.dependOn(&run_kqueue_posix_io_bridge_tests.step);
-    if (build_daemon) test_step.dependOn(&run_kqueue_posix_io_bridge_tests.step);
 
     // ── KqueueMmapIO MVP tests ─────────────────────────────
     // Standalone target: compiles `src/io/kqueue_mmap_io.zig` directly.
@@ -917,7 +861,6 @@ pub fn build(b: *std.Build) void {
         "Run KqueueMmapIO bridge tests via varuna_mod (Linux-only by construction)",
     );
     test_kqueue_mmap_io_bridge_step.dependOn(&run_kqueue_mmap_io_bridge_tests.step);
-    if (build_daemon) test_step.dependOn(&run_kqueue_mmap_io_bridge_tests.step);
 
     // ── SimIO socketpair / parking / fault-injection tests ────────
     //
@@ -941,7 +884,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_io_tests = b.addRunArtifact(sim_io_tests);
     const test_sim_io_step = b.step("test-sim-io", "Run SimIO socketpair / parking / fault-injection wrapper tests");
     test_sim_io_step.dependOn(&run_sim_io_tests.step);
-    test_step.dependOn(&run_sim_io_tests.step);
 
     // ── SimIO durability (write/fsync/crash) tests ────────
     //
@@ -965,7 +907,6 @@ pub fn build(b: *std.Build) void {
         "Run SimIO durability model tests (write/fsync/crash byte-layer semantics)",
     );
     test_sim_io_durability_step.dependOn(&run_sim_io_durability_tests.step);
-    test_step.dependOn(&run_sim_io_durability_tests.step);
 
     // ── Resume-DB durability gate (32-seed BUGGIFY) ───────
     //
@@ -991,7 +932,6 @@ pub fn build(b: *std.Build) void {
         "32-seed BUGGIFY harness for the resume-DB durability barrier",
     );
     test_resume_durability_buggify_step.dependOn(&run_resume_durability_buggify_tests.step);
-    test_step.dependOn(&run_resume_durability_buggify_tests.step);
 
     // ── SimPeer protocol tests ─────────────────────────────
     const sim_peer_tests = b.addTest(.{
@@ -1005,7 +945,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_peer_tests = b.addRunArtifact(sim_peer_tests);
     const test_sim_peer_step = b.step("test-sim-peer", "Run SimPeer behavior / protocol tests");
     test_sim_peer_step.dependOn(&run_sim_peer_tests.step);
-    test_step.dependOn(&run_sim_peer_tests.step);
 
     // ── Minimal Simulator swarm test ───────────────────────
     const sim_minimal_tests = b.addTest(.{
@@ -1019,7 +958,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_minimal_tests = b.addRunArtifact(sim_minimal_tests);
     const test_sim_minimal_step = b.step("test-sim-minimal", "Run minimal Simulator swarm test");
     test_sim_minimal_step.dependOn(&run_sim_minimal_tests.step);
-    test_step.dependOn(&run_sim_minimal_tests.step);
 
     // ── Simulator unit + BUGGIFY tests ─────────────────────
     const sim_simulator_tests = b.addTest(.{
@@ -1033,7 +971,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_simulator_tests = b.addRunArtifact(sim_simulator_tests);
     const test_sim_simulator_step = b.step("test-sim-simulator", "Run Simulator init / step / BUGGIFY tests");
     test_sim_simulator_step.dependOn(&run_sim_simulator_tests.step);
-    test_step.dependOn(&run_sim_simulator_tests.step);
 
     // ── Sim-only smart-ban protocol regression ─────────────
     const sim_smart_ban_tests = b.addTest(.{
@@ -1047,7 +984,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_smart_ban_tests = b.addRunArtifact(sim_smart_ban_tests);
     const test_sim_smart_ban_step = b.step("test-sim-smart-ban", "Run protocol-only smart-ban regression (8 seeds)");
     test_sim_smart_ban_step.dependOn(&run_sim_smart_ban_tests.step);
-    test_step.dependOn(&run_sim_smart_ban_tests.step);
 
     // ── Smart-ban EventLoop integration test ────────────────────
     const sim_smart_ban_eventloop_tests = b.addTest(.{
@@ -1061,7 +997,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_smart_ban_eventloop_tests = b.addRunArtifact(sim_smart_ban_eventloop_tests);
     const test_sim_smart_ban_eventloop_step = b.step("test-sim-smart-ban-eventloop", "Run smart-ban EventLoop integration tests");
     test_sim_smart_ban_eventloop_step.dependOn(&run_sim_smart_ban_eventloop_tests.step);
-    test_step.dependOn(&run_sim_smart_ban_eventloop_tests.step);
 
     // ── Phase 2A multi-source piece assembly: protocol-only test ─
     const sim_multi_source_protocol_tests = b.addTest(.{
@@ -1075,7 +1010,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_multi_source_protocol_tests = b.addRunArtifact(sim_multi_source_protocol_tests);
     const test_sim_multi_source_protocol_step = b.step("test-sim-multi-source-protocol", "Run multi-source piece assembly algorithm test (bare DownloadingPiece)");
     test_sim_multi_source_protocol_step.dependOn(&run_sim_multi_source_protocol_tests.step);
-    test_step.dependOn(&run_sim_multi_source_protocol_tests.step);
 
     // ── Phase 2A multi-source EventLoop integration ──────────────
     const sim_multi_source_eventloop_tests = b.addTest(.{
@@ -1089,7 +1023,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_multi_source_eventloop_tests = b.addRunArtifact(sim_multi_source_eventloop_tests);
     const test_sim_multi_source_eventloop_step = b.step("test-sim-multi-source-eventloop", "Run multi-source piece assembly EventLoop integration");
     test_sim_multi_source_eventloop_step.dependOn(&run_sim_multi_source_eventloop_tests.step);
-    test_step.dependOn(&run_sim_multi_source_eventloop_tests.step);
 
     // ── Phase 2B smart-ban Phase 1-2 EventLoop integration ───────
     const sim_smart_ban_phase12_tests = b.addTest(.{
@@ -1103,7 +1036,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_smart_ban_phase12_tests = b.addRunArtifact(sim_smart_ban_phase12_tests);
     const test_sim_smart_ban_phase12_step = b.step("test-sim-smart-ban-phase12", "Run smart-ban Phase 1-2 per-block attribution EventLoop integration");
     test_sim_smart_ban_phase12_step.dependOn(&run_sim_smart_ban_phase12_tests.step);
-    test_step.dependOn(&run_sim_smart_ban_phase12_tests.step);
 
     // ── Event loop health tests ────────────────────────────
     const el_health_tests = b.addTest(.{
@@ -1117,7 +1049,6 @@ pub fn build(b: *std.Build) void {
     const run_el_health = b.addRunArtifact(el_health_tests);
     const test_el_health_step = b.step("test-event-loop", "Run event loop health tests (fd leaks, thread counts)");
     test_el_health_step.dependOn(&run_el_health.step);
-    test_step.dependOn(&run_el_health.step);
 
     // ── Cross-backend smoke: validates the daemon's selected `-Dio=` ─
     // backend can construct an EventLoop, drain a timeout CQE, and tear
@@ -1157,7 +1088,6 @@ pub fn build(b: *std.Build) void {
     const run_transfer_tests = b.addRunArtifact(transfer_tests);
     const test_transfer_step = b.step("test-transfer", "Run single-process piece transfer integration test");
     test_transfer_step.dependOn(&run_transfer_tests.step);
-    test_step.dependOn(&run_transfer_tests.step);
 
     // ── Seed-serve-after-freePieces regression test ─────────
     // Reproduces the freePieces() bug from commit a4579e9: a seeder that
@@ -1178,7 +1108,6 @@ pub fn build(b: *std.Build) void {
         "Regression: seeder serves REQUEST after Session.freePieces()",
     );
     test_seed_serve_step.dependOn(&run_seed_serve_tests.step);
-    test_step.dependOn(&run_seed_serve_tests.step);
 
     // ── Sim swarm tests (VirtualPeer, clock injection) ──────
     const sim_swarm_tests = b.addTest(.{
@@ -1192,7 +1121,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_swarm_tests = b.addRunArtifact(sim_swarm_tests);
     const test_sim_swarm_step = b.step("test-sim", "Run virtual-peer swarm simulation tests");
     test_sim_swarm_step.dependOn(&run_sim_swarm_tests.step);
-    test_step.dependOn(&run_sim_swarm_tests.step);
 
     // ── uTP byte stream tests ─────────────────────────────
     const utp_bs_tests = b.addTest(.{
@@ -1206,7 +1134,6 @@ pub fn build(b: *std.Build) void {
     const run_utp_bs = b.addRunArtifact(utp_bs_tests);
     const test_utp_bs_step = b.step("test-utp", "Run uTP byte stream tests (handshake, messages, fragmentation)");
     test_utp_bs_step.dependOn(&run_utp_bs.step);
-    test_step.dependOn(&run_utp_bs.step);
 
     // ── Recheck tests (parallel recheck, fast resume) ─────
     const recheck_tests = b.addTest(.{
@@ -1220,7 +1147,6 @@ pub fn build(b: *std.Build) void {
     const run_recheck_tests = b.addRunArtifact(recheck_tests);
     const test_recheck_step = b.step("test-recheck", "Run recheck tests (parallel, fast resume)");
     test_recheck_step.dependOn(&run_recheck_tests.step);
-    test_step.dependOn(&run_recheck_tests.step);
 
     // ── Recheck BUGGIFY safety harness (Task A3) ──────────
     const recheck_buggify_tests = b.addTest(.{
@@ -1237,7 +1163,6 @@ pub fn build(b: *std.Build) void {
         "Run recheck-surface safety-under-randomized-inputs harness (32 seeds)",
     );
     test_recheck_buggify_step.dependOn(&run_recheck_buggify_tests.step);
-    test_step.dependOn(&run_recheck_buggify_tests.step);
 
     // ── SimResumeBackend tests ────────────────────────────
     //
@@ -1261,7 +1186,6 @@ pub fn build(b: *std.Build) void {
         "Run SimResumeBackend algorithm + fault-injection tests",
     );
     test_sim_resume_backend_step.dependOn(&run_sim_resume_backend_tests.step);
-    test_step.dependOn(&run_sim_resume_backend_tests.step);
 
     // ── Recheck live-pipeline BUGGIFY harness (Track 2 #6) ─
     //
@@ -1285,7 +1209,6 @@ pub fn build(b: *std.Build) void {
         "Run recheck live-pipeline (EventLoopOf(SimIO)) BUGGIFY harness (32 seeds × 3 variants)",
     );
     test_recheck_live_buggify_step.dependOn(&run_recheck_live_buggify_tests.step);
-    test_step.dependOn(&run_recheck_live_buggify_tests.step);
 
     // ── API endpoint tests ─────────────────────────────────
     const api_tests = b.addTest(.{
@@ -1299,7 +1222,6 @@ pub fn build(b: *std.Build) void {
     const run_api_tests = b.addRunArtifact(api_tests);
     const test_api_step = b.step("test-api", "Run API endpoint tests");
     test_api_step.dependOn(&run_api_tests.step);
-    test_step.dependOn(&run_api_tests.step);
 
     // ── API happy-path tests by endpoint family (T4) ───────
     const api_happy_path_tests = [_][]const u8{
@@ -1319,7 +1241,6 @@ pub fn build(b: *std.Build) void {
         });
         const run_t = b.addRunArtifact(t);
         test_api_step.dependOn(&run_t.step);
-        test_step.dependOn(&run_t.step);
     }
 
     // ── Transport disposition tests ──────────────────────────
@@ -1334,7 +1255,6 @@ pub fn build(b: *std.Build) void {
     const run_transport_tests = b.addRunArtifact(transport_tests);
     const test_transport_step = b.step("test-transport", "Run transport disposition integration tests");
     test_transport_step.dependOn(&run_transport_tests.step);
-    test_step.dependOn(&run_transport_tests.step);
 
     // ── RPC arena tests (Stage 2 zero-alloc bump allocator) ──
     const rpc_arena_tests = b.addTest(.{
@@ -1348,7 +1268,6 @@ pub fn build(b: *std.Build) void {
     const run_rpc_arena_tests = b.addRunArtifact(rpc_arena_tests);
     const test_rpc_arena_step = b.step("test-rpc-arena", "Run Stage 2 RPC bump arena tests");
     test_rpc_arena_step.dependOn(&run_rpc_arena_tests.step);
-    test_step.dependOn(&run_rpc_arena_tests.step);
 
     // ── RPC arena BUGGIFY tests (Track C: fault-injection coverage) ──
     const rpc_arena_buggify_tests = b.addTest(.{
@@ -1362,7 +1281,6 @@ pub fn build(b: *std.Build) void {
     const run_rpc_arena_buggify_tests = b.addRunArtifact(rpc_arena_buggify_tests);
     const test_rpc_arena_buggify_step = b.step("test-rpc-arena-buggify", "Run BUGGIFY-style fault-injection coverage for the RPC bump arenas");
     test_rpc_arena_buggify_step.dependOn(&run_rpc_arena_buggify_tests.step);
-    test_step.dependOn(&run_rpc_arena_buggify_tests.step);
 
     // ── Piece tracker cache BUGGIFY tests (Task #5 fix safety-under-faults) ──
     const piece_tracker_cache_buggify_tests = b.addTest(.{
@@ -1376,7 +1294,6 @@ pub fn build(b: *std.Build) void {
     const run_piece_tracker_cache_buggify_tests = b.addRunArtifact(piece_tracker_cache_buggify_tests);
     const test_piece_tracker_cache_buggify_step = b.step("test-piece-tracker-cache-buggify", "Run BUGGIFY-style randomised stress test for the wanted_completed_count cache");
     test_piece_tracker_cache_buggify_step.dependOn(&run_piece_tracker_cache_buggify_tests.step);
-    test_step.dependOn(&run_piece_tracker_cache_buggify_tests.step);
 
     // ── DHT KRPC + RoutingTable BUGGIFY tests ─────────────
     const dht_krpc_buggify_tests = b.addTest(.{
@@ -1393,7 +1310,6 @@ pub fn build(b: *std.Build) void {
         "Run BUGGIFY-style fuzz coverage for the DHT KRPC parser and routing table",
     );
     test_dht_krpc_buggify_step.dependOn(&run_dht_krpc_buggify_tests.step);
-    test_step.dependOn(&run_dht_krpc_buggify_tests.step);
 
     // ── Shared bencode scanner BUGGIFY / fuzz tests ────────
     const bencode_scanner_buggify_tests = b.addTest(.{
@@ -1410,7 +1326,6 @@ pub fn build(b: *std.Build) void {
         "Run BUGGIFY-style fuzz coverage for the shared bencode scanner",
     );
     test_bencode_scanner_buggify_step.dependOn(&run_bencode_scanner_buggify_tests.step);
-    test_step.dependOn(&run_bencode_scanner_buggify_tests.step);
 
     // ── BEP 19 web seed BUGGIFY / fuzz tests ───────────────
     const web_seed_buggify_tests = b.addTest(.{
@@ -1427,7 +1342,6 @@ pub fn build(b: *std.Build) void {
         "Run BUGGIFY-style fuzz coverage for the BEP 19 web seed manager",
     );
     test_web_seed_buggify_step.dependOn(&run_web_seed_buggify_tests.step);
-    test_step.dependOn(&run_web_seed_buggify_tests.step);
 
     // ── BEP 9 ut_metadata + uTP SACK BUGGIFY / fuzz tests ──
     const ut_metadata_buggify_tests = b.addTest(.{
@@ -1444,7 +1358,6 @@ pub fn build(b: *std.Build) void {
         "Run BUGGIFY-style fuzz coverage for the BEP 9 ut_metadata parser and uTP SACK decoder",
     );
     test_ut_metadata_buggify_step.dependOn(&run_ut_metadata_buggify_tests.step);
-    test_step.dependOn(&run_ut_metadata_buggify_tests.step);
 
     // ── Stage 4 zero-alloc: ut_metadata fetch buffer tests ──
     const metadata_fetch_shared_tests = b.addTest(.{
@@ -1461,7 +1374,6 @@ pub fn build(b: *std.Build) void {
         "Run Stage 4 zero-alloc shared-buffer ut_metadata fetch tests",
     );
     test_metadata_fetch_shared_step.dependOn(&run_metadata_fetch_shared_tests.step);
-    test_step.dependOn(&run_metadata_fetch_shared_tests.step);
 
     // ── AsyncMetadataFetchOf(SimIO) integration tests ──────
     //
@@ -1483,7 +1395,6 @@ pub fn build(b: *std.Build) void {
         "Run AsyncMetadataFetchOf(SimIO) integration tests through EventLoopOf(SimIO)",
     );
     test_metadata_fetch_step.dependOn(&run_metadata_fetch_tests.step);
-    test_step.dependOn(&run_metadata_fetch_tests.step);
 
     // ── AsyncMetadataFetchOf(SimIO) live BUGGIFY harness ────
     //
@@ -1506,7 +1417,6 @@ pub fn build(b: *std.Build) void {
         "Run AsyncMetadataFetchOf(SimIO) live-pipeline BUGGIFY harness (32 seeds)",
     );
     test_metadata_fetch_buggify_step.dependOn(&run_metadata_fetch_buggify_tests.step);
-    test_step.dependOn(&run_metadata_fetch_buggify_tests.step);
 
     // ── PieceStoreOf(SimIO) integration tests ──────────────
     //
@@ -1529,7 +1439,6 @@ pub fn build(b: *std.Build) void {
         "Run PieceStoreOf(SimIO) integration tests for the new fallocate / fsync contract surface",
     );
     test_storage_writer_step.dependOn(&run_storage_writer_tests.step);
-    test_step.dependOn(&run_storage_writer_tests.step);
 
     // ── PieceStoreOf(SimIO) LIVE BUGGIFY harness ──
     // Wraps the foundation scenarios from `tests/storage_writer_test.zig`
@@ -1553,7 +1462,6 @@ pub fn build(b: *std.Build) void {
         "Run PieceStoreOf(SimIO) live-pipeline BUGGIFY harness (32 seeds × 4 scenarios)",
     );
     test_storage_writer_live_buggify_step.dependOn(&run_storage_writer_live_buggify_tests.step);
-    test_step.dependOn(&run_storage_writer_live_buggify_tests.step);
 
     // ── Per-torrent durability sync tests (R6 fix) ──
     // Drives `EventLoopOf(SimIO).submitTorrentSync` and the periodic
@@ -1573,7 +1481,6 @@ pub fn build(b: *std.Build) void {
         "Run per-torrent durability sync wiring tests (submitTorrentSync, periodic timer, shutdown drain)",
     );
     test_torrent_sync_step.dependOn(&run_torrent_sync_tests.step);
-    test_step.dependOn(&run_torrent_sync_tests.step);
 
     // ── RPC server stress test (Track C: connect/disconnect churn) ──
     const rpc_server_stress_tests = b.addTest(.{
@@ -1587,7 +1494,6 @@ pub fn build(b: *std.Build) void {
     const run_rpc_server_stress_tests = b.addRunArtifact(rpc_server_stress_tests);
     const test_rpc_server_stress_step = b.step("test-rpc-server-stress", "Stress-test ApiServer lifecycle under random close-mid-flight strategies");
     test_rpc_server_stress_step.dependOn(&run_rpc_server_stress_tests.step);
-    test_step.dependOn(&run_rpc_server_stress_tests.step);
 
     // ── Soak test (long-running resource leak detection) ──
     const soak_exe = b.addExecutable(.{
@@ -1641,21 +1547,18 @@ pub fn build(b: *std.Build) void {
     const tracker_step = b.step("tracker", "Run opentracker through varuna-automation");
     const tracker_cmd = b.addRunArtifact(automation_exe);
     tracker_cmd.addArg("tracker");
-    tracker_cmd.step.dependOn(b.getInstallStep());
     tracker_cmd.addPassthruArgs();
     tracker_step.dependOn(&tracker_cmd.step);
 
     const setup_worktree_step = b.step("setup-worktree", "Prepare a git worktree for Varuna development");
     const setup_worktree_cmd = b.addRunArtifact(automation_exe);
     setup_worktree_cmd.addArg("setup-worktree");
-    setup_worktree_cmd.step.dependOn(b.getInstallStep());
     setup_worktree_cmd.addPassthruArgs();
     setup_worktree_step.dependOn(&setup_worktree_cmd.step);
 
     const validate_strace_step = b.step("validate-strace", "Validate strace -c output against the daemon IO policy");
     const validate_strace_cmd = b.addRunArtifact(automation_exe);
     validate_strace_cmd.addArg("validate-strace");
-    validate_strace_cmd.step.dependOn(b.getInstallStep());
     validate_strace_cmd.addPassthruArgs();
     validate_strace_step.dependOn(&validate_strace_cmd.step);
 

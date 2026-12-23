@@ -74,6 +74,7 @@ const ifc = varuna.io.io_interface;
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
 const event_loop_mod = varuna.io.event_loop;
+const Hasher = varuna.io.hasher.Hasher;
 const SimPeer = varuna.sim.SimPeer;
 const SimPeerBehavior = varuna.sim.sim_peer.Behavior;
 const Sha1 = varuna.crypto.Sha1;
@@ -232,8 +233,10 @@ fn runScenario(seed: u64, specs: [num_peers]PeerSpec) !ScenarioResult {
         .pending_capacity = 8192,
         .faults = .{ .recv_latency_ns = 1_000_000 },
     });
-    var el = try EL_SimIO.initBareWithIO(allocator, sim_io, 1);
+    var el = try EL_SimIO.initBareWithIO(allocator, sim_io, 0);
     defer el.deinit();
+    // Hash on this thread, so the result does not depend on machine speed.
+    el.hasher = try Hasher.simInit(allocator, seed);
     el.ban_list = &ban_list;
     el.smart_ban = &smart_ban;
 
@@ -288,14 +291,6 @@ fn runScenario(seed: u64, specs: [num_peers]PeerSpec) !ScenarioResult {
     }
 
     // ── 5. Drive ticks with staged connect/disconnect ──────────
-    //
-    // `posix.sched_yield()` after each tick gives the real
-    // hasher OS thread CPU time even under parallel-test-runner
-    // contention. Without the yield, the main loop's tight
-    // iteration outpaces the hasher's SHA-1 computation and the
-    // re-download → re-verify cycle that Phase 2B depends on
-    // doesn't complete in time. Once `SimHasher` lands (STATUS
-    // Next), the test becomes deterministic end-to-end.
     var ticks: u32 = 0;
     while (ticks < max_ticks) : (ticks += 1) {
         // Trigger pending connects.
@@ -310,7 +305,6 @@ fn runScenario(seed: u64, specs: [num_peers]PeerSpec) !ScenarioResult {
         }
 
         try el.tick();
-        _ = std.os.linux.sched_yield(); // give the real hasher OS thread CPU time
         el.io.now_ns += 1_000_000;
 
         for (&peers) |*peer| {
@@ -346,7 +340,6 @@ fn runScenario(seed: u64, specs: [num_peers]PeerSpec) !ScenarioResult {
         const writes_pending = el.pending_writes.count() > 0;
         if (!hasher_busy and !writes_pending) break;
         try el.tick();
-        _ = std.os.linux.sched_yield(); // give the real hasher OS thread CPU time
     }
 
     // ── 7. Collect outcomes ────────────────────────────────────
