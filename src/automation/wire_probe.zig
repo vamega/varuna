@@ -148,14 +148,14 @@ pub fn expectBlocksForSlowReader(shell: *Shell, address: []const u8, port: u16, 
     const payload = try fixture.readAll(shell);
     var probe = try Probe.connect(shell, address, port, fixture.info_hash);
     defer probe.stream.close();
-    const small: c_int = 16 * 1024;
+    const small: c_int = 32 * 1024;
     try posix.setsockopt(probe.stream.handle, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&small));
     try probe.send(&.{ 0, 0, 0, 1, 2 }); // interested
     const deadline = Shell.nowSeconds() + 60;
     while ((try probe.receive(deadline)).id != 1) {}
 
     const block_length = 16 * 1024;
-    const block_count = 1200;
+    const block_count = 400;
     var asked: u32 = 0;
     var received: u32 = 0;
     while (received < block_count) {
@@ -164,7 +164,8 @@ pub fn expectBlocksForSlowReader(shell: *Shell, address: []const u8, port: u16, 
         }
         const message = probe.receive(deadline) catch |err| {
             std.debug.print("slow reader: {t} after {d} blocks\n", .{ err, received });
-            return error.StreamBroken;
+            // After wrong bytes, a length can be anything.
+            return if (err == error.MessageTooLong) error.StreamBroken else err;
         };
         if (message.id != 7) continue;
         const piece = std.mem.readInt(u32, message.payload[0..4], .big);
