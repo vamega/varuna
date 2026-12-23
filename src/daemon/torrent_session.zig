@@ -126,14 +126,39 @@ pub const Stats = struct {
     dl_limit: u64 = 0,
     /// Per-torrent upload speed limit (bytes/sec). 0 = unlimited.
     ul_limit: u64 = 0,
-    /// Estimated time remaining in seconds. -1 if unknown or not downloading.
-    eta: i64 = -1,
+    /// Estimated seconds remaining. null if unknown or not downloading.
+    eta: ?u64 = null,
     /// Share ratio: bytes_uploaded / bytes_downloaded. 0.0 if no downloads yet.
     ratio: f64 = 0.0,
     /// Whether sequential download mode is enabled.
     sequential_download: bool = false,
+    /// Whether the first and last pieces of each file come first.
+    first_last_piece_prio: bool = false,
+    /// Whether the torrent ignores the queue limits.
+    force_start: bool = false,
+    /// Whether a job is moving the files.
+    moving: bool = false,
     /// Whether this is a private torrent (BEP 27).
     is_private: bool = false,
+    /// Whether the info dictionary is known. False for a new magnet link.
+    has_metadata: bool = false,
+    comment: []const u8 = "",
+    created_by: []const u8 = "",
+    creation_date: ?i64 = null,
+    piece_size: u32 = 0,
+    /// Path of the content below the save path: the file, or the folder of all
+    /// the files. Empty without metadata. A rename changes only `name`.
+    content_name: []const u8 = "",
+    /// Top folder of the content, or empty for a single file.
+    root_name: []const u8 = "",
+    /// Last time that any data moved, or the time of the add.
+    last_activity: i64 = 0,
+    /// Seconds until the next announce, 0 if none is planned.
+    reannounce_in: i64 = 0,
+    connections_limit: u32 = 0,
+    /// Limits in force: the torrent's own, or else the global ones. -1 for none.
+    max_ratio: f64 = -1,
+    max_seeding_time: i64 = -1,
     /// Whether BEP 16 super-seeding is enabled.
     super_seeding: bool = false,
     /// BEP 21: whether we are a partial seed (upload_only). All wanted
@@ -169,17 +194,14 @@ pub const Stats = struct {
     seeding_time_limit: i64 = -2,
     /// Timestamp when the torrent completed downloading (0 if not yet complete).
     completion_on: i64 = 0,
-    /// Seeding time in seconds (time since completion, 0 if not seeding).
+    /// Seeding time in seconds (time since completion). Keeps its value while
+    /// the torrent is stopped.
     seeding_time: i64 = 0,
     availability: f64 = 0,
     popularity: f64 = 0,
-    /// Primary tracker URL (first announce URL). Empty string if none.
-    tracker: []const u8 = "",
-    /// Total number of tracker URLs configured for this torrent.
-    trackers_count: u32 = 0,
-    /// Content path: for single-file torrents the full file path,
-    /// for multi-file torrents the directory path.
-    content_path: []const u8 = "",
+    /// Trackers in use, after the user's changes. The first one is the primary
+    /// tracker. Valid until the next call to getStats for this torrent.
+    trackers: []const []const u8 = &.{},
     /// Number of files in this torrent.
     num_files: u32 = 0,
 };
@@ -240,6 +262,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         torrent_id_in_shared: ?TorrentId = null,
         pending_peers: ?[]net.Address = null, // peers waiting for main thread to add
         pending_seed_setup: bool = false, // signals main thread to set up seed mode
+        /// What the start worker made. The worker writes it before it sets
+        /// `background_init_done`; after that it belongs to the main thread.
+        started: ?(anyerror!Started) = null,
+        /// Set with `started` if that is an error and it came from the disk.
+        start_failure: ?disk_failure.Failure = null,
         background_init_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // signals main thread that background init finished
         resume_pieces: ?Bitfield = null, // known-complete pieces from resume DB, consumed by async recheck
         dht_registered: bool = false, // whether DHT requestPeers has been called
@@ -303,6 +330,28 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // Sequential download mode (stored, but actual piece picking depends on workstream B)
         sequential_download: bool = false,
 
+        /// Download the first and last pieces of each file before the rest.
+        first_last_piece_prio: bool = false,
+
+        /// Ignore the queue limits.
+        force_start: bool = false,
+
+        /// A stop that came while the torrent was being checked. The main loop
+        /// applies it when the check ends, before any announce.
+        pause_requested: bool = false,
+
+        /// Start again when the running move ends.
+        resume_after_move: bool = false,
+
+        /// Apply the running move without waiting for a commit request.
+        commit_move: bool = false,
+
+        /// Last time that any data moved. 0 until then.
+        last_activity: i64 = 0,
+
+        /// Seeding time in seconds at the last stop.
+        stopped_seeding_time: i64 = 0,
+
         // BEP 16: super-seeding mode (initial seed optimization)
         super_seeding: bool = false,
 
@@ -321,6 +370,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // Tracker URL overrides (user-added/removed/edited trackers, persisted in SQLite)
         // These are applied on top of the metainfo's announce-list.
         tracker_overrides: TrackerOverrides = .{},
+
+        /// Result of the last effectiveTrackers call. The strings are borrowed.
+        effective_trackers: std.ArrayList([]const u8) = .empty,
 
         // Connection diagnostics (updated from event loop callbacks)
         conn_attempts: u64 = 0,
@@ -436,12 +488,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.tags.deinit(self.allocator);
             if (self.tags_string) |ts| self.allocator.free(ts);
             self.tracker_overrides.deinit(self.allocator);
+            self.effective_trackers.deinit(self.allocator);
             // Magnet-specific cleanup
             if (self.magnet_trackers) |trackers| {
                 for (trackers) |tr| self.allocator.free(tr);
                 self.allocator.free(trackers);
             }
             if (self.metadata_assembler) |*ma| ma.deinit();
+            if (self.session) |loaded| loaded.deinit(self.allocator);
         }
 
         /// Start in daemon mode with the configured shared event loop.
@@ -462,7 +516,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 return;
             }
 
+            // A magnet link has nothing to load.
+            if (self.is_magnet and self.torrent_bytes.len == 0) {
+                self.state = .metadata_fetching;
+                self.background_init_done.store(true, .release);
+                return;
+            }
+
             self.state = .checking;
+            self.start_failure = null;
             self.thread = thread.spawnWorker(startWorker, self) catch {
                 self.state = .@"error";
                 return;
@@ -470,16 +532,64 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn pause(self: *Self) void {
-            if (self.state == .downloading or self.state == .seeding) {
-                self.state = .paused;
-                self.detachFromSharedEventLoop();
-                // Wait for background thread to exit
-                if (self.thread) |t| {
-                    t.join();
-                    self.thread = null;
-                }
-                self.flushResume();
+            switch (self.state) {
+                .downloading, .seeding, .metadata_fetching => {},
+                .queued => {
+                    self.state = .paused;
+                    return;
+                },
+                .checking => {
+                    self.pause_requested = true;
+                    return;
+                },
+                .paused, .stopped, .@"error" => return,
             }
+            if (self.state == .seeding) {
+                self.stopped_seeding_time = self.secondsSinceCompletion();
+            }
+            self.state = .paused;
+            self.detachFromSharedEventLoop();
+            // Wait for background thread to exit
+            if (self.thread) |t| {
+                t.join();
+                self.thread = null;
+            }
+            // Flush resume state after thread has exited
+            self.flushResume();
+        }
+
+        /// Apply a stop that came during a check. The main loop calls this after
+        /// the check and before the torrent gets peers or announces.
+        pub fn applyPauseRequest(self: *Self) void {
+            if (!self.pause_requested or self.state == .checking) return;
+            self.pause_requested = false;
+            if (self.pending_peers) |peers| {
+                self.allocator.free(peers);
+                self.pending_peers = null;
+            }
+            self.pause();
+        }
+
+        fn secondsSinceCompletion(self: *const Self) i64 {
+            if (self.completion_on == 0) return 0;
+            return @max(0, Clock.realClock().now() - self.completion_on);
+        }
+
+        /// Record that data moved. The main loop calls this every few seconds.
+        pub fn noteActivity(self: *Self) void {
+            const sel = self.shared_event_loop orelse return;
+            const tid = self.torrent_id_in_shared orelse return;
+            const speed = sel.getSpeedStats(tid);
+            if (speed.dl_speed > 0 or speed.ul_speed > 0) {
+                self.last_activity = Clock.realClock().now();
+            }
+        }
+
+        /// Read the metainfo of a torrent that is not started, so that its
+        /// files, trackers and comment can be shown. Does not use the disk.
+        pub fn loadMetainfo(self: *Self) !void {
+            if (self.session != null or self.torrent_bytes.len == 0) return;
+            self.session = try session_mod.Session.load(self.allocator, self.torrent_bytes, self.save_path);
         }
 
         /// Start a paused torrent, or retry one that stopped with an error.
@@ -487,6 +597,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Does not wait for announces in flight: they complete on this very
         /// thread, and their callbacks work on a restarted session too.
         pub fn unpause(self: *Self) void {
+            self.pause_requested = false;
             if (self.state != .paused and self.state != .@"error") return;
             if (self.thread) |t| {
                 t.join();
@@ -499,6 +610,29 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn clearErrorMessage(self: *Self) void {
             if (self.error_message) |msg| self.allocator.free(msg);
             self.error_message = null;
+        }
+
+        /// Show why this torrent stopped. It must not be attached to the event
+        /// loop.
+        pub fn setError(self: *Self, comptime format: []const u8, args: anytype) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.setErrorLocked(format, args);
+        }
+
+        /// Turn an error that no longer applies into an ordinary stop.
+        pub fn clearError(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.state != .@"error") return;
+            self.clearErrorMessage();
+            self.state = .paused;
+        }
+
+        fn setErrorLocked(self: *Self, comptime format: []const u8, args: anytype) void {
+            self.clearErrorMessage();
+            self.error_message = std.fmt.allocPrint(self.allocator, format, args) catch null;
+            self.state = .@"error";
         }
 
         /// Stop this torrent if the event loop reported a disk failure for
@@ -516,6 +650,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 // A force-recheck is cut short; run it on resume.
                 if (self.state == .checking) self.startup_recheck_requested = true;
+                if (self.state == .seeding) self.stopped_seeding_time = self.secondsSinceCompletion();
                 self.enterDiskError(failure);
             }
             // What detaching queues for the resume DB is flushed on resume or
@@ -584,7 +719,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             self.detachFromSharedEventLoop();
             self.pending_seed_setup = false;
-            self.background_init_done.store(false, .release);
+            self.discardStarted();
         }
 
         /// Called by the main thread after the background init thread completes
@@ -606,6 +741,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (!self.background_init_done.load(.acquire)) return false;
                 sel_ptr = self.shared_event_loop;
                 if (sel_ptr == null) return false;
+
+                self.adoptStarted() catch |err| {
+                    if (self.start_failure) |failure| {
+                        self.enterDiskError(failure);
+                    } else {
+                        self.setErrorLocked("{s}", .{@errorName(err)});
+                    }
+                    return false;
+                };
 
                 if (self.state == .metadata_fetching) {
                     if (self.pending_peers != null) {
@@ -812,6 +956,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // to the piece tracker so claimPiece() respects them.
             _ = self.applyFilePriorities();
             self.applySequentialMode();
+            self.applyFirstLastPiecePrio();
 
             var added: u32 = 0;
             for (peers) |addr| {
@@ -1269,6 +1414,34 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
+        /// Tell the piece tracker which pieces to claim first: with
+        /// `first_last_piece_prio`, 1% at each end of every file, as qBittorrent.
+        pub fn applyFirstLastPiecePrio(self: *Self) void {
+            const pt = &(self.piece_tracker orelse return);
+            const session = &(self.session orelse return);
+            const pieces: []const u32 = if (self.first_last_piece_prio)
+                firstLastPieces(self.allocator, &session.layout) catch return
+            else
+                &.{};
+            self.allocator.free(pt.swapPreferred(pieces));
+        }
+
+        fn firstLastPieces(allocator: std.mem.Allocator, layout: anytype) ![]const u32 {
+            var pieces: std.ArrayList(u32) = .empty;
+            errdefer pieces.deinit(allocator);
+            for (layout.files) |file| {
+                const first = file.first_piece;
+                const end = file.end_piece_exclusive;
+                if (end <= first) continue;
+                const n = std.math.divCeil(u32, end - first, 100) catch unreachable;
+                for (0..n) |i| {
+                    try pieces.append(allocator, first + @as(u32, @intCast(i)));
+                    try pieces.append(allocator, end - 1 - @as(u32, @intCast(i)));
+                }
+            }
+            return pieces.toOwnedSlice(allocator);
+        }
+
         /// Enable or disable BEP 16 super-seeding mode. Only meaningful when
         /// the torrent is in seeding state. The event loop manages the actual
         /// super-seed protocol behavior.
@@ -1297,6 +1470,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.tags_string = null;
             }
             if (self.tags.items.len == 0) return;
+            std.mem.sort([]const u8, self.tags.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lessThan);
             var total_len: usize = 0;
             for (self.tags.items, 0..) |tag, i| {
                 if (i > 0) total_len += 2; // ", "
@@ -1324,6 +1502,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn statsState(self: *const Self, pieces_have: u32, partial_seed: bool) State {
+            if (self.pause_requested and self.state != .checking) return .paused;
             if (self.state == .downloading and self.piece_count > 0 and pieces_have == self.piece_count) {
                 return .seeding;
             }
@@ -1368,10 +1547,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 wanted_size - wanted_downloaded
             else
                 0;
-            const eta: i64 = if (stats_state == .downloading and speed_stats.dl_speed > 0)
-                @intCast(bytes_remaining / speed_stats.dl_speed)
+            const eta: ?u64 = if (stats_state == .downloading and speed_stats.dl_speed > 0)
+                bytes_remaining / speed_stats.dl_speed
             else
-                -1;
+                null;
 
             // Compute share ratio: uploaded / downloaded (lifetime)
             const ratio: f64 = if (total_downloaded > 0)
@@ -1385,51 +1564,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             // Extract tracker and file metadata from parsed session (if available)
             const meta_opt = if (self.session) |*s| s.metainfo else null;
-            const overrides = &self.tracker_overrides;
-            // Primary tracker: use edited URL if applicable, or first added URL
-            const tracker_url: []const u8 = if (meta_opt) |m| blk: {
-                if (m.announce) |url| {
-                    if (!overrides.isRemoved(url)) {
-                        break :blk overrides.getEdit(url) orelse url;
-                    }
-                }
-                // If primary was removed, try first available metainfo URL
-                for (m.announce_list) |url| {
-                    if (!overrides.isRemoved(url)) {
-                        break :blk overrides.getEdit(url) orelse url;
-                    }
-                }
-                // Try first user-added tracker
-                if (overrides.added.items.len > 0) break :blk overrides.added.items[0].url;
-                break :blk "";
-            } else if (overrides.added.items.len > 0) overrides.added.items[0].url else "";
-            const trackers_count: u32 = if (meta_opt) |m| blk: {
-                var count: u32 = 0;
-                if (m.announce) |url| {
-                    if (!overrides.isRemoved(url)) count += 1;
-                }
-                for (m.announce_list) |url| {
-                    if (overrides.isRemoved(url)) continue;
-                    if (m.announce) |primary| {
-                        if (!std.mem.eql(u8, url, primary)) count += 1;
-                    } else {
-                        count += 1;
-                    }
-                }
-                count += @intCast(overrides.added.items.len);
-                break :blk count;
-            } else @intCast(overrides.added.items.len);
+            const next_announce = self.next_announce_time.load(.acquire);
 
-            // content_path: single-file = save_path/name, multi-file = save_path/torrent_name
-            const content_path: []const u8 = if (meta_opt) |m|
-                (if (m.files.len == 1) self.save_path else self.save_path)
-            else
-                self.save_path;
-
-            const num_files: u32 = if (meta_opt) |m|
-                @intCast(m.files.len)
-            else
-                0;
+            const files = if (self.session) |*s| s.manifest.files else &.{};
+            const root_name = if (files.len > 0) blk: {
+                const slash = std.mem.indexOfScalar(u8, files[0].relative_path, '/') orelse break :blk "";
+                break :blk files[0].relative_path[0..slash];
+            } else "";
 
             return .{
                 .state = stats_state,
@@ -1473,41 +1614,150 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .ratio_limit = self.ratio_limit,
                 .seeding_time_limit = self.seeding_time_limit,
                 .completion_on = self.completion_on,
-                .seeding_time = if (stats_state == .seeding and self.completion_on > 0 and now > self.completion_on) now - self.completion_on else 0,
+                .seeding_time = if (stats_state == .seeding) self.secondsSinceCompletion() else self.stopped_seeding_time,
                 .availability = availability,
                 .popularity = torrent_popularity,
-                .tracker = tracker_url,
-                .trackers_count = trackers_count,
-                .content_path = content_path,
-                .num_files = num_files,
+                .trackers = self.effectiveTrackers(),
+                .num_files = @intCast(files.len),
+                .first_last_piece_prio = self.first_last_piece_prio,
+                .force_start = self.force_start,
+                .has_metadata = self.torrent_bytes.len > 0,
+                .comment = if (meta_opt) |m| m.comment orelse "" else "",
+                .created_by = if (meta_opt) |m| m.created_by orelse "" else "",
+                .creation_date = if (meta_opt) |m| m.creation_date else null,
+                .piece_size = if (meta_opt) |m| m.piece_length else 0,
+                .content_name = if (files.len == 1) files[0].relative_path else root_name,
+                .root_name = root_name,
+                .last_activity = if (speed_stats.dl_speed > 0 or speed_stats.ul_speed > 0)
+                    now
+                else
+                    @max(self.last_activity, self.added_on),
+                .reannounce_in = if (stats_state == .downloading or stats_state == .seeding) @max(0, next_announce - now) else 0,
+                .connections_limit = if (self.shared_event_loop) |sel| sel.max_peers_per_torrent else self.max_peers,
             };
         }
 
         // ── Background thread ─────────────────────────────────
 
+        /// Everything that the start worker loads. Settings from the resume DB
+        /// are kept apart, because the user may change them in the meantime.
+        const Started = struct {
+            session: session_mod.Session,
+            store: ?PieceStore = null,
+            shared_fds: ?[]posix.fd_t = null,
+            resume_writer: ?ResumeWriter = null,
+            resume_pieces: ?Bitfield = null,
+            transfer_stats: ?ResumeDb.TransferStats = null,
+            rate_limits: ResumeDb.RateLimits = .{},
+            share_limits: ResumeDb.ShareLimits = .{},
+            category: ?[]const u8 = null,
+            tags: []const []const u8 = &.{},
+            tracker_overrides: TrackerOverrides = .{},
+            info_hash_v2: ?[32]u8 = null,
+
+            fn deinit(self: *Started, allocator: std.mem.Allocator) void {
+                if (self.shared_fds) |fds| allocator.free(fds);
+                if (self.store) |*store| store.deinit();
+                if (self.resume_pieces) |*pieces| pieces.deinit(allocator);
+                if (self.resume_writer) |*writer| writer.deinit();
+                self.session.deinit(allocator);
+                self.deinitSettings(allocator);
+            }
+
+            /// Make the coming recheck read the disk instead of pages that a
+            /// failed write left in memory. Only clean pages can be dropped,
+            /// hence the sync; its success alone proves nothing after an
+            /// earlier failure.
+            fn dropPageCache(self: *Started, io: *IO) !void {
+                try self.store.?.sync(io);
+                if (builtin.os.tag == .linux) {
+                    for (self.shared_fds.?) |fd| {
+                        if (fd >= 0) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+                    }
+                }
+            }
+
+            fn deinitSettings(self: *Started, allocator: std.mem.Allocator) void {
+                if (self.category) |category| allocator.free(category);
+                for (self.tags) |tag| allocator.free(tag);
+                allocator.free(self.tags);
+                self.tracker_overrides.deinit(allocator);
+            }
+        };
+
+        /// Runs beside the main thread, so it reads only fields that do not
+        /// change during a start, and writes only its result. It takes no lock:
+        /// creating the files of a large torrent can take seconds, and the
+        /// main thread must not wait for it.
         fn startWorker(self: *Self) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.doStartBackground() catch |err| {
-                self.state = .@"error";
-                if (self.error_message == null) self.error_message = std.fmt.allocPrint(self.allocator, "{s}", .{@errorName(err)}) catch null;
-            };
+            self.started = self.doStartBackground(&self.start_failure);
+            self.background_init_done.store(true, .release);
+        }
+
+        /// Take over what the worker made. Caller must hold `self.mutex`.
+        fn adoptStarted(self: *Self) !void {
+            if (self.thread) |t| {
+                t.join();
+                self.thread = null;
+            }
+            self.background_init_done.store(false, .release);
+            const result = self.started orelse return;
+            self.started = null;
+            var started = try result;
+            defer started.deinitSettings(self.allocator);
+
+            if (self.session) |old| old.deinit(self.allocator);
+            self.session = started.session;
+            self.bypass_page_cache = false;
+            self.store = started.store;
+            self.store.?.session = &self.session.?;
+            self.shared_fds = started.shared_fds;
+            self.resume_writer = started.resume_writer;
+            self.resume_pieces = started.resume_pieces;
+            if (started.transfer_stats) |stats| {
+                self.baseline_uploaded = stats.total_uploaded;
+                self.baseline_downloaded = stats.total_downloaded;
+                self.baseline_wasted = stats.total_wasted;
+            }
+
+            // A setting that has a value by now is newer than the resume DB.
+            if (self.dl_limit == 0) self.dl_limit = started.rate_limits.dl_limit;
+            if (self.ul_limit == 0) self.ul_limit = started.rate_limits.ul_limit;
+            if (self.ratio_limit == -2) self.ratio_limit = started.share_limits.ratio_limit;
+            if (self.seeding_time_limit == -2) self.seeding_time_limit = started.share_limits.seeding_time_limit;
+            if (self.completion_on == 0) self.completion_on = started.share_limits.completion_on;
+            if (self.info_hash_v2 == null) self.info_hash_v2 = started.info_hash_v2;
+            if (self.category == null) std.mem.swap(?[]const u8, &self.category, &started.category);
+            if (self.tags.items.len == 0) {
+                try self.tags.appendSlice(self.allocator, started.tags);
+                self.allocator.free(started.tags);
+                started.tags = &.{};
+                self.rebuildTagsString();
+            }
+            const overrides = &self.tracker_overrides;
+            if (overrides.added.items.len + overrides.removed.items.len + overrides.edits.items.len == 0) {
+                std.mem.swap(TrackerOverrides, overrides, &started.tracker_overrides);
+            }
+        }
+
+        /// Caller must have joined the worker.
+        fn discardStarted(self: *Self) void {
+            if (self.started) |*result| {
+                if (result.*) |*started| started.deinit(self.allocator) else |_| {}
+                self.started = null;
+            }
+            self.background_init_done.store(false, .release);
         }
 
         /// Background thread phase: parse torrent, create PieceStore, load resume DB.
         /// Does NOT do piece verification (that moves to the event loop via AsyncRecheck)
         /// and does NOT do blocking tracker announces (those use the ring-based executors).
-        fn doStartBackground(self: *Self) !void {
-            // Magnet link: signal the main thread to submit async tracker
-            // announces via the ring-based executors. No blocking I/O here.
-            if (self.is_magnet and self.torrent_bytes.len == 0) {
-                self.state = .metadata_fetching;
-                self.background_init_done.store(true, .release);
-                return; // integrateIntoEventLoop will submit tracker jobs
-            }
-
-            const session = try session_mod.Session.load(self.allocator, self.torrent_bytes, self.save_path);
-            self.session = session;
+        fn doStartBackground(self: *const Self, failure: *?disk_failure.Failure) !Started {
+            var started: Started = .{
+                .session = try .load(self.allocator, self.torrent_bytes, self.save_path),
+            };
+            errdefer started.deinit(self.allocator);
+            const session = &started.session;
 
             // PieceStore.init now routes its file pre-allocation (fallocate)
             // through the IO contract. The background worker has no
@@ -1520,118 +1770,44 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // contract-routed and BUGGIFY-injectable from sim tests.
             var init_io = try backend.initOneshotFor(IO, self.allocator);
             defer init_io.deinit();
-            self.store = PieceStore.init(self.allocator, &self.session.?, &init_io) catch |err| {
-                self.enterDiskError(.{ .operation = .open, .err = err });
+            started.store = PieceStore.init(self.allocator, session, &init_io) catch |err| {
+                failure.* = .{ .operation = .open, .err = err };
+                return err;
+            };
+            // Needed for both recheck and serving pieces.
+            started.shared_fds = try started.store.?.fileHandles(self.allocator);
+            if (self.bypass_page_cache) started.dropPageCache(&init_io) catch |err| {
+                failure.* = .{ .operation = .sync, .err = err };
                 return err;
             };
 
             // Open resume DB and load known-complete pieces (fast path: skip rehash)
-            if (self.resume_db_path) |db_path| {
-                if (ResumeWriter.init(self.allocator, db_path, session.metainfo.info_hash)) |rw| {
-                    self.resume_writer = rw;
-                    // Load known-complete pieces from DB
-                    var bf = Bitfield.init(self.allocator, session.pieceCount()) catch null;
-                    if (bf) |*loaded_bf| {
-                        const loaded_count = self.resume_writer.?.db.loadCompletePieces(session.metainfo.info_hash, loaded_bf) catch 0;
-                        if (loaded_count > 0) {
-                            self.resume_pieces = loaded_bf.*;
-                        } else {
-                            loaded_bf.deinit(self.allocator);
-                        }
-                    }
-                    // Load lifetime transfer stats so share ratio survives restarts
-                    const transfer_stats = self.resume_writer.?.loadTransferStats();
-                    self.baseline_uploaded = transfer_stats.total_uploaded;
-                    self.baseline_downloaded = transfer_stats.total_downloaded;
-                    self.baseline_wasted = transfer_stats.total_wasted;
+            const db_path = self.resume_db_path orelse return started;
+            const info_hash = session.metainfo.info_hash;
+            started.resume_writer = ResumeWriter.init(self.allocator, db_path, info_hash) catch return started;
+            const db = &started.resume_writer.?.db;
 
-                    // Load persisted rate limits for this torrent
-                    {
-                        const limits = self.resume_writer.?.db.loadRateLimits(session.metainfo.info_hash);
-                        if (limits.dl_limit > 0) self.dl_limit = limits.dl_limit;
-                        if (limits.ul_limit > 0) self.ul_limit = limits.ul_limit;
-                    }
+            if (Bitfield.init(self.allocator, session.pieceCount())) |bitfield| {
+                var pieces = bitfield;
+                const count = db.loadCompletePieces(info_hash, &pieces) catch 0;
+                if (count > 0) started.resume_pieces = pieces else pieces.deinit(self.allocator);
+            } else |_| {}
+            // Lifetime transfer stats, so share ratio survives restarts.
+            started.transfer_stats = started.resume_writer.?.loadTransferStats();
+            started.rate_limits = db.loadRateLimits(info_hash);
+            started.share_limits = db.loadShareLimits(info_hash);
+            started.category = db.loadTorrentCategory(self.allocator, info_hash) catch null;
+            started.tags = db.loadTorrentTags(self.allocator, info_hash) catch &.{};
+            started.tracker_overrides = loadTrackerOverrides(self.allocator, db, info_hash);
 
-                    // Load persisted share limits (ratio/seeding time overrides + completion_on)
-                    {
-                        const share = self.resume_writer.?.db.loadShareLimits(session.metainfo.info_hash);
-                        self.ratio_limit = share.ratio_limit;
-                        self.seeding_time_limit = share.seeding_time_limit;
-                        if (share.completion_on > 0) self.completion_on = share.completion_on;
-                    }
-
-                    // Load persisted category and tags for this torrent
-                    if (self.category == null) {
-                        if (self.resume_writer.?.db.loadTorrentCategory(self.allocator, session.metainfo.info_hash)) |cat| {
-                            self.category = cat;
-                        } else |_| {}
-                    }
-                    if (self.tags.items.len == 0) {
-                        if (self.resume_writer.?.db.loadTorrentTags(self.allocator, session.metainfo.info_hash)) |tags| {
-                            for (tags) |tag| {
-                                self.tags.append(self.allocator, tag) catch {
-                                    self.allocator.free(tag);
-                                };
-                            }
-                            self.allocator.free(tags);
-                            self.rebuildTagsString();
-                        } else |_| {}
-                    }
-
-                    // Load persisted tracker overrides for this torrent
-                    if (self.tracker_overrides.added.items.len == 0 and
-                        self.tracker_overrides.removed.items.len == 0 and
-                        self.tracker_overrides.edits.items.len == 0)
-                    {
-                        self.loadTrackerOverrides();
-                    }
-
-                    // BEP 52: persist v2 info-hash if this is a hybrid/v2 torrent
-                    if (session.metainfo.info_hash_v2) |v2_hash| {
-                        self.resume_writer.?.db.saveInfoHashV2(session.metainfo.info_hash, v2_hash) catch {};
-                    }
-                    // If we have a v2 hash from metainfo, use it; otherwise try loading from DB
-                    if (self.info_hash_v2 == null) {
-                        if (session.metainfo.info_hash_v2) |v2_hash| {
-                            self.info_hash_v2 = v2_hash;
-                        } else {
-                            self.info_hash_v2 = self.resume_writer.?.db.loadInfoHashV2(session.metainfo.info_hash);
-                        }
-                    }
-                } else |_| {}
+            // BEP 52: persist the v2 info-hash of a hybrid/v2 torrent.
+            started.info_hash_v2 = session.metainfo.info_hash_v2;
+            if (started.info_hash_v2) |v2_hash| {
+                db.saveInfoHashV2(info_hash, v2_hash) catch {};
+            } else {
+                started.info_hash_v2 = db.loadInfoHashV2(info_hash);
             }
-
-            // Get shared file handles (needed for both recheck and serving pieces)
-            const shared_fds = try self.store.?.fileHandles(self.allocator);
-            self.shared_fds = shared_fds;
-
-            if (self.bypass_page_cache) self.dropPageCache(&init_io) catch |err| {
-                self.enterDiskError(.{ .operation = .sync, .err = err });
-                return err;
-            };
-
-            // Stay in .checking state -- the main loop will finish startup on
-            // the event loop. Normal startup creates the PieceTracker without
-            // reading disk; explicit force-recheck fallback requests a recheck.
-            self.state = .checking;
-            self.background_init_done.store(true, .release);
-        }
-
-        /// Make the coming recheck read the disk instead of pages that a failed
-        /// write left in memory. Only clean pages can be dropped, hence the
-        /// sync; its success alone proves nothing after an earlier failure.
-        /// Runs on the worker thread, which holds `self.mutex`.
-        fn dropPageCache(self: *Self, io: *IO) !void {
-            // Do not block status requests on a struggling disk.
-            self.mutex.unlock();
-            defer self.mutex.lock();
-            try self.store.?.sync(io);
-            if (builtin.os.tag == .linux) {
-                for (self.shared_fds.?) |fd| {
-                    if (fd >= 0) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
-                }
-            }
-            self.bypass_page_cache = false;
+            return started;
         }
 
         fn stopInternal(self: *Self) void {
@@ -1657,13 +1833,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 pt.deinit(self.allocator);
                 self.piece_tracker = null;
             }
-            if (self.session) |s| {
-                s.deinit(self.allocator);
-                self.session = null;
-            }
+            // `session` stays, so that the files and trackers can be shown.
             self.torrent_id_in_shared = null;
             self.pending_seed_setup = false;
-            self.background_init_done.store(false, .release);
+            self.discardStarted();
         }
 
         /// Called by the main thread to set up seed mode for this session
@@ -1692,6 +1865,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 // Apply file priorities and sequential mode
                 _ = self.applyFilePriorities();
                 self.applySequentialMode();
+                self.applyFirstLastPiecePrio();
             }
 
             // Set the complete_pieces bitfield so seed mode can serve pieces
@@ -1857,9 +2031,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleStoppedAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
-            const session = &(self.session orelse return error.MissingSession);
-            const tracker_urls = try self.buildTrackerUrls(session);
-            defer self.allocator.free(tracker_urls);
+            if (self.session == null) return error.MissingSession;
+            const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
             var submitted: u32 = 0;
@@ -1882,9 +2055,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
-            const session = &(self.session orelse return error.MissingSession);
-            const tracker_urls = try self.buildTrackerUrls(session);
-            defer self.allocator.free(tracker_urls);
+            if (self.session == null) return error.MissingSession;
+            const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
             self.announce_jobs_in_flight.store(0, .release);
@@ -2060,8 +2232,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn scheduleScrape(self: *Self) !void {
             const session = &(self.session orelse return error.MissingSession);
-            const tracker_urls = try self.buildTrackerUrls(session);
-            defer self.allocator.free(tracker_urls);
+            const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
             self.scrape_jobs_in_flight.store(0, .release);
@@ -2476,46 +2647,41 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return buf.toOwnedSlice(self.allocator);
         }
 
-        /// Build a deduplicated list of tracker URLs from announce + announce-list.
-        fn buildTrackerUrls(self: *Self, session: *const session_mod.Session) ![]const []const u8 {
-            var urls = std.ArrayList([]const u8).empty;
-            defer urls.deinit(self.allocator);
-
+        /// Tracker URLs in use, without duplicates: from the metainfo or the
+        /// magnet link, with the user's changes. Borrowed; valid until the next
+        /// call or change.
+        pub fn effectiveTrackers(self: *Self) []const []const u8 {
+            const urls = &self.effective_trackers;
+            urls.clearRetainingCapacity();
             const overrides = &self.tracker_overrides;
+            const session = if (self.session) |*s| s else {
+                for (self.magnet_trackers orelse &.{}) |url| self.addMetainfoTracker(url);
+                for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url);
+                return urls.items;
+            };
+            if (session.metainfo.announce) |url| self.addMetainfoTracker(url);
+            for (session.metainfo.announce_list) |url| self.addMetainfoTracker(url);
+            for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url);
+            return urls.items;
+        }
 
-            // Add metainfo trackers, applying edits and removals
-            if (session.metainfo.announce) |url| {
-                if (!overrides.isRemoved(url)) {
-                    const effective = overrides.getEdit(url) orelse url;
-                    try urls.append(self.allocator, effective);
-                }
-            }
-            for (session.metainfo.announce_list) |url| {
-                if (overrides.isRemoved(url)) continue;
-                const effective = overrides.getEdit(url) orelse url;
-                var already_added = false;
-                for (urls.items) |existing| {
-                    if (std.mem.eql(u8, existing, effective)) {
-                        already_added = true;
-                        break;
-                    }
-                }
-                if (!already_added) try urls.append(self.allocator, effective);
-            }
+        fn addMetainfoTracker(self: *Self, url: []const u8) void {
+            if (self.tracker_overrides.isRemoved(url)) return;
+            self.addEffectiveTracker(self.tracker_overrides.getEdit(url) orelse url);
+        }
 
-            // Add user-added trackers
-            for (overrides.added.items) |entry| {
-                var already_added = false;
-                for (urls.items) |existing| {
-                    if (std.mem.eql(u8, existing, entry.url)) {
-                        already_added = true;
-                        break;
-                    }
-                }
-                if (!already_added) try urls.append(self.allocator, entry.url);
+        fn addEffectiveTracker(self: *Self, url: []const u8) void {
+            for (self.effective_trackers.items) |existing| {
+                if (std.mem.eql(u8, existing, url)) return;
             }
+            self.effective_trackers.append(self.allocator, url) catch {};
+        }
 
-            return urls.toOwnedSlice(self.allocator);
+        pub fn hasTracker(self: *Self, url: []const u8) bool {
+            for (self.effectiveTrackers()) |existing| {
+                if (std.mem.eql(u8, existing, url)) return true;
+            }
+            return false;
         }
 
         // ── Tracker override operations ─────────────────────────
@@ -2581,34 +2747,35 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
                 if (removed_added) continue;
 
-                // Check if it's an edit replacement URL
-                var removed_edit = false;
+                // If it replaced a metainfo tracker, that one must not come back.
+                var metainfo_url = url;
+                var orig_url: ?[]const u8 = null;
+                defer if (orig_url) |owned| self.allocator.free(owned);
                 i = 0;
                 while (i < self.tracker_overrides.edits.items.len) {
                     if (std.mem.eql(u8, self.tracker_overrides.edits.items[i].new_url, url)) {
                         const edit = self.tracker_overrides.edits.items[i];
-                        self.allocator.free(edit.orig_url);
+                        orig_url = edit.orig_url;
+                        metainfo_url = edit.orig_url;
+                        self.unpersistTrackerOverride(url);
                         self.allocator.free(edit.new_url);
                         _ = self.tracker_overrides.edits.orderedRemove(i);
-                        removed_edit = true;
-                        self.unpersistTrackerOverride(url);
                         break;
                     }
                     i += 1;
                 }
-                if (removed_edit) continue;
 
                 // It's a metainfo tracker -- add a 'remove' override
                 // Check not already in removed list
                 var already_removed = false;
                 for (self.tracker_overrides.removed.items) |r| {
-                    if (std.mem.eql(u8, r, url)) {
+                    if (std.mem.eql(u8, r, metainfo_url)) {
                         already_removed = true;
                         break;
                     }
                 }
                 if (!already_removed) {
-                    const owned_url = try self.allocator.dupe(u8, url);
+                    const owned_url = try self.allocator.dupe(u8, metainfo_url);
                     errdefer self.allocator.free(owned_url);
                     try self.tracker_overrides.removed.append(self.allocator, owned_url);
                     self.persistTrackerOverride(owned_url, 0, "remove", null);
@@ -2660,46 +2827,44 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.persistTrackerOverride(owned_new, 0, "edit", owned_orig);
         }
 
-        /// Load tracker overrides from SQLite into the in-memory state.
-        pub fn loadTrackerOverrides(self: *Self) void {
-            const db_path = self.resume_db_path orelse return;
-            var db = ResumeDb.open(db_path) catch return;
-            defer db.close();
-
-            const overrides = db.loadTrackerOverrides(self.allocator, self.info_hash) catch return;
-            defer ResumeDb.freeTrackerOverrides(self.allocator, overrides);
+        /// Read tracker overrides from SQLite.
+        fn loadTrackerOverrides(allocator: std.mem.Allocator, db: *ResumeDb, info_hash: [20]u8) TrackerOverrides {
+            var result: TrackerOverrides = .{};
+            const overrides = db.loadTrackerOverrides(allocator, info_hash) catch return result;
+            defer ResumeDb.freeTrackerOverrides(allocator, overrides);
 
             for (overrides) |ov| {
                 if (std.mem.eql(u8, ov.action, "add")) {
-                    const owned = self.allocator.dupe(u8, ov.url) catch continue;
-                    self.tracker_overrides.added.append(self.allocator, .{
+                    const owned = allocator.dupe(u8, ov.url) catch continue;
+                    result.added.append(allocator, .{
                         .url = owned,
                         .tier = ov.tier,
                     }) catch {
-                        self.allocator.free(owned);
+                        allocator.free(owned);
                     };
                 } else if (std.mem.eql(u8, ov.action, "remove")) {
-                    const owned = self.allocator.dupe(u8, ov.url) catch continue;
-                    self.tracker_overrides.removed.append(self.allocator, owned) catch {
-                        self.allocator.free(owned);
+                    const owned = allocator.dupe(u8, ov.url) catch continue;
+                    result.removed.append(allocator, owned) catch {
+                        allocator.free(owned);
                     };
                 } else if (std.mem.eql(u8, ov.action, "edit")) {
                     if (ov.orig_url) |orig| {
-                        const owned_new = self.allocator.dupe(u8, ov.url) catch continue;
-                        const owned_orig = self.allocator.dupe(u8, orig) catch {
-                            self.allocator.free(owned_new);
+                        const owned_new = allocator.dupe(u8, ov.url) catch continue;
+                        const owned_orig = allocator.dupe(u8, orig) catch {
+                            allocator.free(owned_new);
                             continue;
                         };
-                        self.tracker_overrides.edits.append(self.allocator, .{
+                        result.edits.append(allocator, .{
                             .orig_url = owned_orig,
                             .new_url = owned_new,
                         }) catch {
-                            self.allocator.free(owned_new);
-                            self.allocator.free(owned_orig);
+                            allocator.free(owned_new);
+                            allocator.free(owned_orig);
                         };
                     }
                 }
             }
+            return result;
         }
 
         /// Persist a single tracker override to SQLite (best-effort, ignores errors).
@@ -3185,7 +3350,7 @@ test "unpause preserves shared event loop mode" {
     }
 }
 
-test "buildTrackerUrls includes effective tracker set with overrides" {
+test "effectiveTrackers includes the tracker set with overrides" {
     // Each `http://...test` URL is 19 bytes — bencode lengths must match.
     const torrent_bytes =
         "d8:announce19:http://primary.test13:announce-listll19:http://backup1.testel19:http://backup2.testee4:infod6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
@@ -3208,7 +3373,7 @@ test "buildTrackerUrls includes effective tracker set with overrides" {
         .session = loaded,
     };
     defer ts.tracker_overrides.deinit(std.testing.allocator);
-    ts.session = null;
+    defer ts.effective_trackers.deinit(std.testing.allocator);
 
     const edited_primary = try std.testing.allocator.dupe(u8, "http://edited-primary.test");
     const removed_backup = try std.testing.allocator.dupe(u8, "http://backup1.test");
@@ -3224,8 +3389,7 @@ test "buildTrackerUrls includes effective tracker set with overrides" {
         .tier = 3,
     });
 
-    const urls = try ts.buildTrackerUrls(&loaded);
-    defer std.testing.allocator.free(urls);
+    const urls = ts.effectiveTrackers();
 
     try std.testing.expectEqual(@as(usize, 3), urls.len);
     try std.testing.expectEqualStrings("http://edited-primary.test", urls[0]);

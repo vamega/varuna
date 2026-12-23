@@ -109,7 +109,9 @@ const World = struct {
         for (0..30_000) |_| { // a busy machine starts the thread late
             try self.pump(1);
             if (t.session.torrent_id_in_shared != null) return;
+            if (t.session.state == .@"error") break;
         }
+        std.debug.print("{t}: {s}\n", .{ t.session.state, t.session.error_message orelse "" });
         return error.TorrentDidNotAttach;
     }
 
@@ -170,7 +172,8 @@ const World = struct {
     /// SimIO keeps file contents and faults by fd; move them along when the
     /// session has reopened its file.
     fn keepDiskContents(self: *World, t: *Torrent) !void {
-        const fd = t.session.shared_fds.?[0];
+        const started = t.session.started.? catch return; // The files did not open.
+        const fd = started.shared_fds.?[0];
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
         if (self.el.io.file_state.fetchRemove(t.fd)) |kv| try self.el.io.file_state.put(fd, kv.value);

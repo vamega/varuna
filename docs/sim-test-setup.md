@@ -2,10 +2,11 @@
 
 This document captures what a test author needs from the daemon's
 `EventLoop` once it's parameterised over its IO backend (Stage 2 #12),
-so that the same `Simulator` + `SimSwarm` + `SimPeer` infrastructure that
-already runs the protocol-only smart-ban regression
-(`tests/sim_smart_ban_protocol_test.zig`) can drive the real
-`EventLoop(SimIO)`.
+so that the `Simulator` + `SimSwarm` + `SimPeer` infrastructure can drive
+the real `EventLoop(SimIO)`.
+
+For a test that only needs to send frames and look at the answers, use the
+`Swarm` fixture in `tests/peer_rules_test.zig`.
 
 The design here is a *requirements list*, not a finished API. It exists
 so migration-engineer can land the EventLoop changes with the right

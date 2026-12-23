@@ -155,6 +155,9 @@ pub const QueueManager = struct {
             const session = sessions.get(&hash) orelse continue;
             const state = session.state;
 
+            // A forced torrent does not use a slot.
+            if (session.force_start) continue;
+
             // Skip paused/stopped/error/checking/queued -- they don't consume slots
             if (state == .paused or state == .stopped or state == .@"error" or
                 state == .checking or state == .metadata_fetching or state == .queued)
@@ -215,6 +218,7 @@ pub const QueueManager = struct {
 
         for (self.queue.items) |hash| {
             const session = sessions.get(&hash) orelse continue;
+            if (session.force_start) continue;
             const state = session.state;
             if (!(state == .downloading or state == .seeding or state == .queued)) continue;
 
