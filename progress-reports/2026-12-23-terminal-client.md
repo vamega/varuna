@@ -38,10 +38,25 @@ Ghostty's emulator reads the output in the harness. It shares no code with libva
 - Thin progress lines read better than full blocks, which run together from row to row. That was only visible in a picture.
 - The test in a pseudo-terminal found three faults of the daemon. They are in STATUS.md under Known Issues.
 
+## Long Lists and Failure Reasons
+
+- The limit for a reply is now a setting of `HttpExecutor.Config`. Its default stays 8 MiB, because trackers and web seeds are strangers. The client sets 256 MiB for the daemon.
+- `src/tui/harness/load.zig` measures the real program in a pseudo-terminal. Its server uses the daemon's own `SyncState`, so the answers have the real size. It does not measure how a daemon with that many live torrents behaves.
+- ReleaseSafe, 10,000 torrents, 12 cores. Times start when the request arrives and include the work of the server:
+
+| Answer | Size | On the screen after | Processor time in the client |
+|---|---|---|---|
+| first list | 15.5 MiB | 350 ms | not measured |
+| 100 changed torrents | 0.16 MiB | 30 ms | 13 ms |
+| all torrents changed | 15.5 MiB | 285 ms | 186 ms |
+
+- The client uses 14 MiB, and 77 MiB at the peak while it reads a full list.
+- The general tab shows `error_msg` of a failed torrent on two or three lines. A long reason loses its middle, because it starts with the kind of failure and ends with the cause.
+
 ## Remaining
 
 - No mouse, no https, no suspend with ctrl-z.
-- The first answer for the whole list must fit in 8 MiB.
+- An answer can have at most 256 MiB, which is enough for about 165,000 torrents.
 - The pseudo-terminal harness needs Linux.
 
 ## Key References
