@@ -81,7 +81,10 @@ pub const Seed = struct {
 
     fn onOpen(ctx: *anyopaque, tcp: *World.Tcp) void {
         const self: *Seed = @ptrCast(@alignCast(ctx));
-        if (self.find(tcp)) |c| return c.hello(c.dialed.?);
+        if (self.find(tcp)) |c| {
+            const t = c.dialed.?;
+            return c.hello(if (t.hash2 != null and self.world.rng().boolean()) t.hash2.? else t.hash);
+        }
         const c = gpa.create(Connection) catch @panic("OOM");
         c.* = .{ .seed = self, .tcp = tcp, .opened = self.world.now };
         self.connections.append(gpa, c) catch @panic("OOM");
@@ -251,12 +254,12 @@ const Connection = struct {
         }
     }
 
-    fn hello(self: *Connection, t: *const Torrent) void {
+    fn hello(self: *Connection, hash: [20]u8) void {
         var bytes: [68]u8 = undefined;
         bytes[0..20].* = "\x13BitTorrent protocol".*;
         bytes[20..28].* = @splat(0);
         bytes[25] = 0x10;
-        bytes[28..48].* = t.hash;
+        bytes[28..48].* = hash;
         bytes[48..68].* = "-SM0001-abcdefghijkl".*;
         bytes[66..68].* = self.seed.host.ip[2..4].*;
         self.tcp.write(&bytes);
@@ -311,11 +314,11 @@ const Connection = struct {
             if (!std.mem.startsWith(u8, magic, bytes[0..@min(bytes.len, magic.len)])) return self.hangUp();
             if (bytes.len < 68) return 0;
             for (self.seed.torrents.items) |t| {
-                if (std.mem.eql(u8, &t.hash, bytes[28..48])) self.torrent = t;
+                if (t.has(bytes[28..48])) self.torrent = t;
             }
             const t = self.torrent orelse return self.hangUp();
             self.seed.tell(self, .handshake);
-            if (self.dialed == null) self.hello(t);
+            if (self.dialed == null) self.hello(bytes[28..48].*);
             if (bytes[25] & 0x10 != 0) {
                 var ext: std.ArrayList(u8) = .empty;
                 defer ext.deinit(gpa);

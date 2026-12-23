@@ -106,6 +106,9 @@ pub const Counter = enum {
     /// Requests to a peer that only PEX and the DHT know, for public torrents.
     strangers_asked,
     private_downloads,
+    v2_downloads,
+    hybrid_downloads,
+    hybrid_magnet_downloads,
     files_verified,
     shutdowns,
     /// Exits with no operation of a tracker request in flight. Only these are

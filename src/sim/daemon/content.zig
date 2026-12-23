@@ -4,6 +4,10 @@ const std = @import("std");
 const World = @import("world.zig");
 const hostile = @import("hostile.zig");
 const gpa = World.gpa;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+/// BEP 3, BEP 52, or both in one.
+pub const Version = enum { v1, v2, hybrid };
 
 pub const Torrent = struct {
     index: usize,
@@ -11,7 +15,10 @@ pub const Torrent = struct {
     bytes: []u8,
     /// The `info` dictionary inside it.
     info: []u8,
+    version: Version,
     hash: [20]u8,
+    /// Its other swarm: the start of the v2 hash of a hybrid torrent.
+    hash2: ?[20]u8,
     private: bool,
     hex: [40]u8,
     name: []u8,
@@ -28,7 +35,17 @@ pub const Torrent = struct {
 
     pub fn piece(self: *const Torrent, index: u32) []const u8 {
         const from = @as(usize, index) * self.piece_length;
-        return self.data[from..@min(from + self.piece_length, self.data.len)];
+        var end = @min(from + self.piece_length, self.data.len);
+        // In a v2 torrent a piece has bytes of one file only.
+        if (self.version == .v2) for (self.files) |f| if (f.offset <= from and from < f.offset + f.length) {
+            end = @min(end, f.offset + f.length);
+        };
+        return self.data[from..end];
+    }
+
+    pub fn has(self: *const Torrent, hash: []const u8) bool {
+        if (std.mem.eql(u8, &self.hash, hash)) return true;
+        return if (self.hash2) |*other| std.mem.eql(u8, other, hash) else false;
     }
 };
 
@@ -69,73 +86,158 @@ pub fn percent(out: *std.ArrayList(u8), s: []const u8) void {
     }
 }
 
+/// The root of the tree over `leaves`, filled up to `size` leaves.
+fn merkleRoot(leaves: []const [32]u8, size: usize, filler: [32]u8) [32]u8 {
+    const level = gpa.alloc([32]u8, size) catch @panic("OOM");
+    defer gpa.free(level);
+    @memset(level, filler);
+    @memcpy(level[0..leaves.len], leaves);
+    var n = size;
+    while (n > 1) : (n /= 2) for (0..n / 2) |i| {
+        Sha256.hash(std.mem.sliceAsBytes(level[2 * i ..][0..2]), &level[i], .{});
+    };
+    return level[0];
+}
+
+const FileHashes = struct { root: [32]u8, layer: [][32]u8 };
+
+fn hashFile(bytes: []const u8, piece_length: usize) FileHashes {
+    const block = 16 * 1024;
+    const leaves = gpa.alloc([32]u8, (bytes.len + block - 1) / block) catch @panic("OOM");
+    defer gpa.free(leaves);
+    for (leaves, 0..) |*leaf, i| Sha256.hash(bytes[i * block .. @min((i + 1) * block, bytes.len)], leaf, .{});
+    const zero: [32]u8 = @splat(0);
+    if (bytes.len <= piece_length) return .{ .root = merkleRoot(leaves, std.math.ceilPowerOfTwoAssert(usize, leaves.len), zero), .layer = &.{} };
+    const per_piece = piece_length / block;
+    const layer = gpa.alloc([32]u8, (leaves.len + per_piece - 1) / per_piece) catch @panic("OOM");
+    for (layer, 0..) |*h, i| h.* = merkleRoot(leaves[i * per_piece .. @min((i + 1) * per_piece, leaves.len)], per_piece, zero);
+    return .{ .root = merkleRoot(layer, std.math.ceilPowerOfTwoAssert(usize, layer.len), merkleRoot(&.{}, per_piece, zero)), .layer = layer };
+}
+
+const Planned = struct {
+    dir: ?[]u8,
+    name: []u8,
+    length: usize,
+    fn first(self: Planned) []const u8 {
+        return self.dir orelse self.name;
+    }
+    fn before(_: void, a: Planned, b: Planned) bool {
+        return std.mem.lessThan(u8, a.first(), b.first());
+    }
+};
+
 pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, names: Names) *Torrent {
     const r = w.rng();
     const t = gpa.create(Torrent) catch @panic("OOM");
     const piece_length = @as(u32, 16 * 1024) << r.uintLessThan(u5, 3);
     const pieces = r.intRangeAtMost(usize, 1, 24);
     const tail = if (r.boolean()) 0 else r.uintLessThan(usize, piece_length);
-    const data = gpa.alloc(u8, @max(1, pieces * piece_length - tail)) catch @panic("OOM");
-    r.bytes(data);
+    const total = @max(1, pieces * piece_length - tail);
+    const version: Version = switch (r.uintLessThan(u8, 4)) {
+        0, 1 => .v1,
+        2 => .v2,
+        else => .hybrid,
+    };
+    const name = randomName(w, names, index);
+    const multi = r.boolean();
+    var planned: std.ArrayList(Planned) = .empty;
+    if (multi) {
+        // It may be a folder with one file. A v2 torrent cannot say that.
+        const count = r.intRangeAtMost(usize, if (version == .v1) 1 else 2, 5);
+        var left = total;
+        for (0..count) |i| {
+            const length = if (i == count - 1) left else if (r.uintLessThan(u8, 5) == 0) 0 else r.uintAtMost(usize, left);
+            left -= length;
+            planned.append(gpa, .{
+                .name = randomName(w, names, 10 + i),
+                .dir = if (r.uintLessThan(u8, 3) == 0) randomName(w, names, 100 + i) else null,
+                .length = length,
+            }) catch @panic("OOM");
+        }
+        // Its file tree is sorted.
+        if (version != .v1) std.mem.sort(Planned, planned.items, {}, Planned.before);
+    } else planned.append(gpa, .{ .name = name, .dir = null, .length = total }) catch @panic("OOM");
+
+    // Where each file begins. In v2 that is always the start of a piece, and
+    // a hybrid torrent fills the gaps with padding files (BEP 47).
+    const files = gpa.alloc(Torrent.File, planned.items.len) catch @panic("OOM");
+    var size: usize = 0;
+    for (planned.items, files) |p, *f| {
+        if (version != .v1 and p.length > 0) size = std.mem.alignForward(usize, size, piece_length);
+        f.* = .{ .offset = size, .length = p.length, .path = if (!multi)
+            name
+        else if (p.dir) |dir|
+            std.mem.concat(gpa, u8, &.{ name, "/", dir, "/", p.name }) catch @panic("OOM")
+        else
+            std.mem.concat(gpa, u8, &.{ name, "/", p.name }) catch @panic("OOM") };
+        size += p.length;
+    }
+    const data = gpa.alloc(u8, size) catch @panic("OOM");
+    @memset(data, 0);
+    for (files) |f| r.bytes(data[f.offset..][0..f.length]);
 
     var info: std.ArrayList(u8) = .empty;
-    const name = randomName(w, names, index);
-    var files: std.ArrayList(Torrent.File) = .empty;
-    var lengths: std.ArrayList(usize) = .empty;
-    if (r.boolean()) {
-        const count = r.intRangeAtMost(usize, 1, 5);
-        var left = data.len;
-        for (1..count) |_| {
-            const length = if (r.uintLessThan(u8, 5) == 0) 0 else r.uintAtMost(usize, left);
-            lengths.append(gpa, length) catch @panic("OOM");
-            left -= length;
-        }
-        lengths.append(gpa, left) catch @panic("OOM");
-        // A folder with one file.
-    }
-    const multi = lengths.items.len > 0;
     info.append(gpa, 'd') catch @panic("OOM");
-    if (multi) {
-        string(&info, "files");
-        info.append(gpa, 'l') catch @panic("OOM");
-        var at: usize = 0;
-        for (lengths.items, 0..) |length, i| {
-            const file = randomName(w, names, i);
-            info.print(gpa, "d6:lengthi{d}e4:pathl", .{length}) catch @panic("OOM");
-            var path: std.ArrayList(u8) = .empty;
-            path.appendSlice(gpa, name) catch @panic("OOM");
-            if (r.uintLessThan(u8, 3) == 0) {
-                const dir = randomName(w, names, 100 + i);
+    const hashes = gpa.alloc(FileHashes, files.len) catch @panic("OOM");
+    if (version != .v1) {
+        string(&info, "file tree");
+        info.append(gpa, 'd') catch @panic("OOM");
+        for (planned.items, files, hashes) |p, f, *h| {
+            h.* = .{ .root = undefined, .layer = &.{} };
+            if (p.dir) |dir| {
                 string(&info, dir);
-                path.print(gpa, "/{s}", .{dir}) catch @panic("OOM");
+                info.append(gpa, 'd') catch @panic("OOM");
             }
-            string(&info, file);
-            path.print(gpa, "/{s}", .{file}) catch @panic("OOM");
-            info.appendSlice(gpa, "ee") catch @panic("OOM");
-            files.append(gpa, .{ .path = path.items, .offset = at, .length = length }) catch @panic("OOM");
-            at += length;
+            string(&info, p.name);
+            info.print(gpa, "d0:d6:lengthi{d}e", .{p.length}) catch @panic("OOM");
+            if (p.length > 0) {
+                h.* = hashFile(data[f.offset..][0..f.length], piece_length);
+                string(&info, "pieces root");
+                string(&info, &h.root);
+            }
+            info.appendSlice(gpa, if (p.dir != null) "eee" else "ee") catch @panic("OOM");
         }
         info.append(gpa, 'e') catch @panic("OOM");
-    } else {
-        info.print(gpa, "6:lengthi{d}e", .{data.len}) catch @panic("OOM");
-        files.append(gpa, .{ .path = name, .offset = 0, .length = data.len }) catch @panic("OOM");
     }
+    if (version != .v2) {
+        if (multi) {
+            string(&info, "files");
+            info.append(gpa, 'l') catch @panic("OOM");
+            var at: usize = 0;
+            for (planned.items, files) |p, f| {
+                const gap = f.offset - at;
+                if (gap > 0) info.print(gpa, "d4:attr1:p6:lengthi{d}e4:pathl4:.pad{d}:{d}ee", .{ gap, std.fmt.count("{d}", .{gap}), gap }) catch @panic("OOM");
+                at = f.offset + f.length;
+                info.print(gpa, "d6:lengthi{d}e4:pathl", .{p.length}) catch @panic("OOM");
+                if (p.dir) |dir| string(&info, dir);
+                string(&info, p.name);
+                info.appendSlice(gpa, "ee") catch @panic("OOM");
+            }
+            info.append(gpa, 'e') catch @panic("OOM");
+        } else info.print(gpa, "6:lengthi{d}e", .{data.len}) catch @panic("OOM");
+    }
+    if (version != .v1) info.appendSlice(gpa, "12:meta versioni2e") catch @panic("OOM");
     string(&info, "name");
     string(&info, name);
     info.print(gpa, "12:piece lengthi{d}e", .{piece_length}) catch @panic("OOM");
-    const count = (data.len + piece_length - 1) / piece_length;
-    info.print(gpa, "6:pieces{d}:", .{count * 20}) catch @panic("OOM");
-    for (0..count) |i| {
-        var digest: [20]u8 = undefined;
-        std.crypto.hash.Sha1.hash(data[i * piece_length .. @min((i + 1) * piece_length, data.len)], &digest, .{});
-        info.appendSlice(gpa, &digest) catch @panic("OOM");
+    if (version != .v2) {
+        const count = (data.len + piece_length - 1) / piece_length;
+        info.print(gpa, "6:pieces{d}:", .{count * 20}) catch @panic("OOM");
+        for (0..count) |i| {
+            var digest: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(data[i * piece_length .. @min((i + 1) * piece_length, data.len)], &digest, .{});
+            info.appendSlice(gpa, &digest) catch @panic("OOM");
+        }
     }
     const private = r.uintLessThan(u8, 3) == 0;
     if (private) info.appendSlice(gpa, "7:privatei1e") catch @panic("OOM");
     info.append(gpa, 'e') catch @panic("OOM");
 
-    var hash: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(info.items, &hash, .{});
+    var sha1: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(info.items, &sha1, .{});
+    var sha256: [32]u8 = undefined;
+    Sha256.hash(info.items, &sha256, .{});
+    const hash = if (version == .v2) sha256[0..20].* else sha1;
     const hex = std.fmt.bytesToHex(hash, .lower);
 
     var out: std.ArrayList(u8) = .empty;
@@ -158,10 +260,27 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
     }
     string(&out, "info");
     out.appendSlice(gpa, info.items) catch @panic("OOM");
+    if (version != .v1) {
+        string(&out, "piece layers");
+        out.append(gpa, 'd') catch @panic("OOM");
+        std.mem.sort(FileHashes, hashes, {}, struct {
+            fn before(_: void, a: FileHashes, b: FileHashes) bool {
+                return a.layer.len > 0 and (b.layer.len == 0 or std.mem.lessThan(u8, &a.root, &b.root));
+            }
+        }.before);
+        for (hashes) |h| if (h.layer.len > 0) {
+            string(&out, &h.root);
+            string(&out, std.mem.sliceAsBytes(h.layer));
+        };
+        out.append(gpa, 'e') catch @panic("OOM");
+    }
     out.append(gpa, 'e') catch @panic("OOM");
 
     var magnet: std.ArrayList(u8) = .empty;
-    magnet.print(gpa, "magnet:?xt=urn:btih:{s}&dn=", .{hex}) catch @panic("OOM");
+    magnet.print(gpa, "magnet:?xt=urn:btih:{s}", .{hex}) catch @panic("OOM");
+    // The multihash of SHA-256 (BEP 52).
+    if (version == .hybrid and r.boolean()) magnet.print(gpa, "&xt=urn:btmh:1220{x}", .{&sha256}) catch @panic("OOM");
+    magnet.appendSlice(gpa, "&dn=") catch @panic("OOM");
     percent(&magnet, name);
     for (trackers) |url| {
         magnet.appendSlice(gpa, "&tr=") catch @panic("OOM");
@@ -171,14 +290,16 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
         .index = index,
         .bytes = out.items,
         .info = info.items,
+        .version = version,
         .hash = hash,
+        .hash2 = if (version == .hybrid) sha256[0..20].* else null,
         .private = private,
         .hex = hex,
         .name = name,
         .magnet = magnet.items,
         .piece_length = piece_length,
         .data = data,
-        .files = files.items,
+        .files = files,
     };
     return t;
 }

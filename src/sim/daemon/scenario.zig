@@ -292,11 +292,11 @@ pub const Run = struct {
             t.* = content.generate(w, i, urls.items, names);
             for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
-                for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
+                for (self.trackers) |tr| joinSwarms(tr, t.*, s);
             };
             for (self.liars) |s| {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
-                for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
+                for (self.trackers) |tr| joinSwarms(tr, t.*, s);
             }
             if (self.stranger) |s| s.torrents.append(gpa, t.*) catch @panic("OOM");
             for (self.entries) |list| {
@@ -314,6 +314,12 @@ pub const Run = struct {
         self.settle();
         self.clean();
         self.stop();
+    }
+
+    fn joinSwarms(tracker: *tracker_mod.Tracker, t: *const Torrent, s: *const seed_mod.Seed) void {
+        const member: tracker_mod.Member = .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 };
+        tracker.join(t.hash, member);
+        if (t.hash2) |hash| tracker.join(hash, member);
     }
 
     // ── Time ────────────────────────────────────────────────
@@ -475,7 +481,8 @@ pub const Run = struct {
         switch (kind) {
             .add, .add_magnet => {
                 if (e.present) return;
-                const magnet = kind == .add_magnet;
+                // The daemon knows only the magnet links of v1 and hybrid torrents.
+                const magnet = kind == .add_magnet and t.version != .v2;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
                 self.add(di, ti, if (self.hostile and r.boolean()) self.oddPath(r) else daemon_mod.save_root, magnet);
             },
@@ -780,6 +787,12 @@ pub const Run = struct {
             if (std.mem.eql(u8, full, path)) return .file;
             if (std.mem.startsWith(u8, full, path) and full[path.len] == '/') return .folder;
         };
+        // varuna also makes the padding files, which nobody needs.
+        if (t.version == .hybrid) for ([_][]const u8{ e.path, e.next_path, e.old_path }) |root| {
+            const full = std.fmt.allocPrint(gpa, "{s}/{s}/.pad", .{ root, t.name }) catch @panic("OOM");
+            defer gpa.free(full);
+            if (root.len > 0 and std.mem.startsWith(u8, path, full)) return if (path.len == full.len) .folder else .file;
+        };
         return .no;
     }
 
@@ -950,7 +963,7 @@ pub const Run = struct {
 
     fn entryOf(self: *Run, ip: [4]u8, hash: *const [20]u8) ?struct { *Entry, *Daemon, *Torrent } {
         for (self.daemons, 0..) |d, i| if (std.mem.eql(u8, &d.host.ip, &ip)) {
-            for (self.torrents, 0..) |t, k| if (std.mem.eql(u8, &t.hash, hash)) return .{ &self.entries[i][k], d, t };
+            for (self.torrents, 0..) |t, k| if (t.has(hash)) return .{ &self.entries[i][k], d, t };
         };
         return null;
     }
@@ -1044,7 +1057,8 @@ pub const Run = struct {
         if (self.mustBeQuiet(e, if (self.quiet) 60 * sec else 300 * sec)) w.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} announces torrent {d}", .{ d.host.name, t.index });
         // A tracker bans clients that ask much more often than it allows.
         e.announces.append(gpa, w.now) catch @panic("OOM");
-        const limit = 20;
+        // A hybrid torrent is in two swarms.
+        const limit: usize = if (t.hash2 == null) 20 else 40;
         const list = e.announces.items;
         if (list.len > limit and w.now - list[list.len - 1 - limit] < 60 * sec)
             w.fail("announce-flood", "{s} announced torrent {d} {d} times in one minute", .{ d.host.name, t.index, limit });
@@ -1299,7 +1313,7 @@ pub const Run = struct {
         }
         // After failures a daemon waits longer before each announce, at most 30
         // minutes, and a request times out after 2.
-        const limit: u64 = if (self.quiet and self.liars.len == 0) 300 else 2400;
+        const limit: u64 = if (self.quiet) 300 else 2400;
         if (!self.spin(limit * sec, allComplete)) {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;
@@ -1318,6 +1332,11 @@ pub const Run = struct {
             if (!e.present) continue;
             w.count(.downloads_completed);
             if (t.private) w.count(.private_downloads);
+            switch (t.version) {
+                .v1 => {},
+                .v2 => w.count(.v2_downloads),
+                .hybrid => w.count(if (e.magnet) .hybrid_magnet_downloads else .hybrid_downloads),
+            }
             if (self.quiet and !e.disturbed and self.liars.len == 0) {
                 w.count(.clean_downloads);
                 // The last blocks may come from several peers at once.
@@ -1405,7 +1424,7 @@ fn report() void {
         std.debug.print("\n", .{});
     }
     if (self.stranger != null) std.debug.print("a peer that no tracker knows{s}\n", .{if (self.dht != null) ", and a DHT" else ""});
-    for (self.torrents) |t| std.debug.print("torrent {d} is {x} {s}{s}\n", .{ t.index, t.hash[0..4], t.name, if (t.private) ", private" else "" });
+    for (self.torrents) |t| std.debug.print("torrent {d} is {s} {x} {s}{s}\n", .{ t.index, @tagName(t.version), t.hash[0..4], t.name, if (t.private) ", private" else "" });
     std.debug.print("the operator did:\n", .{});
     for (self.operations.items) |line| std.debug.print("{s}\n", .{line});
 }
