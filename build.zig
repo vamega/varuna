@@ -1617,7 +1617,7 @@ pub fn build(b: *std.Build) void {
     perf_swarm_backends_cmd.step.dependOn(b.getInstallStep());
     perf_swarm_backends_step.dependOn(&perf_swarm_backends_cmd.step);
 
-    const perf_history_step = b.step("perf-history", "Measure a fixed transfer in a release build, and compare with earlier measurements (requires strace)");
+    const perf_history_step = b.step("perf-history", "Measure a fixed transfer in a release build, and compare with earlier measurements (counts system calls with perf or strace)");
     const perf_history_cmd = b.addRunArtifact(automation_exe);
     perf_history_cmd.addArgs(&.{ "perf-history", "--zig-exe", b.graph.zig_exe });
     perf_history_cmd.step.dependOn(b.getInstallStep());
