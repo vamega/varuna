@@ -7,7 +7,7 @@
   every call and recorded nothing. So one peer got the same request again and
   again, and sent the block each time. The whole-daemon simulator found this in
   123 of its seeds 1..200.
-- Every ReleaseFast daemon crashed as soon as a torrent was added. The `Statfs`
+- Found on the way: every ReleaseFast daemon crashed as soon as a torrent was added. The `Statfs`
   struct in `src/storage/disk_space.zig` had 112 bytes, and the kernel writes 120.
 
 ## What changed
