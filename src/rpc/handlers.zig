@@ -1668,6 +1668,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         // ── Queue management endpoints (qBittorrent-compatible) ──
 
         fn handleQueuePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params, comptime move: anytype) server.Response {
+            _ = requireHashes(params) orelse return missing("hashes");
             if (!self.session_manager.queue_manager.config.enabled) {
                 return .{ .status = 409, .body = "{\"error\":\"torrent queueing must be enabled\"}" };
             }

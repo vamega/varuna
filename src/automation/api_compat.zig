@@ -25,7 +25,100 @@ const Accepted = struct {
     why: []const u8,
 };
 
-const accepted = [_]Accepted{};
+const accepted = [_]Accepted{
+    .{
+        .paths = &.{"preferences/result/*"},
+        .allow = .missing,
+        .why = "varuna leaves out preferences for features that it does not have",
+    },
+    .{
+        .paths = &.{
+            "preferences/result/alt_*_limit",
+            "preferences/result/current_network_interface",
+            "preferences/result/listen_port",
+            "preferences/result/max_active_*",
+            "preferences/result/max_uploads*",
+            "preferences/result/peer_tos",
+            "preferences/result/stop_tracker_timeout",
+            "preferences/result/temp_path",
+        },
+        .allow = .value,
+        .why = "these settings have another default, or this check sets them differently",
+    },
+    .{
+        .paths = &.{"build info/result/*"},
+        .allow = .value,
+        .why = "varuna does not use these libraries",
+    },
+    .{
+        .paths = &.{ "toggle speed limits mode/*", "sync server state/result/*_rate_limit" },
+        .allow = .any,
+        .why = "varuna has no alternative speed limits and says so with 501",
+    },
+    .{
+        .paths = &.{"*/connection_status"},
+        .allow = .value,
+        .why = "varuna does not test whether peers can reach it",
+    },
+    .{
+        .paths = &.{ "stop with the older name/result", "start with the older name/result", "old name for stopped/result/*/state" },
+        .allow = .value,
+        .why = "varuna also takes the names of requests from before qBittorrent 5",
+    },
+    .{
+        .paths = &.{"*/priority"},
+        .allow = .value,
+        .why = "varuna gives 0 while queueing is off, and gives seeds a place in the queue",
+    },
+    .{
+        .paths = &.{ "*/added_on", "*/addition_date", "*/completion_on", "*/completion_date", "*/last_activity", "*/reannounce", "*/reannounce_in", "*/seeding_time", "*/free_space_on_disk", "*/average_time_queue" },
+        .allow = .value,
+        .why = "these depend on when the two programs ran",
+    },
+    .{
+        .paths = &.{ "*/time_active", "*/time_elapsed", "*/dl_speed_avg", "*/up_speed_avg" },
+        .allow = .value,
+        .why = "varuna counts the time since the torrent was added, also while it is stopped",
+    },
+    .{
+        .paths = &.{
+            "*/downloaded",
+            "*/downloaded_session",
+            "*/total_downloaded",
+            "*/total_downloaded_session",
+            "*/alltime_dl",
+            "*/dl_info_data",
+            "*/global_ratio",
+        },
+        .allow = .value,
+        .why = "varuna counts data that was on disk already as downloaded",
+    },
+    .{
+        .paths = &.{"*/availability"},
+        .allow = .value,
+        .why = "varuna gives 0, not -1, when no peer is known",
+    },
+    .{
+        .paths = &.{ "idle seed/result/eta", "properties of a seed/result/eta", "sync torrent/result/eta" },
+        .allow = .value,
+        .why = "varuna does not predict when a seed reaches its share limit",
+    },
+    .{
+        .paths = &.{ "*/inactive_seeding_time_limit", "*/max_inactive_seeding_time" },
+        .allow = .value,
+        .why = "varuna has no limit on inactive seeding",
+    },
+    .{
+        .paths = &.{"sync torrent/result/magnet_uri"},
+        .allow = .value,
+        .why = "an edited tracker keeps its place in varuna, but not in qBittorrent",
+    },
+    .{
+        .paths = &.{"move to a bad place/*"},
+        .allow = .any,
+        .why = "varuna creates the new directory after the reply, so it logs the error",
+    },
+};
 
 const username = "admin";
 const password = "adminadmin";

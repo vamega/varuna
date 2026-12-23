@@ -1718,13 +1718,32 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (self.takeFinishedMove()) |id| {
                 self.commitMoveJob(id) catch |err| {
                     const p = self.getMoveJobProgress(id) catch continue;
-                    log.err("move job {d} ended as {s}: {s}. The torrent stays stopped at its old path.", .{
-                        id, @tagName(p.state), p.error_message orelse @errorName(err),
+                    log.err("move job {d} ended as {s} after {d} of {d} files: {s}", .{
+                        id, @tagName(p.state), p.files_done, p.total_files, p.error_message orelse @errorName(err),
                     });
+                    if (p.files_done == 0) self.endMoveJob(id);
                 };
                 self.forgetMoveJob(id) catch |err| {
                     log.err("cannot forget move job {d}: {s}", .{ id, @errorName(err) });
                 };
+            }
+        }
+
+        /// Resume the torrent of a job that moved nothing. If some files did
+        /// move, the torrent stays stopped, because it would download those
+        /// again.
+        fn endMoveJob(self: *Self, id: MoveJobId) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var iter = self.torrent_move_jobs.iterator();
+            while (iter.next()) |entry| {
+                if (entry.value_ptr.* != id) continue;
+                const hash = entry.key_ptr.*;
+                _ = self.torrent_move_jobs.remove(hash);
+                const session = self.sessions.get(&hash) orelse return;
+                if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
+                session.resume_after_move = false;
+                return;
             }
         }
 
@@ -2204,7 +2223,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     .num_seeds = if (scrape) |s| s.complete else -1,
                     .num_leeches = if (scrape) |s| s.incomplete else -1,
                     .num_downloaded = if (scrape) |s| s.downloaded else -1,
-                    .num_peers = if (scrape) |s| @as(i64, s.complete) + s.incomplete else -1,
+                    .num_peers = if (scrape) |s| @as(i64, s.complete) + s.incomplete else 0,
                 });
             }
             return result.toOwnedSlice(allocator);
