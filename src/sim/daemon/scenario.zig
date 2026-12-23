@@ -49,6 +49,7 @@ const Entry = struct {
     kept: []bool = &.{},
     announces: std.ArrayList(u64) = .empty,
     moving: bool = false,
+    moved_at: u64 = 0,
     /// How often the daemon loaded it.
     loads: u32 = 0,
 };
@@ -143,7 +144,7 @@ pub const Run = struct {
                 .pex = r.boolean(),
                 .listen_for_peers = r.uintLessThan(u8, 4) != 0,
                 .utp = false,
-                .queueing = r.uintLessThan(u8, 4) == 0,
+                .queueing = r.uintLessThan(u8, 4) == 0 and known.queue_flaps,
             }, options.db_dir);
             self.clients[i] = Client.create(w, d.*);
             self.entries[i] = alloc(Entry, self.torrents.len);
@@ -177,7 +178,7 @@ pub const Run = struct {
             const names: content.Names = switch (r.uintLessThan(u8, 4)) {
                 0, 1 => .plain,
                 2 => .text,
-                else => if (known.odd_names) .bytes else .text,
+                else => .bytes,
             };
             t.* = content.generate(w, i, urls.items, names, known);
             for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
@@ -236,6 +237,7 @@ pub const Run = struct {
         _ = self.spin(10 * ms, null);
         // The daemon does not load its torrents by itself, so its user adds
         // them again, with the same paths.
+        for (self.entries[i]) |*e| e.changed = self.world.now;
         for (self.entries[i], 0..) |*e, k| if (e.present) {
             e.present = false;
             self.add(i, k, e.path, false);
@@ -322,6 +324,16 @@ pub const Run = struct {
         if (d.program == null or d.stopping) return;
         const hash: []const u8 = if (e.present and r.uintLessThan(u8, 8) == 0) "all" else &t.hex;
         const all = hash.len == 3;
+        for (self.entries[di], 0..) |*x, k| if (x.present and (all or k == ti)) switch (kind) {
+            .move => if (!known.stale_pieces and !x.complete) return,
+            .delete, .pause, .recheck => {
+                // The API refuses these during a move.
+                if (x.moved_at + 60 * sec > w.now) return;
+                if (kind == .recheck and !known.live_recheck and !x.complete) return;
+                if (kind != .recheck and !known.stale_pieces and !x.complete) return;
+            },
+            else => {},
+        };
         switch (kind) {
             .add, .add_magnet => {
                 if (e.present) return;
@@ -353,10 +365,6 @@ pub const Run = struct {
             },
             .recheck => {
                 if (!e.present) return;
-                for (self.entries[di], 0..) |*x, k| if (x.present and (all or k == ti)) {
-                    if (x.paused and !known.recheck_resumes) return;
-                    if (!x.paused and !x.complete and !known.live_recheck) return;
-                };
                 self.said(i, "{s} rechecks {s}", .{ d.host.name, if (all) "all" else t.name });
                 self.change(di, ti, all, .recheck);
                 client.post("/api/v2/torrents/recheck", "hashes={s}", .{hash});
@@ -373,6 +381,8 @@ pub const Run = struct {
                 const path = std.fmt.allocPrint(gpa, "{s}/moved{d}", .{ daemon_mod.save_root, r.uintLessThan(u8, 3) }) catch @panic("OOM");
                 self.said(i, "{s} moves {s} to {s}", .{ d.host.name, t.name, path });
                 self.change(di, ti, false, .move);
+                e.moved_at = w.now;
+                e.loads += 1;
                 const req = gpa.create(Request) catch @panic("OOM");
                 req.* = .{ .run = self, .entry = e, .path = path };
                 client.call(.{ .method = "POST", .path = "/api/v2/torrents/setLocation", .ctx = req, .done = moveAnswered, .body = std.fmt.allocPrint(gpa, "hashes={s}&location={s}", .{ &t.hex, path }) catch @panic("OOM") });
@@ -381,7 +391,7 @@ pub const Run = struct {
             .limits => {
                 if (!e.present) return;
                 const values = [_][]const u8{ "0", "1", "-1", "65536", "1000000", "9223372036854775807", "99999999999999999999", "", "18446744073709551615" };
-                const value = values[r.uintLessThan(usize, values.len - @intFromBool(!known.huge_limits))];
+                const value = values[r.uintLessThan(usize, values.len)];
                 const which = r.uintLessThan(u8, 3);
                 self.said(i, "{s} sets limit {d} of {s} to {s} and back", .{ d.host.name, which, t.name, value });
                 for ([_][]const u8{ value, "0" }) |v| switch (which) {
@@ -402,13 +412,16 @@ pub const Run = struct {
             },
             .restart => {
                 self.said(i, "{s} is stopped and starts again", .{d.host.name});
-                self.keepPieces(di, 0);
+                self.keepPieces(di, if (known.unsynced_pieces) 0 else 40 * sec);
                 d.askToStop();
                 self.stop_by[di] = w.now + 45 * sec;
                 self.restart_at[di] = w.now + 46 * sec;
                 w.count(.restarts);
             },
             .kill => {
+                // Else it is not known whether a delete still happened.
+                if (!known.trusted_path and !self.spin(10 * sec, callsDone)) return;
+                if (d.program == null or d.stopping) return;
                 const power = r.boolean();
                 self.said(i, "{s} is killed{s}, and starts again", .{ d.host.name, if (power) " by a power cut" else "" });
                 self.keepPieces(di, 60 * sec);
@@ -424,6 +437,9 @@ pub const Run = struct {
     fn trackersIdle(self: *Run) bool {
         for (self.daemons) |d| {
             const p = d.program orelse continue;
+            if (d.stopping) continue;
+            // The daemon may be in the middle of a change.
+            if (self.clients[d.index].busy or p.sessions.mutex.inner.state.load(.monotonic) != .unlocked) return false;
             var it = p.sessions.sessions.valueIterator();
             while (it.next()) |s| if (s.*.hasBackgroundNetworkJobs()) return false;
         }
@@ -433,7 +449,9 @@ pub const Run = struct {
     fn loaded(self: *Run) bool {
         for (self.clients, self.daemons) |c, d| {
             const p = d.program orelse continue;
+            if (d.stopping) continue;
             if (c.busy or c.queue.items.len > 0) return false;
+            if (p.sessions.mutex.inner.state.load(.monotonic) != .unlocked) return false;
             var it = p.sessions.sessions.valueIterator();
             while (it.next()) |s| if (s.*.state == .checking) return false;
         }
@@ -456,7 +474,12 @@ pub const Run = struct {
             e.changed = self.world.now;
             e.announces.clearRetainingCapacity();
             switch (what) {
-                .pause => e.paused = true,
+                .pause => {
+                    e.paused = true;
+                    if (!self.options.known.unsynced_pieces) for (e.have_since) |*since| {
+                        if (since.* + 40 * sec > self.world.now) since.* = 0;
+                    };
+                },
                 .@"resume" => {
                     e.loads += @intFromBool(e.paused);
                     e.paused = false;
@@ -544,15 +567,16 @@ pub const Run = struct {
         return null;
     }
 
-    fn mustBeQuiet(self: *Run, e: *Entry) bool {
+    /// `grace` is for what was already on its way when the user called.
+    fn mustBeQuiet(self: *Run, e: *Entry, grace: u64) bool {
         const w = self.world;
-        return (e.paused or !e.present) and w.now > e.changed + 60 * sec and w.now > self.last_silence + 60 * sec;
+        return (e.paused or !e.present) and w.now > e.changed + grace and w.now > self.last_silence + 60 * sec;
     }
 
     fn onObserved(ip: [4]u8, torrent: *Torrent, what: seed_mod.Observed) void {
         const self = run_state;
         const e, const d, const t = self.entryOf(ip, &torrent.hash) orelse return;
-        if (self.mustBeQuiet(e)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
+        if (self.mustBeQuiet(e, 60 * sec)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
         switch (what) {
             .request => |piece| if (e.present and e.kept[piece])
                 self.world.fail("downloaded-again", "{s} asks for piece {d} of torrent {d}, which it had before it restarted", .{ d.host.name, piece, t.index }),
@@ -565,7 +589,8 @@ pub const Run = struct {
         const w = self.world;
         const e, const d, const t = self.entryOf(a.from, &a.hash) orelse return;
         if (a.event == .stopped) return;
-        if (self.mustBeQuiet(e)) w.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} announces torrent {d}", .{ d.host.name, t.index });
+        // BEP 15 repeats an unanswered request after 15, 30, 60 and 120 s.
+        if (self.mustBeQuiet(e, if (self.quiet) 60 * sec else 300 * sec)) w.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} announces torrent {d}", .{ d.host.name, t.index });
         // A tracker bans clients that ask much more often than it allows.
         e.announces.append(gpa, w.now) catch @panic("OOM");
         const limit = 20;
@@ -579,6 +604,7 @@ pub const Run = struct {
         const w = self.world;
         for (self.clients, self.daemons) |c, d| {
             const p = d.program orelse continue;
+            if (d.stopping) continue;
             if (p.sessions.ban_list) |bans| if (bans.ruleCount() > 0)
                 w.fail("honest-peer-banned", "{s} banned a peer, but no peer ever sends wrong data", .{d.host.name});
             if (d.stopping) continue;
@@ -620,7 +646,7 @@ pub const Run = struct {
             const done = e.progress == 1 and (std.mem.eql(u8, state, "uploading") or std.mem.eql(u8, state, "stalledUP"));
             if (done and !e.complete) w.count(.completions);
             e.complete = done;
-            if (e.progress > 0) client.call(.{
+            if (e.progress > 0 and !e.paused) client.call(.{
                 .method = "GET",
                 .path = std.fmt.allocPrint(gpa, "/api/v2/torrents/pieceStates?hash={s}", .{&t.hex}) catch @panic("OOM"),
                 .ctx = e,
@@ -782,6 +808,7 @@ fn report() void {
     std.debug.print("\n{d} daemons, {d} trackers, {d} seeds, {d} torrents{s}\n", .{
         self.daemons.len, self.trackers.len, self.seeds.len, self.torrents.len, if (self.quiet) ", no faults" else "",
     });
+    for (self.daemons) |d| std.debug.print("{s}: encryption {s}, PEX {}, listens {}, queueing {}\n", .{ d.host.name, @tagName(d.settings.encryption), d.settings.pex, d.settings.listen_for_peers, d.settings.queueing });
     for (self.torrents) |t| std.debug.print("torrent {d} is {x} {s}\n", .{ t.index, t.hash[0..4], t.name });
     std.debug.print("the operator did:\n", .{});
     for (self.operations.items) |line| std.debug.print("{s}\n", .{line});

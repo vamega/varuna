@@ -234,6 +234,13 @@ fn seconds() u64 {
 
 const counters = std.meta.fieldNames(World.Counter);
 
+/// Whether this kind of event has to happen in a batch of runs.
+fn expected(known: Known, name: []const u8) bool {
+    if (!known.magnets and std.mem.eql(u8, name, "magnets_added")) return false;
+    if (!known.idle_close and std.mem.eql(u8, name, "idle_closes")) return false;
+    return true;
+}
+
 fn runMany(args: Args, dir: []const u8) u8 {
     const started = seconds();
     var children: std.ArrayList(Child) = .empty;
@@ -300,7 +307,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
     var missing = false;
     for (counters, total) |name, n| {
         std.debug.print("{s}={d} ", .{ name, n });
-        if (n == 0) missing = true;
+        if (n == 0 and expected(args.known, name)) missing = true;
     }
     std.debug.print("\n", .{});
     for (signatures.keys(), signatures.values()) |name, list| {
@@ -311,7 +318,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
     if (failures > 0) std.debug.print("Repeat one with --seed N, or make it shorter with --shrink N.\n", .{});
     if (args.require and missing) {
         std.debug.print("FAIL: these never happened, so the run proves nothing about them:", .{});
-        for (counters, total) |name, n| if (n == 0) std.debug.print(" {s}", .{name});
+        for (counters, total) |name, n| if (n == 0 and expected(args.known, name)) std.debug.print(" {s}", .{name});
         std.debug.print("\n", .{});
         return 1;
     }

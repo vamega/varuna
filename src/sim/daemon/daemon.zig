@@ -22,7 +22,7 @@ const Hasher = varuna.io.hasher.Hasher;
 /// One pass of the main loop may not take longer than this. The API, all
 /// transfers and all timers stand still meanwhile.
 const turn_limit = 5 * sec;
-const exit_limit = 60 * sec;
+const exit_limit = 40 * sec;
 
 pub const api_port = 8080;
 pub const peer_port = 6881;
@@ -175,6 +175,14 @@ pub const Daemon = struct {
         p.main_loop = .{ .event_loop = el, .session_manager = &p.sessions, .listen_fd = &p.listen_fd };
         self.program = p;
         w.log("{s}: started", .{self.host.name});
+    }
+
+    /// The connections that the API server knows, for the report of a call
+    /// that got no answer.
+    pub fn describeApi(self: *Daemon) void {
+        const p = self.program orelse return;
+        std.debug.print("  the API server listens on {d}, accept in flight: {}\n", .{ p.server.listen_fd, World.world.ops.contains(@intFromPtr(&p.server.accept_completion)) });
+        for (&p.server.clients, 0..) |*c, i| if (c.fd >= 0) std.debug.print("  API connection {d}: descriptor {d}, {d} bytes received, answer of {d} bytes\n", .{ i, c.fd, c.recv_offset, c.header_offset });
     }
 
     /// As SIGTERM. The daemon leaves its swarms and exits by itself.

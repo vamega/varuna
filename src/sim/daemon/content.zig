@@ -86,11 +86,10 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
         var left = data.len;
         for (1..count) |_| {
             const length = if (r.uintLessThan(u8, 5) == 0) 0 else r.uintAtMost(usize, left);
-            if (length == 0 and !known.empty_files) continue;
             lengths.append(gpa, length) catch @panic("OOM");
             left -= length;
         }
-        if (left > 0 or known.empty_files) lengths.append(gpa, left) catch @panic("OOM");
+        lengths.append(gpa, left) catch @panic("OOM");
         // A folder with one file.
         if (lengths.items.len == 1 and !known.lone_file) lengths.clearRetainingCapacity();
     }

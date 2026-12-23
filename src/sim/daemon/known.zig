@@ -7,8 +7,6 @@
 const std = @import("std");
 
 pub const Known = struct {
-    /// B2, B8: the API writes a name that is not UTF-8 as a list of numbers.
-    odd_names: bool = false,
     /// B4: delete, pause, resume and shutdown wait for tracker requests on the
     /// thread that has to finish those requests.
     busy_tracker: bool = false,
@@ -21,23 +19,34 @@ pub const Known = struct {
     slow_retry: bool = false,
     /// B9: a magnet link never starts.
     magnets: bool = false,
-    /// A speed limit above 2^63 - 1 ends the daemon with a panic.
-    huge_limits: bool = false,
     /// A pause is ignored, though the API answers 200, while the torrent still
     /// loads or is checked.
     lost_pause: bool = false,
-    /// A recheck of a paused torrent makes it run again.
-    recheck_resumes: bool = false,
-    /// A recheck during a download: blocks of honest peers fail their hash, the
-    /// peers are banned, and pieces stay claimed for ever.
+    /// A recheck that overlaps a download overwrites what completed meanwhile.
+    /// The piece hashes are gone by then, so every piece fails and honest peers
+    /// are banned.
     live_recheck: bool = false,
-    /// Files of length zero are never created.
-    empty_files: bool = false,
+    /// Pieces are saved only after the periodic sync. A pause or a normal exit
+    /// loses those of the last 30 s, and they are downloaded again.
+    unsynced_pieces: bool = false,
+    /// Partly downloaded pieces outlive a paused or deleted torrent. The next
+    /// torrent with its number joins them: blocks of two torrents mix, honest
+    /// peers are banned, or the download waits for ever.
+    stale_pieces: bool = false,
+    /// With queueing on, torrents stop and start every few seconds, and announce
+    /// each time.
+    queue_flaps: bool = false,
+    /// A torrent that is added again with another path counts as complete,
+    /// because the database says so. Its files are not there.
+    trusted_path: bool = false,
     /// The folder of a torrent whose `files` list has one entry is left out.
     lone_file: bool = false,
     /// `loadTransferStats` leaves its statement open. From the second time that
     /// a torrent is loaded, SQLite then refuses to save its pieces.
     unsaved_pieces: bool = false,
+    /// At exit the executors are not freed if a request is still open. This does
+    /// no harm, because the process ends.
+    leak_at_exit: bool = false,
     /// `ApiServer.deinit` frees an answer that the kernel still sends.
     api_at_exit: bool = false,
 
@@ -46,6 +55,8 @@ pub const Known = struct {
     pub const Signature = struct { bug: []const u8, name: []const u8 };
     pub const signatures = [_]Signature{
         .{ .bug = "busy_tracker", .name = "thread-blocked in waitForBackgroundNetworkJobs (daemon/torrent_session.zig)" },
+        .{ .bug = "leak_at_exit", .name = "memory-leaked in create (io/http_executor.zig)" },
+        .{ .bug = "leak_at_exit", .name = "memory-leaked in create (tracker/udp_executor.zig)" },
         .{ .bug = "api_at_exit", .name = "freed-in-flight in deinit (rpc/scratch.zig)" },
     };
 

@@ -28,6 +28,7 @@ pub const Client = struct {
     queue: std.ArrayList(Call) = .empty,
     tcp: ?*World.Tcp = null,
     sid: ?[]u8 = null,
+    inbox: std.ArrayList(u8) = .empty,
     busy: bool = false,
     number: u64 = 0,
     /// Logins that got no cookie would otherwise repeat for ever.
@@ -79,6 +80,10 @@ pub const Client = struct {
         if (self.number != watch.number or !self.busy) return;
         if (self.daemon.program == null) return;
         const c = self.current();
+        if (self.tcp) |t| std.debug.print("  the client is {s}, has {d} bytes of the answer, and the daemon {s} the connection\n", .{
+            @tagName(t.state), self.inbox.items.len, if (t.peer == null) "never took" else "took",
+        });
+        self.daemon.describeApi();
         self.world.fail("api-no-answer", "{s}: {s} {s} got no answer in {d} s", .{ self.daemon.host.name, c.method, c.path, answer_limit / sec });
     }
 
@@ -89,6 +94,7 @@ pub const Client = struct {
     }
 
     fn send(self: *Client) void {
+        self.inbox.clearRetainingCapacity();
         const c = self.current();
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
@@ -129,7 +135,10 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ctx));
         const w = self.world;
         if (self.tcp != tcp or !self.busy) return;
-        const text = tcp.received();
+        // Read at once, as a real client does, so that the sender can go on.
+        self.inbox.appendSlice(gpa, tcp.received()) catch @panic("OOM");
+        tcp.consume(tcp.received().len);
+        const text = self.inbox.items;
         const end = std.mem.indexOf(u8, text, "\r\n\r\n") orelse return;
         const head = text[0..end];
         const c = self.current();
@@ -148,12 +157,12 @@ pub const Client = struct {
             const from = "SID=".len;
             const until = std.mem.indexOfScalar(u8, cookie, ';') orelse cookie.len;
             self.sid = gpa.dupe(u8, cookie[from..until]) catch @panic("OOM");
-            tcp.consume(end + 4 + length);
+            self.inbox.clearRetainingCapacity();
             if (closing) self.hangUp();
             self.busy = false;
             return self.next();
         }
-        tcp.consume(end + 4 + length);
+        self.inbox.clearRetainingCapacity();
         if (closing or w.chance(10)) self.hangUp();
         if (json) {
             const parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch |err|
