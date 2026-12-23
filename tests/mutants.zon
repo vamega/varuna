@@ -216,8 +216,50 @@
     .{
         .name = "pendingsend-early-release-07f4093",
         .file = "src/io/event_loop.zig",
-        .old = "self.markPendingSendGhost(ps);",
-        .new = "self.markPendingSendGhost(ps);\n                    self.pending_send_pool.release(ps);",
+        .old = "if (ps.in_flight) {\n                    ps.abandoned = true;",
+        .new = "if (ps.in_flight and ps.send_id == 0) {\n                    ps.abandoned = true;",
+    },
+    .{
+        .name = "two-sends-per-peer",
+        .file = "src/io/event_loop.zig",
+        .old = "if (peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) {",
+        .new = "if (peer.untracked_send_pending) {",
+    },
+    .{
+        .name = "two-sends-per-peer",
+        .file = "src/io/event_loop.zig",
+        .old = "std.debug.assert(!ps.in_flight);",
+        .new = "if (ps.in_flight) continue;",
+    },
+    .{
+        .name = "short-handshake-send-not-finished",
+        .file = "src/io/peer_handler.zig",
+        .old = "} else if (bytes_sent < peer.untracked_unsent.len) {",
+        .new = "} else if (bytes_sent == 0) {",
+    },
+    .{
+        .name = "prefetched-piece-not-finished",
+        .file = "src/io/protocol.zig",
+        .old = "if (next_dp.isComplete()) {",
+        .new = "if (next_dp.isComplete() and slot == std.math.maxInt(u16)) {",
+    },
+    .{
+        .name = "prefetched-pieces-stranded",
+        .file = "src/io/event_loop.zig",
+        .old = "if (policy.hasPrefetchedPiece(peer)) return",
+        .new = "if (policy.hasPrefetchedPiece(peer) and slot == std.math.maxInt(u16)) return",
+    },
+    .{
+        .name = "restarted-listener-deaf",
+        .file = "src/io/peer_handler.zig",
+        .old = "self.submitAccept() catch |submit_err| {",
+        .new = "if (self.listen_fd == -2) self.submitAccept() catch |submit_err| {",
+    },
+    .{
+        .name = "api-server-freed-in-flight",
+        .file = "src/rpc/server.zig",
+        .old = "while (self.ops_in_flight > 0) {",
+        .new = "while (self.ops_in_flight > 1000) {",
     },
     .{
         .name = "peer-slot-no-quarantine",
