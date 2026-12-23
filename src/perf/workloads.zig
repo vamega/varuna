@@ -2006,8 +2006,8 @@ fn fillTorrentStore(db_path: [*:0]const u8, torrent_count: usize, piece_count: u
         const arena = batch_state.allocator();
         var changes: std.ArrayList(Change) = .empty;
         while (index < torrent_count and changes.items.len < 200) : (index += 1) {
-            const bytes = try std.fmt.allocPrint(arena, "d4:infod6:lengthi{d}e4:name12:torrent-{d:0>4}12:piece lengthi1048576e6:pieces{d}:{s}ee", .{
-                @as(u64, piece_count) << 20, index, hashes.len, hashes,
+            const bytes = try std.fmt.allocPrint(arena, "d4:infod6:lengthi{d}e4:name12:torrent-{d:0>4}12:piece lengthi1024e6:pieces{d}:{s}ee", .{
+                @as(u64, piece_count) << 10, index, hashes.len, hashes,
             });
             const meta = try varuna.torrent.metainfo.parse(arena, bytes);
             try changes.append(arena, .{ .add = .{ .torrent = .{

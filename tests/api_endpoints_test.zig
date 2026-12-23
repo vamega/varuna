@@ -362,3 +362,28 @@ test "only the session cookie we issued is accepted" {
     _ = ctx.handle("POST", "/api/v2/auth/logout", "");
     try std.testing.expectEqual(@as(u16, 403), ctx.handle("GET", "/api/v2/app/defaultSavePath", "").status);
 }
+
+test "six thousand torrents fit in the memory of one request" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    defer ctx.handler.sync_state.deinit();
+    ctx.sm.shared_event_loop = &el;
+    for (0..6_000) |i| {
+        var buf: [160]u8 = undefined;
+        const magnet = try std.fmt.bufPrint(&buf, "magnet:?xt=urn:btih:{x:0>40}&dn=a+name+of+usual+length+for+a+torrent-{d}", .{ i + 1, i });
+        _ = try ctx.sm.addMagnet(magnet, "/data/torrents/of/some/category", .{ .stopped = true });
+    }
+    for ([_][]const u8{ "/api/v2/torrents/info", "/api/v2/sync/maindata" }) |path| {
+        var arena = try varuna.rpc.scratch.TieredArena.init(std.testing.allocator, server_mod.request_arena_slab, server_mod.request_arena_capacity);
+        defer arena.deinit();
+        const response = ctx.handler.handle(arena.allocator(), .{ .method = "GET", .path = path, .body = "", .cookie_sid = &ctx.sid });
+        errdefer std.debug.print("{s}: {d} bytes used\n", .{ path, arena.used_bytes });
+        try std.testing.expectEqual(200, response.status);
+        try std.testing.expect(std.mem.find(u8, response.body, "torrent-5999") != null);
+    }
+}

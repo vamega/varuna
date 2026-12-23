@@ -1227,6 +1227,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             var stats = std.ArrayList(Stats).empty;
+            errdefer stats.deinit(allocator);
+            try stats.ensureTotalCapacityPrecise(allocator, self.sessions.count());
             var iter = self.sessions.iterator();
             while (iter.next()) |entry| {
                 try stats.append(allocator, self.statsLocked(entry.value_ptr.*));

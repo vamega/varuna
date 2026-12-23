@@ -563,6 +563,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             var matching: std.ArrayList(TorrentSession.Stats) = .empty;
             defer matching.deinit(allocator);
+            try matching.ensureTotalCapacityPrecise(allocator, stats.len);
             for (stats) |stat| {
                 if (!matchesHashSelection(selected_hashes, stat.info_hash_hex)) continue;
                 if (!matchesInfoFilter(stat, filter)) continue;

@@ -104,11 +104,12 @@ pub const SyncState = struct {
 
         try json.objectField("torrents");
         try json.beginObject();
+        var object: std.ArrayList(u8) = .empty;
+        defer object.deinit(allocator);
         for (stats) |stat| {
             if (!isNew(&current, previous, "torrents", &stat.info_hash_hex)) continue;
             try json.objectField(&stat.info_hash_hex);
-            var object: std.ArrayList(u8) = .empty;
-            defer object.deinit(allocator);
+            object.clearRetainingCapacity();
             try compat.serializeTorrentJson(allocator, &object, stat, false);
             try json.print("{s}", .{object.items});
         }
