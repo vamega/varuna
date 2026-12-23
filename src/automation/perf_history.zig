@@ -493,10 +493,18 @@ fn measureIdle(shell: *Shell, parent: []const u8, samples: *Samples) !void {
     defer node.stop();
     try node.start();
     for (0..idle_torrents) |i| {
+        // One process less for each torrent than with varuna-tools.
+        var data: [16 * 1024]u8 = undefined;
+        var random: std.Random.DefaultPrng = .init(i);
+        random.fill(&data);
+        var digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(&data, &digest, .{});
         const name = try shell.fmt("file{d}.bin", .{i});
-        try harness.writeRandomFile(try shell.path(&.{ node.data_dir, name }), 16 * 1024, i);
+        try shell.writeFile(try shell.path(&.{ node.data_dir, name }), &data);
         const torrent = try shell.path(&.{ source, try shell.fmt("{d}.torrent", .{i}) });
-        try harness.createTorrent(shell, try shell.path(&.{ node.data_dir, name }), torrent, "http://127.0.0.1:1/announce", null, 16 * 1024);
+        try shell.writeFile(torrent, try shell.fmt("d8:announce27:http://127.0.0.1:1/announce4:infod6:lengthi{d}e4:name{d}:{s}12:piece lengthi{d}e6:pieces20:{s}ee", .{
+            data.len, name.len, name, data.len, &digest,
+        }));
         try node.add(.{ .root = source, .torrent = torrent, .info_hash = "" });
     }
     try node.post("/api/v2/torrents/recheck", "hashes=all");
