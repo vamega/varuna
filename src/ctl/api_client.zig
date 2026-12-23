@@ -95,7 +95,7 @@ pub const Client = struct {
             io.tick(0) catch {};
         }
 
-        try executor.submit(job);
+        _ = try executor.submit(job);
         while (true) {
             executor.tick();
             if (exchange.result != null) break;

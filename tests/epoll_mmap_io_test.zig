@@ -338,7 +338,7 @@ test "EpollMmapIO HttpExecutor completes close-delimited response" {
     };
     @memcpy(job.url[0..url.len], url);
     @memcpy(job.host[0.."127.0.0.1".len], "127.0.0.1");
-    try executor.submit(job);
+    _ = try executor.submit(job);
 
     var attempts: u32 = 0;
     while (!result.done and attempts < 1000) : (attempts += 1) {

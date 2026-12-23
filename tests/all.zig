@@ -24,6 +24,7 @@ test {
     _ = @import("io_backend_parity_test.zig");
     _ = @import("kqueue_mmap_io_test.zig");
     _ = @import("kqueue_posix_io_test.zig");
+    _ = @import("magnet_test.zig");
     _ = @import("memory_safety_validation_test.zig");
     _ = @import("metadata_fetch_live_buggify_test.zig");
     _ = @import("metadata_fetch_shared_test.zig");

@@ -8,7 +8,6 @@ const tracker = @import("../tracker/root.zig");
 const event_loop_mod = @import("../io/event_loop.zig");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
-const thread = @import("thread_compat");
 const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
 const disk_failure = @import("../io/disk_failure.zig");
@@ -271,8 +270,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         resume_pieces: ?Bitfield = null, // known-complete pieces from resume DB, consumed by async recheck
         dht_registered: bool = false, // whether DHT requestPeers has been called
         thread: ?std.Thread = null,
-        announcing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        announce_jobs_in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        /// Requests that this session has with a tracker executor. Their
+        /// callbacks use the session, so all of them are cancelled before it
+        /// leaves the event loop. Belongs to the event-loop thread.
+        tracker_requests: std.ArrayList(TrackerRequest) = .empty,
         announce_interval: std.atomic.Value(u32) = std.atomic.Value(u32).init(default_announce_interval_seconds),
         next_announce_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
         /// One-shot request set only by explicit force-recheck fallback paths.
@@ -383,8 +384,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // Scrape state
         scrape_result: ?tracker.scrape.ScrapeResult = null,
         last_scrape_time: i64 = 0,
-        scraping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        scrape_jobs_in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
         // Magnet link state (BEP 9)
         is_magnet: bool = false,
@@ -392,6 +391,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         metadata_assembler: ?ut_metadata.MetadataAssembler = null,
         /// Latest metadata fetch progress snapshot (updated during fetch).
         metadata_fetch_progress: ?metadata_progress.FetchProgress = null,
+
+        const TrackerRequest = struct {
+            kind: Kind,
+            handle: Handle,
+
+            const Kind = enum { announce, scrape };
+            const Handle = union(enum) { http: HttpExecutor.Handle, udp: UdpTrackerExecutor.Handle };
+        };
 
         pub fn createFromMagnet(
             allocator: std.mem.Allocator,
@@ -489,6 +496,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.tags_string) |ts| self.allocator.free(ts);
             self.tracker_overrides.deinit(self.allocator);
             self.effective_trackers.deinit(self.allocator);
+            self.tracker_requests.deinit(self.allocator);
             // Magnet-specific cleanup
             if (self.magnet_trackers) |trackers| {
                 for (trackers) |tr| self.allocator.free(tr);
@@ -593,9 +601,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         /// Start a paused torrent, or retry one that stopped with an error.
-        ///
-        /// Does not wait for announces in flight: they complete on this very
-        /// thread, and their callbacks work on a restarted session too.
         pub fn unpause(self: *Self) void {
             self.pause_requested = false;
             if (self.state != .paused and self.state != .@"error") return;
@@ -703,23 +708,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.thread = null;
             }
             self.detachFromSharedEventLoop();
-            self.waitForBackgroundNetworkJobs();
             self.stopInternal();
             self.state = .stopped;
-        }
-
-        pub fn hasBackgroundNetworkJobs(self: *Self) bool {
-            return self.announcing.load(.acquire) or self.scraping.load(.acquire);
-        }
-
-        pub fn abandonForProcessShutdown(self: *Self) void {
-            if (self.thread) |t| {
-                t.join();
-                self.thread = null;
-            }
-            self.detachFromSharedEventLoop();
-            self.pending_seed_setup = false;
-            self.discardStarted();
         }
 
         /// Called by the main thread after the background init thread completes
@@ -1984,36 +1974,66 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
         }
 
-        fn submitTrackerJob(self: *Self, url: []const u8, on_complete: HttpExecutor.CompletionFn) !void {
+        fn submitTrackerJob(self: *Self, url: []const u8, kind: TrackerRequest.Kind, on_complete: HttpExecutor.CompletionFn) !void {
             const executor = self.tracker_executor orelse return error.MissingTrackerExecutor;
-            try executor.submit(try .init(@ptrCast(self), on_complete, try Url.parse(url)));
+            try self.tracker_requests.ensureUnusedCapacity(self.allocator, 1);
+            const handle = try executor.submit(try .init(@ptrCast(self), on_complete, try Url.parse(url)));
+            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .handle = .{ .http = handle } });
+        }
+
+        fn submitUdpTrackerJob(self: *Self, job: UdpTrackerExecutor.Job, kind: TrackerRequest.Kind) !void {
+            const executor = self.udp_tracker_executor orelse return error.MissingTrackerExecutor;
+            try self.tracker_requests.ensureUnusedCapacity(self.allocator, 1);
+            const handle = try executor.submit(job);
+            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .handle = .{ .udp = handle } });
+        }
+
+        /// Whether an announce or a scrape waits for an answer.
+        pub fn hasTrackerRequest(self: *const Self, kind: TrackerRequest.Kind) bool {
+            for (self.tracker_requests.items) |request| {
+                if (request.kind == kind) return true;
+            }
+            return false;
+        }
+
+        /// Every tracker callback of this session starts with this.
+        fn trackerRequestEnded(self: *Self, handle: TrackerRequest.Handle) void {
+            for (self.tracker_requests.items, 0..) |request, i| {
+                if (!std.meta.eql(request.handle, handle)) continue;
+                _ = self.tracker_requests.swapRemove(i);
+                return;
+            }
+        }
+
+        /// None of the callbacks runs after this.
+        fn cancelTrackerRequests(self: *Self) void {
+            while (self.tracker_requests.pop()) |request| switch (request.handle) {
+                .http => |handle| self.tracker_executor.?.cancel(handle),
+                .udp => |handle| self.udp_tracker_executor.?.cancel(handle),
+            };
         }
 
         pub fn scheduleCompletedAnnounce(self: *Self) !void {
             const request = self.makeAnnounceRequest(.completed) orelse return;
-            if (self.announcing.swap(true, .acq_rel)) return;
-            errdefer self.announcing.store(false, .release);
+            if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
 
         fn scheduleWantedCompletionAnnounce(self: *Self) !void {
             const request = self.makeAnnounceRequest(self.trackerEventForWantedCompletion()) orelse return;
-            if (self.announcing.swap(true, .acq_rel)) return;
-            errdefer self.announcing.store(false, .release);
+            if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
 
         pub fn scheduleStartedAnnounce(self: *Self) !void {
             const request = self.makeAnnounceRequest(.started) orelse return;
-            if (self.announcing.swap(true, .acq_rel)) return;
-            errdefer self.announcing.store(false, .release);
+            if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
 
         pub fn scheduleReannounce(self: *Self) !void {
             const request = self.makeAnnounceRequest(null) orelse return;
-            if (self.announcing.swap(true, .acq_rel)) return;
-            errdefer self.announcing.store(false, .release);
+            if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
 
@@ -2021,10 +2041,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Does not block on responses — just submits the jobs and returns.
         pub fn scheduleStoppedAnnounce(self: *Self) void {
             const request = self.makeAnnounceRequest(.stopped) orelse return;
-            // Stopped announces are fire-and-forget. They intentionally do not
-            // touch `announcing` or `announce_jobs_in_flight`: a regular
-            // announce may already own that counter, and resetting it during
-            // shutdown can leave the normal announce state permanently stuck.
+            // Fire-and-forget: the callbacks ignore their context, so these
+            // requests may outlive the session.
             self.scheduleStoppedAnnounceJobs(request) catch |err| {
                 std.log.warn("failed to schedule stopped announce: {s}", .{@errorName(err)});
             };
@@ -2040,14 +2058,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 var request = base_request;
                 request.announce_url = tracker_url;
 
-                if (self.trySubmitUdpAnnounceWithCallback(request, udpStoppedAnnounceComplete)) {
+                if (self.udpAnnounceJob(request, udpStoppedAnnounceComplete)) |job| {
+                    _ = self.udp_tracker_executor.?.submit(job) catch continue;
                     submitted += 1;
                     continue;
                 }
 
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
-                self.submitTrackerJob(url, stoppedAnnounceComplete) catch continue;
+                const executor = self.tracker_executor orelse continue;
+                const job = HttpExecutor.Job.init(@ptrCast(self), stoppedAnnounceComplete, Url.parse(url) catch continue) catch continue;
+                _ = executor.submit(job) catch continue;
                 submitted += 1;
             }
 
@@ -2059,45 +2080,36 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
-            self.announce_jobs_in_flight.store(0, .release);
             var submitted: u32 = 0;
 
             for (tracker_urls) |tracker_url| {
                 var request = base_request;
                 request.announce_url = tracker_url;
 
-                if (self.trySubmitUdpAnnounce(request)) {
-                    _ = self.announce_jobs_in_flight.fetchAdd(1, .acq_rel);
+                if (self.udpAnnounceJob(request, udpAnnounceComplete)) |job| {
+                    self.submitUdpTrackerJob(job, .announce) catch continue;
                     submitted += 1;
                     continue;
                 }
 
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
-                self.submitTrackerJob(url, announceComplete) catch continue;
-                _ = self.announce_jobs_in_flight.fetchAdd(1, .acq_rel);
+                self.submitTrackerJob(url, .announce, announceComplete) catch continue;
                 submitted += 1;
             }
 
-            if (submitted == 0) {
-                self.announcing.store(false, .release);
-                return error.NoTrackers;
-            }
+            if (submitted == 0) return error.NoTrackers;
             self.recordAnnounceSchedule(Clock.realClock().now(), self.announce_interval.load(.acquire));
         }
 
-        /// Try to submit an announce via the UDP tracker executor.
-        /// Returns true if the URL was a UDP URL and the job was submitted.
-        fn trySubmitUdpAnnounce(self: *Self, request: tracker.announce.Request) bool {
-            return self.trySubmitUdpAnnounceWithCallback(request, udpAnnounceComplete);
-        }
-
-        fn trySubmitUdpAnnounceWithCallback(self: *Self, request: tracker.announce.Request, on_complete: UdpTrackerExecutor.CompletionFn) bool {
+        /// The announce for the UDP executor, or null if this is not a UDP
+        /// tracker or cannot be one.
+        fn udpAnnounceJob(self: *Self, request: tracker.announce.Request, on_complete: UdpTrackerExecutor.CompletionFn) ?UdpTrackerExecutor.Job {
             const udp_mod = @import("../tracker/udp.zig");
 
-            const parsed = Url.parse(request.announce_url) catch return false;
-            if (parsed.scheme != .udp) return false;
-            const executor = self.udp_tracker_executor orelse return false;
+            const parsed = Url.parse(request.announce_url) catch return null;
+            if (parsed.scheme != .udp) return null;
+            const executor = self.udp_tracker_executor orelse return null;
 
             const key_value: u32 = if (request.key) |k| std.mem.readInt(u32, k[0..4], .big) else udp_mod.generateTransactionId(executor.random);
             var job = UdpTrackerExecutor.Job{
@@ -2115,14 +2127,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .num_want = @intCast(@min(request.numwant, std.math.maxInt(i32))),
                 .listen_port = request.port,
             };
-            job.setHost(parsed.host) catch return false;
-            executor.submit(job) catch return false;
-            return true;
+            job.setHost(parsed.host) catch return null;
+            return job;
         }
 
         fn udpAnnounceComplete(context: *anyopaque, result: UdpTrackerExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            defer self.finishAnnounceJob();
+            self.trackerRequestEnded(.{ .udp = result.handle });
 
             if (result.err) |_| return;
             const body = result.body orelse return;
@@ -2156,7 +2167,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn announceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            defer self.finishAnnounceJob();
+            self.trackerRequestEnded(.{ .http = result.handle });
             const body = result.body orelse return;
 
             // Stage 2 zero-alloc: parse the bencoded response into a stack-
@@ -2222,12 +2233,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (now - self.last_scrape_time < scrape_interval) return;
 
             // Avoid overlapping scrapes
-            if (self.scraping.swap(true, .acq_rel)) return;
+            if (self.hasTrackerRequest(.scrape)) return;
 
             self.last_scrape_time = now;
-            self.scheduleScrape() catch {
-                self.scraping.store(false, .release);
-            };
+            self.scheduleScrape() catch {};
         }
 
         fn scheduleScrape(self: *Self) !void {
@@ -2235,33 +2244,22 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
-            self.scrape_jobs_in_flight.store(0, .release);
-            var submitted: u32 = 0;
-
             for (tracker_urls) |announce_url| {
-                if (self.trySubmitUdpScrape(announce_url, session.metainfo.info_hash)) {
-                    _ = self.scrape_jobs_in_flight.fetchAdd(1, .acq_rel);
-                    submitted += 1;
+                if (self.udpScrapeJob(announce_url, session.metainfo.info_hash)) |job| {
+                    self.submitUdpTrackerJob(job, .scrape) catch continue;
                     continue;
                 }
 
                 const scrape_url = tracker.scrape.buildScrapeUrl(self.allocator, announce_url, session.metainfo.info_hash) catch continue;
                 defer self.allocator.free(scrape_url);
-                self.submitTrackerJob(scrape_url, scrapeComplete) catch continue;
-                _ = self.scrape_jobs_in_flight.fetchAdd(1, .acq_rel);
-                submitted += 1;
-            }
-
-            if (submitted == 0) {
-                self.scraping.store(false, .release);
-                return error.NoTrackers;
+                self.submitTrackerJob(scrape_url, .scrape, scrapeComplete) catch continue;
             }
         }
 
-        fn trySubmitUdpScrape(self: *Self, announce_url: []const u8, info_hash: [20]u8) bool {
-            const parsed = Url.parse(announce_url) catch return false;
-            if (parsed.scheme != .udp) return false;
-            const executor = self.udp_tracker_executor orelse return false;
+        fn udpScrapeJob(self: *Self, announce_url: []const u8, info_hash: [20]u8) ?UdpTrackerExecutor.Job {
+            const parsed = Url.parse(announce_url) catch return null;
+            if (parsed.scheme != .udp) return null;
+            if (self.udp_tracker_executor == null) return null;
 
             var job = UdpTrackerExecutor.Job{
                 .context = @ptrCast(self),
@@ -2270,14 +2268,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .port = parsed.port,
                 .info_hash = info_hash,
             };
-            job.setHost(parsed.host) catch return false;
-            executor.submit(job) catch return false;
-            return true;
+            job.setHost(parsed.host) catch return null;
+            return job;
         }
 
         fn udpScrapeComplete(context: *anyopaque, result: UdpTrackerExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            defer self.finishScrapeJob();
+            self.trackerRequestEnded(.{ .udp = result.handle });
 
             if (result.err) |_| return;
             const body = result.body orelse return;
@@ -2298,7 +2295,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn scrapeComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            defer self.finishScrapeJob();
+            self.trackerRequestEnded(.{ .http = result.handle });
             if (result.body) |body| {
                 self.mutex.lock();
                 defer self.mutex.unlock();
@@ -2307,16 +2304,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     self.scrape_result = scrape_result;
                 } else |_| {}
             }
-        }
-
-        fn finishAnnounceJob(self: *Self) void {
-            const remaining = self.announce_jobs_in_flight.fetchSub(1, .acq_rel) - 1;
-            if (remaining == 0) self.announcing.store(false, .release);
-        }
-
-        fn finishScrapeJob(self: *Self) void {
-            const remaining = self.scrape_jobs_in_flight.fetchSub(1, .acq_rel) - 1;
-            if (remaining == 0) self.scraping.store(false, .release);
         }
 
         // ── Magnet metadata fetching (BEP 9) ────────────────────
@@ -2339,7 +2326,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 return;
             };
 
-            self.announce_jobs_in_flight.store(0, .release);
             var submitted: u32 = 0;
 
             for (tracker_urls) |url| {
@@ -2353,8 +2339,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 };
 
                 // Try UDP first
-                if (self.trySubmitUdpAnnounceWithCallback(request, magnetUdpAnnounceComplete)) {
-                    _ = self.announce_jobs_in_flight.fetchAdd(1, .acq_rel);
+                if (self.udpAnnounceJob(request, magnetUdpAnnounceComplete)) |job| {
+                    self.submitUdpTrackerJob(job, .announce) catch continue;
                     submitted += 1;
                     continue;
                 }
@@ -2362,8 +2348,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 // Fall back to HTTP
                 const built_url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(built_url);
-                self.submitTrackerJob(built_url, magnetHttpAnnounceComplete) catch continue;
-                _ = self.announce_jobs_in_flight.fetchAdd(1, .acq_rel);
+                self.submitTrackerJob(built_url, .announce, magnetHttpAnnounceComplete) catch continue;
                 submitted += 1;
             }
 
@@ -2383,6 +2368,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Accumulates peers and triggers metadata fetch when all jobs complete.
         fn magnetHttpAnnounceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
+            self.trackerRequestEnded(.{ .http = result.handle });
             const body = result.body orelse {
                 self.finishMagnetAnnounceJob();
                 return;
@@ -2405,6 +2391,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// UDP tracker announce callback for magnet links.
         fn magnetUdpAnnounceComplete(context: *anyopaque, result: UdpTrackerExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
+            self.trackerRequestEnded(.{ .udp = result.handle });
             const body = result.body orelse {
                 self.finishMagnetAnnounceJob();
                 return;
@@ -2453,11 +2440,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
-        /// Decrement the magnet announce job counter. When all jobs complete,
-        /// signal the main loop to start the async metadata fetch.
+        /// When all announces are done, signal the main loop to start the async metadata fetch.
         fn finishMagnetAnnounceJob(self: *Self) void {
-            const remaining = self.announce_jobs_in_flight.fetchSub(1, .acq_rel) - 1;
-            if (remaining == 0) {
+            if (!self.hasTrackerRequest(.announce)) {
                 const tlog = std.log.scoped(.metadata_fetch);
                 const peer_count = if (self.pending_peers) |pp| pp.len else 0;
                 tlog.info("magnet: collected {d} peers from async announces", .{peer_count});
@@ -2921,9 +2906,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
+        /// Leave the event loop. Nothing on it calls this session afterwards.
         fn detachFromSharedEventLoop(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
+            self.cancelTrackerRequests();
             const sel = self.shared_event_loop orelse return;
             // Cancel any active metadata fetch for this session
             if (sel.metadata_fetch) |mf| {
@@ -2947,12 +2934,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.torrent_id_in_shared = null;
             }
             self.pending_seed_setup = false;
-        }
-
-        fn waitForBackgroundNetworkJobs(self: *Self) void {
-            while (self.announcing.load(.acquire) or self.scraping.load(.acquire)) {
-                thread.sleep(1 * std.time.ns_per_ms);
-            }
         }
     };
 }

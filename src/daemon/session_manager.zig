@@ -256,20 +256,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.cancelAndDrainMoveJobsForDeinit();
             self.cancelAndDrainDeleteJobsForDeinit();
 
-            const process_shutdown = @import("../io/signal.zig").isShutdownRequested();
-            var abandoned_network_sessions = false;
+            // Sessions first: they cancel their requests with the executors.
             var iter = self.sessions.iterator();
             while (iter.next()) |entry| {
                 const session = entry.value_ptr.*;
-                if (process_shutdown and session.hasBackgroundNetworkJobs()) {
-                    std.log.warn(
-                        "abandoning torrent session {s} during process shutdown with tracker jobs still in flight",
-                        .{session.info_hash_hex},
-                    );
-                    session.abandonForProcessShutdown();
-                    abandoned_network_sessions = true;
-                    continue;
-                }
                 session.deinit();
                 self.allocator.destroy(session);
             }
@@ -324,29 +314,19 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 sb.deinit();
                 self.allocator.destroy(sb);
             }
+            // The event loop outlives them, and ticks the operations of theirs
+            // that the backend still holds.
             if (self.tracker_executor) |executor| {
-                if (abandoned_network_sessions) {
-                    std.log.warn("leaking tracker executor during process shutdown to preserve in-flight callback contexts", .{});
-                } else {
-                    // Null out event loop references before destroying.
-                    if (self.shared_event_loop) |el| el.http_executor = null;
-                    executor.destroy();
-                    self.tracker_executor = null;
-                }
-            }
-            if (abandoned_network_sessions and self.remote_torrent_fetches.count() > 0) {
-                std.log.warn("leaking remote torrent URL fetch contexts during process shutdown", .{});
-            } else {
-                self.destroyRemoteTorrentFetchesForDeinit();
+                if (self.shared_event_loop) |el| el.http_executor = null;
+                executor.destroy();
+                self.tracker_executor = null;
             }
             if (self.udp_tracker_executor) |executor| {
-                if (abandoned_network_sessions) {
-                    std.log.warn("leaking UDP tracker executor during process shutdown to preserve in-flight callback contexts", .{});
-                } else {
-                    executor.destroy();
-                    self.udp_tracker_executor = null;
-                }
+                if (self.shared_event_loop) |el| el.udp_tracker_executor = null;
+                executor.destroy();
+                self.udp_tracker_executor = null;
             }
+            self.destroyRemoteTorrentFetchesForDeinit();
             if (self.resume_db) |*db| db.close();
         }
 
@@ -528,7 +508,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             errdefer self.retireTorrentUrlFetchContext(ctx);
 
             const job = try Self.buildTorrentUrlFetchJob(ctx);
-            try tracker_executor.submit(job);
+            _ = try tracker_executor.submit(job);
         }
 
         fn createTorrentUrlFetchContext(
@@ -603,7 +583,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                                 self.retireTorrentUrlFetchContext(ctx);
                                 return;
                             };
-                            tracker_executor.submit(job) catch |err| {
+                            _ = tracker_executor.submit(job) catch |err| {
                                 log.warn("torrent URL redirect submit failed for {s}: {s}", .{ ctx.url, @errorName(err) });
                                 self.retireTorrentUrlFetchContext(ctx);
                             };

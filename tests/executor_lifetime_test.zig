@@ -186,12 +186,12 @@ test "a timed-out HTTP request reports at once and leaves its slot usable" {
 
     var target: [4]u8 = "keep".*;
     var stalled = Outcome{};
-    try h.executor.submit(httpJob(&stalled, url, &target));
+    _ = try h.executor.submit(httpJob(&stalled, url, &target));
     const conn = try h.acceptRequest(server);
     defer posix.close(conn);
 
     var healthy = Outcome{};
-    try h.executor.submit(httpJob(&healthy, url, null));
+    _ = try h.executor.submit(httpJob(&healthy, url, null));
     h.executor.slots[0].deadline = 0;
     h.executor.tick();
     try testing.expectEqual(@as(?anyerror, error.RequestTimedOut), stalled.err);
@@ -230,7 +230,7 @@ test "a request on a pooled connection that the server closed is sent once more"
         .{ .method = "POST", .answer_again = true, .requests = 0, .err = error.ConnectionClosed },
     }) |case| {
         var first = Outcome{};
-        try h.executor.submit(httpJob(&first, url, null));
+        _ = try h.executor.submit(httpJob(&first, url, null));
         const conn = try h.acceptRequest(server);
         _ = try posix.send(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 0);
         try first.wait(h);
@@ -240,7 +240,7 @@ test "a request on a pooled connection that the server closed is sent once more"
 
         // The slot must not remember the address of this server.
         var between = Outcome{};
-        try h.executor.submit(httpJob(&between, other_url, null));
+        _ = try h.executor.submit(httpJob(&between, other_url, null));
         const other_conn = try h.acceptRequest(other);
         defer posix.close(other_conn);
         _ = try posix.send(other_conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0);
@@ -249,7 +249,7 @@ test "a request on a pooled connection that the server closed is sent once more"
         var second = Outcome{};
         var job = httpJob(&second, url, null);
         try job.setMethodOn(case.method);
-        try h.executor.submit(job);
+        _ = try h.executor.submit(job);
         var requests: u32 = 0;
         for (0..patience) |_| {
             if (second.calls > 0) break;
@@ -315,7 +315,7 @@ test "chunked responses are decoded, bounded and checked" {
             var job = httpJob(&capture.outcome, url, into);
             job.context = &capture;
             job.on_complete = Capture.done;
-            try h.executor.submit(job);
+            _ = try h.executor.submit(job);
             const conn = try h.acceptRequest(server);
             defer posix.close(conn);
             _ = try posix.send(conn, case.reply, 0);
@@ -334,7 +334,7 @@ test "chunked responses are decoded, bounded and checked" {
 
     // A server that never stops does not fill the memory.
     var capture = Outcome{};
-    try h.executor.submit(httpJob(&capture, url, null));
+    _ = try h.executor.submit(httpJob(&capture, url, null));
     const conn = try h.acceptRequest(server);
     defer posix.close(conn);
     _ = try posix.send(conn, chunked ++ "\r\nffffffffffffffff\r\n", 0);
@@ -370,7 +370,7 @@ test "requests that fail before any I/O still report and free their slot" {
         h.executor.dns_resolver.pool.shutdown = true;
         for (0..2) |_| {
             var outcome = Outcome{};
-            try h.executor.submit(try announceJob(&outcome, "tracker.invalid", 1));
+            _ = try h.executor.submit(try announceJob(&outcome, "tracker.invalid", 1));
             try outcome.wait(h);
             try testing.expectEqual(@as(?anyerror, error.DnsResolutionFailed), outcome.err);
         }
@@ -388,7 +388,7 @@ test "a UDP tracker that never answers does not keep its slot" {
     defer h.deinit();
 
     var timed_out = Outcome{};
-    try h.executor.submit(try announceJob(&timed_out, "127.0.0.1", silent.port));
+    _ = try h.executor.submit(try announceJob(&timed_out, "127.0.0.1", silent.port));
     try waitForRecv(h);
     h.executor.slots[0].deadline = 0;
     h.executor.tick();
@@ -396,7 +396,7 @@ test "a UDP tracker that never answers does not keep its slot" {
     for (0..settle_ticks) |_| try h.tick();
 
     var healthy = Outcome{};
-    try h.executor.submit(try announceJob(&healthy, "127.0.0.1", server.port));
+    _ = try h.executor.submit(try announceJob(&healthy, "127.0.0.1", server.port));
     try serveAnnounce(h, server, &healthy);
     try testing.expectEqual(@as(?anyerror, null), healthy.err);
 }
@@ -413,7 +413,7 @@ test "a UDP tracker that starts after the first packet is still heard" {
     defer h.deinit();
 
     var outcome = Outcome{};
-    try h.executor.submit(try announceJob(&outcome, "127.0.0.1", port));
+    _ = try h.executor.submit(try announceJob(&outcome, "127.0.0.1", port));
     for (0..settle_ticks) |_| try h.tick();
     try testing.expectEqual(@as(u32, 0), outcome.calls);
 
@@ -464,7 +464,7 @@ test "destroying a metadata fetch while it opens a socket closes the socket" {
 
 fn expectSocketClosed(h: anytype, outcome: *Outcome, job: anytype) !void {
     const lowest_free_fd = try nextFd();
-    try h.executor.submit(job);
+    _ = try h.executor.submit(job);
     h.executor.tick(); // asks for the socket
     h.executor.slots[0].deadline = 0;
     h.executor.tick();
@@ -490,7 +490,7 @@ test "destroying an executor with a request in flight is safe" {
         const h = try initHttp(&io);
         var url_buf: [64]u8 = undefined;
         var outcome = Outcome{};
-        try h.executor.submit(httpJob(&outcome, try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{server.port}), null));
+        _ = try h.executor.submit(httpJob(&outcome, try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{server.port}), null));
         const conn = try h.acceptRequest(server);
         defer posix.close(conn);
         h.executor.destroy();
@@ -504,7 +504,7 @@ test "destroying an executor with a request in flight is safe" {
         var random = Random.simRandom(1);
         const h = try initUdp(&io, &random);
         var outcome = Outcome{};
-        try h.executor.submit(try announceJob(&outcome, "127.0.0.1", silent.port));
+        _ = try h.executor.submit(try announceJob(&outcome, "127.0.0.1", silent.port));
         try waitForRecv(h);
         h.deinit();
         try testing.expectEqual(@as(u32, 0), outcome.calls);
@@ -566,4 +566,109 @@ test "a web seed that answers after its timeout does not write into the freed pi
 fn tickLoop(el: *EventLoop) !void {
     try el.submitTimeout(std.time.ns_per_ms);
     try el.tick();
+}
+
+/// Cancels another request when its own is over.
+const Canceller = struct {
+    executor: *HttpExecutor,
+    victim: HttpExecutor.Handle = undefined,
+    outcome: Outcome = .{},
+
+    fn done(ctx: *anyopaque, result: HttpExecutor.RequestResult) void {
+        const self: *Canceller = @ptrCast(@alignCast(ctx));
+        self.executor.cancel(self.victim);
+        self.executor.cancel(result.handle); // over already
+        Outcome.http(&self.outcome, result);
+    }
+};
+
+test "a cancelled HTTP request never reports and never writes its buffer" {
+    const server = try Server.init(posix.SOCK.STREAM);
+    defer server.deinit();
+    var io: backend.RealIO = undefined;
+    const h = try initHttp(&io);
+    defer h.deinit();
+    const executor = h.executor;
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{server.port});
+
+    var outcome = Outcome{};
+    var target: [4]u8 = "keep".*;
+    const job = httpJob(&outcome, url, &target);
+
+    // Before the event loop has seen it.
+    executor.cancel(try executor.submit(job));
+    try h.tick();
+    try testing.expect(executor.slots[0].state == .free);
+
+    // While its socket is being created.
+    const early = try executor.submit(job);
+    executor.tick();
+    try testing.expect(executor.slots[0].state != .free);
+    executor.cancel(early);
+    for (0..settle_ticks) |_| try h.tick();
+    try testing.expect(executor.slots[0].state == .free);
+
+    // While it waits for the answer, with a second one behind it.
+    const running = try executor.submit(job);
+    const conn = try h.acceptRequest(server);
+    defer posix.close(conn);
+    const waiting = try executor.submit(job);
+    executor.tick();
+    executor.cancel(waiting);
+    executor.cancel(running);
+    executor.cancel(running);
+    _ = posix.send(conn, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlate", posix.MSG.NOSIGNAL) catch 0;
+    for (0..settle_ticks) |_| try h.tick();
+    try testing.expect(executor.slots[0].state == .free);
+
+    // From the callback of another request.
+    var canceller = Canceller{ .executor = executor };
+    var first = httpJob(&canceller.outcome, url, null);
+    first.context = &canceller;
+    first.on_complete = Canceller.done;
+    _ = try executor.submit(first);
+    canceller.victim = try executor.submit(job);
+    const conn2 = try h.acceptRequest(server);
+    defer posix.close(conn2);
+    _ = try posix.send(conn2, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0);
+    try canceller.outcome.wait(h);
+    for (0..settle_ticks) |_| try h.tick();
+
+    try testing.expectEqual(0, outcome.calls);
+    try testing.expectEqualStrings("keep", &target);
+    try testing.expectEqual(@as(?anyerror, null), canceller.outcome.err);
+}
+
+test "a cancelled UDP announce never reports, and the next one gets its slot" {
+    const silent = try Server.init(posix.SOCK.DGRAM);
+    defer silent.deinit();
+    const server = try Server.init(posix.SOCK.DGRAM);
+    defer server.deinit();
+    var io: backend.RealIO = undefined;
+    var random = Random.simRandom(1);
+    const h = try initUdp(&io, &random);
+    defer h.deinit();
+    const executor = h.executor;
+
+    var cancelled = Outcome{};
+    const job = try announceJob(&cancelled, "127.0.0.1", silent.port);
+    executor.cancel(try executor.submit(job));
+    const early = try executor.submit(job);
+    executor.tick();
+    executor.cancel(early);
+    for (0..settle_ticks) |_| try h.tick();
+
+    const running = try executor.submit(job);
+    try waitForRecv(h);
+    const waiting = try executor.submit(job);
+    var healthy = Outcome{};
+    // It has to wait for the only slot; that is not an error.
+    _ = try executor.submit(try announceJob(&healthy, "127.0.0.1", server.port));
+    executor.tick();
+    executor.cancel(waiting);
+    executor.cancel(running);
+    try serveAnnounce(h, server, &healthy);
+    try testing.expectEqual(@as(?anyerror, null), healthy.err);
+    try testing.expectEqual(0, cancelled.calls);
 }

@@ -255,7 +255,7 @@ fn submitMultiPieceRangeRequest(
     job.target_buf = run_buf;
     job.target_offset = range.buf_offset;
 
-    try he.submit(job);
+    _ = try he.submit(job);
 }
 
 const RangeResponse = struct {
