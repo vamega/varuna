@@ -543,7 +543,7 @@ fn runConnectAfterDeadline(comptime IO: type, io: *IO) !void {
     try tickUntil(io, &counter.fires, 1);
     try testing.expectError(error.ConnectionTimedOut, counter.last_result.?.connect);
 
-    // The kernel tries again after about a second, and connects.
+    // Linux tries again after about a second, and connects. macOS may refuse.
     for (0..5000) |_| {
         if (posix.accept(listener.fd, null, null, 0)) |conn| posix.close(conn) else |_| {}
         try io.tick(0);
@@ -551,7 +551,7 @@ fn runConnectAfterDeadline(comptime IO: type, io: *IO) !void {
         var peer: net.Address = undefined;
         var peer_len: posix.socklen_t = @sizeOf(net.Address);
         if (std.c.getpeername(fd, &peer.any, &peer_len) == 0) break;
-    } else return error.TestTimedOut;
+    } else if (is_linux) return error.TestTimedOut;
     try settle(io);
     try testing.expectEqual(@as(u32, 1), counter.fires);
 }

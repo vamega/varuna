@@ -400,7 +400,12 @@ test "a private magnet link uses only the peers of its tracker for the download"
     try w.waitForState(.downloading);
     try testing.expect((try w.stats()).is_private);
     const before = w.peers[0].server.accepted;
-    try w.waitFor(&w.peers[1].server.accepted, 2);
+    // The first connection is for the metadata, or already for the download if
+    // the metadata came sooner.
+    for (0..patience) |_| {
+        if ((try w.stats()).peers_connected > 0 and w.peers[1].server.open() > 0) break;
+        try w.tick();
+    } else return error.TestTimedOut;
     for (0..10) |_| try w.tick();
     try testing.expectEqual(before, w.peers[0].server.accepted);
 }

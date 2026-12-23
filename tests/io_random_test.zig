@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
+const is_macos = builtin.os.tag == .macos;
 const varuna = @import("varuna");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -144,8 +145,8 @@ fn Runner(comptime IO: type) type {
 
         fn now(self: *Self) u64 {
             if (is_sim) return self.io.now();
-            const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
-            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+            // The clock of the backends. On macOS it is not `CLOCK_MONOTONIC`.
+            return @intCast(std.Io.Timestamp.now(testing.io, .awake).toNanoseconds());
         }
 
         /// The byte at `offset` of what side `index` sends.
@@ -502,14 +503,15 @@ fn Runner(comptime IO: type) type {
             } else |err| switch (err) {
                 error.OperationCanceled => {},
                 error.ConnectionRefused => {
-                    if (!slot.refuses and !self.listener_closed) self.broken("a listener refused a connection");
+                    // When its backlog is full, macOS refuses or resets, and Linux waits.
+                    if (!slot.refuses and !self.listener_closed and !is_macos) self.broken("a listener refused a connection");
                     self.see(.connect_refused);
                 },
                 error.ConnectionTimedOut => {
                     if (self.now() - slot.started_ns < slot.wait_ns.?) self.broken("a connect timed out too early");
                     self.see(.connect_timed_out);
                 },
-                error.ConnectionResetByPeer => if (!self.listener_closed) self.broken("a listener reset a connection"),
+                error.ConnectionResetByPeer => if (!self.listener_closed and !is_macos) self.broken("a listener reset a connection"),
                 else => self.unexpected("connect", err),
             }
             if (!slot.fd_closed) self.closeSocket(slot.fd);
