@@ -1611,10 +1611,10 @@ fn runMagnets(shell: *Shell) !void {
             try apiPostForm(shell, client.api_port, sid, "/api/v2/torrents/reannounce", try shell.fmt("hashes={s}", .{info_hash}));
             thread.sleep(2 * std.time.ns_per_s);
             const now = (try apiGet(shell, client.api_port, sid, info_path)).array.items[0];
-            if (jsonFloat(now.object.get("progress")) >= 1) {
+            if (harness.jsonFloat(now.object.get("progress")) >= 1) {
                 // qBittorrent keeps the name of the link.
                 if (!std.mem.eql(u8, now.object.get("name").?.string, "from the link")) return error.WrongName;
-                if (jsonU64(now.object.get("size")) != 20 * 1024 * 1024 + 123 + 4567) return error.WrongSize;
+                if (harness.jsonU64(now.object.get("size")) != 20 * 1024 * 1024 + 123 + 4567) return error.WrongSize;
                 break;
             }
             if (wallTimestamp() > deadline) {
