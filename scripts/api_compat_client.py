@@ -236,6 +236,9 @@ step("toggle speed limits mode", lambda: [client.transfer_toggle_speed_limits_mo
 os.makedirs(ROOT + "/data", exist_ok=True)
 with open(f"{ROOT}/data/{SEED_NAME}", "wb") as file:
     file.write(SEED_DATA)
+os.makedirs(ROOT + "/data/folder")
+with open(ROOT + "/data/folder/only.bin", "wb") as file:
+    file.write(b"o" * 20_000)
 
 step(
     "add a stopped file with every option",
@@ -282,8 +285,8 @@ step("delete the file that contains form text", lambda: client.torrents_delete(t
 step("add a folder with one file", lambda: added(client.torrents_add(torrent_files={"torrents": LONE.data}, save_path=ROOT + "/data", is_stopped=True)))
 step("a folder with one file", lambda: wait_for(lambda: len(names()) == 4) and settled(LONE.hash, "content_path", "root_path"))
 step("files of a folder with one file", lambda: [f.name for f in client.torrents_files(torrent_hash=LONE.hash)])
-step("start a folder with one file", lambda: client.torrents_start(torrent_hashes=LONE.hash))
-step("the folder on the disk", lambda: wait_for(lambda: [p for p in os.listdir(ROOT + "/data/folder") if p.startswith("only.bin")] != []) if wait_for(lambda: os.path.isdir(ROOT + "/data/folder")) else sorted(os.listdir(ROOT + "/data")))
+step("find the file in its folder", lambda: client.torrents_recheck(torrent_hashes=LONE.hash))
+step("found the file in its folder", lambda: wait_for(lambda: info(LONE.hash)["progress"] == 1) and settled(LONE.hash, "progress", "amount_left"))
 step("delete the folder with one file", lambda: client.torrents_delete(torrent_hashes=LONE.hash, delete_files=True))
 step("the folder is gone", lambda: wait_for(lambda: not os.path.exists(ROOT + "/data/folder")) and wait_for(lambda: len(names()) == 3))
 step("add a duplicate", lambda: client.torrents_add(torrent_files={"torrents": SEED.data}))
