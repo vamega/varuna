@@ -259,8 +259,8 @@ pub fn parseWithOptions(
     var total = padding_at_end;
     for (files) |file| {
         for ([_]u64{ file.padding_before, file.length }) |part| {
-            if (total > std.math.maxInt(i64) - part) return error.TorrentTooLarge;
-            total += part;
+            total = std.math.add(u64, total, part) catch return error.TorrentTooLarge;
+            if (total > std.math.maxInt(i64)) return error.TorrentTooLarge;
         }
     }
 
@@ -884,5 +884,7 @@ test "one file with padding after it has a folder" {
         .{ head ++ "d4:attr1:p6:lengthi13ee" ++ tail, error.EmptyTorrentData },
         .{ head ++ "d6:lengthi1e4:pathl1:aeed4:attr1:p6:lengthi" ++ largest ++ "ee" ++ tail, error.TorrentTooLarge },
         .{ head ++ padding ++ padding ++ padding ++ "d6:lengthi1e4:pathl1:aee" ++ tail, error.TorrentTooLarge },
+        // Fits in 64 bits, but not in an offset.
+        .{ head ++ padding ++ padding ++ "d6:lengthi1e4:pathl1:aee" ++ tail, error.TorrentTooLarge },
     }) |case| try std.testing.expectError(case[1], parse(std.testing.allocator, case[0]));
 }
