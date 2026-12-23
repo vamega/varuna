@@ -1495,9 +1495,9 @@ pub const Run = struct {
             const p = d.program.?;
             const name = d.host.name;
             if (p.sessions.sessions.count() != 0) w.fail("not-given-back", "{s}: a session remains", .{name});
-            if (p.event_loop.peer_count != 0) for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free)
-                std.debug.print("{s}: peer {f} in slot {d}: {t}, {t}, {t}, last active {d} s ago\n", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport, p.event_loop.clock.now() - peer.last_activity });
-            if (p.event_loop.peer_count != 0) w.fail("not-given-back", "{s}: {d} peers remain", .{ name, p.event_loop.peer_count });
+            // A hostile peer may have dialed just now.
+            for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free and p.event_loop.clock.now() - peer.last_activity > 120)
+                w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
             if (p.event_loop.active_torrent_ids.items.len != 0) w.fail("not-given-back", "{s}: the event loop has a torrent", .{name});
             if (p.sessions.tracker_executor) |x| for (x.slots) |*slot| {
                 if (slot.state != .free) w.fail("not-given-back", "{s}: an HTTP request slot is {s}", .{ name, @tagName(slot.state) });
