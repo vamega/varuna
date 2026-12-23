@@ -48,6 +48,12 @@ These commands build `varuna` first and then run it under the selected tool. Pas
 - `zig build perf-real-torrent-parity -- --duration 600`
   Runs the same public torrent set through Varuna and qBittorrent for mixed TCP+uTP and uTP-only transport comparisons, writing per-client samples plus an aggregate summary.
 
+## History Of Measurements
+
+`zig build perf-history` answers whether a change made the daemon slower. It builds a release daemon, repeats a transfer between two daemons, measures 500 idle torrents, and appends the results to a file for this machine. It exits with an error if a number is worse than in the earlier runs by more than their spread. `-- --report` writes the page with the charts, `-- --discard` measures without a record, and `VARUNA_PERF_DIR` moves the data from `~/.local/share/varuna-perf`.
+
+System calls, CPU time and memory are steady enough to compare on a machine that does other work. Throughput is not: between 61 and 148 MiB/s on the same build at a load of 2.5 per core. Set a baseline on a quiet machine.
+
 ## Live Swarm Backend Perf
 
 Use `perf-swarm-backends` when comparing the production Linux daemon backends through the real swarm path instead of synthetic CPU-only workloads.

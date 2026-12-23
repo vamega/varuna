@@ -102,7 +102,7 @@ Reference repos under `reference-codebases/`:
 - `libxev` - mitchellh/libxev
 - `zio` - lalinsky/zio
 
-Before you hand over a change, run `zig build verify` (about 1 to 3 minutes on 12 cores; `-- --full` runs every check, and a machine with fewer than 4 cores gets the smaller `-- --small` set). It prints one line for each check with its result, time and log, and exits non-zero if one fails. It also compiles what `zig build` and `zig build test` leave out: the terminal client, the soak test, and the epoll and macOS code. A new build step must be added to `src/automation/verify.zig`, either to run or to leave out with a reason. A `known bug` is a check that a daemon bug fails today; it turns into a failure when the bug is fixed, and then its `known_bug` mark must go.
+Before you hand over a change, run `zig build verify` (1 to 3 minutes on 12 idle cores, 10 when they are busy and everything must be compiled; `-- --full` runs every check, and a machine with fewer than 4 cores gets the smaller `-- --small` set). It runs at most three checks at a time (`JOBS=n` changes that), prints one line for each at the end with its result, time and log, and exits non-zero if one fails. It also compiles what `zig build` and `zig build test` leave out: the terminal client, the soak test, and the epoll and macOS code. A new build step must be added to `src/automation/verify.zig`, either to run or to leave out with a reason. A `known bug` is a check that a daemon bug fails today; it turns into a failure when the bug is fixed, and then its `known_bug` mark must go.
 
 Core commands:
 - `zig build verify`
@@ -114,7 +114,8 @@ Core commands:
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build bench`
-- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`
+- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`, which only checks that the entries still fit the source
+- `zig build perf-history -- --runs 7` - measures a transfer and idle torrents, and compares with earlier runs on this machine (`perf/README.md`)
 - `zig build test-swarm`
 - `zig build perf-swarm-backends`
 - `zig build perf-real-torrents -- ...`
