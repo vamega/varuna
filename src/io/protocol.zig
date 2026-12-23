@@ -40,17 +40,16 @@ pub fn processMessage(self: anytype, slot: u16) void {
     switch (id) {
         0 => { // choke
             peer.peer_choking = true;
-            // Release requested blocks back to the DownloadingPiece
-            if (peer.downloading_piece) |dp| {
-                dp.releaseBlocksForPeer(slot);
-            }
-            // Clear pipeline state
+            // Without the fast extension, a choke drops all our requests.
             peer.inflight_requests = 0;
             peer.request_target_depth = 0;
             peer.request_started_at = 0;
             peer.pipeline_sent = peer.blocks_received;
-            // Release queued prefetch pieces back to the tracker.
             policy.detachPeerFromPrefetchPieces(self, peer);
+            // The peer may stay choked for ever, so it leaves its piece to
+            // others: it would count there as one that does a share of the
+            // work, and take one of the few places.
+            policy.leaveCurrentPiece(self, peer);
             self.unmarkIdle(slot);
         },
         1 => {

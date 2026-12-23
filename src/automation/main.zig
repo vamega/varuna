@@ -295,6 +295,8 @@ pub fn main(init: std.process.Init) !void {
         try runDockerConformance(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "api-compat")) {
         try api_compat.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "magnets")) {
+        try runMagnets(&shell);
     } else if (std.mem.eql(u8, args[1], "mutants")) {
         try mutants.run(&shell, args[2..]);
     } else {
@@ -334,6 +336,7 @@ fn printUsage() void {
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
         \\  api-compat     compare the WebAPI with qBittorrent's
+        \\  magnets        download from a magnet link, also from and to qBittorrent
         \\  mutants        seed known bugs and report the ones the tests miss
         \\
         \\real-torrents useful options:
@@ -1871,6 +1874,152 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     try waitForFirstTorrentComplete(shell, dl2_api_port, dl2_sid, 30);
     try shell.exec(&.{ "cmp", payload, try shell.path(&.{ dl2_root, "payload.bin" }) }, .{});
     std.debug.print("daemon seeding test PASSED\nwork dir: {s}\n", .{work_dir});
+}
+
+/// Adds a magnet link to a client that knows nothing else, brings up a seeder
+/// afterwards, and compares the files. qBittorrent takes each part once, if it
+/// is installed.
+fn runMagnets(shell: *Shell) !void {
+    const cases = [_]struct { seeder: MagnetProgram, client: MagnetProgram }{
+        .{ .seeder = .varuna, .client = .varuna },
+        .{ .seeder = .qbittorrent, .client = .varuna },
+        .{ .seeder = .varuna, .client = .qbittorrent },
+    };
+    const has_qbittorrent = api_compat.probe(shell, &.{ "qbittorrent-nox", "--version" }) != null;
+    var ran: u32 = 0;
+    for (cases) |case| {
+        const name = try shell.fmt("{t} seeder, {t} client", .{ case.seeder, case.client });
+        if (!has_qbittorrent and (case.seeder == .qbittorrent or case.client == .qbittorrent)) {
+            std.debug.print("SKIPPED magnet link, {s}: qbittorrent-nox was not found. Run it in `nix develop .#performance-tools`.\n", .{name});
+            continue;
+        }
+        const work_dir = try shell.createTempDir("varuna-magnet");
+        errdefer std.debug.print("magnet link, {s}: FAILED, see {s}\n", .{ name, work_dir });
+        const seed_dir = try shell.path(&.{ work_dir, "seed" });
+        const client_dir = try shell.path(&.{ work_dir, "client" });
+        // Two files, and metadata of more than one 16 KiB piece.
+        const content = try shell.path(&.{ seed_dir, "content" });
+        try shell.makePath(try shell.path(&.{ content, "sub" }));
+        try shell.makePath(client_dir);
+        try createPatternFile(try shell.path(&.{ content, "big.bin" }), 20 * 1024 * 1024 + 123);
+        try createPatternFile(try shell.path(&.{ content, "sub/small.bin" }), 4567);
+        const torrent = try shell.path(&.{ work_dir, "content.torrent" });
+        const tracker_port = try shell.ports.take();
+        const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
+        try createTorrent(shell, content, torrent, tracker_url, null, 16 * 1024);
+        const info_hash = try torrentInfoHash(shell, torrent);
+
+        const tracker_dir = try shell.path(&.{ work_dir, "tracker" });
+        try shell.makePath(tracker_dir);
+        var tracker = try startTracker(shell, tracker_dir, tracker_port, info_hash);
+        defer tracker.stop();
+
+        // A varuna client starts first, and so has to ask again for a seeder. A
+        // qBittorrent client starts last: varuna does not tell the peers that it
+        // has during a recheck what the recheck found.
+        var seeder: ?api_compat.Server = null;
+        defer if (seeder) |*server| server.process.stop();
+        errdefer if (seeder) |*server| server.process.printLogs();
+        if (case.client == .qbittorrent) seeder = try startMagnetSeeder(shell, case.seeder, work_dir, torrent, seed_dir, info_hash);
+
+        const client_work = try shell.path(&.{ work_dir, "client-program" });
+        var client = try switch (case.client) {
+            .varuna => api_compat.startVaruna(shell, client_work),
+            .qbittorrent => api_compat.startQbittorrent(shell, client_work, qbittorrent_config),
+        };
+        defer client.process.stop();
+        errdefer client.process.printLogs();
+        const sid = try apiLogin(shell, client.api_port);
+        const link = try shell.fmt("magnet:?xt=urn:btih:{s}&dn=from+the+link&tr={s}", .{ info_hash, try urlEncode(shell, tracker_url) });
+        try apiPostForm(shell, client.api_port, sid, "/api/v2/torrents/add", try shell.fmt("savepath={s}&urls={s}", .{
+            try urlEncode(shell, client_dir), try urlEncode(shell, link),
+        }));
+        const info_path = try shell.fmt("/api/v2/torrents/info?hashes={s}", .{info_hash});
+        const before = try waitForState(shell, client.api_port, sid, info_path, "metaDL", 20);
+        if (!std.mem.eql(u8, before.object.get("name").?.string, "from the link")) return error.WrongName;
+
+        if (seeder == null) seeder = try startMagnetSeeder(shell, case.seeder, work_dir, torrent, seed_dir, info_hash);
+
+        const deadline = wallTimestamp() + 90;
+        while (true) {
+            try apiPostForm(shell, client.api_port, sid, "/api/v2/torrents/reannounce", try shell.fmt("hashes={s}", .{info_hash}));
+            thread.sleep(2 * std.time.ns_per_s);
+            const now = (try apiGet(shell, client.api_port, sid, info_path)).array.items[0];
+            if (jsonFloat(now.object.get("progress")) >= 1) {
+                // qBittorrent keeps the name of the link.
+                if (!std.mem.eql(u8, now.object.get("name").?.string, "from the link")) return error.WrongName;
+                if (jsonU64(now.object.get("size")) != 20 * 1024 * 1024 + 123 + 4567) return error.WrongSize;
+                break;
+            }
+            if (wallTimestamp() > deadline) {
+                std.debug.print("last state of the client: {s}\n", .{now.object.get("state").?.string});
+                return error.Timeout;
+            }
+        }
+        const files = try apiGet(shell, client.api_port, sid, try shell.fmt("/api/v2/torrents/files?hash={s}", .{info_hash}));
+        if (files.array.items.len != 2) return error.WrongFiles;
+        try shell.exec(&.{ "diff", "-r", content, try shell.path(&.{ client_dir, "content" }) }, .{});
+        std.debug.print("magnet link, {s}: succeeded, the files are equal\n", .{name});
+        client.process.stop();
+        seeder.?.process.stop();
+        tracker.stop();
+        shell.removeTree(work_dir);
+        ran += 1;
+    }
+    std.debug.print("magnet links: {d} of {d} cases ran and succeeded\n", .{ ran, cases.len });
+}
+
+const MagnetProgram = enum { varuna, qbittorrent };
+
+/// libtorrent bans an IP address for good after it connected to itself there,
+/// as it does when the tracker returns its own address. So give it an address of
+/// its own. Without uTP, because that takes several tries between the two.
+const qbittorrent_config =
+    \\Session\InterfaceAddress=127.0.0.2
+    \\Session\BTProtocol=TCP
+;
+
+fn startMagnetSeeder(shell: *Shell, program: MagnetProgram, work_dir: []const u8, torrent: []const u8, seed_dir: []const u8, info_hash: []const u8) !api_compat.Server {
+    const program_dir = try shell.path(&.{ work_dir, "seed-program" });
+    var seeder = try switch (program) {
+        .varuna => api_compat.startVaruna(shell, program_dir),
+        .qbittorrent => api_compat.startQbittorrent(shell, program_dir, qbittorrent_config),
+    };
+    errdefer {
+        seeder.process.printLogs();
+        seeder.process.stop();
+    }
+    const sid = try apiLogin(shell, seeder.api_port);
+    try apiPostTorrentMultipart(shell, "127.0.0.1", seeder.api_port, sid, torrent, seed_dir);
+    // qBittorrent checks the files of a new torrent by itself, and does not
+    // finish if it is told to do so meanwhile.
+    if (program == .varuna) {
+        try apiPostForm(shell, seeder.api_port, sid, "/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{info_hash}));
+    }
+    try waitForFirstTorrentComplete(shell, seeder.api_port, sid, 60);
+    return seeder;
+}
+
+fn waitForState(shell: *Shell, port: u16, sid: []const u8, info_path: []const u8, state: []const u8, timeout_seconds: i64) !std.json.Value {
+    const deadline = wallTimestamp() + timeout_seconds;
+    while (true) {
+        const torrents = (try apiGet(shell, port, sid, info_path)).array.items;
+        const got = if (torrents.len > 0) torrents[0].object.get("state").?.string else "no torrent";
+        if (std.mem.eql(u8, got, state)) return torrents[0];
+        if (wallTimestamp() > deadline) {
+            std.debug.print("expected state {s}, got {s}\n", .{ state, got });
+            return error.Timeout;
+        }
+        thread.sleep(200 * std.time.ns_per_ms);
+    }
+}
+
+/// The reply lives until the program ends.
+fn apiGet(shell: *Shell, port: u16, sid: []const u8, path: []const u8) !std.json.Value {
+    const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
+    const result = try shell.execCapture(&.{ "curl", "-s", "-b", try shell.fmt("SID={s}", .{sid}), url }, .{});
+    defer result.deinit(shell.allocator);
+    return std.json.parseFromSliceLeaky(std.json.Value, shell.arena.allocator(), result.stdout, .{ .allocate = .alloc_always });
 }
 
 fn runWebSeed(shell: *Shell, args: []const []const u8) !void {

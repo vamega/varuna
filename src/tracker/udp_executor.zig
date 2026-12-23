@@ -27,8 +27,7 @@ const log = std.log.scoped(.udp_tracker_executor);
 ///
 /// Ownership: the backend may use a slot's completions, messages and buffers
 /// while the matching `*_in_flight` flag is set. A request that ends early
-/// (timeout, error, `destroy`) reports to its owner at once and moves the slot
-/// to `.closing`; closing the socket ends its operations, and the last of
+/// (timeout, error, `cancel`, `destroy`) moves the slot to `.closing` at once; closing the socket ends its operations, and the last of
 /// their callbacks frees the slot.
 ///
 /// Runs on the event loop thread. DNS is offloaded to background threads
@@ -64,6 +63,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // Thread-safe job queue (producer: any thread, consumer: ring thread).
         queue_mutex: sync.Mutex = .{},
         pending_jobs: std.ArrayList(Job),
+        last_handle: u64 = 0,
+        /// Jobs that wait for a free slot (ring-thread only).
+        deferred_jobs: std.ArrayList(Job) = .empty,
 
         // Request slots (ring-thread only).
         slots: []RequestSlot,
@@ -76,9 +78,15 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         const max_response_size: usize = udp.max_response_size;
 
+        /// Names one request of this executor. A handle is never used again,
+        /// so it stays harmless after its request has ended.
+        pub const Handle = enum(u64) { _ };
+
         pub const CompletionFn = *const fn (context: *anyopaque, result: RequestResult) void;
 
         pub const RequestResult = struct {
+            /// The request that this answers, as `submit` returned it.
+            handle: Handle = undefined,
             body: ?[]const u8 = null,
             body_len: usize = 0,
             err: ?anyerror = null,
@@ -94,6 +102,8 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         pub const Job = struct {
             context: *anyopaque,
             on_complete: CompletionFn,
+            /// Set by `submit`.
+            handle: Handle = undefined,
             kind: JobKind = .announce,
             host: [max_host_len]u8 = undefined,
             host_len: u8 = 0,
@@ -122,7 +132,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         };
 
         pub const Config = struct {
-            max_slots: u16 = 8,
+            /// A tracker that is down keeps its slot for two minutes. Others must
+            /// not have to wait for that.
+            max_slots: u16 = 32,
             /// Optional `SO_BINDTODEVICE` interface name applied to DNS
             /// sockets created by the underlying `DnsResolver` (c-ares
             /// backend only — the threadpool backend stores it but cannot
@@ -274,21 +286,59 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
             self.allocator.free(self.slots);
             self.pending_jobs.deinit(self.allocator);
+            self.deferred_jobs.deinit(self.allocator);
             self.allocator.destroy(self);
         }
 
-        /// Submit a UDP tracker request. Thread-safe.
-        pub fn submit(self: *Self, job: Job) !void {
+        /// Submit a UDP tracker request. Thread-safe. The callback is invoked on
+        /// the ring thread, never inside this call, and not at all on an
+        /// error. The handle is for `cancel`.
+        pub fn submit(self: *Self, request: Job) !Handle {
+            var job = request;
             self.queue_mutex.lock();
             defer self.queue_mutex.unlock();
             if (!self.running.load(.acquire)) return error.ExecutorStopped;
+            job.handle = @fromBackingInt(@intCast(self.last_handle + 1));
             try self.pending_jobs.append(self.allocator, job);
+            self.last_handle += 1;
+            return job.handle;
+        }
+
+        /// End a request without a report. When this returns, `on_complete`
+        /// will never run, so the owner
+        /// may free its context. Nothing waits: a request whose operation is still in
+        /// flight keeps its slot until the operation has ended, which closing
+        /// the socket brings about. A handle whose request is over is ignored.
+        /// Only the event-loop thread may call this, also from `on_complete`.
+        pub fn cancel(self: *Self, handle: Handle) void {
+            {
+                self.queue_mutex.lock();
+                defer self.queue_mutex.unlock();
+                if (removeJob(&self.pending_jobs, handle)) return;
+            }
+            if (removeJob(&self.deferred_jobs, handle)) return;
+            for (self.slots) |*slot| {
+                if (slot.state == .free or slot.state == .closing or slot.job.handle != handle) continue;
+                slot.state = .closing;
+                self.closeSlot(slot);
+                return;
+            }
+        }
+
+        fn removeJob(jobs: *std.ArrayList(Job), handle: Handle) bool {
+            for (jobs.items, 0..) |*job, i| {
+                if (job.handle != handle) continue;
+                _ = jobs.orderedRemove(i);
+                return true;
+            }
+            return false;
         }
 
         // ── Tick (called from event loop) ────────────────────────
 
         pub fn tick(self: *Self) void {
             self.drainJobQueue();
+            self.startDeferredJobs();
             self.checkTimeoutsAndRetransmit();
         }
 
@@ -429,25 +479,25 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         // ── Job queue draining ───────────────────────────────────
 
+        /// Move the jobs of other threads to the list of this one. If there is
+        /// no memory for that, they stay until the next tick.
         fn drainJobQueue(self: *Self) void {
             self.queue_mutex.lock();
-            var jobs = self.pending_jobs;
-            self.pending_jobs = std.ArrayList(Job).empty;
-            self.queue_mutex.unlock();
+            defer self.queue_mutex.unlock();
+            self.deferred_jobs.appendSlice(self.allocator, self.pending_jobs.items) catch return;
+            self.pending_jobs.clearRetainingCapacity();
+        }
 
-            defer jobs.deinit(self.allocator);
-
-            for (jobs.items) |job| {
-                self.tryStartJob(job);
+        fn startDeferredJobs(self: *Self) void {
+            while (self.deferred_jobs.items.len > 0) {
+                const slot_idx = self.claimSlot() orelse return;
+                // Remove it first: a request that fails at once runs a
+                // callback, which may cancel others in this list.
+                self.startJob(slot_idx, self.deferred_jobs.orderedRemove(0));
             }
         }
 
-        fn tryStartJob(self: *Self, job: Job) void {
-            const slot_idx = self.claimSlot() orelse {
-                // No free slots -- complete with error immediately
-                job.on_complete(job.context, .{ .err = error.TooManyRequests });
-                return;
-            };
+        fn startJob(self: *Self, slot_idx: u16, job: Job) void {
             const slot = &self.slots[slot_idx];
 
             slot.job = job;
@@ -921,7 +971,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
             slot.state = .closing;
             // `result` may point into `recv_buf`, so report before closing.
-            slot.job.on_complete(slot.job.context, result);
+            var report = result;
+            report.handle = slot.job.handle;
+            slot.job.on_complete(slot.job.context, report);
             self.closeSlot(slot);
         }
 

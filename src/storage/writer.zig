@@ -7,6 +7,8 @@ const FilePriority = torrent.file_priority.FilePriority;
 const backend = @import("../io/backend.zig");
 const RealIO = backend.RealIO;
 const io_interface = @import("../io/io_interface.zig");
+const disk_space = @import("disk_space.zig");
+const Manifest = @import("manifest.zig").Manifest;
 
 /// Piece storage state machine, parameterised over the IO backend.
 ///
@@ -98,6 +100,14 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 if (maybe_file) |f| f.close();
             };
 
+            // Closing and deleting a file gives back all the space it took.
+            const created = try allocator.alloc(bool, files.len);
+            defer allocator.free(created);
+            @memset(created, false);
+            errdefer for (created, session.manifest.files) |ours, entry| {
+                if (ours) fs.cwd().deleteFile(entry.full_path) catch {};
+            };
+
             // Phase 1: open every file (or skip if priority says so).
             for (session.manifest.files, 0..) |file_entry, index| {
                 if (file_priorities) |fp| {
@@ -106,24 +116,18 @@ pub fn PieceStoreOf(comptime IO: type) type {
                         continue;
                     }
                 }
-
-                if (fs.path.dirname(file_entry.full_path)) |dirname| {
-                    try fs.cwd().makePath(dirname);
-                }
-
-                const file = try fs.cwd().createFile(file_entry.full_path, .{
-                    .read = true,
-                    .truncate = false,
-                });
-                files[index] = file;
+                files[index] = try openOrCreate(file_entry.full_path, &created[index]);
             }
 
             // Phase 2: pre-allocate disk space via async fallocate. One
             // submission per open file; drain the ring until every
-            // completion lands. Falls back to ftruncate per-file on
-            // EOPNOTSUPP / NoSpaceLeft? No — we only fall back on
+            // completion lands. Falls back to ftruncate per-file only on
             // OperationNotSupported (the historical filesystem-portability
             // case); other errors are real and should propagate.
+            //
+            // The kernel takes all that is free before it reports that a
+            // file does not fit, so check first.
+            try requireSpace(files, session.manifest.files);
             try preallocateAll(allocator, io, files, session.manifest.files);
 
             return .{
@@ -150,16 +154,14 @@ pub fn PieceStoreOf(comptime IO: type) type {
             if (self.files[file_index]) |f| return f;
 
             const file_entry = self.session.manifest.files[file_index];
-            if (fs.path.dirname(file_entry.full_path)) |dirname| {
-                try fs.cwd().makePath(dirname);
+            var created = false;
+            const file = try openOrCreate(file_entry.full_path, &created);
+            errdefer {
+                file.close();
+                if (created) fs.cwd().deleteFile(file_entry.full_path) catch {};
             }
 
-            const file = try fs.cwd().createFile(file_entry.full_path, .{
-                .read = true,
-                .truncate = false,
-            });
-            errdefer file.close();
-
+            try requireSpace(&.{file}, &.{file_entry});
             try preallocateOne(io, file, file_entry.length);
             self.files[file_index] = file;
             return file;
@@ -501,6 +503,37 @@ pub fn PieceStoreOf(comptime IO: type) type {
 /// against SimIO write `PieceStoreOf(SimIO)` directly.
 pub const PieceStore = PieceStoreOf(RealIO);
 
+/// `created` tells whether the file was not there before, so that a failure may
+/// delete it again.
+fn openOrCreate(path: []const u8, created: *bool) !fs.File {
+    if (fs.path.dirname(path)) |dirname| try fs.cwd().makePath(dirname);
+    if (fs.cwd().createFile(path, .{ .read = true, .exclusive = true })) |file| {
+        created.* = true;
+        return file;
+    } else |err| switch (err) {
+        error.PathAlreadyExists => return fs.cwd().createFile(path, .{ .read = true, .truncate = false }),
+        else => return err,
+    }
+}
+
+/// Fails when the files need more than is free. Where the free space is not
+/// known, only the allocation itself can tell.
+fn requireSpace(files: []const ?fs.File, entries: []const Manifest.File) error{NoSpaceLeft}!void {
+    var device: ?u64 = null;
+    var needed: u64 = 0;
+    for (files, entries) |maybe_file, entry| {
+        const file = maybe_file orelse continue;
+        const missing = disk_space.missing(file.handle, entry.length) orelse continue;
+        // Links can put the files of one torrent on several file systems.
+        if (device != missing.device) needed = 0;
+        device = missing.device;
+        needed +|= missing.bytes;
+        if (needed == 0) continue;
+        const free = disk_space.available(entry.full_path) orelse continue;
+        if (needed > free) return error.NoSpaceLeft;
+    }
+}
+
 /// Per-fallocate completion ticket: tracks pending count + first error,
 /// shared across the batch by &PreallocCtx in `userdata`. The fallback
 /// to `io.truncate` only fires when the kernel reports the filesystem
@@ -596,10 +629,10 @@ fn preallocateAll(
     allocator: std.mem.Allocator,
     io: anytype,
     files: []const ?fs.File,
-    file_entries: []const @import("manifest.zig").Manifest.File,
+    file_entries: []const Manifest.File,
 ) !void {
     var open_count: usize = 0;
-    for (files) |maybe_file| if (maybe_file != null) {
+    for (files, file_entries) |maybe_file, entry| if (maybe_file != null and entry.length > 0) {
         open_count += 1;
     };
     if (open_count == 0) return;
@@ -628,6 +661,8 @@ fn preallocateAll(
     var i: usize = 0;
     for (files, 0..) |maybe_file, file_index| {
         const file = maybe_file orelse continue;
+        // The kernel refuses to allocate 0 bytes.
+        if (file_entries[file_index].length == 0) continue;
         slots[i] = .{ .ctx = &ctx, .file_index = file_index };
         io.fallocate(
             .{
@@ -683,6 +718,7 @@ fn preallocateAll(
 /// Submit a single fallocate and wait for it. Used by `ensureFileOpen`
 /// for late-opened files (the lazy `do_not_download → normal` path).
 fn preallocateOne(io: anytype, file: fs.File, length: u64) !void {
+    if (length == 0) return;
     var c = io_interface.Completion{};
     var ctx = OneShotCtx{ .pending = 1 };
     try io.fallocate(
@@ -899,4 +935,106 @@ test "ensureFileOpen creates skipped file on demand" {
     const file = try store.ensureFileOpen(&io, 0);
     try std.testing.expect(file.handle >= 0);
     try std.testing.expect(store.files[0] != null);
+}
+
+/// Keeps no data. Nothing here may take real space.
+const FakeDisk = struct {
+    results: []const ?anyerror = &.{},
+    calls: usize = 0,
+    queue: [4]struct { *io_interface.Completion, ?*anyopaque, io_interface.Callback, io_interface.Result } = undefined,
+    queued: usize = 0,
+
+    pub fn fallocate(self: *FakeDisk, _: io_interface.FallocateOp, c: *io_interface.Completion, ud: ?*anyopaque, cb: io_interface.Callback) !void {
+        const err = if (self.calls < self.results.len) self.results[self.calls] else null;
+        self.calls += 1;
+        self.queue[self.queued] = .{ c, ud, cb, .{ .fallocate = if (err) |e| e else {} } };
+        self.queued += 1;
+    }
+    pub fn truncate(_: *FakeDisk, _: io_interface.TruncateOp, _: *io_interface.Completion, _: ?*anyopaque, _: io_interface.Callback) !void {
+        return error.Unexpected;
+    }
+    pub fn tick(self: *FakeDisk, _: u32) !void {
+        self.queued -= 1;
+        const c, const ud, const cb, const result = self.queue[self.queued];
+        _ = cb(ud, c, result);
+    }
+};
+
+/// A torrent of two files, of which `root/alpha` was there before.
+const DiskTest = struct {
+    tmp: fs.TmpDir,
+    session: torrent.session.Session,
+
+    fn init(comptime beta_length: []const u8, comptime piece_length: []const u8) !DiskTest {
+        const input = "d4:infod5:filesl" ++ "d6:lengthi3e4:pathl5:alphaee" ++ "d6:lengthi" ++ beta_length ++ "e4:pathl4:betaeee" ++
+            "4:name4:root" ++ "12:piece lengthi" ++ piece_length ++ "e" ++ "6:pieces20:abcdefghijklmnopqrstee";
+        var tmp = fs.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.makePath("root");
+        try tmp.dir.writeFile(.{ .sub_path = "root/alpha", .data = "old" });
+        const root = try fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer std.testing.allocator.free(root);
+        // This takes the piece count from the lengths, not from `pieces`.
+        return .{ .tmp = tmp, .session = try .loadForSeeding(std.testing.allocator, input, root) };
+    }
+    fn deinit(self: *DiskTest) void {
+        self.session.deinit(std.testing.allocator);
+        self.tmp.cleanup();
+    }
+    fn expectAsBefore(self: *DiskTest) !void {
+        const alpha = try self.tmp.dir.readFileAlloc(std.testing.allocator, "root/alpha", 16);
+        defer std.testing.allocator.free(alpha);
+        try std.testing.expectEqualStrings("old", alpha);
+        try std.testing.expectError(error.FileNotFound, self.tmp.dir.access("root/beta", .{}));
+    }
+};
+
+test "a torrent that does not fit is refused before it takes space" {
+    var t: DiskTest = try .init("4611686018427387904", "4294967295");
+    defer t.deinit();
+    var disk: FakeDisk = .{};
+    const Store = PieceStoreOf(FakeDisk);
+
+    try std.testing.expectError(error.NoSpaceLeft, Store.init(std.testing.allocator, &t.session, &disk));
+    try std.testing.expectEqual(@as(usize, 0), disk.calls);
+    try t.expectAsBefore();
+
+    // The huge file is not wanted at first.
+    var store: Store = try .initWithPriorities(std.testing.allocator, &t.session, &disk, &.{ .normal, .do_not_download });
+    defer store.deinit();
+    disk.calls = 0;
+    try std.testing.expectError(error.NoSpaceLeft, store.ensureFileOpen(&disk, 1));
+    try std.testing.expectEqual(@as(usize, 0), disk.calls);
+    try t.expectAsBefore();
+}
+
+test "a failed allocation deletes only the files it created" {
+    var t: DiskTest = try .init("5", "16384");
+    defer t.deinit();
+    const Store = PieceStoreOf(FakeDisk);
+
+    for ([_][2]?anyerror{ .{ null, error.NoSpaceLeft }, .{ error.NoSpaceLeft, null } }) |results| {
+        var disk: FakeDisk = .{ .results = &results };
+        try std.testing.expectError(error.NoSpaceLeft, Store.init(std.testing.allocator, &t.session, &disk));
+        try t.expectAsBefore();
+    }
+
+    var disk: FakeDisk = .{ .results = &.{ null, error.NoSpaceLeft } };
+    var store: Store = try .initWithPriorities(std.testing.allocator, &t.session, &disk, &.{ .normal, .do_not_download });
+    defer store.deinit();
+    try std.testing.expectError(error.NoSpaceLeft, store.ensureFileOpen(&disk, 1));
+    try t.expectAsBefore();
+}
+
+test "a torrent with an empty file can be stored" {
+    var t: DiskTest = try .init("0", "16384");
+    defer t.deinit();
+    var io = backend.initOneshot(std.testing.allocator) catch return error.SkipZigTest;
+    defer io.deinit();
+
+    var store: PieceStore = try .init(std.testing.allocator, &t.session, &io);
+    store.deinit();
+    store = try .initWithPriorities(std.testing.allocator, &t.session, &io, &.{ .normal, .do_not_download });
+    defer store.deinit();
+    _ = try store.ensureFileOpen(&io, 1);
 }

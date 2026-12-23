@@ -362,3 +362,23 @@ test "only the session cookie we issued is accepted" {
     _ = ctx.handle("POST", "/api/v2/auth/logout", "");
     try std.testing.expectEqual(@as(u16, 403), ctx.handle("GET", "/api/v2/app/defaultSavePath", "").status);
 }
+
+test "a request without a session is refused before its body is parsed" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const cases = [_]struct { cookie: ?[]const u8, status: u16 }{
+        .{ .cookie = &ctx.sid, .status = 400 },
+        .{ .cookie = null, .status = 403 },
+        .{ .cookie = "00000000000000000000000000000000", .status = 403 },
+    };
+    for (cases) |case| {
+        const resp = ctx.handler.handle(std.testing.allocator, .{
+            .method = "POST",
+            .path = "/api/v2/torrents/add",
+            .content_type = "multipart/form-data",
+            .body = "no boundary",
+            .cookie_sid = case.cookie,
+        });
+        try std.testing.expectEqual(case.status, resp.status);
+    }
+}

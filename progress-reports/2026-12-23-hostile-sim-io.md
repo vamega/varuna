@@ -39,10 +39,7 @@ The existing simulations did find the peer bugs above.
 
 ## Remaining Issues
 
-- `src/rpc/server.zig` `apiAcceptComplete` returns `.rearm` for every error, also after its listener was canceled. `submitRecv` there resets a completion that may be in flight. Found by reading.
-- When `RealIO` cannot submit a rearmed operation, the operation is lost without a callback.
-- If a message cannot be queued after RC4 encrypted it, the stream is out of step with the peer.
-- The mmap backends can use a file after `closeSocket` when its mapping was still being set up.
+- The bugs in the API server and the backends that were listed here are fixed: `2026-12-23-io-open-bugs.md`.
 - kqueue was only compiled, not run.
 
 ## Commands

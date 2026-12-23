@@ -291,6 +291,7 @@ const Conn = struct {
 const Request = struct {
     allocator: std.mem.Allocator,
     target: ?[]u8 = null,
+    handle: u64 = 0,
     done: bool = false,
 
     fn finish(self: *Request) void {
@@ -341,7 +342,7 @@ const World = struct {
         @memcpy(job.host[0..job.host_len], "127.0.0.1");
         const url = try std.fmt.bufPrint(&job.url, "http://127.0.0.1:{d}/x", .{self.servers.tcp_port});
         job.url_len = @intCast(url.len);
-        try executor.submit(job);
+        request.handle = @backingInt(try executor.submit(job));
     }
 
     fn submitUdp(self: *World, executor: *UdpExecutor) !void {
@@ -355,7 +356,7 @@ const World = struct {
             .kind = if (self.rng.random().boolean()) .announce else .scrape,
         };
         try job.setHost("127.0.0.1");
-        try executor.submit(job);
+        request.handle = @backingInt(try executor.submit(job));
     }
 
     fn pass(self: *World, max_ms: u64) !void {
@@ -367,6 +368,13 @@ const World = struct {
         const r = self.rng.random();
         for (0..300) |_| {
             if (r.uintLessThan(u32, 4) == 0) try submit(self, executor);
+            if (self.requests.items.len > 0 and r.uintLessThan(u32, 8) == 0) {
+                // From now on its buffer is gone, and a result is one too many.
+                const recent = self.requests.items[self.requests.items.len -| 8..];
+                const request = recent[r.uintLessThan(usize, recent.len)];
+                executor.cancel(@fromBackingInt(@intCast(request.handle)));
+                if (!request.done) request.finish();
+            }
             // The executors look at the real clock, so time out by hand.
             for (executor.slots) |*slot| {
                 if (slot.state == .free) continue;
@@ -442,9 +450,13 @@ const World = struct {
         dead.setPort(1);
         const peers = [_]net.Address{ good, dead, good, good, dead, good, good, good };
         for (0..8) |_| {
-            const fetch = try MetadataFetch.create(self.allocator, self.io, @splat(1), @splat(2), 6881, false, &peers, null, null, null, null);
+            const fetch = try MetadataFetch.create(self.allocator, self.io, @splat(1), @splat(2), 6881, false, &peers, null, null);
             fetch.start();
-            for (0..r.uintLessThan(usize, 60)) |_| try self.pass(50);
+            for (0..r.uintLessThan(usize, 60)) |i| {
+                fetch.tick(@intCast(i));
+                if (r.uintLessThan(u32, 16) == 0) try fetch.addPeers(&.{ good, dead });
+                try self.pass(50);
+            }
             fetch.destroy();
         }
     }

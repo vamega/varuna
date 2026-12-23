@@ -44,6 +44,7 @@ fn queuePieceBlockResponse(
         .block_offset = block_offset,
         .block_length = block_length,
         .piece_buffer = piece_buffer,
+        .slot_generation = self.slot_generations[slot],
     });
 }
 
@@ -282,6 +283,7 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
         .block_length = block_length,
         .piece_buffer = piece_buffer,
         .spans_remaining = 1,
+        .slot_generation = self.slot_generations[slot],
     }) catch |err| {
         log.warn("seed: pending_reads.append err={s}; releasing buffer", .{@errorName(err)});
         self.releasePieceBuffer(piece_buffer);
@@ -338,8 +340,8 @@ fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     if (entry.spans_remaining > 0) return;
 
     const pending = self.pending_reads.swapRemove(idx);
-    // The slot may have been given to another torrent's peer meanwhile.
-    if (pending.read_failed or self.peers[pending.slot].torrent_id != pending.torrent_id or
+    // The peer may be gone, and another one may have its slot.
+    if (pending.read_failed or self.slot_generations[pending.slot] != pending.slot_generation or
         self.getTorrentContext(pending.torrent_id) == null)
     {
         self.releasePieceBuffer(pending.piece_buffer);
@@ -401,6 +403,14 @@ pub fn flushQueuedResponses(self: anytype) void {
     // Process all queued responses, grouping by slot.
     // Since most responses in a tick are for the same peer, we use a simple
     // approach: sort by slot, then batch consecutive entries.
+    // Responses to a peer that is gone are not for the next one in its slot.
+    var kept: usize = 0;
+    for (self.queued_responses.items) |resp| {
+        if (resp.slot_generation != self.slot_generations[resp.slot]) continue;
+        self.queued_responses.items[kept] = resp;
+        kept += 1;
+    }
+    self.queued_responses.items.len = kept;
     const items = self.queued_responses.items;
 
     // Sort by slot for grouping
@@ -532,6 +542,7 @@ test "findPendingSeedReadIndex matches by unique read id" {
             .read_id = 11,
             .torrent_id = 0,
             .slot = 3,
+            .slot_generation = 0,
             .piece_index = 7,
             .block_offset = 0,
             .block_length = 16,
@@ -542,6 +553,7 @@ test "findPendingSeedReadIndex matches by unique read id" {
             .read_id = 12,
             .torrent_id = 0,
             .slot = 3,
+            .slot_generation = 0,
             .piece_index = 7,
             .block_offset = 16,
             .block_length = 16,

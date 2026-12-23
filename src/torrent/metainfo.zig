@@ -229,10 +229,10 @@ pub fn parseWithOptions(
     }
 
     // Offsets in a file are signed 64-bit numbers, and rounding the size up to a
-    // piece must not overflow either.
+    // piece must not overflow either. Two such numbers always fit in 64 bits.
     var total: u64 = 0;
     for (files) |file| {
-        total = std.math.add(u64, total, file.length) catch return error.TorrentTooLarge;
+        total += file.length;
         if (total > std.math.maxInt(i64)) return error.TorrentTooLarge;
     }
 
