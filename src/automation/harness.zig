@@ -218,6 +218,8 @@ pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, pre
         .stdout_log = try shell.path(&.{ daemon_dir, try shell.fmt("{s}.stdout.log", .{label}) }),
         .stderr_log = try shell.path(&.{ daemon_dir, try shell.fmt("{s}.stderr.log", .{label}) }),
         .must_stop_cleanly = true,
+        // strace writes a stack for each call, which takes minutes on a busy machine.
+        .stop_timeout_seconds = if (prefix.len > 0) 180 else 30,
     });
 }
 

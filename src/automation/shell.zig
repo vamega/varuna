@@ -188,6 +188,8 @@ pub const SpawnOptions = struct {
     /// Counts a fault in `faults` if the process ends by itself, exits with an
     /// error, does not stop when told to, panics, or leaks memory.
     must_stop_cleanly: bool = false,
+    /// The daemon itself needs up to 10 s to finish transfers in flight.
+    stop_timeout_seconds: u32 = 30,
 };
 
 /// Fails if a process that had to stop cleanly did not. Call it when every
@@ -241,6 +243,7 @@ pub fn spawnLogged(self: *Shell, argv: []const []const u8, options: SpawnOptions
         .stdout_thread = stdout_thread,
         .stderr_thread = stderr_thread,
         .faults = if (options.must_stop_cleanly) &self.faults else null,
+        .stop_timeout_seconds = options.stop_timeout_seconds,
         .alive = true,
         .joined = false,
     };
@@ -302,6 +305,7 @@ pub const ManagedProcess = struct {
     stderr_thread: std.Thread,
     /// Where to count faults, or null if the process may end in any way.
     faults: ?*usize,
+    stop_timeout_seconds: u32,
     alive: bool,
     joined: bool,
 
@@ -357,10 +361,10 @@ pub const ManagedProcess = struct {
         } else {
             self.thaw() catch {};
             std.posix.kill(self.child.id.?, .TERM) catch {};
-            const deadline = wallMilliTimestampFor(self.io) + stop_timeout_ms;
+            const deadline = wallMilliTimestampFor(self.io) + @as(i64, self.stop_timeout_seconds) * std.time.ms_per_s;
             while (!self.hasExited()) {
                 if (wallMilliTimestampFor(self.io) > deadline) {
-                    self.reportFault(faults, "still running {d} s after SIGTERM", .{stop_timeout_ms / 1000});
+                    self.reportFault(faults, "still running {d} s after SIGTERM", .{self.stop_timeout_seconds});
                     std.posix.kill(self.child.id.?, .KILL) catch {};
                     break;
                 }
@@ -403,9 +407,6 @@ pub const ManagedProcess = struct {
         return term;
     }
 };
-
-/// The daemon needs up to 10 s to finish transfers in flight.
-const stop_timeout_ms = 30_000;
 
 const LogFaults = struct {
     count: usize = 0,
