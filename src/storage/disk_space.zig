@@ -15,7 +15,7 @@ pub fn available(path: []const u8) ?u64 {
         bavail: u64,
         rest: [10]u64,
     };
-    // The kernel writes all of it.
+    // The kernel writes all of it, so a struct that is too small breaks the stack.
     comptime std.debug.assert(@sizeOf(Statfs) == 120);
     var dir = path;
     while (dir.len > 0) {
@@ -54,4 +54,12 @@ pub fn missing(fd: std.posix.fd_t, length: u64) ?Missing {
         .device = @as(u64, info.dev_major) << 32 | info.dev_minor,
         .bytes = length -| present,
     };
+}
+
+test "a directory that does not exist yet has the free space of its parent" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const free = available("/").?;
+    try std.testing.expect(free > 0);
+    try std.testing.expect(available("/no such directory/at all") != null);
+    try std.testing.expectEqual(null, available(""));
 }
