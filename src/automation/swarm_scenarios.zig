@@ -17,10 +17,8 @@ const Scenario = struct {
     /// Why the scenario fails today, and with which error. The run then goes on,
     /// but fails if the scenario passes, so that nobody forgets to remove this,
     /// or if it fails in another way.
-    known_bug: ?KnownBug = null,
+    known_bug: ?checks.KnownBug = null,
 };
-
-const KnownBug = struct { err: anyerror, reason: []const u8 };
 
 const scenarios = [_]Scenario{
     .{ .name = "churn", .run = runChurn },
@@ -96,16 +94,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         const dir = try shell.path(&.{ work_dir, scenario.name });
         try shell.makePath(dir);
         if (scenario.known_bug) |bug| {
-            if (scenario.run(shell, dir)) |_| {
-                std.debug.print("scenario {s} passes now; remove its known_bug mark\n", .{scenario.name});
-                return error.KnownBugIsFixed;
-            } else |err| {
-                if (err != bug.err) {
-                    std.debug.print("scenario {s} FAILED: {t}, but its known bug gives {t}; work dir: {s}\n", .{ scenario.name, err, bug.err, dir });
-                    return err;
-                }
-                std.debug.print("{s} in scenario {s} ({t}): {s}\n", .{ checks.known_bug_mark, scenario.name, err, bug.reason });
-            }
+            try checks.expectKnownBug(scenario.name, bug, scenario.run(shell, dir));
             continue;
         }
         scenario.run(shell, dir) catch |err| {

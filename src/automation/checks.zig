@@ -28,6 +28,39 @@ pub const Options = struct {
 /// A check prints this at the start of a line for a bug that it expects.
 pub const known_bug_mark = "KNOWN BUG";
 
+/// A bug that makes a transfer fail today, and how it fails.
+pub const KnownBug = struct {
+    err: anyerror,
+    reason: []const u8,
+    /// The bug needs an unlucky moment, so that a pass says nothing. Use it only
+    /// with a cause that is certain: nothing tells you when to remove the mark.
+    sometimes: bool = false,
+};
+
+/// Decides about a transfer with a known bug. It must fail with the error of that
+/// bug: another error is a new problem, and a pass means that the mark must go.
+pub fn expectKnownBug(name: []const u8, bug: KnownBug, result: anyerror!void) !void {
+    if (result) |_| {
+        if (bug.sometimes) return std.debug.print("{s} passed, although it has a bug that shows sometimes: {s}\n", .{ name, bug.reason });
+        std.debug.print("{s} passes now; remove its known_bug mark\n", .{name});
+        return error.KnownBugIsFixed;
+    } else |err| {
+        if (err != bug.err) {
+            std.debug.print("{s} FAILED: {t}, but its known bug gives {t}\n", .{ name, err, bug.err });
+            return err;
+        }
+        std.debug.print("{s} in {s} ({t}): {s}\n", .{ known_bug_mark, name, err, bug.reason });
+    }
+}
+
+test "a known bug must fail in its own way" {
+    const bug: KnownBug = .{ .err = error.Stalled, .reason = "an example" };
+    try expectKnownBug("example", bug, error.Stalled);
+    try std.testing.expectError(error.Other, expectKnownBug("example", bug, error.Other));
+    try std.testing.expectError(error.KnownBugIsFixed, expectKnownBug("example", bug, {}));
+    try expectKnownBug("example", .{ .err = error.Stalled, .reason = "an example", .sometimes = true }, {});
+}
+
 const Outcome = struct {
     status: enum { passed, known_bug, failed, timed_out, skipped } = .failed,
     seconds: f64 = 0,

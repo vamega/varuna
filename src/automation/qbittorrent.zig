@@ -21,8 +21,22 @@ const Cell = struct {
     source: enum { file, magnet } = .file,
     /// Restarts varuna when the leecher has part of the payload.
     restart: bool = false,
-    /// Why the cell fails today. See `swarm_scenarios.Scenario.known_bug`.
-    known_bug: ?[]const u8 = null,
+    /// Why the cell fails today.
+    known_bug: ?checks.KnownBug = null,
+};
+
+const two_hashes: checks.KnownBug = .{
+    .err = error.Stalled,
+    .reason = "varuna puts both info hashes of a torrent in one announce, which the tracker refuses (buildUrl in src/tracker/announce.zig)",
+};
+const utp_close: checks.KnownBug = .{
+    .err = error.Stalled,
+    .reason = "varuna never tells a uTP peer that it closes: cleanupPeer drops the RESET packet (src/io/event_loop.zig)",
+};
+const mixed_stream: checks.KnownBug = .{
+    .err = error.Stalled,
+    .sometimes = true,
+    .reason = "the rest of a partial send goes out after the next message, see the scenario slow-reader",
 };
 
 const cells = [_]Cell{
@@ -31,25 +45,30 @@ const cells = [_]Cell{
     .{ .name = "leech-tcp-plain", .varuna = .leeches, .encryption = .off },
     .{ .name = "leech-utp-encrypted", .varuna = .leeches, .transport = .utp },
     .{ .name = "leech-utp-plain", .varuna = .leeches, .transport = .utp, .encryption = .off },
-    .{ .name = "seed-tcp-encrypted", .varuna = .seeds },
-    .{ .name = "seed-tcp-plain", .varuna = .seeds, .encryption = .off },
-    .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp },
+    .{ .name = "seed-tcp-encrypted", .varuna = .seeds, .known_bug = mixed_stream },
+    .{ .name = "seed-tcp-plain", .varuna = .seeds, .encryption = .off, .known_bug = mixed_stream },
+    .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp, .known_bug = .{ .err = error.Stalled, .reason = "varuna cannot do this: its uTP side does not answer an encrypted handshake" } },
     .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
     // The other properties one at a time, in both directions.
-    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid },
-    .{ .name = "leech-v2", .varuna = .leeches, .version = .v2 },
-    .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet },
-    .{ .name = "leech-restart", .varuna = .leeches, .restart = true },
-    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off },
-    .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid },
-    .{ .name = "seed-v2", .varuna = .seeds, .version = .v2 },
-    .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
-    .{ .name = "seed-restart", .varuna = .seeds, .restart = true },
-    .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off },
+    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = two_hashes },
+    .{ .name = "leech-v2", .varuna = .leeches, .version = .v2, .known_bug = two_hashes },
+    .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "magnets never start (B9)" } },
+    .{ .name = "leech-restart", .varuna = .leeches, .restart = true, .known_bug = .{
+        .err = error.WrongByteCount,
+        .reason = "a clean stop does not sync or record the pieces of the last 30 s, so varuna downloads them again (src/main.zig, persistNewCompletions)",
+    } },
+    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
+    .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid, .known_bug = two_hashes },
+    .{ .name = "seed-v2", .varuna = .seeds, .version = .v2, .known_bug = .{ .err = error.Timeout, .reason = "a recheck of a pure v2 torrent never ends" } },
+    .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet, .known_bug = mixed_stream },
+    .{ .name = "seed-restart", .varuna = .seeds, .restart = true, .known_bug = mixed_stream },
+    .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
 };
 
-/// A transfer without a problem takes about 4 s at qBittorrent's speed limit.
-const transfer_timeout_seconds = 60;
+/// A transfer without a problem takes about 4 s at qBittorrent's speed limit. The
+/// first number is the longest wait for any progress, the second for all of it.
+const stall_seconds = 25;
+const transfer_timeout_seconds = 180;
 /// Slow enough to see the peers while they transfer, and to restart midway.
 const speed_limit_kib = 8 * 1024;
 
@@ -83,10 +102,8 @@ fn cellCheck(shell: *Shell, name: []const u8) !checks.Check {
 fn runCell(shell: *Shell, cell: Cell) !void {
     const dir = try shell.createTempDir("varuna-qbittorrent");
     if (cell.known_bug) |bug| {
-        if (transfer(shell, dir, cell)) |_| {
-            std.debug.print("cell {s} passes now; remove its known_bug mark\n", .{cell.name});
-            return error.KnownBugIsFixed;
-        } else |err| std.debug.print("{s} in cell {s} ({t}): {s}\n", .{ checks.known_bug_mark, cell.name, err, bug });
+        try checks.expectKnownBug(cell.name, bug, transfer(shell, dir, cell));
+        shell.removeTree(dir);
         return;
     }
     transfer(shell, dir, cell) catch |err| {
@@ -140,6 +157,8 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     const begin = Shell.nowSeconds();
     var restarted = false;
     var next_report: f64 = 0;
+    var best_progress: f64 = 0;
+    var last_change = begin;
     while (true) {
         const progress = switch (cell.varuna) {
             .seeds => (try qbt.torrent()).progress,
@@ -159,11 +178,18 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             try node.add(fixture);
             if (cell.varuna == .seeds) try node.waitForProgress(1, 30);
             restarted = true;
+            last_change = Shell.nowSeconds();
+            best_progress = 0;
         }
-        if (Shell.nowSeconds() - begin > transfer_timeout_seconds) {
-            std.debug.print("the leecher is at {d:.3} after {d} s\n", .{ progress, transfer_timeout_seconds });
+        const now = Shell.nowSeconds();
+        if (progress > best_progress) {
+            best_progress = progress;
+            last_change = now;
+        }
+        if (now - last_change > stall_seconds or now - begin > transfer_timeout_seconds) {
+            std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
             node.process.?.printLogs();
-            return error.Timeout;
+            return if (now - last_change > stall_seconds) error.Stalled else error.Timeout;
         }
         thread.sleep(20 * std.time.ns_per_ms);
     }
@@ -180,19 +206,24 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
 /// a third again.
 fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
     const size = Fixture.total_size;
-    // Both clients publish their counts a moment after the last block.
-    const deadline = Shell.nowSeconds() + 10;
+    // Both clients publish their counts a moment after the last block. A count
+    // that still rises passes through the right value, so wait until it stands.
+    const deadline = Shell.nowSeconds() + 30;
+    var before: [2]u64 = .{ 0, 0 };
     while (true) {
         const theirs = try qbt.torrent();
         const theirs_moved = if (cell.varuna == .seeds) theirs.downloaded else theirs.uploaded;
         const ours_moved = try node.property(if (cell.varuna == .seeds) "total_uploaded" else "total_downloaded");
-        const agreed = isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or cell.restart);
-        if (agreed) return;
-        if (Shell.nowSeconds() > deadline) {
+        const now: [2]u64 = .{ theirs_moved, ours_moved };
+        const stands = std.mem.eql(u64, &now, &before);
+        before = now;
+        if (stands and isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or cell.restart)) return;
+        const is_late = Shell.nowSeconds() > deadline;
+        if (is_late or (stands and theirs_moved > size)) {
             std.debug.print("bytes moved: payload {d}, qBittorrent counted {d}, varuna counted {d}\n", .{ size, theirs_moved, ours_moved });
             return error.WrongByteCount;
         }
-        thread.sleep(200 * std.time.ns_per_ms);
+        thread.sleep(2 * std.time.ns_per_s);
     }
 }
 
@@ -372,15 +403,21 @@ const Client = struct {
     /// another peer returns it.
     fn waitUntilAnnounced(self: *Client) !void {
         const deadline = Shell.nowSeconds() + 30;
+        var last: []const u8 = "";
         while (Shell.nowSeconds() < deadline) {
             const list = try self.get(try self.shell.fmt("/api/v2/torrents/trackers?hash={s}", .{(try self.torrent()).hash}));
             if (list == .array) for (list.array.items) |tracker| {
                 const url = tracker.object.get("url").?.string;
-                // The status 2 is "working".
-                if (std.mem.startsWith(u8, url, "http") and harness.jsonU64(tracker.object.get("status")) == 2) return;
+                if (!std.mem.startsWith(u8, url, "http")) continue;
+                // The status 2 is "working". A next announce may already be on
+                // its way, and then only the number of peers tells of the first.
+                const peers = tracker.object.get("num_peers").?.integer;
+                if (harness.jsonU64(tracker.object.get("status")) == 2 or peers > 0) return;
+                last = try self.shell.fmt("{f}", .{std.json.fmt(tracker, .{})});
             };
             thread.sleep(50 * std.time.ns_per_ms);
         }
+        std.debug.print("qBittorrent has not announced in 30 s: {s}\n", .{last});
         return error.Timeout;
     }
 
