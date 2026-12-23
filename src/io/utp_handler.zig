@@ -891,7 +891,10 @@ pub fn utpSendData(self: anytype, peer_slot: u16, data: []const u8) !void {
     // Encrypted last, because a message that is encrypted must also be sent.
     const queued = try sock.queueSendBytes(data);
     peer.crypto.encryptBuf(queued);
-    try flushUtpPendingData(self, utp_slot);
+    // The data is in the stream now. What cannot be sent yet follows later.
+    flushUtpPendingData(self, utp_slot) catch |err| {
+        log.debug("uTP flush failed for slot {d}: {s}", .{ peer_slot, @errorName(err) });
+    };
 }
 
 fn flushUtpPendingData(self: anytype, utp_slot: u16) !void {

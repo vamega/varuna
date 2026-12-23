@@ -70,6 +70,13 @@ pub fn build(
     };
 }
 
+/// Where the only file of a torrent with a folder would be without the folder.
+/// Null for other torrents. The caller frees the path.
+pub fn pathWithoutFolder(allocator: std.mem.Allocator, manifest: Manifest, info: metainfo.Metainfo) !?[]u8 {
+    if (!info.isMultiFile() or manifest.files.len != 1) return null;
+    return try fs.path.join(allocator, &.{ manifest.root, manifest.files[0].relative_path[info.name.len + 1 ..] });
+}
+
 pub fn freeManifest(allocator: std.mem.Allocator, manifest: Manifest) void {
     allocator.free(manifest.root);
     for (manifest.files) |file| {
@@ -167,6 +174,36 @@ test "build manifest for multi file torrent" {
     try std.testing.expectEqualStrings("root/alpha", manifest.files[0].relative_path);
     try std.testing.expectEqualStrings("root/beta/gamma", manifest.files[1].relative_path);
     try std.testing.expectEqualStrings("/srv/torrents/root/beta/gamma", manifest.files[1].full_path);
+}
+
+test "a files list means a folder, also with one entry" {
+    const v1 = "12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste";
+    const root = "d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "e";
+    const v2 = "12:meta versioni2e4:name4:root12:piece lengthi16384e";
+    const cases = [_]struct { torrent: []const u8, path: []const u8, old: ?[]const u8 }{
+        .{ .torrent = "d4:infod5:filesld6:lengthi5e4:pathl5:alphaeee4:name4:root" ++ v1 ++ "e", .path = "root/alpha", .old = "/srv/alpha" },
+        .{ .torrent = "d4:infod5:filesld6:lengthi5e4:pathl3:sub5:alphaeee4:name4:root" ++ v1 ++ "e", .path = "root/sub/alpha", .old = "/srv/sub/alpha" },
+        // The file may have the name of its folder.
+        .{ .torrent = "d4:infod5:filesld6:lengthi5e4:pathl4:rooteee4:name4:root" ++ v1 ++ "e", .path = "root/root", .old = "/srv/root" },
+        .{ .torrent = "d4:infod6:lengthi5e4:name4:root" ++ v1 ++ "e", .path = "root", .old = null },
+        // A v2 torrent has no `files` list. One file at the top has no folder.
+        .{ .torrent = "d4:infod9:file treed4:rootd0:" ++ root ++ "ee" ++ v2 ++ "ee", .path = "root", .old = null },
+        .{ .torrent = "d4:infod9:file treed3:subd4:rootd0:" ++ root ++ "eee" ++ v2 ++ "ee", .path = "root/sub/root", .old = "/srv/sub/root" },
+    };
+    const a = std.testing.allocator;
+    for (cases) |case| {
+        const info = try metainfo.parse(a, case.torrent);
+        defer metainfo.freeMetainfo(a, info);
+        const layout = try torrent_layout.build(a, &info);
+        defer torrent_layout.freeLayout(a, layout);
+        const manifest = try build(a, "/srv", info, layout);
+        defer freeManifest(a, manifest);
+        try std.testing.expectEqualStrings(case.path, manifest.files[0].relative_path);
+
+        const old = try pathWithoutFolder(a, manifest, info);
+        defer if (old) |path| a.free(path);
+        if (case.old) |path| try std.testing.expectEqualStrings(path, old.?) else try std.testing.expectEqual(null, old);
+    }
 }
 
 test "reject path traversal components in torrent paths" {
