@@ -24,8 +24,7 @@ pub const Mutex = struct {
     inner: std.Io.Mutex = .init,
 
     pub fn lock(self: *Mutex) void {
-        // One thread runs a simulation, so waiting here would never end.
-        if (comptime sim) |s| if (s.lockOrReport(self)) return;
+        if (comptime sim) |s| return s.lock(self);
         self.inner.lockUncancelable(io());
     }
 

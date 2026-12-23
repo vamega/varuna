@@ -1,0 +1,733 @@
+//! One run: a few daemons, trackers, seeds and API clients, a random operator,
+//! faults, and then the checks.
+//!
+//! Nothing here knows a particular bug. The operator does what a user could
+//! do, in random order. The promises that are checked are listed in
+//! `docs/whole-daemon-simulation.md`, with the name that a failure prints.
+
+const std = @import("std");
+const varuna = @import("varuna");
+const net = @import("net_compat");
+const World = @import("world.zig");
+const content = @import("content.zig");
+const tracker_mod = @import("tracker.zig");
+const seed_mod = @import("seed.zig");
+const Daemon = @import("daemon.zig").Daemon;
+const daemon_mod = @import("daemon.zig");
+const client_mod = @import("api_client.zig");
+const Client = client_mod.Client;
+const Torrent = content.Torrent;
+const gpa = World.gpa;
+const sec = World.sec;
+const ms = World.ms;
+
+pub const Options = struct {
+    seed: u64,
+    /// Operations that shrinking left out.
+    skip: []const u32 = &.{},
+    verbose: bool = false,
+    db_dir: []const u8,
+    /// Switches for bugs that are known and not fixed yet.
+    without: Without = .{},
+};
+
+pub const Without = struct {
+    /// Names that are not UTF-8.
+    odd_names: bool = false,
+    magnets: bool = false,
+    recheck: bool = false,
+    move: bool = false,
+    faults: bool = false,
+    restarts: bool = false,
+    pause: bool = false,
+    udp: bool = false,
+    /// Keep trackers from closing connections while a client may use them.
+    idle_close: bool = false,
+};
+
+/// What a torrent on a daemon should be like, from what the API accepted.
+const Entry = struct {
+    present: bool = false,
+    paused: bool = false,
+    path: []const u8 = daemon_mod.save_root,
+    /// Last accepted call that changed anything.
+    changed: u64 = 0,
+    progress: f64 = 0,
+    complete: bool = false,
+    state: [16]u8 = @splat(' '),
+    /// When the API first reported each piece as verified.
+    have_since: []u64 = &.{},
+    /// Pieces that must survive the last restart.
+    kept: []bool = &.{},
+    announces: std.ArrayList(u64) = .empty,
+    moving: bool = false,
+    waited: bool = false,
+};
+
+const OpKind = enum {
+    add,
+    add_magnet,
+    pause,
+    @"resume",
+    delete,
+    recheck,
+    reannounce,
+    move,
+    limits,
+    query,
+    restart,
+    kill,
+    silence_tracker,
+    silence_seed,
+    wait,
+};
+
+var run_state: *Run = undefined;
+
+pub const Run = struct {
+    world: *World.World,
+    options: Options,
+    daemons: []*Daemon,
+    clients: []*Client,
+    trackers: []*tracker_mod.Tracker,
+    seeds: []*seed_mod.Seed,
+    torrents: []*Torrent,
+    entries: [][]Entry,
+    /// No faults at all in this run, so everything has to be quick.
+    quiet: bool,
+    polling: bool = true,
+    last_silence: u64 = 0,
+    operations: std.ArrayList([]u8) = .empty,
+    restart_at: []?u64,
+    stop_by: []?u64,
+
+    fn alloc(comptime T: type, n: usize) []T {
+        return gpa.alloc(T, n) catch @panic("OOM");
+    }
+
+    pub fn execute(options: Options) void {
+        const w = World.World.init(options.seed);
+        w.verbose = options.verbose;
+        const r = w.rng();
+        const without = options.without;
+        const self = gpa.create(Run) catch @panic("OOM");
+        run_state = self;
+        const quiet = without.faults or r.uintLessThan(u8, 4) == 0;
+        w.faults = !quiet;
+        w.trouble = .{
+            .slow_segments = r.boolean(),
+            .short_transfers = r.boolean(),
+            .lossy_datagrams = r.boolean(),
+            .slow_disk = r.boolean(),
+        };
+        w.onFail = report;
+
+        const encryption: varuna.crypto.mse.EncryptionMode = switch (r.uintLessThan(u8, 3)) {
+            0 => .preferred,
+            1 => .enabled,
+            else => .disabled,
+        };
+        self.* = .{
+            .world = w,
+            .options = options,
+            .daemons = alloc(*Daemon, r.intRangeAtMost(usize, 1, 3)),
+            .clients = undefined,
+            .trackers = alloc(*tracker_mod.Tracker, r.intRangeAtMost(usize, 1, 2)),
+            .seeds = alloc(*seed_mod.Seed, r.intRangeAtMost(usize, 1, 3)),
+            .torrents = alloc(*Torrent, r.intRangeAtMost(usize, 1, 5)),
+            .entries = undefined,
+            .quiet = quiet,
+            .restart_at = undefined,
+            .stop_by = undefined,
+        };
+        // Hosts must exist before the daemons, whose addresses count from 1.
+        self.clients = alloc(*Client, self.daemons.len);
+        self.entries = alloc([]Entry, self.daemons.len);
+        self.restart_at = alloc(?u64, self.daemons.len);
+        self.stop_by = alloc(?u64, self.daemons.len);
+        @memset(self.restart_at, null);
+        @memset(self.stop_by, null);
+        for (self.daemons, 0..) |*d, i| {
+            d.* = Daemon.create(w, i, .{
+                .encryption = encryption,
+                .pex = r.boolean(),
+                .listen_for_peers = r.uintLessThan(u8, 4) != 0,
+                .utp = false,
+                .queueing = r.uintLessThan(u8, 4) == 0,
+            }, options.db_dir);
+            self.clients[i] = Client.create(w, d.*);
+            self.entries[i] = alloc(Entry, self.torrents.len);
+            @memset(self.entries[i], .{});
+        }
+        for (self.trackers, 0..) |*t, i| {
+            t.* = tracker_mod.Tracker.create(w, i, .{
+                .ignore = if (quiet) 0 else r.uintLessThan(u8, 40),
+                .refuse = if (quiet) 0 else r.uintLessThan(u8, 40),
+                .interval = ([_]u32{ 30, 60, 90 })[r.uintLessThan(usize, 3)],
+                .idle_timeout = if (without.idle_close) 1 << 60 else ([_]u64{ 5, 20, 60, 120 })[r.uintLessThan(usize, 4)] * sec,
+            });
+            t.*.onAnnounce = onAnnounce;
+        }
+        for (self.seeds, 0..) |*s, i| {
+            s.* = seed_mod.Seed.create(w, i, if (quiet) 0 else r.uintLessThan(u8, 8), w.between(5 * ms, 400 * ms));
+            s.*.observe = onObserved;
+        }
+        for (self.torrents, 0..) |*t, i| {
+            var urls: std.ArrayList([]const u8) = .empty;
+            const first = r.uintLessThan(usize, self.trackers.len);
+            const n = r.intRangeAtMost(usize, 1, self.trackers.len);
+            for (0..n) |k| {
+                const host = self.trackers[(first + k) % self.trackers.len].host;
+                const udp = !without.udp and r.uintLessThan(u8, 3) == 0;
+                urls.append(gpa, std.fmt.allocPrint(gpa, "{s}://{d}.{d}.{d}.{d}:{d}/announce", .{
+                    if (udp) "udp" else "http", host.ip[0], host.ip[1], host.ip[2], host.ip[3],
+                    if (udp) tracker_mod.udp_port else tracker_mod.http_port,
+                }) catch @panic("OOM")) catch @panic("OOM");
+            }
+            const names: content.Names = switch (r.uintLessThan(u8, 4)) {
+                0, 1 => .plain,
+                2 => .text,
+                else => if (without.odd_names) .text else .bytes,
+            };
+            t.* = content.generate(w, i, urls.items, names);
+            for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
+                s.torrents.append(gpa, t.*) catch @panic("OOM");
+                for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
+            };
+            for (self.entries) |list| {
+                list[i].have_since = alloc(u64, t.*.pieceCount());
+                list[i].kept = alloc(bool, t.*.pieceCount());
+                @memset(list[i].have_since, 0);
+                @memset(list[i].kept, false);
+            }
+        }
+        for (self.daemons) |d| d.start();
+        _ = self.spin(10 * ms, null);
+        w.after(sec, self, poll);
+
+        self.operate();
+        self.settle();
+        self.clean();
+        self.stop();
+    }
+
+    // ── Time ────────────────────────────────────────────────
+
+    /// Run everything until `done` holds or `duration` has passed. Returns
+    /// whether it holds.
+    fn spin(self: *Run, duration: u64, done: ?*const fn (*Run) bool) bool {
+        const w = self.world;
+        const until = w.now + duration;
+        while (true) {
+            if (done) |f| if (f(self)) return true;
+            if (w.now >= until) return done == null;
+            const ran = w.step(until);
+            if (ran != null and ran.?.state == .finished) for (self.daemons) |d| {
+                if (d.host == ran.?.host and !d.running) self.stopped(d);
+            };
+            for (self.daemons, 0..) |d, i| {
+                if (self.stop_by[i]) |t| if (w.now > t and d.running)
+                    w.fail("exit-late", "{s} was asked to stop and still runs", .{d.host.name});
+                if (self.restart_at[i]) |t| if (w.now >= t) {
+                    self.restart_at[i] = null;
+                    self.restarted(i);
+                };
+            }
+        }
+    }
+
+    fn stopped(self: *Run, d: *Daemon) void {
+        self.clients[d.index].forget();
+        self.stop_by[d.index] = null;
+    }
+
+    fn restarted(self: *Run, i: usize) void {
+        self.daemons[i].start();
+        _ = self.spin(10 * ms, null);
+        // The daemon does not load its torrents by itself, so its user adds
+        // them again, with the same paths.
+        for (self.entries[i], 0..) |*e, k| if (e.present) {
+            e.present = false;
+            self.add(i, k, e.path, false);
+        };
+    }
+
+    // ── The operator ────────────────────────────────────────
+
+    fn operate(self: *Run) void {
+        const w = self.world;
+        const count = w.between(3, 45);
+        for (0..count) |i| {
+            // Each operation has its own source of randomness, so leaving one
+            // out does not change what the others are.
+            var prng: std.Random.DefaultPrng = .init(w.seed *% 0x9e3779b97f4a7c15 +% i +% 1);
+            const r = prng.random();
+            const gap = switch (r.uintLessThan(u8, 4)) {
+                0 => 0,
+                1 => r.uintLessThan(u64, 300 * ms),
+                2 => r.uintLessThan(u64, 5 * sec),
+                else => r.uintLessThan(u64, 60 * sec),
+            };
+            _ = self.spin(gap, null);
+            if (std.mem.indexOfScalar(u32, self.options.skip, @intCast(i)) != null) continue;
+            self.operation(i, r);
+        }
+        _ = self.spin(w.between(0, 60 * sec), null);
+    }
+
+    fn said(self: *Run, i: usize, comptime fmt: []const u8, args: anytype) void {
+        const t = self.world.now - World.epoch_ns;
+        self.operations.append(gpa, std.fmt.allocPrint(gpa, "  op {d:>2} at {d:>4}.{d:0>3} s: " ++ fmt, .{ i, t / sec, (t % sec) / ms } ++ args) catch @panic("OOM")) catch @panic("OOM");
+        self.world.log("op {d}: " ++ fmt, .{i} ++ args);
+    }
+
+    fn operation(self: *Run, i: usize, r: std.Random) void {
+        const w = self.world;
+        const without = self.options.without;
+        const di = r.uintLessThan(usize, self.daemons.len);
+        const ti = r.uintLessThan(usize, self.torrents.len);
+        const d = self.daemons[di];
+        const t = self.torrents[ti];
+        const e = &self.entries[di][ti];
+        const client = self.clients[di];
+        const weights = [_]struct { OpKind, u8 }{
+            .{ .add, 28 },    .{ .add_magnet, 12 }, .{ .pause, 6 },         .{ .@"resume", 6 },  .{ .delete, 10 },
+            .{ .recheck, 5 }, .{ .reannounce, 5 },  .{ .move, 4 },          .{ .limits, 3 },     .{ .query, 8 },
+            .{ .restart, 3 }, .{ .kill, 2 },        .{ .silence_tracker, 4 }, .{ .silence_seed, 3 }, .{ .wait, 3 },
+        };
+        var total: u32 = 0;
+        for (weights) |x| total += x[1];
+        var roll = r.uintLessThan(u32, total);
+        const kind = for (weights) |x| {
+            if (roll < x[1]) break x[0];
+            roll -= x[1];
+        } else unreachable;
+        switch (kind) {
+            .silence_tracker, .silence_seed => {
+                if (self.quiet) return;
+                const host = if (kind == .silence_tracker) self.trackers[r.uintLessThan(usize, self.trackers.len)].host else self.seeds[r.uintLessThan(usize, self.seeds.len)].host;
+                const time = r.intRangeAtMost(u64, sec, 200 * sec);
+                self.said(i, "{s} answers nothing for {d} s", .{ host.name, time / sec });
+                host.silent = true;
+                self.last_silence = w.now + time;
+                w.after(time, host, speakAgain);
+                return;
+            },
+            .wait => {
+                const time = r.uintLessThan(u64, 300 * sec);
+                self.said(i, "wait {d} s", .{time / sec});
+                _ = self.spin(time, null);
+                return;
+            },
+            else => {},
+        }
+        if (d.program == null or d.stopping) return;
+        const hash: []const u8 = if (e.present and r.uintLessThan(u8, 8) == 0) "all" else &t.hex;
+        const all = hash.len == 3;
+        switch (kind) {
+            .add, .add_magnet => {
+                if (e.present) return;
+                const magnet = kind == .add_magnet and !without.magnets;
+                self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
+                self.add(di, ti, daemon_mod.save_root, magnet);
+            },
+            .pause => {
+                if (!e.present or without.pause) return;
+                self.said(i, "{s} pauses {s}", .{ d.host.name, if (all) "all" else t.name });
+                self.change(di, ti, all, .pause);
+                client.call(.{ .method = "POST", .path = "/api/v2/torrents/pause", .body = std.fmt.allocPrint(gpa, "hashes={s}", .{hash}) catch @panic("OOM") });
+                w.count(.pauses);
+            },
+            .@"resume" => {
+                if (!e.present) return;
+                self.said(i, "{s} resumes {s}", .{ d.host.name, if (all) "all" else t.name });
+                self.change(di, ti, all, .@"resume");
+                client.post("/api/v2/torrents/resume", "hashes={s}", .{hash});
+                w.count(.resumes);
+            },
+            .delete => {
+                if (!e.present) return;
+                const files = r.boolean();
+                self.said(i, "{s} deletes {s}{s}", .{ d.host.name, if (all) "all" else t.name, if (files) " with files" else "" });
+                self.change(di, ti, all, .delete);
+                client.post("/api/v2/torrents/delete", "hashes={s}&deleteFiles={}", .{ hash, files });
+                w.count(.deletes);
+            },
+            .recheck => {
+                if (!e.present or without.recheck) return;
+                self.said(i, "{s} rechecks {s}", .{ d.host.name, if (all) "all" else t.name });
+                self.change(di, ti, all, .recheck);
+                client.post("/api/v2/torrents/recheck", "hashes={s}", .{hash});
+                w.count(.rechecks);
+            },
+            .reannounce => {
+                if (!e.present) return;
+                self.said(i, "{s} reannounces {s}", .{ d.host.name, if (all) "all" else t.name });
+                self.change(di, ti, all, .reannounce);
+                client.post("/api/v2/torrents/forceReannounce", "hashes={s}", .{hash});
+            },
+            .move => {
+                if (!e.present or without.move) return;
+                const path = std.fmt.allocPrint(gpa, "{s}/moved{d}", .{ daemon_mod.save_root, r.uintLessThan(u8, 3) }) catch @panic("OOM");
+                self.said(i, "{s} moves {s} to {s}", .{ d.host.name, t.name, path });
+                self.change(di, ti, false, .move);
+                const req = gpa.create(Request) catch @panic("OOM");
+                req.* = .{ .run = self, .entry = e, .path = path };
+                client.call(.{ .method = "POST", .path = "/api/v2/torrents/setLocation", .ctx = req, .done = moveAnswered, .body = std.fmt.allocPrint(gpa, "hashes={s}&location={s}", .{ &t.hex, path }) catch @panic("OOM") });
+                w.count(.moves);
+            },
+            .limits => {
+                if (!e.present) return;
+                const values = [_][]const u8{ "0", "1", "-1", "65536", "1000000", "9223372036854775807", "18446744073709551615", "99999999999999999999", "" };
+                const value = values[r.uintLessThan(usize, values.len)];
+                const which = r.uintLessThan(u8, 3);
+                self.said(i, "{s} sets limit {d} of {s} to {s} and back", .{ d.host.name, which, t.name, value });
+                for ([_][]const u8{ value, "0" }) |v| switch (which) {
+                    0 => client.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit={s}", .{ &t.hex, v }),
+                    1 => client.post("/api/v2/transfer/setUploadLimit", "limit={s}", .{v}),
+                    else => client.post("/api/v2/torrents/setShareLimits", "hashes={s}&ratioLimit=-1&seedingTimeLimit={s}&inactiveSeedingTimeLimit=-1", .{ &t.hex, if (std.mem.eql(u8, v, "0")) "-1" else v }),
+                };
+            },
+            .query => {
+                const what = [_][]const u8{ "sync/maindata", "transfer/info", "app/preferences", "torrents/categories", "torrents/info?sort=name" };
+                const each = [_][]const u8{ "properties", "trackers", "files", "webSeeds", "pieceStates", "pieceHashes", "connDiagnostics", "export", "pieceAvailability" };
+                const path = if (e.present and r.boolean())
+                    std.fmt.allocPrint(gpa, "/api/v2/torrents/{s}?hash={s}", .{ each[r.uintLessThan(usize, each.len)], &t.hex }) catch @panic("OOM")
+                else
+                    std.fmt.allocPrint(gpa, "/api/v2/{s}", .{what[r.uintLessThan(usize, what.len)]}) catch @panic("OOM");
+                self.said(i, "{s} GET {s}", .{ d.host.name, path });
+                client.call(.{ .method = "GET", .path = path });
+            },
+            .restart => {
+                if (without.restarts) return;
+                self.said(i, "{s} is stopped and starts again", .{d.host.name});
+                self.keepPieces(di, 0);
+                d.askToStop();
+                self.stop_by[di] = w.now + 45 * sec;
+                self.restart_at[di] = w.now + 46 * sec;
+                w.count(.restarts);
+            },
+            .kill => {
+                if (without.restarts) return;
+                const power = r.boolean();
+                self.said(i, "{s} is killed{s}, and starts again", .{ d.host.name, if (power) " by a power cut" else "" });
+                self.keepPieces(di, 60 * sec);
+                d.kill(power);
+                self.stopped(d);
+                self.restart_at[di] = w.now + r.intRangeAtMost(u64, 0, 20 * sec);
+                w.count(.kills);
+            },
+            .silence_tracker, .silence_seed, .wait => unreachable,
+        }
+    }
+
+    fn speakAgain(host: *World.Host) void {
+        host.silent = false;
+    }
+
+    const Change = enum { pause, @"resume", delete, recheck, reannounce, move };
+
+    fn change(self: *Run, di: usize, ti: usize, all: bool, what: Change) void {
+        for (self.entries[di], 0..) |*e, k| {
+            if (!e.present or !(all or k == ti)) continue;
+            e.changed = self.world.now;
+            e.announces.clearRetainingCapacity();
+            switch (what) {
+                .pause => e.paused = true,
+                .@"resume" => e.paused = false,
+                .delete => {
+                    e.present = false;
+                    e.paused = false;
+                    e.complete = false;
+                    e.progress = 0;
+                },
+                else => {},
+            }
+            // These may read or lose files, so nothing is certain about pieces.
+            if (what != .reannounce and what != .pause and what != .@"resume") {
+                @memset(e.have_since, 0);
+                @memset(e.kept, false);
+            }
+        }
+    }
+
+    const Request = struct { run: *Run, entry: *Entry, path: []const u8 };
+
+    fn moveAnswered(_: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
+        const req: *Request = @ptrCast(@alignCast(call.ctx.?));
+        if (status < 300) {
+            req.entry.path = req.path;
+            req.entry.moving = true;
+        }
+    }
+
+    fn add(self: *Run, di: usize, ti: usize, path: []const u8, magnet: bool) void {
+        const t = self.torrents[ti];
+        const e = &self.entries[di][ti];
+        e.present = true;
+        e.paused = false;
+        e.path = path;
+        e.changed = self.world.now;
+        e.complete = false;
+        e.waited = false;
+        e.progress = 0;
+        e.announces.clearRetainingCapacity();
+        if (magnet) {
+            self.world.count(.magnets_added);
+            var body: std.ArrayList(u8) = .empty;
+            body.print(gpa, "savepath={s}&urls=", .{path}) catch @panic("OOM");
+            content.percent(&body, t.magnet);
+            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = e, .done = addAnswered });
+            return;
+        }
+        self.world.count(.torrents_added);
+        const line = "--simulatedboundary";
+        var body: std.ArrayList(u8) = .empty;
+        body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"savepath\"\r\n\r\n{s}\r\n", .{path}) catch @panic("OOM");
+        body.appendSlice(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n") catch @panic("OOM");
+        body.appendSlice(gpa, t.bytes) catch @panic("OOM");
+        body.appendSlice(gpa, "\r\n" ++ line ++ "--\r\n") catch @panic("OOM");
+        self.clients[di].call(.{
+            .method = "POST",
+            .path = "/api/v2/torrents/add",
+            .content_type = "multipart/form-data; boundary=simulatedboundary",
+            .body = body.items,
+            .ctx = e,
+            .done = addAnswered,
+        });
+    }
+
+    fn addAnswered(client: *Client, _: client_mod.Call, status: u16, body: []const u8) void {
+        if (status >= 300) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
+    }
+
+    fn keepPieces(self: *Run, di: usize, age: u64) void {
+        for (self.entries[di]) |*e| {
+            for (e.kept, e.have_since) |*kept, since| kept.* = since != 0 and since + age <= self.world.now;
+            @memset(e.have_since, 0);
+        }
+    }
+
+    // ── What others see of a daemon ─────────────────────────
+
+    fn entryOf(self: *Run, ip: [4]u8, hash: *const [20]u8) ?struct { *Entry, *Daemon, *Torrent } {
+        for (self.daemons, 0..) |d, i| if (std.mem.eql(u8, &d.host.ip, &ip)) {
+            for (self.torrents, 0..) |t, k| if (std.mem.eql(u8, &t.hash, hash)) return .{ &self.entries[i][k], d, t };
+        };
+        return null;
+    }
+
+    fn mustBeQuiet(self: *Run, e: *Entry) bool {
+        const w = self.world;
+        return (e.paused or !e.present) and w.now > e.changed + 60 * sec and w.now > self.last_silence + 60 * sec;
+    }
+
+    fn onObserved(ip: [4]u8, torrent: *Torrent, what: seed_mod.Observed) void {
+        const self = run_state;
+        const e, const d, const t = self.entryOf(ip, &torrent.hash) orelse return;
+        if (self.mustBeQuiet(e)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
+        switch (what) {
+            .request => |piece| if (e.present and e.kept[piece])
+                self.world.fail("downloaded-again", "{s} asks for piece {d} of torrent {d}, which it had before it restarted", .{ d.host.name, piece, t.index }),
+            else => {},
+        }
+    }
+
+    fn onAnnounce(a: tracker_mod.Announce) void {
+        const self = run_state;
+        const w = self.world;
+        const e, const d, const t = self.entryOf(a.from, &a.hash) orelse return;
+        if (a.event == .stopped) return;
+        if (self.mustBeQuiet(e)) w.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} announces torrent {d}", .{ d.host.name, t.index });
+        // A tracker bans clients that ask much more often than it allows.
+        e.announces.append(gpa, w.now) catch @panic("OOM");
+        const limit = 20;
+        const list = e.announces.items;
+        if (list.len > limit and w.now - list[list.len - 1 - limit] < 60 * sec)
+            w.fail("announce-flood", "{s} announced torrent {d} {d} times in one minute", .{ d.host.name, t.index, limit });
+    }
+
+    fn poll(self: *Run) void {
+        if (!self.polling) return;
+        const w = self.world;
+        for (self.clients, self.daemons) |c, d| {
+            if (d.program == null or d.stopping) continue;
+            c.call(.{ .method = "GET", .path = "/api/v2/torrents/info", .ctx = self, .done = listed });
+        }
+        w.after(5 * sec, self, poll);
+    }
+
+    fn listed(client: *Client, _: client_mod.Call, _: u16, body: []const u8) void {
+        const self = run_state;
+        const w = self.world;
+        const di = client.daemon.index;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch unreachable;
+        defer parsed.deinit();
+        if (parsed.value != .array) w.fail("api-bad-json", "torrents/info is not a list: {s}", .{body});
+        for (self.entries[di], self.torrents) |*e, t| {
+            const row = for (parsed.value.array.items) |v| {
+                if (std.mem.eql(u8, v.object.get("hash").?.string, &t.hex)) break v.object;
+            } else {
+                // An answer can be older than the change.
+                if (e.present and w.now > e.changed + 20 * sec) w.fail("torrent-lost", "{s} does not list torrent {d}", .{ client.daemon.host.name, t.index });
+                continue;
+            };
+            if (!e.present) {
+                if (w.now > e.changed + 20 * sec) w.fail("torrent-not-deleted", "{s} still lists torrent {d}", .{ client.daemon.host.name, t.index });
+                continue;
+            }
+            const state = row.get("state").?.string;
+            @memset(&e.state, ' ');
+            @memcpy(e.state[0..@min(16, state.len)], state[0..@min(16, state.len)]);
+            e.progress = switch (row.get("progress").?) {
+                .float => |f| f,
+                .integer => |n| @floatFromInt(n),
+                else => w.fail("api-bad-json", "progress is not a number", .{}),
+            };
+            if (e.progress < 0 or e.progress > 1) w.fail("api-bad-value", "progress is {d}", .{e.progress});
+            if (std.mem.eql(u8, state, "error")) w.fail("torrent-error", "{s} reports an error for torrent {d}, but nothing is wrong with it", .{ client.daemon.host.name, t.index });
+            if (w.now < e.changed + 20 * sec) continue;
+            const done = e.progress == 1 and std.mem.eql(u8, state, "uploading");
+            if (done and !e.complete) w.count(.completions);
+            e.complete = done;
+            if (e.progress > 0) client.call(.{
+                .method = "GET",
+                .path = std.fmt.allocPrint(gpa, "/api/v2/torrents/pieceStates?hash={s}", .{&t.hex}) catch @panic("OOM"),
+                .ctx = e,
+                .done = pieces,
+            });
+        }
+    }
+
+    fn pieces(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
+        const e: *Entry = @ptrCast(@alignCast(call.ctx.?));
+        if (status != 200 or !e.present) return;
+        const parsed = std.json.parseFromSlice([]const u8, gpa, "\"\"", .{}) catch unreachable;
+        parsed.deinit();
+        const list = std.json.parseFromSlice([]const std.json.Value, gpa, body, .{}) catch
+            client.world.fail("api-bad-json", "pieceStates: {s}", .{body});
+        defer list.deinit();
+        for (list.value, 0..) |v, i| {
+            if (i < e.have_since.len and v == .integer and v.integer == 2 and e.have_since[i] == 0) e.have_since[i] = client.world.now;
+        }
+    }
+
+    // ── The end of a run ────────────────────────────────────
+
+    fn allComplete(self: *Run) bool {
+        for (self.entries) |list| for (list) |*e| if (e.present and !e.complete) return false;
+        return true;
+    }
+
+    fn allRun(self: *Run) bool {
+        for (self.daemons, self.restart_at) |d, at| if (d.program == null or at != null) return false;
+        return true;
+    }
+
+    fn callsDone(self: *Run) bool {
+        for (self.clients) |c| if (c.busy or c.queue.items.len > 0) return false;
+        return true;
+    }
+
+    /// The trouble is over. Every torrent has a full source and a tracker that
+    /// answers, so every download has to finish.
+    fn settle(self: *Run) void {
+        const w = self.world;
+        w.faults = false;
+        for (w.hosts.items) |h| h.silent = false;
+        _ = self.spin(60 * sec, allRun);
+        w.log("no more faults", .{});
+        for (self.clients, 0..) |c, i| {
+            for (self.entries[i], 0..) |*e, k| {
+                if (!e.present and w.rng().boolean()) self.add(i, k, daemon_mod.save_root, false);
+                e.waited = e.present;
+            }
+            const any = for (self.entries[i]) |*e| {
+                if (e.present) break true;
+            } else false;
+            if (any) {
+                self.change(i, 0, true, .@"resume");
+                c.post("/api/v2/torrents/resume", "hashes=all", .{});
+            }
+        }
+        const limit: u64 = if (self.quiet) 300 else 900;
+        if (!self.spin(limit * sec, allComplete)) {
+            for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
+                var connected: usize = 0;
+                for (self.seeds) |s| connected += @intFromBool(s.connectedTo(d.host.ip, t));
+                w.fail("not-completed", "{s}: torrent {d} is at {d:.4}, state {s}, {d} s after all trouble ended; connected to {d} seeds", .{
+                    d.host.name, t.index, e.progress, std.mem.trim(u8, &e.state, " "), limit, connected,
+                });
+            };
+        }
+        _ = self.spin(60 * sec, null);
+        for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| {
+            if (!e.present) continue;
+            w.count(.downloads_completed);
+            for (t.files) |f| {
+                const path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, f.path }) catch @panic("OOM");
+                const got = d.disk.contents(path) orelse {
+                    if (e.moving) continue; // A failed move is reported by the API.
+                    std.debug.print("length {d}\n", .{f.length});
+                    w.fail("file-missing", "{s}: torrent {d} is complete, but {s} does not exist", .{ d.host.name, t.index, path });
+                };
+                if (!std.mem.eql(u8, got, t.data[f.offset..][0..f.length]))
+                    w.fail("wrong-content", "{s}: torrent {d} is complete, but {s} has other bytes", .{ d.host.name, t.index, path });
+                w.count(.files_verified);
+            }
+        };
+    }
+
+    /// Delete everything. The daemon has to give back all that it took.
+    fn clean(self: *Run) void {
+        const w = self.world;
+        for (self.clients, 0..) |c, i| {
+            const any = for (self.entries[i]) |*e| {
+                if (e.present) break true;
+            } else false;
+            if (!any) continue;
+            self.change(i, 0, true, .delete);
+            c.post("/api/v2/torrents/delete", "hashes=all&deleteFiles=true", .{});
+        }
+        _ = self.spin(150 * sec, null);
+        self.polling = false;
+        _ = self.spin(10 * sec, callsDone);
+        for (self.clients) |c| c.forget();
+        _ = self.spin(5 * sec, null);
+        for (self.daemons) |d| {
+            const p = d.program.?;
+            const name = d.host.name;
+            if (p.sessions.sessions.count() != 0) w.fail("not-given-back", "{s}: a session remains", .{name});
+            if (p.event_loop.peer_count != 0) w.fail("not-given-back", "{s}: {d} peers remain", .{ name, p.event_loop.peer_count });
+            if (p.event_loop.active_torrent_ids.items.len != 0) w.fail("not-given-back", "{s}: the event loop has a torrent", .{name});
+            if (p.sessions.tracker_executor) |x| for (x.http.slots) |*slot| {
+                if (slot.state != .free) w.fail("not-given-back", "{s}: an HTTP request slot is {s}", .{ name, @tagName(slot.state) });
+            };
+            if (p.sessions.udp_tracker_executor) |x| for (x.slots) |*slot| {
+                if (slot.state != .free) w.fail("not-given-back", "{s}: a UDP request slot is {s}", .{ name, @tagName(slot.state) });
+            };
+            // The listeners, and connections to trackers that are kept.
+            const open = d.host.openFdCount();
+            if (open > 8) w.fail("not-given-back", "{s}: {d} descriptors are open", .{ name, open });
+        }
+    }
+
+    fn noneRuns(self: *Run) bool {
+        for (self.daemons) |d| if (d.running) return false;
+        return true;
+    }
+
+    fn stop(self: *Run) void {
+        for (self.daemons) |d| d.askToStop();
+        if (!self.spin(60 * sec, noneRuns)) self.world.fail("exit-late", "a daemon was asked to stop and still runs", .{});
+    }
+};
+
+fn report() void {
+    const self = run_state;
+    std.debug.print("\n{d} daemons, {d} trackers, {d} seeds, {d} torrents{s}\n", .{
+        self.daemons.len, self.trackers.len, self.seeds.len, self.torrents.len, if (self.quiet) ", no faults" else "",
+    });
+    std.debug.print("the operator did:\n", .{});
+    for (self.operations.items) |line| std.debug.print("{s}\n", .{line});
+}

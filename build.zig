@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const sqlite_mode = b.option(
-        enum { system, bundled },
+        SqliteMode,
         "sqlite",
         "SQLite linking strategy: 'system' links libsqlite3 from the host/dev shell, 'bundled' compiles a local vendor/sqlite/sqlite3.c amalgamation if provided",
     ) orelse .system;
@@ -144,31 +144,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    switch (sqlite_mode) {
-        .system => {
-            varuna_mod.linkSystemLibrary("sqlite3", .{});
-        },
-        .bundled => {
-            const amalgamation = b.path("vendor/sqlite/sqlite3.c");
-            b.dependOnFileMetadata(amalgamation);
-            b.root.access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
-                @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; the repository does not vendor SQLite by default. Install system SQLite or pass --search-prefix for your SQLite package.");
-            };
-            varuna_mod.addCSourceFile(.{
-                .file = b.path("vendor/sqlite/sqlite3.c"),
-                .flags = &.{
-                    "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
-                    "-DSQLITE_DQS=0",
-                    "-DSQLITE_THREADSAFE=1",
-                    "-DSQLITE_DEFAULT_MEMSTATUS=0",
-                    "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
-                    "-DSQLITE_OMIT_DEPRECATED",
-                    "-DSQLITE_OMIT_AUTOINIT",
-                },
-            });
-            varuna_mod.addIncludePath(b.path("vendor/sqlite"));
-        },
-    }
+    addSqlite(b, varuna_mod, sqlite_mode);
 
     // ── c-ares linking (when dns=c-ares) ────────────────────
     if (dns_backend == .c_ares) {
@@ -1536,6 +1512,44 @@ pub fn build(b: *std.Build) void {
     const test_rpc_server_stress_step = b.step("test-rpc-server-stress", "Stress-test ApiServer lifecycle under random close-mid-flight strategies");
     test_rpc_server_stress_step.dependOn(&run_rpc_server_stress_tests.step);
 
+    // ── Whole-daemon simulation ───────────────────────────
+    // Several daemons in one process on virtual time. It has its own varuna
+    // module, because it needs the DNS resolver that has no threads.
+    if (target.result.os.tag == .linux) {
+        const sim_options = b.addOptions();
+        sim_options.addOption(DnsBackend, "dns_backend", .custom);
+        sim_options.addOption(TlsBackend, "tls_backend", .none);
+        sim_options.addOption(CryptoBackend, "crypto_backend", .varuna);
+        sim_options.addOption(IoBackend, "io_backend", .io_uring);
+        const sim_varuna_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .link_libc = true,
+            .imports = &(compat_import ++ [_]std.Build.Module.Import{
+                .{ .name = "toml", .module = toml_mod },
+                .{ .name = "build_options", .module = sim_options.createModule() },
+            }),
+        });
+        addSqlite(b, sim_varuna_mod, sqlite_mode);
+        const sim_daemon_exe = b.addExecutable(.{
+            .name = "varuna-sim-daemon",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/sim/daemon/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &(compat_import ++ [_]std.Build.Module.Import{
+                    .{ .name = "varuna", .module = sim_varuna_mod },
+                }),
+            }),
+        });
+        const sim_daemon_step = b.step("sim-daemon", "Simulate whole daemons with faults, for example: -- --seeds 1..1000 --minutes 10");
+        const sim_daemon_cmd = b.addRunArtifact(sim_daemon_exe);
+        sim_daemon_cmd.addPassthruArgs();
+        sim_daemon_step.dependOn(&sim_daemon_cmd.step);
+        b.step("sim-daemon-build", "Build the whole-daemon simulator").dependOn(&b.addInstallArtifact(sim_daemon_exe, .{}).step);
+    }
+
     // ── Soak test (long-running resource leak detection) ──
     const soak_exe = b.addExecutable(.{
         .name = "varuna-soak-test",
@@ -1854,6 +1868,36 @@ fn isVersionSeparator(byte: u8) bool {
 }
 
 /// DNS resolver backend selection.
+const SqliteMode = enum { system, bundled };
+
+fn addSqlite(b: *std.Build, module: *std.Build.Module, mode: SqliteMode) void {
+    switch (mode) {
+        .system => {
+            module.linkSystemLibrary("sqlite3", .{});
+        },
+        .bundled => {
+            const amalgamation = b.path("vendor/sqlite/sqlite3.c");
+            b.dependOnFileMetadata(amalgamation);
+            b.root.access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
+                @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; the repository does not vendor SQLite by default. Install system SQLite or pass --search-prefix for your SQLite package.");
+            };
+            module.addCSourceFile(.{
+                .file = b.path("vendor/sqlite/sqlite3.c"),
+                .flags = &.{
+                    "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+                    "-DSQLITE_DQS=0",
+                    "-DSQLITE_THREADSAFE=1",
+                    "-DSQLITE_DEFAULT_MEMSTATUS=0",
+                    "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
+                    "-DSQLITE_OMIT_DEPRECATED",
+                    "-DSQLITE_OMIT_AUTOINIT",
+                },
+            });
+            module.addIncludePath(b.path("vendor/sqlite"));
+        },
+    }
+}
+
 const DnsBackend = enum {
     /// Default: uses getaddrinfo on background threads with 5-second timeout.
     threadpool,
