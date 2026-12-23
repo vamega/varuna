@@ -12,6 +12,7 @@ pub const Torrent = struct {
     /// The `info` dictionary inside it.
     info: []u8,
     hash: [20]u8,
+    private: bool,
     hex: [40]u8,
     name: []u8,
     magnet: []u8,
@@ -129,6 +130,8 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
         std.crypto.hash.Sha1.hash(data[i * piece_length .. @min((i + 1) * piece_length, data.len)], &digest, .{});
         info.appendSlice(gpa, &digest) catch @panic("OOM");
     }
+    const private = r.uintLessThan(u8, 3) == 0;
+    if (private) info.appendSlice(gpa, "7:privatei1e") catch @panic("OOM");
     info.append(gpa, 'e') catch @panic("OOM");
 
     var hash: [20]u8 = undefined;
@@ -169,6 +172,7 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
         .bytes = out.items,
         .info = info.items,
         .hash = hash,
+        .private = private,
         .hex = hex,
         .name = name,
         .magnet = magnet.items,

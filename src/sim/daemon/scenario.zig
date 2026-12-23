@@ -12,6 +12,7 @@ const World = @import("world.zig");
 const content = @import("content.zig");
 const tracker_mod = @import("tracker.zig");
 const seed_mod = @import("seed.zig");
+const Dht = @import("dht.zig").Dht;
 const Daemon = @import("daemon.zig").Daemon;
 const daemon_mod = @import("daemon.zig");
 const client_mod = @import("api_client.zig");
@@ -92,6 +93,9 @@ const Entry = struct {
     /// Since when no write worked.
     writes_fail_since: u64 = 0,
     stopped_by_disk: bool = false,
+    magnet: bool = false,
+    /// When the daemon must have known the metadata.
+    known_since: u64 = 0,
 };
 
 const OpKind = enum {
@@ -127,6 +131,15 @@ pub const Run = struct {
     clients: []*Client,
     trackers: []*tracker_mod.Tracker,
     seeds: []*seed_mod.Seed,
+    /// Hostile peers. There is always an honest seed too.
+    liars: []*seed_mod.Seed,
+    /// A full seed that no tracker knows. Only PEX and the DHT tell about it.
+    stranger: ?*seed_mod.Seed,
+    dht: ?*Dht,
+    /// For each daemon and liar: since when it is banned, and how many wrong
+    /// blocks it sent since then that the daemon had asked for.
+    banned_since: [][]u64,
+    wrong_blocks: [][]u32,
     torrents: []*Torrent,
     entries: [][]Entry,
     /// No faults at all in this run, so everything has to be quick.
@@ -178,6 +191,11 @@ pub const Run = struct {
             .clients = undefined,
             .trackers = alloc(*tracker_mod.Tracker, r.intRangeAtMost(usize, 1, 2)),
             .seeds = alloc(*seed_mod.Seed, r.intRangeAtMost(usize, 1, 3)),
+            .liars = alloc(*seed_mod.Seed, if (r.boolean()) r.intRangeAtMost(usize, 1, 3) else 0),
+            .stranger = null,
+            .dht = null,
+            .banned_since = undefined,
+            .wrong_blocks = undefined,
             .torrents = alloc(*Torrent, r.intRangeAtMost(usize, 1, 5)),
             .entries = undefined,
             .quiet = quiet,
@@ -199,6 +217,21 @@ pub const Run = struct {
         @memset(self.disk_error_at, 0);
         @memset(self.restart_at, null);
         @memset(self.stop_by, null);
+        var rumour: seed_mod.Rumour = .{ 10, 0, 5, 1, 0, 0 };
+        std.mem.writeInt(u16, rumour[4..], seed_mod.port, .big);
+        if (r.boolean()) {
+            self.stranger = seed_mod.Seed.create(w, "stranger", rumour[0..4].*, 0, w.between(5 * ms, 400 * ms));
+            self.stranger.?.observe = onObserved;
+            if (r.boolean()) self.dht = Dht.create(w, rumour, onSearch);
+        }
+        self.banned_since = alloc([]u64, self.daemons.len);
+        self.wrong_blocks = alloc([]u32, self.daemons.len);
+        for (self.banned_since, self.wrong_blocks) |*a, *b| {
+            a.* = alloc(u64, self.liars.len);
+            b.* = alloc(u32, self.liars.len);
+            @memset(a.*, 0);
+            @memset(b.*, 0);
+        }
         for (self.daemons, 0..) |*d, i| {
             d.* = Daemon.create(w, i, .{
                 .encryption = encryption,
@@ -206,6 +239,7 @@ pub const Run = struct {
                 .listen_for_peers = r.uintLessThan(u8, 4) != 0,
                 .utp = false,
                 .queueing = r.uintLessThan(u8, 4) == 0,
+                .dht = if (self.dht) |dht| gpa.dupe(net.Address, &.{dht.first()}) catch @panic("OOM") else &.{},
             }, options.db_dir);
             d.*.disk.onOutcome = onDisk;
             for (foreign_files) |path| d.*.disk.putFile(path, path);
@@ -223,8 +257,20 @@ pub const Run = struct {
             t.*.onAnnounce = onAnnounce;
         }
         for (self.seeds, 0..) |*s, i| {
-            s.* = seed_mod.Seed.create(w, i, if (quiet) 0 else r.uintLessThan(u8, 8), w.between(5 * ms, 400 * ms));
+            const name = std.fmt.allocPrint(gpa, "seed{d}", .{i}) catch @panic("OOM");
+            s.* = seed_mod.Seed.create(w, name, .{ 10, 0, 2, @intCast(i + 1) }, if (quiet) 0 else r.uintLessThan(u8, 8), w.between(5 * ms, 400 * ms));
             s.*.observe = onObserved;
+            if (self.stranger != null) s.*.rumour = rumour;
+        }
+        for (self.liars, 0..) |*s, i| {
+            const name = std.fmt.allocPrint(gpa, "liar{d}", .{i}) catch @panic("OOM");
+            s.* = seed_mod.Seed.create(w, name, .{ 10, 0, 4, @intCast(i + 1) }, if (r.boolean()) 0 else 5, w.between(ms, 400 * ms));
+            s.*.observe = onObserved;
+            s.*.lie = r.enumValue(seed_mod.Lie);
+            if (s.*.lie == .none) s.*.lie = .wrong_data;
+            if (s.*.lie == .wrong_data) s.*.wrong = ([_]u8{ 10, 50, 100 })[r.uintLessThan(usize, 3)];
+            w.count(.liars);
+            if (r.boolean()) w.after(w.between(sec, 60 * sec), s.*, dialIn);
         }
         for (self.torrents, 0..) |*t, i| {
             var urls: std.ArrayList([]const u8) = .empty;
@@ -248,6 +294,11 @@ pub const Run = struct {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
                 for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
             };
+            for (self.liars) |s| {
+                s.torrents.append(gpa, t.*) catch @panic("OOM");
+                for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
+            }
+            if (self.stranger) |s| s.torrents.append(gpa, t.*) catch @panic("OOM");
             for (self.entries) |list| {
                 list[i].have_since = alloc(u64, t.*.pieceCount());
                 list[i].kept = alloc(bool, t.*.pieceCount());
@@ -311,6 +362,9 @@ pub const Run = struct {
         self.daemons[i].start();
         _ = self.spin(10 * ms, null);
         self.forgetFlips(i);
+        // A ban for wrong data holds until the daemon stops.
+        @memset(self.banned_since[i], 0);
+        @memset(self.wrong_blocks[i], 0);
         const now = self.world.now;
         for (self.entries[i]) |*e| {
             if (e.present and !e.unsure) self.world.count(.torrents_restored);
@@ -548,7 +602,7 @@ pub const Run = struct {
                         limits_seeding = true;
                     };
                 }
-                hostile.undo(client, d.settings.queueing);
+                self.undo(client);
                 // Such a limit may have stopped a torrent before it was undone.
                 if (limits_seeding) for (self.entries[di], self.torrents, 0..) |*x, other, k| if (x.present and !x.paused) {
                     self.change(di, k, false, .@"resume");
@@ -812,6 +866,8 @@ pub const Run = struct {
         e.tag = if (with_settings) e.number else null;
         e.seen = false;
         e.progress = 0;
+        e.magnet = magnet;
+        e.known_since = 0;
         e.announces.clearRetainingCapacity();
         const again = gpa.create(Again) catch @panic("OOM");
         again.* = .{ .run = self, .di = di, .ti = ti, .path = path, .magnet = magnet, .number = e.number };
@@ -905,9 +961,67 @@ pub const Run = struct {
         return (e.paused or !e.present) and w.now > e.changed + grace and w.now > self.last_silence + 60 * sec;
     }
 
-    fn onObserved(ip: [4]u8, opened: u64, torrent: *Torrent, what: seed_mod.Observed) void {
+    /// A hostile peer connects to some daemon.
+    fn dialIn(liar: *seed_mod.Seed) void {
+        const self = run_state;
+        const w = self.world;
+        const d = self.daemons[w.rng().uintLessThan(usize, self.daemons.len)];
+        const t = self.torrents[w.rng().uintLessThan(usize, self.torrents.len)];
+        if (d.running and !liar.connectedTo(d.host.ip, t)) {
+            w.count(.dialed_in);
+            liar.dial(d.host.ip, daemon_mod.peer_port, t);
+        }
+        w.after(w.between(sec, 120 * sec), liar, dialIn);
+    }
+
+    /// Set back what a strange request may have changed. That lifts all bans.
+    fn undo(self: *Run, client: *Client) void {
+        hostile.undo(client, client.daemon.settings.queueing);
+        @memset(self.banned_since[client.daemon.index], 0);
+        @memset(self.wrong_blocks[client.daemon.index], 0);
+    }
+
+    fn liarOf(self: *Run, seed: *seed_mod.Seed) ?usize {
+        return std.mem.indexOfScalar(*seed_mod.Seed, self.liars, seed);
+    }
+
+    /// Whether the daemon knows that this torrent is private, for some time.
+    fn knowsPrivate(self: *Run, e: *const Entry, t: *const Torrent) bool {
+        const since = if (e.magnet) e.known_since else e.changed;
+        return t.private and e.present and since != 0 and self.world.now > since + 30 * sec;
+    }
+
+    fn onSearch(ip: [4]u8, hash: [20]u8) void {
+        const self = run_state;
+        const e, const d, const t = self.entryOf(ip, &hash) orelse return;
+        if (self.knowsPrivate(e, t)) self.world.fail("private-leaked", "{s} asks the DHT for torrent {d}, which is private", .{ d.host.name, t.index });
+    }
+
+    fn onObserved(seed: *seed_mod.Seed, ip: [4]u8, opened: u64, torrent: *Torrent, what: seed_mod.Observed) void {
         const self = run_state;
         const e, const d, const t = self.entryOf(ip, &torrent.hash) orelse return;
+        if (self.liarOf(seed)) |i| {
+            const wrong = &self.wrong_blocks[d.index][i];
+            if (what == .wrong_block and what.wrong_block) wrong.* += 1;
+            if (wrong.* > 40) self.world.fail("liar-not-banned", "{s} took {d} wrong blocks from {s}", .{ d.host.name, wrong.*, seed.host.name });
+            // The user may have lifted the ban since the last look.
+            const bans = if (d.program) |p| p.sessions.ban_list else null;
+            const banned = if (bans) |list| list.isBanned(.initIp4(seed.host.ip, 0)) else false;
+            const since = if (banned) self.banned_since[d.index][i] else 0;
+            if ((what == .handshake or what == .request) and since != 0 and since + 30 * sec < self.world.now and opened > since + 30 * sec)
+                self.world.fail("banned-peer-used", "{s} sends a {s} to {s}, which it banned {d} s ago", .{ d.host.name, @tagName(what), seed.host.name, (self.world.now - since) / sec });
+        }
+        if (what == .wrong_block) return;
+        if (what == .gossip) {
+            if (t.private) self.world.fail("private-leaked", "{s} offers or sends PEX for torrent {d}, which is private", .{ d.host.name, t.index });
+            return;
+        }
+        if (seed == self.stranger and what == .request) {
+            if (t.private) self.world.fail("private-peer-source", "{s} asks a peer that no tracker told for torrent {d}, which is private", .{ d.host.name, t.index });
+            self.world.count(.strangers_asked);
+        }
+        if (seed == self.stranger and what == .handshake and self.knowsPrivate(e, t))
+            self.world.fail("private-peer-source", "{s} connects to a peer that no tracker told for torrent {d}, which is private", .{ d.host.name, t.index });
         if (what == .block) {
             e.received += what.block;
             return;
@@ -942,8 +1056,22 @@ pub const Run = struct {
         for (self.clients, self.daemons) |c, d| {
             const p = d.program orelse continue;
             if (d.stopping) continue;
-            if (p.sessions.ban_list) |bans| for (w.hosts.items) |h| if (bans.isBanned(.initIp4(h.ip, 0)))
-                w.fail("honest-peer-banned", "{s} banned {s}, but no peer ever sends wrong data", .{ d.host.name, h.name });
+            if (p.sessions.ban_list) |bans| {
+                for (w.hosts.items) |h| if (bans.isBanned(.initIp4(h.ip, 0))) {
+                    const liar = for (self.liars) |s| {
+                        if (s.host == h) break true;
+                    } else false;
+                    if (!liar) w.fail("honest-peer-banned", "{s} banned {s}, which never sent anything wrong", .{ d.host.name, h.name });
+                };
+                for (self.liars, self.banned_since[d.index]) |s, *since| {
+                    if (!bans.isBanned(.initIp4(s.host.ip, 0))) {
+                        since.* = 0;
+                    } else if (since.* == 0) {
+                        since.* = w.now;
+                        w.count(.liars_banned);
+                    }
+                }
+            }
             if (d.stopping) continue;
             c.call(.{ .method = "GET", .path = "/api/v2/torrents/info", .ctx = self, .done = listed });
         }
@@ -977,7 +1105,7 @@ pub const Run = struct {
             } else false;
             if (settled and e.unsure) {
                 // A strange value may have stayed.
-                if (self.hostile) hostile.undo(client, client.daemon.settings.queueing);
+                if (self.hostile) self.undo(client);
                 e.shown = null;
                 e.category = gpa.dupe(u8, row.get("category").?.string) catch @panic("OOM");
                 e.unsure = false;
@@ -1002,6 +1130,7 @@ pub const Run = struct {
                 .integer => |n| @floatFromInt(n),
                 else => w.fail("api-bad-json", "progress is not a number", .{}),
             };
+            if (e.progress > 0 and e.known_since == 0) e.known_since = w.now;
             if (e.progress < 0 or e.progress > 1) w.fail("api-bad-value", "progress is {d}", .{e.progress});
             if (std.mem.eql(u8, state, "error") and self.diskMayStop(e)) {
                 if (!e.stopped_by_disk) w.count(.torrents_stopped);
@@ -1154,7 +1283,7 @@ pub const Run = struct {
         for (self.crafted.items) |x| self.clients[x.di].post("/api/v2/torrents/delete", "hashes={s}&deleteFiles=true", .{&x.hex});
         for (self.clients, 0..) |c, i| {
             if (self.hostile) {
-                hostile.undo(c, self.daemons[i].settings.queueing);
+                self.undo(c);
                 for (self.torrents) |t| hostile.undoFiles(c, t);
             }
             for (self.entries[i], 0..) |*e, k| {
@@ -1170,7 +1299,7 @@ pub const Run = struct {
         }
         // After failures a daemon waits longer before each announce, at most 30
         // minutes, and a request times out after 2.
-        const limit: u64 = if (self.quiet) 300 else 2400;
+        const limit: u64 = if (self.quiet and self.liars.len == 0) 300 else 2400;
         if (!self.spin(limit * sec, allComplete)) {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;
@@ -1188,7 +1317,8 @@ pub const Run = struct {
         for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| {
             if (!e.present) continue;
             w.count(.downloads_completed);
-            if (self.quiet and !e.disturbed) {
+            if (t.private) w.count(.private_downloads);
+            if (self.quiet and !e.disturbed and self.liars.len == 0) {
                 w.count(.clean_downloads);
                 // The last blocks may come from several peers at once.
                 const allowed = t.data.len + t.data.len / 10 + 4 * @as(usize, t.piece_length);
@@ -1268,7 +1398,14 @@ fn report() void {
         self.daemons.len, self.trackers.len, self.seeds.len, self.torrents.len, if (self.quiet) ", no faults" else "",
     });
     for (self.daemons) |d| std.debug.print("{s}: encryption {s}, PEX {}, listens {}, queueing {}\n", .{ d.host.name, @tagName(d.settings.encryption), d.settings.pex, d.settings.listen_for_peers, d.settings.queueing });
-    for (self.torrents) |t| std.debug.print("torrent {d} is {x} {s}\n", .{ t.index, t.hash[0..4], t.name });
+    for (self.liars, 0..) |s, i| {
+        std.debug.print("{s}: {s}", .{ s.host.name, @tagName(s.lie) });
+        if (s.lie == .wrong_data) std.debug.print(" in {d}% of the blocks", .{s.wrong});
+        for (self.wrong_blocks) |list| std.debug.print(", {d} wrong", .{list[i]});
+        std.debug.print("\n", .{});
+    }
+    if (self.stranger != null) std.debug.print("a peer that no tracker knows{s}\n", .{if (self.dht != null) ", and a DHT" else ""});
+    for (self.torrents) |t| std.debug.print("torrent {d} is {x} {s}{s}\n", .{ t.index, t.hash[0..4], t.name, if (t.private) ", private" else "" });
     std.debug.print("the operator did:\n", .{});
     for (self.operations.items) |line| std.debug.print("{s}\n", .{line});
 }

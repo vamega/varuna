@@ -1,6 +1,8 @@
 //! A BitTorrent client that has complete torrents and uploads them. It keeps
 //! to the protocol. While the run has faults it is slow, chokes, disconnects
 //! and goes away.
+//!
+//! With a `Lie` it is a hostile peer instead, and it never gets better.
 
 const std = @import("std");
 const varuna = @import("varuna");
@@ -12,8 +14,38 @@ const ms = World.ms;
 
 pub const port = 6881;
 
-/// What a daemon did on a connection to a seed.
-pub const Observed = union(enum) { handshake, request: u32, block: u32, metadata };
+/// What happened on a connection between a daemon and a seed.
+pub const Observed = union(enum) {
+    handshake,
+    request: u32,
+    block: u32,
+    /// A block with other bytes than the torrent has. True: it was asked for.
+    wrong_block: bool,
+    metadata,
+    /// The daemon told about other peers (PEX), or offered to.
+    gossip,
+};
+
+pub const Lie = enum {
+    none,
+    /// Some or all of its blocks have wrong bytes.
+    wrong_data,
+    /// It has everything and lets others ask, but it never answers.
+    promises,
+    /// It says that it has everything, but it never sends some pieces.
+    half,
+    /// Its bitfield has the wrong length or claims pieces beyond the end.
+    bad_bitfield,
+    /// Many messages that make no sense.
+    flood,
+    /// Blocks that nobody asked for.
+    unasked,
+    /// Wrong metadata for magnet links.
+    wrong_metadata,
+};
+
+/// A peer that others tell about: address and port as in a compact list.
+pub const Rumour = [6]u8;
 
 pub const Seed = struct {
     world: *World.World,
@@ -25,18 +57,31 @@ pub const Seed = struct {
     /// Longest delay of an answer.
     delay: u64,
     /// `opened` is when the connection began.
-    observe: ?*const fn (ip: [4]u8, opened: u64, *Torrent, Observed) void = null,
+    observe: ?*const fn (seed: *Seed, ip: [4]u8, opened: u64, *Torrent, Observed) void = null,
+    lie: Lie = .none,
+    /// Percent of its blocks that are wrong.
+    wrong: u8 = 0,
+    /// It tells every daemon about this peer, also for private torrents.
+    rumour: ?Rumour = null,
 
-    pub fn create(w: *World.World, index: usize, moody: u8, delay: u64) *Seed {
+    pub fn create(w: *World.World, name: []const u8, ip: [4]u8, moody: u8, delay: u64) *Seed {
         const self = gpa.create(Seed) catch @panic("OOM");
-        const name = std.fmt.allocPrint(gpa, "seed{d}", .{index}) catch @panic("OOM");
-        self.* = .{ .world = w, .host = w.addHost(name, .{ 10, 0, 2, @intCast(index + 1) }), .moody = moody, .delay = delay };
+        self.* = .{ .world = w, .host = w.addHost(name, ip), .moody = moody, .delay = delay };
         _ = w.listen(self.host, port, .{ .ctx = self, .onOpen = onOpen, .onData = onData, .onClose = onClose });
         return self;
     }
 
+    /// Connect to a daemon, instead of waiting for it.
+    pub fn dial(self: *Seed, ip: [4]u8, to: u16, torrent: *Torrent) void {
+        const c = gpa.create(Connection) catch @panic("OOM");
+        c.* = .{ .seed = self, .tcp = undefined, .opened = self.world.now, .dialed = torrent };
+        c.tcp = self.world.dial(self.host, ip, to, .{ .ctx = self, .onOpen = onOpen, .onData = onData, .onClose = onClose });
+        self.connections.append(gpa, c) catch @panic("OOM");
+    }
+
     fn onOpen(ctx: *anyopaque, tcp: *World.Tcp) void {
         const self: *Seed = @ptrCast(@alignCast(ctx));
+        if (self.find(tcp)) |c| return c.hello(c.dialed.?);
         const c = gpa.create(Connection) catch @panic("OOM");
         c.* = .{ .seed = self, .tcp = tcp, .opened = self.world.now };
         self.connections.append(gpa, c) catch @panic("OOM");
@@ -67,9 +112,13 @@ pub const Seed = struct {
 
     pub fn connectedTo(self: *Seed, ip: [4]u8, torrent: *Torrent) bool {
         for (self.connections.items) |c| {
-            if (c.torrent == torrent and c.tcp.isOpen() and std.mem.eql(u8, &c.tcp.remote_ip, &ip)) return true;
+            if ((c.torrent orelse c.dialed) == torrent and c.tcp.isOpen() and std.mem.eql(u8, &c.tcp.remote_ip, &ip)) return true;
         }
         return false;
+    }
+
+    fn tell(self: *Seed, c: *const Connection, what: Observed) void {
+        if (self.observe) |f| f(self, c.tcp.remote_ip, c.opened, c.torrent.?, what);
     }
 };
 
@@ -77,7 +126,10 @@ const Connection = struct {
     seed: *Seed,
     tcp: *World.Tcp,
     opened: u64,
+    /// What this peer wanted when it opened the connection.
+    dialed: ?*Torrent = null,
     torrent: ?*Torrent = null,
+    offered_gossip: bool = false,
     choking: bool = true,
     interested: bool = false,
     metadata_id: u8 = 0,
@@ -88,11 +140,14 @@ const Connection = struct {
 
     /// A block may be lost by a choke or a recheck, so once is not enough.
     const ask_limit = 10;
+    /// The number that this client gives to PEX messages.
+    const pex_id = 1;
 
     const Later = struct {
         c: *Connection,
-        what: union(enum) { unchoke, block: struct { index: u32, begin: u32, len: u32, round: u32 } },
+        what: union(enum) { unchoke, block: Block, unasked: u32, noise: u32, rumour },
     };
+    const Block = struct { index: u32, begin: u32, len: u32, round: u32 };
 
     fn later(self: *Connection, delay: u64, what: @FieldType(Later, "what")) void {
         const l = gpa.create(Later) catch @panic("OOM");
@@ -112,14 +167,10 @@ const Connection = struct {
             },
             .block => |b| {
                 if (b.round != self.round) return;
-                var head: [8]u8 = undefined;
-                std.mem.writeInt(u32, head[0..4], b.index, .big);
-                std.mem.writeInt(u32, head[4..8], b.begin, .big);
-                const block = std.mem.concat(gpa, u8, &.{ &head, self.torrent.?.piece(b.index)[b.begin..][0..b.len] }) catch @panic("OOM");
-                defer gpa.free(block);
-                self.message(7, block);
-                w.count(.pieces_served);
-                if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, self.torrent.?, .{ .block = b.len });
+                const wrong = w.chance(self.seed.wrong);
+                self.sendBlock(b.index, b.begin, b.len, wrong);
+                if (wrong) w.count(.wrong_blocks) else w.count(.pieces_served);
+                self.seed.tell(self, if (wrong) .{ .wrong_block = true } else .{ .block = b.len });
                 if (w.faults and w.chance(self.seed.moody)) {
                     if (w.rng().boolean()) {
                         w.count(.peer_disconnects);
@@ -133,7 +184,100 @@ const Connection = struct {
                     }
                 }
             },
+            .unasked => |left| {
+                const t = self.torrent.?;
+                const index = w.rng().uintLessThan(u32, t.pieceCount());
+                const piece = t.piece(index);
+                const begin = w.rng().uintLessThan(u32, @intCast((piece.len + 16383) / 16384)) * 16384;
+                const wrong = w.rng().boolean();
+                self.sendBlock(index, begin, @min(16384, @as(u32, @intCast(piece.len)) - begin), wrong);
+                w.count(.unasked_blocks);
+                if (wrong) self.seed.tell(self, .{ .wrong_block = false });
+                if (left > 0) self.later(w.between(0, 2 * sec), .{ .unasked = left - 1 });
+            },
+            .noise => |left| {
+                for (0..w.between(1, 40)) |_| {
+                    if (!self.tcp.isOpen()) return;
+                    self.noise();
+                }
+                if (left > 0) self.later(w.between(0, 5 * sec), .{ .noise = left - 1 });
+            },
+            .rumour => {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(gpa);
+                out.append(gpa, varuna.net.extensions.local_ut_pex_id) catch @panic("OOM");
+                out.print(gpa, "d5:added6:{s}7:added.f1:\x02e", .{&self.seed.rumour.?}) catch @panic("OOM");
+                self.message(20, out.items);
+            },
         }
+    }
+
+    fn sendBlock(self: *Connection, index: u32, begin: u32, len: u32, wrong: bool) void {
+        const block = gpa.alloc(u8, 8 + len) catch @panic("OOM");
+        defer gpa.free(block);
+        std.mem.writeInt(u32, block[0..4], index, .big);
+        std.mem.writeInt(u32, block[4..8], begin, .big);
+        @memcpy(block[8..], self.torrent.?.piece(index)[begin..][0..len]);
+        if (wrong) block[8 + self.seed.world.rng().uintLessThan(usize, len)] ^= 1;
+        self.message(7, block);
+    }
+
+    /// One message that no honest peer sends, or not so often.
+    fn noise(self: *Connection) void {
+        const w = self.seed.world;
+        const r = w.rng();
+        const n = self.torrent.?.pieceCount();
+        w.count(.noise);
+        var bytes: [64]u8 = undefined;
+        r.bytes(&bytes);
+        const odd = [_]u32{ 0, n - 1, n, n + 1, 0x7fffffff, 0xffffffff };
+        for (0..3) |i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], odd[r.uintLessThan(usize, odd.len)], .big);
+        switch (r.uintLessThan(u8, 40)) {
+            0...9 => self.message(4, bytes[0..4]),
+            10...13 => self.message(r.uintLessThan(u8, 4), &.{}),
+            14...17 => self.message(6, bytes[0..12]),
+            18...19 => self.message(8, bytes[0..12]),
+            20...21 => self.message(9, bytes[0..2]),
+            22...23 => self.message(r.intRangeAtMost(u8, 13, 17), bytes[0 .. 4 * r.uintLessThan(usize, 4)]),
+            24...26 => self.message(20, bytes[0..r.uintLessThan(usize, 64)]),
+            27 => self.message(20, "\x00d1:md11:ut_metadatai-1e6:ut_pexi999999999999ee13:metadata_sizei-5e4:reqqi0ee"),
+            28 => self.message(20, "\x02d5:added5:abcde7:added.f0:e"),
+            29...30 => self.message(r.intRangeAtMost(u8, 21, 23), bytes[0..r.uintLessThan(usize, 64)]),
+            31 => self.message(5, bytes[0..r.uintLessThan(usize, 64)]),
+            32...34 => self.message(r.intRangeAtMost(u8, 24, 255), bytes[0..r.uintLessThan(usize, 64)]),
+            35...37 => self.tcp.write(&.{ 0, 0, 0, 0 }),
+            38 => self.message(7, bytes[0 .. 8 + r.uintLessThan(usize, 56)]),
+            else => if (r.uintLessThan(u8, 10) == 0) self.tcp.write(bytes[0..16]),
+        }
+    }
+
+    fn hello(self: *Connection, t: *const Torrent) void {
+        var bytes: [68]u8 = undefined;
+        bytes[0..20].* = "\x13BitTorrent protocol".*;
+        bytes[20..28].* = @splat(0);
+        bytes[25] = 0x10;
+        bytes[28..48].* = t.hash;
+        bytes[48..68].* = "-SM0001-abcdefghijkl".*;
+        bytes[66..68].* = self.seed.host.ip[2..4].*;
+        self.tcp.write(&bytes);
+    }
+
+    fn bitfield(self: *Connection, t: *const Torrent) void {
+        const r = self.seed.world.rng();
+        const field = gpa.alloc(u8, (t.pieceCount() + 7) / 8 + 4) catch @panic("OOM");
+        defer gpa.free(field);
+        @memset(field, 0xff);
+        var len = field.len - 4;
+        const spare: u3 = @intCast(len * 8 - t.pieceCount());
+        const lies = self.seed.lie == .bad_bitfield;
+        if (lies) switch (r.uintLessThan(u8, 4)) {
+            0 => len -= 1,
+            1 => len += r.intRangeAtMost(usize, 1, 4),
+            2 => len = 0,
+            else => {},
+        } else field[len - 1] = @as(u8, 0xff) << spare;
+        self.message(5, field[0..len]);
+        if (lies and r.boolean()) self.message(5, field[0..len]);
     }
 
     fn message(self: *Connection, id: u8, payload: []const u8) void {
@@ -170,28 +314,22 @@ const Connection = struct {
                 if (std.mem.eql(u8, &t.hash, bytes[28..48])) self.torrent = t;
             }
             const t = self.torrent orelse return self.hangUp();
-            if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, t, .handshake);
-            var hello: [68]u8 = undefined;
-            hello[0..20].* = magic.*;
-            hello[20..28].* = @splat(0);
-            hello[25] = 0x10;
-            hello[28..48].* = t.hash;
-            hello[48..68].* = "-SM0001-abcdefghijkl".*;
-            hello[67] = self.seed.host.ip[3];
-            self.tcp.write(&hello);
+            self.seed.tell(self, .handshake);
+            if (self.dialed == null) self.hello(t);
             if (bytes[25] & 0x10 != 0) {
                 var ext: std.ArrayList(u8) = .empty;
                 defer ext.deinit(gpa);
                 ext.append(gpa, 0) catch @panic("OOM");
-                ext.print(gpa, "d1:md11:ut_metadatai3ee13:metadata_sizei{d}e1:pi{d}ee", .{ t.info.len, port }) catch @panic("OOM");
+                ext.print(gpa, "d1:md11:ut_metadatai3e6:ut_pexi{d}ee13:metadata_sizei{d}e1:pi{d}ee", .{ pex_id, t.info.len, port }) catch @panic("OOM");
                 self.message(20, ext.items);
             }
-            const field = gpa.alloc(u8, (t.pieceCount() + 7) / 8) catch @panic("OOM");
-            defer gpa.free(field);
-            @memset(field, 0xff);
-            const spare: u3 = @intCast(field.len * 8 - t.pieceCount());
-            field[field.len - 1] = @as(u8, 0xff) << spare;
-            self.message(5, field);
+            self.bitfield(t);
+            if (self.seed.rumour != null) self.later(w.between(0, 10 * sec), .rumour);
+            switch (self.seed.lie) {
+                .unasked => self.later(w.between(0, 2 * sec), .{ .unasked = 40 }),
+                .flood => self.later(w.between(0, 2 * sec), .{ .noise = 20 }),
+                else => {},
+            }
             return 68;
         }
         const t = self.torrent.?;
@@ -215,11 +353,13 @@ const Connection = struct {
                 const want = std.mem.readInt(u32, body[8..12], .big);
                 if (index >= t.pieceCount() or want == 0 or want > 128 * 1024 or @as(u64, begin) + want > t.piece(index).len)
                     self.broken("request for piece {d}, offset {d}, length {d}", .{ index, begin, want });
-                if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, t, .{ .request = index });
+                self.seed.tell(self, .{ .request = index });
+                if (self.offered_gossip) self.seed.tell(self, .gossip);
+                if (self.seed.lie == .promises or (self.seed.lie == .half and index % 2 == 0)) return 4 + len;
                 if (!self.choking) {
                     const times = self.asked.getOrPutValue(gpa, .{ index, begin }, 0) catch @panic("OOM");
                     times.value_ptr.* += 1;
-                    if (times.value_ptr.* > ask_limit) w.fail("asked-again", "{d}.{d}.{d}.{d} asked {s} {d} times on one connection for piece {d}, offset {d}, of torrent {d}", .{
+                    if (times.value_ptr.* > ask_limit and self.seed.lie == .none) w.fail("asked-again", "{d}.{d}.{d}.{d} asked {s} {d} times on one connection for piece {d}, offset {d}, of torrent {d}", .{
                         self.tcp.remote_ip[0], self.tcp.remote_ip[1], self.tcp.remote_ip[2], self.tcp.remote_ip[3],
                         self.seed.host.name,   times.value_ptr.*,     index,                 begin,
                         t.index,
@@ -236,17 +376,25 @@ const Connection = struct {
 
     fn extended(self: *Connection, t: *Torrent, id: u8, payload: []const u8) void {
         const bencode = varuna.torrent.bencode;
+        const w = self.seed.world;
         if (id == 0) {
             const root = bencode.parse(gpa, payload) catch self.broken("extended handshake is not bencode: {x}", .{payload});
             defer bencode.freeValue(gpa, root);
             const m = bencode.dictGet(root.dict, "m") orelse return;
             if (bencode.dictGet(m.dict, "ut_metadata")) |v| self.metadata_id = @intCast(v.integer);
+            if (bencode.dictGet(m.dict, "ut_pex") != null) self.offered_gossip = true;
+            return;
+        }
+        if (id == pex_id) {
+            w.count(.gossip);
+            // It learns only from the metadata that a torrent is private.
+            if (self.asked.count() > 0) self.seed.tell(self, .gossip);
             return;
         }
         if (id != 3 or self.metadata_id == 0) return;
         const request = varuna.net.ut_metadata.decode(gpa, payload) catch self.broken("bad ut_metadata message", .{});
         if (request.msg_type != .request) return;
-        if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, t, .metadata);
+        self.seed.tell(self, .metadata);
         const from = @as(usize, request.piece) * 16384;
         if (from >= t.info.len) self.broken("metadata piece {d}", .{request.piece});
         var out: std.ArrayList(u8) = .empty;
@@ -254,6 +402,14 @@ const Connection = struct {
         out.append(gpa, self.metadata_id) catch @panic("OOM");
         out.print(gpa, "d8:msg_typei1e5:piecei{d}e10:total_sizei{d}ee", .{ request.piece, t.info.len }) catch @panic("OOM");
         out.appendSlice(gpa, t.info[from..@min(from + 16384, t.info.len)]) catch @panic("OOM");
+        if (self.seed.lie == .wrong_metadata) {
+            w.count(.wrong_metadata);
+            switch (w.between(0, 2)) {
+                0 => out.items[out.items.len - 1 - w.rng().uintLessThan(usize, out.items.len - 40)] ^= 1,
+                1 => out.shrinkRetainingCapacity(out.items.len - w.between(1, 30)),
+                else => return,
+            }
+        }
         self.message(20, out.items);
     }
 };

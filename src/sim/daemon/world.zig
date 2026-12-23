@@ -91,6 +91,21 @@ pub const Counter = enum {
     full_disks,
     /// Torrents that stopped with an error because of that.
     torrents_stopped,
+    /// Of hostile peers.
+    liars,
+    wrong_blocks,
+    unasked_blocks,
+    noise,
+    wrong_metadata,
+    liars_banned,
+    /// Connections that a hostile peer opened to a daemon.
+    dialed_in,
+    /// Peers that a daemon told about, and requests to its DHT node.
+    gossip,
+    dht_queries,
+    /// Requests to a peer that only PEX and the DHT know, for public torrents.
+    strangers_asked,
+    private_downloads,
     files_verified,
     shutdowns,
     /// Exits with no operation of a tracker request in flight. Only these are
