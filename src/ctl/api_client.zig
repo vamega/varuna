@@ -1,8 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const varuna = @import("varuna");
 
 const http = varuna.io.http_parse;
-const CtlIO = varuna.io.epoll_posix_io.EpollPosixIO;
+const CtlIO = if (builtin.os.tag == .linux)
+    varuna.io.backend.EpollPosixBackend
+else
+    varuna.io.backend.KqueuePosixBackend;
 const HttpExecutor = varuna.io.http_executor.HttpExecutorOf(CtlIO);
 
 pub const Response = struct {
@@ -101,7 +105,8 @@ pub const Client = struct {
         var request_ctx = SyncRequest{ .allocator = self.allocator };
         job.context = &request_ctx;
 
-        var io = try CtlIO.init(self.allocator, .{ .file_pool_workers = 0 });
+        // The backend creates and closes sockets on this worker.
+        var io = try CtlIO.init(self.allocator, .{ .file_pool_workers = 1 });
         defer io.deinit();
         const executor = try HttpExecutor.create(self.allocator, &io, .{
             .max_concurrent = 1,
@@ -183,6 +188,43 @@ fn extractSidFromSetCookie(allocator: std.mem.Allocator, headers: []const u8) ?[
         line_start = line_end + 2;
     }
     return null;
+}
+
+const testing = std.testing;
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+
+/// Answers one login request, then closes the connection.
+fn serveLogin(listen_fd: posix.fd_t) void {
+    const fd = posix.accept(listen_fd, null, null, posix.SOCK.CLOEXEC) catch return;
+    defer posix.close(fd);
+    var buf: [1024]u8 = undefined;
+    var used: usize = 0;
+    while (!std.mem.endsWith(u8, buf[0..used], "username=u&password=p")) {
+        const n = posix.recv(fd, buf[used..], 0) catch return;
+        if (n == 0) return;
+        used += n;
+    }
+    const reply = "HTTP/1.1 200 OK\r\nSet-Cookie: SID=abc; HttpOnly\r\nContent-Length: 3\r\n\r\nOk.";
+    _ = posix.send(fd, reply, 0) catch {};
+}
+
+test "login over a real connection stores the session id" {
+    const listen_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(listen_fd);
+    var addr = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+    var len = addr.getOsSockLen();
+    try posix.bind(listen_fd, &addr.any, len);
+    try posix.listen(listen_fd, 1);
+    try posix.getsockname(listen_fd, &addr.any, &len);
+
+    const server = try std.Thread.spawn(.{}, serveLogin, .{listen_fd});
+    defer server.join();
+
+    var client = Client.init(testing.allocator, "127.0.0.1", addr.getPort());
+    defer client.deinit();
+    try testing.expect(try client.login("u", "p"));
+    try testing.expectEqualStrings("abc", client.sid.?);
 }
 
 test "extractSidFromSetCookie returns SID value" {
