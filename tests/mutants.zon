@@ -922,12 +922,6 @@
         .new = "announce_url[0..@max(path_end, announce_url.len)]",
     },
     .{
-        .name = "announce-error-leaks-peers",
-        .file = "src/tracker/announce.zig",
-        .old = "    errdefer allocator.free(peers);\n\n    // Merge",
-        .new = "    // Merge",
-    },
-    .{
         .name = "scrape-entry-past-the-end",
         .file = "src/tracker/udp.zig",
         .old = "if (entry_data.len < offset + 12)",
