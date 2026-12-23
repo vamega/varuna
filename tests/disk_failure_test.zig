@@ -367,3 +367,21 @@ test "a write that outlives its torrent does not count for the next one" {
     try testing.expectEqual(0, w.el.pending_writes.count());
     try testing.expectEqual(0, next.stats().pieces_have);
 }
+
+test "a write cut short is not continued after its torrent is gone" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    w.el.io.config.faults.write_latency_ns = 10 * std.time.ns_per_s;
+    const t = try w.add("short.bin");
+    try w.el.io.setFdFault(t.fd, .{ .max_write = piece_size / 4 });
+    _ = try w.connectSeeder(t);
+    try w.pump(5);
+    const written = w.el.io.file_state.get(t.fd).?.pending_dirty.count();
+    try testing.expect(written > 0 and written < t.data.len);
+
+    t.session.stop();
+    try w.pump(200);
+    try testing.expectEqual(0, w.el.pending_writes.count());
+    try testing.expectEqual(written, w.el.io.file_state.get(t.fd).?.pending_dirty.count());
+}

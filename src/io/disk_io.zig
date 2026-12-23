@@ -65,7 +65,7 @@ pub fn DiskOpOf(comptime EL: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             switch (result) {
-                .timeout => if (self.mayContinue()) self.submit() else self.finish(false),
+                .timeout => if (self.mayRetry()) self.submit() else self.finish(false),
                 .read, .write => |r| if (r) |n| self.onTransferred(n) else |err| self.onError(err),
                 else => unreachable,
             }
@@ -85,16 +85,24 @@ pub fn DiskOpOf(comptime EL: type) type {
                 },
             };
             if (remaining == 0) return self.finish(true);
-            self.submit();
+            // Unlike a retry, this goes on while the daemon shuts down.
+            if (self.isWanted()) self.submit() else self.finish(false);
         }
 
-        fn mayContinue(self: *Self) bool {
+        /// False once the torrent was removed or has failed. The id cannot
+        /// belong to another torrent, because it is not reused before this op
+        /// is done.
+        fn isWanted(self: *Self) bool {
             const tc = self.el.getTorrentContext(self.torrent_id) orelse return false;
-            return tc.disk.failure == null and !self.el.draining;
+            return tc.disk.failure == null;
+        }
+
+        fn mayRetry(self: *Self) bool {
+            return self.isWanted() and !self.el.draining;
         }
 
         fn onError(self: *Self, err: anyerror) void {
-            if (!self.mayContinue()) return self.finish(false);
+            if (!self.mayRetry()) return self.finish(false);
             if (disk_failure.classify(err) == .busy) {
                 log.warn("torrent {d}: {t} of piece {d} dropped: {s}", .{
                     self.torrent_id, self.data, self.piece_index, @errorName(err),

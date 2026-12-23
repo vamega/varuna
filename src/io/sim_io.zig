@@ -165,6 +165,8 @@ pub const FdFault = struct {
     read: ?anyerror = null,
     write: ?anyerror = null,
     fsync: ?anyerror = null,
+    /// A write transfers at most this many bytes.
+    max_write: usize = std.math.maxInt(usize),
     /// The fault heals after this many failed ops.
     remaining: u32 = std.math.maxInt(u32),
     /// Number of ops that have failed so far.
@@ -1672,8 +1674,10 @@ pub const SimIO = struct {
         // We populate the SimFile even when the caller has not previously
         // called `setFileBytes` so that a fully-write-driven test still
         // exercises the durability model end-to-end.
+        const max_write = if (self.fd_faults.get(op.fd)) |fault| fault.max_write else op.buf.len;
+        const buf = op.buf[0..@min(op.buf.len, max_write)];
         const off: usize = @intCast(op.offset);
-        const end: usize = off + op.buf.len;
+        const end: usize = off + buf.len;
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             // Out of memory while creating the entry — surface as EIO
             // through the normal completion path so the caller's error
@@ -1685,7 +1689,7 @@ pub const SimIO = struct {
             return self.schedule(c, .{ .write = error.NoSpaceLeft }, self.config.faults.write_latency_ns);
         };
         sf.extendPendingLen(end);
-        @memcpy(sf.pending.items[off..end], op.buf);
+        @memcpy(sf.pending.items[off..end], buf);
         sf.markDirtyRange(off, end);
 
         // Real `write(2)` / `IORING_OP_WRITE` returns the number of bytes
@@ -1694,7 +1698,7 @@ pub const SimIO = struct {
         // (which loops on short writes the same way `pwriteAll` did) treat
         // a successful write as "span done" instead of looping forever on
         // a 0-byte response.
-        return self.schedule(c, .{ .write = op.buf.len }, self.config.faults.write_latency_ns);
+        return self.schedule(c, .{ .write = buf.len }, self.config.faults.write_latency_ns);
     }
 
     pub fn fsync(self: *SimIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
