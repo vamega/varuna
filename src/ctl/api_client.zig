@@ -112,7 +112,11 @@ pub const Client = struct {
             .max_concurrent = 1,
             .max_per_host = 1,
         });
-        defer executor.destroy();
+        defer {
+            executor.destroy();
+            // Its last operation ends in here on kqueue, and then frees it.
+            io.tick(0) catch {};
+        }
 
         try executor.submit(job);
 
