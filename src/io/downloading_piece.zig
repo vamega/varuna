@@ -122,25 +122,19 @@ pub const DownloadingPiece = struct {
     /// removed.  Already-received blocks are kept. A block that a second
     /// peer still owes us stays requested, from that peer.
     pub fn releaseBlocksForPeer(self: *DownloadingPiece, peer_slot: u16) void {
-        for (self.block_infos) |*bi| {
-            if (bi.state != .requested) continue;
-            if (bi.second_slot) |second| {
-                if (bi.peer_slot == peer_slot) bi.peer_slot = second;
-                if (bi.peer_slot == second or second == peer_slot) bi.second_slot = null;
-                continue;
-            }
-            if (bi.peer_slot == peer_slot) {
-                bi.state = .none;
-                bi.peer_slot = 0;
-                if (self.blocks_requested > 0) self.blocks_requested -= 1;
-            }
-        }
+        for (0..self.block_infos.len) |i| self.releaseBlock(@intCast(i), peer_slot);
     }
 
     /// Release one block, if it is requested from this peer.
     pub fn releaseBlock(self: *DownloadingPiece, block_index: u32, peer_slot: u16) void {
         const bi = &self.block_infos[block_index];
-        if (bi.state != .requested or bi.peer_slot != peer_slot) return;
+        if (bi.state != .requested) return;
+        if (bi.second_slot) |second| {
+            if (bi.peer_slot == peer_slot) bi.peer_slot = second else if (second != peer_slot) return;
+            bi.second_slot = null;
+            return;
+        }
+        if (bi.peer_slot != peer_slot) return;
         bi.state = .none;
         bi.peer_slot = 0;
         if (self.blocks_requested > 0) self.blocks_requested -= 1;

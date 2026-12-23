@@ -768,7 +768,6 @@ fn writeRequestMsg(buf: []u8, req: anytype) void {
 }
 
 /// Give back the blocks of requests that could not be sent, and try again soon.
-/// Requests for blocks of other peers claimed nothing.
 fn releaseUnsentRequests(self: anytype, slot: u16, requests: []const u8) void {
     self.refill_needed = true;
     var i: usize = 0;
@@ -782,7 +781,6 @@ fn releaseUnsentRequests(self: anytype, slot: u16, requests: []const u8) void {
     }
 }
 
-/// Submit the request batch via io_uring and update peer pipeline state.
 /// `slot` has delivered a block. The peers in `asked` owed it to us, and no
 /// longer do. The other one need not send it. If it does all the same, the
 /// block is not counted against its requests again.
@@ -798,7 +796,7 @@ pub fn settleRequests(self: anytype, dp: *const DownloadingPiece, asked: [2]?u16
         const tc = self.getTorrentContext(dp.torrent_id) orelse continue;
         const sess = tc.session orelse continue;
         const req = sess.geometry().requestForBlock(dp.piece_index, block_index) catch continue;
-        var message: [17]u8 = undefined;
+        var message: [request_size]u8 = undefined;
         writeRequestMsg(&message, req);
         protocol.submitMessage(self, debtor, 8, message[5..]) catch |err| {
             log.debug("cancel for slot {d} failed: {s}", .{ debtor, @errorName(err) });
@@ -806,6 +804,7 @@ pub fn settleRequests(self: anytype, dp: *const DownloadingPiece, asked: [2]?u16
     }
 }
 
+/// Submit the request batch via io_uring and update peer pipeline state.
 fn submitPipelineRequests(
     self: anytype,
     slot: u16,

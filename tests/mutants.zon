@@ -678,7 +678,7 @@
     .{
         .name = "endgame-block-lost-with-its-first-peer",
         .file = "src/io/downloading_piece.zig",
-        .old = "if (bi.peer_slot == peer_slot) bi.peer_slot = second;",
-        .new = "",
+        .old = "if (bi.peer_slot == peer_slot) bi.peer_slot = second else if (second != peer_slot) return;",
+        .new = "if (second != peer_slot and bi.peer_slot != peer_slot) return;",
     },
 }
