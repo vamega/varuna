@@ -1340,7 +1340,6 @@ pub fn checkPeerTimeouts(self: anytype) void {
         const peer = &self.peers[slot];
         if (peer.state == .free or peer.state == .disconnecting) continue;
         if (peer.last_activity == 0) continue;
-        if (peer.mode == .inbound) continue; // don't timeout inbound peers
 
         if ((peer.state == .active_recv_header or peer.state == .active_recv_body) and
             peer.inflight_requests > 0 and
@@ -1350,6 +1349,8 @@ pub fn checkPeerTimeouts(self: anytype) void {
             to_remove.append(self.allocator, slot) catch break;
             continue;
         }
+
+        if (peer.mode == .inbound) continue; // it may be quiet, but not owe us blocks
 
         const timeout_secs = switch (peer.state) {
             .active_recv_header, .active_recv_body => peer_timeout_secs,
@@ -2329,6 +2330,23 @@ test "checkPeerTimeouts removes download peers with stalled requests" {
 
     try std.testing.expectEqual(PeerState.free, el.peers[0].state);
     try std.testing.expectEqual(@as(u16, 0), el.peer_count);
+}
+
+test "checkPeerTimeouts removes a peer that dialed us and owes us blocks" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+
+    el.peers[0].state = .active_recv_header;
+    el.peers[0].mode = .inbound;
+    el.peers[0].last_activity = el.clock.now();
+    el.peers[0].inflight_requests = 1;
+    el.peers[0].request_started_at = el.clock.now() - (request_timeout_secs + 1);
+    el.peer_count = 1;
+    el.markActivePeer(0);
+
+    checkPeerTimeouts(&el);
+
+    try std.testing.expectEqual(PeerState.free, el.peers[0].state);
 }
 
 test "checkPeerTimeouts keeps peers with recent request progress" {
