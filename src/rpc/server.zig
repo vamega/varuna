@@ -909,17 +909,28 @@ fn releaseClientResponse(self: anytype, client: *ApiClient) void {
 fn statusText(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
         413 => "Request Too Large",
+        415 => "Unsupported Media Type",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         else => "Unknown",
     };
 }
 
 // ── Tests ─────────────────────────────────────────────────
+
+test "every status that the API sends has a reason" {
+    for ([_]u16{ 200, 202, 400, 403, 404, 405, 409, 410, 413, 415, 500, 501 }) |status| {
+        try std.testing.expect(!std.mem.eql(u8, "Unknown", statusText(status)));
+    }
+}
 
 test "parse HTTP request" {
     const data = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\n\r\n";
