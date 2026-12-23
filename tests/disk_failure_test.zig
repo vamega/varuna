@@ -419,14 +419,20 @@ test "a recheck keeps what was downloaded before it and during it" {
     try testing.expectEqual(1, t.stats().pieces_have);
     w.el.removePeer(first);
 
-    // The recheck finds nothing of the other pieces, but takes a while.
-    w.el.io.config.faults.read_latency_ns = 5 * std.time.ns_per_s;
+    // The recheck reads all pieces before the second and third are there, but
+    // the hash of the first one takes a while.
+    const faults = &w.el.hasher.?.sim.faults;
+    faults.verify_result_delay_ticks_min = 40;
+    faults.verify_result_delay_ticks_max = 40;
     try testing.expect(try t.session.forceRecheckLive());
-    try w.pump(1);
-    _ = try w.connectPeerWith(t, &.{0xe0});
+    try w.pump(4);
+    faults.* = .{};
+    const second = try w.connectPeerWith(t, &.{0xe0});
     try w.pump(10);
     try testing.expectEqual(1, w.el.rechecks.items.len);
     try testing.expectEqual(3, t.stats().pieces_have);
+    // Nobody is left to download a lost piece from again.
+    w.el.removePeer(second);
     try w.pump(80);
     try testing.expectEqual(0, w.el.rechecks.items.len);
     try testing.expectEqual(3, t.stats().pieces_have);
