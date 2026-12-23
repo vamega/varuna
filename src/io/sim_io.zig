@@ -159,6 +159,18 @@ pub const FaultConfig = struct {
     cqe_reorder_window_ticks_max: u32 = 0,
 };
 
+/// Scripted fault for one fd, so a test can break one torrent's disk while
+/// the others stay healthy. `FaultConfig` probabilities apply to every fd.
+pub const FdFault = struct {
+    read: ?anyerror = null,
+    write: ?anyerror = null,
+    fsync: ?anyerror = null,
+    /// The fault heals after this many failed ops.
+    remaining: u32 = std.math.maxInt(u32),
+    /// Number of ops that have failed so far.
+    hits: u32 = 0,
+};
+
 pub const Config = struct {
     /// Capacity of the pending-completion heap. Submissions past this
     /// capacity fail with `error.PendingQueueFull`.
@@ -605,6 +617,7 @@ pub const SimIO = struct {
     /// public API. Bytes are owned by SimIO (`setFileBytes` copies); the
     /// caller may free its source slice immediately after the call.
     file_state: std.AutoHashMap(posix.fd_t, SimFile),
+    fd_faults: std.AutoHashMapUnmanaged(posix.fd_t, FdFault) = .empty,
 
     /// Minimal virtual namespace for fd-relative directory ops. Keys are
     /// normalized path strings owned by SimIO; fd handles opened through
@@ -696,6 +709,7 @@ pub const SimIO = struct {
         var it = self.file_state.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.file_state.deinit();
+        self.fd_faults.deinit(self.allocator);
         var path_file_it = self.path_file_state.iterator();
         while (path_file_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -741,6 +755,25 @@ pub const SimIO = struct {
     pub fn setFileBytes(self: *SimIO, fd: posix.fd_t, bytes: []const u8) !void {
         const sf = try self.getOrPutFileStateForFd(fd);
         try self.resetFileBytes(sf, bytes);
+    }
+
+    /// Make ops on `fd` fail with the errors named in `fault`. Replaces any
+    /// earlier fault for the fd; pass `.{}` to heal it.
+    pub fn setFdFault(self: *SimIO, fd: posix.fd_t, fault: FdFault) !void {
+        try self.fd_faults.put(self.allocator, fd, fault);
+    }
+
+    pub fn fdFaultHits(self: *const SimIO, fd: posix.fd_t) u32 {
+        return if (self.fd_faults.get(fd)) |fault| fault.hits else 0;
+    }
+
+    fn takeFdFault(self: *SimIO, fd: posix.fd_t, comptime op: []const u8) ?anyerror {
+        const fault = self.fd_faults.getPtr(fd) orelse return null;
+        const err = @field(fault, op) orelse return null;
+        if (fault.remaining == 0) return null;
+        fault.remaining -= 1;
+        fault.hits += 1;
+        return err;
     }
 
     /// Drop every fd's pending (un-fsynced) bytes; durable bytes stay.
@@ -1594,6 +1627,7 @@ pub const SimIO = struct {
 
     pub fn read(self: *SimIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .read = op }, ud, cb);
+        if (self.takeFdFault(op.fd, "read")) |err| return self.schedule(c, .{ .read = err }, 0);
         const r = self.rng.random();
         // Fault injection is the higher-priority signal: when both a
         // registered content map and a fault probability fire, the fault
@@ -1622,6 +1656,9 @@ pub const SimIO = struct {
 
     pub fn write(self: *SimIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
+        if (self.takeFdFault(op.fd, "write")) |err| {
+            return self.schedule(c, .{ .write = err }, self.config.faults.write_latency_ns);
+        }
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.write_error_probability) {
             return self.schedule(c, .{ .write = error.NoSpaceLeft }, self.config.faults.write_latency_ns);
@@ -1663,12 +1700,15 @@ pub const SimIO = struct {
     pub fn fsync(self: *SimIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .fsync = op }, ud, cb);
         const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.fsync_error_probability) {
-            // Fault path: pending is left untouched, modelling a real
-            // fsync that surfaced EIO before the journal flushed. The
-            // bytes are still in pagecache but not durable; a subsequent
-            // crash drops them.
-            return self.schedule(c, .{ .fsync = error.InputOutput }, 0);
+        var fault: ?anyerror = null;
+        if (r.float(f32) < self.config.faults.fsync_error_probability) fault = error.InputOutput;
+        if (self.takeFdFault(op.fd, "fsync")) |err| fault = err;
+        if (fault) |err| {
+            // Linux may drop the pages it failed to write, and then a second
+            // fsync succeeds with nothing left to do. Lose the bytes here, so
+            // that code which retries an fsync is caught out.
+            if (self.fileStatePtrForFd(op.fd) catch null) |sf| sf.dropPending();
+            return self.schedule(c, .{ .fsync = err }, 0);
         }
         // Success: promote dirty pending bytes into durable. This is
         // the kernel-pagecache barrier the daemon is supposed to wait
