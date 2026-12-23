@@ -2,74 +2,6 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const linux = std.os.linux;
 
-/// Maximum number of pre-registered fixed buffers for READ_FIXED / WRITE_FIXED.
-/// Each buffer is one piece-sized block; the pool is registered once at init.
-pub const max_fixed_buffers = 64;
-
-/// Fixed buffer pool for io_uring READ_FIXED / WRITE_FIXED.
-/// Pre-registers page-aligned, pinned buffers with the kernel.
-pub const FixedBufferPool = struct {
-    bufs: ?[]posix.iovec = null,
-    alloc: ?[]u8 = null,
-    free: [max_fixed_buffers]bool = @as([max_fixed_buffers]bool, @splat(true)),
-
-    /// Register a pool of `count` fixed buffers of `buf_size` bytes each.
-    /// These are page-aligned and pinned, suitable for READ_FIXED / WRITE_FIXED.
-    pub fn registerBuffers(self: *FixedBufferPool, ring: *linux.IoUring, count: u16, buf_size: usize) !void {
-        if (count > max_fixed_buffers) return error.TooManyBuffers;
-        const iovec_bytes = @sizeOf(posix.iovec) * @as(usize, count);
-        const backing = try std.heap.page_allocator.alloc(u8, iovec_bytes);
-        const iovecs: []posix.iovec = @as([*]posix.iovec, @ptrCast(@alignCast(backing.ptr)))[0..count];
-
-        for (iovecs) |*iov| {
-            const mem = try posix.mmap(null, buf_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-            iov.* = .{
-                .base = @ptrCast(mem),
-                .len = buf_size,
-            };
-        }
-
-        try ring.register_buffers(iovecs);
-        self.bufs = iovecs;
-        self.alloc = backing;
-        self.free = @as([max_fixed_buffers]bool, @splat(true));
-    }
-
-    /// Claim a free fixed buffer slot. Returns the index and a slice to the buffer.
-    pub fn claimFixedBuffer(self: *FixedBufferPool) ?struct { index: u16, buf: []u8 } {
-        const bufs = self.bufs orelse return null;
-        for (&self.free, 0..) |*is_free, i| {
-            if (i >= bufs.len) break;
-            if (is_free.*) {
-                is_free.* = false;
-                const iov = bufs[i];
-                return .{
-                    .index = @intCast(i),
-                    .buf = @as([*]u8, @ptrCast(iov.base))[0..iov.len],
-                };
-            }
-        }
-        return null;
-    }
-
-    /// Release a previously claimed fixed buffer slot.
-    pub fn releaseFixedBuffer(self: *FixedBufferPool, index: u16) void {
-        self.free[index] = true;
-    }
-
-    pub fn deinit(self: *FixedBufferPool, ring: *linux.IoUring) void {
-        if (self.bufs != null) {
-            ring.unregister_buffers() catch {};
-            for (self.bufs.?) |iov| {
-                posix.munmap(@alignCast(iov.base[0..iov.len]));
-            }
-            if (self.alloc) |a| std.heap.page_allocator.free(a);
-            self.bufs = null;
-            self.alloc = null;
-        }
-    }
-};
-
 /// CQE error code translation — maps io_uring completion error codes to
 /// Zig error values.
 pub fn checkCqe(cqe: linux.io_uring_cqe) !void {
@@ -347,41 +279,6 @@ test "cancel_async returns ENOENT for nonexistent operation" {
     const cqe = try ring.copy_cqe();
     // Should return ENOENT since there's nothing to cancel
     try std.testing.expectEqual(linux.E.NOENT, cqe.err());
-}
-
-test "fixed buffer registration and claim/release" {
-    var ring = try skipIfUnavailable();
-    defer ring.deinit();
-
-    var pool = FixedBufferPool{};
-    defer pool.deinit(&ring);
-
-    // Register 2 fixed buffers of 4096 bytes each
-    pool.registerBuffers(&ring, 2, 4096) catch |err| {
-        // ENOMEM or EPERM on some systems -- skip test
-        if (err == error.Unexpected) return;
-        return err;
-    };
-
-    // Claim first buffer
-    const claimed = pool.claimFixedBuffer() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(u16, 0), claimed.index);
-    try std.testing.expectEqual(@as(usize, 4096), claimed.buf.len);
-
-    // Claim second buffer
-    const claimed2 = pool.claimFixedBuffer() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(u16, 1), claimed2.index);
-
-    // No more buffers available
-    try std.testing.expectEqual(@as(?@TypeOf(claimed), null), pool.claimFixedBuffer());
-
-    // Release first, re-claim should succeed
-    pool.releaseFixedBuffer(claimed.index);
-    const reclaimed = pool.claimFixedBuffer() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(u16, 0), reclaimed.index);
-
-    pool.releaseFixedBuffer(reclaimed.index);
-    pool.releaseFixedBuffer(claimed2.index);
 }
 
 test "checkCqe maps error codes correctly" {

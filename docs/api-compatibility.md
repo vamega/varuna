@@ -29,7 +29,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 
 ### Not in the check
 
-- One `torrents/add` request adds its torrents a few at a time. A client that leaves early may leave the rest not added.
+- One `torrents/add` request adds its torrents a few at a time. It adds all of them, also when the client leaves early.
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
 - `skip_checking`, `contentLayout`, `autoTMM`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored. Existing files are not checked on add, so start a recheck to use them.
 - `torrents/delete` gives 409 while the files of the torrent are moving.

@@ -63,6 +63,7 @@ const thread = @import("thread_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 const ifc = @import("../io/io_interface.zig");
+const disk_space = @import("disk_space.zig");
 
 const copy_chunk_bytes: u64 = 4 * 1024 * 1024;
 const metadata_mode_mask: u32 = 0o7777;
@@ -140,6 +141,7 @@ pub const MoveJob = struct {
         open_src,
         open_dst,
         copy_chunk,
+        size_dst_file,
         fchown_dst_file,
         fchmod_dst_file,
         fsync_dst_file,
@@ -177,11 +179,17 @@ pub const MoveJob = struct {
         /// new one: one of the disks is probably missing, and the directory
         /// where it belongs would get the files.
         needed: bool = false,
+        /// The rest of the file should hold nothing. If the file takes no more space
+        /// than this, a copy on another file system gets holes there. In order, and not overlapping. Null copies it all.
+        ranges: ?[]const Range = null,
     };
+
+    pub const Range = struct { start: u64, end: u64 };
 
     const OwnedFile = struct {
         relative_path: []u8,
         length: u64,
+        ranges: ?[]Range = null,
         needed: bool = false,
         /// The file is neither at the old place nor at the new one.
         missing: bool = false,
@@ -301,7 +309,10 @@ pub const MoveJob = struct {
 
         var initialized: usize = 0;
         errdefer {
-            for (owned_files[0..initialized]) |file| allocator.free(file.relative_path);
+            for (owned_files[0..initialized]) |file| {
+                allocator.free(file.relative_path);
+                if (file.ranges) |ranges| allocator.free(ranges);
+            }
         }
 
         for (files, 0..) |file, index| {
@@ -312,8 +323,11 @@ pub const MoveJob = struct {
                     return error.InvalidMovePath;
                 }
             }
+            const relative_path = try allocator.dupe(u8, file.relative_path);
+            errdefer allocator.free(relative_path);
             owned_files[index] = .{
-                .relative_path = try allocator.dupe(u8, file.relative_path),
+                .relative_path = relative_path,
+                .ranges = if (file.ranges) |ranges| try allocator.dupe(Range, ranges) else null,
                 .length = file.length,
                 .needed = file.needed,
             };
@@ -331,7 +345,10 @@ pub const MoveJob = struct {
         self.freeEventLoopFileState();
         self.allocator.free(self.src_root);
         self.allocator.free(self.dst_root);
-        for (self.files) |file| self.allocator.free(file.relative_path);
+        for (self.files) |file| {
+            self.allocator.free(file.relative_path);
+            if (file.ranges) |ranges| self.allocator.free(ranges);
+        }
         if (self.files.len > 0) self.allocator.free(self.files);
         self.freeDirMetadataEntries();
         if (self.error_message) |m| self.allocator.free(m);
@@ -420,6 +437,7 @@ pub const MoveJob = struct {
             .open_src => try self.submitOpenSource(io),
             .open_dst => try self.submitOpenDestination(io),
             .copy_chunk => try self.submitCopyChunk(io),
+            .size_dst_file => try self.submitSizeDestinationFile(io),
             .fchown_dst_file => try self.submitFchownDestinationFile(io),
             .fchmod_dst_file => try self.submitFchmodDestinationFile(io),
             .fsync_dst_file => try self.submitFsyncDestinationFile(io),
@@ -620,6 +638,11 @@ pub const MoveJob = struct {
                     },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
+                const file = &self.files[self.current_file_index];
+                if (file.ranges) |ranges| if (holdsMore(self.src_file_stat, ranges, file.length)) {
+                    self.allocator.free(ranges);
+                    file.ranges = null;
+                };
                 self.event_stage = if (self.copy_session_open) .open_src else .open_copy_session;
             },
             .open_copy_session => {
@@ -653,13 +676,14 @@ pub const MoveJob = struct {
                 if (n == 0) return error.UnexpectedEndOfFile;
                 self.copy_offset += n;
                 _ = self.bytes_copied.fetchAdd(n, .acq_rel);
-                const file = self.files[self.current_file_index];
-                if (self.copy_offset > file.length) return error.UnexpectedMoveJobCompletion;
-                if (self.copy_offset >= file.length) {
-                    self.event_stage = .fchown_dst_file;
-                } else {
-                    self.event_stage = .copy_chunk;
+                if (self.copy_offset > self.files[self.current_file_index].length) return error.UnexpectedMoveJobCompletion;
+            },
+            .size_dst_file => {
+                switch (result) {
+                    .truncate => |r| try r,
+                    else => return error.UnexpectedMoveJobCompletion,
                 }
+                self.event_stage = .fchown_dst_file;
             },
             .fchown_dst_file => {
                 switch (result) {
@@ -939,7 +963,7 @@ pub const MoveJob = struct {
             .dir_fd = at_fdcwd,
             .path = path,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
-            .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true },
+            .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true, .BLOCKS = true },
             .buf = &self.src_file_stat,
         }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
@@ -971,17 +995,59 @@ pub const MoveJob = struct {
         };
     }
 
+    /// Whether the file takes more space than `ranges` can explain. Somebody else
+    /// may have written to it, and then all of it must be copied. Extends the
+    /// ranges to whole blocks, because a block has no hole.
+    fn holdsMore(stat: linux.Statx, ranges: []Range, length: u64) bool {
+        if (!stat.mask.BLOCKS) return true;
+        const block = @max(stat.blksize, 1);
+        var explained: u64 = 0;
+        var covered_to: u64 = 0;
+        for (ranges) |*range| {
+            const start = range.start / block * block;
+            const end = std.mem.alignForwardAnyAlign(u64, range.end, block);
+            explained += end - @min(@max(start, covered_to), end);
+            covered_to = end;
+            range.* = .{ .start = start, .end = @min(end, length) };
+        }
+        return stat.blocks *| 512 > explained;
+    }
+
+    /// Go over a hole, and return where the bytes after it end.
+    fn nextToCopy(self: *MoveJob, file: OwnedFile) u64 {
+        const next: Range = for (file.ranges orelse return file.length) |range| {
+            if (range.end > self.copy_offset) break range;
+        } else .{ .start = file.length, .end = file.length };
+        const start = @max(next.start, self.copy_offset);
+        _ = self.bytes_copied.fetchAdd(start - self.copy_offset, .acq_rel);
+        self.copy_offset = start;
+        return next.end;
+    }
+
+    /// There may be a hole at the end.
+    fn submitSizeDestinationFile(self: *MoveJob, io: anytype) !void {
+        self.io_pending = true;
+        io.truncate(.{
+            .fd = self.dst_fd,
+            .length = self.files[self.current_file_index].length,
+        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+            self.io_pending = false;
+            return err;
+        };
+    }
+
     fn submitCopyChunk(self: *MoveJob, io: anytype) !void {
         if (self.cancel_requested.load(.acquire)) {
             self.beginEventLoopCleanup(io, .canceled);
             return;
         }
         const file = self.files[self.current_file_index];
-        if (self.copy_offset >= file.length) {
-            self.event_stage = .fchown_dst_file;
+        const end = self.nextToCopy(file);
+        if (self.copy_offset >= end) {
+            self.event_stage = if (file.ranges == null) .fchown_dst_file else .size_dst_file;
             return;
         }
-        const remaining = file.length - self.copy_offset;
+        const remaining = end - self.copy_offset;
         const chunk: usize = @intCast(@min(remaining, copy_chunk_bytes));
         // Cross-filesystem moves cannot use the same-filesystem reflink
         // wins that make copy_file_range attractive. Stay on io_uring's
@@ -1730,6 +1796,10 @@ const CountingIO = struct {
         try self.arm(c, .{ .close_copy_file_session = op }, ud, cb);
     }
 
+    pub fn truncate(self: *CountingIO, op: ifc.TruncateOp, c: *Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
+        try self.arm(c, .{ .truncate = op }, ud, cb);
+    }
+
     pub fn fchown(self: *CountingIO, op: ifc.FchownOp, c: *Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
         self.fchown_submitted += 1;
         try self.arm(c, .{ .fchown = op }, ud, cb);
@@ -2089,6 +2159,8 @@ const FailingIO = struct {
     /// The operation takes place, and then the caller hears that it failed.
     in_secret: bool = false,
     count: u32 = 0,
+    /// There was a `truncate`.
+    sized: bool = false,
     log: std.ArrayList(std.meta.Tag(Result)) = .empty,
     userdata: ?*anyopaque = null,
     callback: ifc.Callback = undefined,
@@ -2144,6 +2216,10 @@ const FailingIO = struct {
     pub fn close_copy_file_session(self: *FailingIO, op: ifc.CloseCopyFileSessionOp, c: *Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
         return self.submit(.close_copy_file_session, op, c, ud, cb);
     }
+    pub fn truncate(self: *FailingIO, op: ifc.TruncateOp, c: *Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
+        self.sized = true;
+        return self.submit(.truncate, op, c, ud, cb);
+    }
     pub fn fchown(self: *FailingIO, op: ifc.FchownOp, c: *Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
         return self.submit(.fchown, op, c, ud, cb);
     }
@@ -2189,6 +2265,8 @@ const TornMove = struct {
         defer io.log.deinit(testing.allocator);
         var files: [names.len]MoveJob.File = undefined;
         for (&files, names, contents) |*file, name, content| file.* = .{ .relative_path = name, .length = content.len, .needed = true };
+        // This one may have holes, so its copy gets its size in an extra step.
+        files[1].ranges = &.{.{ .start = 0, .end = contents[1].len }};
         const job = try MoveJob.createForFiles(testing.allocator, 1, if (back) "/new" else "/old", if (back) "/old" else "/new", &files);
         defer job.destroy();
         job.back = back;
@@ -2256,6 +2334,7 @@ test "MoveJob: whatever fails, no file is lost, and the move can be repeated or 
             if (!io.hasFailed()) {
                 try testing.expectEqual(.succeeded, state);
                 try testing.expect(fail_at > 20);
+                try testing.expectEqual(copies, io.sized);
                 break;
             }
             if (state == .succeeded) continue;
@@ -2318,4 +2397,78 @@ test "MoveJob: the owner and mode of a directory do not stop a move" {
     move.sim.config.faults.fchown_error_probability = 1.0;
     var io: FailingIO = .{ .sim = &move.sim };
     try testing.expectEqual(.succeeded, try move.run(false, &io, std.math.maxInt(u32)));
+}
+
+test "MoveJob: a copy leaves out what the file does not hold" {
+    const block = 4096;
+    const length = 4 * block + 7;
+    var data: [length]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i % 251 + 1);
+
+    for ([_]struct { ranges: ?[]const MoveJob.Range, copied: [5]bool, blocks: u64 }{
+        .{ .ranges = null, .copied = @splat(true), .blocks = 0 },
+        .{ .ranges = &.{}, .copied = @splat(false), .blocks = 0 },
+        // Somebody else has written to it.
+        .{ .ranges = &.{}, .copied = @splat(true), .blocks = 1 },
+        // Only whole blocks can be holes.
+        .{ .ranges = &.{ .{ .start = 0, .end = 9 }, .{ .start = 2 * block + 1, .end = 2 * block + 2 } }, .copied = .{ true, false, true, false, false }, .blocks = 2 },
+        .{ .ranges = &.{ .{ .start = 0, .end = 9 }, .{ .start = 10, .end = 20 } }, .copied = @splat(true), .blocks = 2 },
+        .{ .ranges = &.{.{ .start = length - 1, .end = length }}, .copied = .{ false, false, false, false, true }, .blocks = 1 },
+        .{ .ranges = &.{.{ .start = length - 1, .end = length }}, .copied = @splat(true), .blocks = 2 },
+    }) |case| {
+        var io = try SimIO.init(testing.allocator, .{
+            .faults = .{ .renameat_exdev_probability = 1.0 },
+            .file_blocks = case.blocks * (block / 512),
+        });
+        defer io.deinit();
+        try simMkdir(&io, "/src");
+        try simSeedFile(&io, "/src/a", &data);
+        const job = try MoveJob.createForFiles(testing.allocator, 1, "/src", "/dst", &.{.{ .relative_path = "a", .length = length, .ranges = case.ranges }});
+        defer job.destroy();
+        try job.startOnEventLoop(null, null);
+        try expectSimEventLoopEventuallyState(job, &io, .succeeded, 200);
+        try testing.expectEqual(length, job.progress().bytes_copied);
+        io.crash();
+        var expected = data;
+        for (case.copied, 0..) |copied, i| if (!copied) @memset(expected[i * block .. @min((i + 1) * block, length)], 0);
+        var buffer: [length + 1]u8 = undefined;
+        try testing.expectEqualSlices(u8, &expected, buffer[0..try simReadPath(&io, "/dst/a", &buffer)]);
+    }
+}
+
+test "MoveJob: the holes of a real file stay on another file system" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var io = backend.initWithCapacity(testing.allocator, 32) catch return error.SkipZigTest;
+    defer io.deinit();
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    var source_buf: [4096]u8 = undefined;
+    const source = try tmp.dir.realpath(".", &source_buf);
+    var target_buf: [64]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buf, "/dev/shm/varuna-{s}", .{&tmp.sub_path});
+    fs.cwd().makePath(target) catch return error.SkipZigTest;
+    defer fs.cwd().deleteTree(target) catch {};
+
+    const length = 8 << 20;
+    const at = 5 << 20;
+    var name_buf: [4096]u8 = undefined;
+    {
+        const file = try fs.cwd().createFile(try std.fmt.bufPrint(&name_buf, "{s}/a", .{source}), .{});
+        defer file.close();
+        try file.setEndPos(length);
+        try testing.expectEqual(5, try posix.pwrite(file.handle, "piece", at));
+    }
+    const job = try MoveJob.createForFiles(testing.allocator, 1, source, target, &.{.{ .relative_path = "a", .length = length, .ranges = &.{.{ .start = at, .end = at + 5 }} }});
+    defer job.destroy();
+    try job.startOnEventLoop(null, null);
+    try expectEventLoopEventuallyState(job, &io, .succeeded, 5000);
+    if (job.progress().used_rename) return error.SkipZigTest; // One file system.
+
+    const copy = try fs.cwd().openFile(try std.fmt.bufPrint(&name_buf, "{s}/a", .{target}), .{});
+    defer copy.close();
+    try testing.expectEqual(length, (try copy.stat()).size);
+    var buf: [6]u8 = undefined;
+    try testing.expectEqual(6, try posix.pread(copy.handle, &buf, at));
+    try testing.expectEqualStrings("piece\x00", &buf);
+    try testing.expect(disk_space.missing(copy.handle, length).?.bytes > length / 2);
 }

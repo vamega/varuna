@@ -32,5 +32,4 @@ varuna works with 50,000 torrents, and its resume database stays small.
 
 ## Open
 
-- Files that are skipped still take disk space when they are created with `fallocate`.
 - The DHT searches for at most 4096 hashes (`src/dht/dht.zig`, `max_registered_searches`). Torrents above that get no peers from it.

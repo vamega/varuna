@@ -15,6 +15,7 @@ const TorrentSession = varuna.daemon.torrent_session.TorrentSessionOf(SimIO);
 const Hasher = varuna.io.hasher.Hasher;
 const SimPeer = varuna.sim.SimPeer;
 const BanList = varuna.net.ban_list.BanList;
+const FileSpace = varuna.io.file_space.FileSpace;
 const Bitfield = varuna.bitfield.Bitfield;
 const TorrentStore = varuna.storage.torrent_store.TorrentStore;
 const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
@@ -120,6 +121,10 @@ const World = struct {
         self.session.stored = true;
         self.session.state = .paused;
         self.session.unpause();
+        try self.attach();
+    }
+
+    fn attach(self: *World) !void {
         for (0..60_000) |_| {
             if (self.session.background_init_done.load(.acquire)) break;
             thread.sleep(std.time.ns_per_ms);
@@ -152,6 +157,28 @@ const World = struct {
             }
         }
         self.closed_files = files;
+    }
+
+    /// Start again after a pause or an error, in the same process.
+    fn restart(self: *World) !void {
+        var files: [file_sizes.len][]const u8 = undefined;
+        for (&files, self.fds) |*file, fd| {
+            var state = self.el.io.file_state.fetchRemove(fd).?.value;
+            defer state.deinit(testing.allocator);
+            const bytes = try self.arena.allocator().alloc(u8, state.visibleLen());
+            file.* = bytes[0..state.readUnion(0, bytes)];
+        }
+        self.closed_files = files;
+        self.session.recreate_files = true;
+        self.session.unpause();
+        try self.attach();
+    }
+
+    fn expectSpace(self: *World, second_file: @FieldType(FileSpace, "state")) !void {
+        const space = self.session.file_space;
+        if (space.len == 0) return testing.expectEqual(second_file, .allocated);
+        try testing.expectEqual(.allocated, space[0].state);
+        try testing.expectEqual(second_file, space[1].state);
     }
 
     fn want(self: *World, second_file: u8) void {
@@ -474,4 +501,220 @@ test "a piece that cannot be stored stops the torrent instead of being claimed" 
     try testing.expectEqual(.@"error", stats.state);
     try testing.expect(std.mem.endsWith(u8, stats.error_msg.?, "FileNotOpen"));
     for (2..piece_count) |i| try testing.expect(!w.session.piece_tracker.?.isPieceComplete(@intCast(i)));
+}
+
+test "a download does not wait for the space of a file that is wanted now" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(skip);
+    defer w.deinit();
+    try w.expectSpace(.sparse);
+    try w.connect(&all_pieces);
+    try w.pump(20);
+    try w.expectSpace(.sparse);
+
+    w.el.io.config.faults.fallocate_latency_ns = 60 * std.time.ns_per_s;
+    w.want(normal);
+    try w.pump(40);
+    try w.expectSpace(.allocating);
+    try w.expectWholeTorrent();
+    try w.pump(220);
+    try w.expectSpace(.allocated);
+    try testing.expect(w.el.file_space.isIdle());
+}
+
+test "a file can be wanted, skipped and wanted while its space is taken" {
+    // How long the main loop runs between the changes.
+    for (0..3) |passes| for ([_]bool{ false, true }) |disk_full| {
+        var w: World = undefined;
+        try w.init();
+        try w.open(skip);
+        defer w.deinit();
+        const faults = &w.el.io.config.faults;
+        faults.fallocate_latency_ns = 600 * std.time.ns_per_ms;
+        faults.fallocate_error_probability = if (disk_full) 1 else 0;
+        w.want(normal);
+        try w.pump(passes);
+        w.want(skip);
+        // The space of a skipped file is of no concern.
+        try w.pump(6);
+        try testing.expectEqual(null, w.session.getStats().error_msg);
+        try testing.expect(w.el.file_space.isIdle());
+        try w.expectSpace(if (disk_full or passes == 0) .sparse else .allocated);
+        faults.fallocate_error_probability = 0;
+        w.want(normal);
+        w.want(skip);
+        w.want(normal);
+        try testing.expect(w.el.file_space.waiting.items.len <= 1);
+        try w.connect(&all_pieces);
+        try w.pump(40);
+        try w.expectSpace(.allocated);
+        try w.expectWholeTorrent();
+    };
+}
+
+test "a wanted file that does not fit stops the torrent" {
+    for ([_]bool{ false, true }) |known_before| {
+        var w: World = undefined;
+        try w.init();
+        try w.open(skip);
+        defer w.deinit();
+        try w.connect(&all_pieces);
+        try w.pump(20);
+
+        if (known_before) {
+            w.session.file_space[1].missing = std.math.maxInt(u64);
+        } else w.el.io.config.faults.fallocate_error_probability = 1;
+        w.want(normal);
+        try w.pump(2);
+        const stats = w.session.getStats();
+        try testing.expectEqual(.@"error", stats.state);
+        try testing.expect(std.mem.startsWith(u8, stats.error_msg.?, "disk full: could not allocate "));
+        try testing.expect(std.mem.endsWith(u8, stats.error_msg.?, "/t/b: NoSpaceLeft"));
+
+        // There is space again.
+        w.el.io.config.faults.fallocate_error_probability = 0;
+        try w.restart();
+        try w.expectSpace(.allocated);
+        try w.expectPieces(&.{ 0, 1, 2 });
+        try w.connect(&all_pieces);
+        try w.pump(40);
+        try w.expectWholeTorrent();
+    }
+}
+
+test "a file system that reserves no space does not stop a download" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(skip);
+    defer w.deinit();
+    w.el.io.config.faults.fallocate_unsupported_probability = 1;
+    w.want(normal);
+    try w.connect(&all_pieces);
+    try w.pump(40);
+    try testing.expect(w.el.file_space.isIdle());
+    try w.expectWholeTorrent();
+}
+
+test "a full queue only delays the space" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(skip);
+    defer w.deinit();
+    w.want(normal);
+    w.el.io.config.hostility.submit_failure = 1;
+    varuna.io.file_space.step(&w.el);
+    w.el.io.config.hostility.submit_failure = 0;
+    try w.expectSpace(.allocating);
+    try w.pump(2);
+    try w.expectSpace(.allocated);
+}
+
+test "a file that is wanted during a pause has its space after the start" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(skip);
+    defer w.deinit();
+    try w.connect(&all_pieces);
+    try w.pump(20);
+    w.session.pause();
+    try w.pump(5);
+    w.want(normal);
+    try testing.expect(w.el.file_space.isIdle());
+    try w.restart();
+    try w.expectSpace(.allocated);
+    try w.expectPieces(&.{ 0, 1, 2 });
+    try w.connect(&all_pieces);
+    try w.pump(40);
+    try w.expectWholeTorrent();
+}
+
+test "a restart before the space is taken takes it again" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(skip);
+    defer w.deinit();
+    try w.connect(&all_pieces);
+    try w.pump(20);
+    w.el.io.config.faults.fallocate_latency_ns = 5 * std.time.ns_per_s;
+    w.want(normal);
+    try w.pump(1);
+    try w.expectSpace(.allocating);
+    try testing.expectEqual(0, w.el.retired_stores.items.len);
+    try w.close();
+    // The kernel still has the file.
+    try testing.expectEqual(1, w.el.retired_stores.items.len);
+
+    try w.open(normal);
+    try w.expectSpace(.allocated);
+    try w.connect(&all_pieces);
+    try w.pump(40);
+    try w.expectWholeTorrent();
+    try testing.expectEqual(0, w.el.retired_stores.items.len);
+}
+
+test "a full disk under the shared piece stops the torrent and the piece does not count" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(skip);
+    defer w.deinit();
+    try w.el.io.setFdFault(w.fds[1], .{ .write = error.NoSpaceLeft });
+    try w.connect(&all_pieces);
+    try w.pump(20);
+    const stats = w.session.getStats();
+    try testing.expectEqual(.@"error", stats.state);
+    try testing.expect(std.mem.startsWith(u8, stats.error_msg.?, "disk full: could not write "));
+    var saved = try w.savedPieces();
+    defer saved.deinit(testing.allocator);
+    try testing.expect(!saved.has(2));
+    try testing.expect(!w.session.piece_tracker.?.isPieceComplete(2));
+}
+
+test "a move copies of a skipped file what may be of worth" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(skip);
+    defer w.deinit();
+    const s = &w.session;
+    const expectRanges = struct {
+        fn call(session: *TorrentSession, expected: ?[]const [2]u64) !void {
+            const ranges = try session.rangesInUse(testing.allocator, 1);
+            defer if (ranges) |r| testing.allocator.free(r);
+            if (expected == null) return testing.expectEqual(null, ranges);
+            try testing.expectEqual(expected.?.len, ranges.?.len);
+            for (expected.?, ranges.?) |one, range| {
+                try testing.expectEqual(one[0], range.start);
+                try testing.expectEqual(one[1], range.end);
+            }
+        }
+    }.call;
+    try expectRanges(s, &.{});
+    try testing.expectEqual(null, try s.rangesInUse(testing.allocator, 0));
+
+    // On its way to the disk.
+    w.el.io.config.faults.write_latency_ns = 60 * std.time.ns_per_s;
+    try w.connect(&all_pieces);
+    try w.pump(20);
+    try w.expectPieces(&.{});
+    try expectRanges(s, &.{.{ 0, 16 }});
+    w.el.io.config.faults.write_latency_ns = 0;
+    try w.pump(250);
+    try w.expectPieces(&.{ 0, 1, 2 });
+    try expectRanges(s, &.{.{ 0, 16 }});
+
+    s.pause();
+    try w.pump(5);
+    try expectRanges(s, &.{.{ 0, 16 }});
+    // Pieces in doubt.
+    var doubt = try Bitfield.init(testing.allocator, piece_count);
+    for ([_]u32{ 3, 7 }) |piece| try doubt.set(piece);
+    if (s.unverified_pieces) |*old| old.deinit(testing.allocator);
+    s.unverified_pieces = doubt;
+    try expectRanges(s, &.{ .{ 0, 48 }, .{ 144, 176 } });
+    // A check that is due may find anything.
+    s.startup_recheck_requested = true;
+    try expectRanges(s, null);
+    s.startup_recheck_requested = false;
+    s.file_priorities.?[1] = normal;
+    try expectRanges(s, null);
 }
