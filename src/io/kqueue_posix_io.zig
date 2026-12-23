@@ -949,8 +949,7 @@ pub const KqueuePosixIO = struct {
         }
         switch (errno) {
             .AGAIN => try self.park(c),
-            .NOTCONN => self.pushCompleted(c, .{ .recvmsg = error.SocketNotConnected }),
-            else => |e| self.pushCompleted(c, .{ .recvmsg = posix.unexpectedErrno(e) }),
+            else => self.pushCompleted(c, .{ .recvmsg = errnoFromCInt(@backingInt(errno)) }),
         }
     }
 
@@ -971,8 +970,7 @@ pub const KqueuePosixIO = struct {
         }
         switch (errno) {
             .AGAIN => try self.park(c),
-            .NOTCONN => self.pushCompleted(c, .{ .sendmsg = error.SocketNotConnected }),
-            else => |e| self.pushCompleted(c, .{ .sendmsg = posix.unexpectedErrno(e) }),
+            else => self.pushCompleted(c, .{ .sendmsg = errnoFromCInt(@backingInt(errno)) }),
         }
     }
 
