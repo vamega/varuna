@@ -25,10 +25,6 @@ const Cell = struct {
     known_bug: ?checks.KnownBug = null,
 };
 
-const two_hashes: checks.KnownBug = .{
-    .err = error.Stalled,
-    .reason = "varuna puts both info hashes of a torrent in one announce, which the tracker refuses (buildUrl in src/tracker/announce.zig)",
-};
 const lost_pieces: checks.KnownBug = .{
     .err = error.WrongByteCount,
     .reason = "a clean stop does not sync or record the pieces of the last 30 s, so varuna downloads them again (src/main.zig, persistNewCompletions)",
@@ -45,13 +41,13 @@ const cells = [_]Cell{
     .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp, .known_bug = .{ .err = error.Stalled, .reason = "varuna cannot do this: its uTP side does not answer an encrypted handshake" } },
     .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
     // The other properties one at a time, in both directions.
-    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = two_hashes },
-    .{ .name = "leech-v2", .varuna = .leeches, .version = .v2, .known_bug = two_hashes },
+    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = .{ .err = error.CommandFailed, .reason = "varuna writes the padding files of a torrent (BEP 47) into its folder" } },
+    .{ .name = "leech-v2", .varuna = .leeches, .version = .v2, .known_bug = .{ .err = error.Stalled, .reason = "varuna does not hash the pieces of a v2 torrent as BEP 52 says" } },
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "varuna asks for metadata with a plaintext handshake, even with encryption forced, and a peer that needs encryption refuses it (src/io/metadata_handler.zig)" } },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
     .{ .name = "leech-restart", .varuna = .leeches, .restart = true, .known_bug = lost_pieces },
     .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = lost_pieces },
-    .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid, .known_bug = two_hashes },
+    .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid },
     .{ .name = "seed-v2", .varuna = .seeds, .version = .v2, .known_bug = .{ .err = error.Timeout, .reason = "a recheck of a pure v2 torrent never ends" } },
     .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
     .{ .name = "seed-restart", .varuna = .seeds, .restart = true },

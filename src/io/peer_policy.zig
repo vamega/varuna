@@ -1560,7 +1560,7 @@ pub fn checkReannounce(self: anytype) void {
         }
         for (owned_results.items) |result| {
             for (result.peers) |addr| {
-                _ = self.enqueuePeerCandidate(addr, result.torrent_id, .tracker) catch continue;
+                _ = self.enqueuePeerCandidateWithSwarmHash(addr, result.torrent_id, result.swarm_hash, .tracker) catch continue;
             }
         }
     }
@@ -2098,7 +2098,7 @@ test "checkReannounce skips loopback self peer when bound to wildcard" {
 
     const peers = try std.testing.allocator.alloc(net.Address, 1);
     peers[0] = try net.Address.parseIp4("127.0.0.1", 6881);
-    try el.enqueueAnnounceResult(tid, peers);
+    try el.enqueueAnnounceResult(tid, @splat(0xAA), peers);
 
     checkReannounce(&el);
 
@@ -2122,7 +2122,7 @@ test "checkReannounce keeps loopback peer on a different port" {
 
     const peers = try std.testing.allocator.alloc(net.Address, 1);
     peers[0] = try net.Address.parseIp4("127.0.0.1", 6882);
-    try el.enqueueAnnounceResult(tid, peers);
+    try el.enqueueAnnounceResult(tid, @splat(0xCC), peers);
 
     checkReannounce(&el);
     el.processPeerCandidates();

@@ -687,4 +687,16 @@
         .old = "if (!std.mem.eql(u8, queued.data[2..4], data[2..4])) continue;",
         .new = "",
     },
+    .{
+        .name = "announce-peers-of-wrong-swarm",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "el.enqueueAnnounceResult(tid, swarm_hash, addrs)",
+        .new = "el.enqueueAnnounceResult(tid, if (swarm_hash.len > 0) self.info_hash else swarm_hash, addrs)",
+    },
+    .{
+        .name = "announce-v2-under-v1-hash",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "return if (is_v2_only) .{ v2_hash, null }",
+        .new = "return if (is_v2_only) .{ self.info_hash, null }",
+    },
 }

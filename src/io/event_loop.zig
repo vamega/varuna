@@ -213,6 +213,8 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub const AnnounceResult = struct {
             torrent_id: TorrentId,
+            /// The swarm that the peers are in.
+            swarm_hash: [20]u8,
             peers: []net.Address,
         };
 
@@ -3511,11 +3513,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             return if (tc.id == torrent_id) tc else null;
         }
 
-        pub fn enqueueAnnounceResult(self: *Self, torrent_id: TorrentId, peers: []net.Address) !void {
+        pub fn enqueueAnnounceResult(self: *Self, torrent_id: TorrentId, swarm_hash: [20]u8, peers: []net.Address) !void {
             self.announce_mutex.lock();
             defer self.announce_mutex.unlock();
             try self.announce_results.append(self.allocator, .{
                 .torrent_id = torrent_id,
+                .swarm_hash = swarm_hash,
                 .peers = peers,
             });
         }
@@ -3746,8 +3749,8 @@ test "announce results are queued per torrent" {
     peers_b[0] = try net.Address.parseIp4("127.0.0.2", 6882);
     peers_b[1] = try net.Address.parseIp4("127.0.0.3", 6883);
 
-    try el.enqueueAnnounceResult(3, peers_a);
-    try el.enqueueAnnounceResult(7, peers_b);
+    try el.enqueueAnnounceResult(3, @splat(0), peers_a);
+    try el.enqueueAnnounceResult(7, @splat(0), peers_b);
 
     el.announce_mutex.lock();
     defer el.announce_mutex.unlock();
