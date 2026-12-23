@@ -77,6 +77,8 @@ const ScriptedIo = struct {
     /// of allocating an fd. Lets a future test exercise the
     /// per-server fallback path.
     next_socket_err: ?anyerror = null,
+    /// Refuse to submit any `socket()` op.
+    refuse_socket: bool = false,
 
     const OperationKind = enum {
         socket,
@@ -112,6 +114,8 @@ const ScriptedIo = struct {
         // close on the same fd would `unreachable` in `posix.close()`
         // on `EBADF`. If a test path failed before reaching deliver,
         // fds leak for the lifetime of the test process — acceptable.
+        // Queries free themselves once every completion has come back.
+        self.tick(1024) catch {};
         self.open_fds.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.timers.deinit(self.allocator);
@@ -159,9 +163,8 @@ const ScriptedIo = struct {
     /// Fire every armed timer (used by tests that want to drive the
     /// timeout path explicitly). Most happy-path tests never call
     /// this; they reach `deliver()` first and `cancelPerServerTimeout
-    /// / cancelTotalTimeout` rewrite the timer entries' results to
-    /// `error.OperationCanceled` — which the timeout callbacks
-    /// ignore.
+    /// / cancelTotalTimeout` move the timer entries to the FIFO with
+    /// `error.OperationCanceled` — which the timeout callbacks ignore.
     fn fireTimers(self: *ScriptedIo, max_iters: u32) !void {
         var iters: u32 = 0;
         while (self.timers.items.len > 0 and iters < max_iters) : (iters += 1) {
@@ -176,6 +179,7 @@ const ScriptedIo = struct {
 
     pub fn socket(self: *ScriptedIo, op: ifc.SocketOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         _ = op; // family / sock_type / protocol ignored by ScriptedIo
+        if (self.refuse_socket) return error.SubmissionQueueFull;
         try self.record(.socket);
         c.userdata = ud;
         c.callback = cb;
@@ -315,6 +319,11 @@ const ScriptedIo = struct {
         // fires with a no-op `cancel` result via the non-timer FIFO.
         rewriteCanceled(self.pending.items, op.target);
         rewriteCanceled(self.timers.items, op.target);
+        for (self.timers.items, 0..) |timer, i| {
+            if (timer.completion != op.target) continue;
+            try self.pending.append(self.allocator, self.timers.orderedRemove(i));
+            break;
+        }
         try self.pending.append(self.allocator, .{
             .completion = c,
             .result = .{ .cancel = {} },
@@ -646,6 +655,50 @@ test "DnsResolverOf.resolveAsync: A query resolves and caches answer" {
         .resolved => |addr| try testing.expectEqual(@as(u16, 9090), addr.getPort()),
         else => return error.UnexpectedNonResolved,
     }
+}
+
+test "a lookup can be abandoned at any point" {
+    const servers = [_]net.Address{net.Address.initIp4(.{ 9, 9, 9, 9 }, 53)};
+    const host = "abandoned.varuna.local";
+    var resp_buf: [512]u8 = undefined;
+    const response = resp_buf[0..try buildAResponse(&resp_buf, 1, host, .{ 192, 0, 2, 1 }, 60)];
+
+    // One completion more each time, until the lookup finishes.
+    var steps: u32 = 0;
+    var finished = false;
+    while (!finished) : (steps += 1) {
+        var io = ScriptedIo.init(testing.allocator);
+        defer io.deinit();
+        try io.pushRecv(response);
+        var resolver = try ScriptedResolver.init(testing.allocator, &io, .{ .servers = &servers, .test_txid_override = 1 });
+        defer resolver.deinit(testing.allocator);
+
+        var capture = ResolverCapture{};
+        const job = (try resolver.resolveAsync(host, 80, &capture, resolverCaptureCallback)).pending;
+        try io.tick(steps);
+        finished = capture.delivered;
+        job.destroy();
+
+        // Whatever the query still had in flight must find it alive.
+        try io.tick(64);
+        try io.fireTimers(64);
+        try testing.expectEqual(finished, capture.delivered);
+    }
+}
+
+test "a lookup that cannot start leaves no timer behind" {
+    var io = ScriptedIo.init(testing.allocator);
+    defer io.deinit();
+    io.refuse_socket = true;
+    const servers = [_]net.Address{net.Address.initIp4(.{ 9, 9, 9, 9 }, 53)};
+    var resolver = try ScriptedResolver.init(testing.allocator, &io, .{ .servers = &servers });
+    defer resolver.deinit(testing.allocator);
+
+    var capture = ResolverCapture{};
+    try testing.expectError(error.SubmissionQueueFull, resolver.resolveAsync("x.test", 80, &capture, resolverCaptureCallback));
+    try io.tick(64);
+    try io.fireTimers(64);
+    try testing.expect(!capture.delivered);
 }
 
 test "HttpExecutorOf custom DNS consumes resolver callback path" {
