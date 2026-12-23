@@ -1563,6 +1563,13 @@ pub fn build(b: *std.Build) void {
     perf_history_cmd.addPassthruArgs();
     perf_history_step.dependOn(&perf_history_cmd.step);
 
+    const perf_large_install_step = b.step("perf-large-install", "Add many small torrents to a daemon, and measure how long its event loop pauses");
+    const perf_large_install_cmd = b.addRunArtifact(automation_exe);
+    perf_large_install_cmd.addArg("large-install");
+    perf_large_install_cmd.step.dependOn(b.getInstallStep());
+    perf_large_install_cmd.addPassthruArgs();
+    perf_large_install_step.dependOn(&perf_large_install_cmd.step);
+
     const perf_real_torrents_step = b.step("perf-real-torrents", "Measure real public torrent downloads through the Zig automation harness");
     const perf_real_torrents_cmd = b.addRunArtifact(automation_exe);
     perf_real_torrents_cmd.addArgs(&.{ "real-torrents", "--skip-build", "--zig-exe", b.graph.zig_exe });

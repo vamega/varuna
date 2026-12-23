@@ -5,6 +5,7 @@ const swarm_scenarios = @import("swarm_scenarios.zig");
 const qbittorrent = @import("qbittorrent.zig");
 const syscall_policy = @import("syscall_policy.zig");
 const perf_history = @import("perf_history.zig");
+const large_install = @import("large_install.zig");
 const verify = @import("verify.zig");
 
 const apiLogin = harness.apiLogin;
@@ -285,6 +286,8 @@ pub fn main(init: std.process.Init) !void {
         try syscall_policy.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "perf-history")) {
         try perf_history.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "large-install")) {
+        try large_install.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "backend-swarm")) {
         try runBackendSwarmMatrix(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "real-torrents")) {
@@ -354,6 +357,7 @@ fn printUsage() void {
         \\  setup-worktree prepare a git worktree for Varuna development
         \\  syscalls       trace daemons in a transfer and check them against the io_uring policy
         \\  perf-history   measure a fixed transfer, and compare with earlier measurements
+        \\  large-install  add many torrents, and measure how long the event loop pauses
         \\  validate-strace validate strace -c output against daemon IO policy
         \\  large-transfer run daemon transfer stress cases
         \\  daemon-swarm   run tools-seeder to daemon-downloader smoke test
@@ -2243,6 +2247,7 @@ test {
     _ = @import("checks.zig");
     _ = @import("syscall_policy.zig");
     _ = @import("perf_history.zig");
+    _ = @import("large_install.zig");
     _ = @import("verify.zig");
     _ = @import("harness.zig");
     _ = api_compat;
