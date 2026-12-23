@@ -4,13 +4,4 @@
 //! they get further and find other things. When you fix a bug, delete its
 //! switch here and what uses it. `--with NAME` turns one on, `--all` all.
 
-const std = @import("std");
-
-pub const Known = struct {
-    /// A call for a torrent that the daemon still restores after its start is
-    /// answered with 200 and forgotten.
-    early_calls: bool = false,
-    /// A tag or limit that is removed while the worker thread of a new torrent
-    /// starts comes back, because the thread has read it from the database.
-    cleared_settings: bool = false,
-};
+pub const Known = struct {};

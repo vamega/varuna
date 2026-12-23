@@ -223,15 +223,15 @@ test "a removed torrent leaves nothing behind, even if a change comes late" {
     } } };
     const everything =
         \\SELECT (SELECT count(*) FROM torrents) + (SELECT count(*) FROM torrent_metainfo) +
-        \\ (SELECT count(*) FROM pieces) + (SELECT count(*) FROM transfer_stats) +
+        \\ (SELECT count(*) FROM piece_sets) + (SELECT count(*) FROM transfer_stats) +
         \\ (SELECT count(*) FROM torrent_categories) + (SELECT count(*) FROM torrent_tags) +
         \\ (SELECT count(*) FROM rate_limits) + (SELECT count(*) FROM share_limits) +
         \\ (SELECT count(*) FROM info_hash_v2) + (SELECT count(*) FROM tracker_overrides) +
         \\ (SELECT count(*) FROM queue_positions) + (SELECT count(*) FROM pending_deletions)
     ;
     try store.apply(&.{ add(full), stats, pieces });
-    // The metainfo, 2 pieces, 2 tags and 2 trackers, and one row in the others.
-    try testing.expectEqual(14, try fixture.number(everything));
+    // The metainfo, 2 tags and 2 trackers, and one row in the others.
+    try testing.expectEqual(13, try fixture.number(everything));
     try store.apply(&.{.{ .remove = .{ .info_hash = full.info_hash } }});
     try testing.expectEqual(0, try fixture.number(everything));
     try store.apply(&.{ stats, pieces, checked, patch });
@@ -357,7 +357,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(1, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(2, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -371,11 +371,37 @@ test "a database from before torrents were kept opens with its data" {
     try testing.expectEqual(20, db.loadTransferStats(hash(1)).total_downloaded);
 }
 
+test "the upgrade keeps the finished pieces and makes the file small" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    const count = 9000;
+    const stored = "x'0101010101010101010101010101010101010101'";
+    // Version 1. Every third piece of one torrent is missing, and the other
+    // torrent has one piece. A row with a piece that no torrent has is damage.
+    try fixture.sql("PRAGMA journal_mode=wal;\n" ++
+        "CREATE TABLE pieces (info_hash BLOB NOT NULL, piece_index INTEGER NOT NULL,\n" ++
+        "  completed_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (info_hash, piece_index));\n" ++
+        "WITH RECURSIVE p(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM p WHERE i < 8999)\n" ++
+        "  INSERT INTO pieces (info_hash, piece_index) SELECT " ++ stored ++ ", i FROM p WHERE i % 3 > 0;\n" ++
+        "INSERT INTO pieces (info_hash, piece_index) VALUES (" ++ stored ++ ", -1), (x'0202020202020202020202020202020202020202', 5000);");
+    try testing.expect(try fixture.number("PRAGMA page_count") > 100);
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    for ([_]u8{ 1, 2 }) |byte| {
+        var pieces = try Bitfield.init(arena, count);
+        _ = try store.loadPieces(hash(byte), &pieces);
+        for (0..count) |i| try testing.expectEqual(if (byte == 1) i % 3 > 0 else i == 5000, pieces.has(@intCast(i)));
+    }
+    try testing.expect(try fixture.number("PRAGMA page_count") < 50);
+    try testing.expectEqual(0, try fixture.number("PRAGMA freelist_count"));
+}
+
 test "a database from a newer varuna is refused and left alone" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena.allocator();
-    try fixture.sql("CREATE TABLE torrents (future TEXT); INSERT INTO torrents VALUES ('x'); PRAGMA user_version = 2");
+    try fixture.sql("CREATE TABLE torrents (future TEXT); INSERT INTO torrents VALUES ('x'); PRAGMA user_version = 3");
     const before = try fs.cwd().readFileAlloc(arena, fixture.path, 1 << 20);
     try testing.expectError(error.SqliteSchemaTooNew, TorrentStore.open(fixture.path));
     try testing.expectError(error.SqliteSchemaTooNew, ResumeDb.open(fixture.path));

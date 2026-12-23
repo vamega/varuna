@@ -10,6 +10,7 @@ const varuna = @import("varuna");
 const ifc = varuna.io.io_interface;
 const kernel_loans = varuna.io.kernel_loans;
 const rpc = varuna.rpc.server;
+const BodyStream = varuna.rpc.body_stream.BodyStream;
 const SimIO = varuna.io.sim_io.SimIO;
 const Server = rpc.ApiServerOf(SimIO);
 
@@ -32,6 +33,7 @@ const Client = struct {
     text: std.ArrayList(u8) = .empty,
     connected: bool = false,
     done: bool = false,
+    leaving: bool = false,
 
     fn connect(self: *Client, io: *SimIO, port: u16) !void {
         try io.connect(.{ .fd = self.fd, .addr = .initIp4(.{ 127, 0, 0, 1 }, port) }, &self.c, self, onConnect);
@@ -52,7 +54,7 @@ const Client = struct {
     fn onRecv(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
         const self: *Client = @ptrCast(@alignCast(ud.?));
         const n = result.recv catch 0;
-        if (n == 0) {
+        if (n == 0 or self.leaving) {
             self.done = true;
             return .disarm;
         }
@@ -217,5 +219,205 @@ test "a client that reads slowly gets the whole answer" {
             try io.tick(1);
         } else return error.AnswerNotFinished;
         try testing.expect(client.received > body_size);
+    }
+}
+
+/// A reply whose parts have the lengths in `lengths`, and which may then fail.
+const FakeWalk = struct {
+    next_part: usize = 0,
+
+    var lengths: []const usize = &.{};
+    var fails: bool = false;
+    var alive: u32 = 0;
+    /// How often the handler puts a request off before it answers it.
+    var put_off: u32 = 0;
+    var put_off_left: u32 = 0;
+    /// The last character of each path that was asked for.
+    var paths: std.ArrayList(u8) = .empty;
+
+    fn respond(allocator: std.mem.Allocator, request: rpc.Request) rpc.Response {
+        paths.append(testing.allocator, request.path[request.path.len - 1]) catch unreachable;
+        if (put_off_left > 0) {
+            put_off_left -= 1;
+            return .{ .again = true };
+        }
+        put_off_left = put_off;
+        const walk = testing.allocator.create(FakeWalk) catch unreachable;
+        walk.* = .{};
+        alive += 1;
+        return BodyStream.respond(testing.allocator, allocator, walk);
+    }
+
+    pub fn isShort(_: *const FakeWalk) bool {
+        return false;
+    }
+
+    pub fn next(self: *FakeWalk, out: *std.Io.Writer) BodyStream.Error!bool {
+        const part = self.next_part;
+        self.next_part += 1;
+        if (part == lengths.len) {
+            std.debug.assert(fails);
+            return error.OutOfMemory;
+        }
+        try out.splatByteAll('a' + @as(u8, @intCast(part)), lengths[part]);
+        return fails or part + 1 < lengths.len;
+    }
+
+    pub fn deinit(self: *FakeWalk) void {
+        alive -= 1;
+        testing.allocator.destroy(self);
+    }
+
+    fn appendAll(out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+        for (lengths, 'a'..) |length, char| try out.appendNTimes(allocator, @intCast(char), length);
+    }
+};
+
+/// What a client receives until the server closes the connection, or until
+/// `leave_after` bytes, when the client closes it.
+fn receiveParts(seed: u64, request: []const u8, leave_after: usize) !std.ArrayList(u8) {
+    FakeWalk.paths.clearAndFree(testing.allocator);
+    var io = try SimIO.init(testing.allocator, .{ .seed = seed });
+    defer io.deinit();
+    var server = try Server.init(testing.allocator, &io, "127.0.0.1", 0);
+    server.setHandler(FakeWalk.respond);
+    try server.submitAccept();
+    var client: Client = .{ .fd = try Socket.open(&io) };
+    errdefer client.text.deinit(testing.allocator);
+    {
+        defer {
+            client.leaving = true;
+            server.deinit();
+            io.closeSocket(client.fd);
+            io.endAll() catch unreachable;
+        }
+        try client.connect(&io, io.localAddress(server.listen_fd).?.getPort());
+        while (server.clients[0].fd < 0) try io.tick(1);
+        try io.pushSocketRecvBytes(server.clients[0].fd, request);
+        try io.recv(.{ .fd = client.fd, .buf = &client.buf }, &client.recv, &client, Client.onRecv);
+        for (0..100_000) |_| {
+            if (client.done or client.received >= leave_after) break;
+            try io.tick(1);
+            try io.advance(std.time.ns_per_ms);
+        } else return error.AnswerNotFinished;
+    }
+    try testing.expectEqual(0, FakeWalk.alive);
+    return client.text;
+}
+
+/// Reads one reply in chunks from the begin of `text`, and returns its body.
+fn takeChunked(allocator: std.mem.Allocator, text: *[]const u8) ![]u8 {
+    const head_end = (std.mem.find(u8, text.*, "\r\n\r\n") orelse return error.NoHeader) + 4;
+    const head = text.*[0..head_end];
+    try testing.expect(std.mem.find(u8, head, "Transfer-Encoding: chunked\r\n") != null);
+    try testing.expect(std.mem.find(u8, head, "Content-Length") == null);
+    text.* = text.*[head_end..];
+    var body: std.ArrayList(u8) = .empty;
+    while (true) {
+        const line_end = std.mem.find(u8, text.*, "\r\n") orelse return error.ReplyIsCut;
+        const size = try std.fmt.parseInt(usize, text.*[0..line_end], 16);
+        text.* = text.*[line_end + 2 ..];
+        if (text.len < size + 2) return error.ReplyIsCut;
+        try body.appendSlice(allocator, text.*[0..size]);
+        try testing.expectEqualStrings("\r\n", text.*[size..][0..2]);
+        text.* = text.*[size + 2 ..];
+        if (size == 0) return body.items;
+    }
+}
+
+test "a reply in parts arrives whole, and the connection takes the next request" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    FakeWalk.fails = false;
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
+    for ([_][]const usize{
+        &.{ 0, 5, 0, 0, body_size, 1 },
+        &.{ 7, 0, 3 },
+        &.{ 0, 0, 2 },
+        &.{ 4, 0 },
+    }) |lengths| {
+        FakeWalk.lengths = lengths;
+        var expected: std.ArrayList(u8) = .empty;
+        try FakeWalk.appendAll(&expected, a);
+        for (0..8) |seed| {
+            const request = "GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            var text = try receiveParts(seed, request, std.math.maxInt(usize));
+            defer text.deinit(testing.allocator);
+            var rest: []const u8 = text.items;
+            try testing.expectEqualStrings("12", FakeWalk.paths.items);
+            for (0..2) |_| try testing.expectEqualStrings(expected.items, try takeChunked(a, &rest));
+            try testing.expectEqual(0, rest.len);
+        }
+    }
+}
+
+test "a request that is put off is answered later, before the next one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    FakeWalk.fails = false;
+    FakeWalk.lengths = &.{ 7, 0, 3 };
+    FakeWalk.put_off = 2;
+    FakeWalk.put_off_left = 2;
+    defer {
+        FakeWalk.put_off = 0;
+        FakeWalk.put_off_left = 0;
+        FakeWalk.paths.clearAndFree(testing.allocator);
+    }
+    for (0..8) |seed| {
+        const request = "GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        var text = try receiveParts(seed, request, std.math.maxInt(usize));
+        defer text.deinit(testing.allocator);
+        try testing.expectEqualStrings("111222", FakeWalk.paths.items);
+        var rest: []const u8 = text.items;
+        for (0..2) |_| try testing.expectEqual(10, (try takeChunked(a, &rest)).len);
+        try testing.expectEqual(0, rest.len);
+    }
+}
+
+test "a client of HTTP/1.0 gets a reply in parts without chunks" {
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
+    FakeWalk.fails = false;
+    FakeWalk.lengths = &.{ 0, 5, 0, body_size, 1 };
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(testing.allocator);
+    try FakeWalk.appendAll(&expected, testing.allocator);
+    var text = try receiveParts(1, "GET / HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n", std.math.maxInt(usize));
+    defer text.deinit(testing.allocator);
+    const head_end = std.mem.find(u8, text.items, "\r\n\r\n").? + 4;
+    try testing.expect(std.mem.find(u8, text.items[0..head_end], "chunked") == null);
+    try testing.expectEqualStrings(expected.items, text.items[head_end..]);
+}
+
+test "a reply that fails halfway does not look complete" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
+    FakeWalk.fails = true;
+    {
+        FakeWalk.lengths = &.{ 0, 100 };
+        var text = try receiveParts(1, request, std.math.maxInt(usize));
+        defer text.deinit(testing.allocator);
+        var rest: []const u8 = text.items;
+        try testing.expectError(error.ReplyIsCut, takeChunked(arena.allocator(), &rest));
+    }
+    {
+        // Nothing was sent yet, so there can be a proper error.
+        FakeWalk.lengths = &.{ 0, 0 };
+        var text = try receiveParts(1, request, std.math.maxInt(usize));
+        defer text.deinit(testing.allocator);
+        try testing.expect(std.mem.startsWith(u8, text.items, "HTTP/1.1 500 "));
+    }
+}
+
+test "a reply in parts is given up when the client leaves" {
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
+    FakeWalk.fails = false;
+    FakeWalk.lengths = &.{ 10, body_size, body_size };
+    for (0..16) |seed| {
+        var text = try receiveParts(seed, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 1 + seed * 20_000);
+        text.deinit(testing.allocator);
     }
 }

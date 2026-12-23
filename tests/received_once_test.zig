@@ -110,7 +110,7 @@ const Download = struct {
             const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/f", .{port});
             const seeds = try a.create(WebSeedManager); // owned by the event loop
             seeds.* = try WebSeedManager.init(a, &.{url}, "f", false, self.session.metainfo.files, opts.piece_size, total);
-            self.el.getTorrentContext(self.tid).?.web_seed_manager = seeds;
+            try self.el.setWebSeeds(self.tid, seeds);
         }
     }
 

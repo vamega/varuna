@@ -8,6 +8,7 @@ const net = @import("net_compat");
 const thread = @import("thread_compat");
 const RealIO = backend.RealIO;
 const scratch = @import("scratch.zig");
+const BodyStream = @import("body_stream.zig").BodyStream;
 
 const log = std.log.scoped(.rpc_server);
 
@@ -16,6 +17,8 @@ const recv_buf_size = 8192;
 const header_buf_size = 512;
 const retained_recv_buf_limit = 256 * 1024;
 const max_request_size = 4 * 1024 * 1024; // 4 MiB max for torrent uploads
+/// See `Response.again`.
+const again_delay_ns = 20 * std.time.ns_per_ms;
 pub const response_header_inline_size = header_buf_size;
 
 /// Per-slot bump-arena slab size (Stage 2 zero-alloc plan, see
@@ -453,6 +456,11 @@ pub fn ApiServerOf(comptime IO: type) type {
                 return .disarm;
             };
             if (complete) {
+                if (client.stream) |stream| if (!stream.done) {
+                    stream.out.clearRetainingCapacity();
+                    self.stepStream(slot);
+                    return .disarm;
+                };
                 if (!client.keep_alive) {
                     self.closeClient(slot);
                     return .disarm;
@@ -474,8 +482,86 @@ pub fn ApiServerOf(comptime IO: type) type {
             return .disarm;
         }
 
+        // ── Replies in parts ──────────────────────────────────
+
+        /// Make the next part of the reply, and send it. A walk that has found
+        /// nothing yet goes on in the next pass of the event loop.
+        fn stepStream(self: *Self, slot: u8) void {
+            const client = &self.clients[slot];
+            const stream = client.stream.?;
+            if (stream.out.written().len == 0) stream.next() catch |err| {
+                // Without its end, the client sees that the reply is not complete.
+                const planned = client.stream_response orelse return self.closeClient(slot);
+                var failure = stream.failureOf(err);
+                if (failure.extra_headers == null) failure.extra_headers = planned.extra_headers;
+                self.sendResponse(slot, failure);
+                return;
+            };
+            if (stream.out.written().len == 0 and !stream.done) {
+                self.submitPause(slot, 0) catch self.closeClient(slot);
+                return;
+            }
+            self.sendPart(slot) catch self.closeClient(slot);
+        }
+
+        fn sendPart(self: *Self, slot: u8) !void {
+            const client = &self.clients[slot];
+            const stream = client.stream.?;
+            const size = stream.out.written().len;
+            var head: std.Io.Writer = .fixed(&client.header_inline);
+            if (client.stream_response) |response| {
+                std.debug.assert(size > 0);
+                try writeStreamHeader(&head, response, client.chunked, client.keep_alive);
+                client.stream_response = null;
+            } else if (client.chunked and size > 0) try head.writeAll("\r\n");
+            if (client.chunked) {
+                if (size > 0) try head.print("{x}\r\n", .{size});
+                if (stream.done) try stream.out.writer.writeAll("\r\n0\r\n\r\n");
+            }
+            client.header_buf = head.buffered();
+            client.header_offset = 0;
+            client.body = stream.out.written();
+            client.body_offset = 0;
+            // Only without chunks, where the end of the connection ends the reply.
+            if (head.end == 0 and client.body.len == 0) return error.EndOfStream;
+            try self.submitSend(slot);
+        }
+
+        fn submitPause(self: *Self, slot: u8, delay_ns: u64) !void {
+            const client = &self.clients[slot];
+            const op = &client.pause_op;
+            op.server = self;
+            op.slot = slot;
+            op.gen = self.client_generations[slot];
+            self.ops_in_flight += 1;
+            errdefer self.ops_in_flight -= 1;
+            try self.io.timeout(.{ .ns = delay_ns }, &op.completion, op, apiPauseComplete);
+        }
+
+        fn apiPauseComplete(
+            userdata: ?*anyopaque,
+            _: *io_interface.Completion,
+            _: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
+            const self: *Self = @ptrCast(@alignCast(op.server));
+            self.ops_in_flight -= 1;
+            if (self.isLiveClient(op.slot, op.gen)) {
+                if (self.clients[op.slot].stream != null) self.stepStream(op.slot) else self.processBufferedRequest(op.slot);
+            }
+            return .disarm;
+        }
+
         fn sendResponse(self: *Self, slot: u8, response: Response) void {
             const client = &self.clients[slot];
+            if (response.stream) |stream| {
+                releaseClientResponse(self, client);
+                client.stream = stream;
+                client.stream_response = response;
+                if (!client.chunked) client.keep_alive = false;
+                self.stepStream(slot);
+                return;
+            }
             var owned_body = response.owned_body;
             errdefer if (owned_body) |owned| {
                 if (!ownedBodyManagedByArena(client, owned)) self.allocator.free(owned);
@@ -568,6 +654,8 @@ pub fn ApiServerOf(comptime IO: type) type {
                 return;
             };
 
+            // HTTP/1.0 has no chunks. There a reply in parts ends with the connection.
+            client.chunked = !parsed.request.is_http_1_0;
             client.keep_alive = parsed.request.keep_alive;
 
             client.request_len = parsed.consumed_len;
@@ -581,6 +669,10 @@ pub fn ApiServerOf(comptime IO: type) type {
             const handler_allocator = ensureRequestArena(self, client) catch self.allocator;
 
             const response = self.handler(handler_allocator, parsed.request);
+            if (response.again) {
+                self.submitPause(slot, again_delay_ns) catch self.closeClient(slot);
+                return;
+            }
             self.sendResponse(slot, response);
         }
 
@@ -674,6 +766,7 @@ pub const Request = struct {
     cookie_sid: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     keep_alive: bool = false,
+    is_http_1_0: bool = false,
 };
 
 pub const Response = struct {
@@ -683,6 +776,11 @@ pub const Response = struct {
     owned_body: ?[]u8 = null, // if set, freed after send
     extra_headers: ?[]const u8 = null, // optional extra headers (e.g. Set-Cookie)
     owned_extra_headers: ?[]u8 = null, // if set, freed after send
+    /// The request must wait for something. The server sends nothing, and gives
+    /// it to the handler again in a moment. The other fields are not used.
+    again: bool = false,
+    /// If set, it makes the body, and the server frees it.
+    stream: ?*BodyStream = null,
 };
 
 pub const ApiClient = struct {
@@ -702,6 +800,11 @@ pub const ApiClient = struct {
     owned_body: ?[]u8 = null,
     body_offset: usize = 0,
     keep_alive: bool = false,
+    /// Makes the body in parts.
+    stream: ?*BodyStream = null,
+    /// The reply of `stream`, until its header is sent.
+    stream_response: ?Response = null,
+    chunked: bool = true,
     send_iov: [2]posix.iovec_const = undefined,
     send_msg: posix.msghdr_const = std.mem.zeroes(posix.msghdr_const),
     /// Per-slot tiered bump arena for response building (Stage 2 zero-alloc
@@ -718,6 +821,8 @@ pub const ApiClient = struct {
     /// most one in-flight send at any time, so static storage suffices.
     recv_op: ClientOp = .{},
     send_op: ClientOp = .{},
+    /// For the wait until the next pass of the event loop, never during a send.
+    pause_op: ClientOp = .{},
 };
 
 const ParsedRequest = struct {
@@ -789,6 +894,7 @@ fn parseRequest(data: []const u8) ?ParsedRequest {
             .cookie_sid = cookie_sid,
             .content_type = content_type,
             .keep_alive = keep_alive,
+            .is_http_1_0 = std.mem.eql(u8, version, "HTTP/1.0"),
         },
         .consumed_len = consumed_len,
     };
@@ -832,6 +938,17 @@ pub fn writeResponseHeader(dest: []u8, response: Response, keep_alive: bool) ![]
     }
     try writer.writeAll("\r\n");
     return dest[0..writer.end];
+}
+
+fn writeStreamHeader(writer: *std.Io.Writer, response: Response, chunked: bool, keep_alive: bool) !void {
+    try writer.print("HTTP/1.1 {} {s}\r\nContent-Type: {s}\r\n{s}Connection: {s}\r\n{s}\r\n", .{
+        response.status,
+        statusText(response.status),
+        response.content_type,
+        if (chunked) "Transfer-Encoding: chunked\r\n" else "",
+        if (keep_alive) "keep-alive" else "close",
+        response.extra_headers orelse "",
+    });
 }
 
 /// Pre-allocate per-slot request arenas (Stage 2 zero-alloc plan).  Called
@@ -917,6 +1034,9 @@ fn releaseClientResponse(self: anytype, client: *ApiClient) void {
     client.header_offset = 0;
     client.body = "";
     client.body_offset = 0;
+    if (client.stream) |stream| stream.deinit();
+    client.stream = null;
+    client.stream_response = null;
     releaseOwnedResponseBody(self.allocator, client);
 }
 
