@@ -49,10 +49,12 @@ class Tracker(http.server.BaseHTTPRequestHandler):
             body = BY_URL.data
         else:
             Tracker.announces.append(self.path)
-            body = bencode({"interval": 1800, "peers": b""})
+            # qBittorrent delays a reannounce until the minimum has passed.
+            body = bencode({"interval": 1800, "min interval": 1, "peers": b""})
         self.send_response(200)
         self.send_header("Content-Type", "application/x-bittorrent")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
