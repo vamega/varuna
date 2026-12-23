@@ -2286,6 +2286,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.enforceBans();
             }
 
+            // Not earlier, because the backend must not move from here on.
+            if (self.hasher) |h| if (!h.hasWaker()) h.setWaker(self.io.waker());
             self.closeRetiredStores();
             file_space_mod.step(self);
             self.retryStalledSends();
@@ -2323,7 +2325,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Drain any io_interface CQEs that were produced by callbacks
             // re-arming during the dispatch above (e.g. submitHeaderRecv
             // chained from a body-recv callback).
-            self.io.tick(0) catch |err| {
+            self.io.flush() catch |err| {
                 log.warn("io tick (post-flush): {s}", .{@errorName(err)});
             };
 

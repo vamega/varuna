@@ -75,6 +75,7 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const Wakeup = @import("wakeup.zig").Wakeup;
 const FailedRearms = @import("failed_rearms.zig").FailedRearms;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
@@ -281,7 +282,7 @@ const TimerHeap = struct {
 pub const EpollPosixIO = struct {
     allocator: std.mem.Allocator,
     epoll_fd: posix.fd_t,
-    wakeup_ctx: *posix.fd_t,
+    wakeup: *Wakeup,
     /// Cross-thread wakeup primitive. The blocking-op thread pool writes a
     /// `u64` to this fd whenever a worker pushes a result; we read it
     /// inside `tick` to drain accumulated wake counts (eventfd semantics
@@ -298,7 +299,7 @@ pub const EpollPosixIO = struct {
     cached_now_ns: u64 = 0,
     /// Blocking-op worker thread pool. Regular-file operations and blocking
     /// namespace/metadata/socket setup syscalls run here. Workers signal
-    /// completion via `wakeup_fd` (see `wakeFromPool`).
+    /// completion via `wakeup_fd` (see `Wakeup.notify`).
     pool: *BlockingOpPool,
     /// Scratch buffer for `pool.drainCompletedInto`. Reused across
     /// ticks; sized lazily as the pool grows. Owned by EpollPosixIO so
@@ -336,9 +337,9 @@ pub const EpollPosixIO = struct {
         const wakeup_fd: posix.fd_t = @intCast(efd_rc);
         errdefer posix.close(wakeup_fd);
 
-        const wakeup_ctx = try allocator.create(posix.fd_t);
-        errdefer allocator.destroy(wakeup_ctx);
-        wakeup_ctx.* = wakeup_fd;
+        const wakeup = try allocator.create(Wakeup);
+        errdefer allocator.destroy(wakeup);
+        wakeup.* = .{ .fd = wakeup_fd };
 
         var ev: linux.epoll_event = .{
             .events = linux.EPOLL.IN,
@@ -358,12 +359,12 @@ pub const EpollPosixIO = struct {
             .pending_capacity = config.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
-        pool.setWakeup(wakeup_ctx, wakeFromPool);
+        pool.setWakeup(wakeup, Wakeup.notify);
 
         return .{
             .allocator = allocator,
             .epoll_fd = epoll_fd,
-            .wakeup_ctx = wakeup_ctx,
+            .wakeup = wakeup,
             .wakeup_fd = wakeup_fd,
             .timers = timers,
             .pool = pool,
@@ -376,7 +377,7 @@ pub const EpollPosixIO = struct {
     /// heap-stable fd pointer, so by-value backend construction through
     /// `backend.initOneshot` and `backend.initEventLoop` is safe.
     pub fn bindWakeup(self: *EpollPosixIO) void {
-        self.pool.setWakeup(self.wakeup_ctx, wakeFromPool);
+        self.pool.setWakeup(self.wakeup, Wakeup.notify);
     }
 
     pub fn deinit(self: *EpollPosixIO) void {
@@ -387,22 +388,18 @@ pub const EpollPosixIO = struct {
         self.pool_swap.deinit(self.allocator);
         self.fd_registrations.deinit();
         self.timers.deinit();
-        self.allocator.destroy(self.wakeup_ctx);
+        self.allocator.destroy(self.wakeup);
         posix.close(self.wakeup_fd);
         posix.close(self.epoll_fd);
         self.* = undefined;
     }
 
-    /// Wakeup hook handed to the blocking-op pool. Workers invoke this
-    /// after pushing a result; the eventfd write makes
-    /// `epoll_pwait` return so `tick` drains the pool's completed
-    /// queue. Best-effort — a write failure (eventfd full at u64::max,
-    /// effectively impossible) means the next tick will pick the
-    /// result up via `pool.drainCompletedInto` regardless.
-    fn wakeFromPool(ctx: ?*anyopaque) void {
-        const wakeup_fd: *const posix.fd_t = @ptrCast(@alignCast(ctx.?));
-        const val: u64 = 1;
-        _ = posix.write(wakeup_fd.*, std.mem.asBytes(&val)) catch {};
+    pub fn waker(self: *EpollPosixIO) ifc.Waker {
+        return self.wakeup.waker();
+    }
+
+    pub fn flush(self: *EpollPosixIO) !void {
+        return self.tick(0);
     }
 
     /// Fire-and-forget fd close. Best-effort removes the fd from epoll first
@@ -434,6 +431,7 @@ pub const EpollPosixIO = struct {
             self.drainFailedRearms(&fired);
             try self.fireExpiredTimers(&fired);
             try self.drainPool(&fired);
+            if (wait_at_least != 0 and self.wakeup.take()) fired += 1;
 
             if (self.active == 0) return;
             if (wait_at_least != 0 and fired >= wait_at_least) return;
