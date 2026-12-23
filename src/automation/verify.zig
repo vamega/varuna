@@ -195,6 +195,8 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.step("test-tui-pty");
     try list.step("test-daemon-swarm");
     try list.step("test-selective-download");
+    try list.step("test-syscalls");
+    list.last().programs = &.{"strace"};
     try list.items.appendSlice(shell.arena.allocator(), try swarm_scenarios.checkList(shell));
     if (mode == .quick) return list.items.items;
 

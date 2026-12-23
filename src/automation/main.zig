@@ -3,6 +3,7 @@ const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const swarm_scenarios = @import("swarm_scenarios.zig");
 const qbittorrent = @import("qbittorrent.zig");
+const syscall_policy = @import("syscall_policy.zig");
 const verify = @import("verify.zig");
 
 const apiLogin = harness.apiLogin;
@@ -278,6 +279,8 @@ pub fn main(init: std.process.Init) !void {
         try swarm_scenarios.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "qbittorrent")) {
         try qbittorrent.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "syscalls")) {
+        try syscall_policy.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "backend-swarm")) {
         try runBackendSwarmMatrix(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "real-torrents")) {
@@ -341,6 +344,7 @@ fn printUsage() void {
         \\  real-torrent-parity compare Varuna and qBittorrent public-torrent samples
         \\  tracker        run opentracker with an optional whitelist
         \\  setup-worktree prepare a git worktree for Varuna development
+        \\  syscalls       trace daemons in a transfer and check them against the io_uring policy
         \\  validate-strace validate strace -c output against daemon IO policy
         \\  large-transfer run daemon transfer stress cases
         \\  daemon-swarm   run tools-seeder to daemon-downloader smoke test
@@ -640,7 +644,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
         .transport = config.transport,
     });
 
-    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", config.strace_dir);
+    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", try syscallTrace(shell, config.strace_dir, "seed"));
     defer seed_daemon.stop();
     try shell.waitForService(&seed_daemon, seed_ports.api, 20_000);
     const seed_sid = try apiLogin(shell, seed_ports.api);
@@ -649,7 +653,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     try apiPostForm(shell, seed_ports.api, seed_sid, "/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{info_hash}));
     try waitForFirstTorrentComplete(shell, seed_ports.api, seed_sid, 30);
 
-    var download_daemon = try startDaemon(shell, download_daemon_dir, "download", config.strace_dir);
+    var download_daemon = try startDaemon(shell, download_daemon_dir, "download", try syscallTrace(shell, config.strace_dir, "download"));
     defer download_daemon.stop();
     try shell.waitForService(&download_daemon, download_ports.api, 20_000);
     const download_sid = try apiLogin(shell, download_ports.api);
@@ -800,7 +804,7 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
         .public = true,
     });
 
-    var daemon = try startDaemon(shell, daemon_dir, "real-torrents", null);
+    var daemon = try startDaemon(shell, daemon_dir, "real-torrents", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -1343,11 +1347,23 @@ fn runSetupWorktree(shell: *Shell, args: []const []const u8) !void {
     std.debug.print("worktree ready: {s}\n", .{worktree_abs});
 }
 
-fn runValidateStrace(_: *Shell, args: []const []const u8) !void {
+/// Traces a daemon of the swarm when `VARUNA_STRACE_DIR` is set.
+fn syscallTrace(shell: *Shell, dir: ?[]const u8, label: []const u8) ![]const []const u8 {
+    const path = dir orelse return &.{};
+    try shell.makePath(path);
+    return try syscall_policy.straceArgv(shell, path, label);
+}
+
+fn runValidateStrace(shell: *Shell, args: []const []const u8) !void {
     if (args.len != 1) {
-        std.debug.print("Usage: varuna-automation validate-strace <strace-summary-file>\n", .{});
+        std.debug.print("Usage: varuna-automation validate-strace <strace-summary-file | directory of VARUNA_STRACE_DIR>\n", .{});
         return error.InvalidArgument;
     }
+    if (fs.cwd().openDir(args[0], .{})) |opened| {
+        var dir = opened;
+        dir.close();
+        return try syscall_policy.check(shell, args[0]);
+    } else |_| {}
     const bytes = try fs.cwd().readFileAlloc(std.heap.page_allocator, args[0], 16 * 1024 * 1024);
     defer std.heap.page_allocator.free(bytes);
 
@@ -1484,7 +1500,7 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
         .ports = .{ .peer = seed_port, .api = seed_api_port },
         .data_dir = seed_root,
     });
-    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", null);
+    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", &.{});
     defer seed_daemon.stop();
     try shell.waitForService(&seed_daemon, seed_api_port, 20_000);
     const seed_sid = try apiLogin(shell, seed_api_port);
@@ -1496,7 +1512,7 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
         .ports = .{ .peer = daemon_peer_port, .api = api_port },
         .data_dir = daemon_download,
     });
-    var daemon = try startDaemon(shell, daemon_dir, "daemon", null);
+    var daemon = try startDaemon(shell, daemon_dir, "daemon", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -1509,7 +1525,7 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
         .ports = .{ .peer = dl2_port, .api = dl2_api_port },
         .data_dir = dl2_root,
     });
-    var dl2 = try startDaemon(shell, dl2_daemon_dir, "dl2", null);
+    var dl2 = try startDaemon(shell, dl2_daemon_dir, "dl2", &.{});
     defer dl2.stop();
     try shell.waitForService(&dl2, dl2_api_port, 20_000);
     const dl2_sid = try apiLogin(shell, dl2_api_port);
@@ -1573,7 +1589,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         \\web_seed_max_request_bytes = 4194304
         \\
     , .{ api_port, download_root, peer_port, peer_port }));
-    var daemon = try startDaemon(shell, daemon_dir, "web-seed", null);
+    var daemon = try startDaemon(shell, daemon_dir, "web-seed", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -1640,7 +1656,7 @@ fn runCtl(shell: *Shell) !void {
         \\pex = false
         \\
     , .{ api_port, work_dir, peer_port, peer_port }));
-    var daemon = try startDaemon(shell, work_dir, "ctl", null);
+    var daemon = try startDaemon(shell, work_dir, "ctl", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
 
@@ -1722,7 +1738,7 @@ fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {
         .ports = .{ .peer = seed_port, .api = seed_api_port },
         .data_dir = try shell.path(&.{ work_dir, "seed-root" }),
     });
-    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", null);
+    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", &.{});
     defer seed_daemon.stop();
     try shell.waitForService(&seed_daemon, seed_api_port, 20_000);
     const seed_sid = try apiLogin(shell, seed_api_port);
@@ -1734,7 +1750,7 @@ fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {
         .ports = .{ .peer = peer_port, .api = api_port },
         .data_dir = download_root,
     });
-    var daemon = try startDaemon(shell, daemon_dir, "selective", null);
+    var daemon = try startDaemon(shell, daemon_dir, "selective", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -2071,6 +2087,7 @@ test {
     _ = harness;
     _ = swarm_scenarios;
     _ = @import("checks.zig");
+    _ = @import("syscall_policy.zig");
     _ = @import("verify.zig");
     _ = @import("harness.zig");
     _ = api_compat;

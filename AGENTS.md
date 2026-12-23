@@ -121,6 +121,7 @@ Core commands:
 - `zig build perf-real-torrent-parity -- ...`
 - `zig build test-web-seed-e2e`
 - `zig build test-ctl-e2e`
+- `zig build test-syscalls`
 - `zig build validate-strace -- <strace-summary-file>`
 - `zig build trace-syscalls -- ...`
 - `zig build perf-stat -- ...`
@@ -184,7 +185,7 @@ Allowed daemon exceptions (background threads only):
 
 **Do not spawn background threads for I/O.** If something needs to happen concurrently, submit it as io_uring SQEs. Background threads are only for CPU-bound work (hashing) and APIs that cannot use io_uring (SQLite, DNS without c-ares). The multi-tracker announce thread pool and the `startWorker` blocking-I/O patterns are known violations being removed.
 
-When adding daemon I/O, use the ring or event loop and verify with `strace -f -yy -c` that it routes through `io_uring_enter`.
+When adding daemon I/O, use the ring or event loop and run `zig build test-syscalls`: it traces daemons in a real transfer and names every file or network call outside `io_uring`, with its stack. A new exception needs a rule in `src/automation/syscall_policy.zig` and a line in this section.
 
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 

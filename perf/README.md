@@ -29,8 +29,12 @@ On Ubuntu and WSL, `/usr/bin/perf` may be a wrapper script that refuses to run u
 
 These commands build `varuna` first and then run it under the selected tool. Pass normal `varuna` CLI arguments after `--`.
 
+`banner` is not a command of the daemon, which ignores it: these examples start the real daemon, with the settings and the data under your HOME, on port 6881 and with DHT. Use another HOME and a configuration file to measure without touching those.
+
 - `zig build trace-syscalls -- banner`
   Writes a full syscall trace to `perf/output/strace.log`.
+- `zig build test-syscalls`
+  Traces daemons in a real transfer and fails on a file or network call outside `io_uring`, with its stack. The exceptions are a table in `src/automation/syscall_policy.zig`.
 - `zig build perf-stat -- banner`
   Writes `perf stat` counters to `perf/output/perf-stat.txt`.
 - `zig build perf-record -- banner`

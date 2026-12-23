@@ -17,6 +17,8 @@ info_hash: []const u8,
 sid: []const u8 = "",
 process: ?Shell.ManagedProcess = null,
 starts: usize = 0,
+/// A program that runs the daemon, such as strace.
+prefix: []const []const u8 = &.{},
 
 pub const Options = struct {
     /// What the node has before it adds the torrent.
@@ -59,7 +61,7 @@ pub fn start(self: *Node) !void {
     self.starts += 1;
     try harness.writeDaemonConfig(self.shell, self.dir, self.config);
     const label = try self.shell.fmt("{s}-{d}", .{ self.name, self.starts });
-    self.process = try harness.startDaemon(self.shell, self.dir, label, null);
+    self.process = try harness.startDaemon(self.shell, self.dir, label, self.prefix);
     try self.shell.waitForService(&self.process.?, self.config.ports.api, 20_000);
     self.sid = try harness.apiLogin(self.shell, self.config.ports.api);
 }

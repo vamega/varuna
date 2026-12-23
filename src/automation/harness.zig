@@ -206,31 +206,11 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
     }));
 }
 
-pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, strace_dir: ?[]const u8) !Shell.ManagedProcess {
-    const varuna_path = try shell.path(&.{ shell.root, "zig-out/bin/varuna" });
-    var argv = std.ArrayList([]const u8).empty;
-    defer argv.deinit(shell.allocator);
-    if (strace_dir) |dir| {
-        try shell.makePath(dir);
-        try argv.appendSlice(shell.allocator, &.{
-            "strace",
-            // Trace from a grandchild. As the parent, strace ignores SIGTERM and
-            // stopping it would hang.
-            "-D",
-            "-f",
-            "-qq",
-            "-yy",
-            "-e",
-            "trace=io_uring_setup,io_uring_enter,io_uring_register,epoll_pwait,read,write,pread64,pwrite64,recvfrom,sendto,recvmsg,sendmsg,connect,accept4,futex",
-            "-o",
-            try shell.path(&.{ dir, try shell.fmt("{s}.trace", .{label}) }),
-            varuna_path,
-        });
-    } else {
-        try argv.append(shell.allocator, varuna_path);
-    }
-
-    return try shell.spawnLogged(argv.items, .{
+/// Starts the daemon that `zig build` installed. A `prefix` runs it under another
+/// program, such as strace.
+pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, prefix: []const []const u8) !Shell.ManagedProcess {
+    const argv = try std.mem.concat(shell.arena.allocator(), []const u8, &.{ prefix, &.{try shell.path(&.{ shell.root, "zig-out/bin/varuna" })} });
+    return try shell.spawnLogged(argv, .{
         .cwd = daemon_dir,
         // The daemon keeps its DHT table under HOME. Do not touch the user's.
         .home = daemon_dir,

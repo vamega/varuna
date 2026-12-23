@@ -1463,6 +1463,13 @@ pub fn build(b: *std.Build) void {
     scenarios_cmd.addPassthruArgs();
     scenarios_step.dependOn(&scenarios_cmd.step);
 
+    const syscalls_step = b.step("test-syscalls", "Trace daemons in a transfer and fail on file or network calls outside io_uring (requires strace and opentracker)");
+    const syscalls_cmd = b.addRunArtifact(automation_exe);
+    syscalls_cmd.step.dependOn(b.getInstallStep());
+    syscalls_cmd.addArg("syscalls");
+    syscalls_cmd.addPassthruArgs();
+    syscalls_step.dependOn(&syscalls_cmd.step);
+
     const qbittorrent_step = b.step("test-qbittorrent", "Run transfers between the daemon and a real qBittorrent (requires opentracker and qbittorrent-nox)");
     const qbittorrent_cmd = b.addRunArtifact(automation_exe);
     qbittorrent_cmd.addArg("qbittorrent");
