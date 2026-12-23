@@ -29,6 +29,7 @@ test {
     _ = @import("mse_vectors_test.zig");
     _ = @import("piece_tracker_property_test.zig");
     _ = @import("property.zig");
+    _ = @import("utp_property_test.zig");
     _ = @import("private_torrent_dht_test.zig");
     _ = @import("private_tracker_test.zig");
     _ = @import("recheck_buggify_test.zig");
