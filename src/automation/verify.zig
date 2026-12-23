@@ -83,6 +83,7 @@ const left_out = [_]LeftOut{
         "test-storage-writer",
         "test-storage-writer-live-buggify",
         "test-torrent-session",
+        "test-torrent-store",
         "test-torrent-sync",
         "test-transfer",
         "test-transport",
@@ -206,6 +207,7 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.step("test-swarm-backends");
     try list.step("test-large-transfer");
     try list.step("soak-test");
+    try list.step("test-restart-e2e");
     try list.step("test-magnets");
     list.last().programs = &.{"qbittorrent-nox"};
     try list.step("test-qbittorrent");

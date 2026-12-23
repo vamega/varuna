@@ -16,7 +16,8 @@ const Hasher = varuna.io.hasher.Hasher;
 const SimPeer = varuna.sim.SimPeer;
 const BanList = varuna.net.ban_list.BanList;
 const Bitfield = varuna.bitfield.Bitfield;
-const ResumeDb = varuna.storage.resume_state.ResumeDb;
+const TorrentStore = varuna.storage.torrent_store.TorrentStore;
+const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
 const Sha1 = varuna.crypto.Sha1;
 
 const piece_size = 32;
@@ -37,6 +38,7 @@ const World = struct {
     root: []const u8,
     torrent: []const u8,
     data: [total]u8,
+    writer: *TorrentStoreWriter,
     ban_list: BanList,
     el: EventLoop,
     session: TorrentSession,
@@ -58,6 +60,7 @@ const World = struct {
             .root = undefined,
             .torrent = undefined,
             .data = undefined,
+            .writer = undefined,
             .ban_list = .init(testing.allocator),
             .el = undefined,
             .session = undefined,
@@ -77,6 +80,7 @@ const World = struct {
         self.torrent = bytes.items;
         self.root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{self.tmp.sub_path});
         self.db_path = try std.fmt.allocPrintSentinel(arena, "{s}/resume.db", .{self.root}, 0);
+        self.writer = try .create(testing.allocator, try TorrentStore.open(self.db_path), .{});
 
         self.el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{
             .socket_capacity = 32,
@@ -90,6 +94,7 @@ const World = struct {
 
     fn deinit(self: *World) void {
         self.session.deinit();
+        std.debug.assert(self.writer.destroy() == 0);
         self.el.deinit();
         self.ban_list.deinit();
         self.tmp.cleanup();
@@ -99,9 +104,22 @@ const World = struct {
     fn open(self: *World, second_file: u8) !void {
         self.session = try TorrentSession.create(testing.allocator, &self.random, self.torrent, self.root, null);
         self.session.shared_event_loop = &self.el;
-        self.session.resume_db_path = self.db_path;
+        self.session.store_writer = self.writer;
         self.session.file_priorities = try testing.allocator.dupe(u8, &.{ normal, second_file });
-        self.session.start();
+        self.session.resume_loaded = true;
+        if (self.closed_files == null) {
+            _ = try self.writer.submit(.{ .add = .{ .torrent = try self.session.toStored(self.arena.allocator(), .running) } });
+        } else {
+            // As `TorrentRestorer` does it.
+            self.session.files_created = true;
+            // The files exist only in SimIO, so do not look for them.
+            self.session.recreate_files = true;
+            try self.session.loadMetainfo();
+            try self.session.setFinishedPieces(try self.savedPieces());
+        }
+        self.session.stored = true;
+        self.session.state = .paused;
+        self.session.unpause();
         for (0..60_000) |_| {
             if (self.session.background_init_done.load(.acquire)) break;
             thread.sleep(std.time.ns_per_ms);
@@ -213,12 +231,19 @@ const World = struct {
         }
     }
 
-    fn expectResumeDb(self: *World, expected: []const u32) !void {
-        var db = try ResumeDb.open(self.db_path);
-        defer db.close();
+    fn savedPieces(self: *World) !Bitfield {
+        self.writer.flush();
+        var store = try TorrentStore.open(self.db_path);
+        defer store.close();
         var pieces = try Bitfield.init(testing.allocator, piece_count);
+        errdefer pieces.deinit(testing.allocator);
+        _ = try store.loadPieces(self.session.info_hash, &pieces);
+        return pieces;
+    }
+
+    fn expectResumeDb(self: *World, expected: []const u32) !void {
+        var pieces = try self.savedPieces();
         defer pieces.deinit(testing.allocator);
-        _ = try db.loadCompletePieces(self.session.info_hash, &pieces);
         for (0..piece_count) |i| {
             const have = std.mem.findScalar(u32, expected, @intCast(i)) != null;
             try testing.expectEqual(have, pieces.has(@intCast(i)));

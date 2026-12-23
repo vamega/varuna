@@ -25,11 +25,6 @@ const Cell = struct {
     known_bug: ?checks.KnownBug = null,
 };
 
-const lost_pieces: checks.KnownBug = .{
-    .err = error.WrongByteCount,
-    .reason = "a clean stop does not sync or record the pieces of the last 30 s, so varuna downloads them again (src/main.zig, persistNewCompletions)",
-};
-
 const cells = [_]Cell{
     // Every combination of direction, encryption and transport.
     .{ .name = "leech-tcp-encrypted", .varuna = .leeches },
@@ -45,8 +40,8 @@ const cells = [_]Cell{
     .{ .name = "leech-v2", .varuna = .leeches, .version = .v2 },
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
-    .{ .name = "leech-restart", .varuna = .leeches, .restart = true, .known_bug = lost_pieces },
-    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = lost_pieces },
+    .{ .name = "leech-restart", .varuna = .leeches, .restart = true },
+    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off },
     .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid },
     .{ .name = "seed-v2", .varuna = .seeds, .version = .v2 },
     .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
@@ -163,8 +158,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         if (cell.restart and !restarted and progress > 0.3) {
             std.debug.print("restarting varuna with the leecher at {d:.2}\n", .{progress});
             node.stop();
-            try node.start();
-            try node.add(fixture);
+            try node.startAgain();
             if (cell.varuna == .seeds) try node.waitForProgress(1, 30);
             restarted = true;
             last_change = Shell.nowSeconds();

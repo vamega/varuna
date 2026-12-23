@@ -82,6 +82,18 @@ pub fn stop(self: *Node) void {
     if (self.process) |*process| process.stop();
 }
 
+/// Starts the daemon again and waits until it lists its torrent: it takes the
+/// torrents of the last run back a moment after its API answers.
+pub fn startAgain(self: *Node) !void {
+    try self.start();
+    const deadline = Shell.nowSeconds() + 20;
+    while (Shell.nowSeconds() < deadline) {
+        if (self.progress()) |_| return else |err| if (err != error.UnexpectedTorrentCount) return err;
+        thread.sleep(20 * std.time.ns_per_ms);
+    }
+    return error.UnexpectedTorrentCount;
+}
+
 /// Ends the daemon with SIGKILL.
 pub fn crash(self: *Node) void {
     if (self.process) |*process| process.crash();

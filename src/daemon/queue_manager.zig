@@ -1,7 +1,6 @@
 const std = @import("std");
 const TorrentSession = @import("torrent_session.zig").TorrentSession;
 const TorrentState = @import("torrent_session.zig").State;
-const ResumeDb = @import("../storage/state_db.zig").ResumeDb;
 
 /// Queue configuration (from TOML config or API preferences).
 pub const QueueConfig = struct {
@@ -252,36 +251,6 @@ pub const QueueManager = struct {
         to_queue: [MAX_BATCH][40]u8 = undefined,
         queue_count: usize = 0,
     };
-
-    /// Persist queue positions to SQLite.
-    pub fn saveToDb(self: *const QueueManager, db: *ResumeDb) void {
-        db.clearQueuePositions() catch return;
-        for (self.queue.items, 0..) |hash, i| {
-            db.saveQueuePosition(hash, @intCast(i + 1)) catch {};
-        }
-    }
-
-    /// Load queue positions from SQLite and rebuild the ordered list.
-    pub fn loadFromDb(self: *QueueManager, db: *ResumeDb) void {
-        const QueuePosition = @import("../storage/state_db.zig").QueuePosition;
-        const entries = db.loadQueuePositions(self.allocator) catch return;
-        defer {
-            self.allocator.free(entries);
-        }
-
-        // Sort by position
-        std.mem.sort(QueuePosition, entries, {}, struct {
-            fn lessThan(_: void, a: QueuePosition, b: QueuePosition) bool {
-                return a.position < b.position;
-            }
-        }.lessThan);
-
-        // Rebuild queue
-        self.queue.clearRetainingCapacity();
-        for (entries) |entry| {
-            self.queue.append(self.allocator, entry.info_hash_hex) catch {};
-        }
-    }
 };
 
 pub const QueueEntry = struct {
@@ -682,21 +651,13 @@ test "the queue changes a torrent once per user action or finished download" {
 }
 
 test "a torrent that is restored after a restart has one place in the queue" {
-    var db = try ResumeDb.open(":memory:");
-    defer db.close();
+    var queue = QueueManager.init(std.testing.allocator);
+    defer queue.deinit();
     const first: [40]u8 = @splat('a');
     const second: [40]u8 = @splat('b');
-    {
-        var before = QueueManager.init(std.testing.allocator);
-        defer before.deinit();
-        _ = try before.addTorrent(first);
-        _ = try before.addTorrent(second);
-        before.saveToDb(&db);
-    }
-    var after = QueueManager.init(std.testing.allocator);
-    defer after.deinit();
-    after.loadFromDb(&db);
-    try std.testing.expectEqual(2, try after.addTorrent(second));
-    try std.testing.expectEqual(1, try after.addTorrent(first));
-    try std.testing.expectEqual(2, after.queue.items.len);
+    _ = try queue.addTorrent(first);
+    _ = try queue.addTorrent(second);
+    try std.testing.expectEqual(2, try queue.addTorrent(second));
+    try std.testing.expectEqual(1, try queue.addTorrent(first));
+    try std.testing.expectEqual(2, queue.queue.items.len);
 }

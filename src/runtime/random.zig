@@ -126,6 +126,16 @@ pub const Random = union(enum) {
         return simRandomFromKey(seed);
     }
 
+    /// An independent generator for another thread, seeded from this one.
+    pub fn fork(self: *Random) Random {
+        var seed: [seed_length]u8 = undefined;
+        self.bytes(&seed);
+        return switch (self.*) {
+            .real => .{ .real = std.Random.ChaCha.init(seed) },
+            .sim => .{ .sim = std.Random.ChaCha.init(seed) },
+        };
+    }
+
     /// Fill `buf` with random bytes.
     pub fn bytes(self: *Random, buf: []u8) void {
         switch (self.*) {

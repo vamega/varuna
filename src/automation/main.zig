@@ -41,6 +41,7 @@ const writeDaemonConfig = harness.writeDaemonConfig;
 const writeTrackerConfig = harness.writeTrackerConfig;
 const api_compat = @import("api_compat.zig");
 const mutants = @import("mutants.zig");
+const restart = @import("restart.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
@@ -306,6 +307,8 @@ pub fn main(init: std.process.Init) !void {
         try runWebSeed(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "ctl")) {
         try runCtl(&shell);
+    } else if (std.mem.eql(u8, args[1], "restart")) {
+        try restart.run(&shell);
     } else if (std.mem.eql(u8, args[1], "selective-download")) {
         try runSelectiveDownload(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "e2e-downloads")) {
@@ -357,6 +360,7 @@ fn printUsage() void {
         \\  daemon-seed    verify daemon can serve after completing a download
         \\  web-seed       run the BEP 19 web seed integration scenarios
         \\  ctl            run varuna-ctl against a real daemon
+        \\  restart        end daemons in the middle of a download and start them again
         \\  selective-download run selective file priority integration scenario
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests

@@ -565,6 +565,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             var matching: std.ArrayList(TorrentSession.Stats) = .empty;
             defer matching.deinit(allocator);
+            try matching.ensureTotalCapacityPrecise(allocator, stats.len);
             for (stats) |stat| {
                 if (!matchesHashSelection(selected_hashes, stat.info_hash_hex)) continue;
                 if (!matchesInfoFilter(stat, filter)) continue;
@@ -651,7 +652,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             for (params.files) |torrent_data| {
                 _ = sm.addTorrent(torrent_data, save_path, options) catch |err| switch (err) {
                     error.TorrentAlreadyExists => continue,
-                    error.OutOfMemory, error.SharedEventLoopNotConfigured => return errorResponse(allocator, 500, err),
+                    // The files of the same torrent, removed before, are being deleted.
+                    error.TorrentBusy => return errorResponse(allocator, 409, err),
+                    error.OutOfMemory, error.StoreBacklogFull, error.SharedEventLoopNotConfigured => return errorResponse(allocator, 500, err),
                     else => return errorResponse(allocator, 415, err),
                 };
                 added += 1;
@@ -1233,6 +1236,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                     error.JobNotFound => .{ .status = 404, .body = "{\"error\":\"job not found\"}" },
                     error.JobNotFinished => .{ .status = 409, .body = "{\"error\":\"job not yet succeeded\"}" },
                     error.TorrentNotFound => .{ .status = 410, .body = "{\"error\":\"torrent removed before commit\"}" },
+                    error.FilesMissing => errorResponse(allocator, 409, err),
                     error.OutOfMemory => errorResponse(allocator, 500, err),
                 };
             };
@@ -1346,8 +1350,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return errorResponse(allocator, 409, err);
             };
 
-            // Persist to DB
-            if (self.session_manager.resume_db) |*db| db.saveCategory(name, save_path) catch {};
+            self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
 
             return .{ .body = "{\"status\":\"ok\"}" };
         }
@@ -1366,11 +1369,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 if (name.len == 0) continue;
                 self.session_manager.category_store.remove(name);
 
-                // Persist removal to DB
-                if (self.session_manager.resume_db) |*db| {
-                    db.removeCategory(name) catch {};
-                    db.clearCategoryFromTorrents(name) catch {};
-                }
+                self.session_manager.saveShared(.{ .category_removed = name });
 
                 // Clear category from any torrents that had it
                 var sess_iter = self.session_manager.sessions.iterator();
@@ -1400,8 +1399,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return errorResponse(allocator, 409, err);
             };
 
-            // Persist to DB (saveCategory upserts)
-            if (self.session_manager.resume_db) |*db| db.saveCategory(name, save_path) catch {};
+            self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
 
             return .{ .body = "{\"status\":\"ok\"}" };
         }
@@ -1434,7 +1432,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 const tag = std.mem.trim(u8, raw_tag, " ");
                 if (tag.len == 0) continue;
                 self.session_manager.tag_store.create(tag) catch continue;
-                if (self.session_manager.resume_db) |*db| db.saveGlobalTag(tag) catch {};
+                self.session_manager.saveShared(.{ .tag_saved = tag });
             }
 
             return .{ .body = "{\"status\":\"ok\"}" };
@@ -1453,11 +1451,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 if (tag.len == 0) continue;
                 self.session_manager.tag_store.delete(tag);
 
-                // Persist removal to DB
-                if (self.session_manager.resume_db) |*db| {
-                    db.removeGlobalTag(tag) catch {};
-                    db.removeTagFromTorrents(tag) catch {};
-                }
+                self.session_manager.saveShared(.{ .tag_removed = tag });
 
                 // Also remove from all torrents that have this tag
                 var sess_iter = self.session_manager.sessions.iterator();
@@ -1718,7 +1712,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             } else {
                 el.draining = true;
                 el.drain_deadline = Clock.realClock().now() + @as(i64, @intCast(timeout));
-                signal.requestShutdown();
+                // The event loop requests the shutdown when the drain ends.
             }
 
             return .{ .body = "Ok.", .content_type = "text/plain" };

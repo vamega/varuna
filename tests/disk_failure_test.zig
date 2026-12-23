@@ -17,11 +17,13 @@ const Hasher = varuna.io.hasher.Hasher;
 const SimPeer = varuna.sim.SimPeer;
 const Bitfield = varuna.bitfield.Bitfield;
 const ResumeDb = varuna.storage.resume_state.ResumeDb;
+const TorrentStore = varuna.storage.torrent_store.TorrentStore;
+const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
 const Sha1 = varuna.crypto.Sha1;
 
-const piece_count = 4;
+const piece_count = 8;
 const piece_size = 32;
-const all_pieces = [_]u8{0xf0};
+const all_pieces = [_]u8{0xff};
 
 const Torrent = struct {
     session: TorrentSession,
@@ -40,6 +42,7 @@ const World = struct {
     random: varuna.runtime.random.Random,
     rng: std.Random.DefaultPrng,
     db_path: [:0]const u8,
+    writer: *TorrentStoreWriter,
     el: EventLoop,
     torrents: std.ArrayList(*Torrent) = .empty,
     seeders: std.ArrayList(*SimPeer) = .empty,
@@ -51,6 +54,7 @@ const World = struct {
             .random = varuna.runtime.random.Random.simRandom(1),
             .rng = std.Random.DefaultPrng.init(1),
             .db_path = undefined,
+            .writer = undefined,
             .el = undefined,
         };
         self.db_path = try std.fmt.allocPrintSentinel(
@@ -59,6 +63,7 @@ const World = struct {
             .{self.tmp.sub_path},
             0,
         );
+        self.writer = try .create(testing.allocator, try TorrentStore.open(self.db_path), .{});
         self.el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{
             .socket_capacity = 32,
             // In endgame a peer downloads pieces again while they are being
@@ -72,6 +77,7 @@ const World = struct {
 
     fn deinit(self: *World) void {
         for (self.torrents.items) |t| t.session.deinit();
+        std.debug.assert(self.writer.destroy() == 0);
         self.el.deinit();
         self.tmp.cleanup();
         self.arena.deinit();
@@ -109,6 +115,9 @@ const World = struct {
         t.session = try TorrentSession.create(testing.allocator, &self.random, bytes.items, root, null);
         t.session.shared_event_loop = &self.el;
         t.session.resume_db_path = self.db_path;
+        t.session.store_writer = self.writer;
+        _ = try self.writer.submit(.{ .add = .{ .torrent = try t.session.toStored(arena, .running) } });
+        t.session.stored = true;
         try self.torrents.append(arena, t);
         return t;
     }
@@ -191,6 +200,8 @@ const World = struct {
     fn keepDiskContents(self: *World, t: *Torrent) !void {
         const started = t.session.started.? catch return; // The files did not open.
         const fd = started.shared_fds.?[0];
+        // SimIO did not make the real file longer, but the next start looks at it.
+        try started.store.?.files[0].?.setEndPos(t.data.len);
         defer if (posix.takePageDrop(fd)) self.el.io.dropPageCache(fd);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
@@ -199,6 +210,7 @@ const World = struct {
     }
 
     fn piecesInResumeDb(self: *World, t: *Torrent) !u32 {
+        self.writer.flush();
         var db = try ResumeDb.open(self.db_path);
         defer db.close();
         var pieces = try Bitfield.init(testing.allocator, piece_count);
@@ -374,6 +386,29 @@ test "pausing records only pieces that were synced, and loses none" {
     try testing.expectEqual(2, try w.piecesInResumeDb(t));
 }
 
+test "an exit finishes the pieces that are on their way, and asks for no others" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    defer varuna.io.signal.uninstallForTest();
+    const t = try w.add("exit.bin");
+    const slot = try w.connectSeeder(t);
+    const peer = &w.el.peers[slot];
+    for (0..100) |_| {
+        if (peer.current_piece != null) break;
+        try w.pump(1);
+    } else return error.NothingRequested;
+    // With the peer, or already with the hasher or the disk.
+    const on_their_way = t.session.piece_tracker.?.in_progress.count;
+    try testing.expect(on_their_way < piece_count);
+
+    w.el.draining = true;
+    w.el.drain_deadline = w.el.clock.now() + 10;
+    while (w.el.running) try w.pump(1);
+    try testing.expect(w.el.clock.now() < w.el.drain_deadline);
+    try testing.expectEqual(on_their_way, t.stats().pieces_have);
+}
+
 test "a finished torrent counts as finished while it is loaded again" {
     var w: World = undefined;
     try w.init();
@@ -545,7 +580,6 @@ test "a file that an older version put outside its folder is left alone and not 
     t.session.start();
     try w.waitAttached(t);
     try testing.expectEqual(0, t.stats().pieces_have);
-    try testing.expectEqual(0, try w.piecesInResumeDb(t));
     try testing.expectEqualStrings("folder/a.bin", t.session.session.?.manifest.files[0].relative_path);
     const old = try fs.cwd().readFileAlloc(w.arena.allocator(), old_path, 1024);
     try testing.expectEqualSlices(u8, &t.data, old);

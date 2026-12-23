@@ -705,6 +705,8 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
             peer.inflight_requests + p1 + prefetch_total < target_depth) : (prefetch_idx += 1)
         {
             if (prefetchPiece(peer, prefetch_idx) == null) {
+                // The exit waits only for what is on its way.
+                if (self.draining) break;
                 const pt = tc.piece_tracker orelse break;
                 const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;
                 const next_idx = pt.claimPiece(peer_bf) orelse break;
@@ -935,21 +937,11 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     const sess = tc.session orelse return;
     const pt = tc.piece_tracker orelse return;
 
-    // Teardown race guard: when EL is winding down (`self.draining`
-    // set by signal-handler graceful shutdown OR by deinit start), the
-    // hasher's pending_jobs structure is being torn down. Residual
-    // recv CQEs can route here from in-flight piece-block traffic for
-    // already-disconnected peers; we must not submit a new hash job
-    // against a draining or destroyed hasher. Drop the piece via
-    // cleanupCompletionFailure (releases pt + frees the piece_buf) and
-    // return early. Lost piece is acceptable in shutdown; corrupt
-    // state is not.
-    //
-    // NOTE: only check `self.draining`, not `self.hasher == null`.
-    // The latter is also a valid normal-mode state (hasher_threads=0
-    // selects the inline-verify fallback below); hard-failing on null
-    // would break the inline-mode path used by sim_swarm_test.
-    if (self.draining) {
+    // `deinit` takes the hasher down, while completions of the ring still bring
+    // blocks. Pieces that arrive during a graceful shutdown are still saved.
+    // A missing hasher says nothing: without hasher threads, the fallback below
+    // hashes here.
+    if (self.is_deiniting) {
         cleanupCompletionFailure(self, peer, dp, pt, piece_index);
         return;
     }
@@ -1908,6 +1900,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         torrent_context: FakeTorrentContext,
         sent_bytes: usize = 0,
         refill_needed: bool = false,
+        draining: bool = false,
 
         fn isDownloadThrottled(_: *@This(), _: u32) bool {
             return false;

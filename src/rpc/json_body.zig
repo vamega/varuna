@@ -67,9 +67,12 @@ pub fn text(value: []const u8) Text {
 }
 
 pub fn append(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: anytype) !void {
-    const body = try alloc(allocator, value);
-    defer allocator.free(body);
-    try out.appendSlice(allocator, body);
+    // Writes to the end of `out` without a temporary buffer: a request's memory
+    // comes from an arena, which would keep one buffer for each torrent.
+    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, out);
+    defer out.* = writer.toArrayList();
+    var json: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try json.write(value);
 }
 
 pub fn alloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
