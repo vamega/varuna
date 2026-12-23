@@ -275,7 +275,14 @@ test "the torrent store keeps what a list of changes leads to" {
             var tmp = fs.tmpDir(.{});
             defer tmp.cleanup();
             var buffer: [100]u8 = undefined;
-            const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/resume.db", .{tmp.sub_path}, 0);
+            // The store waits for the disk at each commit, so stay in memory if possible.
+            const in_memory = try std.fmt.bufPrint(&buffer, "/dev/shm/varuna-{s}", .{tmp.sub_path});
+            defer fs.cwd().deleteTree(in_memory) catch {};
+            var path_buffer: [120]u8 = undefined;
+            const path = if (fs.cwd().makeDir(in_memory))
+                try std.fmt.bufPrintSentinel(&path_buffer, "{s}/resume.db", .{in_memory}, 0)
+            else |_|
+                try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/resume.db", .{tmp.sub_path}, 0);
 
             var model: Model = .{ .a = tc.allocator() };
             var store: TorrentStore = try .open(path);

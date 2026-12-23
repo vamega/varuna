@@ -86,11 +86,17 @@ test "a redirect to a path stays on its server" {
         }
         fn stays(a: Allocator, tc: *TestCase, text: []const u8, location: []const u8) !void {
             const url = Url.parse(text) catch return;
-            const target = url.resolve(a, location) catch |err| return if (err == error.OutOfMemory) err else {};
-            defer a.free(target);
-            const found = try Url.parse(target);
             const names_server = std.mem.startsWith(u8, location, "//") or
                 if (std.mem.find(u8, location, "://")) |at| std.mem.findAny(u8, location[0..at], "/?#") == null else false;
+            const target = url.resolve(a, location) catch |err| {
+                // Only an empty location, a bad server and control bytes may be refused.
+                const refused = location.len == 0 or names_server or for (location) |c| {
+                    if (std.ascii.isControl(c)) break true;
+                } else false;
+                return if (err == error.InvalidUrl and refused) {} else err;
+            };
+            defer a.free(target);
+            const found = try Url.parse(target);
             if (names_server) return;
             try tc.expectEqual(url.scheme, found.scheme);
             try tc.expectEqual(url.port, found.port);

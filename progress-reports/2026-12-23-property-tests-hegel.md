@@ -35,7 +35,8 @@
 
 ## What Was Learned
 
-- The first long run took 14 minutes for 2,000 inputs, nearly all of it in five properties: 15 to 180 ms for each input, against 0.1 ms for the others.
+- The first long run took 14 minutes for 2,000 inputs, nearly all of it in five properties: 5 to 180 ms for each input, against 0.1 ms for the others. The store waited for the disk, so its files are in `/dev/shm` now. 5,000 inputs take about 40 s on x86_64.
+- With 100 inputs, five seeded bugs were found only by luck. The generators now make those cases often. Refused redirects were not checked at all.
 - That run also found a false expectation in the peer property, once in about 20,000 inputs: a `cancel` right behind its request stops the answer, one that comes later does not.
 - Shortening repeats the property thousands of times. A property that takes 5 ms is fast when it passes and takes minutes when it fails.
 - Memory that a completion uses must outlive the event loop in tests too: the loop still delivers while it ends.

@@ -35,7 +35,10 @@ fn checkCases(src: std.builtin.SourceLocation, cases: u64, comptime property: an
         .stop_on_first_failure = true,
         .suppress_health_check = .all,
     };
-    const first = try inChild(.quiet, 0, hegel.check, .{ settings, property });
+    // Only the second run, which reports it, looks for a shorter input.
+    var quick = settings;
+    quick.phases = .{ .shrink = false };
+    const first = try inChild(.quiet, 0, hegel.check, .{ quick, property });
     if (first == .passed) return;
     isolate = first != .failed;
     defer isolate = false;
