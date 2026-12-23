@@ -119,7 +119,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // The C compiler's view of structs that we share with C code, so that no
+    // layout is written down in Zig.
+    const system_c_mod = translateHeader(b, "system", target, optimize).createModule();
+
     const compat_import = [_]std.Build.Module.Import{
+        .{ .name = "system_c", .module = system_c_mod },
         .{ .name = "net_compat", .module = net_compat_mod },
         .{ .name = "sync_compat", .module = sync_compat_mod },
         .{ .name = "fs_compat", .module = fs_compat_mod },
@@ -135,6 +140,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = tls_backend == .system_boringssl,
         .imports = &.{
             .{ .name = "toml", .module = toml_mod },
+            .{ .name = "system_c", .module = system_c_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
             .{ .name = "sync_compat", .module = sync_compat_mod },
             .{ .name = "fs_compat", .module = fs_compat_mod },
@@ -172,13 +178,18 @@ pub fn build(b: *std.Build) void {
 
     // ── c-ares linking (when dns=c-ares) ────────────────────
     if (dns_backend == .c_ares) {
+        const cares_c = translateHeader(b, "cares", target, optimize);
+        varuna_mod.addImport("cares_c", cares_c.createModule());
         switch (cares_mode) {
             .system => {
+                cares_c.linkSystemLibrary("cares", .{});
                 varuna_mod.linkSystemLibrary("cares", .{});
             },
             .bundled => {
                 const cares_lib = cares.create(b, target, optimize);
                 varuna_mod.linkLibrary(cares_lib.lib);
+                cares_c.addIncludePath(cares_lib.include_path);
+                cares_c.addIncludePath(cares_lib.generated_include_path);
                 varuna_mod.addIncludePath(cares_lib.include_path);
                 varuna_mod.addIncludePath(cares_lib.generated_include_path);
             },
@@ -186,6 +197,12 @@ pub fn build(b: *std.Build) void {
     }
 
     // ── BoringSSL linking ───────────────────────────────────
+    if (crypto_backend == .boringssl) {
+        const boringssl_c = translateHeader(b, "boringssl", target, optimize);
+        // A system BoringSSL is found the same way as its libraries.
+        if (tls_backend == .boringssl) boringssl_c.addIncludePath(b.path("vendor/boringssl/include"));
+        varuna_mod.addImport("boringssl_c", boringssl_c.createModule());
+    }
     switch (tls_backend) {
         .boringssl => {
             const boringssl_libs = boringssl.create(
@@ -921,7 +938,7 @@ pub fn build(b: *std.Build) void {
     // diverge to use mmap + msync + F_PREALLOCATE on macOS.
     //
     // Inline tests in `src/io/kqueue_mmap_io.zig` cover both platform-
-    // portable (timer heap, errno mapping, fstore_t layout) and macOS-
+    // portable (timer heap, errno mapping) and macOS-
     // only (init, real timeout-via-kevent, mmap round-trip) paths. The
     // latter `return error.SkipZigTest` on non-darwin targets; the
     // bodies are still semantically analysed under cross-compile.
@@ -1914,6 +1931,20 @@ const DnsBackend = enum {
     /// non-executor callers that still expect the threadpool-compatible shape.
     custom,
 };
+
+/// Zig declarations for `src/c_headers/<name>.h`, made from the headers of the target.
+fn translateHeader(
+    b: *std.Build,
+    name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) *std.Build.Step.TranslateC {
+    return b.addTranslateC(.{
+        .root_source_file = b.path(b.fmt("src/c_headers/{s}.h", .{name})),
+        .target = target,
+        .optimize = optimize,
+    });
+}
 
 /// Compiling BoringSSL takes most of a clean debug build, and each new worktree
 /// repeats it. `VARUNA_DEBUG_TLS` lets a dev shell that ships a prebuilt copy
