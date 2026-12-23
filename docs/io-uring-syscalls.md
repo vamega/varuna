@@ -26,7 +26,7 @@ This document tracks which syscalls the `varuna` **daemon** uses, which are rout
 | cancel | `IORING_OP_ASYNC_CANCEL` | `Ring.cancel` -- cancel stalled peer operations | Done |
 | timeout | `IORING_OP_TIMEOUT` | `Ring.timeout` -- native io_uring timers | Done |
 | linked timeout | `IORING_OP_LINK_TIMEOUT` | `Ring.link_timeout` -- per-operation deadlines | Done |
-| fixed buffers | `IORING_OP_READ_FIXED` / `WRITE_FIXED` | `Ring.pread_fixed` / `Ring.pwrite_fixed` with registered buffer pool | Done |
+| fixed buffers | `IORING_OP_READ_FIXED` / `WRITE_FIXED` | - | Not used |
 | `sendmsg()` | `IORING_OP_SENDMSG` | uTP handler, DHT handler, UDP tracker executor, API server | Done |
 | `recvmsg()` | `IORING_OP_RECVMSG` | uTP handler, DHT handler, UDP tracker executor | Done |
 | `read()` (timerfd) | `IORING_OP_READ` | Event loop timerfd for scheduled callbacks | Done |
