@@ -800,6 +800,10 @@ const FakeClock = struct {
 };
 
 const FakeHasher = struct {
+    /// Refuse the next piece.
+    fails: bool = false,
+    pieces: std.ArrayList(struct { index: u32, buf: []u8 }) = .empty,
+
     fn submitVerify(
         self: *FakeHasher,
         sentinel_slot: u16,
@@ -808,12 +812,14 @@ const FakeHasher = struct {
         hash: [20]u8,
         torrent_id: TorrentId,
     ) !void {
-        _ = self;
         _ = sentinel_slot;
-        _ = piece_index;
-        _ = piece_buf;
         _ = hash;
         _ = torrent_id;
+        if (self.fails) {
+            self.fails = false;
+            return error.OutOfMemory;
+        }
+        try self.pieces.append(std.testing.allocator, .{ .index = piece_index, .buf = piece_buf });
     }
 };
 
@@ -1134,6 +1140,37 @@ test "a corrupt piece from a web seed is not written" {
     try std.testing.expect(!el.written.has(1));
     // The corrupt piece can be downloaded again.
     try std.testing.expect(pt.claimSpecificPiece(1));
+}
+
+test "a web seed piece that the hasher refuses is released, and the next one keeps its data" {
+    const a = std.testing.allocator;
+    const torrent = "d8:announce8:http://t4:infod6:lengthi14e4:name1:f12:piece lengthi8e6:pieces40:" ++ @as([40]u8, @splat('h')) ++ "ee";
+    var session = try @import("../torrent/session.zig").Session.load(a, torrent, "/unused");
+    defer session.deinit(a);
+    var none = try Bitfield.init(a, 2);
+    defer none.deinit(a);
+    var pt = try PieceTracker.init(a, 2, 8, 14, &none, 0);
+    defer pt.deinit(a);
+    try std.testing.expect(pt.claimSpecificPiece(0) and pt.claimSpecificPiece(1));
+
+    var wsm = try initSingleFileWebSeedManager(a);
+    defer wsm.deinit();
+    var tc = initFakeTorrentContext(&wsm, &pt);
+    tc.session = &session;
+    var hasher = FakeHasher{ .fails = true };
+    defer hasher.pieces.deinit(a);
+    var el = FakeEventLoop{ .allocator = a, .torrent_id = 7, .tc = &tc, .hasher = &hasher };
+    const slot = &el.web_seed_slots[0];
+    slot.* = .{ .state = .downloading, .torrent_id = 7, .piece_count = 2, .total_bytes = 14, .buf = try a.dupe(u8, "first...second") };
+    submitPiecesToHasher(&el, slot, 0);
+
+    try std.testing.expectEqual(1, hasher.pieces.items.len);
+    const piece = hasher.pieces.items[0];
+    defer a.free(piece.buf);
+    try std.testing.expectEqual(1, piece.index);
+    try std.testing.expectEqualStrings("second", piece.buf);
+    try std.testing.expect(pt.claimSpecificPiece(0));
+    try std.testing.expect(!pt.claimSpecificPiece(1));
 }
 
 test "web seed range response accepts exact 206 Content-Range" {
