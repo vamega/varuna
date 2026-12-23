@@ -1,4 +1,5 @@
 const std = @import("std");
+const bencode = @import("../torrent/bencode.zig");
 
 /// A zero-allocation bencode scanner parameterized by error type.
 ///
@@ -100,7 +101,7 @@ pub fn BencodeScanner(comptime ErrorSet: type) type {
             if (digits.len == 0) return sentinel;
 
             self.pos += 1;
-            return std.fmt.parseInt(i64, digits, 10) catch sentinel;
+            return bencode.parseDecimal(digits) catch sentinel;
         }
 
         /// What an open container expects next after consuming a value.
