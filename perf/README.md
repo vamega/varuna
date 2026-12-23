@@ -50,7 +50,7 @@ These commands build `varuna` first and then run it under the selected tool. Pas
 
 ## History Of Measurements
 
-`zig build perf-history` answers whether a change made the daemon slower. It builds a release daemon, repeats a transfer between two daemons, measures 500 idle torrents, and appends the results to a file for this machine. It exits with an error if a number is worse than in the earlier runs by more than their spread. `-- --report` writes the page with the charts, `-- --discard` measures without a record, and `VARUNA_PERF_DIR` moves the data from `~/.local/share/varuna-perf`.
+`zig build perf-history` answers whether a change made the daemon slower. It builds a release daemon, repeats a transfer between two daemons, measures 500 idle torrents, and appends the results to a file for this machine. It exits with an error if every new value of a number is worse than all earlier ones and the medians differ by more than 5 %. `-- --report` writes the page with the charts, `-- --discard` measures without a record, and `VARUNA_PERF_DIR` moves the data from `~/.local/share/varuna-perf`.
 
 System calls, CPU time and memory are steady enough to compare on a machine that does other work. Throughput is not: between 61 and 148 MiB/s on the same build at a load of 2.5 per core. Set a baseline on a quiet machine.
 
