@@ -122,14 +122,39 @@ pub const Stats = struct {
     dl_limit: u64 = 0,
     /// Per-torrent upload speed limit (bytes/sec). 0 = unlimited.
     ul_limit: u64 = 0,
-    /// Estimated time remaining in seconds. -1 if unknown or not downloading.
-    eta: i64 = -1,
+    /// Estimated seconds remaining. null if unknown or not downloading.
+    eta: ?u64 = null,
     /// Share ratio: bytes_uploaded / bytes_downloaded. 0.0 if no downloads yet.
     ratio: f64 = 0.0,
     /// Whether sequential download mode is enabled.
     sequential_download: bool = false,
+    /// Whether the first and last pieces of each file come first.
+    first_last_piece_prio: bool = false,
+    /// Whether the torrent ignores the queue limits.
+    force_start: bool = false,
+    /// Whether a job is moving the files.
+    moving: bool = false,
     /// Whether this is a private torrent (BEP 27).
     is_private: bool = false,
+    /// Whether the info dictionary is known. False for a new magnet link.
+    has_metadata: bool = false,
+    comment: []const u8 = "",
+    created_by: []const u8 = "",
+    creation_date: ?i64 = null,
+    piece_size: u32 = 0,
+    /// Path of the content below the save path: the file, or the folder of all
+    /// the files. Empty without metadata. A rename changes only `name`.
+    content_name: []const u8 = "",
+    /// Top folder of the content, or empty for a single file.
+    root_name: []const u8 = "",
+    /// Last time that any data moved, or the time of the add.
+    last_activity: i64 = 0,
+    /// Seconds until the next announce, 0 if none is planned.
+    reannounce_in: i64 = 0,
+    connections_limit: u32 = 0,
+    /// Limits in force: the torrent's own, or else the global ones. -1 for none.
+    max_ratio: f64 = -1,
+    max_seeding_time: i64 = -1,
     /// Whether BEP 16 super-seeding is enabled.
     super_seeding: bool = false,
     /// BEP 21: whether we are a partial seed (upload_only). All wanted
@@ -165,17 +190,14 @@ pub const Stats = struct {
     seeding_time_limit: i64 = -2,
     /// Timestamp when the torrent completed downloading (0 if not yet complete).
     completion_on: i64 = 0,
-    /// Seeding time in seconds (time since completion, 0 if not seeding).
+    /// Seeding time in seconds (time since completion). Keeps its value while
+    /// the torrent is stopped.
     seeding_time: i64 = 0,
     availability: f64 = 0,
     popularity: f64 = 0,
-    /// Primary tracker URL (first announce URL). Empty string if none.
-    tracker: []const u8 = "",
-    /// Total number of tracker URLs configured for this torrent.
-    trackers_count: u32 = 0,
-    /// Content path: for single-file torrents the full file path,
-    /// for multi-file torrents the directory path.
-    content_path: []const u8 = "",
+    /// Trackers in use, after the user's changes. The first one is the primary
+    /// tracker. Valid until the next call to getStats for this torrent.
+    trackers: []const []const u8 = &.{},
     /// Number of files in this torrent.
     num_files: u32 = 0,
 };
@@ -293,6 +315,28 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // Sequential download mode (stored, but actual piece picking depends on workstream B)
         sequential_download: bool = false,
 
+        /// Download the first and last pieces of each file before the rest.
+        first_last_piece_prio: bool = false,
+
+        /// Ignore the queue limits.
+        force_start: bool = false,
+
+        /// A stop that came while the torrent was being checked. The main loop
+        /// applies it when the check ends, before any announce.
+        pause_requested: bool = false,
+
+        /// Start again when the running move ends.
+        resume_after_move: bool = false,
+
+        /// Apply the running move without waiting for a commit request.
+        commit_move: bool = false,
+
+        /// Last time that any data moved. 0 until then.
+        last_activity: i64 = 0,
+
+        /// Seeding time in seconds at the last stop.
+        stopped_seeding_time: i64 = 0,
+
         // BEP 16: super-seeding mode (initial seed optimization)
         super_seeding: bool = false,
 
@@ -311,6 +355,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // Tracker URL overrides (user-added/removed/edited trackers, persisted in SQLite)
         // These are applied on top of the metainfo's announce-list.
         tracker_overrides: TrackerOverrides = .{},
+
+        /// Result of the last effectiveTrackers call. The strings are borrowed.
+        effective_trackers: std.ArrayList([]const u8) = .empty,
 
         // Connection diagnostics (updated from event loop callbacks)
         conn_attempts: u64 = 0,
@@ -425,6 +472,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.tags.deinit(self.allocator);
             if (self.tags_string) |ts| self.allocator.free(ts);
             self.tracker_overrides.deinit(self.allocator);
+            self.effective_trackers.deinit(self.allocator);
             // Magnet-specific cleanup
             if (self.magnet_trackers) |trackers| {
                 for (trackers) |tr| self.allocator.free(tr);
@@ -458,21 +506,69 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn pause(self: *Self) void {
-            if (self.state == .downloading or self.state == .seeding) {
-                self.state = .paused;
-                self.detachFromSharedEventLoop();
-                // Wait for background thread to exit
-                if (self.thread) |t| {
-                    t.join();
-                    self.thread = null;
-                }
-                // Flush resume state after thread has exited
-                self.persistNewCompletions();
-                self.flushResume();
+            switch (self.state) {
+                .downloading, .seeding, .metadata_fetching => {},
+                .queued => {
+                    self.state = .paused;
+                    return;
+                },
+                .checking => {
+                    self.pause_requested = true;
+                    return;
+                },
+                .paused, .stopped, .@"error" => return,
+            }
+            if (self.state == .seeding) {
+                self.stopped_seeding_time = self.secondsSinceCompletion();
+            }
+            self.state = .paused;
+            self.detachFromSharedEventLoop();
+            // Wait for background thread to exit
+            if (self.thread) |t| {
+                t.join();
+                self.thread = null;
+            }
+            // Flush resume state after thread has exited
+            self.persistNewCompletions();
+            self.flushResume();
+        }
+
+        /// Apply a stop that came during a check. The main loop calls this after
+        /// the check and before the torrent gets peers or announces.
+        pub fn applyPauseRequest(self: *Self) void {
+            if (!self.pause_requested or self.state == .checking) return;
+            self.pause_requested = false;
+            if (self.pending_peers) |peers| {
+                self.allocator.free(peers);
+                self.pending_peers = null;
+            }
+            self.pause();
+        }
+
+        fn secondsSinceCompletion(self: *const Self) i64 {
+            if (self.completion_on == 0) return 0;
+            return @max(0, Clock.realClock().now() - self.completion_on);
+        }
+
+        /// Record that data moved. The main loop calls this every few seconds.
+        pub fn noteActivity(self: *Self) void {
+            const sel = self.shared_event_loop orelse return;
+            const tid = self.torrent_id_in_shared orelse return;
+            const speed = sel.getSpeedStats(tid);
+            if (speed.dl_speed > 0 or speed.ul_speed > 0) {
+                self.last_activity = Clock.realClock().now();
             }
         }
 
+        /// Read the metainfo of a torrent that is not started, so that its
+        /// files, trackers and comment can be shown. Does not use the disk.
+        pub fn loadMetainfo(self: *Self) !void {
+            if (self.session != null or self.torrent_bytes.len == 0) return;
+            self.session = try session_mod.Session.load(self.allocator, self.torrent_bytes, self.save_path);
+        }
+
         pub fn unpause(self: *Self) void {
+            self.pause_requested = false;
             if (self.state == .paused) {
                 // Clean up old resources before restarting
                 self.waitForBackgroundNetworkJobs();
@@ -720,6 +816,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // to the piece tracker so claimPiece() respects them.
             _ = self.applyFilePriorities();
             self.applySequentialMode();
+            self.applyFirstLastPiecePrio();
 
             var added: u32 = 0;
             for (peers) |addr| {
@@ -1149,6 +1246,34 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
+        /// Tell the piece tracker which pieces to claim first: with
+        /// `first_last_piece_prio`, 1% at each end of every file, as qBittorrent.
+        pub fn applyFirstLastPiecePrio(self: *Self) void {
+            const pt = &(self.piece_tracker orelse return);
+            const session = &(self.session orelse return);
+            const pieces: []const u32 = if (self.first_last_piece_prio)
+                firstLastPieces(self.allocator, &session.layout) catch return
+            else
+                &.{};
+            self.allocator.free(pt.swapPreferred(pieces));
+        }
+
+        fn firstLastPieces(allocator: std.mem.Allocator, layout: anytype) ![]const u32 {
+            var pieces: std.ArrayList(u32) = .empty;
+            errdefer pieces.deinit(allocator);
+            for (layout.files) |file| {
+                const first = file.first_piece;
+                const end = file.end_piece_exclusive;
+                if (end <= first) continue;
+                const n = std.math.divCeil(u32, end - first, 100) catch unreachable;
+                for (0..n) |i| {
+                    try pieces.append(allocator, first + @as(u32, @intCast(i)));
+                    try pieces.append(allocator, end - 1 - @as(u32, @intCast(i)));
+                }
+            }
+            return pieces.toOwnedSlice(allocator);
+        }
+
         /// Enable or disable BEP 16 super-seeding mode. Only meaningful when
         /// the torrent is in seeding state. The event loop manages the actual
         /// super-seed protocol behavior.
@@ -1177,6 +1302,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.tags_string = null;
             }
             if (self.tags.items.len == 0) return;
+            std.mem.sort([]const u8, self.tags.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lessThan);
             var total_len: usize = 0;
             for (self.tags.items, 0..) |tag, i| {
                 if (i > 0) total_len += 2; // ", "
@@ -1204,6 +1334,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn statsState(self: *const Self, pieces_have: u32, partial_seed: bool) State {
+            if (self.pause_requested and self.state != .checking) return .paused;
             if (self.state == .downloading and self.piece_count > 0 and pieces_have == self.piece_count) {
                 return .seeding;
             }
@@ -1248,10 +1379,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 wanted_size - wanted_downloaded
             else
                 0;
-            const eta: i64 = if (stats_state == .downloading and speed_stats.dl_speed > 0)
-                @intCast(bytes_remaining / speed_stats.dl_speed)
+            const eta: ?u64 = if (stats_state == .downloading and speed_stats.dl_speed > 0)
+                bytes_remaining / speed_stats.dl_speed
             else
-                -1;
+                null;
 
             // Compute share ratio: uploaded / downloaded (lifetime)
             const ratio: f64 = if (total_downloaded > 0)
@@ -1265,51 +1396,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             // Extract tracker and file metadata from parsed session (if available)
             const meta_opt = if (self.session) |*s| s.metainfo else null;
-            const overrides = &self.tracker_overrides;
-            // Primary tracker: use edited URL if applicable, or first added URL
-            const tracker_url: []const u8 = if (meta_opt) |m| blk: {
-                if (m.announce) |url| {
-                    if (!overrides.isRemoved(url)) {
-                        break :blk overrides.getEdit(url) orelse url;
-                    }
-                }
-                // If primary was removed, try first available metainfo URL
-                for (m.announce_list) |url| {
-                    if (!overrides.isRemoved(url)) {
-                        break :blk overrides.getEdit(url) orelse url;
-                    }
-                }
-                // Try first user-added tracker
-                if (overrides.added.items.len > 0) break :blk overrides.added.items[0].url;
-                break :blk "";
-            } else if (overrides.added.items.len > 0) overrides.added.items[0].url else "";
-            const trackers_count: u32 = if (meta_opt) |m| blk: {
-                var count: u32 = 0;
-                if (m.announce) |url| {
-                    if (!overrides.isRemoved(url)) count += 1;
-                }
-                for (m.announce_list) |url| {
-                    if (overrides.isRemoved(url)) continue;
-                    if (m.announce) |primary| {
-                        if (!std.mem.eql(u8, url, primary)) count += 1;
-                    } else {
-                        count += 1;
-                    }
-                }
-                count += @intCast(overrides.added.items.len);
-                break :blk count;
-            } else @intCast(overrides.added.items.len);
+            const next_announce = self.next_announce_time.load(.acquire);
 
-            // content_path: single-file = save_path/name, multi-file = save_path/torrent_name
-            const content_path: []const u8 = if (meta_opt) |m|
-                (if (m.files.len == 1) self.save_path else self.save_path)
-            else
-                self.save_path;
-
-            const num_files: u32 = if (meta_opt) |m|
-                @intCast(m.files.len)
-            else
-                0;
+            const files = if (self.session) |*s| s.manifest.files else &.{};
+            const root_name = if (files.len > 0) blk: {
+                const slash = std.mem.indexOfScalar(u8, files[0].relative_path, '/') orelse break :blk "";
+                break :blk files[0].relative_path[0..slash];
+            } else "";
 
             return .{
                 .state = stats_state,
@@ -1353,13 +1446,26 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .ratio_limit = self.ratio_limit,
                 .seeding_time_limit = self.seeding_time_limit,
                 .completion_on = self.completion_on,
-                .seeding_time = if (stats_state == .seeding and self.completion_on > 0 and now > self.completion_on) now - self.completion_on else 0,
+                .seeding_time = if (stats_state == .seeding) self.secondsSinceCompletion() else self.stopped_seeding_time,
                 .availability = availability,
                 .popularity = torrent_popularity,
-                .tracker = tracker_url,
-                .trackers_count = trackers_count,
-                .content_path = content_path,
-                .num_files = num_files,
+                .trackers = self.effectiveTrackers(),
+                .num_files = @intCast(files.len),
+                .first_last_piece_prio = self.first_last_piece_prio,
+                .force_start = self.force_start,
+                .has_metadata = self.torrent_bytes.len > 0,
+                .comment = if (meta_opt) |m| m.comment orelse "" else "",
+                .created_by = if (meta_opt) |m| m.created_by orelse "" else "",
+                .creation_date = if (meta_opt) |m| m.creation_date else null,
+                .piece_size = if (meta_opt) |m| m.piece_length else 0,
+                .content_name = if (files.len == 1) files[0].relative_path else root_name,
+                .root_name = root_name,
+                .last_activity = if (speed_stats.dl_speed > 0 or speed_stats.ul_speed > 0)
+                    now
+                else
+                    @max(self.last_activity, self.added_on),
+                .reannounce_in = if (stats_state == .downloading or stats_state == .seeding) @max(0, next_announce - now) else 0,
+                .connections_limit = if (self.shared_event_loop) |sel| sel.max_peers_per_torrent else self.max_peers,
             };
         }
 
@@ -1551,6 +1657,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 // Apply file priorities and sequential mode
                 _ = self.applyFilePriorities();
                 self.applySequentialMode();
+                self.applyFirstLastPiecePrio();
             }
 
             // Set the complete_pieces bitfield so seed mode can serve pieces
@@ -1731,9 +1838,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleStoppedAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
-            const session = &(self.session orelse return error.MissingSession);
-            const tracker_urls = try self.buildTrackerUrls(session);
-            defer self.allocator.free(tracker_urls);
+            if (self.session == null) return error.MissingSession;
+            const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
             var submitted: u32 = 0;
@@ -1757,9 +1863,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
-            const session = &(self.session orelse return error.MissingSession);
-            const tracker_urls = try self.buildTrackerUrls(session);
-            defer self.allocator.free(tracker_urls);
+            if (self.session == null) return error.MissingSession;
+            const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
             self.announce_jobs_in_flight.store(0, .release);
@@ -1935,8 +2040,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn scheduleScrape(self: *Self) !void {
             const session = &(self.session orelse return error.MissingSession);
-            const tracker_urls = try self.buildTrackerUrls(session);
-            defer self.allocator.free(tracker_urls);
+            const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
             self.scrape_jobs_in_flight.store(0, .release);
@@ -2354,46 +2458,41 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return buf.toOwnedSlice(self.allocator);
         }
 
-        /// Build a deduplicated list of tracker URLs from announce + announce-list.
-        fn buildTrackerUrls(self: *Self, session: *const session_mod.Session) ![]const []const u8 {
-            var urls = std.ArrayList([]const u8).empty;
-            defer urls.deinit(self.allocator);
-
+        /// Tracker URLs in use, without duplicates: from the metainfo or the
+        /// magnet link, with the user's changes. Borrowed; valid until the next
+        /// call or change.
+        pub fn effectiveTrackers(self: *Self) []const []const u8 {
+            const urls = &self.effective_trackers;
+            urls.clearRetainingCapacity();
             const overrides = &self.tracker_overrides;
+            const session = if (self.session) |*s| s else {
+                for (self.magnet_trackers orelse &.{}) |url| self.addMetainfoTracker(url);
+                for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url);
+                return urls.items;
+            };
+            if (session.metainfo.announce) |url| self.addMetainfoTracker(url);
+            for (session.metainfo.announce_list) |url| self.addMetainfoTracker(url);
+            for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url);
+            return urls.items;
+        }
 
-            // Add metainfo trackers, applying edits and removals
-            if (session.metainfo.announce) |url| {
-                if (!overrides.isRemoved(url)) {
-                    const effective = overrides.getEdit(url) orelse url;
-                    try urls.append(self.allocator, effective);
-                }
-            }
-            for (session.metainfo.announce_list) |url| {
-                if (overrides.isRemoved(url)) continue;
-                const effective = overrides.getEdit(url) orelse url;
-                var already_added = false;
-                for (urls.items) |existing| {
-                    if (std.mem.eql(u8, existing, effective)) {
-                        already_added = true;
-                        break;
-                    }
-                }
-                if (!already_added) try urls.append(self.allocator, effective);
-            }
+        fn addMetainfoTracker(self: *Self, url: []const u8) void {
+            if (self.tracker_overrides.isRemoved(url)) return;
+            self.addEffectiveTracker(self.tracker_overrides.getEdit(url) orelse url);
+        }
 
-            // Add user-added trackers
-            for (overrides.added.items) |entry| {
-                var already_added = false;
-                for (urls.items) |existing| {
-                    if (std.mem.eql(u8, existing, entry.url)) {
-                        already_added = true;
-                        break;
-                    }
-                }
-                if (!already_added) try urls.append(self.allocator, entry.url);
+        fn addEffectiveTracker(self: *Self, url: []const u8) void {
+            for (self.effective_trackers.items) |existing| {
+                if (std.mem.eql(u8, existing, url)) return;
             }
+            self.effective_trackers.append(self.allocator, url) catch {};
+        }
 
-            return urls.toOwnedSlice(self.allocator);
+        pub fn hasTracker(self: *Self, url: []const u8) bool {
+            for (self.effectiveTrackers()) |existing| {
+                if (std.mem.eql(u8, existing, url)) return true;
+            }
+            return false;
         }
 
         // ── Tracker override operations ─────────────────────────
@@ -2459,34 +2558,35 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
                 if (removed_added) continue;
 
-                // Check if it's an edit replacement URL
-                var removed_edit = false;
+                // If it replaced a metainfo tracker, that one must not come back.
+                var metainfo_url = url;
+                var orig_url: ?[]const u8 = null;
+                defer if (orig_url) |owned| self.allocator.free(owned);
                 i = 0;
                 while (i < self.tracker_overrides.edits.items.len) {
                     if (std.mem.eql(u8, self.tracker_overrides.edits.items[i].new_url, url)) {
                         const edit = self.tracker_overrides.edits.items[i];
-                        self.allocator.free(edit.orig_url);
+                        orig_url = edit.orig_url;
+                        metainfo_url = edit.orig_url;
+                        self.unpersistTrackerOverride(url);
                         self.allocator.free(edit.new_url);
                         _ = self.tracker_overrides.edits.orderedRemove(i);
-                        removed_edit = true;
-                        self.unpersistTrackerOverride(url);
                         break;
                     }
                     i += 1;
                 }
-                if (removed_edit) continue;
 
                 // It's a metainfo tracker -- add a 'remove' override
                 // Check not already in removed list
                 var already_removed = false;
                 for (self.tracker_overrides.removed.items) |r| {
-                    if (std.mem.eql(u8, r, url)) {
+                    if (std.mem.eql(u8, r, metainfo_url)) {
                         already_removed = true;
                         break;
                     }
                 }
                 if (!already_removed) {
-                    const owned_url = try self.allocator.dupe(u8, url);
+                    const owned_url = try self.allocator.dupe(u8, metainfo_url);
                     errdefer self.allocator.free(owned_url);
                     try self.tracker_overrides.removed.append(self.allocator, owned_url);
                     self.persistTrackerOverride(owned_url, 0, "remove", null);
@@ -3079,7 +3179,7 @@ test "unpause preserves shared event loop mode" {
     }
 }
 
-test "buildTrackerUrls includes effective tracker set with overrides" {
+test "effectiveTrackers includes the tracker set with overrides" {
     // Each `http://...test` URL is 19 bytes — bencode lengths must match.
     const torrent_bytes =
         "d8:announce19:http://primary.test13:announce-listll19:http://backup1.testel19:http://backup2.testee4:infod6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
@@ -3102,7 +3202,7 @@ test "buildTrackerUrls includes effective tracker set with overrides" {
         .session = loaded,
     };
     defer ts.tracker_overrides.deinit(std.testing.allocator);
-    ts.session = null;
+    defer ts.effective_trackers.deinit(std.testing.allocator);
 
     const edited_primary = try std.testing.allocator.dupe(u8, "http://edited-primary.test");
     const removed_backup = try std.testing.allocator.dupe(u8, "http://backup1.test");
@@ -3118,8 +3218,7 @@ test "buildTrackerUrls includes effective tracker set with overrides" {
         .tier = 3,
     });
 
-    const urls = try ts.buildTrackerUrls(&loaded);
-    defer std.testing.allocator.free(urls);
+    const urls = ts.effectiveTrackers();
 
     try std.testing.expectEqual(@as(usize, 3), urls.len);
     try std.testing.expectEqualStrings("http://edited-primary.test", urls[0]);

@@ -272,9 +272,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Routes through the varuna-native async move endpoint.
         // Fire-and-forget: prints the assigned job id; the operator
         // can poll progress via the GET endpoint listed in
-        // docs/api-compatibility.md. The qBittorrent-compatible
-        // /api/v2/torrents/setLocation path now returns 400 with a
-        // pointer to this endpoint.
+        // docs/api-compatibility.md. setLocation moves files too, but gives
+        // no job id.
         if (cmd_start + 2 >= args.len) {
             try stdout.print("usage: varuna-ctl move <hash> <new-path>\n", .{});
         } else {

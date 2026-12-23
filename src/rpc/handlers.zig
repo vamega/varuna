@@ -13,7 +13,14 @@ const TorrentSession = @import("../daemon/torrent_session.zig");
 const backend = @import("../io/backend.zig");
 const metainfo_mod = @import("../torrent/metainfo.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
+const net = @import("net_compat");
+const isValidCategoryName = @import("../daemon/categories.zig").isValidName;
 const ipfilter_parser = @import("../net/ipfilter_parser.zig");
+
+/// The qBittorrent release whose API this follows, as `zig build test-api-compat`
+/// checks. Clients choose the names of requests by these. See DECISIONS.md.
+const app_version = "v5.1.4";
+const webapi_version = "2.11.4";
 
 /// API handler that routes requests to the appropriate endpoint.
 /// Holds a reference to the SessionManager for state access.
@@ -94,11 +101,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/webapiVersion")) {
-                return withCors(.{ .body = "\"2.9.3\"", .content_type = "text/plain" });
+                return withCors(.{ .body = webapi_version, .content_type = "text/plain" });
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/version")) {
-                return withCors(.{ .body = "v5.0.0", .content_type = "text/plain" });
+                return withCors(.{ .body = app_version, .content_type = "text/plain" });
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/buildInfo")) {
@@ -175,6 +182,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return withCors(self.handleTorrents(allocator, request.method, action, params));
             }
 
+            // varuna logs to stderr and keeps no log for clients.
+            if (std.mem.eql(u8, route_path, "/api/v2/log/main") or std.mem.eql(u8, route_path, "/api/v2/log/peers")) {
+                return withCors(.{ .body = "[]" });
+            }
+
             if (std.mem.startsWith(u8, route_path, "/api/v2/sync/maindata")) {
                 return withCors(self.handleSyncMaindata(allocator, params));
             }
@@ -239,53 +251,82 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             });
         }
 
+        /// Requests that change something. A GET must not, because any web page
+        /// can make the user's browser send one.
+        const post_actions = std.StaticStringMap(void).initComptime(.{
+            .{"add"},                   .{"addPeers"},                 .{"addTags"},
+            .{"addTrackers"},           .{"bottomPrio"},               .{"createCategory"},
+            .{"createTags"},            .{"decreasePrio"},             .{"delete"},
+            .{"deleteTags"},            .{"editCategory"},             .{"editTracker"},
+            .{"filePrio"},              .{"forceReannounce"},          .{"increasePrio"},
+            .{"pause"},                 .{"reannounce"},               .{"recheck"},
+            .{"removeCategories"},      .{"removeTags"},               .{"removeTrackers"},
+            .{"rename"},                .{"renameFile"},               .{"renameFolder"},
+            .{"resume"},                .{"setAutoManagement"},        .{"setCategory"},
+            .{"setDownloadLimit"},      .{"setForceStart"},            .{"setLocation"},
+            .{"setSequentialDownload"}, .{"setShareLimits"},           .{"setSuperSeeding"},
+            .{"setTags"},               .{"setUploadLimit"},           .{"start"},
+            .{"stop"},                  .{"toggleFirstLastPiecePrio"}, .{"toggleSequentialDownload"},
+            .{"topPrio"},
+        });
+
         fn handleTorrents(self: *const Self, allocator: std.mem.Allocator, method: []const u8, action_name: []const u8, params: *const Params) server.Response {
+            if (!std.mem.eql(u8, method, "POST") and post_actions.has(action_name)) {
+                return .{ .status = 405, .body = "{\"error\":\"method not allowed\"}" };
+            }
+
             if (std.mem.eql(u8, action_name, "info")) {
                 return self.handleTorrentsInfo(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "addTrackers") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "count")) {
+                const body = std.fmt.allocPrint(allocator, "{d}", .{self.session_manager.count()}) catch
+                    return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+                return .{ .body = body, .owned_body = body, .content_type = "text/plain" };
+            }
+
+            if (std.mem.eql(u8, action_name, "addTrackers")) {
                 return self.handleTorrentsAddTrackers(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "add") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "add")) {
                 return self.handleTorrentsAdd(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "removeTrackers") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "removeTrackers")) {
                 return self.handleTorrentsRemoveTrackers(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "editTracker") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "editTracker")) {
                 return self.handleTorrentsEditTracker(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "delete") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "delete")) {
                 return self.handleTorrentsDelete(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "pause") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsPause(allocator, params);
+            if (std.mem.eql(u8, action_name, "pause") or std.mem.eql(u8, action_name, "stop")) {
+                return self.applyToTorrents(allocator, params, SessionManager.pauseTorrent, .{});
             }
 
-            if (std.mem.eql(u8, action_name, "resume") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsResume(allocator, params);
+            if (std.mem.eql(u8, action_name, "resume") or std.mem.eql(u8, action_name, "start")) {
+                return self.applyToTorrents(allocator, params, SessionManager.resumeTorrent, .{});
             }
 
-            if (std.mem.eql(u8, action_name, "setDownloadLimit") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "setDownloadLimit")) {
                 return self.handleSetTorrentDlLimit(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "setUploadLimit") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "setUploadLimit")) {
                 return self.handleSetTorrentUlLimit(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "downloadLimit") and std.mem.eql(u8, method, "POST")) {
-                return self.handleGetTorrentDlLimit(allocator, params);
+            if (std.mem.eql(u8, action_name, "downloadLimit")) {
+                return self.handleTorrentLimits(allocator, params, "dl_limit");
             }
 
-            if (std.mem.eql(u8, action_name, "uploadLimit") and std.mem.eql(u8, method, "POST")) {
-                return self.handleGetTorrentUlLimit(allocator, params);
+            if (std.mem.eql(u8, action_name, "uploadLimit")) {
+                return self.handleTorrentLimits(allocator, params, "ul_limit");
             }
 
             if (std.mem.eql(u8, action_name, "files")) {
@@ -300,39 +341,39 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return self.handleTorrentsProperties(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "filePrio") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "filePrio")) {
                 return self.handleTorrentsFilePrio(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "setSequentialDownload") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "setSequentialDownload")) {
                 return self.handleTorrentsSetSequentialDownload(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "forceReannounce") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsForceReannounce(allocator, params);
+            if (std.mem.eql(u8, action_name, "forceReannounce") or std.mem.eql(u8, action_name, "reannounce")) {
+                return self.applyToTorrents(allocator, params, SessionManager.forceReannounce, .{});
             }
 
-            if (std.mem.eql(u8, action_name, "setSuperSeeding") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "setSuperSeeding")) {
                 return self.handleTorrentsSetSuperSeeding(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "recheck") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsRecheck(allocator, params);
+            if (std.mem.eql(u8, action_name, "recheck")) {
+                return self.applyToTorrents(allocator, params, SessionManager.forceRecheck, .{});
             }
 
-            if (std.mem.eql(u8, action_name, "setLocation") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsSetLocation();
+            if (std.mem.eql(u8, action_name, "setLocation")) {
+                return self.handleTorrentsSetLocation(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "connDiagnostics")) {
                 return self.handleTorrentsConnDiagnostics(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "setShareLimits") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "setShareLimits")) {
                 return self.handleSetShareLimits(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "webSeeds")) {
+            if (std.mem.eql(u8, action_name, "webseeds") or std.mem.eql(u8, action_name, "webSeeds")) {
                 return self.handleTorrentsWebSeeds(allocator, params);
             }
 
@@ -341,19 +382,19 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return self.handleCategories(allocator);
             }
 
-            if (std.mem.eql(u8, action_name, "createCategory") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "createCategory")) {
                 return self.handleCreateCategory(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "removeCategories") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "removeCategories")) {
                 return self.handleRemoveCategories(params);
             }
 
-            if (std.mem.eql(u8, action_name, "editCategory") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "editCategory")) {
                 return self.handleEditCategory(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "setCategory") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "setCategory")) {
                 return self.handleSetCategory(allocator, params);
             }
 
@@ -362,52 +403,61 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return self.handleTags(allocator);
             }
 
-            if (std.mem.eql(u8, action_name, "createTags") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "createTags")) {
                 return self.handleCreateTags(params);
             }
 
-            if (std.mem.eql(u8, action_name, "deleteTags") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "deleteTags")) {
                 return self.handleDeleteTags(params);
             }
 
-            if (std.mem.eql(u8, action_name, "addTags") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "addTags")) {
                 return self.handleAddTags(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "removeTags") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "removeTags")) {
                 return self.handleRemoveTags(allocator, params);
             }
 
             // Queue management endpoints (qBittorrent-compatible)
-            if (std.mem.eql(u8, action_name, "increasePrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueIncreasePrio(allocator, params);
+            if (std.mem.eql(u8, action_name, "increasePrio")) {
+                return self.handleQueuePrio(allocator, params, SessionManager.queueIncreasePrio);
             }
 
-            if (std.mem.eql(u8, action_name, "decreasePrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueDecreasePrio(allocator, params);
+            if (std.mem.eql(u8, action_name, "decreasePrio")) {
+                return self.handleQueuePrio(allocator, params, SessionManager.queueDecreasePrio);
             }
 
-            if (std.mem.eql(u8, action_name, "topPrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueTopPrio(allocator, params);
+            if (std.mem.eql(u8, action_name, "topPrio")) {
+                return self.handleQueuePrio(allocator, params, SessionManager.queueTopPrio);
             }
 
-            if (std.mem.eql(u8, action_name, "bottomPrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueBottomPrio(allocator, params);
+            if (std.mem.eql(u8, action_name, "bottomPrio")) {
+                return self.handleQueuePrio(allocator, params, SessionManager.queueBottomPrio);
             }
 
-            if (std.mem.eql(u8, action_name, "rename") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "rename")) {
                 return self.handleTorrentsRename(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "toggleSequentialDownload") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsToggleSequentialDownload(allocator, params);
+            if (std.mem.eql(u8, action_name, "toggleSequentialDownload")) {
+                return self.applyToTorrents(allocator, params, SessionManager.toggleSequentialDownload, .{});
             }
 
-            if (std.mem.eql(u8, action_name, "setAutoManagement") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsSetAutoManagement();
+            if (std.mem.eql(u8, action_name, "toggleFirstLastPiecePrio")) {
+                return self.applyToTorrents(allocator, params, SessionManager.toggleFirstLastPiecePrio, .{});
             }
 
-            if (std.mem.eql(u8, action_name, "setForceStart") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "setTags")) {
+                const tags = params.get("tags") orelse return missing("tags");
+                return self.applyToTorrents(allocator, params, SessionManager.setTorrentTags, .{tags});
+            }
+
+            if (std.mem.eql(u8, action_name, "setAutoManagement")) {
+                return handleTorrentsSetAutoManagement(params);
+            }
+
+            if (std.mem.eql(u8, action_name, "setForceStart")) {
                 return self.handleTorrentsSetForceStart(allocator, params);
             }
 
@@ -423,11 +473,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return self.handleTorrentsPieceAvailability(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "renameFile") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "renameFile")) {
                 return self.handleTorrentsRenameFile();
             }
 
-            if (std.mem.eql(u8, action_name, "renameFolder") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "renameFolder")) {
                 return self.handleTorrentsRenameFolder();
             }
 
@@ -435,143 +485,181 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return self.handleTorrentsExport(allocator, params);
             }
 
-            if (std.mem.eql(u8, action_name, "addPeers") and std.mem.eql(u8, method, "POST")) {
+            if (std.mem.eql(u8, action_name, "addPeers")) {
                 return self.handleTorrentsAddPeers(allocator, params);
             }
 
             return .{ .status = 404, .body = "{\"error\":\"unknown action\"}" };
         }
 
-        fn handleTorrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const stats = self.session_manager.getAllStats(allocator) catch
+        /// The first error that is not about an unknown torrent decides the
+        /// status. As in qBittorrent, unknown torrents are skipped.
+        fn applyToTorrents(
+            self: *const Self,
+            allocator: std.mem.Allocator,
+            params: *const Params,
+            comptime method: anytype,
+            args: anytype,
+        ) server.Response {
+            const selection = requireHashes(params) orelse return missing("hashes");
+            const hashes = self.selectTorrents(allocator, selection) catch
                 return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer allocator.free(stats);
+            defer allocator.free(hashes);
 
-            var selected_hashes: ?[]const [40]u8 = null;
-            if (requireHashes(params)) |hashes_param| {
-                selected_hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                    return hashSelectionErrorResponse(allocator, err);
+            var failure: ?anyerror = null;
+            for (hashes) |*hash| {
+                @call(.auto, method, .{ self.session_manager, @as([]const u8, hash) } ++ args) catch |err| {
+                    if (@as(anyerror, err) != error.TorrentNotFound and failure == null) failure = err;
                 };
             }
+            if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);
+            return .{ .body = "{\"status\":\"ok\"}" };
+        }
+
+        /// The torrents in a list separated by `|`, or every torrent for `all`.
+        /// Leaves out text that cannot be a hash.
+        fn selectTorrents(self: *const Self, allocator: std.mem.Allocator, selection: []const u8) ![]const [40]u8 {
+            var hashes: std.ArrayList([40]u8) = .empty;
+            errdefer hashes.deinit(allocator);
+
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, " \t\r\n"), "all")) {
+                const stats = try self.session_manager.getAllStats(allocator);
+                defer allocator.free(stats);
+                for (stats) |stat| try hashes.append(allocator, stat.info_hash_hex);
+                return hashes.toOwnedSlice(allocator);
+            }
+
+            var iter = std.mem.splitScalar(u8, selection, '|');
+            while (iter.next()) |item| {
+                const text = std.mem.trim(u8, item, " \t\r\n");
+                if (text.len != 40) continue;
+                var hash: [40]u8 = undefined;
+                try hashes.append(allocator, std.ascii.lowerString(&hash, text)[0..40].*);
+            }
+            return hashes.toOwnedSlice(allocator);
+        }
+
+        fn handleTorrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            return self.torrentsInfo(allocator, params) catch |err| switch (err) {
+                error.InvalidSortKey => .{ .status = 400, .body = "{\"error\":\"invalid sort\"}" },
+                error.OutOfMemory, error.WriteFailed => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
+            };
+        }
+
+        fn torrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const Params) !server.Response {
+            const stats = try self.session_manager.getAllStats(allocator);
+            defer allocator.free(stats);
+
+            const selected_hashes = if (params.getNonEmpty("hashes") orelse params.getNonEmpty("hash")) |selection|
+                try self.selectTorrents(allocator, selection)
+            else
+                null;
             defer if (selected_hashes) |hashes| allocator.free(hashes);
 
             const filter = params.get("filter") orelse "all";
             const category = params.get("category");
             const tag = params.get("tag");
-            const sort_key = params.get("sort");
-            const reverse = parseBoolLoose(params.get("reverse") orelse "false");
-            const limit = parseOptionalI64(params, "limit") orelse -1;
-            const offset = parseOptionalI64(params, "offset") orelse 0;
+            const private = parseBoolParam(params, "private");
 
-            var filtered = std.ArrayList(TorrentSession.Stats).empty;
-            defer filtered.deinit(allocator);
+            var matching: std.ArrayList(TorrentSession.Stats) = .empty;
+            defer matching.deinit(allocator);
             for (stats) |stat| {
                 if (!matchesHashSelection(selected_hashes, stat.info_hash_hex)) continue;
                 if (!matchesInfoFilter(stat, filter)) continue;
                 if (!matchesCategory(stat, category)) continue;
                 if (!matchesTag(stat, tag)) continue;
-                filtered.append(allocator, stat) catch return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+                if (private) |wanted| if (!stat.has_metadata or stat.is_private != wanted) continue;
+                try matching.append(allocator, stat);
             }
 
-            if (sort_key) |key| {
-                sortTorrentStats(filtered.items, key, reverse);
+            if (params.getNonEmpty("sort")) |key| {
+                try sortTorrentStats(matching.items, key, parseBoolParam(params, "reverse") orelse false);
             }
 
-            const window = pagedWindow(filtered.items.len, offset, limit);
+            const limit = parseOptionalI64(params, "limit") orelse -1;
+            const offset = parseOptionalI64(params, "offset") orelse 0;
+            const window = pagedWindow(matching.items.len, offset, limit);
+            const include_trackers = parseBoolParam(params, "includeTrackers") orelse false;
 
-            var json = std.ArrayList(u8).empty;
+            var json: std.ArrayList(u8) = .empty;
             defer json.deinit(allocator);
-
-            json.append(allocator, '[') catch return .{ .status = 500, .body = "[]" };
-            for (filtered.items[window.start..window.end], 0..) |stat, i| {
-                if (i > 0) json.append(allocator, ',') catch {};
-                serializeTorrentInfo(allocator, &json, stat) catch {};
+            try json.append(allocator, '[');
+            for (matching.items[window.start..window.end], 0..) |stat, i| {
+                if (i > 0) try json.append(allocator, ',');
+                try serializeTorrentInfo(allocator, &json, stat);
+                if (include_trackers) try self.appendTrackers(allocator, &json, &stat.info_hash_hex);
             }
-            json.append(allocator, ']') catch {};
+            try json.append(allocator, ']');
 
-            const body = json.toOwnedSlice(allocator) catch return .{ .status = 500, .body = "[]" };
+            const body = try json.toOwnedSlice(allocator);
             return .{ .body = body, .owned_body = body };
         }
 
-        fn handleTorrentsAdd(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const save_path = params.getNonEmpty("savepath") orelse self.session_manager.default_save_path;
-            const category_param = params.getNonEmpty("category");
-            const tags_param = params.getNonEmpty("tags");
+        /// Add the trackers to the JSON object that `json` ends with.
+        fn appendTrackers(self: *const Self, allocator: std.mem.Allocator, json: *std.ArrayList(u8), hash: []const u8) !void {
+            const trackers = self.session_manager.getSessionTrackers(allocator, hash) catch |err| switch (err) {
+                error.TorrentNotFound => return,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            defer SessionManager.freeTrackerInfos(allocator, trackers);
+            const rows = try allocator.alloc(TorrentTrackerResponse, trackers.len);
+            defer allocator.free(rows);
+            for (rows, trackers) |*row, tracker| row.* = .init(tracker);
 
-            var accepted: usize = 0;
+            const brace = json.pop();
+            std.debug.assert(brace == '}');
+            try json.appendSlice(allocator, ",\"trackers\":");
+            try json_response.append(allocator, json, rows);
+            try json.append(allocator, '}');
+        }
+
+        /// Replies "Ok." if anything was added and "Fails." if nothing was, such
+        /// as for a torrent that is there already. Options that varuna does not
+        /// have are ignored; see docs/api-compatibility.md.
+        fn handleTorrentsAdd(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const sm = self.session_manager;
+            const save_path = blk: {
+                const path = std.mem.trim(u8, params.get("savepath") orelse "", " \t\r\n");
+                if (path.len == 0) break :blk allocator.dupe(u8, sm.default_save_path);
+                break :blk std.fs.path.resolve(allocator, &.{ sm.default_save_path, path });
+            } catch return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            defer allocator.free(save_path);
+
+            const options: session_manager_mod.AddOptions = .{
+                .category = params.get("category") orelse "",
+                .tags = params.get("tags") orelse "",
+                .name = std.mem.trim(u8, params.get("rename") orelse "", " \t\r\n"),
+                // `paused` is the name before qBittorrent 5.
+                .stopped = parseBoolParam(params, "stopped") orelse parseBoolParam(params, "paused") orelse false,
+                .sequential_download = parseBoolParam(params, "sequentialDownload") orelse false,
+                .first_last_piece_prio = parseBoolParam(params, "firstLastPiecePrio") orelse false,
+                .top_of_queue = parseBoolParam(params, "addToTopOfQueue") orelse false,
+                .dl_limit = parseLimit(params.get("dlLimit") orelse "") catch 0,
+                .ul_limit = parseLimit(params.get("upLimit") orelse "") catch 0,
+                .ratio_limit = parseRatioLimit(params.get("ratioLimit") orelse "") catch -2,
+                .seeding_time_limit = parseOptionalI64(params, "seedingTimeLimit") orelse -2,
+            };
+
+            var added: usize = 0;
             if (params.getNonEmpty("urls")) |urls| {
-                accepted += self.session_manager.addTorrentUrls(urls, save_path, category_param, tags_param) catch |err| {
-                    return errorResponse(allocator, 400, err);
+                added += sm.addTorrentUrls(urls, save_path, options) catch |err| {
+                    return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
                 };
             }
             for (params.files) |torrent_data| {
-                const session = self.session_manager.addTorrent(torrent_data, save_path) catch |err| {
-                    return errorResponse(allocator, 400, err);
+                _ = sm.addTorrent(torrent_data, save_path, options) catch |err| switch (err) {
+                    error.TorrentAlreadyExists => continue,
+                    error.OutOfMemory, error.SharedEventLoopNotConfigured => return errorResponse(allocator, 500, err),
+                    else => return errorResponse(allocator, 415, err),
                 };
-                self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
-                self.session_manager.applyTorrentAddTags(&session.info_hash_hex, tags_param) catch {};
-                accepted += 1;
+                added += 1;
             }
-
-            if (accepted == 0) return .{ .status = 400, .body = "{\"error\":\"no torrent data\"}" };
-            return json_response.ok(allocator);
+            return .{ .body = if (added > 0) "Ok." else "Fails.", .content_type = "text/plain" };
         }
 
         fn handleTorrentsDelete(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            // Expect hash in body as form param: hashes=<hash>&deleteFiles=true
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            const delete_files = if (params.get("deleteFiles")) |v|
-                std.mem.eql(u8, v, "true")
-            else
-                false;
-
-            for (hashes) |hash| {
-                self.session_manager.removeTorrentEx(hash[0..], delete_files) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return json_response.ok(allocator);
-        }
-
-        fn handleTorrentsPause(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            for (hashes) |hash| {
-                self.session_manager.pauseTorrent(hash[0..]) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return json_response.ok(allocator);
-        }
-
-        fn handleTorrentsResume(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            for (hashes) |hash| {
-                self.session_manager.resumeTorrent(hash[0..]) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return json_response.ok(allocator);
+            const delete_files = params.get("deleteFiles") orelse return missing("deleteFiles");
+            return self.applyToTorrents(allocator, params, SessionManager.removeTorrentEx, .{parseBoolLoose(delete_files)});
         }
 
         // ── Speed limit handlers ─────────────────────────────
@@ -609,6 +697,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .dl_limit = dl_limit,
                 .up_limit = ul_limit,
                 .save_path = json_response.text(save_path),
+                .listen_port = sm.port,
                 .queueing_enabled = qcfg.enabled,
                 .max_active_downloads = qcfg.max_active_downloads,
                 .max_active_torrents = qcfg.max_active_torrents,
@@ -709,67 +798,35 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleSetTorrentDlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const limit_str = params.get("limit") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
-            const limit = std.fmt.parseInt(u64, limit_str, 10) catch
+            const limit = parseLimit(params.get("limit") orelse return missing("limit")) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
-
-            for (hashes) |hash| {
-                self.session_manager.setTorrentDlLimit(hash[0..], limit) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-            return .{ .body = "{\"status\":\"ok\"}" };
+            return self.applyToTorrents(allocator, params, SessionManager.setTorrentDlLimit, .{limit});
         }
 
         fn handleSetTorrentUlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const limit_str = params.get("limit") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
-            const limit = std.fmt.parseInt(u64, limit_str, 10) catch
+            const limit = parseLimit(params.get("limit") orelse return missing("limit")) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
+            return self.applyToTorrents(allocator, params, SessionManager.setTorrentUlLimit, .{limit});
+        }
 
-            for (hashes) |hash| {
-                self.session_manager.setTorrentUlLimit(hash[0..], limit) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
+        /// An object from hash to limit: 0 for no limit, -1 for an unknown torrent.
+        fn handleTorrentLimits(self: *const Self, allocator: std.mem.Allocator, params: *const Params, comptime field: []const u8) server.Response {
+            const selection = requireHashes(params) orelse return missing("hashes");
+            const hashes = self.selectTorrents(allocator, selection) catch
+                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            defer allocator.free(hashes);
+
+            var limits: std.json.ArrayHashMap(i64) = .{};
+            defer limits.deinit(allocator);
+            for (hashes) |*hash| {
+                const limit: i64 = if (self.session_manager.getStats(hash)) |stats|
+                    std.math.cast(i64, @field(stats, field)) orelse std.math.maxInt(i64)
+                else |_|
+                    -1;
+                limits.map.put(allocator, hash, limit) catch
+                    return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             }
-            return .{ .body = "{\"status\":\"ok\"}" };
-        }
-
-        fn handleGetTorrentDlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hash = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-
-            const stats = self.session_manager.getStats(hash) catch
-                return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" };
-
-            const resp = std.fmt.allocPrint(allocator, "{}", .{stats.dl_limit}) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            return .{ .body = resp, .owned_body = resp };
-        }
-
-        fn handleGetTorrentUlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hash = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-
-            const stats = self.session_manager.getStats(hash) catch
-                return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" };
-
-            const resp = std.fmt.allocPrint(allocator, "{}", .{stats.ul_limit}) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            return .{ .body = resp, .owned_body = resp };
+            return json_response.response(allocator, 200, limits);
         }
 
         // ── New endpoints ────────────────────────────────────
@@ -780,28 +837,43 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             const files = self.session_manager.getSessionFiles(allocator, hash) catch |err| switch (err) {
                 error.TorrentNotFound => return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
-                error.TorrentNotReady => return .{ .status = 409, .body = "{\"error\":\"torrent metadata not ready\"}" },
+                error.TorrentNotReady => return .{ .body = "[]" },
                 else => return .{ .status = 500, .body = "{\"error\":\"internal\"}" },
             };
             defer SessionManager.freeFileInfos(allocator, files);
 
-            const response_files = allocator.alloc(TorrentFileResponse, files.len) catch
-                return .{ .status = 500, .body = "[]" };
-            defer allocator.free(response_files);
+            var is_seed = true;
+            for (files) |file| is_seed = is_seed and file.progress >= 1;
 
-            for (files, 0..) |file, i| {
-                response_files[i] = .{
-                    .index = i,
+            var response_files: std.ArrayList(TorrentFileResponse) = .empty;
+            defer response_files.deinit(allocator);
+            var indexes = std.mem.splitScalar(u8, params.get("indexes") orelse "", '|');
+            var next: usize = 0;
+            while (true) {
+                const index = if (params.getNonEmpty("indexes") != null)
+                    std.fmt.parseInt(usize, indexes.next() orelse break, 10) catch files.len
+                else
+                    next;
+                next += 1;
+                if (index >= files.len) {
+                    if (params.getNonEmpty("indexes") == null) break;
+                    return .{ .status = 409, .body = "{\"error\":\"invalid file index\"}" };
+                }
+                const file = files[index];
+                response_files.append(allocator, .{
+                    .index = index,
+                    .id = index,
                     .name = json_response.text(file.name),
                     .size = file.size,
                     .progress = .{ .value = file.progress },
                     .priority = file.priority,
                     .availability = .{ .value = file.progress },
+                    .is_seed = is_seed,
                     .piece_range = .{ file.first_piece, file.last_piece },
-                };
+                }) catch return .{ .status = 500, .body = "[]" };
             }
 
-            return json_response.response(allocator, 200, response_files);
+            return json_response.response(allocator, 200, response_files.items);
         }
 
         fn handleTorrentsTrackers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
@@ -810,26 +882,24 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             const trackers = self.session_manager.getSessionTrackers(allocator, hash) catch |err| switch (err) {
                 error.TorrentNotFound => return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
-                error.TorrentNotReady => return .{ .status = 409, .body = "{\"error\":\"torrent metadata not ready\"}" },
-                else => return .{ .status = 500, .body = "{\"error\":\"internal\"}" },
+                error.OutOfMemory => return .{ .status = 500, .body = "{\"error\":\"internal\"}" },
             };
             defer SessionManager.freeTrackerInfos(allocator, trackers);
 
-            const response_trackers = allocator.alloc(TorrentTrackerResponse, trackers.len) catch
+            const stats = self.session_manager.getStats(hash) catch
+                return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" };
+            const el = self.session_manager.shared_event_loop;
+
+            const response_trackers = allocator.alloc(TorrentTrackerResponse, 3 + trackers.len) catch
                 return .{ .status = 500, .body = "[]" };
             defer allocator.free(response_trackers);
 
-            for (trackers, 0..) |tracker, i| {
-                response_trackers[i] = .{
-                    .url = json_response.text(tracker.url),
-                    .status = tracker.status,
-                    .tier = tracker.tier,
-                    .num_peers = tracker.num_peers,
-                    .num_seeds = tracker.num_seeds,
-                    .num_leeches = tracker.num_leeches,
-                    .num_downloaded = tracker.num_downloaded,
-                };
-            }
+            // qBittorrent lists the other sources of peers first. varuna has no
+            // local peer discovery.
+            response_trackers[0] = .peerSource("** [DHT] **", if (el) |e| e.dht_engine != null else false, stats.is_private);
+            response_trackers[1] = .peerSource("** [PeX] **", if (el) |e| e.pex_enabled else false, stats.is_private);
+            response_trackers[2] = .peerSource("** [LSD] **", false, stats.is_private);
+            for (response_trackers[3..], trackers) |*row, tracker| row.* = .init(tracker);
 
             return json_response.response(allocator, 200, response_trackers);
         }
@@ -858,19 +928,24 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.response(allocator, 200, TorrentPropertiesResponse{
                 .save_path = json_response.text(info.save_path),
                 .creation_date = info.creation_date orelse -1,
-                .piece_size = info.piece_size,
+                .piece_size = if (info.has_metadata) info.piece_size else -1,
                 .comment = json_response.text(info.comment),
                 .created_by = json_response.text(info.created_by),
-                .total_size = info.total_size,
+                .total_size = if (info.has_metadata) @intCast(info.total_size) else -1,
                 .pieces_have = info.pieces_have,
-                .pieces_num = info.pieces_total,
+                .pieces_num = if (info.has_metadata) info.pieces_total else -1,
+                .progress = .{ .value = info.progress },
+                .has_metadata = info.has_metadata,
+                .private = if (info.has_metadata) info.is_private else null,
+                .nb_connections_limit = info.connections_limit,
+                .reannounce = info.reannounce_in,
                 .dl_speed = info.download_speed,
                 .dl_speed_avg = compat.averageSpeed(info.total_downloaded, download_duration),
                 .up_speed = info.upload_speed,
                 .up_speed_avg = compat.averageSpeed(info.total_uploaded, time_active),
-                .dl_limit = info.dl_limit,
-                .up_limit = info.ul_limit,
-                .eta = info.eta,
+                .dl_limit = if (info.dl_limit > 0) std.math.cast(i64, info.dl_limit) orelse -1 else -1,
+                .up_limit = if (info.ul_limit > 0) std.math.cast(i64, info.ul_limit) orelse -1 else -1,
+                .eta = info.eta orelse compat.unknown_eta,
                 .hash = info.info_hash_hex[0..],
                 .infohash_v1 = info.info_hash_hex[0..],
                 .infohash_v2 = v2_str,
@@ -905,82 +980,40 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleTorrentsFilePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hash = params.get("hash") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const id_str = params.get("id") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing id\"}" };
-            const prio_str = params.get("priority") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing priority\"}" };
-
-            const priority = std.fmt.parseInt(u8, prio_str, 10) catch
-                return .{ .status = 400, .body = "{\"error\":\"invalid priority\"}" };
-
-            // Validate priority value
-            if (priority != 0 and priority != 1 and priority != 6 and priority != 7) {
-                return .{ .status = 400, .body = "{\"error\":\"priority must be 0, 1, 6, or 7\"}" };
+            const hash = params.get("hash") orelse return missing("hash");
+            const ids = params.get("id") orelse return missing("id");
+            const priority = std.fmt.parseInt(u8, params.get("priority") orelse return missing("priority"), 10) catch 255;
+            switch (priority) {
+                0, 1, 6, 7 => {},
+                else => return .{ .status = 400, .body = "{\"error\":\"priority must be 0, 1, 6, or 7\"}" },
             }
 
-            // Parse comma-separated file indices
-            var indices = std.ArrayList(u32).empty;
+            var indices: std.ArrayList(u32) = .empty;
             defer indices.deinit(allocator);
-
-            var iter = std.mem.splitScalar(u8, id_str, '|');
-            while (iter.next()) |idx_str| {
-                const idx = std.fmt.parseInt(u32, idx_str, 10) catch continue;
-                indices.append(allocator, idx) catch continue;
-            }
-
-            if (indices.items.len == 0) {
-                return .{ .status = 400, .body = "{\"error\":\"no valid file indices\"}" };
+            var iter = std.mem.splitScalar(u8, ids, '|');
+            while (iter.next()) |id| {
+                const index = std.fmt.parseInt(i64, id, 10) catch
+                    return .{ .status = 400, .body = "{\"error\":\"file ids must be integers\"}" };
+                // No torrent has this many files, so the lookup below fails.
+                const file = std.math.cast(u32, index) orelse std.math.maxInt(u32);
+                indices.append(allocator, file) catch
+                    return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             }
 
             self.session_manager.setFilePriority(hash, indices.items, priority) catch |err| {
-                return errorResponse(allocator, 404, err);
+                return errorResponse(allocator, torrentErrorStatus(err), err);
             };
-
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
         fn handleTorrentsSetSequentialDownload(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const value_str = params.get("value") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing value\"}" };
-
-            const enabled = std.mem.eql(u8, value_str, "true");
-
-            for (hashes) |hash| {
-                self.session_manager.setSequentialDownload(hash[0..], enabled) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            const value = params.get("value") orelse return missing("value");
+            return self.applyToTorrents(allocator, params, SessionManager.setSequentialDownload, .{parseBoolLoose(value)});
         }
 
         fn handleTorrentsSetSuperSeeding(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const value_str = params.get("value") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing value\"}" };
-
-            const enabled = std.mem.eql(u8, value_str, "true");
-
-            for (hashes) |hash| {
-                self.session_manager.setSuperSeeding(hash[0..], enabled) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            const value = params.get("value") orelse return missing("value");
+            return self.applyToTorrents(allocator, params, SessionManager.setSuperSeeding, .{parseBoolLoose(value)});
         }
 
         // ── Tracker editing handlers ────────────────────────────
@@ -1049,68 +1082,28 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleTorrentsEditTracker(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hash = params.get("hash") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const orig_url = params.get("origUrl") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing origUrl\"}" };
-            const new_url = params.get("newUrl") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing newUrl\"}" };
+            const hash = params.get("hash") orelse return missing("hash");
+            // `url` is the name from qBittorrent 5.2.
+            const orig_url = params.get("origUrl") orelse params.get("url") orelse return missing("origUrl");
+            const new_url = params.get("newUrl") orelse return missing("newUrl");
+            const parsed = std.Uri.parse(new_url) catch null;
+            if (parsed == null or parsed.?.host == null) {
+                return .{ .status = 400, .body = "{\"error\":\"invalid newUrl\"}" };
+            }
 
             self.session_manager.editTracker(hash, orig_url, new_url) catch |err| {
-                return errorResponse(allocator, 404, err);
+                return errorResponse(allocator, torrentErrorStatus(err), err);
             };
-
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleTorrentsForceReannounce(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            for (hashes) |hash| {
-                self.session_manager.forceReannounce(hash[0..]) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
-        }
-
-        fn handleTorrentsRecheck(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            for (hashes) |hash| {
-                self.session_manager.forceRecheck(hash[0..]) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
-        }
-
-        /// **Deprecated.** The qBittorrent-compatible setLocation API
-        /// returns synchronously after the move completes — that contract
-        /// can hold the RPC handler thread for arbitrary time on
-        /// cross-filesystem moves of multi-GB torrent data. Varuna refuses
-        /// to honour it and points clients at the new async endpoint
-        /// (`POST /api/v2/varuna/torrents/move`) which returns a job id
-        /// immediately and exposes progress polling through
-        /// `GET /api/v2/varuna/torrents/move/<id>`. See
-        /// `docs/api-compatibility.md` for the full rationale.
-        fn handleTorrentsSetLocation(_: *const Self) server.Response {
-            return .{
-                .status = 400,
-                .body = "{\"error\":\"setLocation is synchronous in qBittorrent's API; varuna requires async. Use POST /api/v2/varuna/torrents/move instead.\",\"endpoint\":\"/api/v2/varuna/torrents/move\"}",
-            };
+        /// Starts to move the files and returns, as qBittorrent does. The state is
+        /// `moving` until the new path is in use. The varuna endpoint below also
+        /// gives progress and can cancel.
+        fn handleTorrentsSetLocation(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const location = std.mem.trim(u8, params.get("location") orelse return missing("location"), " \t\r\n");
+            if (location.len == 0) return .{ .status = 400, .body = "{\"error\":\"empty location\"}" };
+            return self.applyToTorrents(allocator, params, SessionManager.setLocation, .{location});
         }
 
         /// Varuna-native async move endpoint. Routes:
@@ -1296,32 +1289,12 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleSetShareLimits(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            // hashes=<hash1>|<hash2>&ratioLimit=<float>&seedingTimeLimit=<int>
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            // Parse ratio limit (-2 = use global, -1 = no limit, >=0 = specific)
-            const ratio_limit: f64 = if (params.get("ratioLimit")) |v|
-                std.fmt.parseFloat(f64, v) catch -2.0
-            else
-                -2.0;
-
-            // Parse seeding time limit in minutes (-2 = use global, -1 = no limit, >=0 = minutes)
-            const seeding_time_limit: i64 = if (params.get("seedingTimeLimit")) |v|
-                std.fmt.parseInt(i64, v, 10) catch -2
-            else
-                -2;
-
-            for (hashes) |hash| {
-                self.session_manager.setShareLimits(hash[0..], ratio_limit, seeding_time_limit) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-            return json_response.ok(allocator);
+            const ratio_limit = parseRatioLimit(params.get("ratioLimit") orelse return missing("ratioLimit")) catch
+                return .{ .status = 400, .body = "{\"error\":\"invalid ratioLimit\"}" };
+            const seeding_time_text = params.get("seedingTimeLimit") orelse return missing("seedingTimeLimit");
+            const seeding_time_limit = std.fmt.parseInt(i64, seeding_time_text, 10) catch
+                return .{ .status = 400, .body = "{\"error\":\"invalid seedingTimeLimit\"}" };
+            return self.applyToTorrents(allocator, params, SessionManager.setShareLimits, .{ ratio_limit, seeding_time_limit });
         }
 
         fn handleTorrentsWebSeeds(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
@@ -1361,6 +1334,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const name = params.get("category") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing category\"}" };
             const save_path = params.get("savePath") orelse "";
+            if (name.len == 0) return .{ .status = 400, .body = "{\"error\":\"empty category\"}" };
+            if (!isValidCategoryName(name)) return .{ .status = 409, .body = "{\"error\":\"invalid category name\"}" };
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
@@ -1414,7 +1389,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         fn handleEditCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const name = params.get("category") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing category\"}" };
-            const save_path = params.get("savePath") orelse "";
+            const save_path = params.get("savePath") orelse return missing("savePath");
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
@@ -1430,21 +1405,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleSetCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const category = params.get("category") orelse "";
-
-            for (hashes) |hash| {
-                self.session_manager.setTorrentCategory(hash[0..], category) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            const category = params.get("category") orelse return missing("category");
+            return self.applyToTorrents(allocator, params, SessionManager.setTorrentCategory, .{category});
         }
 
         // ── Tag endpoints ────────────────────────────────────
@@ -1516,41 +1478,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         fn handleAddTags(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const tags_str = params.get("tags") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing tags\"}" };
-
-            for (hashes) |hash| {
-                self.session_manager.addTorrentTags(hash[0..], tags_str) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            const tags = params.get("tags") orelse return missing("tags");
+            return self.applyToTorrents(allocator, params, SessionManager.addTorrentTags, .{tags});
         }
 
+        /// Without tags, removes all of them.
         fn handleRemoveTags(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const tags_str = params.get("tags") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing tags\"}" };
-
-            for (hashes) |hash| {
-                self.session_manager.removeTorrentTags(hash[0..], tags_str) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            const tags = params.getNonEmpty("tags") orelse
+                return self.applyToTorrents(allocator, params, SessionManager.setTorrentTags, .{""});
+            return self.applyToTorrents(allocator, params, SessionManager.removeTorrentTags, .{tags});
         }
 
         fn handleSyncTorrentPeers(self: *Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
@@ -1731,45 +1667,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         // ── Queue management endpoints (qBittorrent-compatible) ──
 
-        fn handleQueueIncreasePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            return self.handleQueuePrioAction(allocator, params, .increase);
-        }
-
-        fn handleQueueDecreasePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            return self.handleQueuePrioAction(allocator, params, .decrease);
-        }
-
-        fn handleQueueTopPrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            return self.handleQueuePrioAction(allocator, params, .top);
-        }
-
-        fn handleQueueBottomPrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            return self.handleQueuePrioAction(allocator, params, .bottom);
-        }
-
-        const QueueAction = enum { increase, decrease, top, bottom };
-
-        fn handleQueuePrioAction(self: *const Self, allocator: std.mem.Allocator, params: *const Params, action: QueueAction) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            for (hashes) |hash| {
-                const result = switch (action) {
-                    .increase => self.session_manager.queueIncreasePrio(hash[0..]),
-                    .decrease => self.session_manager.queueDecreasePrio(hash[0..]),
-                    .top => self.session_manager.queueTopPrio(hash[0..]),
-                    .bottom => self.session_manager.queueBottomPrio(hash[0..]),
-                };
-                result catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
+        fn handleQueuePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params, comptime move: anytype) server.Response {
+            if (!self.session_manager.queue_manager.config.enabled) {
+                return .{ .status = 409, .body = "{\"error\":\"torrent queueing must be enabled\"}" };
             }
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            return self.applyToTorrents(allocator, params, move, .{});
         }
 
         // ── New API endpoints ───────────────────────────────────
@@ -1869,42 +1771,25 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "Ok.", .content_type = "text/plain" };
         }
 
-        /// POST /api/v2/torrents/rename -- rename a torrent.
         fn handleTorrentsRename(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hash = params.get("hash") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const name = params.get("name") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing name\"}" };
-            if (name.len == 0) {
-                return .{ .status = 400, .body = "{\"error\":\"name cannot be empty\"}" };
-            }
+            const hash = params.get("hash") orelse return missing("hash");
+            const text = std.mem.trim(u8, params.get("name") orelse return missing("name"), " \t\r\n");
+            if (text.len == 0) return .{ .status = 409, .body = "{\"error\":\"name cannot be empty\"}" };
+
+            // A name is one line.
+            const name = std.mem.replaceOwned(u8, allocator, text, "\r\n", " ") catch
+                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            defer allocator.free(name);
+            std.mem.replaceScalar(u8, name, '\n', ' ');
+            std.mem.replaceScalar(u8, name, '\r', ' ');
 
             self.session_manager.renameTorrent(hash, name) catch |err| {
-                return errorResponse(allocator, 404, err);
+                return errorResponse(allocator, torrentErrorStatus(err), err);
             };
-
             return .{ .body = "Ok.", .content_type = "text/plain" };
         }
 
-        /// POST /api/v2/torrents/toggleSequentialDownload -- toggle sequential download mode.
-        fn handleTorrentsToggleSequentialDownload(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            for (hashes) |hash| {
-                self.session_manager.toggleSequentialDownload(hash[0..]) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "Ok.", .content_type = "text/plain" };
-        }
-
-        /// POST /api/v2/torrents/setAutoManagement — 501 Not Implemented.
+        /// POST /api/v2/torrents/setAutoManagement: turning it on is 501.
         ///
         /// qBittorrent's "automatic torrent management" moves completed downloads
         /// to category-specific directories and applies category-level save paths
@@ -1914,26 +1799,17 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         ///   - Updating PieceStore file mappings after the move
         /// Varuna does not have an auto-management layer. Use `setLocation` to
         /// move torrents manually, or automate via `varuna-ctl` scripts.
-        fn handleTorrentsSetAutoManagement(_: *const Self) server.Response {
+        fn handleTorrentsSetAutoManagement(params: *const Params) server.Response {
+            _ = requireHashes(params) orelse return missing("hashes");
+            const enable = params.get("enable") orelse return missing("enable");
+            // It is always off, so there is nothing to do.
+            if (!parseBoolLoose(enable)) return .{ .body = "{\"status\":\"ok\"}" };
             return .{ .status = 501, .body = "{\"error\":\"not implemented: automatic torrent management is not supported. Use setLocation to move torrents manually.\"}" };
         }
 
-        /// POST /api/v2/torrents/setForceStart -- force-start torrents bypassing queue limits.
         fn handleTorrentsSetForceStart(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-
-            for (hashes) |hash| {
-                self.session_manager.forceStartTorrent(hash[0..]) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
-            }
-
-            return .{ .body = "Ok.", .content_type = "text/plain" };
+            const value = params.get("value") orelse return missing("value");
+            return self.applyToTorrents(allocator, params, SessionManager.setForceStart, .{parseBoolLoose(value)});
         }
 
         /// GET /api/v2/torrents/pieceStates -- return piece states as JSON array.
@@ -1943,7 +1819,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             const states = self.session_manager.getPieceStates(allocator, hash) catch |err| switch (err) {
                 error.TorrentNotFound => return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
-                error.TorrentNotReady => return .{ .status = 409, .body = "{\"error\":\"torrent metadata not ready\"}" },
+                error.TorrentNotReady => return .{ .body = "[]" },
                 else => return .{ .status = 500, .body = "{\"error\":\"internal\"}" },
             };
             defer allocator.free(states);
@@ -1958,7 +1834,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             const hashes = self.session_manager.getPieceHashes(allocator, hash) catch |err| switch (err) {
                 error.TorrentNotFound => return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
-                error.TorrentNotReady => return .{ .status = 409, .body = "{\"error\":\"torrent metadata not ready\"}" },
+                error.TorrentNotReady => return .{ .body = "[]" },
                 else => return .{ .status = 500, .body = "{\"error\":\"internal\"}" },
             };
             defer {
@@ -2023,24 +1899,36 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = body, .owned_body = body, .content_type = "application/x-bittorrent" };
         }
 
-        /// POST /api/v2/torrents/addPeers -- manually add peers to a torrent.
+        /// POST /api/v2/torrents/addPeers -- peers are `IP:port`, separated by `|`,
+        /// or by `,` as older versions of varuna-ctl send them.
         fn handleTorrentsAddPeers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hashes_param = requireHashes(params) orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
-                return hashSelectionErrorResponse(allocator, err);
-            };
-            defer allocator.free(hashes);
-            const peers_str = params.get("peers") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing peers\"}" };
+            return self.addPeers(allocator, params) catch |err| errorResponse(allocator, 500, err);
+        }
 
-            for (hashes) |hash| {
-                self.session_manager.addManualPeers(hash[0..], peers_str) catch |err| {
-                    return errorResponse(allocator, 404, err);
-                };
+        fn addPeers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) !server.Response {
+            const selection = requireHashes(params) orelse return missing("hashes");
+            const text = params.get("peers") orelse return missing("peers");
+
+            var peers: std.ArrayList(net.Address) = .empty;
+            defer peers.deinit(allocator);
+            var total: usize = 0;
+            var iter = std.mem.splitAny(u8, text, "|,");
+            while (iter.next()) |peer| {
+                total += 1;
+                const address = SessionManager.parseIpPort(std.mem.trim(u8, peer, " \t\r\n")) orelse continue;
+                try peers.append(allocator, address);
             }
+            if (peers.items.len == 0) return .{ .status = 400, .body = "{\"error\":\"no valid peers\"}" };
 
-            return .{ .body = "Ok.", .content_type = "text/plain" };
+            const hashes = try self.selectTorrents(allocator, selection);
+            defer allocator.free(hashes);
+            var results: std.json.ArrayHashMap(struct { added: usize, failed: usize }) = .{};
+            defer results.deinit(allocator);
+            for (hashes) |*hash| {
+                const added = self.session_manager.addManualPeers(hash, peers.items) catch continue;
+                try results.map.put(allocator, hash, .{ .added = added, .failed = total - added });
+            }
+            return json_response.response(allocator, 200, results);
         }
     };
 }
@@ -2052,7 +1940,9 @@ const BuildInfoResponse = struct {
     libtorrent: []const u8 = "N/A",
     boost: []const u8 = "N/A",
     openssl: []const u8 = "N/A",
-    bitness: u8 = 64,
+    zlib: []const u8 = "N/A",
+    platform: []const u8 = @tagName(@import("builtin").os.tag),
+    bitness: u8 = @bitSizeOf(usize),
 };
 
 const TransferInfoResponse = struct {
@@ -2064,6 +1954,8 @@ const TransferInfoResponse = struct {
     up_info_data: u64,
     dl_rate_limit: u64,
     up_rate_limit: u64,
+    last_external_address_v4: []const u8 = "",
+    last_external_address_v6: []const u8 = "",
 };
 
 const PreferencesResponse = struct {
@@ -2079,7 +1971,7 @@ const PreferencesResponse = struct {
     max_active_torrents: i32,
     max_active_uploads: i32,
     max_active_checking_torrents: u8 = 1,
-    listen_port: u16 = 6881,
+    listen_port: u16,
     random_port: bool = false,
     upnp: bool = false,
     upnp_lease_duration: u8 = 0,
@@ -2115,6 +2007,10 @@ const PreferencesResponse = struct {
     auto_tmm_enabled: bool = false,
     save_resume_data_interval: u8 = 60,
     start_paused_enabled: bool = false,
+    add_stopped_enabled: bool = false,
+    max_inactive_seeding_time_enabled: bool = false,
+    max_inactive_seeding_time: i8 = -1,
+    torrent_content_layout: []const u8 = "Original",
     dht: bool,
     pex: bool,
     lsd: bool = false,
@@ -2136,43 +2032,72 @@ const PreferencesResponse = struct {
 
 const TorrentFileResponse = struct {
     index: usize,
+    id: usize,
     name: json_response.Text,
     size: u64,
     progress: json_response.Fixed4,
     priority: u8,
     availability: json_response.Fixed4,
-    is_seed: bool = false,
+    is_seed: bool,
     piece_range: [2]u32,
 };
 
 const TorrentTrackerResponse = struct {
     url: json_response.Text,
     status: u8,
-    tier: u32,
-    num_peers: u16,
-    num_seeds: u32,
-    num_leeches: u32,
-    num_downloaded: u32,
+    tier: i32,
+    num_peers: i64,
+    num_seeds: i64,
+    num_leeches: i64,
+    num_downloaded: i64,
     msg: []const u8 = "",
+
+    fn init(tracker: anytype) TorrentTrackerResponse {
+        return .{
+            .url = json_response.text(tracker.url),
+            .status = tracker.status,
+            .tier = tracker.tier,
+            .num_peers = tracker.num_peers,
+            .num_seeds = tracker.num_seeds,
+            .num_leeches = tracker.num_leeches,
+            .num_downloaded = tracker.num_downloaded,
+        };
+    }
+
+    fn peerSource(name: []const u8, enabled: bool, is_private: bool) TorrentTrackerResponse {
+        return .{
+            .url = json_response.text(name),
+            .status = if (enabled and !is_private) 2 else 0,
+            .tier = -1,
+            .num_peers = 0,
+            .num_seeds = 0,
+            .num_leeches = 0,
+            .num_downloaded = 0,
+            .msg = if (is_private) "This torrent is private" else "",
+        };
+    }
 };
 
 const TorrentPropertiesResponse = struct {
     save_path: json_response.Text,
     download_path: []const u8 = "",
     creation_date: i64,
-    piece_size: u32,
+    piece_size: i64,
     comment: json_response.Text,
     created_by: json_response.Text,
-    total_size: u64,
+    total_size: i64,
     pieces_have: u32,
-    pieces_num: u32,
+    pieces_num: i64,
     dl_speed: u64,
     dl_speed_avg: i64,
     up_speed: u64,
     up_speed_avg: i64,
-    dl_limit: u64,
-    up_limit: u64,
-    eta: i64,
+    dl_limit: i64,
+    up_limit: i64,
+    eta: u64,
+    progress: json_response.Fixed4,
+    has_metadata: bool,
+    private: ?bool,
     hash: []const u8,
     infohash_v1: []const u8,
     infohash_v2: []const u8,
@@ -2183,13 +2108,13 @@ const TorrentPropertiesResponse = struct {
     time_active: i64,
     seeding_time: i64,
     nb_connections: u16,
-    nb_connections_limit: u16 = 500,
+    nb_connections_limit: u32,
     peers: u32,
     peers_total: u32,
     seeds: u32,
     seeds_total: u32,
     last_seen: i8 = -1,
-    reannounce: u8 = 0,
+    reannounce: i64,
     addition_date: i64,
     completion_date: i64,
     total_downloaded: u64,
@@ -2359,41 +2284,16 @@ fn requireHashes(params: *const Params) ?[]const u8 {
     return params.get("hashes") orelse params.get("hash");
 }
 
-fn resolveHashesOrAll(self: anytype, allocator: std.mem.Allocator, hashes_param: []const u8) ![]const [40]u8 {
-    const trimmed = std.mem.trim(u8, hashes_param, " \t\r\n");
-    if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
-        const stats = try self.session_manager.getAllStats(allocator);
-        defer allocator.free(stats);
-
-        const hashes = try allocator.alloc([40]u8, stats.len);
-        for (stats, 0..) |stat, i| {
-            hashes[i] = stat.info_hash_hex;
-        }
-        return hashes;
-    }
-
-    var hashes = std.ArrayList([40]u8).empty;
-    errdefer hashes.deinit(allocator);
-
-    var iter = std.mem.splitScalar(u8, trimmed, '|');
-    while (iter.next()) |raw_hash| {
-        const hash_str = std.mem.trim(u8, raw_hash, " \t\r\n");
-        if (hash_str.len == 0) continue;
-        if (hash_str.len != 40) return error.InvalidHash;
-
-        var hash: [40]u8 = undefined;
-        @memcpy(hash[0..], hash_str[0..40]);
-        try hashes.append(allocator, hash);
-    }
-
-    return hashes.toOwnedSlice(allocator);
+fn missing(comptime name: []const u8) server.Response {
+    return .{ .status = 400, .body = "{\"error\":\"missing " ++ name ++ "\"}" };
 }
 
-fn hashSelectionErrorResponse(allocator: std.mem.Allocator, err: anyerror) server.Response {
+/// The status for an error about one torrent.
+fn torrentErrorStatus(err: anyerror) u16 {
     return switch (err) {
-        error.InvalidHash => .{ .status = 400, .body = "{\"error\":\"invalid hashes\"}" },
-        error.OutOfMemory => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
-        else => errorResponse(allocator, 500, err),
+        error.TorrentNotFound => 404,
+        error.OutOfMemory => 500,
+        else => 409,
     };
 }
 
@@ -2405,36 +2305,62 @@ fn matchesHashSelection(selected_hashes: ?[]const [40]u8, hash: [40]u8) bool {
     return false;
 }
 
+/// An unknown filter matches everything, as in qBittorrent.
 fn matchesInfoFilter(stat: TorrentSession.Stats, filter: []const u8) bool {
-    if (filter.len == 0 or std.ascii.eqlIgnoreCase(filter, "all")) return true;
-    if (std.ascii.eqlIgnoreCase(filter, "downloading")) return stat.state == .downloading or stat.state == .metadata_fetching;
-    if (std.ascii.eqlIgnoreCase(filter, "seeding") or std.ascii.eqlIgnoreCase(filter, "uploading")) return stat.state == .seeding;
-    if (std.ascii.eqlIgnoreCase(filter, "completed")) return stat.progress >= 1.0;
-    if (std.ascii.eqlIgnoreCase(filter, "paused")) return stat.state == .paused or stat.state == .stopped;
-    if (std.ascii.eqlIgnoreCase(filter, "resumed")) return stat.state != .paused and stat.state != .stopped;
-    if (std.ascii.eqlIgnoreCase(filter, "active")) return stat.download_speed > 0 or stat.upload_speed > 0;
-    if (std.ascii.eqlIgnoreCase(filter, "inactive")) return stat.download_speed == 0 and stat.upload_speed == 0;
-    if (std.ascii.eqlIgnoreCase(filter, "stalled")) return (stat.state == .downloading or stat.state == .seeding) and stat.download_speed == 0 and stat.upload_speed == 0;
-    if (std.ascii.eqlIgnoreCase(filter, "stalled_downloading") or std.ascii.eqlIgnoreCase(filter, "stalledDL")) return stat.state == .downloading and stat.download_speed == 0;
-    if (std.ascii.eqlIgnoreCase(filter, "stalled_uploading") or std.ascii.eqlIgnoreCase(filter, "stalledUP")) return stat.state == .seeding and stat.upload_speed == 0;
-    if (std.ascii.eqlIgnoreCase(filter, "errored") or std.ascii.eqlIgnoreCase(filter, "error")) return stat.state == .@"error";
-    if (std.ascii.eqlIgnoreCase(filter, "checking")) return stat.state == .checking;
-    if (std.ascii.eqlIgnoreCase(filter, "queued")) return stat.state == .queued;
+    const Filter = enum {
+        all,
+        downloading,
+        seeding,
+        completed,
+        stopped,
+        paused,
+        running,
+        resumed,
+        active,
+        inactive,
+        stalled,
+        stalled_uploading,
+        stalled_downloading,
+        checking,
+        moving,
+        errored,
+    };
+    const running = stat.state == .downloading or stat.state == .seeding;
+    const complete = stat.progress >= 1.0 or stat.state == .seeding;
+    const stopped = stat.state == .paused or stat.state == .stopped;
+    const failed = stat.state == .@"error";
+    const active = stat.state == .metadata_fetching or
+        (running and (stat.force_start or stat.download_speed > 0 or stat.upload_speed > 0));
+    const state = compat.torrentStateString(stat);
+    const stalled_up = std.mem.eql(u8, state, "stalledUP");
+    const stalled_down = std.mem.eql(u8, state, "stalledDL");
 
-    const qbt_state = compat.torrentStateString(stat.state, stat.progress);
-    return std.ascii.eqlIgnoreCase(filter, qbt_state);
+    return switch (std.meta.stringToEnum(Filter, filter) orelse .all) {
+        .all => true,
+        .downloading => !complete and !failed,
+        .seeding => complete and !stopped and !failed,
+        .completed => complete,
+        .stopped, .paused => stopped,
+        .running, .resumed => !stopped,
+        .active => active,
+        .inactive => !active,
+        .stalled => stalled_up or stalled_down,
+        .stalled_uploading => stalled_up,
+        .stalled_downloading => stalled_down,
+        .checking => stat.state == .checking,
+        .moving => stat.moving,
+        .errored => failed,
+    };
 }
 
+/// An empty category means the torrents without one. The same goes for tags.
 fn matchesCategory(stat: TorrentSession.Stats, category: ?[]const u8) bool {
-    const wanted = category orelse return true;
-    if (std.ascii.eqlIgnoreCase(wanted, "all")) return true;
-    return std.mem.eql(u8, stat.category, wanted);
+    return std.mem.eql(u8, stat.category, category orelse return true);
 }
 
 fn matchesTag(stat: TorrentSession.Stats, tag: ?[]const u8) bool {
     const wanted = tag orelse return true;
-    if (std.ascii.eqlIgnoreCase(wanted, "all")) return true;
-    if (wanted.len == 0 or std.ascii.eqlIgnoreCase(wanted, "untagged")) return stat.tags.len == 0;
+    if (wanted.len == 0) return stat.tags.len == 0;
 
     var iter = std.mem.splitScalar(u8, stat.tags, ',');
     while (iter.next()) |raw_tag| {
@@ -2451,6 +2377,22 @@ fn parseOptionalI64(params: *const Params, key: []const u8) ?i64 {
 
 fn parseBoolLoose(value: []const u8) bool {
     return parseBoolPreference(value) catch false;
+}
+
+/// null when the value is missing or not a boolean.
+fn parseBoolParam(params: *const Params, name: []const u8) ?bool {
+    return parseBoolPreference(params.get(name) orelse return null) catch null;
+}
+
+/// Bytes per second. qBittorrent and its clients also write "no limit" as -1.
+fn parseLimit(text: []const u8) !u64 {
+    return @intCast(@max(0, try std.fmt.parseInt(i64, text, 10)));
+}
+
+/// `nan` and `inf` are valid floats but not valid JSON.
+fn parseRatioLimit(text: []const u8) !f64 {
+    const ratio = try std.fmt.parseFloat(f64, text);
+    return if (std.math.isFinite(ratio)) ratio else error.InvalidRatio;
 }
 
 const PageWindow = struct {
@@ -2487,48 +2429,169 @@ test "a page stays inside the list" {
     try std.testing.expectEqual(PageWindow{ .start = 0, .end = 0 }, pagedWindow(0, -1, 1));
 }
 
-fn sortTorrentStats(items: []TorrentSession.Stats, key: []const u8, reverse: bool) void {
-    if (key.len == 0) return;
+/// Sort by a field of the reply. The hash decides between equal values.
+fn sortTorrentStats(items: []TorrentSession.Stats, key: []const u8, reverse: bool) error{InvalidSortKey}!void {
+    const field = std.meta.stringToEnum(SortKey, key) orelse
+        return if (items.len > 0) error.InvalidSortKey;
 
     const SortCtx = struct {
-        key: []const u8,
+        field: SortKey,
         reverse: bool,
 
         fn lessThan(ctx: @This(), lhs: TorrentSession.Stats, rhs: TorrentSession.Stats) bool {
-            var order = compareTorrentStats(ctx.key, lhs, rhs);
-            if (order == .eq) order = std.mem.order(u8, lhs.info_hash_hex[0..], rhs.info_hash_hex[0..]);
+            var order = compareTorrentStats(ctx.field, lhs, rhs);
+            if (order == .eq) order = std.mem.order(u8, &lhs.info_hash_hex, &rhs.info_hash_hex);
             return if (ctx.reverse) order == .gt else order == .lt;
         }
     };
-
-    std.mem.sort(TorrentSession.Stats, items, SortCtx{ .key = key, .reverse = reverse }, SortCtx.lessThan);
+    std.mem.sort(TorrentSession.Stats, items, SortCtx{ .field = field, .reverse = reverse }, SortCtx.lessThan);
 }
 
-fn compareTorrentStats(key: []const u8, lhs: TorrentSession.Stats, rhs: TorrentSession.Stats) std.math.Order {
-    if (std.ascii.eqlIgnoreCase(key, "name")) return std.mem.order(u8, lhs.name, rhs.name);
-    if (std.ascii.eqlIgnoreCase(key, "hash")) return std.mem.order(u8, lhs.info_hash_hex[0..], rhs.info_hash_hex[0..]);
-    if (std.ascii.eqlIgnoreCase(key, "state")) return std.mem.order(
-        u8,
-        compat.torrentStateString(lhs.state, lhs.progress),
-        compat.torrentStateString(rhs.state, rhs.progress),
-    );
-    if (std.ascii.eqlIgnoreCase(key, "category")) return std.mem.order(u8, lhs.category, rhs.category);
-    if (std.ascii.eqlIgnoreCase(key, "tags")) return std.mem.order(u8, lhs.tags, rhs.tags);
-    if (std.ascii.eqlIgnoreCase(key, "save_path")) return std.mem.order(u8, lhs.save_path, rhs.save_path);
-    if (std.ascii.eqlIgnoreCase(key, "size")) return std.math.order(compat.wantedSize(lhs), compat.wantedSize(rhs));
-    if (std.ascii.eqlIgnoreCase(key, "total_size")) return std.math.order(lhs.total_size, rhs.total_size);
-    if (std.ascii.eqlIgnoreCase(key, "progress")) return std.math.order(lhs.progress, rhs.progress);
-    if (std.ascii.eqlIgnoreCase(key, "dlspeed")) return std.math.order(lhs.download_speed, rhs.download_speed);
-    if (std.ascii.eqlIgnoreCase(key, "upspeed")) return std.math.order(lhs.upload_speed, rhs.upload_speed);
-    if (std.ascii.eqlIgnoreCase(key, "ratio")) return std.math.order(lhs.ratio, rhs.ratio);
-    if (std.ascii.eqlIgnoreCase(key, "added_on")) return std.math.order(lhs.added_on, rhs.added_on);
-    if (std.ascii.eqlIgnoreCase(key, "completion_on")) return std.math.order(lhs.completion_on, rhs.completion_on);
-    if (std.ascii.eqlIgnoreCase(key, "eta")) return std.math.order(lhs.eta, rhs.eta);
-    if (std.ascii.eqlIgnoreCase(key, "num_seeds")) return std.math.order(lhs.scrape_complete, rhs.scrape_complete);
-    if (std.ascii.eqlIgnoreCase(key, "num_leechs")) return std.math.order(lhs.scrape_incomplete, rhs.scrape_incomplete);
-    if (std.ascii.eqlIgnoreCase(key, "downloaded")) return std.math.order(lhs.bytes_downloaded, rhs.bytes_downloaded);
-    if (std.ascii.eqlIgnoreCase(key, "uploaded")) return std.math.order(lhs.bytes_uploaded, rhs.bytes_uploaded);
-    return .eq;
+const SortKey = enum {
+    // Text.
+    name,
+    hash,
+    infohash_v1,
+    infohash_v2,
+    magnet_uri,
+    state,
+    category,
+    tags,
+    save_path,
+    content_path,
+    root_path,
+    tracker,
+    comment,
+    created_by,
+    // Numbers.
+    size,
+    total_size,
+    progress,
+    dlspeed,
+    upspeed,
+    priority,
+    num_seeds,
+    num_complete,
+    num_leechs,
+    num_incomplete,
+    ratio,
+    popularity,
+    eta,
+    seq_dl,
+    f_l_piece_prio,
+    force_start,
+    super_seeding,
+    private,
+    has_metadata,
+    added_on,
+    creation_date,
+    completion_on,
+    trackers_count,
+    dl_limit,
+    up_limit,
+    downloaded,
+    downloaded_session,
+    uploaded,
+    uploaded_session,
+    amount_left,
+    completed,
+    piece_size,
+    pieces_num,
+    pieces_have,
+    connections_count,
+    connections_limit,
+    total_wasted,
+    ratio_limit,
+    seeding_time_limit,
+    max_ratio,
+    max_seeding_time,
+    availability,
+    last_activity,
+    seeding_time,
+    time_active,
+    reannounce,
+    reannounce_in,
+    // The same for every torrent in varuna.
+    auto_tmm,
+    download_path,
+    seen_complete,
+    inactive_seeding_time_limit,
+    max_inactive_seeding_time,
+};
+
+fn compareTorrentStats(key: SortKey, lhs: TorrentSession.Stats, rhs: TorrentSession.Stats) std.math.Order {
+    if (sortText(key, &lhs)) |text| return std.mem.order(u8, text, sortText(key, &rhs).?);
+    return std.math.order(sortNumber(key, &lhs), sortNumber(key, &rhs));
+}
+
+fn sortText(key: SortKey, stat: *const TorrentSession.Stats) ?[]const u8 {
+    return switch (key) {
+        .name => stat.name,
+        .hash, .infohash_v1, .magnet_uri => &stat.info_hash_hex,
+        .infohash_v2 => if (stat.info_hash_v2) |*hash| hash else "",
+        .state => compat.torrentStateString(stat.*),
+        .category => stat.category,
+        .tags => stat.tags,
+        .save_path => stat.save_path,
+        .content_path => stat.content_name,
+        .root_path => stat.root_name,
+        .tracker => if (stat.trackers.len > 0) stat.trackers[0] else "",
+        .comment => stat.comment,
+        .created_by => stat.created_by,
+        else => null,
+    };
+}
+
+fn sortNumber(key: SortKey, stat: *const TorrentSession.Stats) f64 {
+    return switch (key) {
+        .size => toF64(compat.wantedSize(stat.*)),
+        .total_size => toF64(stat.total_size),
+        .progress => stat.progress,
+        .dlspeed => toF64(stat.download_speed),
+        .upspeed => toF64(stat.upload_speed),
+        .priority => toF64(stat.queue_position),
+        .num_seeds, .num_complete => toF64(stat.scrape_complete),
+        .num_leechs, .connections_count => toF64(stat.peers_connected),
+        .num_incomplete => toF64(stat.scrape_incomplete),
+        .ratio => stat.ratio,
+        .popularity => stat.popularity,
+        .eta => toF64(stat.eta orelse compat.unknown_eta),
+        .seq_dl => toF64(@intFromBool(stat.sequential_download)),
+        .f_l_piece_prio => toF64(@intFromBool(stat.first_last_piece_prio)),
+        .force_start => toF64(@intFromBool(stat.force_start)),
+        .super_seeding => toF64(@intFromBool(stat.super_seeding)),
+        .private => toF64(@intFromBool(stat.is_private)),
+        .has_metadata => toF64(@intFromBool(stat.has_metadata)),
+        .added_on => toF64(stat.added_on),
+        .time_active => -toF64(stat.added_on),
+        .creation_date => toF64(stat.creation_date orelse -1),
+        .completion_on => toF64(stat.completion_on),
+        .trackers_count => toF64(stat.trackers.len),
+        .dl_limit => toF64(stat.dl_limit),
+        .up_limit => toF64(stat.ul_limit),
+        .downloaded, .downloaded_session => toF64(stat.total_downloaded),
+        .uploaded, .uploaded_session => toF64(stat.total_uploaded),
+        .amount_left => toF64(compat.wantedSize(stat.*) -| stat.bytes_downloaded),
+        .completed => toF64(stat.bytes_downloaded),
+        .piece_size => toF64(stat.piece_size),
+        .pieces_num => toF64(stat.pieces_total),
+        .pieces_have => toF64(stat.pieces_have),
+        .connections_limit => toF64(stat.connections_limit),
+        .total_wasted => toF64(stat.total_wasted),
+        .ratio_limit => stat.ratio_limit,
+        .seeding_time_limit => toF64(stat.seeding_time_limit),
+        .max_ratio => stat.max_ratio,
+        .max_seeding_time => toF64(stat.max_seeding_time),
+        .availability => stat.availability,
+        .last_activity => toF64(stat.last_activity),
+        .seeding_time => toF64(stat.seeding_time),
+        .reannounce, .reannounce_in => toF64(stat.reannounce_in),
+        else => 0,
+    };
+}
+
+fn toF64(value: anytype) f64 {
+    return @floatFromInt(value);
 }
 
 fn parseRid(params: *const Params) u64 {
@@ -2632,6 +2695,7 @@ test "preferences response serializes structured body with qBittorrent field typ
         .dl_limit = 100,
         .up_limit = 200,
         .save_path = json_response.text("/tmp/varuna \"test\""),
+        .listen_port = 6881,
         .queueing_enabled = true,
         .max_active_downloads = 3,
         .max_active_torrents = -1,
@@ -2702,7 +2766,9 @@ test "serializeTorrentInfo produces valid JSON object" {
         .name = "test_torrent",
         .info_hash_hex = "abcdef0123456789abcdef0123456789abcdef01".*,
         .save_path = "/downloads",
+        .content_name = "test_torrent",
         .added_on = 1000000,
+        .has_metadata = true,
     };
 
     try serializeTorrentInfo(allocator, &json, stat);
@@ -2725,7 +2791,7 @@ test "serializeTorrentInfo produces valid JSON object" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"content_path\":\"/downloads/test_torrent\"") != null);
 }
 
-test "serializeTorrentInfo maps completed torrent state to uploading" {
+test "serializeTorrentInfo gives a completed torrent a seeding state" {
     const allocator = std.testing.allocator;
     var json = std.ArrayList(u8).empty;
     defer json.deinit(allocator);
@@ -2741,8 +2807,7 @@ test "serializeTorrentInfo maps completed torrent state to uploading" {
     try serializeTorrentInfo(allocator, &json, stat);
     const body = json.items;
 
-    // Progress 1.0 + downloading state -> "uploading" per qBittorrent compat
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"state\":\"uploading\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"state\":\"stalledUP\"") != null);
     // completion_on should be set (not -1) when progress >= 1.0
     try std.testing.expect(std.mem.indexOf(u8, body, "\"completion_on\":-1") == null);
 }
@@ -2757,6 +2822,7 @@ test "serializeTorrentInfo includes seeding-related fields" {
         .progress = 1.0,
         .sequential_download = true,
         .is_private = true,
+        .has_metadata = true,
         .super_seeding = true,
         .name = "private_torrent",
         .info_hash_hex = "2222222222222222222222222222222222222222".*,
@@ -2875,7 +2941,7 @@ test "serializeTorrentInfo includes magnet_uri field" {
         .name = "magnet_test",
         .info_hash_hex = "7777777777777777777777777777777777777777".*,
         .save_path = "/dl",
-        .tracker = "http://tracker.example.com/announce",
+        .trackers = &.{"http://tracker.example.com/announce"},
     };
 
     try serializeTorrentInfo(allocator, &json, stat);
@@ -2918,6 +2984,7 @@ test "serializeTorrentInfo handles zero-size torrent" {
         .state = .downloading,
         .progress = 0.0,
         .total_size = 0,
+        .has_metadata = true,
         .bytes_downloaded = 0,
         .name = "empty",
         .info_hash_hex = "9999999999999999999999999999999999999999".*,

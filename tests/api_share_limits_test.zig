@@ -145,7 +145,7 @@ test "setShareLimits with -1 stores 'no limit' sentinel" {
     try std.testing.expectEqual(@as(i64, -1), session.seeding_time_limit);
 }
 
-test "setShareLimits with omitted params keeps -2 'use global' default" {
+test "setShareLimits needs its limits" {
     // The handler interprets a missing `ratioLimit` / `seedingTimeLimit`
     // as -2 (use global). Verify that's not a bug — the parse path
     // shouldn't treat the bare hashes-only body as an error.
@@ -168,7 +168,7 @@ test "setShareLimits with omitted params keeps -2 'use global' default" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/setShareLimits", body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
     }
 
     ctx.sm.mutex.lock();

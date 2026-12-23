@@ -374,6 +374,9 @@ fn runDaemonWithBackend(
                     if (sess.background_init_done.load(.acquire) and sess.state == .checking) {
                         _ = sess.integrateIntoEventLoop();
                     }
+                    // A stop that came during the check: apply it before
+                    // the torrent gets peers or announces.
+                    sess.applyPauseRequest();
                     // Phase 2: recheck done, register torrent and add peers
                     if (sess.pending_peers != null) {
                         if (shared_el.peer_count < shared_el.max_connections) {
@@ -442,6 +445,7 @@ fn runDaemonWithBackend(
                         sess.flushResume();
                         sess.maybeAnnounce();
                         sess.maybeScrape();
+                        sess.noteActivity();
                         // Persist completion_on if it was set but not yet saved
                         if (sess.completion_on > 0) {
                             session_manager.persistCompletionOn(
