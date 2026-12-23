@@ -160,6 +160,22 @@ test "the first shutdown signal starts a drain, the second one stops the loop" {
     try std.testing.expect(signal.isShutdownRequested());
 }
 
+test "the end of the event loop is not a second shutdown signal" {
+    const signal = varuna.io.signal;
+    var el = EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    el.installSignalFd() catch |err| {
+        el.deinit();
+        return err;
+    };
+    defer signal.uninstallForTest();
+    el.draining = true;
+    el.deinit();
+    try std.testing.expect(!signal.isShutdownRequested());
+}
+
 fn tickFor(el: *EventLoop, ms: u32) !void {
     for (0..ms) |_| {
         try el.io.tick(0);
