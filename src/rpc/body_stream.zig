@@ -15,11 +15,12 @@ pub const BodyStream = struct {
     /// Whether `out` holds the last part.
     done: bool = false,
 
-    pub const Error = error{ OutOfMemory, WriteFailed, InvalidSortKey };
+    pub const Error = error{ OutOfMemory, WriteFailed, InvalidSortKey, Rejected };
 
     const VTable = struct {
         next: *const fn (*anyopaque, *std.Io.Writer) Error!bool,
         deinit: *const fn (*anyopaque) void,
+        rejection: *const fn (*anyopaque) server.Response,
     };
 
     /// How much a part may hold and how many torrents it may look at before it
@@ -27,23 +28,27 @@ pub const BodyStream = struct {
     pub const part_bytes = 128 * 1024;
     pub const part_torrents = 512;
 
-    /// Takes over `walk`, which has a list `torrents` and these functions:
+    /// Takes over `walk`, which has these functions:
     ///   - `next(*Walk, *std.Io.Writer) Error!bool` adds a part, which may be
     ///     empty, and returns whether there is more
     ///   - `deinit(*Walk) void` also frees the walk itself
+    ///   - `isShort(*const Walk) bool`: whether all parts together are short
+    ///   - `rejection(*Walk) Response`, if `next` returns `error.Rejected`: the
+    ///     reply, which must not use memory of the walk
     /// A reply that one part holds becomes an ordinary one. A walk may end a part
-    /// between two stages, but with few torrents those are made together.
+    /// between two stages, but those of a short one are made together.
     pub fn respond(allocator: std.mem.Allocator, request_allocator: std.mem.Allocator, walk: anytype) server.Response {
         const self = allocator.create(BodyStream) catch {
             walk.deinit();
             return failure(error.OutOfMemory);
         };
         self.* = .{ .allocator = allocator, .out = .init(allocator), .walk = walk, .vtable = vtableOf(@TypeOf(walk.*)) };
-        const is_short = walk.torrents.len <= part_torrents;
+        const is_short = walk.isShort();
         while (true) {
             self.next() catch |err| {
+                const response = self.failureOf(err);
                 self.deinit();
-                return failure(err);
+                return response;
             };
             if (self.done or !is_short or self.out.written().len >= part_bytes) break;
         }
@@ -56,8 +61,13 @@ pub const BodyStream = struct {
     pub fn failure(err: Error) server.Response {
         return switch (err) {
             error.InvalidSortKey => .{ .status = 400, .body = "{\"error\":\"invalid sort\"}" },
-            error.OutOfMemory, error.WriteFailed => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
+            error.OutOfMemory, error.WriteFailed, error.Rejected => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
         };
+    }
+
+    /// The reply when `next` has failed before anything was sent.
+    pub fn failureOf(self: *BodyStream, err: Error) server.Response {
+        return if (err == error.Rejected) self.vtable.rejection(self.walk) else failure(err);
     }
 
     pub fn deinit(self: *BodyStream) void {
@@ -84,7 +94,11 @@ pub const BodyStream = struct {
             fn free(walk: *anyopaque) void {
                 Walk.deinit(@ptrCast(@alignCast(walk)));
             }
-            const table: VTable = .{ .next = makePart, .deinit = free };
+            fn rejection(walk: *anyopaque) server.Response {
+                if (!@hasDecl(Walk, "rejection")) unreachable;
+                return Walk.rejection(@ptrCast(@alignCast(walk)));
+            }
+            const table: VTable = .{ .next = makePart, .deinit = free, .rejection = rejection };
         };
         return &functions.table;
     }

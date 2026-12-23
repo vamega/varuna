@@ -70,7 +70,7 @@ pub const AddOptions = struct {
     ratio_limit: f64 = -2,
     seeding_time_limit: i64 = -2,
 
-    fn clone(self: AddOptions, allocator: std.mem.Allocator) !AddOptions {
+    pub fn clone(self: AddOptions, allocator: std.mem.Allocator) !AddOptions {
         var copy = self;
         copy.category = try allocator.dupe(u8, self.category);
         errdefer allocator.free(copy.category);
@@ -637,45 +637,25 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (session.state == .metadata_fetching) _ = session.addMagnetPeers(peers, false);
         }
 
-        /// Add one or more qBittorrent-compatible `urls` entries.
-        ///
-        /// qBittorrent accepts newline-separated magnet links and remote
-        /// .torrent URLs in the same form field. Magnet links can be
-        /// registered immediately; HTTP(S) torrent files are fetched
-        /// asynchronously via the shared ring-backed HTTP executor and added
-        /// when the response body arrives. Returns the number of entries
-        /// accepted; a torrent that exists already does not count.
-        pub fn addTorrentUrls(
-            self: *Self,
-            urls_text: []const u8,
-            save_path: []const u8,
-            options: AddOptions,
-        ) !usize {
-            const items = try Self.collectTorrentAddUrls(self.allocator, urls_text);
-            defer Self.freeTorrentAddUrls(self.allocator, items);
-
-            var accepted: usize = 0;
-            for (items) |item| {
-                switch (item.kind) {
-                    .magnet => {
-                        _ = self.addMagnet(item.value, save_path, options) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            else => {
-                                log.info("magnet link not added: {s}", .{@errorName(err)});
-                                continue;
-                            },
-                        };
-                        accepted += 1;
+        /// Add an entry of the `urls` field of qBittorrent. A magnet link is
+        /// registered at once. The .torrent file of an HTTP(S) URL is fetched
+        /// first, and its torrent is added when it has arrived. Returns whether
+        /// the entry was accepted; a torrent that exists already is not.
+        pub fn addTorrentUrl(self: *Self, item: TorrentAddUrl, save_path: []const u8, options: AddOptions) !bool {
+            switch (item.kind) {
+                .magnet => _ = self.addMagnet(item.value, save_path, options) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        log.info("magnet link not added: {s}", .{@errorName(err)});
+                        return false;
                     },
-                    .remote_torrent => {
-                        try self.queueTorrentUrlFetch(item.value, save_path, options);
-                        accepted += 1;
-                    },
-                }
+                },
+                .remote_torrent => try self.queueTorrentUrlFetch(item.value, save_path, options),
             }
-            return accepted;
+            return true;
         }
 
+        /// The entries of the `urls` field, which has one in each line.
         pub fn collectTorrentAddUrls(allocator: std.mem.Allocator, urls_text: []const u8) ![]TorrentAddUrl {
             var items = std.ArrayList(TorrentAddUrl).empty;
             errdefer {
@@ -695,11 +675,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
 
             return items.toOwnedSlice(allocator);
-        }
-
-        fn freeTorrentAddUrls(allocator: std.mem.Allocator, items: []TorrentAddUrl) void {
-            for (items) |item| allocator.free(item.value);
-            allocator.free(items);
         }
 
         fn classifyTorrentAddUrl(value: []const u8) ?TorrentAddUrlKind {

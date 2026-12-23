@@ -89,6 +89,10 @@ pub fn ListWalk(comptime Manager: type) type {
             self.gpa.destroy(self);
         }
 
+        pub fn isShort(self: *const Self) bool {
+            return self.torrents.len <= BodyStream.part_torrents;
+        }
+
         pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
             defer _ = self.scratch.reset(.retain_capacity);
             switch (self.stage) {
@@ -203,6 +207,10 @@ pub fn TransferWalk(comptime Manager: type) type {
         pub fn deinit(self: *Self) void {
             self.gpa.free(self.torrents);
             self.gpa.destroy(self);
+        }
+
+        pub fn isShort(self: *const Self) bool {
+            return self.torrents.len <= BodyStream.part_torrents;
         }
 
         pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {

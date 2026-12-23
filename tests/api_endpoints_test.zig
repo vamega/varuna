@@ -447,6 +447,63 @@ test "a torrent that goes while a list is made does not spoil the list" {
     }
 }
 
+test "many torrents in one request are added a few at a time" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const count = 30;
+    for ([_]struct { links: usize = 0, damaged: ?usize = null, status: u16, added: usize }{
+        .{ .links = 25, .damaged = 20, .status = 415, .added = 25 + 20 },
+        // The links and the first 20 files are there already.
+        .{ .links = 25, .status = 200, .added = 25 + count },
+        .{ .damaged = 0, .status = 415, .added = 25 + count },
+    }) |case| {
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n");
+        for (0..case.links) |i| try body.print(a, "magnet:?xt=urn:btih:{x:0>40}\n", .{i + 1});
+        try body.appendSlice(a, "\r\n");
+        for (0..count) |i| {
+            const torrent = if (i == case.damaged) "junk" else try std.fmt.allocPrint(a, "d4:infod6:lengthi4e4:name2:{d:0>2}12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee", .{i});
+            try body.print(a, "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n{s}\r\n", .{torrent});
+        }
+        try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n--b--\r\n");
+        var response = ctx.handler.handle(a, .{
+            .method = "POST",
+            .path = "/api/v2/torrents/add",
+            .content_type = "multipart/form-data; boundary=b",
+            .body = body.items,
+            .cookie_sid = &ctx.sid,
+        });
+        // The walk must not use the request any more.
+        @memset(body.items, 'x');
+        if (response.stream) |stream| {
+            defer stream.deinit();
+            try std.testing.expectEqualStrings("text/plain", response.content_type);
+            while (!stream.done) {
+                try std.testing.expectEqual(0, stream.out.written().len);
+                const before = ctx.sm.sessions.count();
+                stream.next() catch |err| {
+                    response = stream.failureOf(err);
+                    break;
+                };
+                try std.testing.expect(ctx.sm.sessions.count() - before <= 16);
+            }
+            if (stream.done) try std.testing.expectEqualStrings("Ok.", stream.out.written());
+        } else try std.testing.expectEqual(0, case.damaged.?);
+        try std.testing.expectEqual(case.status, response.status);
+        try std.testing.expectEqual(case.added, ctx.sm.sessions.count());
+    }
+}
+
 test "turning the queue off lets go of what waits in it" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;

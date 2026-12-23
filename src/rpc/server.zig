@@ -487,8 +487,10 @@ pub fn ApiServerOf(comptime IO: type) type {
             const stream = client.stream.?;
             if (stream.out.written().len == 0) stream.next() catch |err| {
                 // Without its end, the client sees that the reply is not complete.
-                if (client.stream_response == null) return self.closeClient(slot);
-                self.sendResponse(slot, BodyStream.failure(err));
+                const planned = client.stream_response orelse return self.closeClient(slot);
+                var failure = stream.failureOf(err);
+                if (failure.extra_headers == null) failure.extra_headers = planned.extra_headers;
+                self.sendResponse(slot, failure);
                 return;
             };
             if (stream.out.written().len == 0 and !stream.done) {
@@ -650,13 +652,6 @@ pub fn ApiServerOf(comptime IO: type) type {
             client.chunked = !parsed.request.is_http_1_0;
             client.keep_alive = parsed.request.keep_alive;
 
-            const remaining = client.recv_offset - parsed.consumed_len;
-            if (remaining > 0) {
-                const storage = recvStorage(client);
-                std.mem.copyForwards(u8, storage[0..remaining], storage[parsed.consumed_len .. parsed.consumed_len + remaining]);
-            }
-            client.recv_offset = remaining;
-
             // Stage 2 zero-alloc: route handler allocations through the per-slot
             // bump arena. Reset before each call — guaranteed safe at this entry
             // point because `handleSend` calls `releaseClientResponse` on
@@ -666,6 +661,14 @@ pub fn ApiServerOf(comptime IO: type) type {
             const handler_allocator = ensureRequestArena(self, client) catch self.allocator;
 
             const response = self.handler(handler_allocator, parsed.request);
+
+            // The next request goes over this one, so not before the handler ends.
+            const remaining = client.recv_offset - parsed.consumed_len;
+            if (remaining > 0) {
+                const storage = recvStorage(client);
+                std.mem.copyForwards(u8, storage[0..remaining], storage[parsed.consumed_len .. parsed.consumed_len + remaining]);
+            }
+            client.recv_offset = remaining;
             self.sendResponse(slot, response);
         }
 

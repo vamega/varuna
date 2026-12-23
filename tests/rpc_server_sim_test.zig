@@ -158,19 +158,24 @@ test "a client that reads slowly gets the whole answer" {
 
 /// A reply whose parts have the lengths in `lengths`, and which may then fail.
 const FakeWalk = struct {
-    /// Enough that the reply is not made at once.
-    torrents: *const [BodyStream.part_torrents + 1]u8 = &@splat(0),
     next_part: usize = 0,
 
     var lengths: []const usize = &.{};
     var fails: bool = false;
     var alive: u32 = 0;
+    /// The last character of each path that was asked for.
+    var paths: std.ArrayList(u8) = .empty;
 
-    fn respond(allocator: std.mem.Allocator, _: rpc.Request) rpc.Response {
+    fn respond(allocator: std.mem.Allocator, request: rpc.Request) rpc.Response {
+        paths.append(testing.allocator, request.path[request.path.len - 1]) catch unreachable;
         const walk = testing.allocator.create(FakeWalk) catch unreachable;
         walk.* = .{};
         alive += 1;
         return BodyStream.respond(testing.allocator, allocator, walk);
+    }
+
+    pub fn isShort(_: *const FakeWalk) bool {
+        return false;
     }
 
     pub fn next(self: *FakeWalk, out: *std.Io.Writer) BodyStream.Error!bool {
@@ -197,6 +202,7 @@ const FakeWalk = struct {
 /// What a client receives until the server closes the connection, or until
 /// `leave_after` bytes, when the client closes it.
 fn receiveParts(seed: u64, request: []const u8, leave_after: usize) !std.ArrayList(u8) {
+    FakeWalk.paths.clearAndFree(testing.allocator);
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(testing.allocator);
     var io = try SimIO.init(testing.allocator, .{ .seed = seed });
@@ -250,6 +256,7 @@ test "a reply in parts arrives whole, and the connection takes the next request"
     defer arena.deinit();
     const a = arena.allocator();
     FakeWalk.fails = false;
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
     for ([_][]const usize{
         &.{ 0, 5, 0, 0, body_size, 1 },
         &.{ 7, 0, 3 },
@@ -264,6 +271,7 @@ test "a reply in parts arrives whole, and the connection takes the next request"
             var text = try receiveParts(seed, request, std.math.maxInt(usize));
             defer text.deinit(testing.allocator);
             var rest: []const u8 = text.items;
+            try testing.expectEqualStrings("12", FakeWalk.paths.items);
             for (0..2) |_| try testing.expectEqualStrings(expected.items, try takeChunked(a, &rest));
             try testing.expectEqual(0, rest.len);
         }
@@ -271,6 +279,7 @@ test "a reply in parts arrives whole, and the connection takes the next request"
 }
 
 test "a client of HTTP/1.0 gets a reply in parts without chunks" {
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
     FakeWalk.fails = false;
     FakeWalk.lengths = &.{ 0, 5, 0, body_size, 1 };
     var expected: std.ArrayList(u8) = .empty;
@@ -287,6 +296,7 @@ test "a reply that fails halfway does not look complete" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
     FakeWalk.fails = true;
     {
         FakeWalk.lengths = &.{ 0, 100 };
@@ -305,6 +315,7 @@ test "a reply that fails halfway does not look complete" {
 }
 
 test "a reply in parts is given up when the client leaves" {
+    defer FakeWalk.paths.clearAndFree(testing.allocator);
     FakeWalk.fails = false;
     FakeWalk.lengths = &.{ 10, body_size, body_size };
     for (0..16) |seed| {

@@ -8,6 +8,7 @@ pub const params = @import("params.zig");
 pub const scratch = @import("scratch.zig");
 pub const server = @import("server.zig");
 pub const sync = @import("sync.zig");
+pub const torrent_add = @import("torrent_add.zig");
 pub const torrent_list = @import("torrent_list.zig");
 
 // Pull subsystem source-side `test "..."` blocks into the test runner.
@@ -24,5 +25,6 @@ test {
     _ = scratch;
     _ = server;
     _ = sync;
+    _ = torrent_add;
     _ = torrent_list;
 }

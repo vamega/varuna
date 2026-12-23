@@ -11,6 +11,7 @@ const mse = @import("../crypto/mse.zig");
 const session_manager_mod = @import("../daemon/session_manager.zig");
 const TorrentSession = @import("../daemon/torrent_session.zig");
 const BodyStream = @import("body_stream.zig").BodyStream;
+const torrent_add = @import("torrent_add.zig");
 const torrent_list = @import("torrent_list.zig");
 const TorrentTrackerResponse = torrent_list.TorrentTrackerResponse;
 const backend = @import("../io/backend.zig");
@@ -577,23 +578,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .seeding_time_limit = parseOptionalI64(params, "seedingTimeLimit") orelse -2,
             };
 
-            var added: usize = 0;
-            if (params.getNonEmpty("urls")) |urls| {
-                added += sm.addTorrentUrls(urls, save_path, options) catch |err| {
-                    return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
-                };
-            }
-            for (params.files) |torrent_data| {
-                _ = sm.addTorrent(torrent_data, save_path, options) catch |err| switch (err) {
-                    error.TorrentAlreadyExists => continue,
-                    // The files of the same torrent, removed before, are being deleted.
-                    error.TorrentBusy => return errorResponse(allocator, 409, err),
-                    error.OutOfMemory, error.StoreBacklogFull, error.SharedEventLoopNotConfigured => return errorResponse(allocator, 500, err),
-                    else => return errorResponse(allocator, 415, err),
-                };
-                added += 1;
-            }
-            return .{ .body = if (added > 0) "Ok." else "Fails.", .content_type = "text/plain" };
+            const walk = torrent_add.AddWalk(SessionManager).create(sm.allocator, allocator, sm, params.get("urls") orelse "", params.files, save_path, options) catch |err|
+                return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
+            var response = BodyStream.respond(sm.allocator, allocator, walk);
+            if (response.status == 200) response.content_type = "text/plain";
+            return response;
         }
 
         fn handleTorrentsDelete(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {

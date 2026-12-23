@@ -184,6 +184,10 @@ pub fn SyncWalk(comptime Manager: type) type {
             self.state.allocator.destroy(self);
         }
 
+        pub fn isShort(self: *const Self) bool {
+            return self.torrents.len <= BodyStream.part_torrents;
+        }
+
         pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
             switch (self.stage) {
                 .torrents => try self.writeTorrents(out),
