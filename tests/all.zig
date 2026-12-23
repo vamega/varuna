@@ -24,6 +24,7 @@ test {
     _ = @import("epoll_mmap_io_test.zig");
     _ = @import("epoll_posix_io_test.zig");
     _ = @import("event_loop_health_test.zig");
+    _ = @import("executor_lifetime_test.zig");
     _ = @import("io_backend_parity_test.zig");
     _ = @import("memory_safety_validation_test.zig");
     _ = @import("metadata_fetch_live_buggify_test.zig");
