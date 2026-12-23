@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>varuna performance</title>
+<style>
+:root { color-scheme: light dark;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --soft: #666666; --grid: #e7e7e7; --axis: #c2c2c2; --series: #257de0; --bad: #dc3c3d; --good: #006c10; }
+@media (prefers-color-scheme: dark) { :root {
+  --page: #0b0b0b; --surface: #191919; --ink: #efefef; --soft: #9c9c9c; --grid: #303030; --axis: #474747; --series: #338ced; --bad: #dc3c3d; --good: #53c556; } }
+body { margin: 0; padding: 24px; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+main { max-width: 1240px; margin: auto; }
+h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 16px; margin: 28px 0 10px; } h3 { font-size: 14px; margin: 0; }
+p { color: var(--soft); margin: 0; max-width: 75ch; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); gap: 14px; }
+.card { background: var(--surface); border-radius: 8px; padding: 14px; position: relative; }
+.now { font-size: 24px; font-weight: 600; } .now small { font-size: 13px; font-weight: 400; color: var(--soft); }
+.delta { font-size: 13px; color: var(--soft); min-height: 20px; } .worse { color: var(--bad); } .better { color: var(--good); }
+svg { display: block; width: 100%; height: auto; outline-offset: 2px; } svg text { fill: var(--soft); font-size: 11px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 6px 9px; font-size: 12px; max-width: 240px; box-shadow: 0 2px 8px #0003; z-index: 1; }
+.tip b { font-size: 13px; }
+.scroll { overflow-x: auto; background: var(--surface); border-radius: 8px; padding: 6px 14px; }
+table { border-collapse: collapse; font-variant-numeric: tabular-nums; } th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--soft); font-weight: 400; vertical-align: bottom; white-space: normal; } th:first-child, td:first-child { text-align: left; padding-left: 0; }
+summary { cursor: pointer; margin: 14px 0 8px; }
+</style>
+<main>
+<h1>varuna performance</h1>
+<p>One fixed transfer over loopback, and an idle daemon, for each measured commit. The line is the median, the band goes from the lowest to the highest run. A change is marked only if every run was worse, or better, than all runs of the three measurements before it.</p>
+<div id="out"></div>
+</main>
+<script>
+const data = /*DATA*/null;
+const make = (tag, props = {}, ...children) => { const e = Object.assign(document.createElement(tag), props); e.append(...children); return e; };
+const shape = (tag, props, text) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in props) e.setAttribute(k, props[k]); if (text != null) e.textContent = text; return e; };
+const show = v => v.toLocaleString("en", { maximumFractionDigits: v >= 100 ? 0 : v >= 10 ? 1 : 2 });
+const day = t => new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+const mark = { worse: "▲ worse", better: "✓ better", same: "", first: "" };
+
+function niceTicks(top) {
+  const raw = top / 3 || 1, power = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map(m => m * power).find(s => s >= raw);
+  const ticks = []; for (let v = 0; v < top + step; v += step) ticks.push(v);
+  return ticks;
+}
+
+function chart(metric, points) {
+  const W = 400, H = 170, L = 46, R = 14, T = 10, B = 22;
+  const card = make("div", { className: "card" });
+  const last = points[points.length - 1], before = points[points.length - 2];
+  card.append(make("h3", { textContent: metric.title }),
+    make("div", { className: "now" }, show(last.median), make("small", { textContent: " " + metric.unit })));
+  const change = before && before.median ? 100 * (last.median / before.median - 1) : null;
+  const delta = make("div", { className: "delta" });
+  if (change != null) delta.append((change >= 0 ? "+" : "−") + Math.abs(change).toFixed(1) + " % since " + before.commit + (metric.higher_is_better ? ", higher is better " : ", lower is better "));
+  else delta.append(metric.higher_is_better ? "higher is better " : "lower is better ");
+  if (mark[last.verdict]) delta.append(make("span", { className: last.verdict, textContent: mark[last.verdict] }));
+  card.append(delta);
+
+  const ticks = niceTicks(Math.max(...points.map(p => p.max))), top = ticks[ticks.length - 1];
+  const x = i => points.length < 2 ? (L + W - R) / 2 : L + 8 + i * (W - L - R - 16) / (points.length - 1);
+  const y = v => T + (H - T - B) * (1 - v / top);
+  const svg = shape("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: 0, "aria-label": `${metric.title}: ${show(last.median)} ${metric.unit} at ${last.commit}. Arrow keys move through ${points.length} measurements.` });
+  for (const t of ticks) svg.append(shape("line", { x1: L, x2: W - R, y1: y(t), y2: y(t), stroke: t ? "var(--grid)" : "var(--axis)" }),
+    shape("text", { x: L - 6, y: y(t) + 4, "text-anchor": "end" }, show(t)));
+  const path = side => points.map((p, i) => `${x(i)},${y(p[side])}`);
+  svg.append(shape("polygon", { points: [...path("max"), ...path("min").reverse()].join(" "), fill: "var(--series)", "fill-opacity": .13 }));
+  if (points.length < 2) svg.append(shape("line", { x1: x(0), x2: x(0), y1: y(last.min), y2: y(last.max), stroke: "var(--series)", "stroke-opacity": .4, "stroke-width": 2 }));
+  svg.append(shape("polyline", { points: path("median").join(" "), fill: "none", stroke: "var(--series)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  points.forEach((p, i) => {
+    const isLast = i === points.length - 1;
+    if (p.verdict === "worse") svg.append(shape("text", { x: x(i), y: y(p.max) - 8, "text-anchor": "middle", style: "fill:var(--bad)" }, "▲"));
+    if (isLast || p.verdict === "worse" || points.length <= 12) svg.append(shape("circle", { cx: x(i), cy: y(p.median), r: 4, fill: p.verdict === "worse" ? "var(--bad)" : "var(--series)", stroke: "var(--surface)", "stroke-width": 2 }));
+  });
+  if (points.length > 1) svg.append(shape("text", { x: L, y: H - 6 }, points[0].commit));
+  svg.append(shape("text", { x: points.length > 1 ? W - R : x(0), y: H - 6, "text-anchor": points.length > 1 ? "end" : "middle" }, last.commit));
+  const cross = shape("line", { y1: T, y2: H - B, stroke: "var(--axis)", visibility: "hidden" });
+  svg.append(cross);
+
+  const tip = make("div", { className: "tip", hidden: true });
+  let at = points.length - 1;
+  const point = i => {
+    at = Math.max(0, Math.min(points.length - 1, i)); const p = points[at];
+    cross.setAttribute("x1", x(at)); cross.setAttribute("x2", x(at)); cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(make("b", { textContent: `${show(p.median)} ${metric.unit}` }), ` ${mark[p.verdict]}`, make("br"),
+      `${show(p.min)} to ${show(p.max)}, ${p.count} runs`, make("br"), `${p.commit}: ${p.subject}`, make("br"), `${day(p.time)}, load ${p.load}`);
+    tip.hidden = false;
+    const box = svg.getBoundingClientRect(), left = svg.offsetLeft ?? 0, px = x(at) / W * box.width;
+    tip.style.top = card.clientHeight - box.height + 4 + "px";
+    if (px < box.width / 2) { tip.style.left = px + 26 + "px"; tip.style.right = ""; } else { tip.style.right = box.width - px + 26 + "px"; tip.style.left = ""; }
+  };
+  const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+  svg.addEventListener("pointermove", e => {
+    const box = svg.getBoundingClientRect(), px = (e.clientX - box.left) / box.width * W;
+    let best = 0; points.forEach((_, i) => { if (Math.abs(x(i) - px) < Math.abs(x(best) - px)) best = i; });
+    point(best);
+  });
+  svg.addEventListener("pointerleave", hide); svg.addEventListener("blur", hide); svg.addEventListener("focus", () => point(at));
+  svg.addEventListener("keydown", e => { const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (step) { point(at + step); e.preventDefault(); } });
+  card.append(svg, tip);
+  return card;
+}
+
+const machines = [...new Set(data.points.map(p => p.machine))];
+for (const machine of machines) {
+  const rows = data.points.filter(p => p.machine === machine), cards = make("div", { className: "cards" });
+  const shown = data.metrics.filter(m => rows.some(p => p.metric === m.id));
+  for (const metric of shown) cards.append(chart(metric, rows.filter(p => p.metric === metric.id)));
+  const body = make("tbody"), times = [...new Set(rows.map(p => p.time))].reverse();
+  for (const time of times) {
+    const line = rows.filter(p => p.time === time), row = make("tr", {}, make("td", { textContent: line[0].commit, title: line[0].subject }), make("td", { textContent: day(time) }), make("td", { textContent: line[0].load }));
+    for (const metric of shown) { const p = line.find(q => q.metric === metric.id); row.append(make("td", { textContent: p ? `${show(p.median)} ${mark[p.verdict]}`.trim() : "–", title: p ? `${show(p.min)} to ${show(p.max)}` : "" })); }
+    body.append(row);
+  }
+  const head = make("tr", {}, ...["Commit", "Time", "Load"].map(t => make("th", { textContent: t })), ...shown.map(m => make("th", { textContent: `${m.title}, ${m.unit}` })));
+  document.getElementById("out").append(make("h2", { textContent: machine }), cards,
+    make("details", {}, make("summary", { textContent: "All numbers" }), make("div", { className: "scroll" }, make("table", {}, make("thead", {}, head), body))));
+}
+</script>
+</html>

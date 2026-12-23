@@ -206,10 +206,11 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
     }));
 }
 
-/// Starts the daemon that `zig build` installed. A `prefix` runs it under another
+/// Starts the daemon that `zig build` installed, or the one in `VARUNA_PROGRAM`,
+/// which must be an absolute path. A `prefix` runs it under another
 /// program, such as strace.
 pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, prefix: []const []const u8) !Shell.ManagedProcess {
-    const argv = try std.mem.concat(shell.arena.allocator(), []const u8, &.{ prefix, &.{try shell.path(&.{ shell.root, "zig-out/bin/varuna" })} });
+    const argv = try std.mem.concat(shell.arena.allocator(), []const u8, &.{ prefix, &.{shell.envOpt("VARUNA_PROGRAM") orelse try shell.path(&.{ shell.root, "zig-out/bin/varuna" })} });
     return try shell.spawnLogged(argv, .{
         .cwd = daemon_dir,
         // The daemon keeps its DHT table under HOME. Do not touch the user's.

@@ -262,8 +262,8 @@ fn runChain(shell: *Shell, dir: []const u8) !void {
         try node.start();
         try node.add(fixture);
     }
-    try waitUntilActive(&relay);
-    try waitUntilActive(&last);
+    try relay.waitUntilActive();
+    try last.waitUntilActive();
     try last.connectTo(&relay);
     try last.waitForProperty("nb_connections", 1, 20);
     try relay.connectTo(&seeder);
@@ -292,7 +292,7 @@ fn runPoison(shell: *Shell, dir: []const u8) !void {
     try Fixture.damage(shell, liar.data_dir, isPoisoned);
     try leecher.start();
     try leecher.add(fixture);
-    try waitUntilActive(&leecher);
+    try leecher.waitUntilActive();
     try leecher.connectTo(&liar);
     // Give it time to take all the good pieces and to try the bad ones.
     thread.sleep(3 * std.time.ns_per_s);
@@ -334,7 +334,7 @@ fn runLimits(shell: *Shell, dir: []const u8) !void {
         try seeder.addAndCheck(fixture, 1);
         try leecher.start();
         try leecher.add(fixture);
-        try waitUntilActive(&leecher);
+        try leecher.waitUntilActive();
         const start = Shell.nowSeconds();
         try leecher.connectTo(&seeder);
         try leecher.waitForProgress(1, 60);
@@ -352,7 +352,7 @@ fn runEmptyFile(shell: *Shell, dir: []const u8) !void {
     defer node.stop();
     try node.start();
     try node.add(fixture);
-    try waitUntilActive(&node);
+    try node.waitUntilActive();
 }
 
 fn runReusedSlot(shell: *Shell, dir: []const u8) !void {
@@ -386,22 +386,6 @@ fn isEven(piece: u64) bool {
 
 fn isPoisoned(piece: u64) bool {
     return piece == 10 or piece == 150 or piece == 300;
-}
-
-/// Peers can only be added once the event loop knows the torrent.
-fn waitUntilActive(node: *Node) !void {
-    const deadline = Shell.nowSeconds() + 20;
-    while (Shell.nowSeconds() < deadline) {
-        const snapshots = try harness.apiTorrentSnapshots(node.shell, node.config.ports.api, node.sid);
-        defer harness.freeSnapshots(node.shell.allocator, snapshots);
-        if (snapshots.len == 1) {
-            const state = snapshots[0].state;
-            if (std.mem.eql(u8, state, "downloading") or std.mem.eql(u8, state, "stalledDL")) return;
-            if (std.mem.eql(u8, state, "error")) return error.TorrentFailed;
-        }
-        thread.sleep(50 * std.time.ns_per_ms);
-    }
-    return error.Timeout;
 }
 
 /// The API must refuse a session that it did not create.

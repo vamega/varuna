@@ -123,6 +123,22 @@ pub fn waitForProgress(self: *Node, wanted: f64, timeout_seconds: u64) !void {
     return error.Timeout;
 }
 
+/// Peers can only be added once the event loop knows the torrent.
+pub fn waitUntilActive(self: *Node) !void {
+    const deadline = Shell.nowSeconds() + 20;
+    while (Shell.nowSeconds() < deadline) {
+        const snapshots = try harness.apiTorrentSnapshots(self.shell, self.config.ports.api, self.sid);
+        defer harness.freeSnapshots(self.shell.allocator, snapshots);
+        if (snapshots.len == 1) {
+            const state = snapshots[0].state;
+            if (std.mem.eql(u8, state, "downloading") or std.mem.eql(u8, state, "stalledDL")) return;
+            if (std.mem.eql(u8, state, "error")) return error.TorrentFailed;
+        }
+        thread.sleep(50 * std.time.ns_per_ms);
+    }
+    return error.Timeout;
+}
+
 /// A number from the torrent's properties, such as `nb_connections`.
 pub fn property(self: *Node, key: []const u8) !u64 {
     const response = try harness.apiGet(self.shell, self.config.ports.api, self.sid, try self.shell.fmt(
