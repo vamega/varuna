@@ -192,18 +192,15 @@ const Manager = struct {
     round: u64 = 0,
     nodes: usize = 0,
     mutex: NoMutex = .{},
-    category_store: Json = .{ .text = "{\"linux\":{\"name\":\"linux\",\"savePath\":\"\"}}" },
-    tag_store: Json = .{ .text = "[\"iso\",\"archive\"]" },
+    category_store: categories.CategoryStore,
+    tag_store: categories.TagStore,
+    queue_manager: struct { config: struct { enabled: bool = false } = .{} } = .{},
+    default_save_path: []const u8 = "/",
 
+    const categories = varuna.daemon.categories;
     const NoMutex = struct {
         pub fn lock(_: *NoMutex) void {}
         pub fn unlock(_: *NoMutex) void {}
-    };
-    const Json = struct {
-        text: []const u8,
-        pub fn cachedJson(self: *Json) ![]const u8 {
-            return self.text;
-        }
     };
     pub const TransferInfo = struct {
         dl_speed: u64 = 0,
@@ -238,12 +235,14 @@ const Manager = struct {
                 .save_path = "/srv/torrents/linux",
                 .category = if (i % 3 == 0) "linux" else "",
                 .tags = if (i % 5 == 0) "iso,archive" else "",
-                .tracker = "https://tracker.example.org/0123456789abcdef0123456789abcdef/announce",
-                .trackers_count = 1,
+                .trackers = &.{"https://tracker.example.org/0123456789abcdef0123456789abcdef/announce"},
             };
             _ = std.fmt.bufPrint(&s.info_hash_hex, "{x:0>40}", .{i + 1}) catch unreachable;
         }
-        return .{ .stats = stats };
+        var self: Manager = .{ .stats = stats, .category_store = .init(gpa), .tag_store = .init(gpa) };
+        try self.category_store.create("linux", "");
+        for ([_][]const u8{ "iso", "archive" }) |tag| try self.tag_store.create(tag);
+        return self;
     }
 
     fn touch(self: *Manager, changed: usize) void {

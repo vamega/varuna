@@ -67,17 +67,17 @@ The main screen and the remove dialog were later written a second time with muha
 
 | Answer | Size | On the screen after | Processor time in the client |
 |---|---|---|---|
-| first list | 15.5 MiB | 350 ms | not measured |
-| 100 changed torrents | 0.16 MiB | 30 ms | 13 ms |
-| all torrents changed | 15.5 MiB | 285 ms | 186 ms |
+| first list | 17.4 MiB | 230 ms | not measured |
+| 100 changed torrents | 0.17 MiB | 39 ms | 12 ms |
+| all torrents changed | 17.0 MiB | 249 ms | 166 ms |
 
-- The client uses 14 MiB, and 77 MiB at the peak while it reads a full list.
+- The client uses 14 MiB, and 78 MiB at the peak while it reads a full list.
 - The general tab shows `error_msg` of a failed torrent on two or three lines. A long reason loses its middle, because it starts with the kind of failure and ends with the cause.
 
 ## Remaining
 
 - No mouse, no https, no suspend with ctrl-z.
-- An answer can have at most 256 MiB, which is enough for about 165,000 torrents.
+- An answer can have at most 256 MiB, which is enough for about 147,000 torrents.
 - The pseudo-terminal harness needs Linux.
 
 ## Key References
