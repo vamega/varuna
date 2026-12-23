@@ -1,0 +1,525 @@
+//! Ordinary use of the HTTP and UDP tracker executors, DNS queries and
+//! metadata fetches on a hostile simulated kernel.
+//!
+//! Requests start, get answered, stall, time out and are abandoned in a
+//! random order. Nothing here is written for a particular bug: `SimIO`
+//! panics when the code breaks the IO contract, and at the end every slot,
+//! descriptor and buffer must have been given back.
+
+const std = @import("std");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const varuna = @import("varuna");
+const options = @import("sim_options");
+
+const testing = std.testing;
+const ifc = varuna.io.io_interface;
+const SimIO = varuna.io.sim_io.SimIO;
+const Completion = ifc.Completion;
+const LoanCheckingAllocator = varuna.io.kernel_loans.LoanCheckingAllocator;
+const Random = varuna.runtime.random.Random;
+const HttpExecutor = varuna.io.http_executor.HttpExecutorOf(SimIO);
+const UdpExecutor = varuna.tracker.udp_executor.UdpTrackerExecutorOf(SimIO);
+const MetadataFetch = varuna.io.metadata_handler.AsyncMetadataFetchOf(SimIO);
+const dns_query = varuna.io.dns_custom.query;
+const Query = dns_query.QueryOf(SimIO);
+
+const loopback = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+
+/// Runs one operation of the test itself to its end.
+const Wait = struct {
+    result: ?ifc.Result = null,
+
+    fn callback(ud: ?*anyopaque, _: *Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Wait = @ptrCast(@alignCast(ud.?));
+        self.result = result;
+        return .disarm;
+    }
+
+    fn finish(self: *Wait, io: *SimIO) !ifc.Result {
+        while (self.result == null) try io.tick(1);
+        return self.result.?;
+    }
+};
+
+fn boundSocket(io: *SimIO, sock_type: u32) !posix.fd_t {
+    var c = Completion{};
+    while (true) {
+        var wait = Wait{};
+        io.socket(.{ .domain = posix.AF.INET, .sock_type = sock_type, .protocol = 0 }, &c, &wait, Wait.callback) catch continue;
+        const fd = (try wait.finish(io)).socket catch continue;
+        while (true) {
+            wait = .{};
+            io.bind(.{ .fd = fd, .addr = loopback }, &c, &wait, Wait.callback) catch continue;
+            (try wait.finish(io)).bind catch continue;
+            return fd;
+        }
+    }
+}
+
+/// The other side of every connection. It answers well, badly, late or never.
+const Servers = struct {
+    io: *SimIO,
+    allocator: std.mem.Allocator,
+    rng: std.Random.DefaultPrng,
+    tcp_fd: posix.fd_t = -1,
+    udp_fd: posix.fd_t = -1,
+    tcp_port: u16 = 0,
+    udp_port: u16 = 0,
+    stopping: bool = false,
+    accept_c: Completion = .{},
+    recv_c: Completion = .{},
+    send_c: Completion = .{},
+    sending: bool = false,
+    in_buf: [512]u8 = undefined,
+    in_iov: [1]posix.iovec = undefined,
+    in_msg: posix.msghdr = undefined,
+    in_from: net.Address = undefined,
+    out_buf: [64]u8 = undefined,
+    out_iov: [1]posix.iovec_const = undefined,
+    out_msg: posix.msghdr_const = undefined,
+    out_to: net.Address = undefined,
+    conns: std.ArrayList(*Conn) = .empty,
+
+    fn start(self: *Servers) !void {
+        self.tcp_fd = try boundSocket(self.io, posix.SOCK.STREAM);
+        self.udp_fd = try boundSocket(self.io, posix.SOCK.DGRAM);
+        self.tcp_port = self.io.localAddress(self.tcp_fd).?.getPort();
+        self.udp_port = self.io.localAddress(self.udp_fd).?.getPort();
+        var c = Completion{};
+        while (true) {
+            var wait = Wait{};
+            self.io.listen(.{ .fd = self.tcp_fd }, &c, &wait, Wait.callback) catch continue;
+            (try wait.finish(self.io)).listen catch continue;
+            break;
+        }
+        while (true) break self.io.accept(.{ .fd = self.tcp_fd, .multishot = true }, &self.accept_c, self, onAccept) catch continue;
+        self.receive();
+    }
+
+    fn stop(self: *Servers) void {
+        self.stopping = true;
+        self.io.closeSocket(self.tcp_fd);
+        self.io.closeSocket(self.udp_fd);
+        for (self.conns.items) |conn| conn.close();
+    }
+
+    fn deinit(self: *Servers) void {
+        for (self.conns.items) |conn| self.allocator.destroy(conn);
+        self.conns.deinit(self.allocator);
+    }
+
+    fn onAccept(ud: ?*anyopaque, _: *Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Servers = @ptrCast(@alignCast(ud.?));
+        const accepted = result.accept catch |err| return if (err == error.OperationCanceled) .disarm else .rearm;
+        const conn = self.allocator.create(Conn) catch @panic("out of memory");
+        conn.* = .{ .servers = self, .fd = accepted.fd };
+        self.conns.append(self.allocator, conn) catch @panic("out of memory");
+        if (self.stopping) conn.close() else conn.receive();
+        return .rearm;
+    }
+
+    // ── UDP: a tracker and a name server ──────────────────
+
+    fn receive(self: *Servers) void {
+        self.in_iov = .{.{ .base = &self.in_buf, .len = self.in_buf.len }};
+        while (true) {
+            self.in_msg = std.mem.zeroes(posix.msghdr);
+            self.in_msg.name = @ptrCast(&self.in_from);
+            self.in_msg.namelen = @sizeOf(net.Address);
+            self.in_msg.iov = &self.in_iov;
+            self.in_msg.iovlen = 1;
+            break self.io.recvmsg(.{ .fd = self.udp_fd, .msg = &self.in_msg }, &self.recv_c, self, onDatagram) catch continue;
+        }
+    }
+
+    fn onDatagram(ud: ?*anyopaque, _: *Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Servers = @ptrCast(@alignCast(ud.?));
+        if (self.stopping) return .disarm;
+        if (result.recvmsg) |n| self.answer(self.in_buf[0..n]) else |_| {}
+        self.receive();
+        return .disarm;
+    }
+
+    fn answer(self: *Servers, request: []const u8) void {
+        const r = self.rng.random();
+        if (self.sending or r.uintLessThan(u32, 3) == 0) return; // lost
+        var reply: []const u8 = undefined;
+        if (request.len >= 16 and r.uintLessThan(u32, 8) != 0) {
+            @memset(&self.out_buf, 0);
+            if (request.len < 98 and request.len != 16 and request.len != 36) {
+                @memcpy(self.out_buf[0..2], request[0..2]); // the id of a DNS query
+                self.out_buf[2] = 0x81;
+                self.out_buf[3] = if (r.boolean()) 0x83 else 0x82; // no such name, or failure
+                @memcpy(self.out_buf[4..6], request[4..6]);
+                const n = @min(request.len - 12, self.out_buf.len - 12);
+                @memcpy(self.out_buf[12..][0..n], request[12..][0..n]);
+                reply = self.out_buf[0 .. 12 + n];
+            } else {
+                const action = std.mem.readInt(u32, request[8..12], .big);
+                std.mem.writeInt(u32, self.out_buf[0..4], if (r.uintLessThan(u32, 8) == 0) 3 else action, .big);
+                @memcpy(self.out_buf[4..8], request[12..16]);
+                r.bytes(self.out_buf[8..16]);
+                reply = self.out_buf[0..if (action == 0) 16 else 20];
+            }
+        } else {
+            r.bytes(&self.out_buf);
+            reply = self.out_buf[0..r.uintAtMost(usize, self.out_buf.len)];
+        }
+        self.out_to = self.in_from;
+        self.out_iov = .{.{ .base = reply.ptr, .len = reply.len }};
+        self.out_msg = std.mem.zeroes(posix.msghdr_const);
+        self.out_msg.name = @ptrCast(&self.out_to);
+        self.out_msg.namelen = self.out_to.getOsSockLen();
+        self.out_msg.iov = &self.out_iov;
+        self.out_msg.iovlen = 1;
+        self.sending = true;
+        self.io.sendmsg(.{ .fd = self.udp_fd, .msg = &self.out_msg }, &self.send_c, self, onSent) catch {
+            self.sending = false;
+        };
+    }
+
+    fn onSent(ud: ?*anyopaque, _: *Completion, _: ifc.Result) ifc.CallbackAction {
+        const self: *Servers = @ptrCast(@alignCast(ud.?));
+        self.sending = false;
+        return .disarm;
+    }
+};
+
+/// A connection to an HTTP server, or to a peer that has metadata.
+const Conn = struct {
+    servers: *Servers,
+    fd: posix.fd_t,
+    closed: bool = false,
+    recv_c: Completion = .{},
+    send_c: Completion = .{},
+    timer_c: Completion = .{},
+    sending: bool = false,
+    waiting: bool = false,
+    in_buf: [4096]u8 = undefined,
+    out_buf: [512]u8 = undefined,
+    out: []const u8 = &.{},
+
+    const metadata_handshake = "\x00\x00\x00\x2f\x14\x00d1:md11:ut_metadatai1ee13:metadata_sizei200ee";
+
+    fn close(self: *Conn) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.servers.io.closeSocket(self.fd);
+    }
+
+    fn receive(self: *Conn) void {
+        self.servers.io.recv(.{ .fd = self.fd, .buf = &self.in_buf }, &self.recv_c, self, onRecv) catch self.close();
+    }
+
+    fn onRecv(ud: ?*anyopaque, _: *Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Conn = @ptrCast(@alignCast(ud.?));
+        if (self.closed) return .disarm;
+        const n = result.recv catch 0;
+        if (n == 0) {
+            self.close();
+            return .disarm;
+        }
+        const r = self.servers.rng.random();
+        if (self.sending or self.waiting) {
+            // It talks while we talk. Keep reading.
+        } else switch (r.uintLessThan(u32, 8)) {
+            0 => {}, // never answers
+            1 => {
+                self.close();
+                return .disarm;
+            },
+            2 => {
+                r.bytes(&self.out_buf);
+                self.answer(self.out_buf[0..r.intRangeAtMost(usize, 1, self.out_buf.len)]);
+            },
+            else => self.answer(self.goodAnswer(n)),
+        }
+        if (!self.closed) self.receive();
+        return .disarm;
+    }
+
+    fn goodAnswer(self: *Conn, n: usize) []const u8 {
+        if (self.in_buf[0] != 19 or n < 48) {
+            const body = self.servers.rng.random().uintAtMost(usize, 300);
+            const head = std.fmt.bufPrint(&self.out_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{body}) catch unreachable;
+            @memset(self.out_buf[head.len..][0..body], 'b');
+            return self.out_buf[0 .. head.len + body];
+        }
+        @memcpy(self.out_buf[0..68], "\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x00" ++ @as([40]u8, @splat(1)));
+        @memcpy(self.out_buf[68..][0..metadata_handshake.len], metadata_handshake);
+        return self.out_buf[0 .. 68 + metadata_handshake.len];
+    }
+
+    /// Now, or after a while.
+    fn answer(self: *Conn, bytes: []const u8) void {
+        self.out = bytes;
+        if (self.servers.rng.random().boolean()) return self.send();
+        self.waiting = true;
+        const ns = self.servers.rng.random().uintLessThan(u64, std.time.ns_per_s);
+        self.servers.io.timeout(.{ .ns = ns }, &self.timer_c, self, onTimer) catch {
+            self.waiting = false;
+        };
+    }
+
+    fn onTimer(ud: ?*anyopaque, _: *Completion, _: ifc.Result) ifc.CallbackAction {
+        const self: *Conn = @ptrCast(@alignCast(ud.?));
+        self.waiting = false;
+        if (!self.closed) self.send();
+        return .disarm;
+    }
+
+    fn send(self: *Conn) void {
+        self.sending = true;
+        self.servers.io.send(.{ .fd = self.fd, .buf = self.out }, &self.send_c, self, onSend) catch {
+            self.sending = false;
+        };
+    }
+
+    fn onSend(ud: ?*anyopaque, _: *Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Conn = @ptrCast(@alignCast(ud.?));
+        self.sending = false;
+        if (self.closed) return .disarm;
+        self.out = self.out[result.send catch return .disarm ..];
+        if (self.out.len > 0) self.send();
+        return .disarm;
+    }
+};
+
+/// One request. Like any owner it frees its buffer when it gets the result.
+const Request = struct {
+    allocator: std.mem.Allocator,
+    target: ?[]u8 = null,
+    done: bool = false,
+
+    fn finish(self: *Request) void {
+        if (self.done) @panic("a request reported its result twice");
+        self.done = true;
+        if (self.target) |target| self.allocator.free(target);
+        self.target = null;
+    }
+
+    fn onHttp(ctx: *anyopaque, _: HttpExecutor.RequestResult) void {
+        const self: *Request = @ptrCast(@alignCast(ctx));
+        self.finish();
+    }
+
+    fn onUdp(ctx: *anyopaque, _: UdpExecutor.RequestResult) void {
+        const self: *Request = @ptrCast(@alignCast(ctx));
+        self.finish();
+    }
+};
+
+const Which = enum { http, udp, dns, metadata };
+
+const World = struct {
+    allocator: std.mem.Allocator,
+    io: *SimIO,
+    rng: std.Random.DefaultPrng,
+    servers: Servers,
+    requests: std.ArrayList(*Request) = .empty,
+
+    fn newRequest(self: *World, target_len: ?usize) !*Request {
+        const request = try self.allocator.create(Request);
+        request.* = .{ .allocator = self.allocator };
+        if (target_len) |len| request.target = try self.allocator.alloc(u8, len);
+        try self.requests.append(self.allocator, request);
+        return request;
+    }
+
+    fn submitHttp(self: *World, executor: *HttpExecutor) !void {
+        const r = self.rng.random();
+        const request = try self.newRequest(if (r.boolean()) 300 else null);
+        var job = HttpExecutor.Job{
+            .context = request,
+            .on_complete = Request.onHttp,
+            .url_len = undefined,
+            .host_len = "127.0.0.1".len,
+            .target_buf = request.target,
+        };
+        @memcpy(job.host[0..job.host_len], "127.0.0.1");
+        const url = try std.fmt.bufPrint(&job.url, "http://127.0.0.1:{d}/x", .{self.servers.tcp_port});
+        job.url_len = @intCast(url.len);
+        try executor.submit(job);
+    }
+
+    fn submitUdp(self: *World, executor: *UdpExecutor) !void {
+        const request = try self.newRequest(null);
+        var job = UdpExecutor.Job{
+            .context = request,
+            .on_complete = Request.onUdp,
+            .port = self.servers.udp_port,
+            .info_hash = @splat(1),
+            .peer_id = @splat(2),
+            .kind = if (self.rng.random().boolean()) .announce else .scrape,
+        };
+        try job.setHost("127.0.0.1");
+        try executor.submit(job);
+    }
+
+    fn pass(self: *World, max_ms: u64) !void {
+        try self.io.advance(self.rng.random().uintLessThan(u64, max_ms * std.time.ns_per_ms));
+    }
+
+    /// Requests come in while others are answered, stall or time out.
+    fn runExecutor(self: *World, executor: anytype, comptime submit: anytype) !void {
+        const r = self.rng.random();
+        for (0..300) |_| {
+            if (r.uintLessThan(u32, 4) == 0) try submit(self, executor);
+            // The executors look at the real clock, so time out by hand.
+            for (executor.slots) |*slot| {
+                if (slot.state == .free) continue;
+                if (r.uintLessThan(u32, 50) == 0) slot.deadline = 0;
+                if (@hasField(@TypeOf(slot.*), "last_send_time") and r.uintLessThan(u32, 8) == 0) slot.last_send_time = 0;
+            }
+            executor.tick();
+            try self.pass(20);
+        }
+        if (r.boolean()) return executor.destroy(); // in the middle of the work
+
+        for (0..1000) |_| {
+            for (self.requests.items) |request| {
+                if (!request.done) break;
+            } else break;
+            for (executor.slots) |*slot| slot.deadline = 0;
+            executor.tick();
+            try self.pass(20);
+        } else return error.RequestNeverEnded;
+        for (0..50) |_| try self.pass(20);
+        for (executor.slots) |*slot| if (slot.state != .free) return error.SlotLost;
+        executor.destroy();
+    }
+
+    fn onQuery(ud: ?*anyopaque, query: *Query, _: dns_query.QueryResult) void {
+        const slot: *?*Query = @ptrCast(@alignCast(ud.?));
+        if (slot.* != query) @panic("a query reported its result twice");
+        slot.* = null;
+        query.destroy();
+    }
+
+    fn runQueries(self: *World) !void {
+        const r = self.rng.random();
+        var address = loopback;
+        address.setPort(self.servers.udp_port);
+        const names = [_]net.Address{ address, address };
+        var queries: [4]?*Query = @splat(null);
+        for (0..300) |_| {
+            const slot = &queries[r.uintLessThan(usize, queries.len)];
+            if (slot.*) |query| {
+                if (r.uintLessThan(u32, 8) == 0) {
+                    slot.* = null;
+                    query.destroy();
+                }
+            } else {
+                const query = try Query.create(self.allocator, self.io);
+                slot.* = query;
+                query.start(.{
+                    .host = "tracker.example",
+                    .qtype = .a,
+                    .txid = r.int(u16),
+                    .servers = &names,
+                    .per_server_timeout_ns = 40 * std.time.ns_per_ms,
+                    .total_timeout_ns = 90 * std.time.ns_per_ms,
+                }, @ptrCast(slot), onQuery) catch if (slot.*) |failed| {
+                    slot.* = null;
+                    failed.destroy();
+                };
+            }
+            try self.pass(20);
+        }
+        for (&queries) |*slot| if (slot.*) |query| {
+            slot.* = null;
+            query.destroy();
+        };
+    }
+
+    fn runMetadata(self: *World) !void {
+        const r = self.rng.random();
+        var good = loopback;
+        good.setPort(self.servers.tcp_port);
+        var dead = loopback;
+        dead.setPort(1);
+        const peers = [_]net.Address{ good, dead, good, good, dead, good, good, good };
+        for (0..8) |_| {
+            const fetch = try MetadataFetch.create(self.allocator, self.io, @splat(1), @splat(2), 6881, false, &peers, null, null, null, null);
+            fetch.start();
+            for (0..r.uintLessThan(usize, 60)) |_| try self.pass(50);
+            fetch.destroy();
+        }
+    }
+
+    fn run(self: *World, which: Which) !void {
+        try self.servers.start();
+        var random = Random.simRandom(self.rng.random().int(u64));
+        switch (which) {
+            .http => {
+                // Without room in the queue, there is no executor yet.
+                const executor = while (true) break HttpExecutor.create(self.allocator, self.io, .{ .max_concurrent = 3, .max_per_host = 3 }) catch continue;
+                try self.runExecutor(executor, submitHttp);
+            },
+            .udp => {
+                const executor = while (true) break UdpExecutor.create(self.allocator, self.io, &random, .{ .max_slots = 3 }) catch continue;
+                try self.runExecutor(executor, submitUdp);
+            },
+            .dns => try self.runQueries(),
+            .metadata => try self.runMetadata(),
+        }
+        // The owner is gone. What it left behind must end by itself.
+        for (0..200) |_| try self.pass(50);
+        self.servers.stop();
+        for (0..200) |_| try self.pass(50);
+    }
+
+    fn deinit(self: *World) void {
+        self.servers.deinit();
+        for (self.requests.items) |request| {
+            if (request.target) |target| self.allocator.free(target);
+            self.allocator.destroy(request);
+        }
+        self.requests.deinit(self.allocator);
+    }
+};
+
+fn simulate(which: Which) !void {
+    const log_level = testing.log_level;
+    testing.log_level = .err; // the failures here are expected
+    defer testing.log_level = log_level;
+    for (options.first_seed..options.first_seed + options.seeds) |seed| {
+        errdefer std.debug.print("{t}: failed with seed {d}\n", .{ which, seed });
+        if (options.verbose) std.debug.print("{t}: seed {d}\n", .{ which, seed });
+
+        var loans = LoanCheckingAllocator{ .child = testing.allocator };
+        const allocator = loans.allocator();
+        var io = try SimIO.init(testing.allocator, .{
+            .seed = seed,
+            .hostility = if (seed % 2 == 0) .standard else .severe,
+            .recv_queue_capacity_bytes = 4096,
+        });
+        var world = World{
+            .allocator = allocator,
+            .io = &io,
+            .rng = .init(seed),
+            .servers = .{ .io = &io, .allocator = allocator, .rng = .init(seed +% 1) },
+        };
+        try world.run(which);
+        io.checkAllReturned();
+        io.deinit();
+        world.deinit();
+    }
+}
+
+test "HTTP requests on a hostile kernel" {
+    try simulate(.http);
+}
+
+test "UDP tracker requests on a hostile kernel" {
+    try simulate(.udp);
+}
+
+test "DNS queries on a hostile kernel" {
+    try simulate(.dns);
+}
+
+test "metadata fetches on a hostile kernel" {
+    try simulate(.metadata);
+}

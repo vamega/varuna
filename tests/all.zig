@@ -55,6 +55,8 @@ test {
     _ = @import("sim_smart_ban_eventloop_test.zig");
     _ = @import("sim_smart_ban_phase12_eventloop_test.zig");
     _ = @import("sim_smart_ban_protocol_test.zig");
+    _ = @import("sim_executors_test.zig");
+    _ = @import("sim_hostility_test.zig");
     _ = @import("sim_socketpair_test.zig");
     _ = @import("sim_swarm_test.zig");
     _ = @import("storage_writer_live_buggify_test.zig");

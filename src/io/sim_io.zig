@@ -410,7 +410,8 @@ const SimPipe = struct {
 /// descriptors, so a number shows whose it is.
 threadlocal var kernels: [16]struct { used: bool = false, io: ?*SimIO = null } = @splat(.{});
 const fds_per_sim: posix.fd_t = 1_000_000;
-const first_sim_fd: posix.fd_t = 1000;
+/// Above every number that the real kernel hands out.
+const first_sim_fd: posix.fd_t = 10_000_000;
 
 fn takeLiveIndex() ?usize {
     for (&kernels, 0..) |*entry, i| {
@@ -719,6 +720,9 @@ pub const SimIO = struct {
     /// Descriptors handed out by `socket`, `accept` and `openat` that were
     /// not closed yet, with the operation that made them.
     open_fds: std.AutoArrayHashMapUnmanaged(posix.fd_t, OpenFd) = .empty,
+    /// Descriptors of the real kernel that the code under test polls, such as
+    /// an eventfd. `closeSocket` really closes them.
+    real_fds: std.AutoHashMapUnmanaged(posix.fd_t, void) = .empty,
     next_fd: posix.fd_t,
     first_fd: posix.fd_t,
     /// Position in `kernels`.
@@ -899,6 +903,7 @@ pub const SimIO = struct {
         self.fd_paths.deinit();
         self.fd_dir_offsets.deinit();
         self.closed_fds.deinit();
+        self.real_fds.deinit(self.allocator);
         for (self.pipe_states.items) |pipe| {
             pipe.deinit(self.allocator);
             self.allocator.destroy(pipe);
@@ -1061,6 +1066,7 @@ pub const SimIO = struct {
 
         while (true) {
             self.delivery_tick +%= 1;
+            self.wakePolls();
             // Cap ops processed per tick (Config.max_ops_per_tick). See
             // Config docstring for rationale.
             var ops: u32 = 0;
@@ -1832,7 +1838,9 @@ pub const SimIO = struct {
     /// Forget a descriptor that nothing uses any more.
     fn endFd(self: *SimIO, fd: posix.fd_t) void {
         self.settleFiles();
-        self.closed_fds.put(fd, {}) catch @panic("out of memory");
+        if (self.real_fds.remove(fd)) {
+            _ = std.c.close(fd);
+        } else self.closed_fds.put(fd, {}) catch @panic("out of memory");
         _ = self.open_fds.swapRemove(fd);
         if (self.fd_paths.fetchRemove(fd)) |kv| {
             self.allocator.free(kv.value);
@@ -2853,7 +2861,45 @@ pub const SimIO = struct {
 
     pub fn poll(self: *SimIO, op: ifc.PollOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .poll = op }, ud, cb);
-        self.schedule(c, .{ .poll = @as(u32, 0) }, 0);
+        self.parkUntilWoken(c);
+        self.wakePoll(self.loanOf(c).?);
+    }
+
+    fn wakePolls(self: *SimIO) void {
+        for (self.loans.items) |*loan| {
+            if (loan.op == .poll) self.wakePoll(loan);
+        }
+    }
+
+    fn wakePoll(self: *SimIO, loan: *const Loan) void {
+        const idx = loan.heap_index orelse return;
+        if (self.pending[idx].deadline_ns != std.math.maxInt(u64)) return; // has a result
+        const events = self.readyEvents(loan.op.poll);
+        if (events == 0) return;
+        const c = loan.completion;
+        _ = self.removeAt(idx);
+        self.schedule(c, .{ .poll = events }, 0);
+    }
+
+    fn readyEvents(self: *SimIO, op: ifc.PollOp) u32 {
+        if (self.slotForFd(op.fd)) |slot| {
+            var events: u32 = 0;
+            if (self.isReadable(slot)) events |= posix.POLL.IN;
+            if (self.partnerOf(slot)) |partner| {
+                if (partner.closed) events |= posix.POLL.HUP;
+                if (partner.recv_queue.count < partner.recv_queue.buf.len) events |= posix.POLL.OUT;
+            } else events |= posix.POLL.OUT;
+            return events & (op.events | @as(u32, posix.POLL.HUP));
+        }
+        if (op.fd >= self.first_fd) return op.events; // a file is always ready
+        // Not one of ours, such as an eventfd that a thread writes to.
+        var fds = [_]std.posix.pollfd{.{ .fd = op.fd, .events = @intCast(op.events), .revents = 0 }};
+        _ = std.posix.poll(&fds, 0) catch return 0;
+        const revents: u16 = @bitCast(fds[0].revents);
+        if (revents & @as(u16, @bitCast(@as(i16, posix.POLL.NVAL))) == 0) {
+            self.real_fds.put(self.allocator, op.fd, {}) catch @panic("out of memory");
+        }
+        return revents;
     }
 
     /// Result of a BUGGIFY fault injection — describes the op kind that
