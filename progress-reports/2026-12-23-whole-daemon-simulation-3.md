@@ -8,6 +8,8 @@
   so that a private torrent that listens to them is seen.
 - `src/sim/daemon/content.zig`: v2 and hybrid torrents, also hybrid magnets.
 - `src/sim/daemon/disk.zig`: only the written pages of a file take space.
+- `tests/received_once_test.zig`: the web seed download failed when it took longer
+  than 30 real seconds, as on a slow machine.
 - Strange upload limits for torrents that exist (`limitAnswered`).
 - Checks and proofs: `docs/whole-daemon-simulation.md`.
 
@@ -23,14 +25,14 @@
   (`ban_list_dirty`).
 - `checkPeerTimeouts` skipped peers that dialed us, so two silent ones could hold
   a block for ever.
+- A peer that dialed us and said nothing had no time of last activity, and so kept
+  its slot for ever (`handleAccepted` in `src/io/peer_handler.zig`).
 - Sequential mode never came back to a piece that one peer did not have
   (`claimSequentialLocked`).
 - `EventLoop.deinit` gave late datagrams to a freed DHT engine.
 
 ## Found, not fixed here
 
-- A move renames a file, then the folder cannot be synced. The torrent goes on at
-  the old path without the file. Switch `renamed_file_lost`, seed 94.
 - BEP 52 hash messages (21 to 23) carry a 4-byte file index. The standard has the
   32-byte pieces root, so no other client understands them.
 - Magnet links with only a v2 hash are refused.

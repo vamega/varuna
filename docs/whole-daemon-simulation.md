@@ -190,6 +190,26 @@ These ran in the second round with seeds 1 to 150, which pass without them:
 | An empty answer called JSON; a ratio of `nan` accepted | `api-bad-json` 9; 2 |
 | A recheck starts a stopped torrent that has an error | `paused-but-active` 1 of the seeds 1001 to 1800 |
 
+These ran in the third round with seeds 1 to 150, or 1 to 400 where it says so.
+Both pass without them:
+
+| Breakage | Check |
+|---|---|
+| Nobody is banned for wrong data | `liar-not-banned` 8 |
+| The peer that sends the last block is blamed | `honest-peer-banned` 1 of 400 |
+| A banned peer stays connected | `banned-peer-used` 4 of 400 |
+| PEX is offered for private torrents | `private-leaked` 89 |
+| Private torrents are searched in the DHT | `private-leaked` 6 |
+| Peers from PEX are used for private torrents | `private-peer-source` 13 |
+| Any v2 piece, or any v1 piece, is taken | `wrong-content` 19 and 40, `liar-not-banned` 2 and 1 |
+| Wrong metadata is taken | `not-completed` 1 |
+| Padding files are files | `padding-on-disk` 41 |
+| Text counts as an upload limit of 0; numbers above 2^31 are refused | `wrong-answer` 1; 1 |
+| A wrong piece is shared again the next time | `asked-again` 1 of 400 |
+| Sequential mode skips pieces for good | `not-completed` 1 |
+| A peer that dials and says nothing is kept | `not-given-back` 1 of 400 |
+| The ban reaches only one torrent; a peer that dialed may owe blocks for ever; the DHT engine is used after its end | none of 400. Each was found on an older commit, see below. The first two have tests in `tests/peer_rules_test.zig` and `src/io/peer_policy.zig` |
+
 No answer header contains text from a request today, so `injected-header` was seen
 to fail only for trackers.
 
@@ -254,6 +274,7 @@ stops the daemon at every write.
 | One block is requested again and again: 91 times the size of a torrent downloaded | fixed | 2, 4, 5 |
 | A piece is fetched again while it is hashed or written | fixed | 2, 5, 61 on 676e497, with its switch |
 | A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | fixed | 73, 354 |
+| A peer that dials the daemon and says nothing keeps its slot for ever | fixed | 165 without the fix |
 | A tag or limit that is removed right after the torrent was added comes back (`adoptStarted`) | fixed | 725 on 746e093 |
 | A torrent that a disk error stopped and the user then stopped starts after a recheck | fixed | 1066 without the fix |
 | `max_ratio` of `nan`, `inf` or `1e999` is accepted, and `/app/preferences` is no longer JSON | fixed | 43, 46 without the fix |
