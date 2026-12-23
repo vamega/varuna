@@ -54,17 +54,15 @@ that part needs two peers on a piece.
 pieces that are fetched again, see below.
 
 Whole-daemon simulator with `--with repeated_requests`, seeds 1..200: 128 failed
-before and 27 fail now. Seed 280 passes.
+before and 21 fail now. Seed 280 passes. Without the switch, seeds 1..300 pass.
 
 ## What remains
 
-- 25 of the 27 are `asked-again` or `downloaded-too-much`. In the 22 that were
-  run again, each repeat starts with a piece that had already arrived. Such a
-  piece still counts as open while it is hashed and written, so the whole piece
-  is fetched again. This is the next change.
-- The other two fail without this change too. Seeds 66 and 258 report
-  `queue-flaps`. Seed 191 reports `wrong-content`: a torrent is deleted directly
-  before the daemon stops, and is added again later. The daemon then calls it
-  complete, but the files have other bytes. The cause is not known. Shortest run:
-  `zig build sim-daemon -- --seed 191 --only 9,10,13,14,20,26,27`.
+- The 21 seeds report `asked-again` or `downloaded-too-much`. In an earlier run,
+  22 such seeds were looked at: each repeat came after the block had arrived, or
+  crossed it. A piece still counts as open while it is hashed and written, so the
+  whole piece is fetched again. This is the next change.
+- The same thing may turn the uTP cells of `zig build test-qbittorrent` red on a
+  busy machine: they allow 10% too much, and one `verify -- --full` measured 23%.
+  Alone, they pass with 1%. `integration` without this change reached 8% once.
 - Varuna does not support `reject` (BEP 6), so a peer cannot refuse one request.
