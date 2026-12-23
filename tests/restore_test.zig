@@ -10,6 +10,8 @@ const testing = std.testing;
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
 const crash_vfs = @import("crash_vfs.zig");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
 const manager_mod = varuna.daemon.session_manager;
 const SessionManager = manager_mod.SessionManager;
 const TorrentSession = varuna.daemon.torrent_session.TorrentSession;
@@ -562,6 +564,49 @@ test "many torrents come back a few at a time and in the order of the queue" {
     daemon.sm.runQueueEnforcement();
     try daemon.settle();
     for (contents[0..3]) |content| try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+}
+
+test "a seed that comes back tells its tracker that it started, not that it completed" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "seed");
+    try content.write(world.tmp.dir, "data");
+
+    const server = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    defer posix.close(server);
+    var address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+    try posix.bind(server, &address.any, address.getOsSockLen());
+    try posix.listen(server, 8);
+    var len: posix.socklen_t = @sizeOf(net.Address);
+    try posix.getsockname(server, &address.any, &len);
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/announce", .{address.getPort()});
+
+    try world.apply(&.{ .{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = try std.fmt.allocPrint(arena, "d8:announce{d}:{s}{s}", .{ url.len, url, content.metainfo[1..] }) },
+        .name = "seed",
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }, .{ .pieces_added = .{ .info_hash = content.info_hash, .pieces = &.{ 0, 1, 2, 3, 4, 5 } } } });
+
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    const connection = for (0..5_000) |_| {
+        try daemon.pass();
+        break posix.accept(server, null, null, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch continue;
+    } else return error.NoAnnounce;
+    defer posix.close(connection);
+    var request: [2048]u8 = undefined;
+    const size = for (0..5_000) |_| {
+        try daemon.pass();
+        break posix.read(connection, &request) catch continue;
+    } else return error.NoRequest;
+    _ = try posix.write(connection, "HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\nd8:intervali1800e5:peers0:e   ");
+    try testing.expect(std.mem.find(u8, request[0..size], "event=started") != null);
+    try testing.expect(std.mem.find(u8, request[0..size], "event=completed") == null);
 }
 
 // ── Kills ─────────────────────────────────────────────────
