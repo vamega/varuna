@@ -31,6 +31,7 @@ delete-files-before-saved	tests.all	restore_test.test.a kill during a removal de
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
+directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
@@ -43,8 +44,11 @@ existing-files-check-forgotten	tests.all	restore_test.test.a kill during an add 
 existing-files-not-checked	tests.all	restore_test.test.a torrent added again at another path has only the pieces that are there
 exit-asks-for-more-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
 exit-drops-late-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
+failed-move-forgets-moved-files	tests.all	restore_test.test.a move that stops halfway can be finished or undone
 failed-piece-not-released	tests.all	peer_rules_test.test.a piece that fails its hash is downloaded again
 failed-rearm-lost	tests.all	io_backend_parity_test.test.an operation whose rearm fails ends with the error
+failed-unlink-deletes-the-copy	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
+failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fails to send does not count against the download limit
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
 form-plus-not-encoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes
 full-disk-not-noticed	tests.all	restore_test.test.files are deleted although the full disk cannot take the removal
@@ -135,6 +139,8 @@ recheck-forgets-written-pieces	tests.all	disk_failure_test.test.a recheck keeps 
 redirect-loses-its-server	src.root	net.url.test.Url.resolve follows Location forms
 remove-without-goodbye	tests.all	magnet_test.test.removing a torrent whose tracker does not answer returns at once
 removed-torrent-blocks-joined	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
+rename-in-doubt-forgotten	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
+repeated-copy-needs-every-source	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 request-timeout-dead	src.root	io.peer_policy.test.checkPeerTimeouts removes download peers with stalled requests
 requests-do-not-count	tests.all	peer_rules_test.test.the download limit holds requests back
 restarted-listener-deaf	tests.all	peer_rules_test.test.a listener that was restarted at once accepts connections
@@ -143,6 +149,7 @@ restored-magnet-without-dht	tests.all	magnet_test.test.a magnet link without tra
 restored-torrent-queued-twice	src.root	daemon.queue_manager.test.a torrent that is restored after a restart has one place in the queue
 resume-before-fsync	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 resume-durable-on-fsync-error	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
+resume-forgets-a-move	tests.all	restore_test.test.the next start does not repeat a move that was given up
 rpc-auth-bypass	tests.all	api_endpoints_test.test.only the session cookie we issued is accepted
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those
 scrape-entry-past-the-end	tests.properties.all	parsers.test.any answer of a UDP tracker is survived
@@ -161,6 +168,7 @@ simultaneous-mappings-leak	tests.all	io_backend_parity_test.test.two first reads
 smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-attr-missing-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-inverted	src.root	net.smart_ban.test.smart ban: records and matches block hashes for failed then passed piece
+source-goes-before-copy-is-safe	src.root	storage.move_job.test.MoveJob: a copied file is safe on disk before its source goes
 speed-limit-forgets-debt	src.root	io.rate_limiter.test.what was spent beyond the tokens is paid back first
 sqlite-replace-no-delete	src.root	storage.state_db.test.resume db replaceCompletePieces drops stale entries (recheck pruning)
 stalled-send-forgotten	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
@@ -180,6 +188,7 @@ tracker-order-ignored	src.root	io.request_queue.test.requests with the same orde
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 unchoke-slowest	src.root	io.peer_policy.test.recalculateUnchokes unchokes top peers by download speed
+undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 unsent-request-keeps-block	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 upgrade-loses-pieces	tests.all	torrent_store_test.test.the upgrade keeps the finished pieces and makes the file small
 ut-metadata-negative-piece	tests.all	ut_metadata_buggify_test.test.ut_metadata.decode rejects negative piece

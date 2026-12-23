@@ -37,6 +37,9 @@ pub const CreateOptions = struct {
     creation_date: ?i64 = null, // unix timestamp; null = use current time
     threads: u32 = 0, // 0 = auto-detect from std.Thread.getCpuCount()
     hybrid: bool = false, // create a hybrid v1+v2 torrent (BEP 52)
+    /// Start each file at a piece, with padding files between them (BEP 47).
+    /// A hybrid torrent always has them.
+    pad_files: bool = false,
 };
 
 pub const HashStats = struct {
@@ -219,12 +222,7 @@ pub fn createSingleFile(
     try output.append(allocator, 'e'); // close info dict
 
     // piece layers (hybrid only, top-level key after "info")
-    if (options.hybrid) {
-        if (piece_layer_entry) |ple| {
-            const entries = [_]PieceLayerEntry{ple};
-            try emitPieceLayers(allocator, &output, &entries);
-        }
-    }
+    if (options.hybrid) try emitPieceLayers(allocator, &output, if (piece_layer_entry) |*entry| entry[0..1] else &.{});
 
     // url-list (optional, BEP 19)
     if (options.web_seed) |url| {
@@ -241,6 +239,21 @@ const FileEntry = struct {
     relative_path: []const u8,
     full_path: []const u8,
     size: u64,
+    /// Zeros up to the end of the last piece of the file.
+    padding: u32 = 0,
+
+    /// The order of the v2 file tree, where a folder sorts by its own name. v1
+    /// must have the same one.
+    fn lessThan(_: void, a: FileEntry, b: FileEntry) bool {
+        var a_parts = std.mem.splitScalar(u8, a.relative_path, fs.path.sep);
+        var b_parts = std.mem.splitScalar(u8, b.relative_path, fs.path.sep);
+        while (true) {
+            const a_part = a_parts.next() orelse return b_parts.next() != null;
+            const b_part = b_parts.next() orelse return false;
+            const order = std.mem.order(u8, a_part, b_part);
+            if (order != .eq) return order == .lt;
+        }
+    }
 };
 
 /// Create a .torrent file for a directory (multi-file torrent).
@@ -270,12 +283,7 @@ pub fn createDirectory(
 
     try collectFiles(allocator, dir_path, "", &files);
 
-    // Sort by relative path for deterministic output
-    std.mem.sort(FileEntry, files.items, {}, struct {
-        fn lessThan(_: void, a: FileEntry, b: FileEntry) bool {
-            return std.mem.order(u8, a.relative_path, b.relative_path) == .lt;
-        }
-    }.lessThan);
+    std.mem.sort(FileEntry, files.items, {}, FileEntry.lessThan);
 
     // Compute total size
     var total_size: u64 = 0;
@@ -289,8 +297,19 @@ pub fn createDirectory(
     // Validate piece length for hybrid mode
     if (options.hybrid) try validateHybridPieceLength(piece_length);
 
+    // Also after the last file, because BEP 52 aligns every file. The only file
+    // of a torrent gets no padding: libtorrent has none there.
+    var padded_size = total_size;
+    if ((options.hybrid or options.pad_files) and files.items.len > 1) {
+        for (files.items) |*entry| {
+            const end: u32 = @intCast(entry.size % piece_length);
+            if (end > 0) entry.padding = piece_length - end;
+            padded_size += entry.padding;
+        }
+    }
+
     // Hash all pieces across concatenated files (sequential — see note above)
-    const piece_count = computePieceCount(total_size, piece_length);
+    const piece_count = computePieceCount(padded_size, piece_length);
     const piece_hashes = try allocator.alloc(u8, piece_count * 20);
     defer allocator.free(piece_hashes);
 
@@ -382,6 +401,10 @@ pub fn createDirectory(
             try bencodeString(allocator, &output, component);
         }
         try output.appendSlice(allocator, "ee"); // close path list and file dict
+        if (entry.padding == 0) continue;
+        try output.print(allocator, "d4:attr1:p6:lengthi{d}e4:pathl4:.pad{d}:{d}ee", .{
+            entry.padding, std.fmt.count("{d}", .{entry.padding}), entry.padding,
+        });
     }
     try output.append(allocator, 'e'); // close files list
 
@@ -419,11 +442,7 @@ pub fn createDirectory(
     try output.append(allocator, 'e'); // close info dict
 
     // piece layers (hybrid only, top-level key after "info")
-    if (options.hybrid) {
-        if (piece_layer_entries.items.len > 0) {
-            try emitPieceLayers(allocator, &output, piece_layer_entries.items);
-        }
-    }
+    if (options.hybrid) try emitPieceLayers(allocator, &output, piece_layer_entries.items);
 
     // url-list (optional, BEP 19)
     if (options.web_seed) |url| {
@@ -616,6 +635,14 @@ fn hashMultiFilePieces(
                 piece_index += 1;
                 bytes_in_piece = 0;
             }
+        }
+        if (entry.padding > 0) {
+            @memset(read_buffer[0..entry.padding], 0);
+            hasher.update(read_buffer[0..entry.padding]);
+            hasher.final(piece_hashes[piece_index * 20 ..][0..20]);
+            hasher = Sha1.init(.{});
+            piece_index += 1;
+            bytes_in_piece = 0;
         }
     }
 
@@ -898,14 +925,13 @@ fn emitFileTreeMulti(
 
 /// Emit the `piece layers` dictionary at the top level.
 /// Keys are the pieces_root hashes (32-byte binary), values are concatenated
-/// SHA-256 piece hashes. Only files with >= 2 pieces are included.
+/// SHA-256 piece hashes. Only files with >= 2 pieces are included, and files
+/// with the same content once.
 fn emitPieceLayers(
     allocator: std.mem.Allocator,
     output: *std.ArrayList(u8),
     entries: []const PieceLayerEntry,
 ) !void {
-    if (entries.len == 0) return;
-
     // Sort entries by pieces_root (binary key order, per bencode spec)
     const sorted_indices = try allocator.alloc(usize, entries.len);
     defer allocator.free(sorted_indices);
@@ -918,8 +944,9 @@ fn emitPieceLayers(
 
     try bencodeString(allocator, output, "piece layers");
     try output.append(allocator, 'd');
-    for (sorted_indices) |idx| {
+    for (sorted_indices, 0..) |idx, i| {
         const entry = entries[idx];
+        if (i > 0 and std.mem.eql(u8, &entry.pieces_root, &entries[sorted_indices[i - 1]].pieces_root)) continue;
         // Key is the 32-byte pieces_root
         try output.print(allocator, "32:", .{});
         try output.appendSlice(allocator, &entry.pieces_root);
@@ -1300,6 +1327,111 @@ test "create hybrid multi-file torrent and parse it back" {
     // file_a.txt and subdir/file_b.txt
     try std.testing.expectEqual(@as(u64, 32 * 1024), v2_files[0].length);
     try std.testing.expectEqual(@as(u64, 48 * 1024), v2_files[1].length);
+}
+
+const TestFile = struct { path: []const u8, size: usize, seed: u8 = 1 };
+
+fn createForTest(sources: []const TestFile, options: CreateOptions) ![]u8 {
+    const allocator = std.testing.allocator;
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    for (sources) |source| {
+        if (fs.path.dirname(source.path)) |dir| try tmp.dir.makePath(dir);
+        const data = try testData(source);
+        defer allocator.free(data);
+        try tmp.dir.writeFile(.{ .sub_path = source.path, .data = data });
+    }
+    var buf: [100]u8 = undefined;
+    var with_name = options;
+    with_name.name = "dir";
+    return createDirectory(allocator, try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}), with_name, null);
+}
+
+fn testData(source: TestFile) ![]u8 {
+    const data = try std.testing.allocator.alloc(u8, source.size);
+    var prng = std.Random.DefaultPrng.init(source.seed);
+    prng.random().bytes(data);
+    return data;
+}
+
+test "each file of a padded torrent starts at a piece" {
+    const allocator = std.testing.allocator;
+    const metainfo_mod = @import("metainfo.zig");
+    const piece = 16 * 1024;
+    // In the order of the file tree: "a" sorts before "a-b", but "a-b/x" before "a/y".
+    const sources = [_]TestFile{
+        .{ .path = "a/y", .size = piece - 1, .seed = 2 },
+        .{ .path = "a-b/empty", .size = 0 },
+        .{ .path = "a-b/x", .size = piece + 1, .seed = 3 },
+        .{ .path = "b", .size = piece, .seed = 4 },
+        .{ .path = "c", .size = 0 },
+        .{ .path = "d", .size = 3 * piece + 5, .seed = 5 },
+        // The same content, so the same root.
+        .{ .path = "e", .size = 3 * piece + 5, .seed = 5 },
+        .{ .path = "f", .size = 0 },
+    };
+    for ([_]bool{ true, false }) |hybrid| {
+        errdefer std.debug.print("hybrid: {}\n", .{hybrid});
+        const text = try createForTest(&sources, .{ .announce_url = "http://t", .piece_length = piece, .hybrid = hybrid, .pad_files = !hybrid });
+        defer allocator.free(text);
+        const info = try metainfo_mod.parse(allocator, text);
+        defer metainfo_mod.freeMetainfo(allocator, info);
+
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(allocator);
+        try std.testing.expectEqual(sources.len, info.files.len);
+        for (sources, info.files, 0..) |source, file, i| {
+            try stream.appendNTimes(allocator, 0, @intCast(file.padding_before));
+            try std.testing.expectEqual(0, stream.items.len % piece);
+            try std.testing.expect(file.padding_before < piece);
+            const path = try fs.path.join(allocator, file.path);
+            defer allocator.free(path);
+            try std.testing.expectEqualStrings(source.path, path);
+            const data = try testData(source);
+            defer allocator.free(data);
+            try stream.appendSlice(allocator, data);
+            if (!hybrid) continue;
+            const v2_file = info.file_tree_v2.?[i];
+            try std.testing.expectEqualStrings(file.path[file.path.len - 1], v2_file.path[v2_file.path.len - 1]);
+            try std.testing.expectEqual(source.size, v2_file.length);
+            try std.testing.expectEqual(source.size > piece, v2_file.piece_layer != null);
+        }
+        try stream.appendNTimes(allocator, 0, @intCast(info.padding_at_end));
+        try std.testing.expectEqual(12 * piece, stream.items.len);
+
+        var pieces = std.mem.window(u8, stream.items, piece, piece);
+        var hashes = std.mem.window(u8, info.pieces, 20, 20);
+        while (pieces.next()) |data| {
+            var digest: [20]u8 = undefined;
+            Sha1.hash(data, &digest, .{});
+            try std.testing.expectEqualSlices(u8, &digest, hashes.next().?);
+        }
+        try std.testing.expectEqual(null, hashes.next());
+        try std.testing.expect(std.mem.indexOf(u8, text, "4:pathl1:a1:yeed4:attr1:p6:lengthi1e4:pathl4:.pad1:1eed") != null);
+        if (hybrid) try std.testing.expectEqual(@as(usize, 2), try countPieceLayers(text));
+    }
+}
+
+fn countPieceLayers(text: []const u8) !usize {
+    const bencode = @import("bencode.zig");
+    const root = try bencode.parse(std.testing.allocator, text);
+    defer bencode.freeValue(std.testing.allocator, root);
+    return bencode.dictGet(root.dict, "piece layers").?.dict.len;
+}
+
+test "a torrent has padding only when it was asked for and has several files" {
+    const two = [_]TestFile{ .{ .path = "a", .size = 5 }, .{ .path = "b", .size = 6 } };
+    const Case = struct { sources: []const TestFile, options: CreateOptions, padding: usize };
+    for ([_]Case{
+        .{ .sources = &two, .options = .{ .announce_url = "http://t" }, .padding = 0 },
+        .{ .sources = &two, .options = .{ .announce_url = "http://t", .pad_files = true }, .padding = 2 },
+        .{ .sources = &two, .options = .{ .announce_url = "http://t", .hybrid = true }, .padding = 2 },
+        .{ .sources = two[0..1], .options = .{ .announce_url = "http://t", .hybrid = true }, .padding = 0 },
+    }) |case| {
+        const text = try createForTest(case.sources, case.options);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(case.padding, std.mem.count(u8, text, "4:attr1:p"));
+    }
 }
 
 test "hybrid torrent Merkle root matches manual computation" {

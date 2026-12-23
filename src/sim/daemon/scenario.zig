@@ -1315,8 +1315,9 @@ pub const Run = struct {
         }
         // A move stops and starts the torrent, and it takes time.
         if (w.now < e.moved_at + 120 * sec) return;
-        // A move that the disk stopped leaves it where it was.
-        if (e.disk_error_at + 10 * sec > e.moved_at and std.mem.eql(u8, save_path, e.old_path)) e.path = e.old_path;
+        // A move that the disk stopped leaves it where it was, and a resume may
+        // finish the move later.
+        if (e.disk_error_at + 10 * sec > e.moved_at and std.mem.eql(u8, save_path, e.old_path)) std.mem.swap([]const u8, &e.path, &e.old_path);
         if (self.diskMayStop(e)) return;
         if (stopped_now != e.paused) w.fail("wrong-run-state", "{s}: torrent {d} is {s}, but the user {s} it", .{
             name, t.index, row.get("state").?.string, if (e.paused) "stopped" else "started",
@@ -1456,7 +1457,6 @@ pub const Run = struct {
             for (t.files) |f| {
                 const path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, f.path }) catch @panic("OOM");
                 const got = d.disk.contents(path) orelse {
-                    if (e.moving) continue; // A failed move is reported by the API.
                     std.debug.print("it should have {d} bytes; the files are:\n", .{f.length});
                     for (d.disk.files.keys(), d.disk.files.values()) |name, inode| std.debug.print("  {s} ({d} bytes)\n", .{ name, inode.data.items.len });
                     w.fail("file-missing", "{s}: torrent {d} is complete, but {s} does not exist", .{ d.host.name, t.index, path });
