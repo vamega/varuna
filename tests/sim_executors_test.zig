@@ -1,5 +1,5 @@
-//! Ordinary use of the HTTP and UDP tracker executors, DNS queries and
-//! metadata fetches on a hostile simulated kernel.
+//! Ordinary use of the HTTP and UDP tracker executors, DNS queries, metadata
+//! fetches and the peers of an event loop on a hostile simulated kernel.
 //!
 //! Requests start, get answered, stall, time out and are abandoned in a
 //! random order. Nothing here is written for a particular bug: `SimIO`
@@ -23,6 +23,7 @@ const UdpExecutor = varuna.tracker.udp_executor.UdpTrackerExecutorOf(SimIO);
 const MetadataFetch = varuna.io.metadata_handler.AsyncMetadataFetchOf(SimIO);
 const dns_query = varuna.io.dns_custom.query;
 const Query = dns_query.QueryOf(SimIO);
+const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
 
 const loopback = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
 
@@ -310,7 +311,7 @@ const Request = struct {
     }
 };
 
-const Which = enum { http, udp, dns, metadata };
+const Which = enum { http, udp, dns, metadata, peers };
 
 const World = struct {
     allocator: std.mem.Allocator,
@@ -463,6 +464,7 @@ const World = struct {
             },
             .dns => try self.runQueries(),
             .metadata => try self.runMetadata(),
+            .peers => unreachable, // the event loop has its own SimIO
         }
         // The owner is gone. What it left behind must end by itself.
         for (0..200) |_| try self.pass(50);
@@ -480,6 +482,53 @@ const World = struct {
     }
 };
 
+fn passEventLoop(el: *EventLoop, ns: u64) !void {
+    try el.tick();
+    el.clock.advanceNs(@intCast(ns));
+    try el.io.advance(ns);
+}
+
+/// Peers connect to the servers, to each other and to nobody, until the event
+/// loop ends in the middle of it.
+fn runEventLoop(allocator: std.mem.Allocator, io: SimIO, seed: u64) !void {
+    var rng = std.Random.DefaultPrng.init(seed);
+    const r = rng.random();
+    var el = try EventLoop.initBareWithIO(allocator, io, 0);
+    el.encryption_mode = .disabled;
+    el.clock = varuna.runtime.Clock.simAtSecs(1_000_000);
+    var servers = Servers{ .io = &el.io, .allocator = allocator, .rng = .init(seed +% 1) };
+    defer servers.deinit();
+    try servers.start();
+
+    const no_fds = [_]posix.fd_t{};
+    const torrent = try el.addTorrentContext(.{
+        .shared_fds = no_fds[0..],
+        .info_hash = @splat(1),
+        .peer_id = @splat(2),
+    });
+    var good = loopback;
+    good.setPort(servers.tcp_port);
+    for (0..100) |_| {
+        if (r.uintLessThan(u32, 3) == 0) {
+            const address = if (r.boolean()) good else net.Address.initIp4(.{ 10, 0, 0, r.int(u8) }, 6881);
+            _ = el.addPeerForTorrent(address, torrent) catch {};
+        }
+        if (r.uintLessThan(u32, 10) == 0) {
+            const slot = r.uintLessThan(u16, 8);
+            if (el.peers[slot].state != .free) el.removePeer(slot);
+        }
+        try passEventLoop(&el, r.uintLessThan(u64, 50 * std.time.ns_per_ms));
+    }
+    servers.stop();
+    for (0..200) |_| try passEventLoop(&el, 50 * std.time.ns_per_ms);
+
+    for (0..r.uintLessThan(u32, 5)) |i| {
+        _ = el.addPeerForTorrent(net.Address.initIp4(.{ 10, 0, 1, @intCast(i) }, 6881), torrent) catch {};
+        for (0..r.uintLessThan(u32, 4)) |_| try passEventLoop(&el, std.time.ns_per_ms);
+    }
+    el.deinit();
+}
+
 fn simulate(which: Which) !void {
     const log_level = testing.log_level;
     testing.log_level = .err; // the failures here are expected
@@ -495,6 +544,10 @@ fn simulate(which: Which) !void {
             .hostility = if (seed % 2 == 0) .standard else .severe,
             .recv_queue_capacity_bytes = 4096,
         });
+        if (which == .peers) {
+            try runEventLoop(allocator, io, seed);
+            continue;
+        }
         var world = World{
             .allocator = allocator,
             .io = &io,
@@ -522,4 +575,8 @@ test "DNS queries on a hostile kernel" {
 
 test "metadata fetches on a hostile kernel" {
     try simulate(.metadata);
+}
+
+test "peers of an event loop on a hostile kernel" {
+    try simulate(.peers);
 }

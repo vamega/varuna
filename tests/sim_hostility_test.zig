@@ -63,6 +63,18 @@ const violations = struct {
         s.buf[3] = 1;
         try s.io.tick(0);
     }
+    // What peer setup did when the event loop freed its peers too early.
+    fn @"was freed while setsockopt"(s: *Scene) !void {
+        const option = try s.loans.allocator().create(c_int);
+        option.* = 1;
+        try s.io.setsockopt(.{
+            .fd = s.fds[0],
+            .level = posix.SOL.SOCKET,
+            .optname = posix.SO.REUSEADDR,
+            .optval = std.mem.asBytes(option),
+        }, &s.other, &s.log, Log.callback);
+        s.loans.allocator().destroy(option);
+    }
     fn @"outgoing buffer"(s: *Scene) !void {
         var bytes: [100]u8 = @splat(1);
         const full: [70_000]u8 = @splat(0);
