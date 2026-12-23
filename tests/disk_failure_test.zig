@@ -328,6 +328,25 @@ test "a recheck that cannot read the disk stops the torrent and forgets no piece
     try testing.expectEqual(.seeding, t.stats().state);
 }
 
+test "pausing records only pieces that were synced, and loses none" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("pause.bin");
+    // Two pieces do not complete the torrent, so nothing has synced them yet.
+    _ = try w.connectPeerWith(t, &.{0xc0});
+    try w.pump(20);
+    try testing.expectEqual(2, t.stats().pieces_have);
+
+    t.session.pause();
+    try testing.expectEqual(0, try w.piecesInResumeDb(t));
+
+    t.session.unpause();
+    try w.waitAttached(t);
+    try testing.expectEqual(2, t.stats().pieces_have);
+    try testing.expectEqual(2, try w.piecesInResumeDb(t));
+}
+
 test "a write that outlives its torrent does not count for the next one" {
     var w: World = undefined;
     try w.init();

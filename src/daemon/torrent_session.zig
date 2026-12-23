@@ -250,16 +250,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// One-shot request set only by explicit force-recheck fallback paths.
         /// Normal add/start/restart must not infer recheck from files on disk.
         startup_recheck_requested: bool = false,
-        /// Pieces whose fsync had not succeeded when a disk error stopped the
-        /// torrent. They are not in the resume DB; the next start reads them
-        /// back from disk before trusting them.
+        /// Pieces whose fsync had not succeeded when the torrent was detached
+        /// from the event loop (pause or disk error). They are not in the
+        /// resume DB; the next start syncs them and reads them back before
+        /// trusting them.
         unverified_pieces: ?Bitfield = null,
         /// The next recheck must see the disk, not the page cache.
         bypass_page_cache: bool = false,
 
         // Resume state persistence (runs on background thread)
         resume_writer: ?ResumeWriter = null,
-        resume_last_count: u32 = 0,
 
         // Lifetime transfer stats baseline loaded from DB on startup.
         // Current session totals (from event loop peers) are added on top.
@@ -477,8 +477,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     t.join();
                     self.thread = null;
                 }
-                // Flush resume state after thread has exited
-                self.persistNewCompletions();
                 self.flushResume();
             }
         }
@@ -512,17 +510,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const tc = sel.getTorrentContext(tid) orelse return false;
             const failure = tc.disk.failure orelse return false;
 
-            self.persistNewCompletions();
             {
                 self.mutex.lock();
                 defer self.mutex.unlock();
                 // A force-recheck is cut short; run it on resume.
                 if (self.state == .checking) self.startup_recheck_requested = true;
-                self.noteUnverified(tc.pending_resume_durability.items);
                 self.enterDiskError(failure);
             }
-            // What is queued for the resume DB is flushed on resume or shutdown:
-            // SQLite must not run on this thread.
+            // What detaching queues for the resume DB is flushed on resume or
+            // shutdown: SQLite must not run on this thread.
             self.detachFromSharedEventLoop();
             return true;
         }
@@ -533,10 +529,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.unverified_pieces == null) {
                 self.unverified_pieces = Bitfield.init(self.allocator, self.piece_count) catch {
                     self.startup_recheck_requested = true;
+                    self.bypass_page_cache = true;
                     return;
                 };
             }
             for (pieces) |piece_index| self.unverified_pieces.?.set(piece_index) catch {};
+            self.bypass_page_cache = true;
         }
 
         /// Show `failure` as the reason this torrent stopped. Caller must
@@ -729,7 +727,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 bytes_complete,
             ) catch return false;
             self.piece_tracker = pt;
-            self.resume_last_count = initial_bf.count;
 
             if (self.resume_pieces) |*rp| {
                 rp.deinit(self.allocator);
@@ -892,7 +889,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
                 rw.db.replaceCompletePieces(session.metainfo.info_hash, completed_pieces.items) catch {};
             }
-            self.resume_last_count = recheck.complete_pieces.count;
 
             // Create PieceTracker from recheck results
             // Snapshot recheck results before destroying it
@@ -1059,7 +1055,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
                 rw.db.replaceCompletePieces(session.metainfo.info_hash, completed_pieces.items) catch {};
             }
-            self.resume_last_count = recheck.complete_pieces.count;
 
             const recheck_bytes_complete = recheck.bytes_complete;
             const recheck_pieces_count = recheck.complete_pieces.count;
@@ -1639,9 +1634,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn stopInternal(self: *Self) void {
-            // Flush resume state before tearing down (runs on caller's thread,
-            // which is always a background thread -- never the event loop thread)
-            self.persistNewCompletions();
             self.flushResume();
             if (self.resume_writer) |*rw| {
                 rw.deinit();
@@ -2746,45 +2738,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         // ── Resume persistence helpers ────────────────────────
 
-        /// Queue newly completed pieces in the resume writer. For live
-        /// event-loop torrents, only pieces that crossed the per-torrent
-        /// durability barrier are eligible; the fallback scan is for
-        /// non-attached sessions that do not have async write state.
+        /// Queue the pieces that an fsync has covered since the last call in
+        /// the resume writer. A torrent that is not attached to the event
+        /// loop writes nothing, and detaching queues what is left.
         pub fn persistNewCompletions(self: *Self) void {
             const rw = &(self.resume_writer orelse return);
-            const pt = &(self.piece_tracker orelse return);
+            const sel = self.shared_event_loop orelse return;
+            const tid = self.torrent_id_in_shared orelse return;
 
-            if (self.shared_event_loop) |sel| {
-                if (self.torrent_id_in_shared) |tid| {
-                    var durable_pieces = std.ArrayList(u32).empty;
-                    defer durable_pieces.deinit(self.allocator);
-
-                    sel.drainDurableResumePieces(tid, self.allocator, &durable_pieces) catch return;
-                    if (durable_pieces.items.len == 0) return;
-
-                    for (durable_pieces.items) |piece_index| {
-                        rw.recordPiece(piece_index) catch {};
-                    }
-                    const added = std.math.cast(u32, durable_pieces.items.len) orelse std.math.maxInt(u32);
-                    self.resume_last_count +|= added;
-                    return;
-                }
-            }
-
-            // A torrent that stopped with an error has saved what is durable.
-            if (self.state == .@"error") return;
-
-            const current_count = pt.completedCount();
-            if (current_count == self.resume_last_count) return;
-
-            // Scan for newly completed pieces
-            var i: u32 = 0;
-            while (i < self.piece_count) : (i += 1) {
-                if (pt.isPieceComplete(i)) {
-                    rw.recordPiece(i) catch {};
-                }
-            }
-            self.resume_last_count = current_count;
+            var durable_pieces = std.ArrayList(u32).empty;
+            defer durable_pieces.deinit(self.allocator);
+            sel.drainDurableResumePieces(tid, self.allocator, &durable_pieces) catch return;
+            for (durable_pieces.items) |piece_index| rw.recordPiece(piece_index) catch {};
         }
 
         /// Flush pending resume writes to SQLite, including lifetime
@@ -2825,6 +2790,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // They read from fds and a session that the caller may free.
             _ = sel.cancelRechecksOf(self);
             if (self.torrent_id_in_shared) |tid| {
+                self.persistNewCompletions();
+                if (sel.getTorrentContext(tid)) |tc| self.noteUnverified(tc.pending_resume_durability.items);
                 const totals = sel.getSpeedStats(tid);
                 self.baseline_uploaded += totals.ul_total;
                 self.baseline_downloaded += totals.dl_total;
