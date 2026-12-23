@@ -265,7 +265,7 @@ stops the daemon at every write.
 | Sequential download stops for ever when a peer lacks earlier pieces | fixed | 177 on 40f17a2 |
 | The DHT engine is used after it was freed at exit | fixed | 16, 83 without the fix |
 | A hash request for a hybrid torrent crashes the daemon | fixed by 43dc8ee | 331 before the merge of 43dc8ee |
-| A move renames a file, then the sync of the folder fails: the torrent goes on at the old path without the file | open, `renamed_file_lost` | 94 with `--all` |
+| A move renames a file, then the sync of the folder fails: the torrent goes on at the old path without the file | fixed by `daemon/move-errors` | 94 on 1e87774 with `--all` |
 | The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
 | Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
 | Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |

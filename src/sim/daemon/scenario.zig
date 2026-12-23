@@ -1078,7 +1078,7 @@ pub const Run = struct {
             const bans = if (d.program) |p| (if (d.stopping) null else p.sessions.ban_list) else null;
             const banned = if (bans) |list| list.isBanned(.initIp4(seed.host.ip, 0)) else false;
             const since = if (banned) self.banned_since[d.index][i] else 0;
-            if ((what == .handshake or what == .request) and since != 0 and since + 30 * sec < self.world.now and opened > since + 30 * sec)
+            if ((what == .handshake or what == .request) and since != 0 and since + 30 * sec < self.world.now)
                 self.world.fail("banned-peer-used", "{s} sends a {s} to {s}, which it banned {d} s ago", .{ d.host.name, @tagName(what), seed.host.name, (self.world.now - since) / sec });
         }
         if (what == .wrong_block) return;
@@ -1495,6 +1495,8 @@ pub const Run = struct {
             const p = d.program.?;
             const name = d.host.name;
             if (p.sessions.sessions.count() != 0) w.fail("not-given-back", "{s}: a session remains", .{name});
+            if (p.event_loop.peer_count != 0) for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free)
+                std.debug.print("{s}: peer {f} in slot {d}: {t}, {t}, {t}, last active {d} s ago\n", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport, p.event_loop.clock.now() - peer.last_activity });
             if (p.event_loop.peer_count != 0) w.fail("not-given-back", "{s}: {d} peers remain", .{ name, p.event_loop.peer_count });
             if (p.event_loop.active_torrent_ids.items.len != 0) w.fail("not-given-back", "{s}: the event loop has a torrent", .{name});
             if (p.sessions.tracker_executor) |x| for (x.slots) |*slot| {

@@ -363,9 +363,7 @@ pub const Disk = struct {
         const full = try self.resolve(op.dir_fd, op.path);
         defer gpa.free(full);
         const exists = self.files.contains(full) or self.dirs.contains(full);
-        const is_dir = self.dirs.contains(full);
-        const spared = is_dir and !World.world.known.renamed_file_lost;
-        if (exists and !spared) try self.check(full, if (op.flags.ACCMODE == .RDONLY) .read else .change);
+        if (exists) try self.check(full, if (op.flags.ACCMODE == .RDONLY) .read else .change);
         if (self.dirs.contains(full)) {
             if (op.flags.ACCMODE != .RDONLY) return error.IsDir;
             const dir = gpa.create(OpenDir) catch @panic("OOM");
