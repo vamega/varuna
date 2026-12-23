@@ -841,7 +841,7 @@
         .name = "bencode-parser-takes-other-numbers",
         .file = "src/torrent/bencode.zig",
         .old = "for (digits) |c| if (!std.ascii.isDigit(c)) return error.InvalidInteger;",
-        .new = "",
+        .new = "_ = digits;",
     },
     .{
         .name = "bencode-scanner-less-deep",
