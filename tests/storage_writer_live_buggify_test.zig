@@ -358,8 +358,8 @@ fn runRoundTrip2SpanSeed(seed: u64) !SeedOutcome {
     // Register expected post-write content per file. SimIO writes
     // don't actually mutate disk content; reads come back from
     // setFileBytes registrations.
-    try sim.setFileBytes(store.files[0].?.handle, "spa");
-    try sim.setFileBytes(store.files[1].?.handle, "m");
+    try sim.setFileBytes(store.files[0].handle, "spa");
+    try sim.setFileBytes(store.files[1].handle, "m");
 
     var piece_buffer: [4]u8 = undefined;
     store.readPiece(&sim, plan.spans, piece_buffer[0..]) catch |err| {
@@ -431,9 +431,9 @@ fn runRoundTrip3SpanSeed(seed: u64) !SeedOutcome {
         };
     };
 
-    try sim.setFileBytes(store.files[0].?.handle, "ABC");
-    try sim.setFileBytes(store.files[1].?.handle, "def");
-    try sim.setFileBytes(store.files[2].?.handle, "-XY");
+    try sim.setFileBytes(store.files[0].handle, "ABC");
+    try sim.setFileBytes(store.files[1].handle, "def");
+    try sim.setFileBytes(store.files[2].handle, "-XY");
 
     var piece_buffer: [9]u8 = undefined;
     store.readPiece(&sim, plan.spans, piece_buffer[0..]) catch |err| {

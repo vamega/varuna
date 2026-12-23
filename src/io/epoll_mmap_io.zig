@@ -922,6 +922,7 @@ pub const EpollMmapIO = struct {
 
     pub fn write(self: *EpollMmapIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
+        if (op.may_lack_space) return self.submitBlockingOp(.{ .write = op }, c);
         if (self.file_mappings.get(op.fd)) |entry| {
             const offset_us: usize = @intCast(op.offset);
             const required = offset_us + op.buf.len;
@@ -1040,6 +1041,10 @@ pub const EpollMmapIO = struct {
 
     pub fn fallocate(self: *EpollMmapIO, op: ifc.FallocateOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .fallocate = op }, ud, cb);
+        // The mapping stays valid, and an msync may be using it.
+        if (self.mappedRegion(op.fd)) |mapping| if (op.offset + op.len <= mapping.len) {
+            return self.submitBlockingOp(.{ .fallocate = op }, c);
+        };
         const mapping = self.takeMappedRegion(op.fd);
         self.submitBlockingOp(.{ .mmap_fallocate = .{
             .fd = op.fd,
@@ -1791,4 +1796,36 @@ test "EpollMmapIO read past EOF returns zero bytes" {
         .read => |r| try testing.expectEqual(@as(usize, 0), try r),
         else => try testing.expect(false),
     }
+}
+
+test "EpollMmapIO writes to a file without space by a call and not through the mapping" {
+    var io = try skipIfUnavailable();
+    defer io.deinit();
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile("sparse", .{ .read = true });
+    defer file.close();
+    try file.setEndPos(8192);
+
+    var buf: [4]u8 = undefined;
+    var c = Completion{};
+    var ctx = TestCtx{};
+    try io.read(.{ .fd = file.handle, .buf = &buf, .offset = 0 }, &c, &ctx, testCallback);
+    while (ctx.calls < 1) try io.tick(1);
+    try testing.expect(io.file_mappings.contains(file.handle));
+
+    // Space for a file of the same length, as when it is wanted now.
+    try io.fallocate(.{ .fd = file.handle, .offset = 0, .len = 8192 }, &c, &ctx, testCallback);
+    try testing.expect(io.file_mappings.contains(file.handle));
+    while (ctx.calls < 2) try io.tick(1);
+    try ctx.last_result.?.fallocate;
+
+    // Behind the end of the file, a write to the mapping raises the same SIGBUS
+    // as on a full disk.
+    try file.setEndPos(0);
+    try io.write(.{ .fd = file.handle, .buf = "spam", .offset = 4096, .may_lack_space = true }, &c, &ctx, testCallback);
+    while (ctx.calls < 3) try io.tick(1);
+    try testing.expectEqual(4, try ctx.last_result.?.write);
+    try testing.expectEqual(4, try posix.pread(file.handle, &buf, 4096));
+    try testing.expectEqualStrings("spam", &buf);
 }

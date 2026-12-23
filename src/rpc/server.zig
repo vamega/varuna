@@ -489,17 +489,19 @@ pub fn ApiServerOf(comptime IO: type) type {
         fn stepStream(self: *Self, slot: u8) void {
             const client = &self.clients[slot];
             const stream = client.stream.?;
-            if (stream.out.written().len == 0) stream.next() catch |err| {
-                // Without its end, the client sees that the reply is not complete.
-                const planned = client.stream_response orelse return self.closeClient(slot);
-                var failure = stream.failureOf(err);
-                if (failure.extra_headers == null) failure.extra_headers = planned.extra_headers;
-                self.sendResponse(slot, failure);
-                return;
-            };
-            if (stream.out.written().len == 0 and !stream.done) {
-                self.submitPause(slot, 0) catch self.closeClient(slot);
-                return;
+            while (stream.out.written().len == 0) {
+                stream.next() catch |err| {
+                    // Without its end, the client sees that the reply is not complete.
+                    const planned = client.stream_response orelse return self.closeClient(slot);
+                    var failure = stream.failureOf(err);
+                    if (failure.extra_headers == null) failure.extra_headers = planned.extra_headers;
+                    self.sendResponse(slot, failure);
+                    return;
+                };
+                if (stream.out.written().len > 0 or stream.done) break;
+                // The walk may be changing something, and must then get to its end,
+                // so without a pause it goes on at once.
+                return self.submitPause(slot, 0) catch continue;
             }
             self.sendPart(slot) catch self.closeClient(slot);
         }

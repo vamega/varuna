@@ -1556,6 +1556,52 @@ test "the next start does not repeat a move that was given up" {
     }
 }
 
+test "a file that is skipped takes its space when it is wanted, and moves without its holes" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "part");
+    const hash = &content.hex;
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "old", .{});
+    const sm = &daemon.sm;
+    try sm.setFilePriority(hash, &.{1}, 0);
+    try sm.pauseTorrent(hash);
+    try daemon.settle();
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    const session = try daemon.get(content);
+    try testing.expectEqual(.sparse, session.file_space[1].state);
+
+    // Of the skipped file, only the pieces that are there have to move.
+    const id = try daemon.sm.startMoveJob(hash, world.path("new"));
+    const files = daemon.sm.move_jobs.get(id).?.files;
+    try testing.expectEqual(null, files[0].ranges);
+    try testing.expectEqual(1, files[1].ranges.?.len);
+    try testing.expectEqual(file_size, files[1].ranges.?[0].end);
+    try daemon.settle();
+    try testing.expectEqual(.succeeded, (try daemon.sm.getMoveJobProgress(id)).state);
+    try daemon.sm.commitMoveJob(id);
+    try daemon.sm.forgetMoveJob(id);
+    try daemon.settle();
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
+
+    if (session.state == .paused) try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    try testing.expectEqual(.sparse, session.file_space[1].state);
+    try daemon.sm.setFilePriority(hash, &.{1}, 1);
+    for (0..1000) |_| {
+        if (session.file_space[1].state == .allocated) break;
+        try daemon.pass();
+    }
+    try testing.expectEqual(.allocated, session.file_space[1].state);
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
+}
+
 // ── Deletions ─────────────────────────────────────────────
 
 test "files are deleted although the full disk cannot take the removal" {
