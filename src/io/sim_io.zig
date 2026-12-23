@@ -2596,7 +2596,9 @@ pub const SimIO = struct {
         if (r.float(f32) < self.config.faults.renameat_error_probability) {
             return error.InputOutput;
         }
-        if (self.rng.random().float(f32) < self.config.faults.renameat_exdev_probability) {
+        // A directory is on one file system.
+        const same_dir = op.old_dir_fd == op.new_dir_fd and std.mem.eql(u8, parentPath(op.old_path), parentPath(op.new_path));
+        if (self.rng.random().float(f32) < self.config.faults.renameat_exdev_probability and !same_dir) {
             return error.RenameAcrossMountPoints;
         }
         if (op.flags != 0) return error.OperationNotSupported;

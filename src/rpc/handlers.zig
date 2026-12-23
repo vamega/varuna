@@ -1116,6 +1116,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return switch (err) {
                     error.TorrentNotFound => .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
                     error.TorrentBusy => .{ .status = 409, .body = "{\"error\":\"torrent already has a pending move\"}" },
+                    error.MoveUnfinished => .{ .status = 409, .body = "{\"error\":\"the last move left files in two folders. Resume the torrent to finish it, or move the torrent to one of the two\"}" },
                     error.SrcPathNotAbsolute, error.DstPathNotAbsolute => .{
                         .status = 400,
                         .body = "{\"error\":\"paths must be absolute\"}",
