@@ -617,7 +617,7 @@ pub const Run = struct {
             if (e.progress < 0 or e.progress > 1) w.fail("api-bad-value", "progress is {d}", .{e.progress});
             if (std.mem.eql(u8, state, "error")) w.fail("torrent-error", "{s} reports an error for torrent {d}, but nothing is wrong with it", .{ client.daemon.host.name, t.index });
             if (w.now < e.changed + 20 * sec) continue;
-            const done = e.progress == 1 and std.mem.eql(u8, state, "uploading");
+            const done = e.progress == 1 and (std.mem.eql(u8, state, "uploading") or std.mem.eql(u8, state, "stalledUP"));
             if (done and !e.complete) w.count(.completions);
             e.complete = done;
             if (e.progress > 0) client.call(.{

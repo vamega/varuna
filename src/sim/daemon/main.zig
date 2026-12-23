@@ -38,6 +38,8 @@ const usage =
     \\                        src/sim/daemon/known.zig
     \\  --all                 include everything that is known to fail
     \\  --twice               run each seed twice and compare the runs
+    \\  --hashes              with --seeds: print the trace hash of each seed, to
+    \\                        compare two machines or two builds
     \\  --verbose             print everything as it happens
     \\
 ;
@@ -57,6 +59,7 @@ const Args = struct {
     only: ?[]const u32 = null,
     known: Known = .{},
     twice: bool = false,
+    hashes: bool = false,
     verbose: bool = false,
 };
 
@@ -79,7 +82,7 @@ fn parse(init: std.process.Init.Minimal) Args {
                 return std.fmt.parseInt(u64, text, 0) catch bad("{s}: not a number: {s}", .{ name, text });
             }
         };
-        if (std.mem.eql(u8, arg, "--seed")) out.seed = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--shrink")) out.shrink = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--minutes")) out.minutes = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--jobs")) out.jobs = @max(1, value.int(&it, arg)) else if (std.mem.eql(u8, arg, "--require")) out.require = true else if (std.mem.eql(u8, arg, "--keep-going")) out.keep_going = true else if (std.mem.eql(u8, arg, "--twice")) out.twice = true else if (std.mem.eql(u8, arg, "--verbose")) out.verbose = true else if (std.mem.eql(u8, arg, "--seeds")) {
+        if (std.mem.eql(u8, arg, "--seed")) out.seed = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--shrink")) out.shrink = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--minutes")) out.minutes = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--jobs")) out.jobs = @max(1, value.int(&it, arg)) else if (std.mem.eql(u8, arg, "--require")) out.require = true else if (std.mem.eql(u8, arg, "--keep-going")) out.keep_going = true else if (std.mem.eql(u8, arg, "--twice")) out.twice = true else if (std.mem.eql(u8, arg, "--hashes")) out.hashes = true else if (std.mem.eql(u8, arg, "--verbose")) out.verbose = true else if (std.mem.eql(u8, arg, "--seeds")) {
             const text = value.get(&it, arg);
             const dots = std.mem.indexOf(u8, text, "..") orelse bad("--seeds wants FROM..TO", .{});
             out.from = std.fmt.parseInt(u64, text[0..dots], 10) catch bad("--seeds {s}", .{text});
@@ -200,6 +203,16 @@ const Outcome = struct {
         return name;
     }
 
+    /// The hash of everything that happened, also for a run that failed.
+    fn hash(self: Outcome) []const u8 {
+        for ([_][]const u8{ "RUN ", "HISTORY " }) |word| {
+            const at = std.mem.lastIndexOf(u8, self.output, word) orelse continue;
+            const rest = self.output[at + word.len ..];
+            return rest[0..std.mem.indexOfAny(u8, rest, " \n") orelse rest.len];
+        }
+        return "none";
+    }
+
     fn tail(self: Outcome) []const u8 {
         // A crash prints a long trace; the start of it matters.
         return self.output[0..@min(self.output.len, 40_000)];
@@ -247,6 +260,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
         const child = children.swapRemove(at);
         const outcome: Outcome = .of(child, status);
         removeTree(child.dir);
+        if (args.hashes) std.debug.print("HASH {d} {s} {s}\n", .{ child.seed, outcome.hash(), if (outcome.signature.len > 0) outcome.signature else "passed" });
         if (args.known.isKnown(outcome.signature)) {
             stopped += 1;
             continue;

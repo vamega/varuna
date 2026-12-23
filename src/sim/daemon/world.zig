@@ -407,6 +407,7 @@ pub const World = struct {
             if (line.len > 0) std.debug.print("{s}\n", .{line});
         };
         if (self.onFail) |f| f();
+        std.debug.print("HISTORY {x:0>16}\n", .{self.history.final()});
         std.debug.print("FAIL: {s}\n  " ++ fmt ++ "\n  at {d} s of virtual time\n", .{signature} ++ args ++ .{(self.now - epoch_ns) / sec});
         std.process.exit(70);
     }
