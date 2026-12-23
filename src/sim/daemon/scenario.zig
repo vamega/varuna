@@ -565,7 +565,9 @@ pub const Run = struct {
                     self.said(i, "{s} gives {s} the upload limit '{s}'", .{ d.host.name, t.name, value });
                     if (limitIn(value)) |limit| e.up_limit = limit;
                     e.changed = w.now;
-                    client.call(.{ .method = "POST", .path = "/api/v2/torrents/setUploadLimit", .done = limitAnswered, .body = form("hashes", &t.hex, "limit", value) });
+                    const ctx = gpa.create([]const u8) catch @panic("OOM");
+                    ctx.* = value;
+                    client.call(.{ .method = "POST", .path = "/api/v2/torrents/setUploadLimit", .ctx = @ptrCast(ctx), .done = limitAnswered, .body = form("hashes", &t.hex, "limit", value) });
                     return;
                 }
                 if (r.boolean()) {
@@ -726,7 +728,7 @@ pub const Run = struct {
     }
 
     fn limitAnswered(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
-        const value = call.body[std.mem.lastIndexOfScalar(u8, call.body, '=').? + 1 ..];
+        const value = @as(*const []const u8, @ptrCast(@alignCast(call.ctx.?))).*;
         const right = limitIn(value) != null;
         if (right != (status < 300)) client.world.fail("wrong-answer", "the upload limit '{s}' is answered with {d} {s}", .{ value, status, body });
         client.world.count(if (right) .odd_limits_taken else .odd_limits_refused);
@@ -1073,7 +1075,7 @@ pub const Run = struct {
             if (what == .wrong_block and what.wrong_block) wrong.* += 1;
             if (wrong.* > 40) self.world.fail("liar-not-banned", "{s} took {d} wrong blocks from {s}", .{ d.host.name, wrong.*, seed.host.name });
             // The user may have lifted the ban since the last look.
-            const bans = if (d.program) |p| p.sessions.ban_list else null;
+            const bans = if (d.program) |p| (if (d.stopping) null else p.sessions.ban_list) else null;
             const banned = if (bans) |list| list.isBanned(.initIp4(seed.host.ip, 0)) else false;
             const since = if (banned) self.banned_since[d.index][i] else 0;
             if ((what == .handshake or what == .request) and since != 0 and since + 30 * sec < self.world.now and opened > since + 30 * sec)
@@ -1144,7 +1146,8 @@ pub const Run = struct {
                     const member = self.trackers[k].memberAt(hash, d.host.ip) orelse continue;
                     // A process that was killed, or a torrent that was deleted
                     // while a tracker was down, may have left it there.
-                    if (member.seen <= @max(e.restarted_at, e.added_at)) continue;
+                    // So may one that the queue stopped during the faults.
+                    if (member.seen <= @max(e.restarted_at, e.added_at, self.calm_since)) continue;
                     w.fail("still-in-swarm", "{s} {s} torrent {d}, but {s} still has it in the swarm", .{
                         d.host.name, if (e.present) "paused" else "deleted", t.index, self.trackers[k].host.name,
                     });
@@ -1336,6 +1339,8 @@ pub const Run = struct {
     fn pieces(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
         const e: *Entry = @ptrCast(@alignCast(call.ctx.?));
         if (status != 200 or !e.present) return;
+        // The daemon has to check its pieces before it goes on.
+        if (e.stopped_by_disk) return;
         const parsed = std.json.parseFromSlice([]const u8, gpa, "\"\"", .{}) catch unreachable;
         parsed.deinit();
         const list = std.json.parseFromSlice([]const std.json.Value, gpa, body, .{}) catch

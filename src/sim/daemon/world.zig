@@ -1327,6 +1327,8 @@ pub const WorldIO = struct {
 
     pub fn deinit(self: *WorldIO) void {
         for (world.ops.values()) |rec| if (rec.handle == self.handle) {
+            // Its owner would free itself when it ends.
+            if (self.handle.host.memory) |m| m.forgetOwner(@intFromPtr(rec.completion));
             world.log("{s}: a {s} is still in flight", .{ self.handle.host.name, @tagName(rec.op) });
         };
         var i: usize = 0;
