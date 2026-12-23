@@ -1227,6 +1227,8 @@ pub fn processHashResults(self: anytype) void {
                         });
                         if (self.ban_list) |bl| {
                             _ = bl.banIp(peer.address, "smart ban: too many hash failures", .manual) catch {};
+                            // Other torrents may use the same peer.
+                            self.ban_list_dirty.store(true, .release);
                         }
                         self.removePeer(result.slot);
                     }
