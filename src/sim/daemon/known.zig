@@ -4,9 +4,4 @@
 //! they get further and find other things. When you fix a bug, delete its
 //! switch here and what uses it. `--with NAME` turns one on, `--all` all.
 
-const std = @import("std");
-
-pub const Known = struct {
-    /// A piece is fetched again while it is hashed or written.
-    repeated_requests: bool = false,
-};
+pub const Known = struct {};

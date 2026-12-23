@@ -874,7 +874,7 @@ pub const Run = struct {
                 w.count(.clean_downloads);
                 // The last blocks may come from several peers at once.
                 const allowed = t.data.len + t.data.len / 10 + 4 * @as(usize, t.piece_length);
-                if (e.received > allowed and self.options.known.repeated_requests)
+                if (e.received > allowed)
                     w.fail("downloaded-too-much", "{s} received {d} bytes from seeds for the {d} bytes of torrent {d}, though nothing went wrong", .{ d.host.name, e.received, t.data.len, t.index });
             }
             for (t.files) |f| {

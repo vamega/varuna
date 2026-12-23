@@ -11,8 +11,8 @@
     .{
         .name = "webseed-skip-hash",
         .file = "src/io/web_seed_handler.zig",
-        .old = "if (!std.mem.eql(u8, &actual, expected_hash)) {",
-        .new = "if (!std.mem.eql(u8, &actual, expected_hash) and expected_hash.len == 0) {",
+        .old = "if (!Hasher.isValid(buf, hash, options)) {",
+        .new = "if (!Hasher.isValid(buf, hash, options) and buf.len == 0) {",
     },
     .{
         .name = "v2-merkle-always-valid",
@@ -23,7 +23,7 @@
     .{
         .name = "failed-piece-not-released",
         .file = "src/io/peer_policy.zig",
-        .old = "if (tc.piece_tracker) |pt| pt.releasePiece(result.piece_index);\n            self.allocator.free(result.piece_buf);\n\n            // Smart Ban Phase 0",
+        .old = "releaseArrived(self, torrent_id, result.piece_index);\n            self.allocator.free(result.piece_buf);\n\n            // Smart Ban Phase 0",
         .new = "self.allocator.free(result.piece_buf);\n\n            // Smart Ban Phase 0",
     },
     .{
@@ -59,8 +59,8 @@
     .{
         .name = "join-ignores-bitfield",
         .file = "src/io/peer_policy.zig",
-        .old = "if (!peer_bf.has(dp.piece_index)) continue;",
-        .new = "_ = peer_bf.has(dp.piece_index);",
+        .old = "if (dp.torrent_id != peer.torrent_id or !peer_bf.has(dp.piece_index)) continue;",
+        .new = "if (dp.torrent_id != peer.torrent_id or peer_bf.bits.len == 0) continue;",
     },
     .{
         .name = "smartban-attr-live-slot",
@@ -756,8 +756,8 @@
     .{
         .name = "web-seed-refused-piece-kept",
         .file = "src/io/web_seed_handler.zig",
-        .old = "        defer if (!queued) if (tc.piece_tracker) |pt| pt.releasePiece(piece_index);\n",
-        .new = "        defer std.debug.assert(queued or !queued);\n",
+        .old = "            peer_policy.releaseArrived(el, slot.torrent_id, piece_index);\n",
+        .new = "",
     },
     .{
         .name = "unsent-request-keeps-block",
@@ -902,6 +902,42 @@
         .file = "src/io/event_loop.zig",
         .old = "            return true;\n        }\n\n        /// The torrent owns `manager`",
         .new = "            return false;\n        }\n\n        /// The torrent owns `manager`",
+    },
+    .{
+        .name = "prefetched-block-counted-twice",
+        .file = "src/io/protocol.zig",
+        .old = "if (piece_dp == null and peer.downloading_piece == null) peer.inflight_requests -|= 1;",
+        .new = "if (peer.downloading_piece == null) peer.inflight_requests -|= 1;",
+    },
+    .{
+        .name = "second-copy-of-piece-is-used",
+        .file = "src/torrent/piece_tracker.zig",
+        .old = "if (self.complete.has(piece_index) or self.arrived.has(piece_index)) return false;",
+        .new = "if (self.complete.has(piece_index)) return false;",
+    },
+    .{
+        .name = "lost-piece-counts-as-arrived",
+        .file = "src/io/peer_policy.zig",
+        .old = "    if (tc.piece_tracker) |pt| pt.forgetArrived(piece_index);\n",
+        .new = "    if (tc.piece_tracker == null) return;\n",
+    },
+    .{
+        .name = "peers-send-what-a-web-seed-sent",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "        el.dropDownloadingPiece(slot.torrent_id, piece_index);\n",
+        .new = "",
+    },
+    .{
+        .name = "web-seed-repeats-the-work-of-peers",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "if (age < peer_policy.endgame_patience) continue;",
+        .new = "if (age < 0) continue;",
+    },
+    .{
+        .name = "peers-repeat-the-work-of-a-web-seed",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (self.clock.now() - seed.started_at < endgame_patience) continue;",
+        .new = "",
     },
     .{
         .name = "bencode-parser-takes-other-numbers",

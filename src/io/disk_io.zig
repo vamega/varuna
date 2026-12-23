@@ -174,17 +174,17 @@ pub fn startPieceWrite(
     const tc = el.getTorrentContext(torrent_id) orelse return el.allocator.free(buf);
     const sess = tc.session orelse return el.allocator.free(buf);
 
-    // Endgame duplicate: the first write marks the piece complete.
+    // A recheck may forget that a piece has arrived. The first write counts.
     const key = EL.PendingWriteKey{ .piece_index = piece_index, .torrent_id = torrent_id };
     if (el.getPendingWrite(key) != null) return el.allocator.free(buf);
 
-    if (tc.disk.failure != null) return abandonPiece(el, tc, piece_index, buf);
+    if (tc.disk.failure != null) return abandonPiece(el, torrent_id, piece_index, buf);
 
     var span_scratch: [8]LayoutSpan = undefined;
     const plan = storage.verify.planPieceSpansWithScratch(el.allocator, sess, piece_index, &span_scratch) catch
-        return abandonPiece(el, tc, piece_index, buf);
+        return abandonPiece(el, torrent_id, piece_index, buf);
     defer plan.deinit(el.allocator);
-    if (plan.spans.len == 0) return abandonPiece(el, tc, piece_index, buf);
+    if (plan.spans.len == 0) return abandonPiece(el, torrent_id, piece_index, buf);
 
     // Every file is open, also a skipped one, because it may share a piece
     // with a wanted one. A piece that cannot be stored in full must not count
@@ -197,7 +197,7 @@ pub fn startPieceWrite(
             .file_index = span.file_index,
             .piece_index = piece_index,
         });
-        return abandonPiece(el, tc, piece_index, buf);
+        return abandonPiece(el, torrent_id, piece_index, buf);
     }
 
     // The extra span held here keeps the entry alive until every span has
@@ -209,7 +209,7 @@ pub fn startPieceWrite(
         .slot = slot,
         .buf = buf,
         .spans_remaining = 1,
-    }) catch return abandonPiece(el, tc, piece_index, buf);
+    }) catch return abandonPiece(el, torrent_id, piece_index, buf);
 
     var ok = true;
     for (plan.spans) |span| {
@@ -235,8 +235,8 @@ pub fn startPieceWrite(
     finishWriteSpan(el, write_id, ok);
 }
 
-fn abandonPiece(el: anytype, tc: *types.TorrentContext, piece_index: u32, buf: []u8) void {
-    if (tc.piece_tracker) |pt| pt.releasePiece(piece_index);
+fn abandonPiece(el: anytype, torrent_id: TorrentId, piece_index: u32, buf: []u8) void {
+    peer_policy.releaseArrived(el, torrent_id, piece_index);
     el.allocator.free(buf);
 }
 
@@ -261,13 +261,12 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     // The torrent may have been removed while the write was in flight.
     const tc = el.getTorrentContext(done.torrent_id) orelse return;
     const pt = tc.piece_tracker orelse return;
-    if (done.write_failed) return pt.releasePiece(done.piece_index);
+    if (done.write_failed) return peer_policy.releaseArrived(el, done.torrent_id, done.piece_index);
 
     const sess = tc.session orelse return;
     if (done.piece_index >= sess.pieceCount()) return;
     const piece_length = sess.layout.pieceSize(done.piece_index) catch 0;
-    // Duplicate completions (endgame) wrote the same bytes: no new dirty
-    // state, and the first one already ran the lifecycle hook.
+    // A recheck may have found the piece in the meantime.
     if (!pt.completePiece(done.piece_index, piece_length)) return;
 
     // The page cache holds the piece until the next `submitTorrentSync`;

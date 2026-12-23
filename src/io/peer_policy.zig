@@ -148,69 +148,117 @@ pub fn resumeAbandonedPiece(self: anytype, slot: u16, pt: *PieceTracker) bool {
     return true;
 }
 
-/// Try to join an existing DownloadingPiece that the peer can contribute
-/// to, returning true on success.  A DP is "joinable" if it has fewer than
-/// `max_peers_per_piece` peers and either:
-///
-///   * unrequested blocks remain (preferred, no duplicate work), or
-///   * every block was requested, but one of them only from one other peer
-///     (block stealing, see the endgame in `tryFillPipeline`).
-///
-/// Block-stealing unblocks the "3 peers all hold the full piece, peer A
-/// drains the entire piece in one tick before peers B+C finish handshake"
-/// race observed by `tests/sim_multi_source_eventloop_test.zig`. Without
-/// it B+C find `unreq == 0` and stay idle until the piece completes,
-/// degenerating to single-source.
-///
-/// Bitfield check (`peer_bf.has(dp.piece_index)`) is critical for the
-/// smart-ban safety invariant: an honest peer in a swarm where corrupt
-/// holds piece 0 (disjoint from honest's bitfield) must NEVER join piece
-/// 0's DP via the stealing path. Without the bitfield gate, an honest
-/// peer would issue REQUESTs for piece 0; the SimPeer `serveRequest` does
-/// not enforce bitfield at the wire (it serves any piece in `piece_data`),
-/// so honest data lands attributed to the honest slot, racing against
-/// corrupt's corrupt data → mixed buffer → hash fails →
-/// `processHashResults` penalises whichever slot delivered the *last*
-/// block. If that's an honest slot, smart-ban frames an honest peer.
-/// The bitfield check makes this impossible by construction.
-pub fn tryJoinExistingPiece(self: anytype, slot: u16, peer: *Peer) bool {
-    const peer_bf = if (peer.availability) |*bf| bf else return false;
+/// Seconds that a source may be busy with a piece in the endgame before the
+/// other kind of source, peers or web seeds, also downloads it.
+pub const endgame_patience = 10;
 
+/// Join a DownloadingPiece that the peer can help with. If there is none, help
+/// a web seed that is slow. For a peer without a piece, when it has no piece
+/// that nobody works on.
+pub fn tryJoinExistingPiece(self: anytype, slot: u16, peer: *Peer) bool {
+    if (joinablePiece(self, slot, peer, true)) |dp| {
+        joinPieceDownload(self, slot, dp) catch return false;
+        return true;
+    }
+    const piece_index = slowWebSeedPiece(self, peer) orelse return false;
+    startPieceDownload(self, slot, piece_index) catch return false;
+    return true;
+}
+
+/// The best DownloadingPiece for a peer that does not help with it yet: one with
+/// free blocks, or else, with `owed_too`, one with a block that the peer may be
+/// asked for although another peer owes it. Pieces with fewer than
+/// `max_peers_per_piece` peers come first. The others count as well: with slow
+/// peers only, they would hold up the end of the download.
+///
+/// The bitfield check is needed for smart ban. An honest peer must not take part
+/// in a piece that it does not have, or its good blocks could be mixed with the
+/// bad ones of another peer, and it could get the blame.
+fn joinablePiece(self: anytype, slot: u16, peer: *const Peer, owed_too: bool) ?*DownloadingPiece {
+    const peer_bf = if (peer.availability) |*bf| bf else return null;
     var best_dp: ?*DownloadingPiece = null;
     var best_score: u32 = 0;
-
     var it = self.downloading_pieces.valueIterator();
     while (it.next()) |dp_ptr| {
         const dp = dp_ptr.*;
-        // Must be same torrent
-        if (dp.torrent_id != peer.torrent_id) continue;
-        // Must have room for another peer
-        if (dp.peer_count >= max_peers_per_piece) continue;
-        // Peer must have this piece (smart-ban safety, see fn doc)
-        if (!peer_bf.has(dp.piece_index)) continue;
-
-        // Score: unrequested blocks count for full credit (each is a
-        // unique block this peer can claim outright). Stealable blocks
-        // count for half credit — duplicate work, only useful when
-        // there are no unique blocks to claim. Always prefer DPs with
-        // unique blocks first.
-        const unreq = dp.unrequestedCount();
-        var score: u32 = @as(u32, unreq) * 2;
-        if (unreq == 0) {
-            if (dp.nextStealableBlock(slot) != null) score = 1; // some stealable
-        }
-        if (score == 0) continue;
+        if (dp.torrent_id != peer.torrent_id or !peer_bf.has(dp.piece_index)) continue;
+        if (peer.downloading_piece == dp or prefetchSlotForPiece(peer, dp.piece_index) != null) continue;
+        const free: u32 = dp.unrequestedCount();
+        if (free == 0 and (!owed_too or dp.nextStealableBlock(slot) == null)) continue;
+        const has_room = dp.peer_count < max_peers_per_piece;
+        const score = (@as(u32, @intFromBool(free > 0)) << 18) + (@as(u32, @intFromBool(has_room)) << 17) + free + 1;
         if (score > best_score) {
             best_score = score;
             best_dp = dp;
         }
     }
+    return best_dp;
+}
 
-    if (best_dp) |dp| {
-        joinPieceDownload(self, slot, dp) catch return false;
-        return true;
+/// A piece that a web seed takes long for, and that no peer downloads yet.
+fn slowWebSeedPiece(self: anytype, peer: *const Peer) ?u32 {
+    const peer_bf = if (peer.availability) |*bf| bf else return null;
+    const tc = self.getTorrentContext(peer.torrent_id) orelse return null;
+    const pt = tc.piece_tracker orelse return null;
+    for (&self.web_seed_slots) |*seed| {
+        if (seed.state != .downloading or seed.torrent_id != peer.torrent_id) continue;
+        if (self.clock.now() - seed.started_at < endgame_patience) continue;
+        for (seed.first_piece..seed.first_piece + seed.piece_count) |i| {
+            const piece_index: u32 = @intCast(i);
+            if (!peer_bf.has(piece_index) or !pt.needsPiece(piece_index) or pt.hasArrived(piece_index)) continue;
+            if (self.downloading_pieces.contains(.{ .torrent_id = peer.torrent_id, .piece_index = piece_index })) continue;
+            return piece_index;
+        }
     }
-    return false;
+    return null;
+}
+
+/// A peer or a web seed gives up a piece that it was downloading. The piece can
+/// be claimed again, unless it has arrived or somebody else still downloads it.
+pub fn releaseDownload(self: anytype, torrent_id: u32, piece_index: u32) void {
+    const tc = self.getTorrentContext(torrent_id) orelse return;
+    const pt = tc.piece_tracker orelse return;
+    if (pt.hasArrived(piece_index)) return;
+    if (self.downloading_pieces.contains(.{ .torrent_id = torrent_id, .piece_index = piece_index })) return;
+    for (&self.web_seed_slots) |*seed| {
+        if (seed.state == .downloading and seed.torrent_id == torrent_id and
+            piece_index >= seed.first_piece and piece_index - seed.first_piece < seed.piece_count) return;
+    }
+    pt.releasePiece(piece_index);
+    self.refill_needed = true;
+}
+
+/// The bytes of a piece that had arrived were wrong or could not be written.
+pub fn releaseArrived(self: anytype, torrent_id: u32, piece_index: u32) void {
+    const tc = self.getTorrentContext(torrent_id) orelse return;
+    if (tc.piece_tracker) |pt| pt.forgetArrived(piece_index);
+    releaseDownload(self, torrent_id, piece_index);
+}
+
+/// A piece came from elsewhere. Its peers need not send the rest.
+pub fn dropDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32) void {
+    const entry = self.downloading_pieces.fetchRemove(.{ .torrent_id = torrent_id, .piece_index = piece_index }) orelse return;
+    const dp = entry.value;
+    const nobody = std.math.maxInt(u16);
+    for (0..dp.blocks_total) |i| {
+        const block: u16 = @intCast(i);
+        settleRequests(self, dp, dp.askedPeers(block), block, nobody);
+    }
+    if (self.getTorrentContext(torrent_id)) |tc| {
+        tc.wasted_bytes += @min(@as(u64, dp.blocks_received) * @import("../torrent/blocks.zig").default_block_size, dp.buf.len);
+    }
+    detachAllPeersExcept(self, dp, nobody);
+    dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
+}
+
+fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32, piece_size: u32, block_count: u32) !*DownloadingPiece {
+    const key = DownloadingPieceKey{ .torrent_id = torrent_id, .piece_index = piece_index };
+    if (self.downloading_pieces.get(key)) |existing| return existing;
+    const dp = try dp_mod.createDownloadingPiece(self.allocator, piece_index, torrent_id, piece_size, @intCast(block_count));
+    errdefer dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
+    dp.started_at = self.clock.now();
+    try self.downloading_pieces.put(self.allocator, key, dp);
+    return dp;
 }
 
 pub fn startPieceDownload(self: anytype, slot: u16, piece_index: u32) !void {
@@ -220,23 +268,7 @@ pub fn startPieceDownload(self: anytype, slot: u16, piece_index: u32) !void {
     const piece_size = try sess.layout.pieceSize(piece_index);
     const geometry = sess.geometry();
     const block_count = try geometry.blockCount(piece_index);
-
-    // Look up or create the shared DownloadingPiece
-    const dp_key = DownloadingPieceKey{ .torrent_id = peer.torrent_id, .piece_index = piece_index };
-    const dp = if (self.downloading_pieces.get(dp_key)) |existing| existing else blk: {
-        const new_dp = dp_mod.createDownloadingPiece(
-            self.allocator,
-            piece_index,
-            peer.torrent_id,
-            piece_size,
-            @intCast(block_count),
-        ) catch return error.OutOfMemory;
-        self.downloading_pieces.put(self.allocator, dp_key, new_dp) catch {
-            dp_mod.destroyDownloadingPieceFull(self.allocator, new_dp);
-            return error.OutOfMemory;
-        };
-        break :blk new_dp;
-    };
+    const dp = try getOrCreateDownloadingPiece(self, peer.torrent_id, piece_index, piece_size, block_count);
 
     peer.current_piece = piece_index;
     peer.piece_buf = dp.buf;
@@ -301,9 +333,7 @@ pub fn detachPeerFromDownloadingPiece(self: anytype, peer: *Peer) void {
     if (dp.peer_count == 0 and dp.blocks_received == 0) {
         const dp_key = DownloadingPieceKey{ .torrent_id = dp.torrent_id, .piece_index = dp.piece_index };
         _ = self.downloading_pieces.remove(dp_key);
-        if (self.getTorrentContext(dp.torrent_id)) |tc| {
-            if (tc.piece_tracker) |pt| pt.releasePiece(dp.piece_index);
-        }
+        releaseDownload(self, dp.torrent_id, dp.piece_index);
         dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     }
 }
@@ -351,9 +381,7 @@ fn detachPeerFromPrefetchSlot(self: anytype, peer: *Peer, idx: usize) void {
     if (dp.peer_count == 0 and dp.blocks_received == 0) {
         const dp_key = DownloadingPieceKey{ .torrent_id = dp.torrent_id, .piece_index = dp.piece_index };
         _ = self.downloading_pieces.remove(dp_key);
-        if (self.getTorrentContext(dp.torrent_id)) |tc| {
-            if (tc.piece_tracker) |pt| pt.releasePiece(dp.piece_index);
-        }
+        releaseDownload(self, dp.torrent_id, dp.piece_index);
         dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     }
 }
@@ -586,7 +614,7 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
             // first responder claims everything. Without it, the
             // multi-source picker degenerates to single-source whenever
             // one peer's handshake finishes first (always, modulo seed).
-            const peer_count = @max(@as(u8, 1), dp.peer_count);
+            const peer_count = @max(1, dp.peer_count);
             const fair_share: u16 = @intCast(@max(
                 @as(u32, 1),
                 (@as(u32, dp.blocks_total) + peer_count - 1) / peer_count,
@@ -643,53 +671,22 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
                 if (self.draining) break;
                 const pt = tc.piece_tracker orelse break;
                 const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;
-                const next_idx = pt.claimPiece(peer_bf) orelse break;
-
-                // Endgame can return a piece already owned by this peer.
-                // That does not set a new in_progress bit, so there is
-                // nothing to release. Stop prefetching rather than aliasing
-                // current/prefetch DownloadingPiece state.
-                if ((peer.current_piece != null and next_idx == peer.current_piece.?) or
-                    prefetchContainsPiece(peer, next_idx))
-                {
-                    break;
-                }
-
-                const next_size = sess.layout.pieceSize(next_idx) catch {
-                    pt.releasePiece(next_idx);
-                    break;
-                };
-                const next_block_count = geometry.blockCount(next_idx) catch {
-                    pt.releasePiece(next_idx);
-                    break;
-                };
-                const next_dp_key = DownloadingPieceKey{ .torrent_id = peer.torrent_id, .piece_index = next_idx };
-                const next_dp = if (self.downloading_pieces.get(next_dp_key)) |existing| existing else blk: {
-                    const new_dp = dp_mod.createDownloadingPiece(
-                        self.allocator,
-                        next_idx,
-                        peer.torrent_id,
-                        next_size,
-                        @intCast(next_block_count),
-                    ) catch {
+                if (pt.claimPiece(peer_bf)) |next_idx| {
+                    const next_dp = blk: {
+                        const size = sess.layout.pieceSize(next_idx) catch |err| break :blk err;
+                        const count = geometry.blockCount(next_idx) catch |err| break :blk err;
+                        break :blk getOrCreateDownloadingPiece(self, peer.torrent_id, next_idx, size, count);
+                    } catch {
                         pt.releasePiece(next_idx);
                         break;
                     };
-                    self.downloading_pieces.put(self.allocator, next_dp_key, new_dp) catch {
-                        dp_mod.destroyDownloadingPieceFull(self.allocator, new_dp);
-                        pt.releasePiece(next_idx);
-                        break;
-                    };
-                    break :blk new_dp;
-                };
-
-                setPrefetchSlot(peer, prefetch_idx, next_idx, next_dp, next_block_count);
-                next_dp.peer_count += 1;
+                    addPrefetchPiece(peer, prefetch_idx, next_dp);
+                } else addPrefetchPiece(peer, prefetch_idx, joinablePiece(self, slot, peer, false) orelse break);
             }
 
             if (prefetchPiece(peer, prefetch_idx)) |next_idx| {
                 if (prefetchDownloadingPiece(peer, prefetch_idx)) |next_dp| {
-                    const next_peer_count = @max(@as(u8, 1), next_dp.peer_count);
+                    const next_peer_count = @max(1, next_dp.peer_count);
                     const next_fair_share: u16 = @intCast(@max(
                         @as(u32, 1),
                         (@as(u32, next_dp.blocks_total) + next_peer_count - 1) / next_peer_count,
@@ -744,6 +741,14 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
     // look at its bitfield. An honest peer must never be asked for a piece it
     // did not announce, or smart ban could blame it.
     if (peer.inflight_requests == 0) {
+        // If the peer cannot help with its pieces any more, give it another one.
+        if (p1 + prefetch_total == 0 and !self.draining and tc.disk.acceptsDownloads() and !canHelp(peer, slot)) {
+            for (0..prefetch_piece_count) |i| {
+                if (prefetchPiece(peer, i) != null) continue;
+                if (joinablePiece(self, slot, peer, true)) |dp| addPrefetchPiece(peer, i, dp);
+                break;
+            }
+        }
         for ([_]bool{ false, true }) |endgame| for (0..prefetch_piece_count + 1) |i| {
             if (p1 + prefetch_total > 0) break;
             const dp = (if (i == 0) peer.downloading_piece else prefetchDownloadingPiece(peer, i - 1)) orelse continue;
@@ -762,6 +767,20 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
     }
 
     return try submitPipelineRequests(self, slot, send_buf[0 .. (p1 + prefetch_total) * request_size], p1, prefetch_counts);
+}
+
+/// Whether the pieces of this peer have a block that it can be asked for.
+fn canHelp(peer: *const Peer, slot: u16) bool {
+    for (0..prefetch_piece_count + 1) |i| {
+        const dp = (if (i == 0) peer.downloading_piece else prefetchDownloadingPiece(peer, i - 1)) orelse continue;
+        if (dp.nextUnrequestedBlock() != null or dp.nextStealableBlock(slot) != null) return true;
+    }
+    return false;
+}
+
+fn addPrefetchPiece(peer: *Peer, idx: usize, dp: *DownloadingPiece) void {
+    setPrefetchSlot(peer, idx, dp.piece_index, dp, dp.blocks_total);
+    dp.peer_count += 1;
 }
 
 fn writeRequestMsg(buf: []u8, req: anytype) void {
@@ -919,6 +938,23 @@ pub fn promoteNextPieceOrMarkIdle(self: anytype, slot: u16) void {
     }
 }
 
+/// What the hasher needs to check a piece.
+pub fn expectedHash(tc: *const TorrentContext, piece_index: u32) ?struct { [20]u8, Hasher.VerifyOptions } {
+    const layout = &(tc.session orelse return null).layout;
+    if (layout.version != .v2) return .{ (layout.pieceHash(piece_index) catch return null)[0..20].*, .{} };
+    // A torrent from a magnet link has the hashes from the peers, if at all.
+    const known = (layout.v2PieceHash(piece_index) catch null) orelse
+        if (tc.leaf_hashes) |leaf_hashes| leaf_hashes.get(piece_index) else null;
+    return .{
+        @splat(0),
+        .{
+            .hash_type = .sha256,
+            .expected_hash_v2 = known orelse return null,
+            .v2_leaf_count = layout.v2LeafCount(piece_index) catch unreachable, // it has a hash
+        },
+    };
+}
+
 pub fn completePieceDownload(self: anytype, slot: u16) void {
     const peer = &self.peers[slot];
     const piece_index = peer.current_piece orelse return;
@@ -926,7 +962,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     const dp = peer.downloading_piece;
 
     const tc = self.getTorrentContext(peer.torrent_id) orelse return;
-    const sess = tc.session orelse return;
+    if (tc.session == null) return;
     const pt = tc.piece_tracker orelse return;
 
     // `deinit` takes the hasher down, while completions of the ring still bring
@@ -934,39 +970,25 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     // A missing hasher says nothing: without hasher threads, the fallback below
     // hashes here.
     if (self.is_deiniting) {
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
+        cleanupCompletionFailure(self, peer, dp, piece_index);
         return;
     }
 
-    // Multi-source race guard / piece-hash lifecycle interaction: if the
-    // piece is already verified-and-persisted (another peer's contribution
-    // got there first), skip re-verification: the hashes may be freed by
-    // now. Discard the duplicate here without going through the hasher.
-    if (pt.isPieceComplete(piece_index)) {
+    // From here on nobody asks for the piece, unless its hash is wrong or the
+    // write fails. If another copy came first, this one is dropped: the hashes
+    // may be gone when that one is complete.
+    if (!pt.markArrived(piece_index)) {
+        tc.wasted_bytes += piece_buf.len;
         cleanupDuplicateCompletion(self, peer, dp, piece_index);
         return;
     }
 
-    var hash: [20]u8 = @splat(0);
-    var options: Hasher.VerifyOptions = .{ .slot_generation = self.slot_generations[slot] };
-    if (sess.layout.version == .v2) {
-        // A torrent from a magnet link has the hashes from the peers, if at all.
-        const v2_hash = (sess.layout.v2PieceHash(piece_index) catch null) orelse
-            if (tc.leaf_hashes) |leaf_hashes| leaf_hashes.get(piece_index) else null;
-        options.hash_type = .sha256;
-        options.expected_hash_v2 = v2_hash orelse {
-            log.debug("torrent {d}: the hash of piece {d} is not known", .{ peer.torrent_id, piece_index });
-            cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-            return;
-        };
-        options.v2_leaf_count = sess.layout.v2LeafCount(piece_index) catch unreachable; // it has a hash
-    } else {
-        const expected_hash = sess.layout.pieceHash(piece_index) catch {
-            cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-            return;
-        };
-        @memcpy(&hash, expected_hash);
-    }
+    const hash, var options = expectedHash(tc, piece_index) orelse {
+        log.debug("torrent {d}: the hash of piece {d} is not known", .{ peer.torrent_id, piece_index });
+        cleanupCompletionFailure(self, peer, dp, piece_index);
+        return;
+    };
+    options.slot_generation = self.slot_generations[slot];
 
     if (self.hasher) |h| {
         // Smart Ban Phase 1: snapshot per-block peer attribution before
@@ -980,7 +1002,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
 
         // Submit to background hasher thread (non-blocking)
         h.submitVerifyEx(slot, piece_index, piece_buf, hash, peer.torrent_id, options) catch {
-            cleanupCompletionFailure(self, peer, dp, pt, piece_index);
+            cleanupCompletionFailure(self, peer, dp, piece_index);
             return;
         };
         // Don't free piece_buf -- the hasher owns it now.
@@ -1027,7 +1049,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
             } else {
                 self.allocator.free(piece_buf);
             }
-            pt.releasePiece(piece_index);
+            releaseArrived(self, peer.torrent_id, piece_index);
             peer.piece_buf = null;
             peer.downloading_piece = null;
         }
@@ -1070,7 +1092,6 @@ fn cleanupCompletionFailure(
     self: anytype,
     peer: *Peer,
     dp: ?*DownloadingPiece,
-    pt: *PieceTracker,
     piece_index: u32,
 ) void {
     if (dp) |d| {
@@ -1082,7 +1103,7 @@ fn cleanupCompletionFailure(
     } else {
         if (peer.piece_buf) |buf| self.allocator.free(buf);
     }
-    pt.releasePiece(piece_index);
+    releaseArrived(self, peer.torrent_id, piece_index);
     peer.piece_buf = null;
     peer.downloading_piece = null;
     peer.current_piece = null;
@@ -1181,7 +1202,7 @@ pub fn processHashResults(self: anytype) void {
             }
 
             // Hash mismatch -- release piece back to pool
-            if (tc.piece_tracker) |pt| pt.releasePiece(result.piece_index);
+            releaseArrived(self, torrent_id, result.piece_index);
             self.allocator.free(result.piece_buf);
 
             // Smart Ban Phase 0: penalize peer on hash failure.
@@ -1892,6 +1913,8 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         peers: []Peer,
         downloading_pieces: dp_mod.DownloadingPieceMap = .{},
         torrent_context: FakeTorrentContext,
+        web_seed_slots: [0]@import("web_seed_handler.zig").WebSeedSlot = .{},
+        clock: @import("../runtime/clock.zig").Clock = .simAtSecs(1),
         sent_bytes: usize = 0,
         refill_needed: bool = false,
         draining: bool = false,

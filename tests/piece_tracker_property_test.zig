@@ -55,7 +55,7 @@ fn followsModel(commands: []const Command) !void {
                 tracker.addAvailability(piece);
             },
             .complete => if ((busy | done) & bit != 0) {
-                // The second copy of an endgame piece does not count.
+                // A second copy does not count.
                 if (tracker.completePiece(piece, piece_length) != (done & bit == 0)) return error.WrongCompletion;
                 busy &= ~bit;
                 done |= bit;
@@ -88,11 +88,7 @@ fn followsModel(commands: []const Command) !void {
                         if (free >> other & 1 == 1 and copies(peers, other) < copies(peers, got)) return error.NotTheRarest;
                     }
                     busy |= @as(u8, 1) << got;
-                } else if (claimed) |got| {
-                    // Endgame: every piece we still need is already on its way.
-                    if (open & ~busy != 0) return error.EarlyEndgame;
-                    if (open & has & (@as(u8, 1) << @intCast(got)) == 0) return error.UselessEndgamePiece;
-                }
+                } else if (claimed != null) return error.ClaimedPieceIsNotFree;
             },
         }
 

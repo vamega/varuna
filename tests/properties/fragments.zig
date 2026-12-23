@@ -459,6 +459,8 @@ test "what a peer says means the same in any pieces" {
 
             const pair = try el.io.createSocketpair();
             const slot = try el.addInboundPeer(id, pair[0], .initIp4(.{ 10, 0, 0, 1 }, 6881));
+            // The slot and the number of its socket may both go to the next peer.
+            const generation = el.slot_generations[slot];
             far.fd = pair[1];
             try far.listen(&el.io);
             var greeting = varuna.net.peer_wire.serializeHandshake(session.metainfo.info_hash, "-XX0000-abcdefghijkl".*);
@@ -468,13 +470,13 @@ test "what a peer says means the same in any pieces" {
 
             var pieces: Pieces = .{ .rest = text, .sizes = sizes };
             while (pieces.next()) |piece| {
-                if (el.peers[slot].fd != pair[0]) return .{ .connected = false };
+                if (el.slot_generations[slot] != generation) return .{ .connected = false };
                 try el.io.pushSocketRecvBytes(pair[0], piece);
                 for (0..2) |_| try el.tick();
             }
             for (0..40) |_| try el.tick();
             const peer = &el.peers[slot];
-            if (peer.fd != pair[0]) return .{ .connected = false };
+            if (el.slot_generations[slot] != generation) return .{ .connected = false };
 
             var messages: std.ArrayList([]const u8) = .empty;
             var rest: []const u8 = try arena.dupe(u8, far.inbox.items);
