@@ -4,6 +4,7 @@ const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
 const tui = @import("build/tui.zig");
 const compile_all = @import("build/compile_all.zig");
+const properties = @import("build/properties.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -371,6 +372,13 @@ pub fn build(b: *std.Build) void {
     run_combined_tests.setCwd(b.path("."));
     test_step.dependOn(&run_combined_tests.step);
     test_step.dependOn(&run_daemon_tests.step);
+    properties.add(b, .{
+        .target = target,
+        .optimize = optimize,
+        .varuna_import = &varuna_import,
+        .test_filters = test_filters,
+        .test_step = test_step,
+    });
 
     // The SHA-1 assembly and its CPU detection depend on the optimize mode, on
     // whether libc is linked, and on the CPU features the compiler may assume.

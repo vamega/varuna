@@ -35,6 +35,19 @@
           # Debug builds link the prebuilt BoringSSL above instead of compiling
           # vendor/boringssl. Release builds ignore this; see build.zig.
           defaultEnv.VARUNA_DEBUG_TLS = "system_boringssl";
+          # The engine of the property tests; see build/properties.zig. The version
+          # and the hashes must be those in the build.zig of the hegel package.
+          defaultEnv.VARUNA_LIBHEGEL =
+            let
+              archive = {
+                x86_64-linux = { name = "amd64"; hash = "sha256-kSP9CT6ZlOD7W1FR5UKbJ5kRgKliNSAk5d1YjB7Ejb0="; };
+                aarch64-linux = { name = "arm64"; hash = "sha256-YiovzifOpo6iKnQqm0oTYQMtDnJfQHc/RyVCLA9VpWs="; };
+              }.${system};
+            in
+            "${pkgs.fetchurl {
+              url = "https://github.com/hegeldev/hegel/releases/download/libhegel/0.48.0/libhegel-linux-${archive.name}.a";
+              inherit (archive) hash;
+            }}";
           # All checkouts share one Zig cache, so a new worktree reuses finished
           # builds. Zig never deletes old entries, and deleting only some of them
           # breaks later builds. So each day gets a new cache, and only today's
