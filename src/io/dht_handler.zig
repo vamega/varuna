@@ -53,7 +53,10 @@ fn drainDhtPeerResults(self: anytype) void {
     for (batch) |result| {
         defer self.allocator.free(result.peers);
 
-        const tid = self.findTorrentIdByInfoHash(&result.info_hash) orelse continue;
+        const tid = self.findTorrentIdByInfoHash(&result.info_hash) orelse {
+            if (self.magnet_peers) |magnets| magnets.found(magnets.context, result.info_hash, result.peers);
+            continue;
+        };
 
         for (result.peers) |peer_addr| {
             // Preserve the DHT lookup target as the outbound handshake hash,

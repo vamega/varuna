@@ -14,9 +14,9 @@ except for the recursion, a mutant in `tests/mutants.zon`.
 Who can reach them:
 
 - An upload through the API: yes, tried on a real daemon. It needs a log-in.
-- Metadata of a magnet link: the same code, but not reachable today, because
-  magnets never start their fetch (`src/main.zig:374`). With that check opened for
-  a test, all three crashed the unfixed daemon and none crashed the fixed one. The
+- Metadata of a magnet link: yes, now that magnets start (see
+  `2026-12-23-magnet-links.md`). While they did not, a temporary edit that started
+  them showed that all three crashed the unfixed daemon and none the fixed one. The
   attacker is whoever made the link, because the metadata must match its hash.
 - A DHT packet: no. KRPC has its own parser.
 
@@ -24,9 +24,10 @@ Who can reach them:
 
 A multipart field whose headers are followed at once by the boundary, or by the end
 of the body, made the parser compute an end before the start
-(`src/rpc/multipart.zig`). `Params.parse` runs before the log-in check in
-`src/rpc/handlers.zig`, so one request of about 60 bytes to any path stopped a real
-Debug and ReleaseSafe daemon without a cookie. The truncation test for this parser
+(`src/rpc/multipart.zig`). At that time
+`Params.parse` ran before the log-in check in `src/rpc/handlers.zig`, so one request of about 60 bytes to any path stopped a real
+Debug and ReleaseSafe daemon without a cookie. Now the check comes first, and only the log-in request reaches the parsers
+without a session. The truncation test for this parser
 was there for just this kind of bug, but cut its input in half and never reached
 the body. Repairing the test found the bug.
 

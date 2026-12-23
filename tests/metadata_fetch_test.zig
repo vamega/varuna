@@ -72,10 +72,10 @@ test "AsyncMetadataFetchOf(SimIO): no peers finishes immediately" {
     // no ticks needed. Assert the result.
     try std.testing.expect(ctx.completed);
     try std.testing.expect(!ctx.had_metadata);
-    try std.testing.expect(el.metadata_fetch.?.done);
+    try std.testing.expect(el.metadata_fetches.items[0].done);
 
-    el.cancelMetadataFetch();
-    try std.testing.expect(el.metadata_fetch == null);
+    el.cancelAllMetadataFetches();
+    try std.testing.expectEqual(0, el.metadata_fetches.items.len);
 }
 
 test "AsyncMetadataFetchOf(SimIO): connect-error fault drains all peers and finishes" {
@@ -147,7 +147,7 @@ test "AsyncMetadataFetchOf(SimIO): connect-error fault drains all peers and fini
     try std.testing.expect(!ctx.had_metadata);
     try std.testing.expectEqual(@as(u32, peers.len), ctx.peers_attempted);
 
-    el.cancelMetadataFetch();
+    el.cancelAllMetadataFetches();
 }
 
 test "AsyncMetadataFetchOf(SimIO): legacy-fd send path causes all peers to fail" {
@@ -211,7 +211,7 @@ test "AsyncMetadataFetchOf(SimIO): legacy-fd send path causes all peers to fail"
     try std.testing.expect(ctx.completed);
     try std.testing.expect(!ctx.had_metadata);
 
-    el.cancelMetadataFetch();
+    el.cancelAllMetadataFetches();
 }
 
 test "AsyncMetadataFetchOf(SimIO): cancel drains parked recv before freeing fetch" {
@@ -252,14 +252,14 @@ test "AsyncMetadataFetchOf(SimIO): cancel drains parked recv before freeing fetc
 
     var ticks: u32 = 0;
     while (ticks < tick_budget) : (ticks += 1) {
-        const mf = el.metadata_fetch orelse return error.UnexpectedMetadataFetchEnd;
+        const mf = el.metadata_fetches.items[0];
         if (mf.slots[0].state == .handshake_recv) break;
         try el.io.tick(0);
     }
     try std.testing.expect(ticks < tick_budget);
 
-    el.cancelMetadataFetch();
-    try std.testing.expect(el.metadata_fetch == null);
+    el.cancelAllMetadataFetches();
+    try std.testing.expectEqual(0, el.metadata_fetches.items.len);
 
     var drain_ticks: u32 = 0;
     while (drain_ticks < 4) : (drain_ticks += 1) {
@@ -426,7 +426,7 @@ test "AsyncMetadataFetchOf(SimIO): happy-path scripted peer delivers verified in
     try std.testing.expectEqual(info_bytes[0], ctx.result_first_byte);
     try std.testing.expectEqual(info_bytes[info_bytes.len - 1], ctx.result_last_byte);
 
-    el.cancelMetadataFetch();
+    el.cancelAllMetadataFetches();
 }
 
 test "AsyncMetadataFetchOf(SimIO): completion drains parked peers after callback destroys fetch" {
@@ -474,11 +474,12 @@ test "AsyncMetadataFetchOf(SimIO): completion drains parked peers after callback
     defer el.deinit();
 
     const Ctx = struct {
+        el: *EL_SimIO,
         completed: bool = false,
         had_metadata: bool = false,
         destroyed_in_callback: bool = false,
     };
-    var ctx = Ctx{};
+    var ctx = Ctx{ .el = &el };
 
     const peers = [_]net.Address{
         net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
@@ -497,7 +498,7 @@ test "AsyncMetadataFetchOf(SimIO): completion drains parked peers after callback
                 const c: *Ctx = @ptrCast(@alignCast(mf.caller_ctx.?));
                 c.completed = true;
                 c.had_metadata = mf.result_bytes != null;
-                mf.destroy();
+                c.el.endMetadataFetch(mf);
                 c.destroyed_in_callback = true;
             }
         }.cb,
@@ -512,8 +513,6 @@ test "AsyncMetadataFetchOf(SimIO): completion drains parked peers after callback
     try std.testing.expect(ctx.completed);
     try std.testing.expect(ctx.had_metadata);
     try std.testing.expect(ctx.destroyed_in_callback);
-
-    el.metadata_fetch = null;
 
     var drain_ticks: u32 = 0;
     while (drain_ticks < 8) : (drain_ticks += 1) {
