@@ -115,8 +115,8 @@ const World = struct {
     }
 
     fn waitAttached(self: *World, t: *Torrent) !void {
-        // The start worker uses the real disk, which can be busy.
-        for (0..20_000) |_| {
+        try waitForStartWorker(&t.session);
+        for (0..1_000) |_| {
             try self.pump(1);
             if (t.session.torrent_id_in_shared != null) return;
             if (t.session.state == .@"error") break;
@@ -155,14 +155,13 @@ const World = struct {
     /// Run the main loop for `n` passes of 250 simulated milliseconds.
     fn pump(self: *World, n: usize) !void {
         for (0..n) |_| {
-            var waiting = false;
             for (self.torrents.items) |t| {
                 const s = &t.session;
                 _ = s.checkDiskFailure();
                 if (s.background_init_done.load(.acquire) and s.state == .checking) {
                     try self.keepDiskContents(t);
                     _ = s.integrateIntoEventLoop();
-                } else if (s.state == .checking) waiting = true;
+                }
                 if (s.pending_peers != null) _ = s.addPeersToEventLoop();
                 _ = s.checkSeedTransition();
                 if (s.pending_seed_setup) _ = s.integrateSeedIntoEventLoop();
@@ -175,8 +174,17 @@ const World = struct {
             const step_ns = 250 * std.time.ns_per_ms;
             self.el.clock.advanceNs(step_ns);
             try self.el.io.advance(step_ns);
-            if (waiting) thread.sleep(std.time.ns_per_ms);
         }
+    }
+
+    /// The start worker is a real thread on the real disk. Wait for it here, or
+    /// a slow machine lets simulated time run ahead of the test.
+    fn waitForStartWorker(s: *TorrentSession) !void {
+        for (0..60_000) |_| {
+            if (s.state != .checking or s.background_init_done.load(.acquire)) return;
+            thread.sleep(std.time.ns_per_ms);
+        }
+        return error.StartWorkerStuck;
     }
 
     /// SimIO keeps file contents and faults by fd; move them along when the
@@ -186,6 +194,8 @@ const World = struct {
         const fd = started.shared_fds.?[0];
         // SimIO did not make the real file longer, but the next start looks at it.
         try started.store.?.files[0].?.setEndPos(t.data.len);
+        // The start worker does this to the real file.
+        defer self.el.io.dropPageCache(fd);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
         if (self.el.io.file_state.fetchRemove(t.fd)) |kv| try self.el.io.file_state.put(fd, kv.value);
@@ -265,6 +275,9 @@ test "a full disk stops the torrent without retries" {
     try w.pump(20);
     try testing.expect(w.el.io.fdFaultHits(full.fd) <= piece_count);
     try w.expectStopped(full, "disk full", "NoSpaceLeft");
+    // Nothing was written, so no piece may count as ours.
+    try testing.expectEqual(0, full.stats().pieces_have);
+    try testing.expectEqual(0, try w.piecesInResumeDb(full));
 }
 
 test "pieces covered by a failed fsync are not trusted after resume" {
@@ -397,13 +410,15 @@ test "a write cut short is not continued after its torrent is gone" {
     try w.el.io.setFdFault(t.fd, .{ .max_write = piece_size / 4 });
     _ = try w.connectSeeder(t);
     try w.pump(5);
-    const written = w.el.io.file_state.get(t.fd).?.pending_dirty.count();
-    try testing.expect(written > 0 and written < t.data.len);
+    const written = if (w.el.io.file_state.get(t.fd)) |file| file.pending_dirty.count() else 0;
+    try testing.expect(written < t.data.len);
+    try testing.expect(w.el.pending_writes.count() > 0);
 
     t.session.stop();
     try w.pump(200);
     try testing.expectEqual(0, w.el.pending_writes.count());
-    try testing.expectEqual(written, w.el.io.file_state.get(t.fd).?.pending_dirty.count());
+    // Each write that was in flight may still reach the file, once.
+    try testing.expect(w.el.io.file_state.get(t.fd).?.pending_dirty.count() <= piece_count * piece_size / 4);
 }
 
 test "a torrent can be removed while it is rechecked" {

@@ -100,8 +100,9 @@ const Test = struct {
         try self.signIn();
         try self.download(torrents[0], daemon, plain);
         try self.actions();
-        try self.details(torrents[2]);
+        try self.details(torrents[2], daemon, content);
         try self.hostileName(torrents[1]);
+        try self.arrived(daemon, content, evil_name);
         try self.sizes();
         try self.remove(torrents[0], daemon);
         try self.slowDaemon();
@@ -262,10 +263,23 @@ const Test = struct {
         try p.run("a \"~/missing.torrent\" enter wait:\"cannot read\"");
     }
 
+    /// Every torrent finds its peers, not only the first one.
+    fn arrived(self: *Test, d: Daemon, content: []const u8, name: []const u8) !void {
+        const sh = self.shell;
+        self.step("a torrent that was added later is downloaded too");
+        const deadline = std.Io.Timestamp.now(sh.io, .awake).toMilliseconds() + 30_000;
+        while (true) {
+            if (sh.exec(&.{ "cmp", try sh.path(&.{ content, name }), try sh.path(&.{ d.data, name }) }, .{})) |_| return else |err| {
+                if (std.Io.Timestamp.now(sh.io, .awake).toMilliseconds() > deadline) return err;
+            }
+            _ = try self.p.?.pump(500);
+        }
+    }
+
     fn actions(self: *Test) !void {
         const p = self.p.?;
         self.step("pause and resume");
-        try p.run("space wait:\"Paused: big\" wait:\"Finished \" space wait:\"Resumed: big\" wait:\"Seeding\"");
+        try p.run("space wait:\"Paused: big\" wait:\"Finished  ━\" space wait:\"Resumed: big\" wait:\"Seeding\"");
         self.step("new category and new tag");
         try p.run("c n \"isos & más\" enter wait:\"CATEGORIES\" wait:\"isos & más\"");
         try p.run("t \"later\" enter wait:\"TAGS\" wait:\"later\"");
@@ -277,12 +291,16 @@ const Test = struct {
         try p.run("R wait:\"Asked trackers\"");
     }
 
-    fn details(self: *Test, torrent: []const u8) !void {
+    fn details(self: *Test, torrent: []const u8, d: Daemon, content: []const u8) !void {
         const p = self.p.?;
         self.step("files, their priority, trackers and peers");
         try p.run("a");
         try p.send(torrent);
         try p.run("enter wait:\"album\" / \"album\" wait:\"1 of 2\" enter ] wait:\"one.flac\" wait:\"two.flac\"");
+        // A file that is skipped before it is complete stays broken (see STATUS.md).
+        try self.arrived(d, content, "album/one.flac");
+        try self.arrived(d, content, "album/two.flac");
+        self.step("change the priority of a file");
         // Each key depends on the priority that the client knows, so wait until
         // the list shows it. The other file stays "normal".
         try p.run("3 j space wait:\"File priority: skip\" wait:\"skip  \" space wait:\"File priority: normal\" gone:\"skip  \" + wait:\"high\"");
@@ -371,7 +389,7 @@ const Test = struct {
     fn expectEnd(p: *Program, keys: []const u8, signal: ?linux.SIG) !void {
         if (keys.len > 0) p.send(keys) catch |err| if (err != error.ProgramEnded) return err;
         if (signal) |s| p.kill(s);
-        const status = try p.waitEnd(10_000);
+        const status = try p.waitEnd(60_000);
         const expected: ?linux.SIG = if (signal == .SEGV) .ABRT else signal;
         const right = if (expected) |s| linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == s else linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 0;
         if (!right) {

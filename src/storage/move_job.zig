@@ -1380,7 +1380,7 @@ fn expectSimEventLoopEventuallyState(job: *MoveJob, io: *SimIO, want: State, max
     while (ticks < max_ticks) : (ticks += 1) {
         job.tickOnEventLoop(io);
         if (job.progress().state == want) return;
-        try io.tick(0);
+        try io.tick(1);
     }
     return error.TimedOutWaitingForJobState;
 }
@@ -1401,7 +1401,7 @@ fn simMkdir(io: *SimIO, path: [:0]const u8) !void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.mkdirat(.{ .dir_fd = MoveJob.at_fdcwd, .path = path, .mode = 0o755 }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .mkdirat => |r| try r,
@@ -1413,7 +1413,7 @@ fn simOpen(io: *SimIO, path: [:0]const u8, flags: posix.O, mode: posix.mode_t) !
     var c = Completion{};
     var ctx = SimCtx{};
     try io.openat(.{ .dir_fd = MoveJob.at_fdcwd, .path = path, .flags = flags, .mode = mode }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .openat => |r| try r,
@@ -1421,14 +1421,18 @@ fn simOpen(io: *SimIO, path: [:0]const u8, flags: posix.O, mode: posix.mode_t) !
     };
 }
 
-fn simWrite(io: *SimIO, fd: posix.fd_t, offset: u64, bytes: []const u8) !void {
+fn simWrite(io: *SimIO, fd: posix.fd_t, offset: u64, bytes: []const u8) anyerror!void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.write(.{ .fd = fd, .buf = bytes, .offset = offset }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     switch (ctx.result.?) {
-        .write => |r| try testing.expectEqual(bytes.len, try r),
+        .write => |r| {
+            // A write may be short.
+            const written = try r;
+            if (written < bytes.len) try simWrite(io, fd, offset + written, bytes[written..]);
+        },
         else => return error.UnexpectedMoveJobCompletion,
     }
 }
@@ -1437,7 +1441,7 @@ fn simRead(io: *SimIO, fd: posix.fd_t, offset: u64, buf: []u8) !usize {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.read(.{ .fd = fd, .buf = buf, .offset = offset }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .read => |r| try r,
@@ -1449,7 +1453,7 @@ fn simFsync(io: *SimIO, fd: posix.fd_t) !void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.fsync(.{ .fd = fd, .datasync = false }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .fsync => |r| try r,
@@ -1461,7 +1465,7 @@ fn simClose(io: *SimIO, fd: posix.fd_t) !void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.close(.{ .fd = fd }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .close => |r| try r,
@@ -1473,7 +1477,7 @@ fn simFchmod(io: *SimIO, fd: posix.fd_t, mode: posix.mode_t) !void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.fchmod(.{ .fd = fd, .mode = mode }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .fchmod => |r| try r,
@@ -1485,7 +1489,7 @@ fn simFchown(io: *SimIO, fd: posix.fd_t, uid: u32, gid: u32) !void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.fchown(.{ .fd = fd, .uid = uid, .gid = gid }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .fchown => |r| try r,
@@ -1511,7 +1515,7 @@ fn simStatPath(io: *SimIO, path: [:0]const u8) !linux.Statx {
         .mask = linux.STATX.BASIC_STATS,
         .buf = &stat_buf,
     }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     switch (ctx.result.?) {
         .statx => |r| try r,

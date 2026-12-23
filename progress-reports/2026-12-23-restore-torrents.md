@@ -1,0 +1,39 @@
+# Torrents Survive a Restart
+
+A restarted daemon knew none of its torrents. Now they come back with everything the user set.
+
+## What Changed
+
+- `src/storage/torrent_store.zig` holds each torrent in one row. A list of changes is one transaction. `src/storage/schema.zig` gives the database a version: older ones are upgraded, newer ones are refused.
+- `src/storage/torrent_store_writer.zig` is the only thread that writes. The event loop queues a change and gets a ticket.
+- `src/daemon/torrent_restorer.zig` reads and parses torrents on its own thread. `SessionManager.tickRestore` (`src/daemon/session_manager.zig:279`) adopts them in slices of 5 ms.
+- Files are deleted (`session_manager.zig:1102`) or moved (`:2031`) only after the ticket is saved. An unfinished deletion or move is repeated at the next start.
+- `TorrentSession.checkFiles` (`src/daemon/torrent_session.zig:1902`) stops a torrent whose files are missing, and creates nothing. This error is not saved, so the next start tries again.
+- `saveDoubt` (`:3025`) saves disk errors and the pieces that are not synced yet. Only those are read again after a restart.
+- A torrent that is complete when it starts announces `started`, not `completed`. Otherwise each restart would count as a download of every seed.
+- The torrent list needs less memory for each request. It failed above about 3,700 torrents.
+- `SqliteBackend` resets each cached statement. One that was left open blocked later writes. Failed writes are now logged with the reason, about once a minute.
+
+## Measured
+
+5,000 seeds of 1,500 pieces, ReleaseFast, on a machine with a load of about 20. The API answers after 0.1 s. All torrents seed after 14.5 s with a cold database, and after 6.9 s from the page cache. The slowest `app/version` request took 476 ms cold and 63 ms cached.
+
+## Tests
+
+- `zig build test-torrent-store` ends the daemon at every database write and at every pass of the main loop during an add, a move and a removal.
+- `zig build test-restart-e2e` stops real daemons with SIGTERM and SIGKILL in the middle of a download.
+- `tests/mutants.zon` has the seven bugs that were used to check the tests. One was missed at first: a missing disk when no piece is finished yet.
+
+## What Was Learned
+
+- The daemon allocates disk space for a file when it starts, also for a sparse file that is complete. A measurement with sparse files filled the disk of the test machine.
+- A test that fails is not proof until the reason was read. The first version of the list test failed because it had no event loop.
+
+## Remaining
+
+- A pause or a clean exit does not sync the last pieces. They are saved as doubtful and read again.
+- A known torrent that is added again with another path counts as complete without its files.
+- The torrent list reaches the 64 MiB limit of a request somewhere between 6,000 and 10,000 torrents.
+- One row for each finished piece makes the database large: 672 MiB for the 5,000 torrents.
+- `queue_positions` and `info_hash_v2` are no longer used by the daemon.
+- AGENTS.md still describes the shared `ResumeDb` connection, which is gone.

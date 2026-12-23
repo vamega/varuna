@@ -22,6 +22,7 @@ test {
     _ = @import("event_loop_health_test.zig");
     _ = @import("executor_lifetime_test.zig");
     _ = @import("io_backend_parity_test.zig");
+    _ = @import("io_random_test.zig");
     _ = @import("kqueue_mmap_io_test.zig");
     _ = @import("kqueue_posix_io_test.zig");
     _ = @import("memory_safety_validation_test.zig");
@@ -54,12 +55,15 @@ test {
     _ = @import("torrent_store_test.zig");
     _ = @import("torrent_store_crash_test.zig");
     _ = @import("sim_smart_ban_eventloop_test.zig");
+    _ = @import("sim_executors_test.zig");
+    _ = @import("sim_hostility_test.zig");
     _ = @import("sim_socketpair_test.zig");
     _ = @import("sim_swarm_test.zig");
     _ = @import("storage_writer_live_buggify_test.zig");
     _ = @import("storage_writer_test.zig");
     _ = @import("torrent_session_test.zig");
     _ = @import("torrent_sync_test.zig");
+    _ = @import("tracker_announce_test.zig");
     _ = @import("transfer_integration_test.zig");
     _ = @import("transport_disposition_test.zig");
     _ = @import("udp_tracker_test.zig");

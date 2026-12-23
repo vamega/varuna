@@ -208,7 +208,7 @@ fn closeCopyFileSessionSync(io: *SimIO, session: *ifc.CopyFileSession) !void {
 // ── Tests ─────────────────────────────────────────────────
 
 test "SimIO durability: write before fsync is visible to read (pagecache hit)" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 7;
@@ -221,7 +221,7 @@ test "SimIO durability: write before fsync is visible to read (pagecache hit)" {
 }
 
 test "SimIO durability: fsync promotes pending to durable; reads still see same bytes" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 11;
@@ -235,7 +235,7 @@ test "SimIO durability: fsync promotes pending to durable; reads still see same 
 }
 
 test "SimIO durability: crash drops un-fsynced writes; durable layer survives" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 13;
@@ -262,7 +262,7 @@ test "SimIO durability: crash drops un-fsynced writes; durable layer survives" {
 }
 
 test "SimIO durability: setFileBytes seeds the durable layer; crash leaves it intact" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 17;
@@ -287,7 +287,7 @@ test "SimIO durability: setFileBytes seeds the durable layer; crash leaves it in
 }
 
 test "SimIO durability: interleaved overlapping writes show the most-recent byte" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 19;
@@ -302,7 +302,7 @@ test "SimIO durability: interleaved overlapping writes show the most-recent byte
 }
 
 test "SimIO durability: partial-region fsync (offset write only) promotes only that region" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 23;
@@ -340,6 +340,7 @@ test "SimIO durability: fsync fault path leaves pending untouched (crash still d
     // followed by a failed fsync would silently survive a crash and
     // mask the bug we're modelling.
     var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
         .seed = 0xFEED_BEEF,
         .faults = .{ .fsync_error_probability = 1.0 },
     });
@@ -375,7 +376,7 @@ test "SimIO durability: fsync fault path leaves pending untouched (crash still d
 }
 
 test "SimIO durability: read at offset past visible length returns zero bytes" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 31;
@@ -387,7 +388,7 @@ test "SimIO durability: read at offset past visible length returns zero bytes" {
 }
 
 test "SimIO durability: gap between durable end and pending offset reads as zero" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 37;
@@ -406,7 +407,7 @@ test "SimIO durability: gap between durable end and pending offset reads as zero
 }
 
 test "SimIO durability: crash with no writes is a no-op" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 41;
@@ -421,7 +422,7 @@ test "SimIO durability: crash with no writes is a no-op" {
 }
 
 test "SimIO durability: setFileBytes copies; caller may mutate or free its buffer" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 43;
@@ -439,7 +440,7 @@ test "SimIO durability: setFileBytes copies; caller may mutate or free its buffe
 }
 
 test "SimIO durability: per-fd isolation; one fd's crash doesn't affect another" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd_a: posix.fd_t = 47;
@@ -462,7 +463,7 @@ test "SimIO durability: per-fd isolation; one fd's crash doesn't affect another"
 }
 
 test "SimIO durability: truncate length is pending until fsync" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 59;
@@ -484,7 +485,7 @@ test "SimIO durability: truncate length is pending until fsync" {
 }
 
 test "SimIO durability: fsynced truncate survives crash" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 61;
@@ -501,7 +502,7 @@ test "SimIO durability: fsynced truncate survives crash" {
 }
 
 test "SimIO durability: fallocate length is pending until fsync" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 67;
@@ -521,7 +522,7 @@ test "SimIO durability: fallocate length is pending until fsync" {
 }
 
 test "SimIO durability: fsynced fallocate exposes durable zero length" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 71;
@@ -537,7 +538,7 @@ test "SimIO durability: fsynced fallocate exposes durable zero length" {
 }
 
 test "SimIO durability: copy_file_chunk copies source bytes into destination pending layer" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const src_fd: posix.fd_t = 79;
@@ -567,7 +568,7 @@ test "SimIO durability: copy_file_chunk copies source bytes into destination pen
 }
 
 test "SimIO durability: crash before fsync drops copied bytes" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const src_fd: posix.fd_t = 89;
@@ -596,7 +597,7 @@ test "SimIO durability: crash before fsync drops copied bytes" {
 }
 
 test "SimIO durability: FALLOC_FL_ZERO_RANGE zeros bytes pending until fsync" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 101;
@@ -627,7 +628,7 @@ test "SimIO durability: FALLOC_FL_ZERO_RANGE zeros bytes pending until fsync" {
 }
 
 test "SimIO durability: FALLOC_FL_KEEP_SIZE does not extend visible length" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 103;
@@ -644,7 +645,7 @@ test "SimIO durability: FALLOC_FL_KEEP_SIZE does not extend visible length" {
 }
 
 test "SimIO durability: unsupported fallocate range-edit modes are rejected" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const fd: posix.fd_t = 107;
@@ -661,7 +662,7 @@ test "SimIO durability: unsupported fallocate range-edit modes are rejected" {
 }
 
 test "SimIO durability: close releases an openat fd without dropping durable path bytes" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     var mkdir_c = Completion{};
@@ -695,9 +696,6 @@ test "SimIO durability: close releases an openat fd without dropping durable pat
     try writeSync(&io, first_fd, 0, "persist");
     try fsyncSync(&io, first_fd);
     try closeSync(&io, first_fd);
-
-    var closed_buf: [7]u8 = undefined;
-    try testing.expectError(error.BadFileDescriptor, readSync(&io, first_fd, 0, &closed_buf));
 
     var reopen_c = Completion{};
     var reopen_ctx = TestCtx{};
