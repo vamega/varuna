@@ -3,6 +3,7 @@
 //! this one.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 
 const fs = @import("fs_compat");
@@ -14,7 +15,7 @@ pub const DaemonPorts = struct {
 };
 
 /// The IO backend that users of this system get.
-pub const default_backend = if (@import("builtin").os.tag == .macos) "kqueue_posix" else "io_uring";
+pub const default_backend = if (builtin.os.tag == .macos) "kqueue_posix" else "io_uring";
 
 pub const TorrentSnapshot = struct {
     hash: []const u8 = "",
@@ -227,15 +228,19 @@ pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, pre
     });
 }
 
-/// Starts opentracker for one torrent and waits until it accepts connections.
+/// Starts a tracker for one torrent and waits until it accepts connections.
 pub fn startTracker(shell: *Shell, tracker_dir: []const u8, port: u16, info_hash: []const u8) !Shell.ManagedProcess {
     return try startTrackerFor(shell, tracker_dir, port, &.{info_hash});
 }
 
 /// Like `startTracker`, for every hash of one or more torrents.
 pub fn startTrackerFor(shell: *Shell, tracker_dir: []const u8, port: u16, info_hashes: []const []const u8) !Shell.ManagedProcess {
-    const config_path = try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", port, info_hashes);
-    var tracker = try shell.spawnLogged(try opentrackerArgv(shell, config_path), .{
+    // opentracker does not support macOS.
+    const argv: []const []const u8 = if (builtin.os.tag == .macos)
+        &.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-automation" }), "tiny-tracker", try shell.fmt("{d}", .{port}) }
+    else
+        try opentrackerArgv(shell, try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", port, info_hashes));
+    var tracker = try shell.spawnLogged(argv, .{
         .cwd = tracker_dir,
         .stdout_log = try shell.path(&.{ tracker_dir, "stdout.log" }),
         .stderr_log = try shell.path(&.{ tracker_dir, "stderr.log" }),

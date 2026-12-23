@@ -885,7 +885,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .up_limit = if (info.ul_limit > 0) std.math.cast(i64, info.ul_limit) orelse -1 else -1,
                 .eta = info.eta orelse compat.unknown_eta,
                 .hash = info.info_hash_hex[0..],
-                .infohash_v1 = info.info_hash_hex[0..],
+                .infohash_v1 = compat.infoHashV1(&info.info_hash_hex, v2_str),
                 .infohash_v2 = v2_str,
                 .name = json_response.text(info.name),
                 .ratio = .{ .value = info.ratio },
@@ -1639,8 +1639,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 el.running = false;
                 signal.requestShutdown();
             } else {
-                el.draining = true;
-                el.drain_deadline = Clock.realClock().now() + @as(i64, @intCast(timeout));
+                el.startDraining(timeout);
                 // The event loop requests the shutdown when the drain ends.
             }
 
@@ -2512,6 +2511,13 @@ test "serializeTorrentInfo includes v2 info hash when present" {
 
     // v2 hash should be the 64-char hex representation
     try std.testing.expect(std.mem.indexOf(u8, body, "\"infohash_v2\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"infohash_v1\":\"5555555555555555555555555555555555555555\"") != null);
+
+    json.clearRetainingCapacity();
+    var pure_v2 = stat;
+    pure_v2.info_hash_hex = "000102030405060708090a0b0c0d0e0f10111213".*;
+    try serializeTorrentInfo(allocator, &json, pure_v2);
+    try std.testing.expect(std.mem.indexOf(u8, json.items, "\"infohash_v1\":\"\"") != null);
 }
 
 test "serializeTorrentInfo omits v2 info hash for pure v1 torrent" {

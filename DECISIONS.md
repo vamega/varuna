@@ -879,3 +879,23 @@ Reasoning:
 
 Follow-up triggers:
 - If a tracker or web seed needs a login from the URL, add an `Authorization` header in the executor.
+
+### 2026-12-23: Property Tests With Hegel
+
+Context:
+Parsers read what trackers, peers and users send. The hand-written fuzz tests feed random bytes, which most parsers refuse at the first byte, and they check only that nothing crashes. A property test makes structured input, checks what the result means, and shortens the input that fails.
+
+Decision:
+- Use `hegel-zig` 0.1.0 with `libhegel` 0.48.0, both pinned by hash. Only the test binary of `zig build test-properties` links it.
+- The engine is a prebuilt native library. Nix fetches it once into the store and names it in `VARUNA_LIBHEGEL`. `build.zig` never downloads it. Without the variable the build works, and says that the property tests were skipped.
+- `zig build test` runs 100 inputs for each property, `verify` 2,000, `verify -- --full` 5,000. The six slow ones get a fiftieth of that, but at least 100.
+- Each property has at least one mutant in `tests/mutants.zon`, so that it is known to fail.
+- `tests/properties/harness.zig` turns a crash, an endless loop, a leak and a too large allocation into an ordinary failure, because the library cannot survive them.
+
+Reasoning:
+- Shortening is what makes a failure readable, and it is the part that is expensive to write. Hegel shortens through the choices of the generator, so generators need no code for it.
+- The earlier `std.testing.fuzz` tests misread their corpora and checked almost nothing, and nobody noticed. Hence the mutants.
+
+Follow-up triggers:
+- If `hegel-zig` does not follow the next Zig release, keep the generators and replace the engine: only `harness.zig` and the `draw` calls depend on it.
+- If the prebuilt library is no longer acceptable, build it from source in Nix.

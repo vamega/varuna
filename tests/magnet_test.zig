@@ -11,6 +11,7 @@ const fake_swarm = @import("fake_swarm.zig");
 const Tracker = fake_swarm.Tracker;
 const Peer = fake_swarm.Peer;
 
+const mse = varuna.crypto.mse;
 const EventLoop = varuna.io.event_loop.EventLoop;
 const MetadataFetch = varuna.io.metadata_handler.AsyncMetadataFetch;
 const MainLoop = varuna.daemon.main_loop.MainLoopOf(varuna.io.backend.RealIO);
@@ -70,7 +71,7 @@ const World = struct {
 
         self.tracker = .{ .server = .{ .listener = try .init() } };
         for (&self.peers, &self.ports) |*peer, *port| {
-            peer.* = .{ .server = .{ .listener = try .init() }, .info = self.info };
+            peer.* = .{ .server = .{ .listener = try .init() }, .info = self.info, .hashes = .{digest} };
             port.* = peer.server.listener.port;
         }
         return self;
@@ -193,6 +194,39 @@ test "removing a torrent whose tracker does not answer returns at once" {
     }
 }
 
+test "an idle daemon that stops says goodbye to its tracker, but not for long" {
+    const signal = varuna.io.signal;
+    for ([_]bool{ true, false }) |tracker_answers| {
+        errdefer std.debug.print("tracker answers: {}\n", .{tracker_answers});
+        const w = try World.create(.{});
+        defer w.destroy();
+        try w.add();
+        try w.waitFor(&w.tracker.announces, 1);
+        for (0..5) |_| try w.tick();
+        if (!tracker_answers) w.tracker.status = null;
+
+        try w.el.installSignalFd();
+        defer signal.uninstallForTest();
+        try posix.raise(posix.SIG.TERM);
+        for (0..patience) |_| {
+            if (signal.isShutdownRequested()) break;
+            _ = w.loop.beginDrain();
+            try w.tick();
+            if (tracker_answers or w.tracker.announces < 2 or w.el.goodbye_deadline == 0) continue;
+            // It waits for the answer.
+            for (0..5) |_| try w.tick();
+            try testing.expect(w.el.running);
+            try testing.expect(w.el.goodbye_deadline < w.el.drain_deadline);
+            w.el.goodbye_deadline = 0;
+            // Now it stops at once, not when the request or the drain times out.
+            for (0..10) |_| if (!signal.isShutdownRequested()) try w.tick();
+            try testing.expect(signal.isShutdownRequested());
+        } else return error.TestTimedOut;
+        try testing.expectEqual(2, w.tracker.announces);
+        try testing.expect(std.mem.indexOf(u8, w.tracker.request(), "event=stopped") != null);
+    }
+}
+
 test "a magnet link becomes a download" {
     const w = try World.create(.{});
     defer w.destroy();
@@ -204,6 +238,35 @@ test "a magnet link becomes a download" {
     try w.expectMetadata();
     // The peers are known already: the download does not wait for the tracker.
     try w.waitFor(&w.peers[0].server.accepted, 2);
+}
+
+test "metadata is asked for with the encryption that is set" {
+    const Case = struct { mode: mse.EncryptionMode, peer_needs_encryption: bool, connections: u32, gets_metadata: bool = true };
+    for ([_]Case{
+        .{ .mode = .forced, .peer_needs_encryption = true, .connections = 1 },
+        .{ .mode = .preferred, .peer_needs_encryption = true, .connections = 1 },
+        .{ .mode = .preferred, .peer_needs_encryption = false, .connections = 2 },
+        .{ .mode = .forced, .peer_needs_encryption = false, .connections = 1, .gets_metadata = false },
+    }) |case| {
+        errdefer std.debug.print("case: {any}\n", .{case});
+        const w = try World.create(.{});
+        defer w.destroy();
+        w.el.encryption_mode = case.mode;
+        w.peers[0].needs_encryption = case.peer_needs_encryption;
+        w.tracker.peers = w.ports[0..1];
+        try w.add();
+        if (case.gets_metadata) {
+            try w.waitFor(&w.peers[0].pieces_sent, 1);
+            try testing.expectEqual(case.connections, w.peers[0].server.accepted);
+            try w.waitForState(.downloading);
+            try w.expectMetadata();
+        } else {
+            try w.waitFor(&w.peers[0].server.accepted, 1);
+            for (0..10) |_| try w.tick();
+            try testing.expectEqual(case.connections, w.peers[0].server.accepted);
+            try testing.expectEqual(0, w.peers[0].pieces_sent);
+        }
+    }
 }
 
 test "a magnet link whose tracker knows no peers waits before it asks again" {

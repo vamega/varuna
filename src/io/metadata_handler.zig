@@ -10,6 +10,8 @@ const ut_metadata = @import("../net/ut_metadata.zig");
 const metadata_progress = @import("../net/metadata_progress.zig");
 const ext = @import("../net/extensions.zig");
 const pw = @import("../net/peer_wire.zig");
+const mse = @import("../crypto/mse.zig");
+const Random = @import("../runtime/random.zig").Random;
 
 const io_interface = @import("io_interface.zig");
 const backend = @import("backend.zig");
@@ -55,8 +57,14 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         /// peer connections. Borrowed.
         bind_device: ?[]const u8 = null,
         bind_address: ?[]const u8 = null,
+        /// As for all other peer connections. A mode that starts with an MSE
+        /// handshake needs `random`, which is borrowed.
+        encryption_mode: mse.EncryptionMode = .disabled,
+        random: ?*Random = null,
 
         peers: std.ArrayList(net.Address),
+        /// Peers to try once more, without encryption.
+        plaintext_peers: std.ArrayList(u32) = .empty,
         next_peer_idx: u32 = 0,
         peers_attempted: u32 = 0,
         peers_with_metadata: u32 = 0,
@@ -92,6 +100,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             free,
             socket_creating,
             connecting,
+            mse_handshake,
             handshake_send,
             handshake_recv,
             ext_handshake_send,
@@ -110,11 +119,15 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             waiting_since: ?i64 = null,
             /// What this peer has sent of the info dictionary.
             assembler: ?ut_metadata.MetadataAssembler = null,
+            is_plaintext: bool = false,
+            /// Until the MSE handshake is over.
+            mse_handshake: ?*mse.MseInitiatorHandshake = null,
+            crypto: mse.PeerCrypto = .plaintext,
 
             // Buffers are heap-allocated to avoid bloating the struct.
             // Allocated on slot activation, freed on slot release.
             send_buf: ?[]u8 = null,
-            send_len: u32 = 0,
+            unsent: []const u8 = &.{},
             recv_buf: ?[]u8 = null,
             recv_len: u32 = 0,
 
@@ -505,11 +518,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         // ── Connection ─────────────────────────────────────────
 
-        fn connectPeer(self: *Self, slot_idx: u8) void {
-            const peer_idx = self.next_peer_idx;
-            self.next_peer_idx += 1;
-            self.peers_attempted += 1;
-
+        fn connectPeer(self: *Self, slot_idx: u8, peer_idx: u32, is_plaintext: bool) void {
             const addr = self.peers.items[peer_idx];
             const family: u32 = addr.any.family;
 
@@ -518,6 +527,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .state = .socket_creating,
                 .fd = -1,
                 .peer_idx = peer_idx,
+                .is_plaintext = is_plaintext,
                 .assembler = .init(self.allocator, self.info_hash),
             };
             self.active_slots += 1;
@@ -563,7 +573,40 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 return;
             }
 
-            // Build BT handshake into send_buf
+            if (slot.is_plaintext) return self.sendHandshake(slot, slot_idx);
+
+            const handshake = self.allocator.create(mse.MseInitiatorHandshake) catch {
+                self.releaseSlot(slot_idx);
+                return;
+            };
+            handshake.* = .init(self.random.?, self.info_hash, self.encryption_mode);
+            slot.mse_handshake = handshake;
+            slot.state = .mse_handshake;
+            self.continueMseHandshake(slot, slot_idx, handshake.start());
+        }
+
+        fn continueMseHandshake(self: *Self, slot: *Slot, slot_idx: u8, action: mse.MseAction) void {
+            switch (action) {
+                .send => |bytes| {
+                    slot.unsent = bytes;
+                    self.submitSend(slot, slot_idx);
+                },
+                .recv => |buf| self.submitRecv(slot, slot_idx, buf),
+                .complete => {
+                    slot.crypto = slot.mse_handshake.?.result();
+                    self.allocator.destroy(slot.mse_handshake.?);
+                    slot.mse_handshake = null;
+                    slot.waiting_since = null;
+                    self.sendHandshake(slot, slot_idx);
+                },
+                .failed => |err| {
+                    log.debug("metadata: no encryption with {f}: {t}", .{ self.peers.items[slot.peer_idx], err });
+                    self.releaseSlot(slot_idx);
+                },
+            }
+        }
+
+        fn sendHandshake(self: *Self, slot: *Slot, slot_idx: u8) void {
             const send_buf = slot.send_buf orelse {
                 self.releaseSlot(slot_idx);
                 return;
@@ -576,10 +619,9 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             send_buf[20 + ext.reserved_byte] |= ext.reserved_mask;
             @memcpy(send_buf[28..48], &self.info_hash);
             @memcpy(send_buf[48..68], &self.peer_id);
-            slot.send_len = 68;
             slot.state = .handshake_send;
 
-            self.submitSend(slot, slot_idx);
+            self.sendMessage(slot, slot_idx, 68);
         }
 
         fn onSendComplete(self: *Self, slot: *Slot, slot_idx: u8, res: i32) void {
@@ -589,30 +631,22 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 return;
             }
 
-            // Handle partial sends
-            const bytes_sent: u32 = @intCast(res);
-            if (bytes_sent < slot.send_len) {
-                // Shift remaining data to front of buffer
-                const send_buf = slot.send_buf orelse {
-                    self.releaseSlot(slot_idx);
-                    return;
-                };
-                const remaining = slot.send_len - bytes_sent;
-                std.mem.copyForwards(u8, send_buf[0..remaining], send_buf[bytes_sent..slot.send_len]);
-                slot.send_len = remaining;
+            slot.unsent = slot.unsent[@intCast(res)..];
+            if (slot.unsent.len > 0) {
                 self.submitSend(slot, slot_idx);
                 return;
             }
 
             // Send complete -- advance state
             switch (slot.state) {
+                .mse_handshake => self.continueMseHandshake(slot, slot_idx, slot.mse_handshake.?.feedSend()),
                 .handshake_send => {
                     // Start receiving peer's handshake (68 bytes)
                     slot.state = .handshake_recv;
                     slot.recv_len = 0;
                     slot.recv_expected = 68;
                     slot.reading_msg_header = false;
-                    self.submitRecv(slot, slot_idx);
+                    self.recvMessage(slot, slot_idx);
                 },
                 .ext_handshake_send => {
                     // Start receiving extension handshake reply
@@ -621,7 +655,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     slot.recv_expected = 4; // BT message length header
                     slot.reading_msg_header = true;
                     slot.msgs_skipped = 0;
-                    self.submitRecv(slot, slot_idx);
+                    self.recvMessage(slot, slot_idx);
                 },
                 .piece_request_send => {
                     // Wait for piece data response
@@ -630,7 +664,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     slot.recv_expected = 4; // BT message length header
                     slot.reading_msg_header = true;
                     slot.msgs_skipped = 0;
-                    self.submitRecv(slot, slot_idx);
+                    self.recvMessage(slot, slot_idx);
                 },
                 else => {
                     self.releaseSlot(slot_idx);
@@ -646,12 +680,17 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             }
 
             const bytes_received: u32 = @intCast(res);
+            if (slot.mse_handshake) |handshake| {
+                self.continueMseHandshake(slot, slot_idx, handshake.feedRecv(bytes_received));
+                return;
+            }
+            slot.crypto.decryptBuf(slot.recv_buf.?[slot.recv_len..][0..bytes_received]);
             slot.recv_len += bytes_received;
 
             // Check if we have received enough data
             if (slot.recv_len < slot.recv_expected) {
                 // Need more data
-                self.submitRecv(slot, slot_idx);
+                self.recvMessage(slot, slot_idx);
                 return;
             }
 
@@ -725,9 +764,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             send_buf[5] = ext.handshake_sub_id;
             @memcpy(send_buf[6 .. 6 + ext_payload.len], ext_payload);
 
-            slot.send_len = frame_len;
             slot.state = .ext_handshake_send;
-            self.submitSend(slot, slot_idx);
+            self.sendMessage(slot, slot_idx, frame_len);
         }
 
         /// Process a BT message received during ext_handshake_recv or piece_recv.
@@ -752,7 +790,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                         self.releaseSlot(slot_idx);
                         return;
                     }
-                    self.submitRecv(slot, slot_idx);
+                    self.recvMessage(slot, slot_idx);
                     return;
                 }
 
@@ -773,7 +811,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 slot.reading_msg_header = false;
                 slot.recv_len = 4; // keep the header bytes
                 slot.recv_expected = 4 + msg_len;
-                self.submitRecv(slot, slot_idx);
+                self.recvMessage(slot, slot_idx);
                 return;
             }
 
@@ -959,9 +997,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             send_buf[5] = slot.ut_metadata_id;
             @memcpy(send_buf[6 .. 6 + req_payload.len], req_payload);
 
-            slot.send_len = frame_len;
             slot.state = .piece_request_send;
-            self.submitSend(slot, slot_idx);
+            self.sendMessage(slot, slot_idx, frame_len);
         }
 
         fn sendReject(_: *Self, _: *Slot, _: u8, _: u32) void {
@@ -1006,6 +1043,10 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
             if (slot.state == .free) return;
 
+            // A peer that does not know MSE hangs up, or waits for a handshake.
+            if (slot.mse_handshake != null and self.encryption_mode == .preferred and !slot.closing and !self.done) {
+                self.plaintext_peers.append(self.allocator, slot.peer_idx) catch {};
+            }
             slot.closing = true;
             if (slot.op_in_flight and !slot.cancel_in_flight) {
                 slot.cancel_in_flight = true;
@@ -1038,6 +1079,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (slot.send_buf) |buf| self.allocator.free(buf);
             if (slot.recv_buf) |buf| self.allocator.free(buf);
             if (slot.assembler) |*assembler| assembler.deinit();
+            if (slot.mse_handshake) |handshake| self.allocator.destroy(handshake);
 
             slot.* = Slot{};
 
@@ -1054,8 +1096,15 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         /// such peers and without connections, the fetch is over.
         fn fillSlots(self: *Self) void {
             for (&self.slots, 0..) |*slot, i| {
-                while (slot.state == .free and self.next_peer_idx < self.peers.items.len) {
-                    self.connectPeer(@intCast(i));
+                while (slot.state == .free) {
+                    if (self.next_peer_idx < self.peers.items.len) {
+                        const peer_idx = self.next_peer_idx;
+                        self.next_peer_idx += 1;
+                        self.peers_attempted += 1;
+                        self.connectPeer(@intCast(i), peer_idx, !self.encryption_mode.initiates());
+                    } else {
+                        self.connectPeer(@intCast(i), self.plaintext_peers.pop() orelse break, true);
+                    }
                 }
             }
             if (self.active_slots > 0) return;
@@ -1067,20 +1116,23 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             slot.recv_len = 0;
             slot.recv_expected = 4;
             slot.reading_msg_header = true;
-            self.submitRecv(slot, slot_idx);
+            self.recvMessage(slot, slot_idx);
         }
 
         // ── io_uring SQE submission ───────────────────────────
 
-        fn submitSend(self: *Self, slot: *Slot, slot_idx: u8) void {
-            const send_buf = slot.send_buf orelse {
-                self.releaseSlot(slot_idx);
-                return;
-            };
+        /// Send the first `len` bytes of the send buffer.
+        fn sendMessage(self: *Self, slot: *Slot, slot_idx: u8, len: usize) void {
+            const message = slot.send_buf.?[0..len];
+            slot.crypto.encryptBuf(message);
+            slot.unsent = message;
+            self.submitSend(slot, slot_idx);
+        }
 
+        fn submitSend(self: *Self, slot: *Slot, slot_idx: u8) void {
             slot.op_in_flight = true;
             self.io.send(
-                .{ .fd = slot.fd, .buf = send_buf[0..slot.send_len] },
+                .{ .fd = slot.fd, .buf = slot.unsent },
                 &slot.completion,
                 self,
                 metadataSendComplete,
@@ -1091,15 +1143,15 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             };
         }
 
-        fn submitRecv(self: *Self, slot: *Slot, slot_idx: u8) void {
-            const recv_buf = slot.recv_buf orelse {
-                self.releaseSlot(slot_idx);
-                return;
-            };
+        /// Receive what is missing of `recv_expected`.
+        fn recvMessage(self: *Self, slot: *Slot, slot_idx: u8) void {
+            self.submitRecv(slot, slot_idx, slot.recv_buf.?[slot.recv_len..slot.recv_expected]);
+        }
 
+        fn submitRecv(self: *Self, slot: *Slot, slot_idx: u8, buf: []u8) void {
             slot.op_in_flight = true;
             self.io.recv(
-                .{ .fd = slot.fd, .buf = recv_buf[slot.recv_len..slot.recv_expected] },
+                .{ .fd = slot.fd, .buf = buf },
                 &slot.completion,
                 self,
                 metadataRecvComplete,
@@ -1132,6 +1184,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             if (self.result_bytes) |bytes| self.allocator.free(bytes);
             self.peers.deinit(self.allocator);
+            self.plaintext_peers.deinit(self.allocator);
             if (self.ending_count) |count| count.* -= 1;
             self.allocator.destroy(self);
         }

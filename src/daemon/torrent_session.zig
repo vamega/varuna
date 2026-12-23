@@ -500,6 +500,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         const TrackerRequest = struct {
             kind: Kind,
+            swarm_hash: [20]u8,
             handle: Handle,
 
             const Kind = enum { announce, scrape };
@@ -1384,15 +1385,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Compute a deterministic jitter delay in milliseconds for the initial announce.
         /// Uses info_hash bytes for deterministic spread, capped at 5 seconds.
-        /// BEP 52: return the v2 info-hash truncated to its first 20 bytes for
-        /// use as a DHT key. Returns null for pure-v1 torrents. The DHT mainline
-        /// only supports 20-byte keys, so v2 hashes (32 bytes / SHA-256) are
-        /// truncated per BEP 52's DHT integration guidance.
+        /// The second swarm of a hybrid torrent: trackers and the DHT know it
+        /// by the start of the v2 hash (BEP 52). The swarm of any other torrent
+        /// is `info_hash`.
         pub fn dhtV2HashTruncated(self: *const Self) ?[20]u8 {
             const full_v2 = self.info_hash_v2 orelse return null;
             var truncated: [20]u8 = undefined;
             @memcpy(&truncated, full_v2[0..20]);
-            return truncated;
+            return if (std.mem.eql(u8, &truncated, &self.info_hash)) null else truncated;
         }
 
         /// Register this torrent's info-hash(es) for DHT peer discovery.
@@ -2190,22 +2190,26 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .left = self.trackerBytesLeft(),
                 .event = event,
                 .key = self.tracker_key,
-                .info_hash_v2 = self.info_hash_v2,
             };
         }
 
-        fn submitTrackerJob(self: *Self, url: []const u8, kind: TrackerRequest.Kind, on_complete: HttpExecutor.CompletionFn) !void {
+        /// The swarms of this torrent, each with its own announce.
+        fn swarmHashes(self: *const Self) [2]?[20]u8 {
+            return .{ self.info_hash, self.dhtV2HashTruncated() };
+        }
+
+        fn submitTrackerJob(self: *Self, url: []const u8, kind: TrackerRequest.Kind, swarm_hash: [20]u8, on_complete: HttpExecutor.CompletionFn) !void {
             const executor = self.tracker_executor orelse return error.MissingTrackerExecutor;
             try self.tracker_requests.ensureUnusedCapacity(self.allocator, 1);
             const handle = try executor.submit(try .init(@ptrCast(self), on_complete, try Url.parse(url)));
-            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .handle = .{ .http = handle } });
+            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .swarm_hash = swarm_hash, .handle = .{ .http = handle } });
         }
 
         fn submitUdpTrackerJob(self: *Self, job: UdpTrackerExecutor.Job, kind: TrackerRequest.Kind) !void {
             const executor = self.udp_tracker_executor orelse return error.MissingTrackerExecutor;
             try self.tracker_requests.ensureUnusedCapacity(self.allocator, 1);
             const handle = try executor.submit(job);
-            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .handle = .{ .udp = handle } });
+            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .swarm_hash = job.info_hash, .handle = .{ .udp = handle } });
         }
 
         /// Whether an announce or a scrape waits for an answer.
@@ -2216,13 +2220,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return false;
         }
 
-        /// Every tracker callback of this session starts with this.
-        fn trackerRequestEnded(self: *Self, handle: TrackerRequest.Handle) void {
+        /// Every tracker callback of this session starts with this. Returns the
+        /// swarm that the request was about.
+        fn trackerRequestEnded(self: *Self, handle: TrackerRequest.Handle) [20]u8 {
             for (self.tracker_requests.items, 0..) |request, i| {
                 if (!std.meta.eql(request.handle, handle)) continue;
-                _ = self.tracker_requests.swapRemove(i);
-                return;
+                return self.tracker_requests.swapRemove(i).swarm_hash;
             }
+            unreachable; // only `cancelTrackerRequests` forgets a request, and then no callback runs
         }
 
         /// None of the callbacks runs after this.
@@ -2258,8 +2263,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Does not block on responses — just submits the jobs and returns.
         pub fn scheduleStoppedAnnounce(self: *Self) void {
             const request = self.makeAnnounceRequest(.stopped) orelse return;
-            // Fire-and-forget: the callbacks ignore their context, so these
-            // requests may outlive the session.
+            // These requests may outlive the session, so their callbacks get the
+            // event loop.
             self.scheduleStoppedAnnounceJobs(request) catch |err| {
                 std.log.warn("failed to schedule stopped announce: {s}", .{@errorName(err)});
             };
@@ -2268,13 +2273,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn scheduleStoppedAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
             const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
+            const sel = self.shared_event_loop orelse return error.NoEventLoop;
 
             var submitted: u32 = 0;
-            for (tracker_urls) |tracker_url| {
+            defer sel.goodbyes_in_flight += submitted;
+            for (tracker_urls) |tracker_url| for (self.swarmHashes()) |swarm_hash| {
                 var request = base_request;
                 request.announce_url = tracker_url;
+                request.info_hash = swarm_hash orelse continue;
 
-                if (self.udpAnnounceJob(request, udpStoppedAnnounceComplete)) |job| {
+                if (self.udpAnnounceJob(request, udpStoppedAnnounceComplete)) |announce_job| {
+                    var job = announce_job;
+                    job.context = @ptrCast(sel);
                     _ = self.udp_tracker_executor.?.submit(job) catch continue;
                     submitted += 1;
                     continue;
@@ -2283,10 +2293,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
                 const executor = self.tracker_executor orelse continue;
-                const job = HttpExecutor.Job.init(@ptrCast(self), stoppedAnnounceComplete, Url.parse(url) catch continue) catch continue;
+                const job = HttpExecutor.Job.init(@ptrCast(sel), stoppedAnnounceComplete, Url.parse(url) catch continue) catch continue;
                 _ = executor.submit(job) catch continue;
                 submitted += 1;
-            }
+            };
 
             if (submitted == 0) return error.NoTrackers;
         }
@@ -2297,9 +2307,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             var submitted: u32 = 0;
 
-            for (tracker_urls) |tracker_url| {
+            for (tracker_urls) |tracker_url| for (self.swarmHashes()) |swarm_hash| {
                 var request = base_request;
                 request.announce_url = tracker_url;
+                request.info_hash = swarm_hash orelse continue;
 
                 if (self.udpAnnounceJob(request, udpAnnounceComplete)) |job| {
                     self.submitUdpTrackerJob(job, .announce) catch continue;
@@ -2309,9 +2320,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
-                self.submitTrackerJob(url, .announce, announceComplete) catch continue;
+                self.submitTrackerJob(url, .announce, request.info_hash, announceComplete) catch continue;
                 submitted += 1;
-            }
+            };
 
             if (submitted == 0) return error.NoTrackers;
             self.unconfirmed_event = base_request.event;
@@ -2350,18 +2361,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn udpAnnounceComplete(context: *anyopaque, result: UdpTrackerExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            self.trackerRequestEnded(.{ .udp = result.handle });
+            const swarm_hash = self.trackerRequestEnded(.{ .udp = result.handle });
 
             const udp_mod = @import("../tracker/udp.zig");
             const body = if (result.err == null) result.body orelse "" else "";
             const ann_resp = udp_mod.AnnounceResponse.decode(body) catch return self.announceFailed();
             const peers = ann_resp.parsePeers(self.allocator) catch return self.announceFailed();
             defer self.allocator.free(peers);
-            self.announceAnswered(ann_resp.interval, peers);
+            self.announceAnswered(swarm_hash, ann_resp.interval, peers);
         }
 
         /// A tracker answered an announce of this session.
-        fn announceAnswered(self: *Self, interval: u32, peers: []const tracker.announce.Peer) void {
+        fn announceAnswered(self: *Self, swarm_hash: [20]u8, interval: u32, peers: []const tracker.announce.Peer) void {
             const el = self.shared_event_loop orelse return;
             self.announce_answered = true;
             self.failed_announces = 0;
@@ -2376,7 +2387,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (self.torrent_id_in_shared) |tid| {
-                el.enqueueAnnounceResult(tid, addrs) catch self.allocator.free(addrs);
+                el.enqueueAnnounceResult(tid, swarm_hash, addrs) catch self.allocator.free(addrs);
                 return;
             }
             defer self.allocator.free(addrs);
@@ -2407,11 +2418,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.pending_peers = all;
         }
 
-        fn udpStoppedAnnounceComplete(_: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {}
+        fn udpStoppedAnnounceComplete(context: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {
+            const sel: *EventLoop = @ptrCast(@alignCast(context));
+            sel.goodbyes_in_flight -= 1;
+        }
 
         fn announceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            self.trackerRequestEnded(.{ .http = result.handle });
+            const swarm_hash = self.trackerRequestEnded(.{ .http = result.handle });
 
             // Stage 2 zero-alloc: parse the bencoded response into a stack-
             // allocated bump arena.  Typical announces are small (compact peer
@@ -2423,10 +2437,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
 
             const resp = tracker.announce.parseResponse(fba.allocator(), result.body orelse "") catch return self.announceFailed();
-            self.announceAnswered(resp.interval, resp.peers);
+            self.announceAnswered(swarm_hash, resp.interval, resp.peers);
         }
 
-        fn stoppedAnnounceComplete(_: *anyopaque, _: HttpExecutor.RequestResult) void {}
+        fn stoppedAnnounceComplete(context: *anyopaque, _: HttpExecutor.RequestResult) void {
+            const sel: *EventLoop = @ptrCast(@alignCast(context));
+            sel.goodbyes_in_flight -= 1;
+        }
 
         /// Trigger a periodic event-less announce when the active torrent's
         /// announce interval has elapsed. Safe to call from the daemon's
@@ -2464,19 +2481,20 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleScrape(self: *Self) !void {
-            const session = &(self.session orelse return error.MissingSession);
+            // The numbers of one swarm: the clients of a hybrid torrent are in both.
+            const swarm_hash = self.swarmHashes()[0].?;
             const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
             for (tracker_urls) |announce_url| {
-                if (self.udpScrapeJob(announce_url, session.metainfo.info_hash)) |job| {
+                if (self.udpScrapeJob(announce_url, swarm_hash)) |job| {
                     self.submitUdpTrackerJob(job, .scrape) catch continue;
                     continue;
                 }
 
-                const scrape_url = tracker.scrape.buildScrapeUrl(self.allocator, announce_url, session.metainfo.info_hash) catch continue;
+                const scrape_url = tracker.scrape.buildScrapeUrl(self.allocator, announce_url, swarm_hash) catch continue;
                 defer self.allocator.free(scrape_url);
-                self.submitTrackerJob(scrape_url, .scrape, scrapeComplete) catch continue;
+                self.submitTrackerJob(scrape_url, .scrape, swarm_hash, scrapeComplete) catch continue;
             }
         }
 
@@ -2498,7 +2516,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn udpScrapeComplete(context: *anyopaque, result: UdpTrackerExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            self.trackerRequestEnded(.{ .udp = result.handle });
+            _ = self.trackerRequestEnded(.{ .udp = result.handle });
 
             if (result.err) |_| return;
             const body = result.body orelse return;
@@ -2519,12 +2537,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn scrapeComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            self.trackerRequestEnded(.{ .http = result.handle });
+            const swarm_hash = self.trackerRequestEnded(.{ .http = result.handle });
             if (result.body) |body| {
                 self.mutex.lock();
                 defer self.mutex.unlock();
-                const session = &(self.session orelse return);
-                if (tracker.scrape.parseScrapeResponse(self.allocator, body, session.metainfo.info_hash)) |scrape_result| {
+                if (tracker.scrape.parseScrapeResponse(self.allocator, body, swarm_hash)) |scrape_result| {
                     self.scrape_result = scrape_result;
                 } else |_| {}
             }

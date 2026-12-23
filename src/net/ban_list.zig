@@ -39,17 +39,19 @@ pub const BanList = struct {
         created_at: i64, // unix timestamp
     };
 
-    pub const Ipv4Range = struct {
-        start: u32,
-        end: u32,
-        source: BanSource,
-    };
+    pub const Ipv4Range = RangeOf(u32);
+    pub const Ipv6Range = RangeOf(u128);
 
-    pub const Ipv6Range = struct {
-        start: u128,
-        end: u128,
-        source: BanSource,
-    };
+    fn RangeOf(comptime Int: type) type {
+        return struct {
+            start: Int,
+            end: Int,
+            source: BanSource,
+            /// The highest end up to here in the sorted list. Ranges can overlap,
+            /// so the one that starts last before an address need not have it.
+            highest_end: Int = 0,
+        };
+    }
 
     /// Compact key for the hash map: 1 byte family tag + up to 16 bytes address.
     /// IPv4: [4, a, b, c, d, 0, 0, ...] (17 bytes total)
@@ -110,10 +112,10 @@ pub const BanList = struct {
         // O(log n) range check
         if (key[0] == 4) {
             const ip = ipv4FromKey(key);
-            return rangeContains(Ipv4Range, u32, self.ipv4_ranges.items, ip);
+            return rangeContains(u32, self.ipv4_ranges.items, ip);
         } else if (key[0] == 6) {
             const ip = ipv6FromKey(key);
-            return rangeContains(Ipv6Range, u128, self.ipv6_ranges.items, ip);
+            return rangeContains(u128, self.ipv6_ranges.items, ip);
         }
         return false;
     }
@@ -188,9 +190,7 @@ pub const BanList = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        try self.ipv4_ranges.append(self.allocator, .{ .start = start, .end = end, .source = source });
-        std.mem.sort(Ipv4Range, self.ipv4_ranges.items, {}, ipv4RangeLessThan);
-        self.generation += 1;
+        try self.addRange(u32, &self.ipv4_ranges, .{ .start = start, .end = end, .source = source });
     }
 
     /// Add a CIDR range ban (IPv6). Thread-safe.
@@ -198,14 +198,33 @@ pub const BanList = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        try self.ipv6_ranges.append(self.allocator, .{ .start = start, .end = end, .source = source });
-        std.mem.sort(Ipv6Range, self.ipv6_ranges.items, {}, ipv6RangeLessThan);
+        try self.addRange(u128, &self.ipv6_ranges, .{ .start = start, .end = end, .source = source });
+    }
+
+    fn addRange(self: *BanList, comptime Int: type, ranges: *std.ArrayList(RangeOf(Int)), range: RangeOf(Int)) !void {
+        if (range.start > range.end) return error.InvalidRange;
+        // Filter files are sorted, so this is mostly the end.
+        const at = firstAfter(Int, ranges.items, range.start);
+        try ranges.insert(self.allocator, at, range);
+        updateHighestEnds(Int, ranges.items, at);
         self.generation += 1;
+    }
+
+    fn updateHighestEnds(comptime Int: type, ranges: []RangeOf(Int), from: usize) void {
+        var highest: Int = if (from == 0) 0 else ranges[from - 1].highest_end;
+        for (ranges[from..]) |*range| {
+            highest = @max(highest, range.end);
+            range.highest_end = highest;
+        }
     }
 
     /// Add a CIDR range from string notation (e.g., "10.0.0.0/8"). Thread-safe.
     pub fn banCidr(self: *BanList, cidr_str: []const u8, source: BanSource) !void {
-        const range = parseCidr(cidr_str) orelse return error.InvalidCidr;
+        try self.banRange(parseCidr(cidr_str) orelse return error.InvalidCidr, source);
+    }
+
+    /// `error.InvalidRange` if the end is before the start. Thread-safe.
+    pub fn banRange(self: *BanList, range: CidrRange, source: BanSource) !void {
         switch (range) {
             .v4 => |r| try self.banRangeV4(r.start, r.end, source),
             .v6 => |r| try self.banRangeV6(r.start, r.end, source),
@@ -233,25 +252,21 @@ pub const BanList = struct {
             }
         }
 
-        // Remove ranges with matching source
-        var i: usize = 0;
-        while (i < self.ipv4_ranges.items.len) {
-            if (self.ipv4_ranges.items[i].source == source) {
-                _ = self.ipv4_ranges.orderedRemove(i);
-            } else {
-                i += 1;
-            }
-        }
-        i = 0;
-        while (i < self.ipv6_ranges.items.len) {
-            if (self.ipv6_ranges.items[i].source == source) {
-                _ = self.ipv6_ranges.orderedRemove(i);
-            } else {
-                i += 1;
-            }
-        }
+        removeRanges(u32, &self.ipv4_ranges, source);
+        removeRanges(u128, &self.ipv6_ranges, source);
 
         self.generation += 1;
+    }
+
+    fn removeRanges(comptime Int: type, ranges: *std.ArrayList(RangeOf(Int)), source: BanSource) void {
+        var kept: usize = 0;
+        for (ranges.items) |range| {
+            if (range.source == source) continue;
+            ranges.items[kept] = range;
+            kept += 1;
+        }
+        ranges.shrinkRetainingCapacity(kept);
+        updateHighestEnds(Int, ranges.items, 0);
     }
 
     /// Return a snapshot of all individual bans for API listing. Thread-safe.
@@ -351,29 +366,33 @@ pub const BanList = struct {
             first = false;
         }
 
-        // Include CIDR ranges from manual source
-        for (self.ipv4_ranges.items) |r| {
-            if (r.source != .manual) continue;
-            if (!first) try buf.append(allocator, '\n');
-            const s = formatIpv4(allocator, r.start) catch continue;
-            defer allocator.free(s);
-            const e = formatIpv4(allocator, r.end) catch continue;
-            defer allocator.free(e);
-            // Try to express as CIDR if possible
-            const cidr = rangeToCidrV4(r.start, r.end);
-            if (cidr) |prefix_len| {
-                try buf.print(allocator, "{s}/{}", .{ s, prefix_len });
-            } else {
-                try buf.print(allocator, "{s}-{s}", .{ s, e });
-            }
-            first = false;
-        }
+        try appendRanges(u32, allocator, &buf, self.ipv4_ranges.items);
+        try appendRanges(u128, allocator, &buf, self.ipv6_ranges.items);
 
         return buf.toOwnedSlice(allocator);
     }
 
+    /// Each as `address/bits` if it is such a block, else as `first-last`.
+    fn appendRanges(comptime Int: type, allocator: std.mem.Allocator, buf: *std.ArrayList(u8), ranges: []const RangeOf(Int)) !void {
+        const format = if (Int == u32) formatIpv4 else formatIpv6;
+        for (ranges) |range| {
+            if (range.source != .manual) continue;
+            if (buf.items.len > 0) try buf.append(allocator, '\n');
+            const start = try format(allocator, range.start);
+            defer allocator.free(start);
+            try buf.appendSlice(allocator, start);
+            if (prefixLength(Int, range.start, range.end)) |bits| {
+                try buf.print(allocator, "/{d}", .{bits});
+            } else {
+                const end = try format(allocator, range.end);
+                defer allocator.free(end);
+                try buf.print(allocator, "-{s}", .{end});
+            }
+        }
+    }
+
     /// Replace all manual bans with the ones from a newline-separated string (preferences SET).
-    /// Each line is either an IP or a CIDR notation.
+    /// Each line is an IP, a CIDR notation or a range (`first-last`).
     pub fn setBannedIpsFromString(self: *BanList, input: []const u8) !void {
         // First, clear all manual bans
         self.clearSource(.manual);
@@ -387,6 +406,8 @@ pub const BanList = struct {
             // Check if it's CIDR notation
             if (std.mem.indexOfScalar(u8, trimmed, '/') != null) {
                 self.banCidr(trimmed, .manual) catch continue;
+            } else if (parseRange(trimmed)) |range| {
+                self.banRange(range, .manual) catch continue;
             } else {
                 const addr = parseIpStr(trimmed) orelse continue;
                 _ = self.banIp(addr, null, .manual) catch continue;
@@ -556,50 +577,28 @@ pub const BanList = struct {
         return null;
     }
 
-    /// Try to express an IPv4 range as a CIDR prefix length, or null if not possible.
-    fn rangeToCidrV4(start: u32, end: u32) ?u8 {
-        const diff = end - start;
-        // Check if diff+1 is a power of 2
-        const size = diff +% 1;
-        if (size == 0) return 0; // /0 covers everything
-        if (size & (size - 1) != 0) return null; // not a power of 2
-        // Check start is aligned
-        if (start & diff != 0) return null;
-        // Calculate prefix length
-        var bits: u8 = 0;
-        var s = size;
-        while (s > 1) : (s >>= 1) bits += 1;
-        return 32 - bits;
+    /// The bits of the prefix if the range is a CIDR block, else null.
+    fn prefixLength(comptime Int: type, start: Int, end: Int) ?u8 {
+        const varying = start ^ end;
+        // The bits that vary are all 0 in the first address and all 1 in the last.
+        if (varying & (varying +% 1) != 0 or start & varying != 0) return null;
+        return @clz(varying);
     }
 
     // ── Binary search for range matching ──────────────────────
 
-    fn rangeContains(comptime Range: type, comptime Int: type, ranges: []const Range, ip: Int) bool {
-        if (ranges.len == 0) return false;
-
-        // Binary search: find the last range where start <= ip
-        var lo: usize = 0;
-        var hi: usize = ranges.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (ranges[mid].start <= ip) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+    /// The index of the first range that starts after `ip`.
+    fn firstAfter(comptime Int: type, ranges: []const RangeOf(Int), ip: Int) usize {
+        return std.sort.upperBound(RangeOf(Int), ranges, ip, struct {
+            fn order(address: Int, range: RangeOf(Int)) std.math.Order {
+                return std.math.order(address, range.start);
             }
-        }
-        // lo is now the first range with start > ip
-        // Check ranges[lo-1] if it exists
-        if (lo == 0) return false;
-        return ranges[lo - 1].end >= ip;
+        }.order);
     }
 
-    fn ipv4RangeLessThan(_: void, a: Ipv4Range, b: Ipv4Range) bool {
-        return a.start < b.start;
-    }
-
-    fn ipv6RangeLessThan(_: void, a: Ipv6Range, b: Ipv6Range) bool {
-        return a.start < b.start;
+    fn rangeContains(comptime Int: type, ranges: []const RangeOf(Int), ip: Int) bool {
+        const after = firstAfter(Int, ranges, ip);
+        return after > 0 and ranges[after - 1].highest_end >= ip;
     }
 
     /// Parse an "ip:port" string, stripping the port. Handles IPv6 bracket notation.
@@ -652,6 +651,33 @@ test "bans and unbans individual IPv4" {
     // Unban again should return false
     const removed2 = bl.unbanIp(addr);
     try std.testing.expect(!removed2);
+}
+
+test "a range that starts later does not hide a longer one" {
+    var bl = BanList.init(std.testing.allocator);
+    defer bl.deinit();
+    try bl.banCidr("10.0.0.0/8", .ipfilter);
+    try bl.banCidr("10.1.0.0/16", .manual);
+    try bl.banCidr("2001:db8::/32", .ipfilter);
+    try bl.banCidr("2001:db8:1::/48", .manual);
+    try std.testing.expect(bl.isBanned(BanList.parseIpStr("10.2.0.0").?));
+    try std.testing.expect(bl.isBanned(BanList.parseIpStr("2001:db8:2::").?));
+    try std.testing.expect(!bl.isBanned(BanList.parseIpStr("11.0.0.0").?));
+
+    bl.clearSource(.ipfilter);
+    try std.testing.expect(!bl.isBanned(BanList.parseIpStr("10.2.0.0").?));
+    try std.testing.expect(bl.isBanned(BanList.parseIpStr("10.1.2.3").?));
+    try std.testing.expectError(error.InvalidRange, bl.banRangeV4(2, 1, .manual));
+}
+
+test "the list of manual bans comes back whole" {
+    var bl = BanList.init(std.testing.allocator);
+    defer bl.deinit();
+    const text = "10.0.0.1-10.0.0.7\n10.1.0.0/16\n2001:0db8:0000:0000:0000:0000:0000:0000/32";
+    try bl.setBannedIpsFromString(text);
+    const again = try bl.getBannedIpsString(std.testing.allocator);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings(text, again);
 }
 
 test "bans and unbans individual IPv6" {

@@ -117,8 +117,6 @@ pub fn run(shell: *Shell) !void {
     for ([_]posix.SIG{ .TERM, .KILL }) |signal| {
         const work_dir = try shell.createTempDir("varuna-restart");
         try runOne(shell, work_dir, signal);
-        // The daemons have stopped, and their logs were checked.
-        shell.removeTree(work_dir);
     }
     std.debug.print("restart scenarios PASSED\n", .{});
 }

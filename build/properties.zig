@@ -1,0 +1,63 @@
+//! Property tests (tests/properties), driven by Hegel. Nothing else uses it.
+//!
+//! Hegel's engine is a prebuilt library. The Nix dev shell provides it and names it
+//! in VARUNA_LIBHEGEL, so that a build never downloads it. Without it the tests are
+//! skipped, with a message.
+const std = @import("std");
+
+pub const Options = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    varuna_import: []const std.Build.Module.Import,
+    test_filters: []const []const u8,
+    test_step: *std.Build.Step,
+};
+
+pub fn add(b: *std.Build, options: Options) void {
+    const library = b.option([]const u8, "libhegel", "Path of libhegel.a, for the property tests");
+    const cases = b.option(u64, "property-cases", "Number of inputs for each property (default: 100)") orelse 100;
+    const step = b.step("test-properties", "Run the property tests; needs libhegel, which `nix develop` provides");
+
+    // The library in the dev shell is for this machine.
+    if (library == null and !options.target.query.isNative()) return skip(b, options, step, "this is a cross build");
+    // As for VARUNA_DEBUG_TLS: Zig does not track environment variables.
+    b.graph.poisonCache();
+    const path = library orelse b.graph.environ_map.get("VARUNA_LIBHEGEL") orelse
+        return skip(b, options, step, "VARUNA_LIBHEGEL is not set. Run them in `nix develop`");
+    const hegel = b.lazyDependency("hegel", .{
+        .target = options.target,
+        .optimize = options.optimize,
+        .libhegel = path,
+    }) orelse return;
+
+    const tests = b.addTest(.{
+        .name = "property-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/properties/all.zig"),
+            .target = options.target,
+            .optimize = options.optimize,
+            .imports = options.varuna_import,
+        }),
+        .filters = options.test_filters,
+    });
+    tests.root_module.addImport("hegel", hegel.module("hegel"));
+    const settings = b.addOptions();
+    settings.addOption(u64, "cases", cases);
+    settings.addOption(bool, "cases_given", cases != 100);
+    tests.root_module.addOptions("property_options", settings);
+    const run = b.addRunArtifact(tests);
+    // New inputs in each run, not the result of the last one.
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
+    options.test_step.dependOn(&run.step);
+}
+
+fn skip(b: *std.Build, options: Options, step: *std.Build.Step, reason: []const u8) void {
+    // `verify` takes a line that starts with SKIPPED for the whole step.
+    for ([_]*std.Build.Step{ step, options.test_step }, [_][]const u8{ "", "  " }) |parent, indent| {
+        const echo = b.addSystemCommand(&.{ "echo", b.fmt("{s}SKIPPED the property tests: {s}.", .{ indent, reason }) });
+        echo.stdio = .inherit;
+        echo.has_side_effects = true;
+        parent.dependOn(&echo.step);
+    }
+}

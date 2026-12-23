@@ -36,6 +36,12 @@
             .url = "git+https://github.com/sam701/zig-toml?ref=zig-0.17#4a13e49ce7d19ac2df8b87962d9f23c0f5dd5bdd",
             .hash = "toml-0.3.0-bV14BRmkAQDSILPPyXc31aAXPtJa1Uh8Frug3i6InAUc",
         },
+        // Only for the property tests; see build/properties.zig. This is v0.1.0.
+        .hegel = .{
+            .url = "git+https://github.com/SamuelLHuber/hegel-zig#960bb481651b9cdd64374fb13164e01d4bad11f2",
+            .hash = "hegel-0.1.0-soLVJc7bAwCrylCvIC8LQNKVUxxUvu2-Sn_t_-HS5p4E",
+            .lazy = true,
+        },
         // The packages below are only for varuna-tui; see build/tui.zig.
         .vaxis = .{
             .url = "git+https://github.com/rockorager/libvaxis#cdd165a6606507ecc9128d60776a622e405d1b34",

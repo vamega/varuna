@@ -330,7 +330,7 @@ fn parseInteger(data: []const u8, pos: *usize) ?i64 {
     if (pos.* >= data.len or data[pos.*] != 'e') return null;
     const digits = data[start..pos.*];
     pos.* += 1; // skip 'e'
-    return std.fmt.parseInt(i64, digits, 10) catch null;
+    return bencode.parseDecimal(digits) catch null;
 }
 
 /// What an open container expects next after consuming a value.

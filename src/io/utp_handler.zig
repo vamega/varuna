@@ -232,6 +232,8 @@ fn queueUtpPacket(self: anytype, data: []const u8, remote: net.Address) void {
     if (priority) {
         for (self.utp_send_queue.items) |*queued| {
             if (!queued.remote.eql(remote)) continue;
+            // Another connection to the same address has its own packets.
+            if (!std.mem.eql(u8, queued.data[2..4], data[2..4])) continue;
             if (!isPriorityUtpPacket(queued.data[0..queued.len])) continue;
             queued.* = pkt;
             return;
@@ -254,6 +256,15 @@ pub fn utpSendPacket(self: anytype, data: []const u8, remote: net.Address) void 
             log.warn("uTP send failed: {s}", .{@errorName(err)});
         },
     };
+}
+
+/// End a connection, and tell the other side. Otherwise it keeps the connection
+/// until its own timeout, and until then does not connect to us again.
+pub fn resetUtpConnection(self: anytype, utp_slot: u16) void {
+    const mgr = self.utp_manager orelse return;
+    const remote = mgr.getRemoteAddress(utp_slot) orelse return;
+    const packet = mgr.reset(utp_slot, self.clock.nowUs32()) orelse return;
+    utpSendPacket(self, &packet, remote);
 }
 
 fn isPriorityUtpPacket(data: []const u8) bool {
@@ -451,11 +462,7 @@ fn checkOutboundUtpConnect(self: anytype, utp_slot: u16, mgr: *utp_mgr.UtpManage
 }
 
 fn shouldInitiateUtpMse(self: anytype, peer: *const Peer) bool {
-    if (self.encryption_mode == .disabled) return false;
-    if (peer.mse_rejected) return false;
-    if (peer.mse_fallback) return false;
-    if (self.encryption_mode == .enabled) return false;
-    return true;
+    return self.encryption_mode.initiates() and !peer.mse_rejected and !peer.mse_fallback;
 }
 
 fn startUtpMseInitiator(self: anytype, peer_slot: u16) !void {
@@ -465,6 +472,13 @@ fn startUtpMseInitiator(self: anytype, peer_slot: u16) !void {
     mi.* = mse.MseInitiatorHandshake.init(&self.random, swarm_hash, self.encryption_mode);
     peer.mse_initiator = mi;
     executeUtpMseAction(self, peer_slot, mi.start(), true);
+}
+
+fn startUtpMseResponder(self: anytype, peer_slot: u16) !void {
+    const mr = try self.allocator.create(mse.MseResponderHandshake);
+    mr.* = .initWithLookup(&self.random, &self.mse_req2_to_hash, self.encryption_mode);
+    self.peers[peer_slot].mse_responder = mr;
+    executeUtpMseAction(self, peer_slot, mr.start(), false);
 }
 
 fn sendUtpBtHandshake(self: anytype, peer_slot: u16) !void {
@@ -532,7 +546,20 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
                     self.removePeer(peer_slot);
                 };
             } else {
-                self.removePeer(peer_slot);
+                const mr = peer.mse_responder.?;
+                peer.crypto = mr.result();
+                // The peer may have put its BT handshake inside the MSE handshake.
+                const payload = mr.initialPayload();
+                @memcpy(peer.handshake_buf[0..payload.len], payload);
+                peer.handshake_offset = payload.len;
+                self.allocator.destroy(mr);
+                peer.mse_responder = null;
+                log.info("slot {d}: uTP MSE handshake complete (responder, method={s})", .{
+                    peer_slot,
+                    if (peer.crypto.isEncrypted()) "RC4" else "plaintext",
+                });
+                peer.state = .inbound_handshake_recv;
+                if (peer.handshake_offset >= 68) processUtpInboundHandshake(self, peer_slot);
             }
         },
         .failed => |err| {
@@ -566,43 +593,27 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
         // Reject inbound uTP connections during graceful shutdown drain
         if (self.draining) {
             log.debug("rejected inbound uTP connection: shutting down", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         }
 
         // Reject inbound uTP if transport disposition disables it
         if (!self.transport_disposition.incoming_utp) {
             log.debug("rejected inbound uTP connection: incoming_utp disabled", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         }
 
         // Enforce global connection limit
         if (self.peer_count >= self.max_connections) {
             log.warn("rejecting inbound uTP connection: global limit reached", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         }
 
         const peer_slot = self.allocSlot() orelse {
             log.warn("rejecting inbound uTP connection: no peer slots", .{});
-            const now_us = self.clock.nowUs32();
-            if (mgr.reset(utp_slot, now_us)) |rst| {
-                const remote = mgr.getRemoteAddress(utp_slot) orelse continue;
-                utpSendPacket(self, &rst, remote);
-            }
+            resetUtpConnection(self, utp_slot);
             continue;
         };
 
@@ -665,6 +676,25 @@ fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
             const remaining = 68 - peer.handshake_offset;
             const to_copy = @min(data.len, remaining);
             @memcpy(peer.handshake_buf[peer.handshake_offset .. peer.handshake_offset + to_copy], data[0..to_copy]);
+            if (!peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {
+                switch (mse.classifyFirstBytes(peer.handshake_buf[0 .. peer.handshake_offset + to_copy])) {
+                    .encrypted => {
+                        startUtpMseResponder(self, peer_slot) catch {
+                            self.removePeer(peer_slot);
+                            return;
+                        };
+                        if (peer.handshake_offset > 0) deliverUtpMseData(self, utp_slot, peer.handshake_buf[0..peer.handshake_offset]);
+                        deliverUtpMseData(self, utp_slot, data);
+                        return;
+                    },
+                    .undecided => {},
+                    .plaintext => if (self.encryption_mode == .forced) {
+                        log.debug("slot {d}: rejecting plaintext inbound uTP (encryption=forced)", .{peer_slot});
+                        self.removePeer(peer_slot);
+                        return;
+                    },
+                }
+            }
             peer.crypto.decryptBuf(peer.handshake_buf[peer.handshake_offset .. peer.handshake_offset + to_copy]);
             peer.handshake_offset += to_copy;
 
@@ -1061,11 +1091,9 @@ pub fn findPeerByUtpSlot(self: anytype, utp_slot: u16) ?u16 {
     return null;
 }
 
-fn failUnconfirmedUtpConnect(self: anytype, utp_slot: u16, now_us: u32) void {
+fn failUnconfirmedUtpConnect(self: anytype, utp_slot: u16) void {
     const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse {
-        if (self.utp_manager) |mgr| {
-            _ = mgr.reset(utp_slot, now_us);
-        }
+        resetUtpConnection(self, utp_slot);
         return;
     };
 
@@ -1097,7 +1125,7 @@ pub fn utpTick(self: anytype) void {
     var connect_timeout_buf: [utp_mgr.max_connections]u16 = undefined;
     const connect_timeout_count = mgr.checkUnconfirmedConnectTimeouts(now_us, &connect_timeout_buf);
     for (connect_timeout_buf[0..connect_timeout_count]) |utp_slot| {
-        failUnconfirmedUtpConnect(self, utp_slot, now_us);
+        failUnconfirmedUtpConnect(self, utp_slot);
     }
 
     var timeout_buf: [64]u16 = undefined;
@@ -1109,12 +1137,7 @@ pub fn utpTick(self: anytype) void {
         const sock = mgr.getSocket(utp_slot) orelse continue;
         if (!sock.timeout_close_pending) continue;
 
-        const remote = mgr.getRemoteAddress(utp_slot);
-        if (mgr.reset(utp_slot, now_us)) |rst| {
-            if (remote) |addr| {
-                utpSendPacket(self, &rst, addr);
-            }
-        }
+        resetUtpConnection(self, utp_slot);
         // Remove the associated peer.
         if (findPeerByUtpSlot(self, utp_slot)) |peer_slot| {
             self.removePeer(peer_slot);
@@ -1168,11 +1191,161 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
     try std.testing.expectEqual(event_loop_mod.PeerState.free, el.peers[slot].state);
 }
 
+/// A seeder of one piece. All that it sends stays in the queue.
+const TestSeeder = struct {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const Session = @import("../torrent/session.zig").Session;
+    const Bitfield = @import("../bitfield.zig").Bitfield;
+
+    el: @import("event_loop.zig").EventLoopOf(SimIO),
+    session: Session,
+    pieces: Bitfield,
+    torrent_id: u32,
+
+    fn create() !*TestSeeder {
+        const allocator = std.testing.allocator;
+        const self = try allocator.create(TestSeeder);
+        self.el = try .initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0);
+        const manager = try allocator.create(utp_mgr.UtpManager); // owned by the event loop
+        manager.* = .init(allocator);
+        self.el.utp_manager = manager;
+        self.el.udp_fd = 1;
+        for (&self.el.utp_send_slots) |*slot| slot.active = true;
+        const torrent = "d8:announce8:http://t4:infod6:lengthi9e4:name1:f12:piece lengthi9e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee";
+        self.session = try Session.load(allocator, torrent, "unused");
+        self.pieces = try Bitfield.init(allocator, 1);
+        try self.pieces.set(0);
+        self.torrent_id = try self.el.addTorrentContext(.{
+            .session = &self.session,
+            .shared_fds = &.{},
+            .info_hash = self.session.metainfo.info_hash,
+            .peer_id = @splat('p'),
+            .complete_pieces = &self.pieces,
+        });
+        return self;
+    }
+
+    fn destroy(self: *TestSeeder) void {
+        self.el.udp_fd = -1;
+        for (&self.el.utp_send_slots) |*slot| slot.active = false;
+        self.el.deinit();
+        self.pieces.deinit(std.testing.allocator);
+        self.session.deinit(std.testing.allocator);
+        std.testing.allocator.destroy(self);
+    }
+};
+
 test "one uTP peer after the other gets our metadata size and bitfield" {
+    const allocator = std.testing.allocator;
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
+    for (0..3) |i| {
+        // A new connection gets the number of the one before.
+        const id: u16 = @intCast(100 * (i + 1));
+        el.utp_send_queue.clearRetainingCapacity();
+        receiveTestPacket(el, remote, .st_syn, id, 1, 0, "");
+        receiveTestPacket(el, remote, .st_data, id + 1, 2, 0, &pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q')));
+        try std.testing.expectEqual(1, el.peer_count);
+        try std.testing.expectEqual(1, el.peerCountForTorrent(seeder.torrent_id));
+        var sent: std.ArrayList(u8) = .empty;
+        defer sent.deinit(allocator);
+        for (el.utp_send_queue.items) |*packet| try sent.appendSlice(allocator, packet.data[utp_mod.Header.size..packet.len]);
+        try std.testing.expect(std.mem.find(u8, sent.items, "13:metadata_sizei71e") != null);
+        try std.testing.expect(std.mem.find(u8, sent.items, "\x00\x00\x00\x02\x05\x80") != null);
+        const end: utp_mod.PacketType = if (i == 0) .st_fin else .st_reset;
+        receiveTestPacket(el, remote, end, id + 1, 3, 0, "");
+        try std.testing.expectEqual(0, el.peer_count);
+    }
+}
+
+test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
+    const Random = @import("../runtime/random.zig").Random;
+    const Case = struct { mode: mse.EncryptionMode, encrypted: bool, like_plaintext: bool = false, answered: bool };
+    for ([_]Case{
+        .{ .mode = .forced, .encrypted = true, .answered = true },
+        .{ .mode = .enabled, .encrypted = true, .answered = true },
+        .{ .mode = .forced, .encrypted = true, .like_plaintext = true, .answered = true },
+        .{ .mode = .forced, .encrypted = false, .answered = false },
+    }) |case| {
+        errdefer std.debug.print("case: {any}\n", .{case});
+        const seeder = try TestSeeder.create();
+        defer seeder.destroy();
+        seeder.el.encryption_mode = case.mode;
+        var client: TestClient = .{ .el = &seeder.el };
+        receiveTestPacket(client.el, TestClient.remote, .st_syn, 100, 1, 0, "");
+        const info_hash = seeder.session.metainfo.info_hash;
+
+        var crypto: mse.PeerCrypto = .plaintext;
+        if (case.encrypted) {
+            var random: Random = .simRandom(1);
+            var handshake: mse.MseInitiatorHandshake = .init(&random, info_hash, .forced);
+            while (case.like_plaintext and handshake.public_key[0] != pw.protocol_length) handshake = .init(&random, info_hash, .forced);
+            next: switch (handshake.start()) {
+                .send => |bytes| {
+                    // The first byte of such a key does not tell yet what it is.
+                    client.send(bytes[0..1]);
+                    client.send(bytes[1..]);
+                    continue :next handshake.feedSend();
+                },
+                .recv => |buf| {
+                    try client.receive(buf);
+                    continue :next handshake.feedRecv(buf.len);
+                },
+                .complete => crypto = handshake.result(),
+                .failed => return error.MseFailed,
+            }
+        }
+        var hello = pw.serializeHandshake(info_hash, @splat('q'));
+        crypto.encryptBuf(&hello);
+        client.send(&hello);
+        try std.testing.expectEqual(@intFromBool(case.answered), seeder.el.peer_count);
+        if (!case.answered) continue;
+        try client.receive(&hello);
+        crypto.decryptBuf(&hello);
+        try std.testing.expectEqualSlices(u8, &pw.serializeHandshake(info_hash, @splat('p')), &hello);
+        try std.testing.expectEqual(1, seeder.el.peerCountForTorrent(seeder.torrent_id));
+    }
+}
+
+/// The other end of a uTP connection to a `TestSeeder`.
+const TestClient = struct {
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
+
+    el: *@FieldType(TestSeeder, "el"),
+    seq_nr: u16 = 1,
+    /// How much of the stream from the seeder has been read.
+    received: usize = 0,
+
+    fn send(self: *TestClient, bytes: []const u8) void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            const n = @min(rest.len, 180);
+            self.seq_nr += 1;
+            receiveTestPacket(self.el, remote, .st_data, 101, self.seq_nr, 0, rest[0..n]);
+            rest = rest[n..];
+        }
+    }
+
+    fn receive(self: *TestClient, buf: []u8) !void {
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(std.testing.allocator);
+        for (self.el.utp_send_queue.items) |*packet| {
+            const header = utp_mod.Header.decode(packet.data[0..packet.len]).?;
+            if (header.packet_type == .st_data) try stream.appendSlice(std.testing.allocator, packet.data[utp_mod.Header.size..packet.len]);
+        }
+        if (stream.items.len < self.received + buf.len) return error.NoAnswer;
+        @memcpy(buf, stream.items[self.received..][0..buf.len]);
+        self.received += buf.len;
+    }
+};
+
+test "the other side of a uTP connection learns that we end it" {
     const allocator = std.testing.allocator;
     const SimIO = @import("sim_io.zig").SimIO;
     const EL = @import("event_loop.zig").EventLoopOf(SimIO);
-    const Bitfield = @import("../bitfield.zig").Bitfield;
     var el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0);
     defer el.deinit();
     const manager = try allocator.create(utp_mgr.UtpManager); // owned by the event loop
@@ -1186,38 +1359,31 @@ test "one uTP peer after the other gets our metadata size and bitfield" {
         for (&el.utp_send_slots) |*slot| slot.active = false;
     }
 
-    const torrent = "d8:announce8:http://t4:infod6:lengthi9e4:name1:f12:piece lengthi9e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee";
-    const session = try @import("../torrent/session.zig").Session.load(allocator, torrent, "unused");
-    defer session.deinit(allocator);
-    var pieces = try Bitfield.init(allocator, 1);
-    defer pieces.deinit(allocator);
-    try pieces.set(0);
-    const torrent_id = try el.addTorrentContext(.{
-        .session = &session,
-        .shared_fds = &.{},
-        .info_hash = session.metainfo.info_hash,
-        .peer_id = @splat('p'),
-        .complete_pieces = &pieces,
-    });
-
     const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
-    for (0..3) |i| {
-        // A new connection gets the number of the one before.
-        const id: u16 = @intCast(100 * (i + 1));
-        el.utp_send_queue.clearRetainingCapacity();
-        receiveTestPacket(&el, remote, .st_syn, id, 1, 0, "");
-        receiveTestPacket(&el, remote, .st_data, id + 1, 2, 0, &pw.serializeHandshake(session.metainfo.info_hash, @splat('q')));
-        try std.testing.expectEqual(1, el.peer_count);
-        try std.testing.expectEqual(1, el.peerCountForTorrent(torrent_id));
-        var sent: std.ArrayList(u8) = .empty;
-        defer sent.deinit(allocator);
-        for (el.utp_send_queue.items) |*packet| try sent.appendSlice(allocator, packet.data[utp_mod.Header.size..packet.len]);
-        try std.testing.expect(std.mem.find(u8, sent.items, "13:metadata_sizei71e") != null);
-        try std.testing.expect(std.mem.find(u8, sent.items, "\x00\x00\x00\x02\x05\x80") != null);
-        const end: utp_mod.PacketType = if (i == 0) .st_fin else .st_reset;
-        receiveTestPacket(&el, remote, end, id + 1, 3, 0, "");
-        try std.testing.expectEqual(0, el.peer_count);
+    receiveTestPacket(&el, remote, .st_syn, 100, 1, 0, "");
+    receiveTestPacket(&el, remote, .st_syn, 200, 1, 0, "");
+    try std.testing.expectEqual(2, el.peer_count);
+    el.removePeer(0);
+    el.removePeer(1);
+    try expectQueuedResets(&el, &.{ 100, 200 });
+
+    // One that is refused at once.
+    el.utp_send_queue.clearRetainingCapacity();
+    el.draining = true;
+    receiveTestPacket(&el, remote, .st_syn, 300, 1, 0, "");
+    try std.testing.expectEqual(0, el.peer_count);
+    try expectQueuedResets(&el, &.{300});
+}
+
+fn expectQueuedResets(el: anytype, ids: []const u16) !void {
+    var count: usize = 0;
+    for (el.utp_send_queue.items) |*packet| {
+        const header = utp_mod.Header.decode(packet.data[0..packet.len]).?;
+        if (header.packet_type != .st_reset) continue;
+        try std.testing.expect(std.mem.findScalar(u16, ids, header.connection_id) != null);
+        count += 1;
     }
+    try std.testing.expectEqual(ids.len, count);
 }
 
 fn receiveTestPacket(el: anytype, remote: net.Address, packet_type: utp_mod.PacketType, id: u16, seq_nr: u16, ack_nr: u16, payload: []const u8) void {

@@ -175,7 +175,9 @@ pub const VectoredSendState = struct {
 
     pub fn advance(self: *VectoredSendState, bytes_sent: usize) bool {
         var remaining = bytes_sent;
-        while (remaining > 0 and self.iov_index < self.iovecs.len) {
+        // Goes past empty parts at the end too. A send of only those returns 0,
+        // which counts as a closed connection.
+        while (self.iov_index < self.iovecs.len and (remaining > 0 or self.iovecs[self.iov_index].len == 0)) {
             const iov = &self.iovecs[self.iov_index];
             if (remaining < iov.len) {
                 iov.base += remaining;
@@ -490,3 +492,16 @@ pub const SmallSendPool = struct {
         self.free[slot] = true;
     }
 };
+
+test "an empty part at the end is not left to send alone" {
+    var iovecs = [_]posix.iovec_const{ .{ .base = "header", .len = 6 }, .{ .base = "", .len = 0 } };
+    var state: VectoredSendState = .{
+        .backing = &.{},
+        .headers = &.{},
+        .iovecs = &iovecs,
+        .msg = std.mem.zeroes(posix.msghdr_const),
+        .piece_buffers = &.{},
+    };
+    try std.testing.expect(state.advance(2));
+    try std.testing.expect(!state.advance(4));
+}
