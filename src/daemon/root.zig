@@ -1,4 +1,5 @@
 pub const categories = @import("categories.zig");
+pub const main_loop = @import("main_loop.zig");
 pub const queue_manager = @import("queue_manager.zig");
 pub const session_manager = @import("session_manager.zig");
 pub const torrent_restorer = @import("torrent_restorer.zig");
@@ -10,6 +11,7 @@ pub const torrent_session = @import("torrent_session.zig");
 // into `mod_tests` via `_ = daemon;` in `src/root.zig`'s test block.
 test {
     _ = categories;
+    _ = main_loop;
     _ = queue_manager;
     _ = session_manager;
     _ = systemd;

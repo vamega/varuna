@@ -246,6 +246,9 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             const name = try allocator.dupe(u8, saved.name);
             allocator.free(session.name);
             session.name = name;
+            // A magnet link shows its hash until the user, the link or the metadata
+            // gives it a name. The metadata may replace only the hash.
+            session.keep_name = !std.mem.eql(u8, name, &session.info_hash_hex);
             inline for (.{
                 "added_on",      "files_created",      "sequential_download", "first_last_piece_prio",
                 "super_seeding", "last_activity",      "dl_limit",            "ul_limit",

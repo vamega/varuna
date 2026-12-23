@@ -399,11 +399,10 @@ const TestCtx = struct {
     }
 
     fn deinit(self: *TestCtx) void {
-        if (self.sm.shared_event_loop) |el| {
-            el.deinit();
-            std.testing.allocator.destroy(el);
-        }
+        const el = self.sm.shared_event_loop.?;
         self.sm.deinit();
+        el.deinit();
+        std.testing.allocator.destroy(el);
         std.testing.allocator.destroy(self.sm);
     }
 

@@ -10,10 +10,12 @@ const testing = std.testing;
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
 const crash_vfs = @import("crash_vfs.zig");
+const fake_swarm = @import("fake_swarm.zig");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const manager_mod = varuna.daemon.session_manager;
 const SessionManager = manager_mod.SessionManager;
+const State = varuna.daemon.torrent_session.State;
 const TorrentSession = varuna.daemon.torrent_session.TorrentSession;
 const EventLoop = varuna.io.event_loop.EventLoop;
 const store_mod = varuna.storage.torrent_store;
@@ -98,6 +100,12 @@ const Content = struct {
         return self;
     }
 
+    /// A peer that has the metadata, and nothing else.
+    fn servePeer(self: *const Content) !fake_swarm.Peer {
+        const info = self.metainfo["d4:info".len .. self.metainfo.len - 1];
+        return .{ .server = .{ .listener = try .init() }, .info = info };
+    }
+
     fn write(self: *const Content, dir: fs.Dir, place: []const u8) !void {
         var buf: [256]u8 = undefined;
         try dir.makePath(try std.fmt.bufPrint(&buf, "{s}/{s}", .{ place, self.name }));
@@ -128,6 +136,8 @@ const Daemon = struct {
     el: EventLoop,
     sm: SessionManager,
     checks_seen: bool,
+    /// They answer in `pass`.
+    peers: []fake_swarm.Peer,
 
     fn start(world: *World) !*Daemon {
         const self = try create(world);
@@ -140,10 +150,13 @@ const Daemon = struct {
         const self = try testing.allocator.create(Daemon);
         errdefer testing.allocator.destroy(self);
         self.checks_seen = false;
+        self.peers = &.{};
         self.el = EventLoop.initBare(testing.allocator, 1) catch |err| {
             if (err == error.SystemResources) return error.SkipZigTest;
             return err;
         };
+        self.el.encryption_mode = .disabled;
+        self.el.transport_disposition = .tcp_only;
         self.sm = SessionManager.init(testing.allocator);
         self.sm.shared_event_loop = &self.el;
         self.sm.resume_db_path = world.db_path;
@@ -154,12 +167,6 @@ const Daemon = struct {
 
     fn stop(self: *Daemon) void {
         self.sm.saveProgress();
-        // Only the event loop can end the tracker requests, and the session
-        // waits for them.
-        while (self.hasTrackerRequests()) {
-            self.el.submitTimeout(std.time.ns_per_ms) catch {};
-            self.el.tick() catch {};
-        }
         self.sm.deinit();
         self.el.deinit();
         testing.allocator.destroy(self);
@@ -181,12 +188,7 @@ const Daemon = struct {
         self.checks_seen = self.checks_seen or self.el.rechecks.items.len > 0;
         try self.el.submitTimeout(std.time.ns_per_ms);
         try self.el.tick();
-    }
-
-    fn hasTrackerRequests(self: *Daemon) bool {
-        var iter = self.sm.sessions.valueIterator();
-        while (iter.next()) |session| if (session.*.hasBackgroundNetworkJobs()) return true;
-        return false;
+        for (self.peers) |*peer| try peer.poll();
     }
 
     fn isIdle(self: *Daemon) bool {
@@ -194,6 +196,8 @@ const Daemon = struct {
         var iter = self.sm.sessions.valueIterator();
         while (iter.next()) |session| {
             if (session.*.state == .checking) return false;
+            // A link without a peer to ask has nothing to do.
+            if (session.*.state == .metadata_fetching and session.*.magnet_peers.items.len > 0) return false;
             if (session.*.commit_move or session.*.pending_peers != null) return false;
         }
         return true;
@@ -211,6 +215,12 @@ const Daemon = struct {
 
     fn get(self: *Daemon, content: *const Content) !*TorrentSession {
         return self.sm.sessions.get(&content.hex) orelse error.TorrentNotFound;
+    }
+
+    /// Tell the magnet link of `content` about a peer.
+    fn introduce(self: *Daemon, content: *const Content, peer: *const fake_swarm.Peer) !void {
+        const address = try net.Address.parseIp4("127.0.0.1", peer.server.listener.port);
+        _ = try self.sm.addManualPeers(&content.hex, &.{address});
     }
 
     /// Add a torrent whose files are at `place`, and let a check find them.
@@ -319,6 +329,95 @@ test "stopped, running and forced torrents, magnet links and the queue come back
     try daemon.settle();
     try testing.expectEqual(.seeding, (try daemon.sm.getStats(&stopped.hex)).state);
     try testing.expect(!daemon.checks_seen);
+}
+
+test "magnet links come back, and as torrents once they had their metadata" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const tracker = "http://127.0.0.1:1/link";
+    const added = "http://127.0.0.1:1/added";
+    const Kind = enum { unnamed, named, renamed };
+    var contents: [3]*Content = undefined;
+    var peers: [3]fake_swarm.Peer = undefined;
+    for (&contents, &peers, [_][]const u8{ "one", "two", "three" }) |*content, *peer, name| {
+        content.* = try Content.init(arena, name);
+        peer.* = try content.*.servePeer();
+    }
+    defer for (&peers) |*peer| peer.server.deinit();
+
+    var daemon = try Daemon.start(&world);
+    for (contents, std.enums.values(Kind)) |content, kind| {
+        const uri = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}&tr=http%3A%2F%2F127.0.0.1%3A1%2Flink&tr=http%3A%2F%2F127.0.0.1%3A1%2Fgone{s}", .{
+            content.hex, if (kind == .named) "&dn=from+the+link" else "",
+        });
+        _ = try daemon.sm.addMagnet(uri, world.path("data"), .{ .category = "films", .tags = "a", .dl_limit = 1000, .sequential_download = true });
+        try daemon.sm.addTrackers(&content.hex, &.{added});
+        try daemon.sm.removeTrackers(&content.hex, &.{"http://127.0.0.1:1/gone"});
+        if (kind == .renamed) try daemon.sm.renameTorrent(&content.hex, "mine");
+    }
+
+    // Twice without the metadata, twice after it came. The run in which it
+    // comes ends at once.
+    for (0..4) |run| {
+        if (run > 0) daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        daemon.peers = &peers;
+        try daemon.settle();
+        const has_metadata = run >= 2;
+        for (contents, std.enums.values(Kind)) |content, kind| {
+            errdefer std.debug.print("{t} link in run {d}\n", .{ kind, run });
+            const stats = try daemon.sm.getStats(&content.hex);
+            try testing.expectEqual(has_metadata, stats.has_metadata);
+            try testing.expectEqual(if (has_metadata) State.downloading else State.metadata_fetching, stats.state);
+            if (has_metadata) try testing.expectEqual(files_per_torrent, stats.num_files);
+            try testing.expectEqualStrings(switch (kind) {
+                .unnamed => if (has_metadata) content.name else &content.hex,
+                .named => "from the link",
+                .renamed => "mine",
+            }, stats.name);
+            try testing.expectEqualStrings(world.path("data"), stats.save_path);
+            try testing.expectEqualStrings("films", stats.category);
+            try testing.expectEqualStrings("a", stats.tags);
+            try testing.expectEqual(1000, stats.dl_limit);
+            try testing.expect(stats.sequential_download);
+            try testing.expectEqual(2, stats.trackers.len);
+            try testing.expectEqualStrings(tracker, stats.trackers[0]);
+            try testing.expectEqualStrings(added, stats.trackers[1]);
+        }
+        if (run != 1) continue;
+        for (contents, &peers) |content, *peer| try daemon.introduce(content, peer);
+        for (contents) |content| {
+            const session = try daemon.get(content);
+            for (0..5_000) |_| {
+                if (session.session != null) break;
+                try daemon.pass();
+            } else return error.NoMetadata;
+        }
+    }
+    // Nobody was asked again.
+    for (&peers) |*peer| try testing.expectEqual(1, peer.pieces_sent);
+}
+
+test "a DHT peer reaches a magnet link of the last run" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "link");
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+    const uri = try std.fmt.allocPrint(world.arena.allocator(), "magnet:?xt=urn:btih:{s}", .{content.hex});
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addMagnet(uri, world.path("data"), .{});
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.peers = &peers;
+    try daemon.settle();
+    const finder = daemon.el.magnet_peers orelse return error.NobodyListens;
+    finder.found(finder.context, content.info_hash, &.{try net.Address.parseIp4("127.0.0.1", peers[0].server.listener.port)});
+    try daemon.settle();
+    try testing.expectEqual(.downloading, (try daemon.sm.getStats(&content.hex)).state);
 }
 
 test "a damaged torrent does not stop the others and stays in the database" {
@@ -788,6 +887,73 @@ test "a removed torrent does not come back after a kill" {
 
 test "a kill during a removal deletes all files or none" {
     try killEverywhere(.remove_with_files, files_per_torrent);
+}
+
+test "a kill while a magnet link becomes a torrent leaves one or the other" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "real");
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+    const uri = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}", .{content.hex});
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addMagnet(uri, world.path("data"), .{ .category = "films" });
+    try daemon.settle();
+    daemon.stop();
+    const db = try world.tmp.dir.readFileAlloc(arena, "resume.db", 16 << 20);
+
+    var links: u32 = 0;
+    var torrents: u32 = 0;
+    var write: u32 = 0;
+    var over = false;
+    while (!over) : (write += 1) {
+        errdefer std.debug.print("with a kill at write {d}\n", .{write});
+        for ([_][]const u8{ "data", "resume.db-wal", "resume.db-shm" }) |name| try world.tmp.dir.deleteTree(name);
+        try world.tmp.dir.writeFile(.{ .sub_path = "resume.db", .data = db });
+        crash_vfs.arm(std.math.maxInt(u32));
+        daemon = try Daemon.start(&world);
+        daemon.peers = &peers;
+        try daemon.settle();
+        try testing.expectEqual(.metadata_fetching, (try daemon.sm.getStats(&content.hex)).state);
+        crash_vfs.arm(write);
+        try daemon.introduce(content, &peers[0]);
+        for (0..5_000) |_| {
+            if (crash_vfs.crashed() or daemon.isIdle()) break;
+            try daemon.pass();
+        } else return error.DaemonNeverIdle;
+        while (!crash_vfs.crashed() and !daemon.sm.store_writer.?.isIdle()) std.Thread.yield() catch {};
+        over = !crash_vfs.crashed();
+        daemon.kill();
+
+        const saved = try world.saved(content.info_hash);
+        switch (saved.source) {
+            .magnet => |link| {
+                links += 1;
+                try testing.expectEqualStrings(uri, link);
+                try testing.expectEqualStrings(&content.hex, saved.name);
+            },
+            .metainfo => {
+                torrents += 1;
+                try testing.expectEqualStrings("real", saved.name);
+            },
+        }
+        // Either way it goes on from there.
+        daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        daemon.peers = &peers;
+        try daemon.settle();
+        if (saved.source == .magnet) {
+            try daemon.introduce(content, &peers[0]);
+            try daemon.settle();
+        }
+        const stats = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqual(.downloading, stats.state);
+        try testing.expectEqualStrings("real", stats.name);
+        try testing.expectEqualStrings("films", stats.category);
+        try testing.expectEqual(files_per_torrent, stats.num_files);
+    }
+    try testing.expect(links >= 2 and torrents >= 1);
 }
 
 test "a move whose disk went missing waits for the disk" {

@@ -436,20 +436,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.cancelAndDrainMoveJobsForDeinit();
             self.cancelAndDrainDeleteJobsForDeinit();
 
-            const process_shutdown = @import("../io/signal.zig").isShutdownRequested();
-            var abandoned_network_sessions = false;
+            if (self.shared_event_loop) |el| el.magnet_peers = null;
+            // Sessions first: they cancel their requests with the executors.
             var iter = self.sessions.iterator();
             while (iter.next()) |entry| {
                 const session = entry.value_ptr.*;
-                if (process_shutdown and session.hasBackgroundNetworkJobs()) {
-                    std.log.warn(
-                        "abandoning torrent session {s} during process shutdown with tracker jobs still in flight",
-                        .{session.info_hash_hex},
-                    );
-                    session.abandonForProcessShutdown();
-                    abandoned_network_sessions = true;
-                    continue;
-                }
                 session.deinit();
                 self.allocator.destroy(session);
             }
@@ -511,29 +502,19 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 sb.deinit();
                 self.allocator.destroy(sb);
             }
+            // The event loop outlives them, and ticks the operations of theirs
+            // that the backend still holds.
             if (self.tracker_executor) |executor| {
-                if (abandoned_network_sessions) {
-                    std.log.warn("leaking tracker executor during process shutdown to preserve in-flight callback contexts", .{});
-                } else {
-                    // Null out event loop references before destroying.
-                    if (self.shared_event_loop) |el| el.http_executor = null;
-                    executor.destroy();
-                    self.tracker_executor = null;
-                }
-            }
-            if (abandoned_network_sessions and self.remote_torrent_fetches.count() > 0) {
-                std.log.warn("leaking remote torrent URL fetch contexts during process shutdown", .{});
-            } else {
-                self.destroyRemoteTorrentFetchesForDeinit();
+                if (self.shared_event_loop) |el| el.http_executor = null;
+                executor.destroy();
+                self.tracker_executor = null;
             }
             if (self.udp_tracker_executor) |executor| {
-                if (abandoned_network_sessions) {
-                    std.log.warn("leaking UDP tracker executor during process shutdown to preserve in-flight callback contexts", .{});
-                } else {
-                    executor.destroy();
-                    self.udp_tracker_executor = null;
-                }
+                if (self.shared_event_loop) |el| el.udp_tracker_executor = null;
+                executor.destroy();
+                self.udp_tracker_executor = null;
             }
+            self.destroyRemoteTorrentFetchesForDeinit();
         }
 
         fn cancelAndDrainMoveJobsForDeinit(self: *Self) void {
@@ -635,6 +616,15 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return try self.registerSession(session, options);
         }
 
+        /// The DHT found peers for a hash that the event loop does not know.
+        fn foundMagnetPeers(context: *anyopaque, info_hash: [20]u8, peers: []const net.Address) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const session = self.sessions.get(&std.fmt.bytesToHex(info_hash, .lower)) orelse return;
+            if (session.state == .metadata_fetching) _ = session.addMagnetPeers(peers, false);
+        }
+
         /// Add one or more qBittorrent-compatible `urls` entries.
         ///
         /// qBittorrent accepts newline-separated magnet links and remote
@@ -714,7 +704,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             errdefer self.retireTorrentUrlFetchContext(ctx);
 
             const job = try Self.buildTorrentUrlFetchJob(ctx);
-            try tracker_executor.submit(job);
+            _ = try tracker_executor.submit(job);
         }
 
         fn createTorrentUrlFetchContext(
@@ -789,7 +779,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                                 self.retireTorrentUrlFetchContext(ctx);
                                 return;
                             };
-                            tracker_executor.submit(job) catch |err| {
+                            _ = tracker_executor.submit(job) catch |err| {
                                 log.warn("torrent URL redirect submit failed for {s}: {s}", .{ ctx.url, @errorName(err) });
                                 self.retireTorrentUrlFetchContext(ctx);
                             };
@@ -862,7 +852,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.max_peers = self.max_peers;
             session.hasher_threads = self.hasher_threads;
             session.store_writer = self.store_writer;
-            session.shared_event_loop = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
+            const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
+            session.shared_event_loop = el;
+            // Not in `init`, which returns the manager by value.
+            el.magnet_peers = .{ .context = self, .found = foundMagnetPeers };
             session.tracker_executor = try self.ensureTrackerExecutor();
             session.udp_tracker_executor = try self.ensureUdpTrackerExecutor();
             session.disable_trackers = self.disable_trackers;
@@ -1413,10 +1406,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             // A stopped torrent does not announce.
-            if (session.state != .downloading and session.state != .seeding) return;
+            switch (session.state) {
+                .downloading, .seeding, .metadata_fetching => {},
+                .checking, .paused, .stopped, .queued, .@"error" => return,
+            }
             session.scheduleReannounce() catch |err| switch (err) {
                 error.NoTrackers => {},
-                else => return err,
             };
         }
 
@@ -2255,42 +2250,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// ended, a disk error, a finished download. The main loop calls this on
         /// each pass. Returns whether a torrent began to seed.
         pub fn tickSessions(self: *Self) bool {
-            const el = self.shared_event_loop orelse return false;
             self.mutex.lock();
             defer self.mutex.unlock();
             var new_seed = false;
             var iter = self.sessions.valueIterator();
             while (iter.next()) |entry| {
                 const session = entry.*;
-                if (session.checkDiskFailure()) continue;
-                // The start worker is done: check the pieces, or trust them.
-                if (session.background_init_done.load(.acquire) and session.state == .checking) {
-                    _ = session.integrateIntoEventLoop();
-                }
-                // A stop that came during the check: apply it before
-                // the torrent gets peers or announces.
-                session.applyPauseRequest();
-                // The check is done: register the torrent and add its peers.
-                if (session.pending_peers != null and el.peer_count < el.max_connections) {
-                    _ = session.addPeersToEventLoop();
-                }
-                // Start DHT search immediately -- don't wait for tracker to finish.
-                // The tracker may take minutes (UDP timeouts), but DHT can find
-                // peers in parallel once bootstrapped. The is_private gate
-                // (BEP 27) is enforced inside `TorrentSession.dhtRegisterPeers`.
-                // Torrents that came back stopped or queued stay silent.
-                const runs = switch (session.state) {
-                    .checking, .metadata_fetching, .downloading, .seeding => true,
-                    .paused, .stopped, .queued, .@"error" => false,
-                };
-                if (runs and !session.dht_registered) {
-                    if (el.dht_engine) |engine| {
-                        if (session.dhtRegisterPeers(engine)) {
-                            session.dht_registered = true;
-                            std.log.info("DHT: registered {x} for peer search", .{session.info_hash[0..4].*});
-                        }
-                    }
-                }
+                session.advance();
                 _ = session.checkSeedTransition();
                 if (session.pending_seed_setup and session.integrateSeedIntoEventLoop()) new_seed = true;
             }
@@ -2742,6 +2708,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const owned_name = try self.allocator.dupe(u8, new_name);
             self.allocator.free(session.name);
             session.name = owned_name;
+            session.keep_name = true;
             session.savePatch(.{ .name = owned_name });
         }
 
@@ -2867,6 +2834,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             const el = self.shared_event_loop orelse return 0;
+            if (session.state == .metadata_fetching) return session.addMagnetPeers(peers, false);
             const tid = session.torrent_id_in_shared orelse return 0;
 
             var added: usize = 0;

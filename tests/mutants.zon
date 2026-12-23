@@ -381,4 +381,22 @@
         .old = "if (countMissingFiles(session, job) > 0) return error.FilesMissing;",
         .new = "_ = countMissingFiles(session, job);",
     },
+    .{
+        .name = "announce-without-interval",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.next_announce_time.store(now + @as(i64, @intCast(interval)), .release);",
+        .new = "self.next_announce_time.store(now, .release);",
+    },
+    .{
+        .name = "magnet-peer-asked-again-at-once",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "peer.retry_time = now + @min(metadata_retry_s << @min(peer.failures, 10), max_metadata_retry_s);",
+        .new = "peer.retry_time = now;",
+    },
+    .{
+        .name = "private-magnet-keeps-other-peers",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.is_private and !peer.from_tracker) continue;",
+        .new = "",
+    },
 }

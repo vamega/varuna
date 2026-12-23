@@ -4,7 +4,6 @@ const varuna = @import("varuna");
 
 const fs = @import("fs_compat");
 const posix = @import("posix_compat");
-const thread = @import("thread_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
     // Install SEGV handler to get a stack trace instead of silent crash
     std.debug.attachSegfaultHandler();
@@ -342,85 +341,22 @@ fn runDaemonWithBackend(
     defer if (listen_fd >= 0 and !peer_socket_activated) posix.close(listen_fd);
 
     // Main loop: tick shared event loop (API CQEs dispatched via shared ring)
-    var resume_tick_counter: u32 = 0;
-    var drain_announced = false; // track whether we've sent stopped announces
+    var main_loop = varuna.daemon.main_loop.MainLoopOf(IO){
+        .event_loop = shared_el,
+        .session_manager = &session_manager,
+        .listen_fd = &listen_fd,
+    };
     while (!varuna.io.signal.isShutdownRequested()) {
-        const is_draining = shared_el.draining;
-
-        // On first drain tick, send stopped announces to all trackers and
-        // persist state so we leave the swarm promptly.
-        if (is_draining and !drain_announced) {
-            drain_announced = true;
+        if (main_loop.beginDrain()) {
             varuna.daemon.systemd.notifyStopping();
             try stdout.print("\ndraining in-flight transfers...\n", .{});
             try stdout.flush();
-            session_manager.mutex.lock();
-            var drain_iter = session_manager.sessions.iterator();
-            while (drain_iter.next()) |entry| {
-                const sess = entry.value_ptr.*;
-                if (sess.state == .downloading or sess.state == .seeding) {
-                    sess.scheduleStoppedAnnounce();
-                }
-            }
-            session_manager.mutex.unlock();
-            session_manager.saveProgress();
         }
-
-        // Skip new work when draining — only keep ticking the event loop
-        // to let in-flight transfers complete.
-        if (!is_draining) {
-            session_manager.tickRestore();
-            session_manager.tickStarts();
-            const new_seed = session_manager.tickSessions();
-            // Create the listen socket once for the first seeding torrent.
-            if (new_seed and listen_fd < 0 and shared_el.transport_disposition.incoming_tcp) {
-                shared_el.startTcpListener() catch {};
-                if (shared_el.listen_fd >= 0) {
-                    listen_fd = shared_el.listen_fd;
-                }
-            }
-
-            // Periodically run queue enforcement (~every 5s at 100ms tick).
-            // This catches state transitions (download->seed) that free up slots.
-            resume_tick_counter +%= 1;
-            if (resume_tick_counter % 50 == 0) {
-                session_manager.runQueueEnforcement();
-            }
-
-            // Periodically persist completed pieces to resume DB (~every 5s at 100ms tick),
-            // refresh tracker announces when due, and trigger tracker scrapes for swarm
-            // health stats.
-            if (resume_tick_counter % 50 == 0) {
-                session_manager.tickActiveSessions();
-            }
-
-            // Check share ratio / seeding time limits (~every 30s at 100ms tick)
-            if (resume_tick_counter % 300 == 150) {
-                _ = session_manager.checkShareLimits();
-            }
-        }
-
-        // Tick shared event loop (non-blocking poll).
-        // Also tick when the DHT/uTP UDP socket is open so DHT bootstrap
-        // messages and incoming datagrams are processed even without TCP peers.
-        // Always tick during drain so the drain timeout and completion checks run.
-        const has_io = is_draining or session_manager.hasActiveMoveJobs() or session_manager.hasActiveDeleteJobs() or shared_el.peer_count > 0 or shared_el.listen_fd >= 0 or shared_el.udp_fd >= 0 or shared_el.rechecks.items.len > 0 or shared_el.retired_stores.items.len > 0 or shared_el.metadata_fetch != null or shared_el.timer_pending;
-        if (has_io) {
-            session_manager.tickMoveJobs();
-            session_manager.tickDeleteJobs();
-            // Torrents that come back wait for this loop, not for I/O.
-            const timeout_ms: u64 = if (session_manager.isBusyStarting()) 5 else 100;
-            shared_el.submitTimeout(timeout_ms * std.time.ns_per_ms) catch {};
-            shared_el.tick() catch {};
-        } else {
-            thread.sleep(10 * std.time.ns_per_ms);
-        }
+        main_loop.tick();
     }
+    main_loop.persistAll();
 
-    // Final state persistence before exit
-    session_manager.saveProgress();
-
-    if (!drain_announced) {
+    if (!main_loop.drain_announced) {
         varuna.daemon.systemd.notifyStopping();
     }
     try stdout.print("\nshutting down...\n", .{});

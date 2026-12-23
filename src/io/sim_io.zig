@@ -488,7 +488,7 @@ pub const SimFile = struct {
     pending_dirty: std.DynamicBitSetUnmanaged = .{},
     lost: std.DynamicBitSetUnmanaged = .{},
 
-    fn deinit(self: *SimFile, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *SimFile, allocator: std.mem.Allocator) void {
         self.lost.deinit(allocator);
         self.durable.deinit(allocator);
         self.pending.deinit(allocator);
@@ -591,7 +591,7 @@ pub const SimFile = struct {
     /// pread behaviour against a sparse file (we treat unwritten
     /// regions as zero-filled, matching what mmap or a fresh
     /// fallocate'd file would expose).
-    fn readUnion(self: *const SimFile, off: usize, dst: []u8) usize {
+    pub fn readUnion(self: *const SimFile, off: usize, dst: []u8) usize {
         const visible = self.visibleLen();
         if (off >= visible) return 0;
         const available: usize = visible - off;

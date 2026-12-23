@@ -387,3 +387,23 @@ test "six thousand torrents fit in the memory of one request" {
         try std.testing.expect(std.mem.find(u8, response.body, "torrent-5999") != null);
     }
 }
+
+test "a request without a session is refused before its body is parsed" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const cases = [_]struct { cookie: ?[]const u8, status: u16 }{
+        .{ .cookie = &ctx.sid, .status = 400 },
+        .{ .cookie = null, .status = 403 },
+        .{ .cookie = "00000000000000000000000000000000", .status = 403 },
+    };
+    for (cases) |case| {
+        const resp = ctx.handler.handle(std.testing.allocator, .{
+            .method = "POST",
+            .path = "/api/v2/torrents/add",
+            .content_type = "multipart/form-data",
+            .body = "no boundary",
+            .cookie_sid = case.cookie,
+        });
+        try std.testing.expectEqual(case.status, resp.status);
+    }
+}

@@ -100,6 +100,13 @@ pub fn EventLoopOf(comptime IO: type) type {
         // instantiation; sim tests instantiate `AsyncMetadataFetchOf(SimIO)`
         // through this alias.
         pub const AsyncMetadataFetch = metadata_handler.AsyncMetadataFetchOf(IO);
+        /// More magnet links than this have to wait for their turn.
+        pub const max_metadata_fetches = 16;
+
+        pub const MagnetPeers = struct {
+            context: *anyopaque,
+            found: *const fn (context: *anyopaque, info_hash: [20]u8, peers: []const net.Address) void,
+        };
         pub const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
         pub const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
         pub const ApiServer = rpc_server_mod.ApiServerOf(IO);
@@ -117,8 +124,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             buf: []u8,
             spans_remaining: u32,
             write_failed: bool = false,
-            /// False when every file the piece touches is skipped.
-            on_disk: bool = false,
         };
 
         // ── Re-exported buffer pool types (moved to buffer_pools.zig) ──
@@ -414,20 +419,12 @@ pub fn EventLoopOf(comptime IO: type) type {
         // Async piece recheck state machines (multiple rechecks can run in parallel)
         rechecks: std.ArrayList(*AsyncRecheck) = std.ArrayList(*AsyncRecheck).empty,
 
-        // Async BEP 9 metadata fetch state machine (null when no fetch is active)
-        metadata_fetch: ?*AsyncMetadataFetch = null,
+        /// Running BEP 9 metadata fetches, at most one per magnet link.
+        metadata_fetches: std.ArrayList(*AsyncMetadataFetch) = .empty,
 
-        // Stage 4 zero-alloc: pre-allocated worst-case storage for the
-        // ut_metadata assembler. BEP 9 says at most one in-flight fetch
-        // per torrent; `startMetadataFetch` further serialises across
-        // torrents (`metadata_fetch != null` gate). One buffer is
-        // therefore enough for the daemon. Sized at
-        // `ut_metadata.max_metadata_size` (10 MiB current cap; BEP 9
-        // protocol limit is 16 MiB). Allocated on first
-        // `startMetadataFetch` call and retained across fetches; freed
-        // in `deinit`.
-        metadata_assembly_buffer: ?[]u8 = null,
-        metadata_assembly_received: ?[]bool = null,
+        /// Gets the peers that the DHT finds for a torrent that is not in this
+        /// event loop yet, which is a magnet link without metadata.
+        magnet_peers: ?MagnetPeers = null,
 
         // BEP 19: web seed download slots
         web_seed_slots: [web_seed_handler.max_web_seed_slots]web_seed_handler.WebSeedSlot =
@@ -721,19 +718,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             self.http_executor = null;
             self.udp_tracker_executor = null;
-            self.cancelMetadataFetch();
+            self.cancelAllMetadataFetches();
             self.cancelAllRechecks();
             self.drainRemainingCqes();
-
-            // Free the shared metadata-assembly buffer (Stage 4 zero-alloc).
-            if (self.metadata_assembly_buffer) |buf| {
-                self.allocator.free(buf);
-                self.metadata_assembly_buffer = null;
-            }
-            if (self.metadata_assembly_received) |recv| {
-                self.allocator.free(recv);
-                self.metadata_assembly_received = null;
-            }
 
             // Free web seed slot buffers (in-flight downloads that didn't complete)
             for (&self.web_seed_slots) |*ws| {
@@ -2178,6 +2165,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.processPeerCandidates();
             if (self.http_executor) |he| he.tick();
             if (self.udp_tracker_executor) |ute| ute.tick();
+            self.tickMetadataFetches();
 
             // Block on the io_interface ring — every active op type lives
             // there (peer recv/send/connect/socket, accept, disk r/w,
@@ -2553,15 +2541,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             try tc.pending_resume_durability.append(self.allocator, piece_index);
         }
 
-        pub fn markPieceDurableForResume(
-            self: *Self,
-            torrent_id: TorrentId,
-            piece_index: u32,
-        ) !void {
-            const tc = self.getTorrentContext(torrent_id) orelse return error.TorrentNotFound;
-            try tc.durable_resume_pieces.append(self.allocator, piece_index);
-        }
-
         pub fn drainDurableResumePieces(
             self: *Self,
             torrent_id: TorrentId,
@@ -2708,6 +2687,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             rc.start();
         }
 
+        /// Whether a recheck of the torrent of `session` still runs.
+        pub fn isRechecking(self: *const Self, session: *const @import("../torrent/session.zig").Session) bool {
+            for (self.rechecks.items) |rc| if (rc.session == session) return true;
+            return false;
+        }
+
         /// Cancel the rechecks started with `caller_ctx`. Returns whether
         /// there were any.
         pub fn cancelRechecksOf(self: *Self, caller_ctx: *anyopaque) bool {
@@ -2750,19 +2735,9 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         // ── Async metadata fetch ─────────────────────────────
 
-        /// Start an async BEP 9 metadata fetch for a magnet link.
-        /// The on_complete callback fires when metadata is available or all peers fail.
-        ///
-        /// On first call, the worst-case-sized assembly buffer
-        /// (`max_metadata_size` bytes) and `received` array are
-        /// allocated and retained for the lifetime of the EventLoop.
-        /// All subsequent fetches reuse these slices, eliminating the
-        /// per-fetch heap alloc that the original BEP 9 path
-        /// performed inside `MetadataAssembler.setSize`. BEP 9 admits
-        /// at most one in-flight metadata fetch per torrent; this code
-        /// further serialises across torrents via the
-        /// `metadata_fetch != null` gate, so a single shared buffer is
-        /// always sufficient.
+        /// Start an async BEP 9 metadata fetch for a magnet link. `on_complete`
+        /// fires once, when the metadata is there or no peer is left, perhaps
+        /// already inside this call. It must end the fetch.
         pub fn startMetadataFetch(
             self: *Self,
             info_hash: [20]u8,
@@ -2773,20 +2748,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             on_complete: ?*const fn (*AsyncMetadataFetch) void,
             caller_ctx: ?*anyopaque,
         ) !void {
-            if (self.metadata_fetch != null) return error.MetadataFetchAlreadyActive;
-
-            // Lazy first-use allocation of the shared assembly storage.
-            // Subsequent fetches reuse these slices.
-            if (self.metadata_assembly_buffer == null) {
-                const ut = @import("../net/ut_metadata.zig");
-                const buf = try self.allocator.alloc(u8, ut.max_metadata_size);
-                errdefer self.allocator.free(buf);
-                const recv = try self.allocator.alloc(bool, ut.max_piece_count);
-                self.metadata_assembly_buffer = buf;
-                self.metadata_assembly_received = recv;
-            }
-
-            self.metadata_fetch = try AsyncMetadataFetch.create(
+            if (self.metadata_fetches.items.len >= max_metadata_fetches) return error.TooManyMetadataFetches;
+            try self.metadata_fetches.ensureUnusedCapacity(self.allocator, 1);
+            const fetch = try AsyncMetadataFetch.create(
                 self.allocator,
                 &self.io,
                 info_hash,
@@ -2796,19 +2760,45 @@ pub fn EventLoopOf(comptime IO: type) type {
                 peers,
                 on_complete,
                 caller_ctx,
-                self.metadata_assembly_buffer,
-                self.metadata_assembly_received,
             );
-            self.metadata_fetch.?.start();
+            fetch.bind_device = self.bind_device;
+            fetch.bind_address = self.bind_address;
+            self.metadata_fetches.appendAssumeCapacity(fetch);
+            fetch.start();
         }
 
-        /// Cancel and destroy an active metadata fetch. Safe to call if none is active.
-        pub fn cancelMetadataFetch(self: *Self) void {
-            if (self.metadata_fetch) |mf| {
-                self.ending_fetches += 1;
-                mf.ending_count = &self.ending_fetches;
-                mf.destroy();
-                self.metadata_fetch = null;
+        pub fn metadataFetchOf(self: *const Self, caller_ctx: *const anyopaque) ?*AsyncMetadataFetch {
+            for (self.metadata_fetches.items) |fetch| {
+                if (fetch.caller_ctx == caller_ctx) return fetch;
+            }
+            return null;
+        }
+
+        /// End a fetch, whether it has finished or not. It does not call back.
+        pub fn endMetadataFetch(self: *Self, fetch: *AsyncMetadataFetch) void {
+            const i = std.mem.findScalar(*AsyncMetadataFetch, self.metadata_fetches.items, fetch) orelse return;
+            _ = self.metadata_fetches.swapRemove(i);
+            self.destroyMetadataFetch(fetch);
+        }
+
+        /// Its memory goes when the last of its operations has ended.
+        fn destroyMetadataFetch(self: *Self, fetch: *AsyncMetadataFetch) void {
+            self.ending_fetches += 1;
+            fetch.ending_count = &self.ending_fetches;
+            fetch.destroy();
+        }
+
+        pub fn cancelAllMetadataFetches(self: *Self) void {
+            while (self.metadata_fetches.pop()) |fetch| self.destroyMetadataFetch(fetch);
+            self.metadata_fetches.clearAndFree(self.allocator);
+        }
+
+        fn tickMetadataFetches(self: *Self) void {
+            // A tick can end the fetch, which moves the last one to its place.
+            var i = self.metadata_fetches.items.len;
+            while (i > 0) {
+                i -= 1;
+                self.metadata_fetches.items[i].tick(self.clock.now());
             }
         }
 

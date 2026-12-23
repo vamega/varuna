@@ -182,13 +182,25 @@ pub fn startPieceWrite(
 
     if (tc.disk.failure != null) return abandonPiece(el, tc, piece_index, buf);
 
-    // The piece is already verified, so only the span layout is needed; this
-    // is safe after `Session.freePieces()` dropped the hashes.
     var span_scratch: [8]LayoutSpan = undefined;
     const plan = storage.verify.planPieceSpansWithScratch(el.allocator, sess, piece_index, &span_scratch) catch
         return abandonPiece(el, tc, piece_index, buf);
     defer plan.deinit(el.allocator);
     if (plan.spans.len == 0) return abandonPiece(el, tc, piece_index, buf);
+
+    // Every file is open, also a skipped one, because it may share a piece
+    // with a wanted one. A piece that cannot be stored in full must not count
+    // as ours, and would only be downloaded over and over.
+    for (plan.spans) |span| {
+        if (tc.shared_fds[span.file_index] >= 0) continue;
+        failTorrent(el, torrent_id, .{
+            .operation = .write,
+            .err = error.FileNotOpen,
+            .file_index = span.file_index,
+            .piece_index = piece_index,
+        });
+        return abandonPiece(el, tc, piece_index, buf);
+    }
 
     // The extra span held here keeps the entry alive until every span has
     // been submitted, even if some fail at once.
@@ -203,8 +215,6 @@ pub fn startPieceWrite(
 
     var ok = true;
     for (plan.spans) |span| {
-        const fd = tc.shared_fds[span.file_index];
-        if (fd < 0) continue; // do_not_download
         const op = el.allocator.create(DiskOpOf(EL)) catch {
             log.warn("torrent {d}: out of memory writing piece {d}", .{ torrent_id, piece_index });
             ok = false;
@@ -215,15 +225,13 @@ pub fn startPieceWrite(
             .torrent_id = torrent_id,
             .piece_index = piece_index,
             .file_index = span.file_index,
-            .fd = fd,
+            .fd = tc.shared_fds[span.file_index],
             .offset = span.file_offset,
             .data = .{ .write = buf[span.piece_offset..][0..span.length] },
             .owner_id = write_id,
             .on_done = WriteSpanDone(EL).call,
         };
-        const pending = el.getPendingWriteById(write_id).?;
-        pending.spans_remaining += 1;
-        pending.on_disk = true;
+        el.getPendingWriteById(write_id).?.spans_remaining += 1;
         op.submit();
     }
     finishWriteSpan(el, write_id, ok);
@@ -265,13 +273,8 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     if (!pt.completePiece(done.piece_index, piece_length)) return;
 
     // The page cache holds the piece until the next `submitTorrentSync`;
-    // only then may the resume DB say that we have it. A piece that lies
-    // entirely in skipped files has nothing to sync.
-    const tracked = if (done.on_disk)
-        el.markPieceAwaitingDurability(done.torrent_id, done.piece_index)
-    else
-        el.markPieceDurableForResume(done.torrent_id, done.piece_index);
-    tracked catch |err| log.warn("piece {d} torrent {d}: durability tracking failed: {s}", .{
+    // only then may the resume DB say that we have it.
+    el.markPieceAwaitingDurability(done.torrent_id, done.piece_index) catch |err| log.warn("piece {d} torrent {d}: durability tracking failed: {s}", .{
         done.piece_index, done.torrent_id, @errorName(err),
     });
     peer_policy.onPieceVerifiedAndPersisted(el, done.torrent_id, done.piece_index);
