@@ -22,10 +22,10 @@ const UrlText = struct {
     pub fn generate(_: UrlText, tc: *TestCase) hegel.DrawError![]const u8 {
         if (try tc.draw(gen.weightedBooleans(0.1))) return tc.draw(inputs.Text{});
         return inputs.concat(tc, &.{
-            try tc.draw(gen.sampledFrom([]const u8, &.{ "http://", "https://", "udp://", "HTTP://", "ftp://", "//", "" })),
+            try tc.draw(gen.sampledFrom([]const u8, &.{ "http://", "http://", "https://", "https://", "udp://", "HTTP://", "ftp://", "//", "" })),
             try tc.draw(gen.sampledFrom([]const u8, &.{ "", "", "me:secret@", "a@b@" })),
-            try tc.draw(gen.sampledFrom([]const u8, &.{ "t.example", "1.2.3.4", "[::1]", "[2001:db8::5]", "x", "[::1", "" })),
-            try tc.draw(gen.sampledFrom([]const u8, &.{ "", ":80", ":443", ":6969", ":0", ":65536", ":+1", ":" })),
+            try tc.draw(gen.sampledFrom([]const u8, &.{ "t.example", "1.2.3.4", "[::1]", "[2001:db8::5]", "x", "t.example", "[::1", "" })),
+            try tc.draw(gen.sampledFrom([]const u8, &.{ "", "", ":80", ":443", ":6969", ":0", ":65536", ":+1", ":" })),
             try tc.draw(gen.sampledFrom([]const u8, &.{ "", "/", "/a/announce", "/announce?key=a/b", "?x=1", "#top", "#a?b" })),
             if (try tc.draw(gen.booleans())) try tc.draw(inputs.Text{ .max = 20 }) else "",
         });
@@ -80,7 +80,7 @@ test "a redirect to a path stays on its server" {
     try harness.check(@src(), struct {
         fn property(tc: *TestCase) !void {
             const url = try tc.draw(UrlText{});
-            const start = try tc.draw(gen.sampledFrom([]const u8, &.{ "/", "?", "a", "", "//t.example/", "http://t.example/" }));
+            const start = try tc.draw(gen.sampledFrom([]const u8, &.{ "/", "/a", "/a/", "?", "a", "", "//t.example/", "http://t.example/" }));
             const location = inputs.concat(tc, &.{ start, try tc.draw(inputs.Text{ .max = 30 }) });
             try harness.call(tc, 1 << 16, stays, .{ tc, url, location });
         }

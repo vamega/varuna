@@ -98,8 +98,8 @@ const AnyChange = struct {
     pub fn generate(_: AnyChange, tc: *TestCase) hegel.DrawError!Change {
         const info_hash = try tc.draw(Hash{});
         switch (try tc.draw(gen.sampledFrom(std.meta.Tag(Change), &.{
-            .add,          .add,            .update,         .update,           .remove,      .deletion_done, .move_in_queue, .swap_in_queue,
-            .pieces_added, .pieces_checked, .transfer_stats, .category_removed, .tag_removed,
+            .add,          .add,            .update,         .update,         .remove,         .deletion_done,    .move_in_queue, .swap_in_queue,
+            .pieces_added, .pieces_checked, .transfer_stats, .transfer_stats, .transfer_stats, .category_removed, .tag_removed,
         }))) {
             .add => {
                 var torrent: Torrent = .{ .info_hash = info_hash, .source = undefined, .name = "", .save_path = "", .added_on = 0 };

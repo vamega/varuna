@@ -61,7 +61,15 @@ test "any answer of a UDP tracker is survived" {
 }
 
 test "any DHT message is survived" {
-    try survives(@src(), inputs.BencodeText, struct {
+    const Message = struct {
+        pub const Value = []const u8;
+        pub fn generate(_: @This(), tc: *TestCase) hegel.DrawError![]const u8 {
+            // A key is there, and a text may be longer than the message.
+            const start = try tc.draw(gen.sampledFrom([]const u8, &.{ "", "", "d1:t", "d1:t9:", "d1:y999:" }));
+            return inputs.concat(tc, &.{ start, try tc.draw(inputs.BencodeText{}) });
+        }
+    };
+    try survives(@src(), Message, struct {
         fn parse(_: Allocator, input: []const u8) !void {
             _ = try varuna.dht.krpc.parse(input);
         }
@@ -120,6 +128,10 @@ test "any HTTP head is survived" {
                 "Content-Length: ",   "5\r\n",               "+5\r\n",               " ",          "chunked",
                 "Transfer-Encoding:", ",",                   "99999999999999999999", "location: ", "Connection: close\r\n",
             };
+            // The first space comes after the head, and the text ends there.
+            if (try tc.draw(gen.weightedBooleans(0.1))) {
+                return inputs.concat(tc, &.{ "HTTP/1.1\r\n\r\n", try tc.draw(gen.sampledFrom([]const u8, &.{ "", " ", " 2", " 200" })) });
+            }
             const words = try tc.draw(gen.lists(gen.sampledFrom([]const u8, &parts), .{ .max_size = 20 }));
             return inputs.concat(tc, &.{ inputs.concat(tc, words), try tc.draw(inputs.Text{}) });
         }
