@@ -24,14 +24,13 @@
 - **Manual IPv6 bans and ranges were lost** when the preferences were saved.
 - **P2P filter lines with IPv6** were read wrong (`src/net/ipfilter_parser.zig`).
 - **A second request that comes at once garbled the first** in the WebAPI server (`src/rpc/server.zig`, `dropRequest`).
-- **A passkey with a slash in the query** gave no scrape URL, or a wrong one (`src/tracker/scrape.zig`).
+- **A passkey with a slash in the query** gave no scrape URL, or a wrong one (`src/tracker/scrape.zig`). A `?` behind a `#` was taken for the start of the query, there and in `src/tracker/announce.zig`.
 - **An upload with a parameter after the multipart boundary** was refused (`src/rpc/multipart.zig`).
 - **`+5`, `1_000` and `--1` counted as bencode integers** in three parsers.
 - **A peer that asked for zero bytes was disconnected**, unless another answer went out with it (`src/io/buffer_pools.zig`, `advance`).
 
 ## Open
 
-- `buildUrl` in `src/tracker/announce.zig` takes a `?` in the fragment of a URL for the start of a query. The property skips such URLs.
 - A pure v2 torrent has the first 20 bytes of its v2 hash as `info_hash` on `daemon/interop-bugs`. After that merge `torrents.zig` must expect it.
 - There is no comparison with qBittorrent.
 
