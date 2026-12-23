@@ -18,8 +18,18 @@ const Outcome = enum { passed, failed, panicked, hung };
 /// Checks `property`, a `fn (*TestCase) !void`. Pass `@src()` for the message that
 /// says how to repeat a failure.
 pub fn check(src: std.builtin.SourceLocation, comptime property: anytype) !void {
+    return checkCases(src, options.cases, property);
+}
+
+/// For a property that takes more than a millisecond for each input. Above 100 it
+/// gets a fiftieth of the inputs, or a long run would take hours.
+pub fn checkSlow(src: std.builtin.SourceLocation, comptime property: anytype) !void {
+    return checkCases(src, @max(@min(options.cases, 100), options.cases / 50), property);
+}
+
+fn checkCases(src: std.builtin.SourceLocation, cases: u64, comptime property: anytype) !void {
     const settings: hegel.Settings = .{
-        .test_cases = options.cases,
+        .test_cases = cases,
         .seed = std.testing.random_seed,
         .database = "",
         .stop_on_first_failure = true,

@@ -120,7 +120,7 @@ const Answer = struct {
 };
 
 test "an HTTP answer means the same in any pieces" {
-    try harness.check(@src(), struct {
+    try harness.checkSlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const text = inputs.concat(tc, &.{
                 try tc.draw(gen.sampledFrom([]const u8, &.{ "HTTP/1.1 200 OK\r\n", "HTTP/1.0 404 No\r\n", "HTTP/1.1 206\r\n", "" })),
@@ -211,7 +211,7 @@ const Far = struct {
 };
 
 test "requests to the API are answered the same in any pieces" {
-    try harness.check(@src(), struct {
+    try harness.checkSlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const text = try words(tc, &.{
                 "GET /a HTTP/1.1\r\n\r\n",                                "POST /b?c HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
@@ -311,7 +311,7 @@ const Side = struct {
 };
 
 test "an encryption handshake works in any pieces" {
-    try harness.check(@src(), struct {
+    try harness.checkSlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const Mode = mse.EncryptionMode;
             const modes = [2]Mode{
@@ -391,7 +391,9 @@ const PeerMessage = struct {
             6, 8 => inputs.concat(tc, &.{
                 &be(try tc.draw(gen.integers(u32, .{ .max = 3 }))),
                 &be(try tc.draw(gen.sampledFrom(u32, &.{ 0, 0, 1, 64, 0xffffffff }))),
-                &be(try tc.draw(gen.sampledFrom(u32, &.{ 64, 1, 0, 65, 1 << 17 }))),
+                // A cancel names a block that nothing asked for. Whether it comes in
+                // time to stop an answer depends on the pieces, and may.
+                &be(if (id == 8) 2 else try tc.draw(gen.sampledFrom(u32, &.{ 64, 1, 0, 65, 1 << 17 }))),
             }),
             20 => try tc.draw(gen.sampledFrom([]const u8, &.{
                 "\x00d1:md11:ut_metadatai7e6:ut_pexi8eee", "\x01d8:msg_typei0e5:piecei0ee", "\x01d8:msg_typei0e5:piecei9ee",
@@ -410,7 +412,7 @@ const PeerMessage = struct {
 };
 
 test "what a peer says means the same in any pieces" {
-    try harness.check(@src(), struct {
+    try harness.checkSlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const messages = try tc.draw(gen.lists(PeerMessage{}, .{ .max_size = 10 }));
             try harness.call(tc, 256 << 20, same, .{ tc, inputs.concat(tc, messages), try tc.draw(Sizes{}) });

@@ -180,7 +180,7 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
 
     try list.step("test");
     // `test` runs them too, with fewer inputs.
-    try list.zigBuild("test-properties", &.{ "test-properties", if (mode == .full) "-Dproperty-cases=20000" else "-Dproperty-cases=2000" });
+    try list.zigBuild("test-properties", &.{ "test-properties", if (mode == .full) "-Dproperty-cases=5000" else "-Dproperty-cases=2000" });
     try list.step("test-tui");
     try list.step("test-ctl-e2e");
     // Each of these fails if a daemon leaks, panics or exits with an error.

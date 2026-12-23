@@ -5,7 +5,7 @@
 ## How It Works
 
 - **`build/properties.zig`**: its own test binary, the only one that links `libhegel`. `nix develop` provides the library through `VARUNA_LIBHEGEL`; without it the step prints `SKIPPED the property tests` and passes. A cross build skips them too, unless `-Dlibhegel=PATH` is given.
-- **Inputs per property**: 100 in `zig build test`, 2,000 in `verify`, 20,000 in `verify -- --full`; `-Dproperty-cases=N` for any other number.
+- **Inputs per property**: 100 in `zig build test`, 2,000 in `verify`, 5,000 in `verify -- --full`; `-Dproperty-cases=N` for any other number. Five slow properties (`checkSlow`) get a fiftieth of that, but at least 100.
 - **`tests/properties/harness.zig`**: `check(@src(), property)` runs the cases in a child process. `call(tc, max_bytes, f, args)` runs the code under test with a memory limit. A panic, an endless loop, a leak or too much memory is then an ordinary failure.
 - **Generators** (`inputs.zig`, `torrents.zig`): rude on purpose. Names with quotes, control bytes and bytes that are not UTF-8, numbers at the edges of their type, repeated keys, lengths that lie.
 
@@ -36,5 +36,7 @@
 
 ## What Was Learned
 
+- The first long run took 14 minutes for 2,000 inputs, nearly all of it in five properties: 15 to 180 ms for each input, against 0.1 ms for the others.
+- That run also found a false expectation in the peer property, once in about 20,000 inputs: a `cancel` right behind its request stops the answer, one that comes later does not.
 - Shortening repeats the property thousands of times. A property that takes 5 ms is fast when it passes and takes minutes when it fails.
 - Memory that a completion uses must outlive the event loop in tests too: the loop still delivers while it ends.

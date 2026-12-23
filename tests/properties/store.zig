@@ -257,7 +257,7 @@ const Model = struct {
 };
 
 test "the torrent store keeps what a list of changes leads to" {
-    try harness.check(@src(), struct {
+    try harness.checkSlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const changes = try tc.draw(gen.lists(AnyChange{}, .{ .max_size = 25 }));
             // Where a transaction ends, and where the daemon restarts.
