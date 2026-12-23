@@ -1,0 +1,1345 @@
+//! What the client knows and how it reacts. No I/O and no drawing: events go
+//! in through `key`, `paste`, `tick` and `receive`, and requests for the daemon
+//! come out in `outbox`.
+const std = @import("std");
+const api = @import("api.zig");
+const store = @import("store.zig");
+const Key = @import("key.zig").Key;
+
+const Allocator = std.mem.Allocator;
+const Torrent = store.Torrent;
+pub const Hash = api.Hash;
+
+pub const Pane = enum { sidebar, torrents, details };
+pub const Tab = enum {
+    general,
+    files,
+    trackers,
+    peers,
+
+    pub fn label(self: Tab) []const u8 {
+        return switch (self) {
+            .general => "General",
+            .files => "Files",
+            .trackers => "Trackers",
+            .peers => "Peers",
+        };
+    }
+};
+
+pub const Status = enum {
+    all,
+    downloading,
+    seeding,
+    completed,
+    active,
+    stalled,
+    paused,
+    checking,
+    failed,
+
+    pub fn label(self: Status) []const u8 {
+        return switch (self) {
+            .all => "All",
+            .downloading => "Downloading",
+            .seeding => "Seeding",
+            .completed => "Completed",
+            .active => "Active",
+            .stalled => "Stalled",
+            .paused => "Paused",
+            .checking => "Checking",
+            .failed => "Errored",
+        };
+    }
+
+    pub fn matches(self: Status, t: *const Torrent) bool {
+        return switch (self) {
+            .all => true,
+            .downloading => switch (t.state) {
+                .downloading, .stalled_down, .metadata => true,
+                .queued, .checking => t.progress < 1,
+                else => false,
+            },
+            .seeding => t.state == .seeding or t.state == .stalled_up,
+            .completed => t.progress >= 1,
+            .active => t.dlspeed > 0 or t.upspeed > 0,
+            .stalled => t.state == .stalled_down or t.state == .stalled_up,
+            .paused => t.state == .paused or t.state == .finished,
+            .checking => t.state == .checking or t.state == .moving,
+            .failed => t.state == .failed,
+        };
+    }
+};
+
+pub const Sort = enum {
+    name,
+    added,
+    progress,
+    size,
+    down,
+    up,
+    eta,
+    ratio,
+    state,
+    queue,
+
+    pub fn label(self: Sort) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const FilterKind = enum { status, category, tag, tracker };
+
+/// A row of the filter pane.
+pub const FilterItem = union(enum) {
+    heading: []const u8,
+    choice: Choice,
+
+    pub const Choice = struct {
+        kind: FilterKind,
+        /// The empty name stands for "none".
+        value: []const u8 = "",
+        status: Status = .all,
+        count: usize = 0,
+    };
+};
+
+/// A line of editable text.
+pub const Field = struct {
+    buf: [2048]u8 = undefined,
+    len: usize = 0,
+    cursor: usize = 0,
+
+    pub fn text(self: *const Field) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn set(self: *Field, value: []const u8) void {
+        self.len = 0;
+        self.cursor = 0;
+        self.insert(value);
+    }
+
+    pub fn insert(self: *Field, value: []const u8) void {
+        if (value.len > self.buf.len - self.len) return;
+        @memmove(self.buf[self.cursor + value.len ..][0 .. self.len - self.cursor], self.buf[self.cursor..self.len]);
+        @memcpy(self.buf[self.cursor..][0..value.len], value);
+        self.len += value.len;
+        self.cursor += value.len;
+    }
+
+    fn cut(self: *Field, from: usize, to: usize) void {
+        @memmove(self.buf[from..][0 .. self.len - to], self.buf[to..self.len]);
+        self.len -= to - from;
+        self.cursor = from;
+    }
+
+    fn before(self: *const Field) usize {
+        var i = self.cursor;
+        while (i > 0) {
+            i -= 1;
+            if (self.buf[i] & 0xc0 != 0x80) break;
+        }
+        return i;
+    }
+
+    fn after(self: *const Field) usize {
+        var i = self.cursor;
+        while (i < self.len) {
+            i += 1;
+            if (i == self.len or self.buf[i] & 0xc0 != 0x80) break;
+        }
+        return i;
+    }
+
+    /// Returns whether the key belongs to text editing.
+    pub fn key(self: *Field, k: Key) bool {
+        switch (k) {
+            .char => |c| {
+                var b: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(c, &b) catch return true;
+                self.insert(b[0..n]);
+            },
+            .backspace => self.cut(self.before(), self.cursor),
+            .delete => {
+                const at = self.cursor;
+                self.cut(at, self.after());
+            },
+            .left => self.cursor = self.before(),
+            .right => self.cursor = self.after(),
+            .home => self.cursor = 0,
+            .end => self.cursor = self.len,
+            .ctrl => |c| switch (c) {
+                'a' => self.cursor = 0,
+                'e' => self.cursor = self.len,
+                'u' => self.cut(0, self.cursor),
+                'k' => self.len = self.cursor,
+                'w' => {
+                    var i = self.cursor;
+                    while (i > 0 and self.buf[i - 1] == ' ') i -= 1;
+                    while (i > 0 and self.buf[i - 1] != ' ') i -= 1;
+                    self.cut(i, self.cursor);
+                },
+                else => return false,
+            },
+            else => return false,
+        }
+        return true;
+    }
+};
+
+pub const Modal = union(enum) {
+    none,
+    help: struct { scroll: usize = 0 },
+    login: struct {
+        fields: [2]Field = .{ .{}, .{} },
+        focus: usize = 0,
+        problem: []const u8 = "",
+    },
+    add: struct {
+        /// Source, save path, category, tags.
+        fields: [4]Field = @splat(.{}),
+        focus: usize = 0,
+        paused: bool = false,
+
+        pub const labels = [_][]const u8{ "Magnet, URL or file", "Save path", "Category", "Tags" };
+    },
+    remove: struct { targets: Targets, with_data: bool = false },
+    recheck: struct { targets: Targets },
+    limits: struct {
+        /// Null for the limits of the whole daemon.
+        targets: ?Targets,
+        /// Download and upload, in KiB/s.
+        fields: [2]Field = .{ .{}, .{} },
+        focus: usize = 0,
+        problem: []const u8 = "",
+    },
+    pick: struct {
+        what: enum { category, tags },
+        targets: Targets,
+        cursor: usize = 0,
+        new: Field = .{},
+        typing: bool = false,
+    },
+};
+
+/// The torrents that an open dialog will act on. They are fixed when the dialog
+/// opens, so a list that changes underneath cannot redirect the action.
+pub const Targets = struct {
+    /// Joined with "|", as the API wants them.
+    hashes: []const u8,
+    count: usize,
+    /// Name of the first one.
+    name: []const u8,
+    size: i64,
+
+    fn deinit(self: Targets, gpa: Allocator) void {
+        gpa.free(self.hashes);
+        gpa.free(self.name);
+    }
+};
+
+pub const Connection = enum { connecting, online, offline, signing_in, needs_login };
+
+fn Loaded(comptime T: type) type {
+    return struct {
+        arena: std.heap.ArenaAllocator.State = .{},
+        data: T,
+        const Self = @This();
+        fn deinit(self: Self, gpa: Allocator) void {
+            self.arena.promote(gpa).deinit();
+        }
+    };
+}
+
+/// Details of the selected torrent. Null means "not loaded yet".
+pub const Details = struct {
+    general: ?Loaded(api.Properties) = null,
+    files: ?Loaded([]const api.File) = null,
+    trackers: ?Loaded([]const api.Tracker) = null,
+    peers: ?Loaded([]const api.Peer) = null,
+
+    fn clear(self: *Details, gpa: Allocator) void {
+        inline for (@typeInfo(Details).@"struct".field_names) |f| {
+            if (@field(self, f)) |x| x.deinit(gpa);
+            @field(self, f) = null;
+        }
+    }
+
+    fn rows(self: *const Details, tab: Tab) usize {
+        return switch (tab) {
+            .general => 0,
+            .files => if (self.files) |x| x.data.len else 0,
+            .trackers => if (self.trackers) |x| x.data.len else 0,
+            .peers => if (self.peers) |x| x.data.len else 0,
+        };
+    }
+};
+
+pub const poll_ms = 1000;
+const detail_poll_ms = 2000;
+const toast_ms = 5000;
+pub const history_len = 128;
+
+pub const State = struct {
+    gpa: Allocator,
+    store: store.Store,
+    /// Holds `items` and `visible`. Rebuilt by `refresh`.
+    derived: std.heap.ArenaAllocator,
+    items: []const FilterItem = &.{},
+    /// Indexes into `store.torrents`, filtered and sorted.
+    visible: []const u32 = &.{},
+
+    pane: Pane = .torrents,
+    tab: Tab = .general,
+    filter: FilterKind = .status,
+    filter_status: Status = .all,
+    filter_value: Field = .{},
+    sort: Sort = .name,
+    descending: bool = false,
+    search: Field = .{},
+    searching: bool = false,
+    selected: ?Hash = null,
+    cursor: usize = 0,
+    detail_cursor: usize = 0,
+    // Scroll positions and page sizes, maintained by the renderer.
+    top: usize = 0,
+    detail_top: usize = 0,
+    sidebar_top: usize = 0,
+    page: usize = 10,
+    marked: usize = 0,
+
+    modal: Modal = .none,
+    details: Details = .{},
+
+    /// Shown in the header.
+    address: []const u8 = "",
+    connection: Connection = .connecting,
+    /// Why the connection is `offline`.
+    problem_buf: [160]u8 = undefined,
+    problem_len: usize = 0,
+    user: Field = .{},
+    password: Field = .{},
+    /// `user` and `password` hold something worth trying.
+    has_login: bool = false,
+    login_tried: bool = false,
+    /// Signed in, but no list yet.
+    login_unproven: bool = false,
+    /// Unanswered polls in a row.
+    failures: u32 = 0,
+
+    now: i64 = 0,
+    next_sync: i64 = 0,
+    sync_since: ?i64 = null,
+    next_details: i64 = 0,
+    details_busy: bool = false,
+
+    toast_buf: [200]u8 = undefined,
+    toast_len: usize = 0,
+    toast_bad: bool = false,
+    toast_until: i64 = 0,
+
+    down_history: [history_len]i64 = @splat(0),
+    up_history: [history_len]i64 = @splat(0),
+    samples: usize = 0,
+
+    outbox: std.ArrayList(api.Request) = .empty,
+    quit: bool = false,
+    /// The user asked for a full repaint.
+    repaint: bool = false,
+
+    pub fn init(gpa: Allocator) State {
+        return .{ .gpa = gpa, .store = .init(gpa), .derived = .init(gpa) };
+    }
+
+    pub fn deinit(self: *State) void {
+        self.closeModal();
+        self.details.clear(self.gpa);
+        for (self.outbox.items) |r| r.deinit(self.gpa);
+        self.outbox.deinit(self.gpa);
+        self.derived.deinit();
+        self.store.deinit();
+    }
+
+    pub fn setLogin(self: *State, user: []const u8, password: []const u8) void {
+        self.user.set(user);
+        self.password.set(password);
+        self.has_login = true;
+    }
+
+    pub fn problem(self: *const State) []const u8 {
+        return self.problem_buf[0..self.problem_len];
+    }
+
+    pub fn toast(self: *const State) ?[]const u8 {
+        return if (self.toast_len > 0) self.toast_buf[0..self.toast_len] else null;
+    }
+
+    fn say(self: *State, bad: bool, comptime fmt: []const u8, args: anytype) void {
+        self.toast_len = printCut(&self.toast_buf, fmt, args).len;
+        self.toast_bad = bad;
+        self.toast_until = self.now + toast_ms;
+    }
+
+    pub fn current(self: *const State) ?*Torrent {
+        return self.store.get(self.selected orelse return null);
+    }
+
+    pub fn at(self: *const State, row: usize) *Torrent {
+        return &self.store.torrents.items[self.visible[row]];
+    }
+
+    pub fn isFiltered(self: *const State) bool {
+        return self.search.len > 0 or self.filter != .status or self.filter_status != .all;
+    }
+
+    // ── Time and answers ──────────────────────────────────
+
+    /// `now` is in milliseconds and never goes back.
+    pub fn tick(self: *State, now: i64) Allocator.Error!void {
+        self.now = now;
+        if (self.toast_len > 0 and now >= self.toast_until) self.toast_len = 0;
+        switch (self.connection) {
+            .signing_in, .needs_login => return,
+            .connecting => if (self.has_login and !self.login_tried) return self.signIn(),
+            .online, .offline => {},
+        }
+        if (self.sync_since == null and now >= self.next_sync) {
+            self.sync_since = now;
+            var r = try self.request(.sync);
+            errdefer r.arena.deinit();
+            try self.send(&r, .{ .path = try r.fmt("/api/v2/sync/maindata?rid={d}", .{self.store.rid}) });
+        }
+        if (self.connection == .online and !self.details_busy and now >= self.next_details) {
+            const hash = self.selected orelse return;
+            self.details_busy = true;
+            var r = try self.request(switch (self.tab) {
+                inline else => |t| @field(api.Kind, @tagName(t)),
+            });
+            errdefer r.arena.deinit();
+            try self.send(&r, .{ .hash = hash, .path = switch (self.tab) {
+                .general => try r.fmt("/api/v2/torrents/properties?hash={s}", .{hash}),
+                .files => try r.fmt("/api/v2/torrents/files?hash={s}", .{hash}),
+                .trackers => try r.fmt("/api/v2/torrents/trackers?hash={s}", .{hash}),
+                .peers => try r.fmt("/api/v2/sync/torrentPeers?hash={s}&rid=0", .{hash}),
+            } });
+        }
+    }
+
+    /// Takes ownership of `response`.
+    pub fn receive(self: *State, response_: api.Response) Allocator.Error!void {
+        var response = response_;
+        defer response.deinit(self.gpa);
+        const kind = response.request.kind;
+        switch (kind) {
+            .sync => self.sync_since = null,
+            .general, .files, .trackers, .peers => {
+                self.details_busy = false;
+                self.next_details = self.now + detail_poll_ms;
+            },
+            .login, .action => {},
+        }
+        switch (response.result) {
+            .login_ok => {
+                self.login_unproven = true;
+                self.has_login = true;
+                self.connection = .connecting;
+                self.failures = 0;
+                self.store.rid = 0;
+                self.next_sync = 0;
+                self.next_details = 0;
+                if (self.modal == .login) self.closeModal();
+            },
+            .login_failed => |why| {
+                self.login_unproven = false;
+                self.has_login = false;
+                self.askLogin(why);
+            },
+            .denied => {
+                if (self.connection == .signing_in or self.connection == .needs_login) return;
+                if (self.login_unproven) return self.askLogin("The daemon accepted the login but not the session.");
+                if (self.has_login) {
+                    if (kind == .action) self.say(true, "The session had ended. Signing in again; please repeat the action.", .{});
+                    return self.signIn();
+                }
+                self.askLogin("");
+            },
+            .offline => |why| {
+                if (kind == .action) self.say(true, "Not done: {s}", .{why});
+                if (kind == .login and self.modal == .login) {
+                    self.askLogin(why);
+                    return;
+                }
+                if (kind == .sync or kind == .login) {
+                    self.connection = .offline;
+                    // A restarted daemon has forgotten the session, so start over.
+                    self.failures +|= 1;
+                    self.store.rid = 0;
+                    self.problem_len = printCut(&self.problem_buf, "{s}", .{why}).len;
+                    self.next_sync = self.now + retryDelay(self.failures);
+                    self.store.dl_speed = 0;
+                    self.store.up_speed = 0;
+                }
+            },
+            .refused => |why| {
+                if (kind == .action) self.say(true, "Not done: {s}", .{why});
+                if (kind == .sync) {
+                    self.failures +|= 1;
+                    self.next_sync = self.now + retryDelay(self.failures);
+                    self.store.rid = 0;
+                    self.connection = .offline;
+                    self.problem_len = printCut(&self.problem_buf, "{s}", .{why}).len;
+                }
+            },
+            .sync => |data| {
+                self.login_unproven = false;
+                self.connection = .online;
+                self.failures = 0;
+                self.next_sync = self.now + poll_ms;
+                try self.store.apply(data);
+                self.down_history[self.samples % history_len] = self.store.dl_speed;
+                self.up_history[self.samples % history_len] = self.store.up_speed;
+                self.samples += 1;
+                try self.refresh();
+            },
+            .done => {
+                if (response.request.note.len > 0) self.say(false, "{s}", .{response.request.note});
+                self.next_sync = 0;
+                self.next_details = 0;
+            },
+            inline .general, .files, .trackers, .peers => |data, tag| {
+                const same = if (self.selected) |h| std.mem.eql(u8, &h, &response.request.hash) else false;
+                if (!same) {
+                    self.next_details = 0;
+                    return;
+                }
+                const slot = &@field(self.details, @tagName(tag));
+                if (slot.*) |old| old.deinit(self.gpa);
+                slot.* = .{ .arena = response.arena, .data = data };
+                response.arena = .{};
+                self.detail_cursor = @min(self.detail_cursor, self.details.rows(self.tab) -| 1);
+            },
+        }
+    }
+
+    fn askLogin(self: *State, why: []const u8) void {
+        self.connection = .needs_login;
+        if (self.modal != .login) {
+            self.closeModal();
+            self.modal = .{ .login = .{} };
+            self.modal.login.fields[0].set(if (self.user.len > 0) self.user.text() else "admin");
+            self.modal.login.focus = 1;
+        }
+        self.problem_len = printCut(&self.problem_buf, "{s}", .{why}).len;
+        self.modal.login.problem = self.problem();
+    }
+
+    fn signIn(self: *State) Allocator.Error!void {
+        self.connection = .signing_in;
+        self.login_tried = true;
+        self.sync_since = null;
+        var r = try self.request(.login);
+        errdefer r.arena.deinit();
+        try self.send(&r, .{
+            .method = .POST,
+            .path = "/api/v2/auth/login",
+            .body = try api.form(r.arena.allocator(), &.{
+                .{ .name = "username", .value = self.user.text() },
+                .{ .name = "password", .value = self.password.text() },
+            }),
+        });
+    }
+
+    // ── Requests ──────────────────────────────────────────
+
+    const Draft = struct {
+        kind: api.Kind,
+        arena: std.heap.ArenaAllocator,
+
+        fn fmt(self: *Draft, comptime f: []const u8, args: anytype) Allocator.Error![]const u8 {
+            return std.fmt.allocPrint(self.arena.allocator(), f, args);
+        }
+    };
+
+    const Rest = struct {
+        method: @FieldType(api.Request, "method") = .GET,
+        path: []const u8,
+        old_path: ?[]const u8 = null,
+        body: []const u8 = "",
+        file: ?[]const u8 = null,
+        fields: []const api.Field = &.{},
+        hash: Hash = @splat('0'),
+        note: []const u8 = "",
+    };
+
+    fn request(self: *State, kind: api.Kind) Allocator.Error!Draft {
+        return .{ .kind = kind, .arena = .init(self.gpa) };
+    }
+
+    fn send(self: *State, draft: *Draft, rest: Rest) Allocator.Error!void {
+        try self.outbox.ensureUnusedCapacity(self.gpa, 1);
+        self.outbox.appendAssumeCapacity(.{
+            .kind = draft.kind,
+            .arena = draft.arena.state,
+            .method = rest.method,
+            .path = rest.path,
+            .old_path = rest.old_path,
+            .body = rest.body,
+            .file = rest.file,
+            .fields = rest.fields,
+            .hash = rest.hash,
+            .note = rest.note,
+        });
+    }
+
+    /// A POST to /api/v2/`path`. `fields` may point to temporary memory.
+    fn action(self: *State, path: []const u8, old_path: ?[]const u8, note: []const u8, fields: []const api.Field) Allocator.Error!void {
+        var r = try self.request(.action);
+        errdefer r.arena.deinit();
+        const a = r.arena.allocator();
+        try self.send(&r, .{
+            .method = .POST,
+            .path = try r.fmt("/api/v2/{s}", .{path}),
+            .old_path = if (old_path) |p| try r.fmt("/api/v2/{s}", .{p}) else null,
+            .body = try api.form(a, fields),
+            .note = try a.dupe(u8, note),
+        });
+    }
+
+    /// The marked torrents, or else the selected one.
+    fn targets(self: *State) Allocator.Error!?Targets {
+        var hashes: std.ArrayList(u8) = .empty;
+        errdefer hashes.deinit(self.gpa);
+        var count: usize = 0;
+        var bytes: i64 = 0;
+        var name: []const u8 = "";
+        if (self.marked > 0) {
+            for (self.store.torrents.items) |*t| {
+                if (!t.marked) continue;
+                if (count > 0) try hashes.append(self.gpa, '|');
+                try hashes.appendSlice(self.gpa, &t.hash);
+                if (count == 0) name = t.name;
+                bytes +|= t.size;
+                count += 1;
+            }
+        } else if (self.current()) |t| {
+            try hashes.appendSlice(self.gpa, &t.hash);
+            count = 1;
+            bytes = t.size;
+            name = t.name;
+        }
+        if (count == 0) return null;
+        const list = try hashes.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(list);
+        return .{ .hashes = list, .count = count, .size = bytes, .name = try self.gpa.dupe(u8, name) };
+    }
+
+    fn describe(buf: []u8, verb: []const u8, t: Targets) []const u8 {
+        if (t.count == 1) return printCut(buf, "{s}: {s}", .{ verb, t.name });
+        return printCut(buf, "{s}: {d} torrents", .{ verb, t.count });
+    }
+
+    /// Runs an action on the targets without a dialog.
+    fn direct(self: *State, path: []const u8, old_path: ?[]const u8, verb: []const u8) Allocator.Error!void {
+        const t = try self.targets() orelse return;
+        defer t.deinit(self.gpa);
+        var b: [200]u8 = undefined;
+        try self.action(path, old_path, describe(&b, verb, t), &.{.{ .name = "hashes", .value = t.hashes }});
+    }
+
+    fn togglePause(self: *State) Allocator.Error!void {
+        // One running torrent among the targets means "pause them all".
+        var running = false;
+        if (self.marked > 0) {
+            for (self.store.torrents.items) |*t| {
+                if (t.marked and !t.state.isStopped()) running = true;
+            }
+        } else if (self.current()) |t| running = !t.state.isStopped();
+        if (running)
+            try self.direct("torrents/stop", "torrents/pause", "Paused")
+        else
+            try self.direct("torrents/start", "torrents/resume", "Resumed");
+    }
+
+    // ── Derived lists ─────────────────────────────────────
+
+    /// Rebuilds the filter pane and the visible rows. Call it after every change
+    /// to the torrents, the filter, the search text or the sort order.
+    pub fn refresh(self: *State) Allocator.Error!void {
+        _ = self.derived.reset(.retain_capacity);
+        const a = self.derived.allocator();
+        const torrents = self.store.torrents.items;
+
+        var by_status: [@typeInfo(Status).@"enum".field_names.len]usize = @splat(0);
+        var categories: std.StringArrayHashMapUnmanaged(usize) = .empty;
+        var tags: std.StringArrayHashMapUnmanaged(usize) = .empty;
+        var trackers: std.StringArrayHashMapUnmanaged(usize) = .empty;
+        for (self.store.categories.keys()) |k| try categories.put(a, k, 0);
+        for (self.store.tags.keys()) |k| try tags.put(a, k, 0);
+        self.marked = 0;
+        for (torrents) |*t| {
+            if (t.marked) self.marked += 1;
+            for (&by_status, 0..) |*n, i| {
+                if (@as(Status, @fromBackingInt(@intCast(i))).matches(t)) n.* += 1;
+            }
+            try bump(a, &categories, t.category);
+            var it: TagIterator = .init(t.tags);
+            var any = false;
+            while (it.next()) |tag| {
+                any = true;
+                try bump(a, &tags, tag);
+            }
+            if (!any) try bump(a, &tags, "");
+            try bump(a, &trackers, t.trackerHost());
+        }
+
+        var items: std.ArrayList(FilterItem) = .empty;
+        try items.append(a, .{ .heading = "STATUS" });
+        for (std.enums.values(Status)) |s|
+            try items.append(a, .{ .choice = .{ .kind = .status, .status = s, .count = by_status[@backingInt(s)] } });
+        try section(a, &items, "CATEGORIES", .category, &categories);
+        try section(a, &items, "TAGS", .tag, &tags);
+        try section(a, &items, "TRACKERS", .tracker, &trackers);
+        self.items = items.items;
+        if (self.filterRow() == null) {
+            self.filter = .status;
+            self.filter_status = .all;
+        }
+
+        var visible: std.ArrayList(u32) = .empty;
+        for (torrents, 0..) |*t, i| {
+            if (self.matches(t)) try visible.append(a, @intCast(i));
+        }
+        std.mem.sort(u32, visible.items, self, lessThan);
+        self.visible = visible.items;
+
+        // Follow the selected torrent. If it is gone, stay on the same row.
+        var found = false;
+        if (self.selected) |h| {
+            for (self.visible, 0..) |i, row| if (std.mem.eql(u8, &torrents[i].hash, &h)) {
+                self.cursor = row;
+                found = true;
+                break;
+            };
+        }
+        if (!found) self.select(self.cursor);
+    }
+
+    fn bump(a: Allocator, map: *std.StringArrayHashMapUnmanaged(usize), name: []const u8) Allocator.Error!void {
+        const e = try map.getOrPutValue(a, name, 0);
+        e.value_ptr.* += 1;
+    }
+
+    fn section(a: Allocator, items: *std.ArrayList(FilterItem), heading: []const u8, kind: FilterKind, map: *std.StringArrayHashMapUnmanaged(usize)) Allocator.Error!void {
+        // Nothing but "none" is no choice.
+        if (map.count() == 0 or (map.count() == 1 and map.contains(""))) return;
+        const Ctx = struct {
+            keys: []const []const u8,
+            pub fn lessThan(c: @This(), x: usize, y: usize) bool {
+                return std.ascii.lessThanIgnoreCase(c.keys[x], c.keys[y]);
+            }
+        };
+        map.sort(Ctx{ .keys = map.keys() });
+        try items.append(a, .{ .heading = heading });
+        for (map.keys(), map.values()) |k, n|
+            try items.append(a, .{ .choice = .{ .kind = kind, .value = try a.dupe(u8, k), .count = n } });
+    }
+
+    pub fn isChosen(self: *const State, c: FilterItem.Choice) bool {
+        if (c.kind != self.filter) return false;
+        return if (c.kind == .status) c.status == self.filter_status else std.mem.eql(u8, c.value, self.filter_value.text());
+    }
+
+    pub fn filterRow(self: *const State) ?usize {
+        for (self.items, 0..) |item, i| if (item == .choice and self.isChosen(item.choice)) return i;
+        return null;
+    }
+
+    fn matches(self: *const State, t: *const Torrent) bool {
+        const value = self.filter_value.text();
+        const chosen = switch (self.filter) {
+            .status => self.filter_status.matches(t),
+            .category => std.mem.eql(u8, t.category, value),
+            .tracker => std.mem.eql(u8, t.trackerHost(), value),
+            .tag => hasTag(t.tags, value),
+        };
+        if (!chosen) return false;
+        // Every word must occur somewhere.
+        var words = std.mem.tokenizeScalar(u8, self.search.text(), ' ');
+        while (words.next()) |w| {
+            const hit = for ([_][]const u8{ t.name, t.category, t.tags, t.trackerHost(), t.state.label() }) |hay| {
+                if (std.ascii.findIgnoreCase(hay, w) != null) break true;
+            } else false;
+            if (!hit) return false;
+        }
+        return true;
+    }
+
+    fn lessThan(self: *const State, x: u32, y: u32) bool {
+        const a = &self.store.torrents.items[x];
+        const b = &self.store.torrents.items[y];
+        const o: std.math.Order = switch (self.sort) {
+            .name => std.ascii.orderIgnoreCase(a.name, b.name),
+            .added => std.math.order(a.added_on, b.added_on),
+            .progress => std.math.order(a.progress, b.progress),
+            .size => std.math.order(a.size, b.size),
+            .down => std.math.order(a.dlspeed, b.dlspeed),
+            .up => std.math.order(a.upspeed, b.upspeed),
+            // "Unknown" is later than any time.
+            .eta => std.math.order(if (a.eta < 0) std.math.maxInt(i64) else a.eta, if (b.eta < 0) std.math.maxInt(i64) else b.eta),
+            .ratio => std.math.order(a.ratio, b.ratio),
+            .state => std.math.order(@backingInt(a.state), @backingInt(b.state)),
+            .queue => std.math.order(a.priority, b.priority),
+        };
+        if (o != .eq) return (o == .lt) != self.descending;
+        const n = std.ascii.orderIgnoreCase(a.name, b.name);
+        if (n != .eq) return n == .lt;
+        return std.mem.lessThan(u8, &a.hash, &b.hash);
+    }
+
+    pub fn select(self: *State, row: usize) void {
+        const old = self.selected;
+        self.cursor = @min(row, self.visible.len -| 1);
+        self.selected = if (self.visible.len > 0) self.at(self.cursor).hash else null;
+        const same = if (old) |o| if (self.selected) |n| std.mem.eql(u8, &o, &n) else false else self.selected == null;
+        if (!same) {
+            self.details.clear(self.gpa);
+            self.detail_cursor = 0;
+            self.detail_top = 0;
+            self.next_details = 0;
+        }
+    }
+
+    // ── Input ─────────────────────────────────────────────
+
+    pub fn paste(self: *State, bytes: []const u8) Allocator.Error!void {
+        const text = std.mem.trim(u8, bytes, " \t\r\n");
+        if (self.activeField()) |f| {
+            // One line. Magnet links and paths have no line breaks.
+            f.insert(text[0 .. std.mem.indexOfAny(u8, text, "\r\n") orelse text.len]);
+            if (self.searching) try self.refresh();
+            return;
+        }
+        if (self.modal != .none) return;
+        const looks_right = std.ascii.startsWithIgnoreCase(text, "magnet:") or std.ascii.endsWithIgnoreCase(text, ".torrent");
+        if (looks_right and std.mem.indexOfAny(u8, text, "\r\n") == null) {
+            self.openAdd();
+            self.modal.add.fields[0].insert(text);
+        }
+    }
+
+    pub fn activeField(self: *State) ?*Field {
+        return switch (self.modal) {
+            .none => if (self.searching) &self.search else null,
+            .login => |*m| &m.fields[m.focus],
+            .add => |*m| if (m.focus < m.fields.len) &m.fields[m.focus] else null,
+            .limits => |*m| &m.fields[m.focus],
+            .pick => |*m| if (m.typing) &m.new else null,
+            .help, .remove, .recheck => null,
+        };
+    }
+
+    pub fn key(self: *State, k: Key) Allocator.Error!void {
+        if (k == .ctrl) switch (k.ctrl) {
+            'c' => {
+                self.quit = true;
+                return;
+            },
+            'l' => {
+                self.repaint = true;
+                return;
+            },
+            else => {},
+        };
+        if (self.modal != .none) return self.modalKey(k);
+        if (self.searching) return self.searchKey(k);
+
+        const rows = self.visible.len;
+        switch (k) {
+            .tab => self.pane = @fromBackingInt(@intCast((@backingInt(self.pane) + 1) % 3)),
+            .backtab => self.pane = @fromBackingInt(@intCast((@backingInt(self.pane) + 2) % 3)),
+            .left => self.movePane(-1),
+            .right => self.movePane(1),
+            .up => try self.move(-1),
+            .down => try self.move(1),
+            .pgup => try self.move(-@as(isize, @intCast(self.page))),
+            .pgdn => try self.move(@intCast(self.page)),
+            .home => try self.move(-@as(isize, @intCast(rows + 1000000))),
+            .end => try self.move(@intCast(rows + 1000000)),
+            .enter => switch (self.pane) {
+                .sidebar => self.pane = .torrents,
+                .torrents => if (self.selected != null) {
+                    self.pane = .details;
+                },
+                .details => if (self.tab == .files) try self.togglePriority(),
+            },
+            .esc => {
+                if (self.pane != .torrents) {
+                    self.pane = .torrents;
+                } else if (self.marked > 0) {
+                    for (self.store.torrents.items) |*t| t.marked = false;
+                    self.marked = 0;
+                } else if (self.isFiltered()) {
+                    self.search.set("");
+                    self.filter = .status;
+                    self.filter_status = .all;
+                    try self.refresh();
+                }
+            },
+            .ctrl => |c| switch (c) {
+                'd' => try self.move(@intCast(self.page / 2 + 1)),
+                'u' => try self.move(-@as(isize, @intCast(self.page / 2 + 1))),
+                'r' => {
+                    self.next_sync = 0;
+                    self.next_details = 0;
+                },
+                else => {},
+            },
+            .char => |c| switch (c) {
+                'q' => self.quit = true,
+                '?' => self.modal = .{ .help = .{} },
+                'j' => try self.move(1),
+                'k' => try self.move(-1),
+                'g' => try self.move(-@as(isize, @intCast(rows + 1000000))),
+                'G' => try self.move(@intCast(rows + 1000000)),
+                'h' => self.movePane(-1),
+                'l' => self.movePane(1),
+                '1' => self.pane = .sidebar,
+                '2' => self.pane = .torrents,
+                '3' => self.pane = .details,
+                '[' => self.moveTab(-1),
+                ']' => self.moveTab(1),
+                '/' => {
+                    self.searching = true;
+                    self.pane = .torrents;
+                },
+                's', 'S' => {
+                    if (c == 'S') {
+                        self.descending = !self.descending;
+                    } else {
+                        const n = @typeInfo(Sort).@"enum".field_names.len;
+                        self.sort = @fromBackingInt(@intCast((@backingInt(self.sort) + 1) % n));
+                        // Start with the interesting end.
+                        self.descending = switch (self.sort) {
+                            .added, .size, .down, .up, .ratio => true,
+                            else => false,
+                        };
+                    }
+                    try self.refresh();
+                },
+                'm' => {
+                    const t = self.current() orelse return;
+                    t.marked = !t.marked;
+                    self.marked = if (t.marked) self.marked + 1 else self.marked - 1;
+                    self.pane = .torrents;
+                    self.select(self.cursor + 1);
+                },
+                'M' => {
+                    for (self.visible) |i| self.store.torrents.items[i].marked = true;
+                    self.marked = 0;
+                    for (self.store.torrents.items) |*t| self.marked += @intFromBool(t.marked);
+                },
+                'a' => self.openAdd(),
+                ' ' => if (self.pane == .details and self.tab == .files) try self.togglePriority() else try self.togglePause(),
+                '+', '=' => try self.stepPriority(1),
+                '-' => try self.stepPriority(-1),
+                'd' => if (try self.targets()) |t| {
+                    self.modal = .{ .remove = .{ .targets = t } };
+                },
+                'r' => if (try self.targets()) |t| {
+                    self.modal = .{ .recheck = .{ .targets = t } };
+                },
+                'R' => try self.direct("torrents/reannounce", "torrents/forceReannounce", "Asked trackers for peers"),
+                'c' => if (try self.targets()) |t| {
+                    self.modal = .{ .pick = .{ .what = .category, .targets = t } };
+                    for (self.store.categories.keys(), 1..) |name, i| {
+                        if (self.current()) |x| if (std.mem.eql(u8, name, x.category)) {
+                            self.modal.pick.cursor = i;
+                        };
+                    }
+                },
+                't' => if (try self.targets()) |t| {
+                    self.modal = .{ .pick = .{ .what = .tags, .targets = t, .typing = self.store.tags.count() == 0 } };
+                },
+                'b' => if (try self.targets()) |t| {
+                    self.modal = .{ .limits = .{ .targets = t } };
+                    if (self.current()) |x| self.setLimits(x.dl_limit, x.up_limit);
+                },
+                'B' => {
+                    self.modal = .{ .limits = .{ .targets = null } };
+                    self.setLimits(self.store.dl_limit, self.store.up_limit);
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn setLimits(self: *State, down: i64, up: i64) void {
+        for (&self.modal.limits.fields, [_]i64{ down, up }) |*f, v| {
+            var b: [24]u8 = undefined;
+            f.set(std.fmt.bufPrint(&b, "{d}", .{@divTrunc(@max(0, v), 1024)}) catch unreachable);
+        }
+    }
+
+    fn openAdd(self: *State) void {
+        self.modal = .{ .add = .{} };
+        if (self.filter == .category) self.modal.add.fields[2].set(self.filter_value.text());
+    }
+
+    fn movePane(self: *State, by: i8) void {
+        const i = @as(i8, @backingInt(self.pane)) + by;
+        if (i >= 0 and i < 3) self.pane = @fromBackingInt(@intCast(i));
+    }
+
+    fn moveTab(self: *State, by: i8) void {
+        self.tab = @fromBackingInt(@intCast(@mod(@as(i8, @backingInt(self.tab)) + by, 4)));
+        self.detail_cursor = 0;
+        self.detail_top = 0;
+        self.next_details = 0;
+    }
+
+    fn move(self: *State, by: isize) Allocator.Error!void {
+        switch (self.pane) {
+            .torrents => self.select(shift(self.cursor, by, self.visible.len)),
+            .details => self.detail_cursor = shift(self.detail_cursor, by, self.details.rows(self.tab)),
+            .sidebar => {
+                const n = self.items.len;
+                var row = shift(self.filterRow() orelse 1, by, n);
+                // Headings are not choices. The first and last rows never are:
+                // the list starts with one and ends without one.
+                if (n > 0 and self.items[row] == .heading) row = if (by < 0 and row > 0) row - 1 else row + 1;
+                if (row >= n or self.items[row] != .choice) return;
+                const c = self.items[row].choice;
+                self.filter = c.kind;
+                self.filter_status = c.status;
+                self.filter_value.set(c.value);
+                self.top = 0;
+                try self.refresh();
+            },
+        }
+    }
+
+    fn searchKey(self: *State, k: Key) Allocator.Error!void {
+        switch (k) {
+            .enter => self.searching = false,
+            .esc => {
+                self.searching = false;
+                self.search.set("");
+                try self.refresh();
+            },
+            .up => try self.move(-1),
+            .down => try self.move(1),
+            else => if (self.search.key(k)) try self.refresh(),
+        }
+    }
+
+    // ── File priority ─────────────────────────────────────
+
+    const priorities = [_]i64{ 0, 1, 6, 7 };
+
+    fn togglePriority(self: *State) Allocator.Error!void {
+        const f = self.currentFile() orelse return;
+        try self.setPriority(f, if (f.priority == 0) 1 else 0);
+    }
+
+    fn stepPriority(self: *State, by: i8) Allocator.Error!void {
+        const f = self.currentFile() orelse return;
+        const at_ = std.mem.indexOfScalar(i64, &priorities, f.priority) orelse 1;
+        try self.setPriority(f, priorities[shift(at_, by, priorities.len)]);
+    }
+
+    fn currentFile(self: *State) ?api.File {
+        if (self.pane != .details or self.tab != .files) return null;
+        const files = (self.details.files orelse return null).data;
+        return if (self.detail_cursor < files.len) files[self.detail_cursor] else null;
+    }
+
+    fn setPriority(self: *State, f: api.File, priority: i64) Allocator.Error!void {
+        if (priority == f.priority) return;
+        var b: [3][64]u8 = undefined;
+        try self.action("torrents/filePrio", null, printCut(&b[0], "File priority: {s}", .{priorityLabel(priority)}), &.{
+            .{ .name = "hash", .value = &self.selected.? },
+            .{ .name = "id", .value = printCut(&b[1], "{d}", .{f.index}) },
+            .{ .name = "priority", .value = printCut(&b[2], "{d}", .{priority}) },
+        });
+    }
+
+    // ── Dialogs ───────────────────────────────────────────
+
+    fn closeModal(self: *State) void {
+        switch (self.modal) {
+            .remove => |m| m.targets.deinit(self.gpa),
+            .recheck => |m| m.targets.deinit(self.gpa),
+            .limits => |m| if (m.targets) |t| t.deinit(self.gpa),
+            .pick => |m| m.targets.deinit(self.gpa),
+            .none, .help, .login, .add => {},
+        }
+        self.modal = .none;
+    }
+
+    fn modalKey(self: *State, k: Key) Allocator.Error!void {
+        var b: [200]u8 = undefined;
+        switch (self.modal) {
+            .none => unreachable,
+            .help => |*m| switch (k) {
+                .down => m.scroll += 1,
+                .up => m.scroll -|= 1,
+                .pgdn => m.scroll += self.page,
+                .pgup => m.scroll -|= self.page,
+                else => if (k.is('j')) {
+                    m.scroll += 1;
+                } else if (k.is('k')) {
+                    m.scroll -|= 1;
+                } else self.closeModal(),
+            },
+            .login => |*m| switch (k) {
+                .tab, .down, .backtab, .up => m.focus = 1 - m.focus,
+                .enter => if (m.focus == 0) {
+                    m.focus = 1;
+                } else if (self.connection == .needs_login) {
+                    self.user.set(m.fields[0].text());
+                    self.password.set(m.fields[1].text());
+                    m.problem = "";
+                    try self.signIn();
+                },
+                .esc => self.quit = true,
+                else => _ = m.fields[m.focus].key(k),
+            },
+            .add => |*m| switch (k) {
+                .tab, .down => m.focus = (m.focus + 1) % 5,
+                .backtab, .up => m.focus = (m.focus + 4) % 5,
+                .esc => self.closeModal(),
+                .enter => if (m.fields[0].len > 0) try self.submitAdd(),
+                else => if (m.focus < 4) {
+                    _ = m.fields[m.focus].key(k);
+                } else if (k.is(' ')) {
+                    m.paused = !m.paused;
+                },
+            },
+            .remove => |*m| switch (k) {
+                .up, .down, .tab, .backtab => m.with_data = !m.with_data,
+                .enter => {
+                    try self.action("torrents/delete", null, describe(&b, if (m.with_data) "Removed with its data" else "Removed, files kept", m.targets), &.{
+                        .{ .name = "hashes", .value = m.targets.hashes },
+                        .{ .name = "deleteFiles", .value = if (m.with_data) "true" else "false" },
+                    });
+                    self.closeModal();
+                },
+                .esc => self.closeModal(),
+                else => if (k.is('j') or k.is('k') or k.is(' ')) {
+                    m.with_data = !m.with_data;
+                } else if (k.is('n') or k.is('q')) self.closeModal(),
+            },
+            .recheck => |m| if (k == .enter or k.is('y')) {
+                try self.action("torrents/recheck", null, describe(&b, "Rechecking", m.targets), &.{.{ .name = "hashes", .value = m.targets.hashes }});
+                self.closeModal();
+            } else if (k == .esc or k.is('n') or k.is('q')) self.closeModal(),
+            .limits => |*m| switch (k) {
+                .tab, .down, .backtab, .up => m.focus = 1 - m.focus,
+                .esc => self.closeModal(),
+                .enter => try self.submitLimits(),
+                .char => |c| if (c >= '0' and c <= '9') {
+                    _ = m.fields[m.focus].key(k);
+                },
+                else => _ = m.fields[m.focus].key(k),
+            },
+            .pick => try self.pickKey(k),
+        }
+    }
+
+    fn submitAdd(self: *State) Allocator.Error!void {
+        const m = &self.modal.add;
+        const source = std.mem.trim(u8, m.fields[0].text(), " '\"");
+        const is_hash = (source.len == 40 or source.len == 64) and for (source) |c| {
+            if (!std.ascii.isHex(c)) break false;
+        } else true;
+        const is_url = for ([_][]const u8{ "magnet:", "http://", "https://" }) |p| {
+            if (std.ascii.startsWithIgnoreCase(source, p)) break true;
+        } else false;
+
+        var r = try self.request(.action);
+        errdefer r.arena.deinit();
+        const a = r.arena.allocator();
+        var fields: std.ArrayList(api.Field) = .empty;
+        if (is_url) try fields.append(a, .{ .name = "urls", .value = try a.dupe(u8, source) });
+        if (is_hash) try fields.append(a, .{ .name = "urls", .value = try r.fmt("magnet:?xt=urn:{s}{s}", .{ if (source.len == 40) "btih:" else "btmh:1220", source }) });
+        for ([_][]const u8{ "savepath", "category", "tags" }, m.fields[1..]) |name, *f| {
+            if (f.len > 0) try fields.append(a, .{ .name = name, .value = try a.dupe(u8, f.text()) });
+        }
+        // The name before and after qBittorrent 5.
+        for ([_][]const u8{ "paused", "stopped" }) |name|
+            try fields.append(a, .{ .name = name, .value = if (m.paused) "true" else "false" });
+        const by_file = !is_url and !is_hash;
+        try self.send(&r, .{
+            .method = .POST,
+            .path = "/api/v2/torrents/add",
+            .file = if (by_file) try a.dupe(u8, source) else null,
+            .fields = if (by_file) fields.items else &.{},
+            .body = if (by_file) "" else try api.form(a, fields.items),
+            .note = "Added",
+        });
+        self.closeModal();
+    }
+
+    fn submitLimits(self: *State) Allocator.Error!void {
+        const m = &self.modal.limits;
+        const names = [_][]const u8{ "setDownloadLimit", "setUploadLimit" };
+        var values: [2]i64 = undefined;
+        for (&values, &m.fields) |*v, *f| {
+            const kib = if (f.len == 0) 0 else std.fmt.parseInt(i64, f.text(), 10) catch -1;
+            if (kib < 0 or kib > 1 << 30) {
+                m.problem = "Enter whole numbers of KiB/s.";
+                return;
+            }
+            v.* = kib * 1024;
+        }
+        var b: [3][200]u8 = undefined;
+        for (names, values, 0..) |name, v, i| {
+            const say_it = if (i == 0) "" else if (m.targets) |t| describe(&b[2], "Limits set", t) else "Limits of the daemon set";
+            const path = printCut(&b[0], "{s}/{s}", .{ if (m.targets == null) "transfer" else "torrents", name });
+            const n: api.Field = .{ .name = "limit", .value = printCut(&b[1], "{d}", .{v}) };
+            if (m.targets) |t|
+                try self.action(path, null, say_it, &.{ .{ .name = "hashes", .value = t.hashes }, n })
+            else
+                try self.action(path, null, say_it, &.{n});
+        }
+        self.closeModal();
+    }
+
+    /// Rows of the category dialog: "none", the categories, "new". Rows of the
+    /// tag dialog: the tags, "new".
+    pub fn pickNames(self: *const State) []const []const u8 {
+        return if (self.modal.pick.what == .category) self.store.categories.keys() else self.store.tags.keys();
+    }
+
+    /// Whether every target has this tag.
+    pub fn targetsHaveTag(self: *const State, tag: []const u8) bool {
+        var it = std.mem.splitScalar(u8, self.modal.pick.targets.hashes, '|');
+        while (it.next()) |h| {
+            if (h.len != 40) continue;
+            const t = self.store.get(h[0..40].*) orelse continue;
+            if (!hasTag(t.tags, tag)) return false;
+        }
+        return true;
+    }
+
+    fn pickKey(self: *State, k: Key) Allocator.Error!void {
+        const m = &self.modal.pick;
+        const names = self.pickNames();
+        const first: usize = if (m.what == .category) 1 else 0;
+        const last = names.len + first;
+        var b: [200]u8 = undefined;
+        if (m.typing) switch (k) {
+            .esc => return self.closeModal(),
+            .up => {
+                m.typing = false;
+                m.cursor = last -| 1;
+                return;
+            },
+            .enter => {
+                const name = std.mem.trim(u8, m.new.text(), " ");
+                if (name.len == 0) return;
+                switch (m.what) {
+                    .category => {
+                        // Setting an unknown category fails, so create it first.
+                        try self.action("torrents/createCategory", null, "", &.{ .{ .name = "category", .value = name }, .{ .name = "savePath", .value = "" } });
+                        try self.setCategory(name);
+                    },
+                    .tags => try self.action("torrents/addTags", null, describe(&b, "Tagged", m.targets), &.{
+                        .{ .name = "hashes", .value = m.targets.hashes }, .{ .name = "tags", .value = name },
+                    }),
+                }
+                return self.closeModal();
+            },
+            else => {
+                _ = m.new.key(k);
+                return;
+            },
+        };
+        if (k == .esc or k.is('q')) return self.closeModal();
+        if (k == .up or k.is('k')) m.cursor -|= 1;
+        if (k == .down or k.is('j')) m.cursor += 1;
+        if (k.is('n')) m.cursor = last;
+        m.cursor = @min(m.cursor, last);
+        if (m.cursor == last) {
+            m.typing = true;
+            return;
+        }
+        if (k != .enter and !k.is(' ')) return;
+        if (m.what == .category) {
+            try self.setCategory(if (m.cursor == 0) "" else names[m.cursor - 1]);
+            return self.closeModal();
+        }
+        const tag = names[m.cursor];
+        const had = self.targetsHaveTag(tag);
+        try self.action(if (had) "torrents/removeTags" else "torrents/addTags", null, describe(&b, if (had) "Tag removed" else "Tagged", m.targets), &.{
+            .{ .name = "hashes", .value = m.targets.hashes }, .{ .name = "tags", .value = tag },
+        });
+        if (k == .enter) self.closeModal();
+    }
+
+    fn setCategory(self: *State, name: []const u8) Allocator.Error!void {
+        var b: [200]u8 = undefined;
+        const t = self.modal.pick.targets;
+        try self.action("torrents/setCategory", null, describe(&b, "Category set", t), &.{
+            .{ .name = "hashes", .value = t.hashes }, .{ .name = "category", .value = name },
+        });
+    }
+};
+
+pub fn priorityLabel(p: i64) []const u8 {
+    return switch (p) {
+        0 => "skip",
+        1 => "normal",
+        6 => "high",
+        7 => "max",
+        else => "mixed",
+    };
+}
+
+pub const TagIterator = struct {
+    it: std.mem.SplitIterator(u8, .scalar),
+
+    pub fn init(tags: []const u8) TagIterator {
+        return .{ .it = std.mem.splitScalar(u8, tags, ',') };
+    }
+
+    pub fn next(self: *TagIterator) ?[]const u8 {
+        while (self.it.next()) |raw| {
+            const tag = std.mem.trim(u8, raw, " ");
+            if (tag.len > 0) return tag;
+        }
+        return null;
+    }
+};
+
+/// The empty tag means "has no tags".
+fn hasTag(tags: []const u8, wanted: []const u8) bool {
+    var it: TagIterator = .init(tags);
+    if (wanted.len == 0) return it.next() == null;
+    while (it.next()) |t| if (std.mem.eql(u8, t, wanted)) return true;
+    return false;
+}
+
+fn shift(value: usize, by: isize, len: usize) usize {
+    if (len == 0) return 0;
+    const v = if (by < 0) value -| @abs(by) else value +| @abs(by);
+    return @min(v, len - 1);
+}
+
+fn retryDelay(failures: u32) i64 {
+    return @min(@as(i64, 10_000), @as(i64, 500) << @intCast(@min(failures, 5)));
+}
+
+/// Formats into `buf` and cuts what does not fit, at a character boundary.
+fn printCut(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.print(fmt, args) catch {
+        var end = w.end;
+        while (end > 0 and buf[end - 1] & 0xc0 == 0x80) end -= 1;
+        if (end > 0 and buf[end - 1] >= 0xc0) end -= 1;
+        return buf[0..end];
+    };
+    return w.buffered();
+}

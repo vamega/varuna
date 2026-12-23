@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
+const tui = @import("build/tui.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -286,6 +287,16 @@ pub fn build(b: *std.Build) void {
         "test-filter",
         "Run only tests whose name contains this text (repeatable)",
     ) orelse &.{};
+
+    // ── varuna-tui (terminal client) ──────────────────────
+    tui.add(b, .{
+        .target = target,
+        .optimize = optimize,
+        .varuna_import = &varuna_import,
+        .daemon = daemon_exe,
+        .tools = tools_exe,
+        .test_filters = test_filters,
+    });
 
     const mod_tests = b.addTest(.{ .root_module = varuna_mod, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
@@ -1655,6 +1666,12 @@ pub fn build(b: *std.Build) void {
     web_seed_e2e_cmd.step.dependOn(b.getInstallStep());
     web_seed_e2e_cmd.addPassthruArgs();
     web_seed_e2e_step.dependOn(&web_seed_e2e_cmd.step);
+
+    const ctl_e2e_step = b.step("test-ctl-e2e", "Run varuna-ctl against a real daemon");
+    const ctl_e2e_cmd = b.addRunArtifact(automation_exe);
+    ctl_e2e_cmd.addArg("ctl");
+    ctl_e2e_cmd.step.dependOn(b.getInstallStep());
+    ctl_e2e_step.dependOn(&ctl_e2e_cmd.step);
 
     const selective_download_step = b.step("test-selective-download", "Run selective file priority integration scenario");
     const selective_download_cmd = b.addRunArtifact(automation_exe);

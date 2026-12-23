@@ -36,6 +36,23 @@
             .url = "git+https://github.com/sam701/zig-toml?ref=zig-0.17#4a13e49ce7d19ac2df8b87962d9f23c0f5dd5bdd",
             .hash = "toml-0.3.0-bV14BRmkAQDSILPPyXc31aAXPtJa1Uh8Frug3i6InAUc",
         },
+        // The packages below are only for varuna-tui; see build/tui.zig.
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis#cdd165a6606507ecc9128d60776a622e405d1b34",
+            .hash = "vaxis-0.6.0-BWNV_GR8FQD9cGx0zDSo9RkUPMJNrtLJSPdC5MF0r07z",
+            .lazy = true,
+        },
+        // The version that both libvaxis and Ghostty pin.
+        .uucode = .{
+            .url = "git+https://github.com/jacobsandlund/uucode#1fb73433bba5d93366c57f23ff2e9d7939746500",
+            .hash = "uucode-0.2.0-ZZjBPm6FVgBcY-79AHV8ckQj86z0JwOyVyj89VeZrEiv",
+            .lazy = true,
+        },
+        .ghostty = .{
+            .url = "git+https://github.com/ghostty-org/ghostty#d898337d17433100ae042a47a91934160f80c758",
+            .hash = "ghostty-1.4.1-dev-5UdBCzH-sAVI3bkU-K0aLsu_rrp2qm2nXne3Com88L7F",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",

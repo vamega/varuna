@@ -65,6 +65,24 @@
             '';
           };
 
+          # For pictures of the terminal client (zig build tui-screen).
+          tui = pkgs.mkShell {
+            packages = defaultPackages ++ [ pkgs.librsvg ];
+            env = defaultEnv // {
+              FONTCONFIG_FILE = pkgs.makeFontsConf {
+                fontDirectories = [
+                  pkgs.dejavu_fonts
+                  pkgs.wqy_microhei
+                  pkgs.noto-fonts-monochrome-emoji
+                ];
+              };
+            };
+
+            shellHook = sharedZigCache + ''
+              echo "varuna terminal client devshell — zig $(zig version)"
+            '';
+          };
+
           performance-tools = pkgs.mkShell {
             packages = defaultPackages ++ [
               pkgs.strace

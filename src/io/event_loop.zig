@@ -33,7 +33,6 @@ pub const DownloadingPieceMap = dp_mod.DownloadingPieceMap;
 
 const recheck_mod = @import("recheck.zig");
 const http_executor_mod = @import("http_executor.zig");
-const tracker_executor_mod = @import("../tracker/executor.zig");
 const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
 const rpc_server_mod = @import("../rpc/server.zig");
 
@@ -68,8 +67,6 @@ pub const Clock = clock_mod.Clock;
 const random_mod = @import("../runtime/random.zig");
 pub const Random = random_mod.Random;
 
-const cqe_batch_size = 64;
-
 // ── Event loop ────────────────────────────────────────────
 //
 // `EventLoop` is generic over its IO backend at compile time. Daemon
@@ -101,7 +98,6 @@ pub fn EventLoopOf(comptime IO: type) type {
         // through this alias.
         pub const AsyncMetadataFetch = metadata_handler.AsyncMetadataFetchOf(IO);
         pub const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
-        pub const TrackerExecutor = tracker_executor_mod.TrackerExecutorOf(IO);
         pub const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
         pub const ApiServer = rpc_server_mod.ApiServerOf(IO);
 
@@ -315,16 +311,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         // CQEs for http_socket/http_connect/http_send/http_recv route here.
         http_executor: ?*HttpExecutor = null,
 
-        // Tracker executor (thin wrapper around http_executor, shares the event loop's ring).
-        // Lives in `src/tracker/` so the dependency points downward
-        // (io ← tracker, never io → daemon). The EventLoop only stores
-        // the pointer and nulls it on deinit; daemon callers (SessionManager)
-        // construct the executor and wire it in.
-        tracker_executor: ?*TrackerExecutor = null,
-
         // UDP tracker executor (shares the event loop's ring, BEP 15).
-        // Same layering rule as `tracker_executor` above — lives in
-        // `src/tracker/`. EventLoop calls `tick()` once per loop iteration
+        // Lives in `src/tracker/` so the dependency points downward
+        // (io <- tracker, never io -> daemon). EventLoop calls `tick()` once per loop iteration
         // (see below); construction and lifecycle live in SessionManager.
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
 
@@ -720,7 +709,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             // engine freed by main() before this deinit runs).
             self.dht_engine = null;
             self.http_executor = null;
-            self.tracker_executor = null;
             self.udp_tracker_executor = null;
             self.cancelMetadataFetch();
             self.cancelAllRechecks();

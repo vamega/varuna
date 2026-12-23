@@ -206,9 +206,8 @@ pub const Config = struct {
     /// Number of worker threads in the blocking-op pool. epoll cannot deliver
     /// readiness for regular files, and namespace/metadata/socket setup
     /// syscalls can also block, so they all run on this pool. Default 4
-    /// mirrors `hasher.zig`. Set to 0 only in tests that want inline-mode op
-    /// execution (pool ops will then never complete asynchronously — most
-    /// tests should leave it at the default).
+    /// mirrors `hasher.zig`. `init` rejects 0: file
+    /// operations would never complete.
     file_pool_workers: u32 = 4,
 
     /// Bound on outstanding blocking ops awaiting worker pickup. `submit`
@@ -309,6 +308,7 @@ pub const EpollPosixIO = struct {
     requeue_write_front: ?*Completion = null,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !EpollPosixIO {
+        if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
         const epoll_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
         switch (linux.errno(epoll_rc)) {
             .SUCCESS => {},
@@ -1380,6 +1380,10 @@ fn testCallback(
     ctx.calls += 1;
     ctx.last_result = result;
     return .disarm;
+}
+
+test "EpollPosixIO rejects a file pool without workers" {
+    try std.testing.expectError(error.NoFilePoolWorkers, EpollPosixIO.init(std.testing.allocator, .{ .file_pool_workers = 0 }));
 }
 
 test "EpollPosixIO init / deinit succeeds" {

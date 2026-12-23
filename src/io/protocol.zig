@@ -14,7 +14,6 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 const EventLoop = @import("event_loop.zig").EventLoop;
 const Peer = @import("event_loop.zig").Peer;
 const TorrentContext = @import("event_loop.zig").TorrentContext;
-const encodeUserData = @import("event_loop.zig").encodeUserData;
 const TorrentId = @import("event_loop.zig").TorrentId;
 const policy = @import("peer_policy.zig");
 const seed_handler = @import("seed_handler.zig");
