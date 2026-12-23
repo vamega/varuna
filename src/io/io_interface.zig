@@ -49,6 +49,8 @@
 //!    `closeSocket`. The `close` *operation* gives no such promise: on Linux
 //!    a recv armed on the fd survives it, and can still fill its buffer.
 //!    Only use it on descriptors that have nothing in flight.
+//!    The kqueue backends do not do this yet: their `closeSocket` drops the
+//!    waiting operations without a callback, so a holder is never freed.
 //!
 //! See `docs/io-abstraction-plan.md` for the full design rationale.
 
