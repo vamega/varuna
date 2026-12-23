@@ -737,3 +737,34 @@ Reasoning:
 Follow-up triggers:
 - If plaintext seeding is still hot under real swarm traffic, consider pooling the packed vectored send blocks or trying `sendmsg_zc`.
 - Keep the encrypted copy path unless MSE gains a separate framing/encryption strategy.
+
+### 2026-12-23: Refactoring Review Outcomes
+
+Context:
+An adversarial review of the architecture made twelve recommendations (R1 to R12) and found bugs that shared a few causes: the same text parsed in several places, and requests whose owner could disappear. The owner wants modular code that is hard to misuse, without a cost on hot paths.
+
+Decision:
+
+| Recommendation | Judgement | State |
+|---|---|---|
+| R1 one state machine for piece assignment | Accept | After the disk-error merge. The stall bug is fixed first |
+| R2 cancellable requests with a handle | Accept | After the disk-error merge |
+| R3 parse a request body once, by content type | Accept | In progress with API compatibility |
+| R4 one checked `Url` type, executor builds the Host header | Accept | Done, `src/net/url.zig` |
+| R5 pure response decoder | Accept | Next in the HTTP code |
+| R6 one module for HTTP text | Accept | Done, `src/net/http_text.zig`. `src/rpc/` moves after its branch merges |
+| R7 one path that applies preferences | Accept | In progress with API compatibility |
+| R8 table-driven `varuna-ctl` with exit codes | Accept | Done |
+| R9 JSON text type for names that are not UTF-8 | Accept | In progress with API compatibility |
+| R10 session lifecycle out of `main.zig` | Accept | After R2, together with the magnet fixes |
+| R11 merge the epoll pair and the kqueue pair | Accept, low priority | Later. `src/io/kqueue_waiters.zig` is already shared |
+| R12 guard rails and dead code | Accept in part | Done, except for the double close in `createListenSocket`: nothing called that function, so it was deleted |
+
+Reasoning:
+- `http_parse.appendRequest` is the only writer of HTTP requests, so the check against injected headers is there, and not in each caller.
+- Raw spaces in web seed URLs and redirects are sent as `%20`. The review suggested rejecting them, but such URLs are published and worked before. Control bytes are always rejected.
+- `ban --reason` was removed from `varuna-ctl`, because the API has no such field and the value was dropped without a message.
+- A login in a URL is accepted but not sent, as before.
+
+Follow-up triggers:
+- If a tracker or web seed needs a login from the URL, add an `Authorization` header in the executor.
