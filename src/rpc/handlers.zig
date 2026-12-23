@@ -245,13 +245,16 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             // For GET endpoints, parameters come from query string; for POST, from body.
             // Some GET endpoints use query params (hash=...), so merge them.
             // The `params` variable provides a unified source for parameter extraction.
-            var body_params = FormParams.parse(allocator, body) catch
+            // An uploaded file is not a form: text inside it must not set parameters.
+            const is_file = multipart.isMultipart(content_type) or isBencodedDictionary(body);
+            const form = if (is_file) "" else body;
+            var body_params = FormParams.parse(allocator, form) catch
                 return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             defer body_params.deinit();
             var query_params = FormParams.parse(allocator, query) catch
                 return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             defer query_params.deinit();
-            const params = if (body.len > 0) &body_params else &query_params;
+            const params = if (form.len > 0) &body_params else &query_params;
 
             if (std.mem.eql(u8, action_name, "info")) {
                 return self.handleTorrentsInfo(allocator, params);
@@ -2747,6 +2750,12 @@ fn compareTorrentStats(key: []const u8, lhs: TorrentSession.Stats, rhs: TorrentS
     if (std.ascii.eqlIgnoreCase(key, "downloaded")) return std.math.order(lhs.bytes_downloaded, rhs.bytes_downloaded);
     if (std.ascii.eqlIgnoreCase(key, "uploaded")) return std.math.order(lhs.bytes_uploaded, rhs.bytes_uploaded);
     return .eq;
+}
+
+/// Whether the bytes start as a .torrent file does. No form starts so, because
+/// a parameter name does not begin with `d` and a digit.
+fn isBencodedDictionary(bytes: []const u8) bool {
+    return bytes.len >= 2 and bytes[0] == 'd' and std.ascii.isDigit(bytes[1]);
 }
 
 fn bodyLooksLikeJson(body: []const u8) bool {
