@@ -121,6 +121,8 @@ Core commands:
 - `zig build perf-real-torrents -- ...`
 - `zig build perf-real-torrent-parity -- ...`
 - `zig build test-web-seed-e2e`
+- `zig build sim-daemon -- --seed N` / `--shrink N` (repeat or shorten a failure of the whole-daemon simulation)
+- `zig build sim-daemon-long` (new seeds for 10 minutes; run it after changes to sessions, peers or trackers)
 - `zig build test-ctl-e2e`
 - `zig build test-syscalls`
 - `zig build test-api-compat` - compares the WebAPI with a real qBittorrent (needs `nix develop .#performance-tools`)
@@ -201,6 +203,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [docs/utp-packet-pool-plan.md](docs/utp-packet-pool-plan.md) - uTP packet-pool, resend-limit, and high-speed transfer memory plan
 - [docs/dht-bep52-plan.md](docs/dht-bep52-plan.md) - planning/follow-up context; check [STATUS.md](STATUS.md) before assuming items are still pending
 - [docs/api-compatibility.md](docs/api-compatibility.md) - endpoint coverage, placeholders, unsupported endpoints
+- [docs/whole-daemon-simulation.md](docs/whole-daemon-simulation.md) - whole daemons on virtual time: what must and must not happen, how to repeat a seed, known bugs
 - [docs/sim-test-setup.md](docs/sim-test-setup.md) - sim test API requirements (Phase 0 smart-ban / `EventLoopOf(SimIO)` baseline)
 - [docs/multi-source-test-setup.md](docs/multi-source-test-setup.md) - Phase 2A multi-source piece assembly + Phase 2B smart-ban Phase 1-2 test API surface
 

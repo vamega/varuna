@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const sqlite_mode = b.option(
-        enum { system, bundled },
+        SqliteMode,
         "sqlite",
         "SQLite linking strategy: 'system' links libsqlite3 from the host/dev shell, 'bundled' compiles a local vendor/sqlite/sqlite3.c amalgamation if provided",
     ) orelse .system;
@@ -108,6 +108,7 @@ pub fn build(b: *std.Build) void {
     const sync_compat_mod = b.addModule("sync_compat", .{
         .root_source_file = b.path("src/runtime/sync_compat.zig"),
         .target = target,
+        .imports = &posix_compat_import,
     });
     const fs_compat_mod = b.addModule("fs_compat", .{
         .root_source_file = b.path("src/runtime/fs_compat.zig"),
@@ -117,6 +118,7 @@ pub fn build(b: *std.Build) void {
     const thread_compat_mod = b.addModule("thread_compat", .{
         .root_source_file = b.path("src/runtime/thread_compat.zig"),
         .target = target,
+        .imports = &posix_compat_import,
     });
 
     // The C compiler's view of structs that we share with C code, so that no
@@ -150,31 +152,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    switch (sqlite_mode) {
-        .system => {
-            varuna_mod.linkSystemLibrary("sqlite3", .{});
-        },
-        .bundled => {
-            const amalgamation = b.path("vendor/sqlite/sqlite3.c");
-            b.dependOnFileMetadata(amalgamation);
-            b.root.access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
-                @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; the repository does not vendor SQLite by default. Install system SQLite or pass --search-prefix for your SQLite package.");
-            };
-            varuna_mod.addCSourceFile(.{
-                .file = b.path("vendor/sqlite/sqlite3.c"),
-                .flags = &.{
-                    "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
-                    "-DSQLITE_DQS=0",
-                    "-DSQLITE_THREADSAFE=1",
-                    "-DSQLITE_DEFAULT_MEMSTATUS=0",
-                    "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
-                    "-DSQLITE_OMIT_DEPRECATED",
-                    "-DSQLITE_OMIT_AUTOINIT",
-                },
-            });
-            varuna_mod.addIncludePath(b.path("vendor/sqlite"));
-        },
-    }
+    addSqlite(b, varuna_mod, sqlite_mode);
 
     // ── c-ares linking (when dns=c-ares) ────────────────────
     if (dns_backend == .c_ares) {
@@ -235,22 +213,17 @@ pub fn build(b: *std.Build) void {
         .{ .name = "thread_compat", .module = thread_compat_mod },
     };
 
-    // The daemon (varuna) and the thin RPC client (varuna-ctl) run on any
+    // The daemon (varuna), its client (varuna-ctl) and varuna-tools run on any
     // backend that the target system has. The simulator is only for tests.
-    const build_daemon = switch (io_backend) {
+    const build_programs = switch (io_backend) {
         .io_uring, .epoll_posix, .epoll_mmap => target.result.os.tag == .linux,
         .kqueue_posix, .kqueue_mmap => target.result.os.tag == .macos,
         .sim => false,
     };
 
-    // varuna-tools and varuna-perf are CLI / benchmark binaries that
-    // stay hard-coded to io_uring (`src/app.zig`, `src/storage/verify.zig`,
-    // `src/perf/workloads.zig`). AGENTS.md exempts them from the io_uring
-    // policy — they're allowed std-lib I/O and are not on the hot daemon
-    // path. They build only under `-Dio=io_uring` to preserve that
-    // exemption boundary; rewiring them would force backend cascades into
-    // code that has no production motivation to abstract over IO backends.
-    const build_companion_tools = io_backend == .io_uring;
+    // varuna-perf measures io_uring itself (`src/perf/workloads.zig`), so it
+    // builds only with that backend.
+    const build_perf_workload = io_backend == .io_uring;
 
     // ── varuna (daemon) ───────────────────────────────────
     const daemon_exe = b.addExecutable(.{
@@ -268,7 +241,7 @@ pub fn build(b: *std.Build) void {
     // pending queries (~42 KB) = ~896 KB for DhtEngine alone.  Combined with other
     // stack frames (getaddrinfo in glibc can use 1-4 MB), 8 MB is insufficient.
     daemon_exe.stack_size = 32 * 1024 * 1024; // 32 MB
-    if (build_daemon) b.installArtifact(daemon_exe);
+    if (build_programs) b.installArtifact(daemon_exe);
 
     // ── varuna-ctl (CLI client) ───────────────────────────
     const ctl_exe = b.addExecutable(.{
@@ -280,7 +253,7 @@ pub fn build(b: *std.Build) void {
             .imports = &varuna_import,
         }),
     });
-    if (build_daemon) b.installArtifact(ctl_exe);
+    if (build_programs) b.installArtifact(ctl_exe);
 
     // ── varuna-tools (standalone utilities) ────────────────
     const tools_exe = b.addExecutable(.{
@@ -292,7 +265,7 @@ pub fn build(b: *std.Build) void {
             .imports = &varuna_import,
         }),
     });
-    if (build_companion_tools) b.installArtifact(tools_exe);
+    if (build_programs) b.installArtifact(tools_exe);
 
     // ── varuna-automation (Zig replacement for repo shell scripts) ──
     //
@@ -313,7 +286,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Run targets ───────────────────────────────────────
     // The `run` step is only meaningful when the daemon is built.
-    if (build_daemon) {
+    if (build_programs) {
         const run_step = b.step("run", "Run the varuna daemon");
         const run_cmd = b.addRunArtifact(daemon_exe);
         run_cmd.step.dependOn(b.getInstallStep());
@@ -1105,7 +1078,7 @@ pub fn build(b: *std.Build) void {
     //   zig build test-backends -Dio=epoll_mmap
     //   zig build test-backends                     # default io_uring
     //
-    // Sim builds skip the daemon install entirely (`build_daemon == false`
+    // Sim builds skip the daemon install entirely (`build_programs == false`
     // when -Dio=sim), so this step is meaningful only for the three
     // production Linux backends.
     const test_backends_step = b.step(
@@ -1113,7 +1086,7 @@ pub fn build(b: *std.Build) void {
         "Run cross-backend boot/tick smoke (selected via -Dio=...)",
     );
     test_backends_step.dependOn(&run_el_health.step);
-    if (build_daemon) {
+    if (build_programs) {
         // The IO-parity test compiles only against `varuna.io.real_io.RealIO`
         // (always io_uring) and `SimIO`, so re-running it under -Dio=epoll_*
         // doesn't add coverage; the contract surface check is comptime
@@ -1506,6 +1479,57 @@ pub fn build(b: *std.Build) void {
     const test_rpc_server_stress_step = b.step("test-rpc-server-stress", "Stress-test ApiServer lifecycle under random close-mid-flight strategies");
     test_rpc_server_stress_step.dependOn(&run_rpc_server_stress_tests.step);
 
+    // ── Whole-daemon simulation ───────────────────────────
+    // Several daemons in one process on virtual time. It has its own varuna
+    // module, because it needs the DNS resolver that has no threads.
+    if (target.result.os.tag == .linux) {
+        const sim_options = b.addOptions();
+        sim_options.addOption(DnsBackend, "dns_backend", .custom);
+        sim_options.addOption(TlsBackend, "tls_backend", .none);
+        sim_options.addOption(CryptoBackend, "crypto_backend", .varuna);
+        sim_options.addOption(IoBackend, "io_backend", .io_uring);
+        const sim_varuna_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .link_libc = true,
+            .imports = &(compat_import ++ [_]std.Build.Module.Import{
+                .{ .name = "toml", .module = toml_mod },
+                .{ .name = "build_options", .module = sim_options.createModule() },
+            }),
+        });
+        addSqlite(b, sim_varuna_mod, sqlite_mode);
+        const sim_daemon_exe = b.addExecutable(.{
+            .name = "varuna-sim-daemon",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/sim/daemon/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &(compat_import ++ [_]std.Build.Module.Import{
+                    .{ .name = "varuna", .module = sim_varuna_mod },
+                }),
+            }),
+        });
+        const sim_daemon_step = b.step("sim-daemon", "Simulate whole daemons with faults, for example: -- --seeds 1..1000 --minutes 10");
+        const sim_daemon_cmd = b.addRunArtifact(sim_daemon_exe);
+        sim_daemon_cmd.addPassthruArgs();
+        sim_daemon_step.dependOn(&sim_daemon_cmd.step);
+
+        // Short seeds in which every kind of event happens (`--pick` names them),
+        // each run twice: the same seed must give the same run.
+        const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
+        sim_short_cmd.addArgs(&.{ "--seeds", "93,156,174,175,204,305,542", "--jobs", "4", "--twice", "--require" });
+        b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
+        test_step.dependOn(&sim_short_cmd.step);
+
+        const sim_long_cmd = b.addRunArtifact(sim_daemon_exe);
+        sim_long_cmd.addArgs(&.{ "--seeds", "1..1000000", "--minutes", "10", "--require", "--keep-going" });
+        sim_long_cmd.has_side_effects = true;
+        sim_long_cmd.addPassthruArgs();
+        b.step("sim-daemon-long", "Simulate whole daemons for 10 minutes; -- --minutes N changes that").dependOn(&sim_long_cmd.step);
+        b.step("sim-daemon-build", "Build the whole-daemon simulator").dependOn(&b.addInstallArtifact(sim_daemon_exe, .{}).step);
+    }
+
     const rpc_server_sim_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/rpc_server_sim_test.zig"),
@@ -1719,7 +1743,7 @@ pub fn build(b: *std.Build) void {
             .imports = &varuna_import,
         }),
     });
-    if (build_companion_tools) b.installArtifact(perf_workload_exe);
+    if (build_perf_workload) b.installArtifact(perf_workload_exe);
 
     const perf_workload_step = b.step("perf-workload", "Run synthetic allocation and cache workload scenarios");
     const perf_workload_run = b.addRunArtifact(perf_workload_exe);
@@ -1766,7 +1790,7 @@ pub fn build(b: *std.Build) void {
 
     compile_all.add(b, if (target.result.os.tag != .linux)
         &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
-    else if (!build_companion_tools)
+    else if (!build_perf_workload)
         &.{perf_workload_exe}
     else
         &.{});
@@ -1910,6 +1934,36 @@ fn compareNumericChunks(a: []const u8, b: []const u8) std.math.Order {
 
 fn isVersionSeparator(byte: u8) bool {
     return !std.ascii.isAlphanumeric(byte);
+}
+
+const SqliteMode = enum { system, bundled };
+
+fn addSqlite(b: *std.Build, module: *std.Build.Module, mode: SqliteMode) void {
+    switch (mode) {
+        .system => {
+            module.linkSystemLibrary("sqlite3", .{});
+        },
+        .bundled => {
+            const amalgamation = b.path("vendor/sqlite/sqlite3.c");
+            b.dependOnFileMetadata(amalgamation);
+            b.root.access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
+                @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; the repository does not vendor SQLite by default. Install system SQLite or pass --search-prefix for your SQLite package.");
+            };
+            module.addCSourceFile(.{
+                .file = b.path("vendor/sqlite/sqlite3.c"),
+                .flags = &.{
+                    "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+                    "-DSQLITE_DQS=0",
+                    "-DSQLITE_THREADSAFE=1",
+                    "-DSQLITE_DEFAULT_MEMSTATUS=0",
+                    "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
+                    "-DSQLITE_OMIT_DEPRECATED",
+                    "-DSQLITE_OMIT_AUTOINIT",
+                },
+            });
+            module.addIncludePath(b.path("vendor/sqlite"));
+        },
+    }
 }
 
 /// DNS resolver backend selection.

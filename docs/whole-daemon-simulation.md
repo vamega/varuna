@@ -1,0 +1,247 @@
+# Whole-Daemon Simulation
+
+One to three complete varuna daemons run in one process, in a world that is
+simulated: clock, network, disks, trackers, other BitTorrent clients and API
+users. A seed decides everything. The same seed gives the same run, on aarch64
+and on x86_64.
+
+The code is in `src/sim/daemon/`. `SimIO` and its tests check one component
+under a hostile IO backend. This simulator checks what the components do
+together, and above all that good things still happen after trouble.
+
+## Use
+
+| Command | What it does |
+|---|---|
+| `zig build test-sim-daemon` | 7 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
+| `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
+| `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
+| `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
+| `zig build sim-daemon -- --shrink 42` | Leaves out operations while the same check fails, then prints the short command |
+| `zig build sim-daemon -- --seed 42 --only 3,5 --verbose` | A short run with everything that happens |
+| `zig build sim-daemon -- --seeds 1..400 --pick` | Names few short seeds in which every kind of event happens |
+
+A failure prints the check, the last events, the settings, the list of
+operations and the command that repeats it. A seed keeps its meaning only while the daemon does the same things
+at the same times, so note the commit with the seed.
+
+**When `test-sim-daemon` says that something never happened**, and the change is
+right, the fixed seeds lost an event because the timing moved. Use `--pick` and
+put the new list into `build.zig`.
+
+**After a kill in the middle of a change** the daemon may have saved it or not.
+The torrent is then "unsure": what the first list after the restart shows
+counts, and the pieces are not checked. The same holds for a call that got no
+answer before the daemon stopped.
+
+**Unfixed bugs.** `known.zig` has one switch for each known bug that is not
+fixed. While it is off, runs avoid the bug or do not check for it. `--with NAME`
+turns it on. Whoever fixes a bug deletes the switch.
+
+## What Is Real and What Is Not
+
+Real: the main loop (`src/daemon/main_loop.zig`), sessions, event loop, peer
+protocol with encryption and PEX, piece logic, hashing, resume database (SQLite
+in `/dev/shm`), tracker executors, DNS code, metadata fetch, API server and
+handlers.
+
+Simulated by `World` and `WorldIO`:
+
+- **Time** jumps to the next event. One run covers about 10 minutes and costs
+  about 2 CPU seconds in a Debug build.
+- **Threads** are real, but only one runs at a time, and the simulator chooses
+  when it changes. This includes the threads that write to and read from the
+  resume database. This finds deadlocks, not data races.
+- **Network:** segments are delayed and cut, connects fail or get no answer,
+  hosts go silent, datagrams are lost, repeated and reordered.
+- **Disk:** written pages reach the durable layer only by a sync. A power cut
+  keeps a random part of the rest.
+- **Memory:** addresses are not reused, so a freed buffer that an operation
+  still refers to is found at once, and so are double frees and leaks.
+- **Trackers** (HTTP and UDP), **seeds** and **API clients** are written for the
+  simulator and are strict: they fail the run when a daemon breaks the protocol.
+  Leechers are the other daemons.
+
+`WorldIO` is not `SimIO`, because several daemons share disks, network and
+clock, and because their worker threads must take turns. Both keep to
+`src/io/io_interface.zig`.
+
+A run has four parts. Up to 45 random operations by API users with random
+faults; then the faults stop and every torrent has to complete; then everything
+is deleted and has to be given back; then the daemons exit. One run in four has
+no faults, with stricter limits. Each run switches kinds of trouble on and off at
+random (swarm testing), because all kinds at once hide each other.
+
+## Promises
+
+Each promise has both sides: what must never happen, and what must happen, by
+when and under which conditions. "Proof" is a deliberate breakage of the daemon,
+or a real bug, that makes the check fail.
+
+| Operation | Must happen | Must never happen | Check | Proof |
+|---|---|---|---|---|
+| Add | The torrent is listed within 20 s | A valid torrent is refused, except while the files of the same torrent are deleted, at most 60 s | `torrent-lost`, `add-rejected` | see below |
+| Download | Complete at most 300 s after the last change without faults, 2400 s after faults stop. Every torrent has a seed and a tracker | Wrong bytes; a complete torrent without its files | `not-completed`, `wrong-content`, `file-missing` | B3, B4, B6, B9; write at a wrong offset; the bug with one-entry folders |
+| Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | `repeated_requests`: 91 times the size |
+| Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | `repeated_requests`; request twice the block length |
+| Verify | | A peer is banned although no peer sends wrong data | `honest-peer-banned` | stale pieces, recheck during a download |
+| Pause | Quiet after 60 s, or 300 s while UDP requests are repeated | Any request or announce later | `paused-but-active` | pause that only changes the answer |
+| Delete | Not listed after 20 s; sessions, peers, request slots and descriptors are given back | Any traffic later | `torrent-not-deleted`, `deleted-but-active`, `not-given-back` | delete that keeps the session; peers not freed |
+| Restart, kill, power cut: torrents | Within 20 s each torrent is listed as before: path, upload limit, tags, stopped or running. This holds for a change that was answered before a clean stop, or 10 s before a kill | A deleted torrent comes back | `torrent-lost`, `torrent-not-deleted`, `wrong-run-state`, `wrong-path`, `setting-lost` | see below |
+| Restart, kill, power cut: pieces | Every piece that the API reported before a clean stop is kept, and those reported 60 s before a kill | Such a piece is downloaded again | `downloaded-again` | pieces never saved |
+| Settings, path and run state at any time | They are as the user set them, 20 s after the call (120 s for a move) | | the same | see below |
+| Announce | Often enough to complete | More than 20 times in a minute; a wrong or missing field | `announce-flood`, `bad-announce`, `bad-scrape`, `bad-http-request` | announce at every pass; see below |
+| Queue | | A torrent goes in or out more than twice while nothing happens | `queue-flaps` | the bug with flapping queues |
+| API call | A correct answer within 10 s while the daemon runs | Status 500, broken JSON, names that are not text, progress outside 0 to 1, the state "error" | `api-no-answer`, `api-bad-http`, `api-login-failed`, `api-internal-error`, `api-bad-json`, `api-name-not-text`, `api-bad-value`, `torrent-error` | B8; see below |
+| One pass of the main loop | Ends within 5 s | Polls without end | `thread-blocked`, `busy-loop` | B4; see below |
+| Exit | Within 40 s | Memory or descriptors left; leaks are not counted if a tracker request is open, because nothing runs after the loop | `exit-late`, `memory-leaked`, `descriptors-leaked` | B4 at exit; executors that stay |
+| IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
+
+**Runs in which nothing happens do not pass.** Each run counts 36 kinds of events
+(`World.Counter`): completed downloads, restarts, kills, each fault, each API
+operation, checked files. `--require` fails a batch in which one of them never
+happened.
+
+### Proof that the checks can fail
+
+Each breakage ran with seeds 1 to 60 at 9bea7ec, which pass without it. The number says in
+how many of them the check failed.
+
+| Breakage | Check |
+|---|---|
+| Write a file at a wrong offset | `wrong-content` 26, `honest-peer-banned` 31 |
+| Write only one byte of each part | `wrong-content` 23, `honest-peer-banned` 37 |
+| Delete keeps the session | `torrent-not-deleted` 53, `add-rejected` 7 |
+| Pause only changes the answer | `wrong-run-state` 17; `paused-but-active` 2 of 40 before that check existed |
+| Peers of a removed torrent are not freed | `not-given-back` 56, crash 4 |
+| Peer sockets are not closed | `not-given-back` 26, `exit-late` 16, `thread-blocked` 12, `api-no-answer` 3, `descriptors-leaked` 3 |
+| Finished pieces are never saved | `downloaded-again` 14 |
+| Request twice the block length | `bad-peer-message` 60 |
+| Announce at every pass, or never again | `announce-flood` 46, `not-completed` 14 |
+| Announce without port, scrape with a short hash, HTTP without Host | `bad-announce` 57, `bad-scrape` 55, `bad-http-request` 57 |
+| Every torrent starts after a restart, or none | `wrong-run-state` 2, 26 |
+| Upload limit or tags are not restored | `setting-lost` 19 |
+| A removal is not saved | `torrent-not-deleted` 3, `setting-lost` 1 |
+| A finished move is not saved | `torrent-error` 6, `wrong-path` 1 |
+| No torrent comes back after a restart | `torrent-lost` 30 |
+| API: half a JSON text, status 500, no length, no cookie, no answer | `api-bad-json` 60, `api-internal-error` 60, `api-bad-http` 60, `api-login-failed` 60, `api-no-answer` 57 |
+| Progress in percent | `api-bad-value` 60 |
+| Resume sets the state "error" | `torrent-error` 57 |
+| Close twice; rearm after submit; reuse or overwrite a completion | `closed-twice` 60, `rearm-after-submit` 60, `completion-reused` 60, `completion-overwritten` 60 |
+| The main loop polls without end | `busy-loop` 60 |
+| `prefetched-piece-not-finished` in `tests/mutants.zon` | `not-completed` 8, `freed-twice` 2 |
+| `peer-slot-no-quarantine` in `tests/mutants.zon` | `completion-overwritten` 57, `freed-in-flight` 3 |
+
+Not proven by a breakage: `deleted-but-active`, `memory-leaked` and
+`start-failed`. `file-missing`, `queue-flaps`,
+`api-name-not-text`, `asked-again` and `downloaded-too-much` failed on real bugs.
+
+### What it does not see
+
+The simulator does not replace focused tests. Of about 65 seeded bugs in
+`tests/mutants.zon`, seeds 1 to 60 found 6: `hash-always-valid`,
+`pendingsend-early-release-07f4093`, `two-sends-per-peer`,
+`prefetched-piece-not-finished`,
+`peer-slot-no-quarantine` and `layout-piece-offset-0`. One seed found
+`api-server-freed-in-flight` before the last merges, and none does now.
+`endgame-asks-again-and-again` is not found while `repeated_requests` is off. Of the 22 that came with
+the restart work they found one, `magnet-metainfo-not-saved` (13 of these ran
+with only 46 seeds). The others are mostly about hostile peers, private torrents, encryption, uTP, web seeds, rate
+limits, login and disk errors, which the seeds do not have yet. Bugs in a short
+time window, such as `delete-files-before-saved`, need the focused test that
+stops the daemon at every write.
+
+## The Bugs, and What Would Have Found Them
+
+"Unaimed" means: the general run found it, and no check or operation was made for it.
+
+| Bug | Why the suite missed it | Cheapest check | Simulator |
+|---|---|---|---|
+| B1 a torrent file chooses its directory | No test sent such a comment | Fuzz the upload parser with dictionary words | No: needs hostile parameters |
+| B2 header injection by a tracker URL | The same | The same | No |
+| B3 downloads stop for ever | Tests had one peer, or answers in order | Any run with choking peers that must complete | Unaimed |
+| B4 delete or exit hangs while a tracker is silent | No test had a silent tracker and a real session | Limit on one pass of the main loop | Unaimed |
+| B5 chunked replies | Test trackers always sent a length | A tracker that uses all of HTTP/1.1 | Yes, by the tracker's random framing |
+| B6 lost announce on an idle connection | Test trackers never closed connections | Tracker with an idle limit | Yes, by the tracker that closes idle connections |
+| B7 `varuna-ctl` loses data | It is another program | Round trip through its encoder | No |
+| B8 a name that is not JSON text | Names were ASCII | Random bytes in names, and a strict reader | Yes, by random names |
+| B9 magnets never start | Tests called the metadata fetch directly | Add a magnet through the API | Yes, by the operation |
+| B10 announce storm of a magnet | Hidden by B9 | `announce-flood` | Possible now, not seen since the fix |
+| B11 use after free when a magnet is deleted | Hidden by B9 | Lifetime checks | Possible now, not seen since the fix |
+| B12 panic at offset -2^63 | Numbers were small | Extreme integers in every parameter | No: only limits get extreme values |
+| Tracker slots lost after timeouts | Close ended a receive in SimIO, but not in Linux | Contract test on real io_uring | Only the effect: `not-given-back` |
+| HTTP executor, c-ares lifetimes | The same; c-ares was never simulated | Contract test, thread sanitizer | The old code was not measured; c-ares no |
+
+### Found by the simulator, unknown before
+
+| Bug | State | Seed on the commit before its fix |
+|---|---|---|
+| Pieces of a removed torrent join the next one: mixed data, honest peers banned | fixed | 41, 100, 353 |
+| A recheck during a download undoes it, and every piece fails | fixed | 149, 366 |
+| A choking peer keeps its blocks: the download stops | fixed | 421, 199 |
+| Send buffers and API answers freed while the kernel sends them | fixed | 1, 7, 8 |
+| Shutdown waits for ever for a tracker | fixed | 3, 20 |
+| Huge limits crash the daemon | fixed | 74, 103, 239 |
+| Pause is ignored during a check | fixed | 111 |
+| Torrents flap in the queue and announce each time | fixed | 15, 285, 307 |
+| A `files` list with one entry loses its folder | fixed | 9, 12, 15 with its switch |
+| One block is requested again and again: 91 times the size of a torrent downloaded | fixed | 2, 4, 5 |
+| A piece is fetched again while it is hashed or written | open, `repeated_requests` | 2, 5, 61 with its switch |
+| A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | open, `early_calls` | 73, 354 with its switch |
+| A tag or limit that is removed right after the torrent was added comes back (`adoptStarted`) | open, `cleared_settings` | 725 on 746e093 |
+| The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
+| Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
+| Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |
+
+## What It Cannot Find
+
+- Data races, because only one thread runs at a time.
+- Kernel behaviour outside the IO contract, and errors in the real backends.
+  `tests/io_random_test.zig` compares those with `SimIO`.
+- c-ares, TLS, CPU-specific code such as SHA-1 on aarch64, stack size, speed.
+- `varuna-ctl` and the terminal client.
+- A mistake that both ends share. The seeds have no encryption, so two daemons
+  with the same wrong key would agree. Fixed test vectors find that.
+
+## Not Done Yet
+
+Wanted for a second round, roughly by value:
+
+1. Hostile requests: words from a dictionary (`&savepath=`, CR LF, `..`) and
+   extreme integers in every parameter. This reaches B1, B2 and B12.
+2. Disk errors and a full disk.
+3. Peers that send wrong data, and private torrents.
+4. v2 and hybrid torrents; this reaches part (a) of B3.
+5. uTP and DHT. Both are off.
+6. Web seeds, and seeds with encryption.
+7. SQLite after a power cut. A kill keeps all that SQLite wrote; its pages are
+   not lost as those of the torrent files are.
+
+## Ideas That Were Rejected
+
+- **Whole daemon on `SimIO`.** It has one ring and no shared network or disk.
+- **Record and replay of real runs** (as rr does). It repeats a failure, but it
+  does not find any, and needs hardware counters.
+- **Comparing with another client** (differential testing). qBittorrent does not
+  run on virtual time, so runs differ by timing alone. The API comparison in
+  `src/automation/api_compat.zig` does this where it works. Inside the simulator
+  the expected result is known anyway: the content of the torrent.
+- **Coverage-guided seeds.** One seed is one long run, so a small change of the
+  input changes everything after it. `--require` gives the useful part.
+- **A model of the whole daemon** that predicts each state. It would repeat the
+  daemon. The promises above need only the end state and time limits.
+- **Checking only invariants.** They held in B3, B4, B6 and B9: nothing wrong
+  happened, because nothing happened.
+
+Published work that this uses: Groce et al., "Swarm Testing" (ISSTA 2012);
+Zeller and Hildebrandt, "Simplifying and Isolating Failure-Inducing Input" (2002)
+for `--shrink`; the simulators of FoundationDB and TigerBeetle (VOPR), including
+the second phase in which faults stop and progress is required.
+
+## Changes in the Daemon
+
+All are in place at compile time and cost nothing in the daemon:
+`posix_compat.sim` is null unless the root file declares `varuna_sim`. Clock,
+random numbers, sleep, locks, worker threads, the opening of files and the free
+disk space ask it first. `backend.initForDaemon` creates the IO backend, and
+`main_loop.zig` holds the main loop that `main.zig` and the simulator share.
