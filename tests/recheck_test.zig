@@ -296,11 +296,11 @@ fn stopRecheck(stop: *const fn (*event_loop_mod.EventLoopOf(SimIO)) anyerror!voi
     defer session.deinit(allocator);
 
     const sim_io = try SimIO.init(allocator, .{ .seed = 0xCACE_7EAD });
-    var el = EL_SimIO.initBareWithIO(allocator, sim_io, 1) catch |err| {
-        if (err == error.SystemResources) return error.SkipZigTest;
-        return err;
-    };
+    var el = try EL_SimIO.initBareWithIO(allocator, sim_io, 0);
     defer el.deinit();
+    // `deinit` waits up to 100 rounds for the hasher. This one takes longer.
+    el.hasher = try varuna.io.hasher.Hasher.simInit(allocator, 0);
+    el.hasher.?.simInner().?.setFaults(.{ .verify_result_delay_ticks_min = 1000 });
 
     const synthetic_fd: posix.fd_t = 50;
     try el.io.setFileBytes(synthetic_fd, &piece_data);
