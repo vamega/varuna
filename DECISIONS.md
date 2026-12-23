@@ -14,6 +14,23 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-23: Build The Terminal Client On libvaxis, Outside The Normal Build
+
+Context:
+`varuna-tui` needs a terminal library, and its screens must be testable without a person looking at them.
+
+Decision:
+- Use libvaxis for the client and Ghostty's terminal emulator for the test harness. Both are pinned by commit and hash, without a fork.
+- Build them only in a nested build with `-Dtui=client` or `-Dtui=harness`. `zig build` and `zig build test` neither fetch nor compile them.
+
+Reasoning:
+- Five libraries were tried with Zig 0.17.1. With zigzag, the runner-up, a torrent name with escape sequences erased the screen. libvaxis dropped them. Torrent names come from strangers.
+- The emulator shares no code with libvaxis except the Unicode tables, so the two do not hide each other's mistakes.
+- A lazy package is fetched as soon as `build.zig` asks for it, whatever step runs. Only a nested build keeps the daemon's build small.
+
+Follow-up triggers:
+- `zig build test` does not cover the client. A change to the WebAPI needs `zig build test-tui-pty` as well.
+
 ### 2026-04-02: Simplify TorrentSession To The Daemon Runtime Path
 
 Context:
