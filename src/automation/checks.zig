@@ -1,0 +1,307 @@
+//! Runs independent checks as child processes, several at a time, and prints one
+//! short summary. Each check writes to its own log.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Shell = @import("shell.zig");
+const fs = @import("fs_compat");
+
+pub const Check = struct {
+    name: []const u8,
+    argv: []const []const u8,
+    /// Runs before the others. They are skipped if it fails.
+    needed: bool = false,
+    /// Runs after the others, by itself, because its result depends on timing.
+    alone: bool = false,
+    /// Programs that must be on PATH. Without them the check is not run.
+    programs: []const []const u8 = &.{},
+};
+
+/// A check that cannot do its work prints this at the start of a line.
+pub const skipped_mark = "SKIPPED";
+
+pub const Options = struct {
+    log_dir: []const u8,
+    jobs: usize,
+    timeout_seconds: u32 = 600,
+};
+
+/// A check prints this at the start of a line for a bug that it expects.
+pub const known_bug_mark = "KNOWN BUG";
+
+/// A bug that makes a transfer fail today, and how it fails.
+pub const KnownBug = struct {
+    err: anyerror,
+    reason: []const u8,
+    /// The bug needs an unlucky moment, so that a pass says nothing. Use it only
+    /// with a cause that is certain: nothing tells you when to remove the mark.
+    sometimes: bool = false,
+};
+
+/// Decides about a transfer with a known bug. It must fail with the error of that
+/// bug: another error is a new problem, and a pass means that the mark must go.
+pub fn expectKnownBug(name: []const u8, bug: KnownBug, result: anyerror!void) !void {
+    if (result) |_| {
+        if (bug.sometimes) return std.debug.print("{s} passed, although it has a bug that shows sometimes: {s}\n", .{ name, bug.reason });
+        std.debug.print("{s} passes now; remove its known_bug mark\n", .{name});
+        return error.KnownBugIsFixed;
+    } else |err| {
+        if (err != bug.err) {
+            std.debug.print("{s} FAILED: {t}, but its known bug gives {t}\n", .{ name, err, bug.err });
+            return err;
+        }
+        // `verify` would take the mark for a bug of the unit tests.
+        if (!builtin.is_test) std.debug.print("{s} in {s} ({t}): {s}\n", .{ known_bug_mark, name, err, bug.reason });
+    }
+}
+
+test "a known bug must fail in its own way" {
+    const bug: KnownBug = .{ .err = error.Stalled, .reason = "an example" };
+    try expectKnownBug("example", bug, error.Stalled);
+    try std.testing.expectError(error.Other, expectKnownBug("example", bug, error.Other));
+    try std.testing.expectError(error.KnownBugIsFixed, expectKnownBug("example", bug, {}));
+    try expectKnownBug("example", .{ .err = error.Stalled, .reason = "an example", .sometimes = true }, {});
+}
+
+const Outcome = struct {
+    status: enum { passed, known_bug, failed, timed_out, skipped } = .failed,
+    seconds: f64 = 0,
+    missing: ?[]const u8 = null,
+};
+
+/// Fails if any check fails. A known bug does not count as a failure.
+pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Options) !void {
+    try shell.makePath(options.log_dir);
+    const outcomes = try shell.arena.allocator().alloc(Outcome, checks.len);
+    @memset(outcomes, .{});
+    const logs = try shell.arena.allocator().alloc([]const u8, checks.len);
+    for (checks, logs) |check, *log| log.* = try shell.fmt("{s}/{s}.log", .{ options.log_dir, check.name });
+
+    const begin = Shell.nowSeconds();
+    // A build uses every core by itself.
+    var may_go_on = true;
+    for (checks, logs, outcomes) |check, log, *outcome| {
+        if (!check.needed) continue;
+        outcome.* = tryOne(shell, check, log, options.timeout_seconds);
+        if (outcome.status != .passed) may_go_on = false;
+    }
+    var next: std.atomic.Value(usize) = .init(0);
+    var threads: [64]std.Thread = undefined;
+    const jobs = @min(options.jobs, checks.len, threads.len);
+    if (may_go_on) {
+        for (threads[0..jobs]) |*slot| {
+            slot.* = try std.Thread.spawn(.{}, work, .{ shell, checks, logs, outcomes, &next, options.timeout_seconds });
+        }
+        for (threads[0..jobs]) |slot| slot.join();
+        for (checks, logs, outcomes) |check, log, *outcome| {
+            if (check.alone) outcome.* = tryOne(shell, check, log, options.timeout_seconds);
+        }
+    } else for (checks, outcomes) |check, *outcome| {
+        if (!check.needed) outcome.status = .skipped;
+    }
+
+    var failed: usize = 0;
+    var known: usize = 0;
+    var skipped: usize = 0;
+    std.debug.print("\n{s}\n", .{title});
+    for (checks, outcomes, logs) |check, outcome, log| {
+        switch (outcome.status) {
+            .passed => {},
+            .known_bug => known += 1,
+            .failed, .timed_out => failed += 1,
+            .skipped => skipped += 1,
+        }
+        std.debug.print("  {s:<9} {s:<34} {d:>6.1} s  {s}\n", .{ statusName(outcome.status), check.name, outcome.seconds, log });
+        printReasons(log, outcome.status);
+        if (outcome.missing) |program| std.debug.print("            needs {s}, which is not on PATH; use `nix develop .#performance-tools`\n", .{program});
+    }
+    std.debug.print("{s}: {d} passed, {d} failed, {d} with a known bug, {d} not run, in {d:.0} s\n", .{
+        if (failed == 0) "OK" else "FAILED", checks.len - failed - known - skipped, failed, known, skipped, Shell.nowSeconds() - begin,
+    });
+    if (failed > 0) return error.ChecksFailed;
+}
+
+fn statusName(status: @FieldType(Outcome, "status")) []const u8 {
+    return switch (status) {
+        .passed => "pass",
+        .known_bug => "known bug",
+        .failed => "FAIL",
+        .timed_out => "TIMEOUT",
+        .skipped => "not run",
+    };
+}
+
+fn work(
+    shell: *Shell,
+    checks: []const Check,
+    logs: []const []const u8,
+    outcomes: []Outcome,
+    next: *std.atomic.Value(usize),
+    timeout_seconds: u32,
+) void {
+    while (true) {
+        const i = next.fetchAdd(1, .monotonic);
+        if (i >= checks.len) return;
+        if (!checks[i].needed and !checks[i].alone) outcomes[i] = tryOne(shell, checks[i], logs[i], timeout_seconds);
+    }
+}
+
+fn tryOne(shell: *Shell, check: Check, log: []const u8, timeout_seconds: u32) Outcome {
+    for (check.programs) |program| {
+        if (!isOnPath(shell, program)) return .{ .status = .skipped, .missing = program };
+    }
+    return runOne(shell, check, log, timeout_seconds) catch |err| {
+        std.debug.print("{s} could not run: {t}\n", .{ check.name, err });
+        return .{};
+    };
+}
+
+fn runOne(shell: *Shell, check: Check, log_path: []const u8, timeout_seconds: u32) !Outcome {
+    var log = try fs.cwd().createFile(log_path, .{});
+    defer log.close();
+    const output: std.Io.File = .{ .handle = log.handle, .flags = .{ .nonblocking = false } };
+
+    // `timeout` also ends the processes that the check started.
+    var argv_buf: [64][]const u8 = undefined;
+    var limit_buf: [16]u8 = undefined;
+    var argv = std.ArrayList([]const u8).initBuffer(&argv_buf);
+    argv.appendSliceAssumeCapacity(&.{ "timeout", "-k", "10", try std.fmt.bufPrint(&limit_buf, "{d}", .{timeout_seconds}) });
+    argv.appendSliceAssumeCapacity(check.argv);
+
+    const begin = Shell.nowSeconds();
+    var child = try std.process.spawn(shell.io, .{
+        .argv = argv.items,
+        .environ_map = &shell.env,
+        .stdin = .ignore,
+        .stdout = .{ .file = output },
+        .stderr = .{ .file = output },
+    });
+    const term = try child.wait(shell.io);
+    const seconds = Shell.nowSeconds() - begin;
+    if (term != .exited) return .{ .status = .failed, .seconds = seconds };
+    return .{
+        .seconds = seconds,
+        .status = switch (term.exited) {
+            0 => if (hasLine(log_path, isKnownBug)) .known_bug else if (hasLine(log_path, isSkipped)) .skipped else .passed,
+            // The exit codes of `timeout` for TERM and for KILL.
+            124, 137 => .timed_out,
+            else => .failed,
+        },
+    };
+}
+
+fn isOnPath(shell: *Shell, program: []const u8) bool {
+    var dirs = std.mem.tokenizeScalar(u8, shell.env.get("PATH") orelse "", ':');
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    while (dirs.next()) |dir| {
+        const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, program }) catch continue;
+        fs.cwd().access(path, .{}) catch continue;
+        return true;
+    }
+    return false;
+}
+
+fn isSkipped(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, skipped_mark);
+}
+
+fn isKnownBug(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, known_bug_mark);
+}
+
+/// Lines that say why a check failed, rather than what followed from it.
+fn isReason(line: []const u8) bool {
+    if (std.mem.startsWith(u8, line, "FAULT: ") or std.mem.indexOf(u8, line, " FAILED: ") != null) return true;
+    if (std.mem.startsWith(u8, line, "error: ")) return std.mem.indexOf(u8, line, "process exited with") == null and
+        std.mem.indexOf(u8, line, "the following") == null;
+    return std.mem.indexOf(u8, line, ": error: ") != null;
+}
+
+fn hasLine(path: []const u8, matches: *const fn ([]const u8) bool) bool {
+    const text = fs.cwd().readFileAlloc(std.heap.page_allocator, path, 256 * 1024 * 1024) catch return false;
+    defer std.heap.page_allocator.free(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (matches(line)) return true;
+    return false;
+}
+
+fn printReasons(path: []const u8, status: @FieldType(Outcome, "status")) void {
+    const matches: *const fn ([]const u8) bool = switch (status) {
+        .passed, .timed_out => return,
+        .skipped => isSkipped,
+        .known_bug => isKnownBug,
+        // Some programs only print what is wrong, such as `zig fmt --check`.
+        .failed => if (hasLine(path, isReason)) isReason else isText,
+    };
+    const text = fs.cwd().readFileAlloc(std.heap.page_allocator, path, 256 * 1024 * 1024) catch return;
+    defer std.heap.page_allocator.free(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var left: usize = 3;
+    while (lines.next()) |line| {
+        if (!matches(line)) continue;
+        std.debug.print("            {s}\n", .{line[0..@min(line.len, 220)]});
+        left -= 1;
+        if (left == 0) return;
+    }
+}
+
+fn isText(line: []const u8) bool {
+    return line.len > 0;
+}
+
+/// The program itself, for checks that are other commands of it.
+pub fn selfPath(shell: *Shell) ![]const u8 {
+    return try shell.path(&.{ shell.root, "zig-out/bin/varuna-automation" });
+}
+
+/// Where a run puts the logs of its checks.
+pub fn newLogDir(shell: *Shell, name: []const u8) ![]const u8 {
+    if (shell.envOpt("OUT_DIR")) |dir| return dir;
+    return try shell.fmt("perf/output/{s}-{d}", .{ name, @as(u64, @intFromFloat(Shell.nowSeconds())) });
+}
+
+const testing = std.testing;
+
+test "a failing check fails the run, a known bug does not" {
+    var shell = try Shell.initForTest(testing.allocator, testing.io);
+    defer shell.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const options: Options = .{ .log_dir = try shell.fmt(".zig-cache/tmp/{s}", .{tmp.sub_path}), .jobs = 2 };
+    const pass: Check = .{ .name = "pass", .argv = &.{ "/bin/sh", "-c", "exit 0" } };
+    const known: Check = .{ .name = "known", .argv = &.{ "/bin/sh", "-c", "echo KNOWN BUG: x" } };
+    const fail: Check = .{ .name = "fail", .argv = &.{ "/bin/sh", "-c", "echo 'KNOWN BUG: x'; echo 'error: y'; exit 1" } };
+    try run(&shell, "test", &.{ pass, known }, options);
+    try testing.expectError(error.ChecksFailed, run(&shell, "test", &.{ pass, known, fail }, options));
+    var brief = options;
+    brief.timeout_seconds = 1;
+    const slow: Check = .{ .name = "slow", .argv = &.{ "/bin/sh", "-c", "while :; do :; done" } };
+    try testing.expectError(error.ChecksFailed, run(&shell, "test", &.{slow}, brief));
+}
+
+test "a needed check that fails stops the others" {
+    var shell = try Shell.initForTest(testing.allocator, testing.io);
+    defer shell.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try shell.fmt(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const marker = try shell.fmt("{s}/marker", .{dir});
+    try testing.expectError(error.ChecksFailed, run(&shell, "test", &.{
+        .{ .name = "after", .argv = &.{ "touch", marker } },
+        .{ .name = "build", .argv = &.{ "/bin/sh", "-c", "exit 1" }, .needed = true },
+    }, .{ .log_dir = dir, .jobs = 2 }));
+    try testing.expectError(error.FileNotFound, fs.cwd().access(marker, .{}));
+}
+
+test "a check that cannot run does not count as passed" {
+    var shell = try Shell.initForTest(testing.allocator, testing.io);
+    defer shell.deinit();
+    try shell.env.put("PATH", "/nonexistent");
+    var log: [128]u8 = undefined;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.bufPrint(&log, ".zig-cache/tmp/{s}/log", .{tmp.sub_path});
+    const outcome = tryOne(&shell, .{ .name = "x", .argv = &.{"/bin/true"}, .programs = &.{"qbittorrent-nox"} }, path, 5);
+    try testing.expectEqual(.skipped, outcome.status);
+    try testing.expectEqualStrings("qbittorrent-nox", outcome.missing.?);
+}

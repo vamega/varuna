@@ -202,7 +202,7 @@ pub fn main() !void {
     var max_latency_us: i64 = 0;
 
     while (Clock.realClock().nowMs() - start_time < duration_ms) {
-        const tick_start = std.time.microTimestamp();
+        const tick_start = Clock.realClock().nowNs();
 
         // Run soak iteration
         try soakIteration(allocator, iteration);
@@ -215,8 +215,7 @@ pub fn main() !void {
             try bitfieldStressTest(allocator);
         }
 
-        const tick_end = std.time.microTimestamp();
-        const latency = tick_end - tick_start;
+        const latency: i64 = @intCast((Clock.realClock().nowNs() - tick_start) / std.time.ns_per_us);
         if (latency > max_latency_us) max_latency_us = latency;
 
         // Take snapshot every second

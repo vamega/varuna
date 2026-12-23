@@ -663,4 +663,10 @@
         .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);",
         .new = "",
     },
+    .{
+        .name = "utp-reset-answers-reset",
+        .file = "src/net/utp_manager.zig",
+        .old = "if (hdr.packet_type == .st_reset) return null;",
+        .new = "",
+    },
 }

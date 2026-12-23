@@ -72,6 +72,14 @@ pub fn peerAcceptCompleteFor(comptime EL: type) io_interface.Callback {
 /// Apply the policy/ban/limit checks against a freshly accepted fd and,
 /// if it's keepable, install it as an inbound peer slot.
 fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: net.Address) void {
+    // Reject inbound connections during shutdown. This comes first, because
+    // the owner may have freed the ban list by then.
+    if (self.draining) {
+        log.debug("rejected inbound connection: shutting down", .{});
+        closeAcceptedFd(self, new_fd);
+        return;
+    }
+
     // Check ban list using the resolved address.
     if (self.ban_list) |bl| {
         if (bl.isBanned(peer_address)) {
@@ -79,13 +87,6 @@ fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: net.Address) 
             closeAcceptedFd(self, new_fd);
             return;
         }
-    }
-
-    // Reject inbound connections during graceful shutdown drain
-    if (self.draining) {
-        log.debug("rejected inbound connection: shutting down", .{});
-        closeAcceptedFd(self, new_fd);
-        return;
     }
 
     // Reject inbound TCP if transport disposition disables it
@@ -331,6 +332,25 @@ fn parseBindAddress(address_str: []const u8, port: u16) !net.Address {
     return net.Address.parseIp4(address_str, port) catch
         net.Address.parseIp6(address_str, port) catch
         error.InvalidBindAddress;
+}
+
+test "a connection accepted during shutdown does not touch the ban list" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const allocator = std.testing.allocator;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .socket_capacity = 2 }), 0);
+    defer el.deinit();
+
+    // The owner frees the ban list before the event loop ends its operations.
+    var bans: BanList = .init(allocator);
+    try bans.banned_ips.ensureTotalCapacity(8);
+    el.ban_list = &bans;
+    bans.deinit();
+
+    el.draining = true;
+    const pair = try el.io.createSocketpair();
+    handleAccepted(&el, pair[0], net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881));
+    try std.testing.expectEqual(0, el.peer_count);
 }
 
 test "closeAcceptedFd closes SimIO fd through IO contract" {
