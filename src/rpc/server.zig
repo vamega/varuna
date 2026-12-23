@@ -1,6 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const auth = @import("auth.zig");
+const http_text = @import("../net/http_text.zig");
 const io_interface = @import("../io/io_interface.zig");
 const backend = @import("../io/backend.zig");
 const net = @import("net_compat");
@@ -500,16 +501,17 @@ pub fn ApiServerOf(comptime IO: type) type {
                 self.sendErrorResponse(slot, 400, "Bad Request");
                 return;
             };
-            const headers = data[first_line_end + 2 .. header_end];
-            const content_length = parseContentLength(headers) orelse 0;
-            const total_needed = std.math.add(usize, body_start, content_length) catch {
-                self.sendErrorResponse(slot, 413, "Request Too Large");
+            // With the line end, so that a request without headers has a range too.
+            const headers = data[first_line_end + 2 .. header_end + 2];
+            const content_length = http_text.contentLength(headers) catch {
+                self.sendErrorResponse(slot, 400, "Bad Request");
                 return;
-            };
-            if (total_needed > max_request_size) {
+            } orelse 0;
+            if (content_length > max_request_size - @min(body_start, max_request_size)) {
                 self.sendErrorResponse(slot, 413, "Request Too Large");
                 return;
             }
+            const total_needed = body_start + @as(usize, @intCast(content_length));
             if (data.len < total_needed) {
                 ensureRecvCapacity(self, client, total_needed) catch |err| {
                     switch (err) {
@@ -551,7 +553,10 @@ pub fn ApiServerOf(comptime IO: type) type {
             self.sendResponse(slot, response);
         }
 
+        /// Also closes the connection, because the end of a bad request is not
+        /// known. Kept open, the same bytes would be read as the next request.
         fn sendErrorResponse(self: *Self, slot: u8, status: u16, message: []const u8) void {
+            self.clients[slot].keep_alive = false;
             self.sendResponse(slot, .{
                 .status = status,
                 .content_type = "text/plain",
@@ -723,15 +728,15 @@ fn parseRequest(data: []const u8) ?ParsedRequest {
     const version = first_line[path_end + 1 ..];
 
     // Extract headers
-    const headers = data[first_line_end + 2 .. header_end];
-    const content_length = parseContentLength(headers) orelse 0;
+    const headers = data[first_line_end + 2 .. header_end + 2];
+    const content_length = (http_text.contentLength(headers) catch return null) orelse 0;
     const body_start = header_end + 4;
-    const consumed_len = std.math.add(usize, body_start, content_length) catch return null;
-    if (consumed_len > data.len) return null;
+    if (content_length > data.len - body_start) return null;
+    const consumed_len = body_start + @as(usize, @intCast(content_length));
     const body = data[body_start..consumed_len];
     const cookie_sid = auth.extractSidFromHeaders(headers);
-    const content_type = extractHeader(headers, "content-type");
-    const keep_alive = requestKeepAlive(version, extractHeader(headers, "connection"));
+    const content_type = http_text.findHeader(headers, "content-type");
+    const keep_alive = requestKeepAlive(version, http_text.findHeader(headers, "connection"));
 
     return .{
         .request = .{
@@ -753,40 +758,6 @@ fn requestKeepAlive(version: []const u8, connection: ?[]const u8) bool {
         if (std.ascii.eqlIgnoreCase(trimmed, "keep-alive")) return true;
     }
     return std.mem.eql(u8, version, "HTTP/1.1");
-}
-
-/// Extract Content-Length from raw header block. Returns null if not present or invalid.
-fn parseContentLength(headers: []const u8) ?usize {
-    const value = extractHeader(headers, "content-length") orelse return null;
-    return std.fmt.parseInt(usize, value, 10) catch null;
-}
-
-/// Case-insensitive header extraction from the raw header block.
-fn extractHeader(headers: []const u8, name: []const u8) ?[]const u8 {
-    var pos: usize = 0;
-    while (pos < headers.len) {
-        const line_end = std.mem.indexOfPos(u8, headers, pos, "\r\n") orelse headers.len;
-        const line = headers[pos..line_end];
-        pos = if (line_end + 2 <= headers.len) line_end + 2 else headers.len;
-
-        // Find colon
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const header_name = line[0..colon];
-
-        // Case-insensitive comparison
-        if (header_name.len != name.len) continue;
-        var match = true;
-        for (header_name, name) |a, b| {
-            if (std.ascii.toLower(a) != std.ascii.toLower(b)) {
-                match = false;
-                break;
-            }
-        }
-        if (!match) continue;
-
-        return std.mem.trim(u8, line[colon + 1 ..], " \t");
-    }
-    return null;
 }
 
 fn defaultHandler(_: std.mem.Allocator, request: Request) Response {
@@ -909,17 +880,28 @@ fn releaseClientResponse(self: anytype, client: *ApiClient) void {
 fn statusText(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
         413 => "Request Too Large",
+        415 => "Unsupported Media Type",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         else => "Unknown",
     };
 }
 
 // ── Tests ─────────────────────────────────────────────────
+
+test "every status that the API sends has a reason" {
+    for ([_]u16{ 200, 202, 400, 403, 404, 405, 409, 410, 413, 415, 500, 501 }) |status| {
+        try std.testing.expect(!std.mem.eql(u8, "Unknown", statusText(status)));
+    }
+}
 
 test "parse HTTP request" {
     const data = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -953,29 +935,6 @@ test "parse request honors connection close" {
     const data = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     const req = parseRequest(data).?;
     try std.testing.expect(!req.request.keep_alive);
-}
-
-test "extractHeader case insensitive" {
-    const headers = "Host: localhost\r\ncontent-type: text/plain\r\nContent-Length: 42\r\n";
-    try std.testing.expectEqualStrings("text/plain", extractHeader(headers, "content-type").?);
-    try std.testing.expectEqualStrings("text/plain", extractHeader(headers, "Content-Type").?);
-    try std.testing.expectEqualStrings("42", extractHeader(headers, "content-length").?);
-    try std.testing.expect(extractHeader(headers, "x-missing") == null);
-}
-
-test "parseContentLength extracts length" {
-    const headers = "Content-Type: text/plain\r\nContent-Length: 1234\r\n";
-    try std.testing.expectEqual(@as(?usize, 1234), parseContentLength(headers));
-}
-
-test "RPC parser accepts optional whitespace around content length" {
-    const headers = "Content-Type: text/plain\r\nContent-Length: \t1234 \r\n";
-    try std.testing.expectEqual(@as(?usize, 1234), parseContentLength(headers));
-}
-
-test "parseContentLength returns null when missing" {
-    const headers = "Content-Type: text/plain\r\n";
-    try std.testing.expect(parseContentLength(headers) == null);
 }
 
 test "api server init and deinit" {
@@ -1089,6 +1048,44 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
     const response2 = response_buf[0..n2];
     try std.testing.expect(std.mem.startsWith(u8, response2, "HTTP/1.1 200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, response2, "\"2.9.3\"") != null);
+}
+
+test "a bad content length gets one 400 and closes the connection" {
+    for ([_][]const u8{ "x", "-1", "", "1\r\nContent-Length: 2" }) |length| {
+        var test_io = backend.initOneshot(std.testing.allocator) catch return error.SkipZigTest;
+        defer test_io.deinit();
+        var server = ApiServer.init(std.testing.allocator, &test_io, "127.0.0.1", 0) catch return error.SkipZigTest;
+        defer server.deinit();
+
+        var addr: posix.sockaddr = undefined;
+        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
+        try posix.getsockname(server.listen_fd, &addr, &addr_len);
+        try server.submitAccept();
+
+        const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
+        defer posix.close(client_fd);
+        try posix.connect(client_fd, &addr, addr_len);
+
+        // The first request is good, so the connection is kept alive. It has
+        // no headers, which once crashed the daemon.
+        var request_buf: [256]u8 = undefined;
+        const requests = try std.fmt.bufPrint(
+            &request_buf,
+            "GET / HTTP/1.1\r\n\r\nPOST / HTTP/1.1\r\nContent-Length: {s}\r\n\r\n",
+            .{length},
+        );
+        _ = try posix.write(client_fd, requests);
+        for (0..40) |_| {
+            _ = try server.poll();
+            thread.sleep(std.time.ns_per_ms);
+        }
+
+        var response_buf: [4096]u8 = undefined;
+        const responses = response_buf[0..try posix.read(client_fd, &response_buf)];
+        try std.testing.expectEqual(2, std.mem.count(u8, responses, "HTTP/1.1 "));
+        try std.testing.expectEqual(1, std.mem.count(u8, responses, "HTTP/1.1 400 Bad Request"));
+        try std.testing.expect(server.clients[0].fd < 0);
+    }
 }
 
 test "advanceSendProgress tracks partial sends" {

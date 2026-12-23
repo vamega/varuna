@@ -64,6 +64,7 @@ const TestCtx = struct {
         const session = try allocator.create(TorrentSession);
         errdefer allocator.destroy(session);
         session.* = try TorrentSession.create(allocator, &self.random, meta, "/tmp/varuna-tracker-edit-test", null);
+        try session.loadMetainfo();
 
         const hex = session.info_hash_hex;
         try self.sm.sessions.put(&session.info_hash_hex, session);

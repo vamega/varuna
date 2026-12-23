@@ -472,7 +472,7 @@ has to be re-audited against c-ares' next version.
    backend bridge. No "the c-ares mock for SimIO" workstream.
 3. **BUGGIFY testability is automatic.** Once the resolver lives inside
    the IO contract, the existing `SimIO.injectRandomFault` machinery
-   (and `tests/recheck_live_buggify_test.zig` shape) tests it for free.
+   (and `tests/metadata_fetch_live_buggify_test.zig` shape) tests it for free.
    Compare to c-ares-on-io_uring, where SimIO testability requires a
    custom socket-function-table shim and bespoke fault injection.
 4. **The parser is small and matches code we already audit.** §3 LOC

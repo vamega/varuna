@@ -37,12 +37,15 @@ pub const PieceTracker = struct {
     /// Lowest piece index known to be unclaimed (not complete and not in-progress).
     /// Scans in claimPiece start here instead of 0, skipping the fully-claimed prefix.
     scan_hint: u32 = 0,
-    /// Tracked minimum availability among unclaimed pieces. Pieces with availability
-    /// above this value cannot be the rarest, allowing early-exit when we find a match.
+    /// No unclaimed piece is rarer than this. It may be too low, never too high, so
+    /// claimPiece may stop at the first piece it finds with this availability.
     min_availability: u16 = 0,
     /// When true, claimPiece uses sequential (lowest-index) selection instead of
     /// rarest-first. This allows streaming playback while downloading.
     sequential: bool = false,
+    /// Pieces that claimPiece tries before all others, in this order. Used for
+    /// the first and last pieces of each file. Owned; empty for no preference.
+    preferred: []const u32 = &.{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -90,6 +93,7 @@ pub const PieceTracker = struct {
         self.complete.deinit(allocator);
         self.in_progress.deinit(allocator);
         if (self.wanted) |*w| w.deinit(allocator);
+        allocator.free(self.preferred);
         self.* = undefined;
     }
 
@@ -210,6 +214,16 @@ pub const PieceTracker = struct {
         }
     }
 
+    /// Replace the pieces to claim first. Takes ownership of `pieces` and
+    /// returns the old list, which the caller must free.
+    pub fn swapPreferred(self: *PieceTracker, pieces: []const u32) []const u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const old = self.preferred;
+        self.preferred = pieces;
+        return old;
+    }
+
     /// Report that a peer has a specific piece (from have message).
     pub fn addAvailability(self: *PieceTracker, piece_index: u32) void {
         self.mutex.lock();
@@ -239,6 +253,7 @@ pub const PieceTracker = struct {
         while (index < self.piece_count) : (index += 1) {
             if (bitfield_data.has(index) and self.availability[index] > 0) {
                 self.availability[index] -= 1;
+                self.min_availability = @min(self.min_availability, self.availability[index]);
             }
         }
     }
@@ -266,6 +281,14 @@ pub const PieceTracker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        for (self.preferred) |index| {
+            if (!self.isEligible(index) or self.in_progress.has(index)) continue;
+            if (peer_has) |bf| {
+                if (!bf.has(index)) continue;
+            }
+            self.in_progress.set(index) catch return null;
+            return index;
+        }
         if (self.sequential) {
             return self.claimSequentialLocked(peer_has);
         }
@@ -278,6 +301,7 @@ pub const PieceTracker = struct {
         var best_availability: u16 = std.math.maxInt(u16);
         var has_unassigned = false;
         var new_hint: u32 = self.piece_count;
+        var rarest: u16 = std.math.maxInt(u16);
 
         var index: u32 = self.scan_hint;
         while (index < self.piece_count) : (index += 1) {
@@ -286,16 +310,20 @@ pub const PieceTracker = struct {
                 if (index < new_hint) new_hint = index;
                 has_unassigned = true;
 
-                if (peer_has) |bf| {
-                    if (!bf.has(index)) continue;
-                }
                 const avail = self.availability[index];
+                rarest = @min(rarest, avail);
                 if (avail < best_availability) {
+                    if (peer_has) |bf| {
+                        if (!bf.has(index)) continue;
+                    }
                     best_availability = avail;
                     best_index = index;
                     if (avail <= self.min_availability) break;
                 }
             }
+        } else {
+            // Every unclaimed piece was looked at, so this is exact.
+            self.min_availability = rarest;
         }
 
         if (best_index) |idx| {
@@ -307,7 +335,6 @@ pub const PieceTracker = struct {
             } else {
                 self.scan_hint = new_hint;
             }
-            self.min_availability = best_availability;
             return idx;
         }
 
@@ -424,12 +451,8 @@ pub const PieceTracker = struct {
         if (piece_index < self.scan_hint) {
             self.scan_hint = piece_index;
         }
-        // The released piece may have lower availability than current min.
         if (piece_index < self.piece_count) {
-            const avail = self.availability[piece_index];
-            if (avail < self.min_availability) {
-                self.min_availability = avail;
-            }
+            self.min_availability = @min(self.min_availability, self.availability[piece_index]);
         }
     }
 
@@ -1213,4 +1236,22 @@ test "claimSpecificPiece claims adjacent pieces for contiguous runs" {
     // Release piece 3 and verify it can be claimed again
     tracker.releasePiece(3);
     try std.testing.expect(tracker.claimSpecificPiece(3));
+}
+
+test "preferred pieces are claimed before the others" {
+    const allocator = std.testing.allocator;
+    var empty = try Bitfield.init(allocator, 6);
+    defer empty.deinit(allocator);
+    var tracker = try PieceTracker.init(allocator, 6, 4, 24, &empty, 0);
+    defer tracker.deinit(allocator);
+    tracker.setSequential(true);
+    allocator.free(tracker.swapPreferred(try allocator.dupe(u32, &.{ 5, 3 })));
+
+    for ([_]u32{ 5, 3, 0, 1, 2, 4 }) |expected| {
+        try std.testing.expectEqual(expected, tracker.claimPiece(null));
+    }
+
+    // A piece that failed goes back to the front.
+    tracker.releasePiece(3);
+    try std.testing.expectEqual(3, tracker.claimPiece(null));
 }

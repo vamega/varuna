@@ -283,10 +283,13 @@ const Test = struct {
         try p.run("a");
         try p.send(torrent);
         try p.run("enter wait:\"album\" / \"album\" wait:\"1 of 2\" enter ] wait:\"one.flac\" wait:\"two.flac\"");
-        try p.run("3 j space wait:\"skip\" space wait:\"normal\" + wait:\"high\"");
+        // Each key depends on the priority that the client knows, so wait until
+        // the list shows it. The other file stays "normal".
+        try p.run("3 j space wait:\"File priority: skip\" wait:\"skip  \" space wait:\"File priority: normal\" gone:\"skip  \" + wait:\"high\"");
         try p.run("] wait:\"/announce\" wait:\"working\"");
         try self.picture("trackers");
-        try p.run("] wait:\"peers\"");
+        // The seeder may still be connected, so there is a list or none.
+        try p.run("] gone:\"/announce\" gone:\"Loading\"");
         try p.run("[ [ [ 2 esc wait:\"Torrents · 2\"");
     }
 
@@ -314,8 +317,6 @@ const Test = struct {
         const p = self.p.?;
         const sh = self.shell;
         const big = try sh.path(&.{ d.data, "big file 日本語.bin" });
-        // Removing a torrent during its recheck crashes the daemon (see STATUS.md).
-        try p.run("wait:\"Checking        0\"");
         self.step("remove a torrent and keep its files");
         try p.run("/ \"big file\" wait:\"1 of 3\" enter d wait:\"No data will be deleted\" enter wait:\"Removed, files kept\" wait:\"0 of 2\" esc");
         if (!sh.fileExists(big)) return error.FileIsGone;

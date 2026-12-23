@@ -143,6 +143,8 @@ pub const FaultConfig = struct {
     recv_latency_ns: u64 = 0,
     /// Added to every send delivery time.
     send_latency_ns: u64 = 0,
+    /// Added to every disk read delivery time.
+    read_latency_ns: u64 = 0,
     /// Added to every disk write delivery time (simulates slow disk).
     write_latency_ns: u64 = 0,
     /// Random jitter added to each completion's deadline. 0 disables.
@@ -157,6 +159,20 @@ pub const FaultConfig = struct {
     /// ticks without advancing simulated nanoseconds.
     cqe_reorder_window_ticks_min: u32 = 0,
     cqe_reorder_window_ticks_max: u32 = 0,
+};
+
+/// Scripted fault for one fd, so a test can break one torrent's disk while
+/// the others stay healthy. `FaultConfig` probabilities apply to every fd.
+pub const FdFault = struct {
+    read: ?anyerror = null,
+    write: ?anyerror = null,
+    fsync: ?anyerror = null,
+    /// A write transfers at most this many bytes.
+    max_write: usize = std.math.maxInt(usize),
+    /// The fault heals after this many failed ops.
+    remaining: u32 = std.math.maxInt(u32),
+    /// Number of ops that have failed so far.
+    hits: u32 = 0,
 };
 
 pub const Config = struct {
@@ -605,6 +621,7 @@ pub const SimIO = struct {
     /// public API. Bytes are owned by SimIO (`setFileBytes` copies); the
     /// caller may free its source slice immediately after the call.
     file_state: std.AutoHashMap(posix.fd_t, SimFile),
+    fd_faults: std.AutoHashMapUnmanaged(posix.fd_t, FdFault) = .empty,
 
     /// Minimal virtual namespace for fd-relative directory ops. Keys are
     /// normalized path strings owned by SimIO; fd handles opened through
@@ -696,6 +713,7 @@ pub const SimIO = struct {
         var it = self.file_state.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.file_state.deinit();
+        self.fd_faults.deinit(self.allocator);
         var path_file_it = self.path_file_state.iterator();
         while (path_file_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -741,6 +759,25 @@ pub const SimIO = struct {
     pub fn setFileBytes(self: *SimIO, fd: posix.fd_t, bytes: []const u8) !void {
         const sf = try self.getOrPutFileStateForFd(fd);
         try self.resetFileBytes(sf, bytes);
+    }
+
+    /// Make ops on `fd` fail with the errors named in `fault`. Replaces any
+    /// earlier fault for the fd; pass `.{}` to heal it.
+    pub fn setFdFault(self: *SimIO, fd: posix.fd_t, fault: FdFault) !void {
+        try self.fd_faults.put(self.allocator, fd, fault);
+    }
+
+    pub fn fdFaultHits(self: *const SimIO, fd: posix.fd_t) u32 {
+        return if (self.fd_faults.get(fd)) |fault| fault.hits else 0;
+    }
+
+    fn takeFdFault(self: *SimIO, fd: posix.fd_t, comptime op: []const u8) ?anyerror {
+        const fault = self.fd_faults.getPtr(fd) orelse return null;
+        const err = @field(fault, op) orelse return null;
+        if (fault.remaining == 0) return null;
+        fault.remaining -= 1;
+        fault.hits += 1;
+        return err;
     }
 
     /// Drop every fd's pending (un-fsynced) bytes; durable bytes stay.
@@ -1549,35 +1586,34 @@ pub const SimIO = struct {
             const written = partner.recv_queue.append(op.buf);
             assert(written <= op.buf.len);
 
-            // Wake a parked recv on the partner side, if any.
-            if (partner.parked_recv) |waiter| {
-                partner.parked_recv = null;
-                const wst = simState(waiter);
-                assert(wst.in_flight);
-                assert(wst.parked_socket_index == sock.partner_index);
-                wst.parked_socket_index = sentinel_index;
-                switch (waiter.op) {
-                    .recv => |recv_op| {
-                        const want = @min(recv_op.buf.len, partner.recv_queue.count);
-                        // The partner just received bytes; if want is 0
-                        // the queue must be empty and the parked recv
-                        // would not have been parked. Defensive assert.
-                        assert(want > 0 or partner.recv_queue.count == 0);
-                        const got = if (want > 0)
-                            partner.recv_queue.consume(recv_op.buf[0..want])
-                        else
-                            @as(usize, 0);
-                        try self.schedule(waiter, .{ .recv = got }, self.config.faults.recv_latency_ns);
-                    },
-                    else => unreachable, // only recv ops park on a socket
-                }
-            }
-
+            try self.wakeParkedRecv(sock.partner_index);
             return self.schedule(c, .{ .send = written }, self.config.faults.send_latency_ns);
         }
 
         // Legacy fd: zero-byte success (matches pre-socket behaviour).
         return self.schedule(c, .{ .send = @as(usize, 0) }, self.config.faults.send_latency_ns);
+    }
+
+    /// Completes the recv that waits on this socket, if there is one.
+    fn wakeParkedRecv(self: *SimIO, socket_index: u32) !void {
+        const sock = &self.sockets[socket_index];
+        if (sock.parked_recv) |waiter| {
+            sock.parked_recv = null;
+            const wst = simState(waiter);
+            assert(wst.in_flight);
+            assert(wst.parked_socket_index == socket_index);
+            wst.parked_socket_index = sentinel_index;
+            switch (waiter.op) {
+                .recv => |recv_op| {
+                    const want = @min(recv_op.buf.len, sock.recv_queue.count);
+                    // Bytes just arrived: an empty queue parks no recv here.
+                    assert(want > 0);
+                    const got = sock.recv_queue.consume(recv_op.buf[0..want]);
+                    try self.schedule(waiter, .{ .recv = got }, self.config.faults.recv_latency_ns);
+                },
+                else => unreachable, // only recv ops park on a socket
+            }
+        }
     }
 
     pub fn recvmsg(self: *SimIO, op: ifc.RecvmsgOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -1596,11 +1632,25 @@ pub const SimIO = struct {
         if (r.float(f32) < self.config.faults.send_error_probability) {
             return self.schedule(c, .{ .sendmsg = error.BrokenPipe }, self.config.faults.send_latency_ns);
         }
-        return self.schedule(c, .{ .sendmsg = @as(usize, 0) }, self.config.faults.send_latency_ns);
+        var written: usize = 0;
+        if (self.slotForFd(op.fd)) |slot| {
+            const sock = &self.sockets[slot];
+            if (sock.closed or sock.partner_index == sentinel_index or self.sockets[sock.partner_index].closed) {
+                return self.schedule(c, .{ .sendmsg = error.BrokenPipe }, 0);
+            }
+            for (op.msg.iov[0..@intCast(op.msg.iovlen)]) |part| {
+                const n = self.sockets[sock.partner_index].recv_queue.append(part.base[0..part.len]);
+                written += n;
+                if (n < part.len) break;
+            }
+            if (written > 0) try self.wakeParkedRecv(sock.partner_index);
+        }
+        return self.schedule(c, .{ .sendmsg = written }, self.config.faults.send_latency_ns);
     }
 
     pub fn read(self: *SimIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .read = op }, ud, cb);
+        if (self.takeFdFault(op.fd, "read")) |err| return self.schedule(c, .{ .read = err }, self.config.faults.read_latency_ns);
         const r = self.rng.random();
         // Fault injection is the higher-priority signal: when both a
         // registered content map and a fault probability fire, the fault
@@ -1608,7 +1658,7 @@ pub const SimIO = struct {
         // against a fd with `setFileBytes` need to see `error.InputOutput`,
         // not the registered bytes.
         if (r.float(f32) < self.config.faults.read_error_probability) {
-            return self.schedule(c, .{ .read = error.InputOutput }, 0);
+            return self.schedule(c, .{ .read = error.InputOutput }, self.config.faults.read_latency_ns);
         }
 
         // If content was registered via setFileBytes (or grown by prior
@@ -1616,19 +1666,22 @@ pub const SimIO = struct {
         // offset. Otherwise fall through to the legacy zero-byte
         // success for callers that don't care about disk content.
         const maybe_sf = self.fileStatePtrForFd(op.fd) catch |err| {
-            return self.schedule(c, .{ .read = err }, 0);
+            return self.schedule(c, .{ .read = err }, self.config.faults.read_latency_ns);
         };
         if (maybe_sf) |sf| {
             const off: usize = @intCast(op.offset);
             const n = sf.readUnion(off, op.buf);
-            return self.schedule(c, .{ .read = n }, 0);
+            return self.schedule(c, .{ .read = n }, self.config.faults.read_latency_ns);
         }
 
-        return self.schedule(c, .{ .read = @as(usize, 0) }, 0);
+        return self.schedule(c, .{ .read = @as(usize, 0) }, self.config.faults.read_latency_ns);
     }
 
     pub fn write(self: *SimIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
+        if (self.takeFdFault(op.fd, "write")) |err| {
+            return self.schedule(c, .{ .write = err }, self.config.faults.write_latency_ns);
+        }
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.write_error_probability) {
             return self.schedule(c, .{ .write = error.NoSpaceLeft }, self.config.faults.write_latency_ns);
@@ -1642,8 +1695,10 @@ pub const SimIO = struct {
         // We populate the SimFile even when the caller has not previously
         // called `setFileBytes` so that a fully-write-driven test still
         // exercises the durability model end-to-end.
+        const max_write = if (self.fd_faults.get(op.fd)) |fault| fault.max_write else op.buf.len;
+        const buf = op.buf[0..@min(op.buf.len, max_write)];
         const off: usize = @intCast(op.offset);
-        const end: usize = off + op.buf.len;
+        const end: usize = off + buf.len;
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             // Out of memory while creating the entry — surface as EIO
             // through the normal completion path so the caller's error
@@ -1655,7 +1710,7 @@ pub const SimIO = struct {
             return self.schedule(c, .{ .write = error.NoSpaceLeft }, self.config.faults.write_latency_ns);
         };
         sf.extendPendingLen(end);
-        @memcpy(sf.pending.items[off..end], op.buf);
+        @memcpy(sf.pending.items[off..end], buf);
         sf.markDirtyRange(off, end);
 
         // Real `write(2)` / `IORING_OP_WRITE` returns the number of bytes
@@ -1664,18 +1719,21 @@ pub const SimIO = struct {
         // (which loops on short writes the same way `pwriteAll` did) treat
         // a successful write as "span done" instead of looping forever on
         // a 0-byte response.
-        return self.schedule(c, .{ .write = op.buf.len }, self.config.faults.write_latency_ns);
+        return self.schedule(c, .{ .write = buf.len }, self.config.faults.write_latency_ns);
     }
 
     pub fn fsync(self: *SimIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .fsync = op }, ud, cb);
         const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.fsync_error_probability) {
-            // Fault path: pending is left untouched, modelling a real
-            // fsync that surfaced EIO before the journal flushed. The
-            // bytes are still in pagecache but not durable; a subsequent
-            // crash drops them.
-            return self.schedule(c, .{ .fsync = error.InputOutput }, 0);
+        var fault: ?anyerror = null;
+        if (r.float(f32) < self.config.faults.fsync_error_probability) fault = error.InputOutput;
+        if (self.takeFdFault(op.fd, "fsync")) |err| fault = err;
+        if (fault) |err| {
+            // Linux may drop the pages it failed to write, and then a second
+            // fsync succeeds with nothing left to do. Lose the bytes here, so
+            // that code which retries an fsync is caught out.
+            if (self.fileStatePtrForFd(op.fd) catch null) |sf| sf.dropPending();
+            return self.schedule(c, .{ .fsync = err }, 0);
         }
         // Success: promote dirty pending bytes into durable. This is
         // the kernel-pagecache barrier the daemon is supposed to wait

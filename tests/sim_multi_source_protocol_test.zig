@@ -11,9 +11,8 @@
 //! O(microsecond) cost.
 //!
 //! The integration test in `sim_multi_source_eventloop_test.zig`
-//! exercises the same machinery in the production EL pipeline; the
-//! BUGGIFY case in `sim_smart_ban_phase12_eventloop_test.zig` covers
-//! safety under randomized faults. Read those after this one.
+//! exercises the same machinery in the production EL pipeline. Read it
+//! after this one.
 
 const std = @import("std");
 const net = @import("net_compat");

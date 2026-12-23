@@ -172,6 +172,8 @@ pub fn decode(arena: Allocator, kind: Kind, status: u16, body: []const u8) Alloc
     }
     if (status == 401 or status == 403) return .denied;
     if (!ok) return .{ .refused = try message(arena, status, body) };
+    // An add that added nothing has status 200, as in qBittorrent.
+    if (kind == .action and std.mem.eql(u8, body, "Fails.")) return .{ .refused = "nothing was added; the daemon may have the torrent already" };
     return parse(arena, kind, body) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => .{ .refused = try std.fmt.allocPrint(arena, "the {t} answer is not valid ({t})", .{ kind, err }) },
@@ -258,6 +260,7 @@ test "decode: login" {
     try testing.expect(try decode(a, .login, 200, "Ok.") == .login_ok);
     try testing.expect(try decode(a, .login, 204, "") == .login_ok);
     try testing.expect(try decode(a, .login, 200, "Fails.") == .login_failed);
+    try testing.expect(try decode(a, .action, 200, "Fails.") == .refused);
     try testing.expect(try decode(a, .login, 401, "") == .login_failed);
     const banned = try decode(a, .login, 403, "Your IP is banned");
     try testing.expectEqualStrings("HTTP 403: Your IP is banned", banned.login_failed);

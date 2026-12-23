@@ -108,6 +108,7 @@ Core commands:
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build bench`
+- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`
 - `zig build test-swarm`
 - `zig build perf-swarm-backends`
 - `zig build perf-real-torrents -- ...`
@@ -198,7 +199,7 @@ Use `zig fmt`. Prefer small modules, explicit ownership, and low-allocation desi
 For the simulation-first testing model and the IO abstraction that backs it, see [STYLE.md](STYLE.md), [docs/simulation-roadmap.md](docs/simulation-roadmap.md), and [docs/io-abstraction-plan.md](docs/io-abstraction-plan.md).
 
 ## Testing
-Write unit tests inline with `test` blocks. Put broader scenarios under `tests/`. Prioritize protocol correctness, piece verification, persistence safety, and performance regressions. Name tests after behavior, for example `test "rejects invalid bencode length"`.
+Write unit tests inline with `test` blocks. Put broader scenarios under `tests/`. Prioritize protocol correctness, piece verification, persistence safety, and performance regressions. Name tests after behavior, for example `test "rejects invalid bencode length"`. A regression test must fail when its fix is reverted: check that, and add the bug to `tests/mutants.zon`.
 
 Keep the suite cheap to build and run:
 - List each new `tests/*_test.zig` file in `tests/all.zig`; a test fails if one is missing. Do not add another program to `test_step`: every test program compiles varuna again.
@@ -215,5 +216,7 @@ Linux + io_uring is the design focus. Private-tracker BEPs come before public-tr
 Alternate IO backends exist for narrow reasons:
 - `epoll` (`src/io/epoll_posix_io.zig`, `src/io/epoll_mmap_io.zig`) — for users who want to run varuna inside a container or sandbox that blocks the `io_uring` syscalls.
 - `kqueue` (`src/io/kqueue_*.zig`) — for development on macOS only.
+
+The mmap variants (`epoll_mmap`, `kqueue_mmap`) do not isolate disk failures. A failed page read, a full disk behind a sparse file, or a file truncated by another program raises SIGBUS in the `memcpy`, and that kills the whole daemon. The other backends get an error code and stop only the affected torrent. Use `epoll_posix` when `io_uring` is not available.
 
 These are not the primary deployment target. New daemon I/O code must still use the ring (see io_uring Policy); the alternate backends ride on the same `EventLoopOf(...)` contract surface so they pick up new behavior automatically when the contract is implemented correctly.

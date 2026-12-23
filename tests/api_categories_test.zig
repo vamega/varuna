@@ -368,13 +368,13 @@ test "tags happy-path: createTags, addTags, list, removeTags, deleteTags" {
     }
 }
 
-test "add-time tags create missing tags before assignment" {
+test "adding tags creates missing tags before assignment" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
 
     const hash = try ctx.insertTorrent("add-tags.bin");
 
-    try ctx.sm.applyTorrentAddTags(&hash, "alpha, beta");
+    try ctx.sm.addTorrentTags(&hash, "alpha, beta");
 
     {
         const resp = ctx.handle("GET", "/api/v2/torrents/tags", "");
