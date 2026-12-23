@@ -104,43 +104,47 @@ happened.
 
 ### Proof that the checks can fail
 
-Each breakage ran with seeds 1 to 60, which pass without it. The number says in
+Each breakage ran with seeds 1 to 60 at 9bea7ec, which pass without it. The number says in
 how many of them the check failed.
 
 | Breakage | Check |
 |---|---|
 | Write a file at a wrong offset | `wrong-content` 26, `honest-peer-banned` 31 |
-| Write only one byte of each part | `wrong-content` 22, `honest-peer-banned` 38 |
+| Write only one byte of each part | `wrong-content` 23, `honest-peer-banned` 37 |
 | Delete keeps the session | `torrent-not-deleted` 53, `add-rejected` 7 |
 | Pause only changes the answer | `wrong-run-state` 17; `paused-but-active` 2 of 40 before that check existed |
-| Peers of a removed torrent are not freed | `not-given-back` 57 |
-| Peer sockets are not closed | `not-given-back` 25, `exit-late` 13, `thread-blocked` 12, `descriptors-leaked` 2 |
+| Peers of a removed torrent are not freed | `not-given-back` 56, crash 4 |
+| Peer sockets are not closed | `not-given-back` 26, `exit-late` 16, `thread-blocked` 12, `api-no-answer` 3, `descriptors-leaked` 3 |
 | Finished pieces are never saved | `downloaded-again` 14 |
 | Request twice the block length | `bad-peer-message` 60 |
-| Announce at every pass, or never again | `announce-flood` 50, `not-completed` 14 |
-| Announce without port, scrape with a short hash, HTTP without Host | `bad-announce` 56, `bad-scrape` 54, `bad-http-request` 56 |
+| Announce at every pass, or never again | `announce-flood` 46, `not-completed` 14 |
+| Announce without port, scrape with a short hash, HTTP without Host | `bad-announce` 57, `bad-scrape` 55, `bad-http-request` 57 |
 | Every torrent starts after a restart, or none | `wrong-run-state` 2, 26 |
 | Upload limit or tags are not restored | `setting-lost` 19 |
-| A removal is not saved | `torrent-not-deleted` 3 |
+| A removal is not saved | `torrent-not-deleted` 3, `setting-lost` 1 |
 | A finished move is not saved | `torrent-error` 6, `wrong-path` 1 |
 | No torrent comes back after a restart | `torrent-lost` 30 |
-| API: half a JSON text, status 500, no length, no cookie, no answer | `api-bad-json` 60, `api-internal-error` 60, `api-bad-http` 60, `api-login-failed` 60, `api-no-answer` 55 |
+| API: half a JSON text, status 500, no length, no cookie, no answer | `api-bad-json` 60, `api-internal-error` 60, `api-bad-http` 60, `api-login-failed` 60, `api-no-answer` 57 |
 | Progress in percent | `api-bad-value` 60 |
 | Resume sets the state "error" | `torrent-error` 57 |
-| Close twice; rearm after submit; reuse or overwrite a completion | `closed-twice` 57, `rearm-after-submit` 60, `completion-reused` 60, `completion-overwritten` 60 |
+| Close twice; rearm after submit; reuse or overwrite a completion | `closed-twice` 60, `rearm-after-submit` 60, `completion-reused` 60, `completion-overwritten` 60 |
 | The main loop polls without end | `busy-loop` 60 |
+| `prefetched-piece-not-finished` in `tests/mutants.zon` | `not-completed` 8, `freed-twice` 2 |
+| `peer-slot-no-quarantine` in `tests/mutants.zon` | `completion-overwritten` 57, `freed-in-flight` 3 |
 
-Not proven by a breakage: `deleted-but-active`, `memory-leaked`, `freed-twice`
-and `start-failed`. `freed-in-flight`, `file-missing`, `queue-flaps`,
+Not proven by a breakage: `deleted-but-active`, `memory-leaked` and
+`start-failed`. `file-missing`, `queue-flaps`,
 `api-name-not-text`, `asked-again` and `downloaded-too-much` failed on real bugs.
 
 ### What it does not see
 
 The simulator does not replace focused tests. Of about 65 seeded bugs in
-`tests/mutants.zon`, seeds 1 to 60 found 7: `hash-always-valid`,
+`tests/mutants.zon`, seeds 1 to 60 found 6: `hash-always-valid`,
 `pendingsend-early-release-07f4093`, `two-sends-per-peer`,
-`prefetched-piece-not-finished`, `api-server-freed-in-flight`,
-`peer-slot-no-quarantine` and `layout-piece-offset-0`. Of the 22 that came with
+`prefetched-piece-not-finished`,
+`peer-slot-no-quarantine` and `layout-piece-offset-0`. One seed found
+`api-server-freed-in-flight` before the last merges, and none does now.
+`endgame-asks-again-and-again` is not found while `repeated_requests` is off. Of the 22 that came with
 the restart work they found one, `magnet-metainfo-not-saved` (13 of these ran
 with only 46 seeds). The others are mostly about hostile peers, private torrents, encryption, uTP, web seeds, rate
 limits, login and disk errors, which the seeds do not have yet. Bugs in a short
