@@ -213,8 +213,14 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
     const piece_size = sess.layout.pieceSize(piece_index) catch return;
     // Reject unreasonably large blocks (standard is 16 KiB, cap at 128 KiB)
     if (block_length > 128 * 1024) return;
+    // The files of a v2 torrent start at a piece. libtorrent takes what is
+    // between them for padding, and asks for whole blocks also at their ends.
+    const served_size = if (sess.layout.version == .v2)
+        @min(std.mem.alignForward(u32, piece_size, 16 * 1024), sess.layout.piece_length)
+    else
+        piece_size;
     // Use u64 arithmetic to prevent u32 overflow in offset+length check
-    if (@as(u64, block_offset) + @as(u64, block_length) > piece_size) return;
+    if (@as(u64, block_offset) + @as(u64, block_length) > served_size) return;
 
     // If piece is cached, queue for batched send (flushed after CQE dispatch)
     if (self.cached_piece) |cached| {
@@ -261,15 +267,16 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
         return;
     }
 
-    const piece_buffer = self.createPieceBuffer(piece_size) catch |err| {
+    const piece_buffer = self.createPieceBuffer(served_size) catch |err| {
         // Buffer pool exhausted / OOM: log so this isn't invisible during
         // a seed-side stall investigation. Still recoverable (peer will
         // re-REQUEST); don't drop the connection for a transient pool miss.
         log.warn("seed: createPieceBuffer piece={d} size={d} err={s}", .{
-            piece_index, piece_size, @errorName(err),
+            piece_index, served_size, @errorName(err),
         });
         return;
     };
+    @memset(piece_buffer.buf[piece_size..served_size], 0);
     const read_id = nextSeedReadId(self);
 
     // The extra span held here keeps the entry alive until every span has
@@ -565,4 +572,44 @@ test "findPendingSeedReadIndex matches by unique read id" {
     try std.testing.expectEqual(@as(?usize, 0), findPendingSeedReadIndex(reads[0..], 11));
     try std.testing.expectEqual(@as(?usize, 1), findPendingSeedReadIndex(reads[0..], 12));
     try std.testing.expectEqual(@as(?usize, null), findPendingSeedReadIndex(reads[0..], 99));
+}
+
+test "the last block of a v2 file is served with its padding" {
+    const allocator = std.testing.allocator;
+    const SimIO = @import("sim_io.zig").SimIO;
+    const SimEventLoop = @import("event_loop.zig").EventLoopOf(SimIO);
+    const Session = @import("../torrent/session.zig").Session;
+    const Bitfield = @import("../bitfield.zig").Bitfield;
+
+    const session = try Session.load(allocator, "d4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:" ++
+        @as([32]u8, @splat('r')) ++ "eee4:name1:a12:piece lengthi32768eee", "/tmp");
+    defer session.deinit(allocator);
+    var complete = try Bitfield.init(allocator, 1);
+    defer complete.deinit(allocator);
+    try complete.set(0);
+
+    var el = SimEventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0) catch |err|
+        return if (err == error.SystemResources) error.SkipZigTest else err;
+    defer el.deinit();
+    try el.io.setFileBytes(50, "hello");
+    const torrent_id = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &.{50},
+        .complete_pieces = &complete,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat('p'),
+    });
+    el.peers[0].torrent_id = torrent_id;
+
+    var request: [12]u8 = @splat(0);
+    for ([_]struct { u32, bool }{ .{ 16 * 1024 + 1, false }, .{ 16 * 1024, true } }) |case| {
+        const length, const is_served = case;
+        std.mem.writeInt(u32, request[8..12], length, .big);
+        servePieceRequest(&el, 0, &request);
+        for (0..5) |_| try el.tick();
+        try std.testing.expectEqual(is_served, el.cached_piece_buffer != null);
+    }
+    const block = el.cached_piece_buffer.?.buf[0 .. 16 * 1024];
+    try std.testing.expectEqualStrings("hello", block[0..5]);
+    try std.testing.expect(std.mem.allEqual(u8, block[5..], 0));
 }

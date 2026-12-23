@@ -662,14 +662,11 @@ fn computeFileMerkleRoot(
         const n = try file.preadAll(read_buffer[0..to_read], offset);
         if (n != to_read) return error.UnexpectedEndOfFile;
 
-        // BEP 52: if the last piece is smaller than piece_length, we pad it
-        // with zeros before hashing. Actually, per BEP 52, the leaf hash is
-        // SHA-256 of the actual data (no padding for the last piece).
-        Sha256.hash(read_buffer[0..to_read], &piece_hashes[piece_index], .{});
+        piece_hashes[piece_index] = merkle.pieceHash(read_buffer[0..to_read], merkle.leavesPerPiece(piece_length, file_size));
     }
 
     // Build Merkle tree and return root
-    var tree = try merkle.MerkleTree.fromPieceHashes(allocator, piece_hashes);
+    var tree = try merkle.MerkleTree.fromPieceHashesPadded(allocator, piece_hashes, merkle.emptyPieceHash(piece_length));
     defer tree.deinit();
     return tree.root();
 }
@@ -744,11 +741,11 @@ fn computePieceLayers(
         const n = try file.preadAll(read_buffer[0..to_read], offset);
         if (n != to_read) return error.UnexpectedEndOfFile;
 
-        Sha256.hash(read_buffer[0..to_read], &piece_hashes[piece_index], .{});
+        piece_hashes[piece_index] = merkle.pieceHash(read_buffer[0..to_read], merkle.leavesPerPiece(piece_length, file_size));
     }
 
     // Build Merkle tree
-    var tree = try merkle.MerkleTree.fromPieceHashes(allocator, piece_hashes);
+    var tree = try merkle.MerkleTree.fromPieceHashesPadded(allocator, piece_hashes, merkle.emptyPieceHash(piece_length));
     defer tree.deinit();
 
     const root_hash = tree.root();

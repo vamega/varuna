@@ -137,10 +137,13 @@ pub const UtpManager = struct {
         }
 
         // For non-SYN packets, look up by connection_id matching recv_id.
-        const slot = self.findByRecvIdRemote(hdr.connection_id, remote) orelse {
+        const slot = self.findByRecvIdRemote(hdr.connection_id, remote) orelse find: {
             // Unknown connection -- send RESET, but not for a RESET: the other
             // end may not know the connection either, and would answer again.
-            if (hdr.packet_type == .st_reset) return null;
+            if (hdr.packet_type == .st_reset) {
+                // It has the number that we sent, if they forgot the connection.
+                break :find self.findBySendIdRemote(hdr.connection_id, remote) orelse return null;
+            }
             return self.makeResetResponse(hdr, remote, now_us);
         };
 
@@ -328,6 +331,15 @@ pub const UtpManager = struct {
             if (@import("address.zig").addressEql(&conn.remote_addr, &remote)) {
                 return @intCast(i);
             }
+        }
+        return null;
+    }
+
+    fn findBySendIdRemote(self: *const UtpManager, conn_id: u16, remote: net.Address) ?u16 {
+        for (self.slot_active, self.connections, 0..) |active, maybe_conn, i| {
+            if (!active) continue;
+            const conn = maybe_conn orelse continue;
+            if (conn.send_id == conn_id and @import("address.zig").addressEql(&conn.remote_addr, &remote)) return @intCast(i);
         }
         return null;
     }
@@ -565,6 +577,26 @@ test "manager does not answer a reset of an unknown connection" {
     // the two never stop.
     const reset_packet = first.response.?[0..first.response_len];
     try std.testing.expect(mgr.processPacket(reset_packet, remote, 1_000_000) == null);
+}
+
+test "a connection ends when the other side has forgotten it" {
+    var ours = UtpManager.init(std.testing.allocator);
+    defer ours.deinit();
+    var theirs = UtpManager.init(std.testing.allocator);
+    defer theirs.deinit();
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    var random = Random.simRandom(1);
+    const conn = try ours.connect(&random, remote, 1_000_000);
+    const syn_ack = theirs.processPacket(&conn.syn_packet, remote, 1_000_000).?;
+    _ = ours.processPacket(syn_ack.response.?[0..syn_ack.response_len], remote, 1_000_000).?;
+    _ = theirs.reset(syn_ack.slot, 1_000_000);
+
+    var data: [Header.size + 1]u8 = @splat(0);
+    data[0..Header.size].* = ours.createDataPacket(conn.slot, 1, 1_000_000).?;
+    const answer = theirs.processPacket(&data, remote, 1_000_000).?;
+    const end = ours.processPacket(answer.response.?[0..answer.response_len], remote, 1_000_000).?;
+    try std.testing.expect(end.closed);
+    try std.testing.expectEqual(null, ours.getSocket(conn.slot));
 }
 
 test "manager full handshake between two managers" {

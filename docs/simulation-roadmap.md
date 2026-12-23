@@ -7,6 +7,13 @@ The current state and three queued phases are documented below. Each
 phase unblocks the next; skipping ahead doesn't pay off because earlier
 phases close the determinism boundaries that later phases assume.
 
+**Update 2026-12-23:** whole daemons now run in simulation, several in one
+process, with simulated trackers, disks, network and worker threads. See
+[whole-daemon-simulation.md](whole-daemon-simulation.md). That covers what the
+list "does NOT yet work" below says about the lifecycle, SQLite, DNS, trackers
+and several daemons. It also is a first version of Phase 3, without DHT, web
+seeds and uTP.
+
 ## Current state (as of 2026-04-28)
 
 What works today, deterministically under SimIO + BUGGIFY:

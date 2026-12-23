@@ -2,6 +2,7 @@
 //! file are in which piece.
 
 const std = @import("std");
+const fs = @import("fs_compat");
 const varuna = @import("varuna");
 const hegel = @import("hegel");
 const harness = @import("harness.zig");
@@ -11,6 +12,7 @@ const TestCase = hegel.TestCase;
 const gen = hegel.gen;
 const bencode = varuna.torrent.bencode;
 const metainfo = varuna.torrent.metainfo;
+const merkle = varuna.torrent.merkle;
 const layouts = varuna.torrent.layout;
 const manifests = varuna.storage.manifest;
 const Metainfo = metainfo.Metainfo;
@@ -92,6 +94,7 @@ const Torrents = struct {
         if (version != .v1) {
             expected.info_hash_v2 = @splat(0);
             std.crypto.hash.sha2.Sha256.hash(info, &expected.info_hash_v2.?, .{});
+            if (version == .v2) expected.info_hash = expected.info_hash_v2.?[0..20].*;
         }
 
         var root: std.ArrayList(Entry) = .empty;
@@ -173,6 +176,11 @@ const RudeTorrent = struct {
     pub const Value = []const u8;
     pub fn generate(_: RudeTorrent, tc: *TestCase) hegel.DrawError![]const u8 {
         const valid = (try tc.draw(Torrents{})).text;
+        // The first folder of a file is often called 0.
+        if (try tc.draw(gen.booleans())) if (std.mem.find(u8, valid, "1:0")) |at| {
+            const name = try tc.draw(gen.sampledFrom([]const u8, &.{ "2:..", "1:.", "0:", "4:../a", "2:a\x00" }));
+            return inputs.concat(tc, &.{ valid[0..at], name, valid[at + 3 ..] });
+        };
         const at = try tc.draw(gen.integers(usize, .{ .max = valid.len }));
         const until = @min(valid.len, at + try tc.draw(gen.integers(usize, .{ .max = 3 })));
         return inputs.concat(tc, &.{ valid[0..at], try tc.draw(inputs.BencodeText{}), valid[until..] });
@@ -221,6 +229,46 @@ test "the info-hash is of the dictionary that was parsed" {
             try tc.expectEqualSlices(u8, parsed.name, name.bytes);
             const length = bencode.dictGet(info.dict, "piece length") orelse return tc.fail("no piece length in the info that was hashed", .{});
             try std.testing.expectEqual(parsed.piece_length, length.integer);
+        }
+    }.property);
+}
+
+test "the v2 hashes of a torrent that we make are those of its pieces" {
+    try harness.checkSlow(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const piece_length = try tc.draw(gen.sampledFrom(u32, &.{ 16 * 1024, 32 * 1024, 64 * 1024 }));
+            // Around the end of a block, where the last piece has fewer of them.
+            const blocks = try tc.draw(gen.integers(usize, .{ .max = 14 }));
+            const more = try tc.draw(gen.sampledFrom(usize, &.{ 1, 16 * 1024 - 1, 16 * 1024 }));
+            const data = inputs.oom(tc.allocator().alloc(u8, blocks * 16 * 1024 + more));
+            // Different in each block.
+            for (data, 0..) |*byte, i| byte.* = @truncate(i ^ (i >> 14));
+            try harness.call(tc, 1 << 20, same, .{ tc, data, piece_length });
+        }
+        fn same(a: Allocator, tc: *TestCase, data: []const u8, piece_length: u32) !void {
+            var tmp = fs.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(.{ .sub_path = "file", .data = data });
+            var buffer: [100]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/file", .{tmp.sub_path});
+            const text = try varuna.torrent.create.createSingleFile(a, path, .{
+                .announce_url = "http://t.example",
+                .piece_length = piece_length,
+                .hybrid = true,
+                .threads = 1,
+            }, null);
+            defer a.free(text);
+            const parsed = try metainfo.parse(a, text);
+            defer metainfo.freeMetainfo(a, parsed);
+            const file = parsed.file_tree_v2.?[0];
+            const leaves = merkle.leavesPerPiece(piece_length, data.len);
+            if (data.len <= piece_length) {
+                try std.testing.expectEqual(null, file.piece_layer);
+                return tc.expectEqual(merkle.pieceHash(data, leaves), file.pieces_root);
+            }
+            var pieces = std.mem.window(u8, data, piece_length, piece_length);
+            for (file.piece_layer.?) |hash| try tc.expectEqual(merkle.pieceHash(pieces.next().?, leaves), hash);
+            try std.testing.expectEqual(null, pieces.next());
         }
     }.property);
 }

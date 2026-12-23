@@ -33,10 +33,6 @@ pub fn buildUrl(allocator: std.mem.Allocator, request: Request) ![]u8 {
     if (request.key) |key| try query.field("key", &key);
     try intField(&query, "numwant", request.numwant);
 
-    // BEP 52: for hybrid torrents, include the truncated v2 info-hash as a
-    // second info_hash parameter so v2-aware trackers can match both swarms.
-    if (request.info_hash_v2) |v2_hash| try query.field("info_hash", v2_hash[0..20]);
-
     return url.toOwnedSlice();
 }
 
@@ -316,27 +312,7 @@ test "announce parser handles truncated compact response" {
     }
 }
 
-test "build url includes v2 info_hash when provided" {
-    var v2_hash: [32]u8 = undefined;
-    for (&v2_hash, 0..) |*b, i| b.* = @intCast(i);
-    const url = try buildUrl(std.testing.allocator, .{
-        .announce_url = "http://tracker.example/announce",
-        .info_hash = @as([20]u8, @splat(0xAA)),
-        .peer_id = "ABCDEFGHIJKLMNOPQRST".*,
-        .port = 6881,
-        .left = 100,
-        .info_hash_v2 = v2_hash,
-    });
-    defer std.testing.allocator.free(url);
-
-    // The URL should contain two info_hash parameters
-    // First: the v1 hash (all 0xAA)
-    try std.testing.expect(std.mem.indexOf(u8, url, "info_hash=%AA%AA") != null);
-    // Second: the truncated v2 hash (first 20 bytes of 0x00..0x13)
-    try std.testing.expect(std.mem.indexOf(u8, url, "info_hash=%00%01%02") != null);
-}
-
-test "build url omits v2 info_hash when not provided" {
+test "an announce is for one info hash" {
     const url = try buildUrl(std.testing.allocator, .{
         .announce_url = "http://tracker.example/announce",
         .info_hash = @as([20]u8, @splat(0)),

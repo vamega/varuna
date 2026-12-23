@@ -1,18 +1,18 @@
 # Property Tests With Hegel
 
-`zig build test-properties` checks 31 properties of the parsers, the stores and the connection code with generated input. A failing input is shortened, and the message says how to repeat it. Why Hegel: `DECISIONS.md`.
+`zig build test-properties` checks 32 properties of the parsers, the stores and the connection code with generated input. A failing input is shortened, and the message says how to repeat it. Why Hegel: `DECISIONS.md`.
 
 ## How It Works
 
 - **`build/properties.zig`**: its own test binary, the only one that links `libhegel`. `nix develop` provides the library through `VARUNA_LIBHEGEL`; without it the step prints `SKIPPED the property tests` and passes. A cross build skips them too, unless `-Dlibhegel=PATH` is given.
-- **Inputs per property**: 100 in `zig build test`, 2,000 in `verify`, 5,000 in `verify -- --full`; `-Dproperty-cases=N` for any other number. Five slow properties (`checkSlow`) get a fiftieth of that, but at least 100.
+- **Inputs per property**: 100 in `zig build test`, 2,000 in `verify`, 5,000 in `verify -- --full`; `-Dproperty-cases=N` for any other number. Six slow properties (`checkSlow`) get a fiftieth of that, but at least 100.
 - **`tests/properties/harness.zig`**: `check(@src(), property)` runs the cases in a child process. `call(tc, max_bytes, f, args)` runs the code under test with a memory limit. A panic, an endless loop, a leak or too much memory is then an ordinary failure.
 - **Generators** (`inputs.zig`, `torrents.zig`): rude on purpose. Names with quotes, control bytes and bytes that are not UTF-8, numbers at the edges of their type, repeated keys, lengths that lie.
 
 ## Properties
 
 - `bencode.zig`, `text.zig`: round trips, JSON and URL escaping, agreement between the bencode parsers.
-- `torrents.zig`: a torrent (v1, v2, hybrid) parses to what was written; the info-hash is that of the parsed dictionary; each byte of each file has one place; no file leaves its folder.
+- `torrents.zig`: a torrent (v1, v2, hybrid) parses to what was written; the info-hash is that of the parsed dictionary; each byte of each file has one place; the v2 hashes of a torrent that we make are those of its pieces; no file leaves its folder.
 - `links.zig`: magnets, URLs, redirects, announce and scrape URLs.
 - `parsers.zig`: no parser of foreign bytes crashes, hangs or takes unbounded memory.
 - `bans.zig`, `store.zig`: compared with a simple model, across a reopen.
@@ -31,7 +31,6 @@
 
 ## Open
 
-- A pure v2 torrent has the first 20 bytes of its v2 hash as `info_hash` on `daemon/interop-bugs`. After that merge `torrents.zig` must expect it.
 - There is no comparison with qBittorrent.
 
 ## What Was Learned

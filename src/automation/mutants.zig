@@ -13,6 +13,9 @@ const max_file_bytes = 4 * 1024 * 1024;
 /// A mutant may hang. The build and the unmodified suite take about 400 s on a
 /// busy machine.
 const test_timeout = "900";
+/// Set for the tests of a mutant. Its own edit no longer applies there, and the
+/// failure of `--check` would hide that the tests miss the bug.
+const mutant_run_env = "VARUNA_MUTANT_RUN";
 
 const Verdict = enum { caught, survived, stale, failed_to_run };
 
@@ -182,6 +185,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--check")) {
+            if (shell.env.get(mutant_run_env) != null) return;
             return try check(arena, fs.cwd(), try fs.cwd().readFileAlloc(arena, "tests/mutants.zon", max_file_bytes));
         } else if (std.mem.eql(u8, args[i], "--zig-exe") and i + 1 < args.len) {
             i += 1;
@@ -213,6 +217,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         try shell.exec(&.{ "ln", "-sfn", try shell.absPath("vendor"), try shell.path(&.{ dir.*, "vendor" }) }, .{});
     }
 
+    try shell.env.put(mutant_run_env, "1");
     const control = try queue.runTests(arena, dirs[0]);
     if (!control.passed) {
         std.debug.print("{s}\nthe unmodified tests fail; fix them first\n", .{tail(control.stderr, 4000)});

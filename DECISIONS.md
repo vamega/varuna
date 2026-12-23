@@ -888,7 +888,7 @@ Parsers read what trackers, peers and users send. The hand-written fuzz tests fe
 Decision:
 - Use `hegel-zig` 0.1.0 with `libhegel` 0.48.0, both pinned by hash. Only the test binary of `zig build test-properties` links it.
 - The engine is a prebuilt native library. Nix fetches it once into the store and names it in `VARUNA_LIBHEGEL`. `build.zig` never downloads it. Without the variable the build works, and says that the property tests were skipped.
-- `zig build test` runs 100 inputs for each property, `verify` 2,000, `verify -- --full` 5,000. The five slow ones get a fiftieth of that, but at least 100.
+- `zig build test` runs 100 inputs for each property, `verify` 2,000, `verify -- --full` 5,000. The six slow ones get a fiftieth of that, but at least 100.
 - Each property has at least one mutant in `tests/mutants.zon`, so that it is known to fail.
 - `tests/properties/harness.zig` turns a crash, an endless loop, a leak and a too large allocation into an ordinary failure, because the library cannot survive them.
 

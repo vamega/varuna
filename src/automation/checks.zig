@@ -112,7 +112,9 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
             .skipped => skipped += 1,
         }
         std.debug.print("  {s:<9} {s:<34} {d:>6.1} s  {s}\n", .{ statusName(outcome.status), check.name, outcome.seconds, log });
-        printReasons(log, outcome.status);
+        if (nestedKnownBugs(shell, log)) |counts| {
+            std.debug.print("            {s}\n", .{counts});
+        } else printReasons(log, outcome.status);
         if (outcome.missing) |program| std.debug.print("            needs {s}, which is not on PATH; use `nix develop .#performance-tools`\n", .{program});
     }
     std.debug.print("{s}: {d} passed, {d} failed, {d} with a known bug, {d} not run, in {d:.0} s\n", .{
@@ -182,7 +184,7 @@ fn runOne(shell: *Shell, check: Check, log_path: []const u8, timeout_seconds: u3
     return .{
         .seconds = seconds,
         .status = switch (term.exited) {
-            0 => if (hasLine(log_path, isKnownBug)) .known_bug else if (hasLine(log_path, isSkipped)) .skipped else .passed,
+            0 => if (hasLine(log_path, isKnownBug) or nestedKnownBugs(shell, log_path) != null) .known_bug else if (hasLine(log_path, isSkipped)) .skipped else .passed,
             // The exit codes of `timeout` for TERM and for KILL.
             124, 137 => .timed_out,
             else => .failed,
@@ -207,6 +209,18 @@ fn isSkipped(line: []const u8) bool {
 
 fn isKnownBug(line: []const u8) bool {
     return std.mem.startsWith(u8, line, known_bug_mark);
+}
+
+/// The last line of a check that ran checks itself, if some have a known bug.
+/// Only the last line counts: the unit tests of `run` print such lines too.
+fn nestedKnownBugs(shell: *Shell, path: []const u8) ?[]const u8 {
+    const text = fs.cwd().readFileAlloc(std.heap.page_allocator, path, 256 * 1024 * 1024) catch return null;
+    defer std.heap.page_allocator.free(text);
+    const end = std.mem.trimEnd(u8, text, "\n");
+    const line = end[if (std.mem.lastIndexOfScalar(u8, end, '\n')) |i| i + 1 else 0..];
+    if (!std.mem.startsWith(u8, line, "OK: ")) return null;
+    if (std.mem.find(u8, line, " with a known bug") == null or std.mem.find(u8, line, " 0 with a known bug") != null) return null;
+    return shell.fmt("{s}", .{line}) catch null;
 }
 
 /// Lines that say why a check failed, rather than what followed from it.
@@ -277,6 +291,25 @@ test "a failing check fails the run, a known bug does not" {
     brief.timeout_seconds = 1;
     const slow: Check = .{ .name = "slow", .argv = &.{ "/bin/sh", "-c", "while :; do :; done" } };
     try testing.expectError(error.ChecksFailed, run(&shell, "test", &.{slow}, brief));
+}
+
+test "the known bugs of a nested run count" {
+    var shell = try Shell.initForTest(testing.allocator, testing.io);
+    defer shell.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log = try shell.fmt(".zig-cache/tmp/{s}/log", .{tmp.sub_path});
+    const summary = "OK: 3 passed, 0 failed, 10 with a known bug, 0 not run, in 0 s";
+    for ([_]struct { []const u8, @FieldType(Outcome, "status") }{
+        .{ "echo '            KNOWN BUG: x'; echo '" ++ summary ++ "'", .known_bug },
+        .{ "echo 'OK: 3 passed, 0 failed, 0 with a known bug, 0 not run, in 0 s'", .passed },
+        // What the unit tests print, and then go on.
+        .{ "echo '" ++ summary ++ "'; echo more", .passed },
+    }) |case| {
+        const outcome = tryOne(&shell, .{ .name = "x", .argv = &.{ "/bin/sh", "-c", case[0] } }, log, 5);
+        try testing.expectEqual(case[1], outcome.status);
+        if (outcome.status == .known_bug) try testing.expectEqualStrings(summary, nestedKnownBugs(&shell, log).?);
+    }
 }
 
 test "a needed check that fails stops the others" {

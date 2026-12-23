@@ -22,6 +22,7 @@ const DaemonPorts = harness.DaemonPorts;
 const deleteAllTorrents = harness.deleteAllTorrents;
 const findExecutable = harness.findExecutable;
 const freeSnapshots = harness.freeSnapshots;
+const tiny_tracker = @import("tiny_tracker.zig");
 const opentrackerArgv = harness.opentrackerArgv;
 const parseInfoHash = harness.parseInfoHash;
 const parseQbtTemporaryPassword = harness.parseQbtTemporaryPassword;
@@ -112,8 +113,8 @@ const SwarmPortChoices = struct {
 };
 
 const SwarmConfig = struct {
-    backend: []const u8 = "io_uring",
-    runtime_backend: []const u8 = "io_uring",
+    backend: []const u8 = harness.default_backend,
+    runtime_backend: []const u8 = harness.default_backend,
     transport: []const u8 = "tcp_and_utp",
     payload_bytes: u64 = 0,
     piece_length: ?u64 = null,
@@ -141,8 +142,8 @@ const SwarmResult = struct {
 
 const RealConfig = struct {
     transport: []const u8 = "tcp_and_utp",
-    backend: []const u8 = "io_uring",
-    runtime_backend: []const u8 = "io_uring",
+    backend: []const u8 = harness.default_backend,
+    runtime_backend: []const u8 = harness.default_backend,
     duration_seconds: u64 = 600,
     out_dir: ?[]const u8 = null,
     data_dir: ?[]const u8 = null,
@@ -242,6 +243,7 @@ pub fn main(init: std.process.Init) !void {
 
     var shell = try Shell.init(allocator, init.minimal, init.io);
     defer shell.deinit();
+    errdefer shell.printKeptDirs();
 
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
@@ -262,20 +264,12 @@ pub fn main(init: std.process.Init) !void {
             \\transport_mode: {s}
             \\payload_bytes: {d}
             \\transfer_seconds: {d:.3}
-            \\work dir: {s}
-            \\tracker log: {s}
-            \\seed log: {s}
-            \\download log: {s}
             \\
         , .{
             config.runtime_backend,
             config.transport,
             result.payload_bytes,
             result.transfer_seconds,
-            result.work_dir,
-            result.tracker_log,
-            result.seed_log,
-            result.download_log,
         });
     } else if (std.mem.eql(u8, args[1], "verify")) {
         try verify.run(&shell, args[2..]);
@@ -295,6 +289,9 @@ pub fn main(init: std.process.Init) !void {
         try runRealTorrentParity(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "tracker")) {
         try runTrackerCommand(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "tiny-tracker")) {
+        if (args.len != 3) return error.InvalidArgument;
+        try tiny_tracker.run(allocator, try std.fmt.parseInt(u16, args[2], 10));
     } else if (std.mem.eql(u8, args[1], "setup-worktree")) {
         try runSetupWorktree(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "validate-strace")) {
@@ -328,7 +325,7 @@ pub fn main(init: std.process.Init) !void {
         printUsage();
         return error.InvalidArgument;
     }
-    try shell.checkFaults();
+    try shell.finish();
 }
 
 fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
@@ -382,8 +379,8 @@ fn printUsage() void {
 fn parseSwarmConfig(shell: *Shell, args: []const []const u8) !SwarmConfig {
     const base_ports = SwarmPortChoices.fromBase(try shell.envPort("PORT_BASE"));
     var config = SwarmConfig{
-        .backend = shell.envString("IO_BACKEND", "io_uring"),
-        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", "io_uring")),
+        .backend = shell.envString("IO_BACKEND", harness.default_backend),
+        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", harness.default_backend)),
         .transport = normalizeTransport(shell.envString("TRANSPORT_MODE", "tcp_and_utp")),
         .payload_bytes = try shell.envInt(u64, "PAYLOAD_BYTES", 0),
         .piece_length = if (shell.envOpt("PIECE_LENGTH")) |raw| try std.fmt.parseInt(u64, raw, 10) else null,
@@ -754,8 +751,8 @@ fn printReceived(shell: *Shell, port: u16, sid: []const u8, label: []const u8) !
 fn parseRealConfig(shell: *Shell, args: []const []const u8) !ParsedRealConfig {
     var config = RealConfig{
         .transport = shell.envString("TRANSPORT_MODE", "tcp_and_utp"),
-        .backend = shell.envString("IO_BACKEND", "io_uring"),
-        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", "io_uring")),
+        .backend = shell.envString("IO_BACKEND", harness.default_backend),
+        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", harness.default_backend)),
         .duration_seconds = try shell.envInt(u64, "DURATION", 600),
         .out_dir = shell.envOpt("OUT_DIR"),
         .data_dir = shell.envOpt("DATA_DIR"),
@@ -938,8 +935,8 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
 
 fn parseRealTorrentParityConfig(shell: *Shell, args: []const []const u8) !ParsedParityConfig {
     var base = RealConfig{
-        .backend = shell.envString("IO_BACKEND", "io_uring"),
-        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", "io_uring")),
+        .backend = shell.envString("IO_BACKEND", harness.default_backend),
+        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", harness.default_backend)),
         .duration_seconds = try shell.envInt(u64, "DURATION", 600),
         .out_dir = shell.envOpt("OUT_DIR"),
         .data_dir = shell.envOpt("DATA_DIR"),
@@ -1491,7 +1488,7 @@ fn runLargeTransfer(shell: *Shell, args: []const []const u8) !void {
         _ = try runSwarm(shell, config);
         pass += 1;
     }
-    std.debug.print("large-transfer passed: {d}/{d}; work dir: {s}\n", .{ pass, tests.len, work_dir });
+    std.debug.print("large-transfer passed: {d}/{d}\n", .{ pass, tests.len });
 }
 
 fn runDaemonSwarm(shell: *Shell, args: []const []const u8) !void {
@@ -1499,8 +1496,8 @@ fn runDaemonSwarm(shell: *Shell, args: []const []const u8) !void {
     defer shell.allocator.free(config.build_extra_args);
     config.payload_bytes = if (config.payload_bytes == 0) 100 * 1024 else config.payload_bytes;
     config.timeout_seconds = if (config.timeout_seconds == 60) 30 else config.timeout_seconds;
-    const result = try runSwarm(shell, config);
-    std.debug.print("daemon swarm demo succeeded\nwork dir: {s}\ntracker log: {s}\nseed log: {s}\ndownload log: {s}\n", .{ result.work_dir, result.tracker_log, result.seed_log, result.download_log });
+    _ = try runSwarm(shell, config);
+    std.debug.print("daemon swarm demo succeeded\n", .{});
 }
 
 fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
@@ -1580,7 +1577,7 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     try apiPostTorrent(shell, dl2_api_port, dl2_sid, torrent, try urlEncode(shell, dl2_root));
     try waitForFirstTorrentComplete(shell, dl2_api_port, dl2_sid, 30);
     try shell.exec(&.{ "cmp", payload, try shell.path(&.{ dl2_root, "payload.bin" }) }, .{});
-    std.debug.print("daemon seeding test PASSED\nwork dir: {s}\n", .{work_dir});
+    std.debug.print("daemon seeding test PASSED\n", .{});
 }
 
 /// Adds a magnet link to a client that knows nothing else, brings up a seeder
@@ -1821,7 +1818,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         tracker.stop();
         try deleteAllTorrents(shell, api_port, sid);
     }
-    std.debug.print("web seed scenarios PASSED\nwork dir: {s}\n", .{work_dir});
+    std.debug.print("web seed scenarios PASSED\n", .{});
 }
 
 /// Values with `&`, `+` and `%` must reach the daemon whole, and a refused
@@ -1876,7 +1873,7 @@ fn runCtl(shell: *Shell) !void {
         }
     }
     try ctlExpect(shell, work_dir, &.{ "shutdown", "--timeout", "0" }, "Shutdown initiated");
-    std.debug.print("varuna-ctl scenarios PASSED\nwork dir: {s}\n", .{work_dir});
+    std.debug.print("varuna-ctl scenarios PASSED\n", .{});
 }
 
 fn ctlExpect(shell: *Shell, config_dir: []const u8, args: []const []const u8, needle: []const u8) !void {
@@ -1954,7 +1951,7 @@ fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {
         try shell.path(&.{ download_root, torrent_name, "file_medium.bin" }),
         120,
     );
-    std.debug.print("selective file download test PASSED\nwork dir: {s}\n", .{work_dir});
+    std.debug.print("selective file download test PASSED\n", .{});
 }
 
 fn runE2eDownloads(shell: *Shell, args: []const []const u8) !void {
@@ -2279,6 +2276,7 @@ test {
     _ = harness;
     _ = swarm_scenarios;
     _ = @import("checks.zig");
+    _ = tiny_tracker;
     _ = @import("syscall_policy.zig");
     _ = @import("perf_history.zig");
     _ = @import("verify.zig");

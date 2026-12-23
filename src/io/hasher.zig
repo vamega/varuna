@@ -9,6 +9,7 @@ const Sha1 = crypto.Sha1;
 const Sha256 = crypto.Sha256;
 const HashType = @import("../storage/verify.zig").HashType;
 const Layout = @import("../torrent/layout.zig").Layout;
+const merkle = @import("../torrent/merkle.zig");
 
 const default_thread_count = 4;
 
@@ -57,6 +58,7 @@ pub const RealHasher = struct {
         piece_length: u32,
         expected_hash: [20]u8,
         expected_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
+        v2_leaf_count: u32 = 1,
         hash_type: HashType = .sha1,
         torrent_id: u32,
         is_recheck: bool = false,
@@ -185,6 +187,8 @@ pub const RealHasher = struct {
     pub const VerifyOptions = struct {
         hash_type: HashType = .sha1,
         expected_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
+        /// See `merkle.pieceHash`.
+        v2_leaf_count: u32 = 1,
         is_recheck: bool = false,
         /// See `EventLoop.slot_generations`.
         slot_generation: u16 = 0,
@@ -220,6 +224,7 @@ pub const RealHasher = struct {
             .piece_length = @intCast(piece_buf.len),
             .expected_hash = expected_hash,
             .expected_hash_v2 = opts.expected_hash_v2,
+            .v2_leaf_count = opts.v2_leaf_count,
             .hash_type = opts.hash_type,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
@@ -265,8 +270,7 @@ pub const RealHasher = struct {
     fn computeOutcome(job: Job) VerifyOutcome {
         return switch (job.hash_type) {
             .sha256 => blk: {
-                var actual_v2: [32]u8 = undefined;
-                Sha256.hash(job.piece_buf[0..job.piece_length], &actual_v2, .{});
+                const actual_v2 = merkle.pieceHash(job.piece_buf[0..job.piece_length], job.v2_leaf_count);
                 break :blk .{
                     .valid = std.mem.eql(u8, actual_v2[0..], job.expected_hash_v2[0..]),
                     .actual_hash_v2 = actual_v2,
@@ -465,6 +469,7 @@ pub const RealHasher = struct {
                 success = false;
                 break;
             };
+            const leaf_count = job.layout.v2LeafCount(global_piece) catch unreachable; // it has a size
 
             const buf = self.allocator.alloc(u8, piece_size) catch {
                 success = false;
@@ -509,7 +514,7 @@ pub const RealHasher = struct {
                 break;
             }
 
-            Sha256.hash(buf, &hashes[i], .{});
+            hashes[i] = merkle.pieceHash(buf, leaf_count);
         }
 
         if (!success) {
@@ -707,6 +712,7 @@ pub const SimHasher = struct {
             .piece_length = @intCast(piece_buf.len),
             .expected_hash = expected_hash,
             .expected_hash_v2 = opts.expected_hash_v2,
+            .v2_leaf_count = opts.v2_leaf_count,
             .hash_type = opts.hash_type,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
@@ -774,6 +780,7 @@ pub const SimHasher = struct {
                 success = false;
                 break;
             };
+            const leaf_count = job.layout.v2LeafCount(global_piece) catch unreachable; // it has a size
 
             const buf = self.allocator.alloc(u8, piece_size) catch {
                 success = false;
@@ -826,7 +833,7 @@ pub const SimHasher = struct {
                 break;
             }
 
-            Sha256.hash(buf, &hashes[i], .{});
+            hashes[i] = merkle.pieceHash(buf, leaf_count);
         }
 
         if (!success) {
@@ -946,6 +953,21 @@ pub const Hasher = union(enum) {
     pub const Job = RealHasher.Job;
     pub const MerkleJob = RealHasher.MerkleJob;
     pub const VerifyOptions = RealHasher.VerifyOptions;
+
+    /// Checks a piece on the thread of the caller.
+    pub fn isValid(piece: []u8, expected_hash: [20]u8, options: VerifyOptions) bool {
+        return RealHasher.computeOutcome(.{
+            .slot = 0,
+            .piece_index = 0,
+            .piece_buf = piece,
+            .piece_length = @intCast(piece.len),
+            .expected_hash = expected_hash,
+            .expected_hash_v2 = options.expected_hash_v2,
+            .v2_leaf_count = options.v2_leaf_count,
+            .hash_type = options.hash_type,
+            .torrent_id = 0,
+        }).valid;
+    }
 
     // ── Lifecycle ──────────────────────────────────────────
 

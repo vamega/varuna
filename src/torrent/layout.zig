@@ -1,5 +1,6 @@
 const std = @import("std");
 const metainfo = @import("metainfo.zig");
+const merkle = @import("merkle.zig");
 
 const fs = @import("fs_compat");
 pub const Layout = struct {
@@ -109,6 +110,28 @@ pub const Layout = struct {
         const hashes = self.piece_hashes orelse return error.PiecesNotLoaded;
         const start = @as(usize, piece_index) * 20;
         return hashes[start .. start + 20];
+    }
+
+    /// How many leaves are under the v2 hash of this piece.
+    pub fn v2LeafCount(self: Layout, piece_index: u32) !u32 {
+        return merkle.leavesPerPiece(self.piece_length, self.files[try self.v2FileOf(piece_index)].length);
+    }
+
+    /// The v2 hash that this piece must have. Null if the torrent has only the
+    /// root of a file with several pieces.
+    pub fn v2PieceHash(self: Layout, piece_index: u32) !?[32]u8 {
+        const index = try self.v2FileOf(piece_index);
+        const v2_file = (self.v2_files orelse return error.InvalidPieceIndex)[index];
+        if (v2_file.length <= self.piece_length) return v2_file.pieces_root;
+        const layer = v2_file.piece_layer orelse return null;
+        return layer[piece_index - self.files[index].first_piece];
+    }
+
+    fn v2FileOf(self: Layout, piece_index: u32) !usize {
+        for (self.files, 0..) |file, i| {
+            if (file.length > 0 and piece_index >= file.first_piece and piece_index < file.end_piece_exclusive) return i;
+        }
+        return error.InvalidPieceIndex;
     }
 
     pub fn pieceSpanCount(self: Layout, piece_index: u32) !usize {

@@ -10,6 +10,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const fs = @import("fs_compat");
 const sync = @import("sync_compat");
+const thread = @import("thread_compat");
 const store_mod = @import("../storage/torrent_store.zig");
 const TorrentStore = store_mod.TorrentStore;
 const InfoHash = store_mod.InfoHash;
@@ -70,7 +71,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
         /// The files that `options.deletions` names, by full path, and whether a
         /// torrent has them too.
         doomed: std.StringHashMapUnmanaged(bool) = .empty,
-        thread: std.Thread,
+        thread: thread.Worker,
 
         mutex: sync.Mutex = .{},
         changed: sync.Condition = .{},
@@ -103,7 +104,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             errdefer self.ready.deinit(allocator);
             self.store = try TorrentStore.open(options.db_path);
             errdefer self.store.close();
-            self.thread = try std.Thread.spawn(.{}, work, .{self});
+            self.thread = try thread.spawnWorker(work, self);
             return self;
         }
 
@@ -277,10 +278,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
         }
 
         fn isEmpty(path: []const u8) !bool {
-            var dir = try fs.cwd().openDir(path, .{ .iterate = true });
-            defer dir.close();
-            var entries = dir.iterate();
-            return try entries.next() == null;
+            return fs.cwd().isEmptyDir(path);
         }
 
         fn restore(self: *Self, info_hash: InfoHash) !Restored {

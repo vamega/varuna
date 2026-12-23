@@ -24,6 +24,8 @@ env: std.process.Environ.Map,
 ports: PortAllocator,
 /// Faults found when stopping processes spawned with `must_stop_cleanly`.
 faults: usize = 0,
+/// What `createTempDir` made. `finish` removes them.
+temp_dirs: std.ArrayList([]const u8) = .empty,
 
 pub const RunResult = struct {
     stdout: []u8,
@@ -123,6 +125,7 @@ pub fn removeTree(_: *Shell, path_name: []const u8) void {
     fs.cwd().deleteTree(path_name) catch {};
 }
 
+/// The directory goes when the command passes, see `finish`.
 pub fn createTempDir(self: *Shell, prefix: []const u8) ![]const u8 {
     while (true) {
         const path_name = try self.fmt("/tmp/{s}-{x}", .{ prefix, randomInt(self.io) });
@@ -131,6 +134,7 @@ pub fn createTempDir(self: *Shell, prefix: []const u8) ![]const u8 {
             error.PathAlreadyExists => continue,
             else => return err,
         };
+        try self.temp_dirs.append(self.arena.allocator(), path_name);
         return path_name;
     }
 }
@@ -198,6 +202,22 @@ pub fn checkFaults(self: *const Shell) !void {
     if (self.faults == 0) return;
     std.debug.print("{d} fault(s) in the processes of this run, see FAULT above\n", .{self.faults});
     return error.ProcessFault;
+}
+
+/// Ends a command that passed: checks for faults and removes its temporary
+/// directories. After a failure they stay, for a closer look.
+pub fn finish(self: *Shell) !void {
+    try self.checkFaults();
+    for (self.temp_dirs.items) |dir| self.removeTree(dir);
+    self.temp_dirs.clearRetainingCapacity();
+}
+
+/// Tells which temporary directories are still there.
+pub fn printKeptDirs(self: *const Shell) void {
+    for (self.temp_dirs.items) |dir| {
+        fs.cwd().access(dir, .{}) catch continue;
+        std.debug.print("kept: {s}\n", .{dir});
+    }
 }
 
 pub fn spawnLogged(self: *Shell, argv: []const []const u8, options: SpawnOptions) !ManagedProcess {
@@ -568,6 +588,20 @@ test "createTempDir never returns a directory twice" {
     const second = try shell.createTempDir("varuna-test");
     defer shell.removeTree(second);
     try testing.expect(!std.mem.eql(u8, first, second));
+}
+
+test "a run that passes leaves no directory, one with a fault does" {
+    var shell = try testShell();
+    defer shell.deinit();
+    const dir = try shell.createTempDir("varuna-test");
+    defer shell.removeTree(dir);
+    try shell.writeFile(try shell.path(&.{ dir, "log" }), "text");
+    shell.faults = 1;
+    try testing.expectError(error.ProcessFault, shell.finish());
+    try fs.cwd().access(dir, .{});
+    shell.faults = 0;
+    try shell.finish();
+    try testing.expectError(error.FileNotFound, fs.cwd().access(dir, .{}));
 }
 
 /// Runs a shell script as a process that must stop cleanly, and counts faults.

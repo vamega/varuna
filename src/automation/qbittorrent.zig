@@ -25,15 +25,6 @@ const Cell = struct {
     known_bug: ?checks.KnownBug = null,
 };
 
-const two_hashes: checks.KnownBug = .{
-    .err = error.Stalled,
-    .reason = "varuna puts both info hashes of a torrent in one announce, which the tracker refuses (buildUrl in src/tracker/announce.zig)",
-};
-const utp_close: checks.KnownBug = .{
-    .err = error.Stalled,
-    .reason = "varuna never tells a uTP peer that it closes: cleanupPeer drops the RESET packet (src/io/event_loop.zig)",
-};
-
 const cells = [_]Cell{
     // Every combination of direction, encryption and transport.
     .{ .name = "leech-tcp-encrypted", .varuna = .leeches },
@@ -42,20 +33,20 @@ const cells = [_]Cell{
     .{ .name = "leech-utp-plain", .varuna = .leeches, .transport = .utp, .encryption = .off },
     .{ .name = "seed-tcp-encrypted", .varuna = .seeds },
     .{ .name = "seed-tcp-plain", .varuna = .seeds, .encryption = .off },
-    .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp, .known_bug = .{ .err = error.Stalled, .reason = "varuna cannot do this: its uTP side does not answer an encrypted handshake" } },
+    .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp },
     .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
     // The other properties one at a time, in both directions.
-    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = two_hashes },
-    .{ .name = "leech-v2", .varuna = .leeches, .version = .v2, .known_bug = two_hashes },
-    .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "varuna asks for metadata with a plaintext handshake, even with encryption forced, and a peer that needs encryption refuses it (src/io/metadata_handler.zig)" } },
+    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = .{ .err = error.CommandFailed, .reason = "varuna writes the padding files of a torrent (BEP 47) into its folder" } },
+    .{ .name = "leech-v2", .varuna = .leeches, .version = .v2 },
+    .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
     .{ .name = "leech-restart", .varuna = .leeches, .restart = true },
-    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
-    .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid, .known_bug = two_hashes },
-    .{ .name = "seed-v2", .varuna = .seeds, .version = .v2, .known_bug = .{ .err = error.Timeout, .reason = "a recheck of a pure v2 torrent never ends" } },
+    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off },
+    .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid },
+    .{ .name = "seed-v2", .varuna = .seeds, .version = .v2 },
     .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
     .{ .name = "seed-restart", .varuna = .seeds, .restart = true },
-    .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
+    .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off },
 };
 
 /// A transfer without a problem takes about 4 s at qBittorrent's speed limit. The
@@ -170,9 +161,8 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             // libtorrent refuses a new connection from an address and port that it
             // still has one with (`peer_list::update_peer_port`). It reads at its
             // speed limit, so it sees the end of the old one late. varuna would
-            // connect again only after 30 s. A uTP connection does not end until
-            // the bug `utp_close` is fixed.
-            if (cell.transport == .tcp) try qbt.waitUntilAlone();
+            // connect again only after 30 s.
+            try qbt.waitUntilAlone();
             try node.startAgain();
             if (cell.varuna == .seeds) try node.waitForProgress(1, 30);
             restarted = true;
