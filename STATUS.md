@@ -12,6 +12,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - Tracker scrape (HTTP + UDP): seeders/leechers/snatches queried every 30 minutes.
 - Private tracker support: private flag parsing and enforcement (BEP 27). Per-session key, numwant, compact=1. PEX disabled for private torrents.
 - Crafted metainfo cannot crash the daemon through deep nesting, a string length past the end of the address space, or file lengths whose sum does not fit in 63 bits. See `progress-reports/2026-12-23-crafted-torrents.md`.
+- A multipart field without data no longer crashes the API. Anyone who could reach the port could do this without a log-in. See the same report.
 - IPv6 peer support (BEP 7): compact peers6, IPv6-aware connect.
 - BEP 10 Extension Protocol: handshake negotiation, extension message dispatch, advertises ut_metadata and ut_pex (ut_pex omitted for private torrents). Extension handshake includes metadata_size (BEP 9).
 - BEP 11 Peer Exchange (PEX): parse incoming ut_pex messages (added/dropped IPv4/IPv6 peers with flags), build and send outbound PEX messages every ~60s with delta encoding, enqueue PEX-discovered peers through the in-memory peer candidate list, private torrent enforcement (PEX completely disabled).

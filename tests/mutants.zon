@@ -405,4 +405,10 @@
         .old = ".dict => |d| d,\n                else => return error.UnexpectedBencodeType,\n            };\n\n            return",
         .new = ".dict => |d| d,\n                else => unreachable,\n            };\n\n            return",
     },
+    .{
+        .name = "multipart-empty-part-crashes",
+        .file = "src/rpc/multipart.zig",
+        .old = "if (data_end >= data_start + 2 and",
+        .new = "if (data_end >= 2 and",
+    },
 }

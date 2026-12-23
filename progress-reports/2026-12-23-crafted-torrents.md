@@ -20,6 +20,16 @@ Who can reach them:
   attacker is whoever made the link, because the metadata must match its hash.
 - A DHT packet: no. KRPC has its own parser.
 
+## A crash without a log-in
+
+A multipart field whose headers are followed at once by the boundary, or by the end
+of the body, made the parser compute an end before the start
+(`src/rpc/multipart.zig`). `Params.parse` runs before the log-in check in
+`src/rpc/handlers.zig`, so one request of about 60 bytes to any path stopped a real
+Debug and ReleaseSafe daemon without a cookie. The truncation test for this parser
+was there for just this kind of bug, but cut its input in half and never reached
+the body. Repairing the test found the bug.
+
 ## KRPC
 
 The parser ignores data after a message, as libtorrent does
