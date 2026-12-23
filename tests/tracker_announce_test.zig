@@ -191,6 +191,7 @@ test "the trackers hear of a completion that comes while another announce is in 
         defer {
             session.cancelTrackerRequests();
             session.tracker_requests.deinit(allocator);
+            session.memberships.deinit(allocator);
             session.effective_trackers.deinit(allocator);
             torrent.loaded.deinit(allocator);
         }
