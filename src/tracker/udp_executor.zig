@@ -871,6 +871,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                     continue;
                 }
 
+                // Nothing has been sent before the socket is connected.
+                if (slot.socket_in_flight or slot.connect_in_flight) continue;
+
                 // Check retransmission timeout
                 const timeout_secs: i64 = @intCast(udp.retransmitTimeout(slot.attempt));
                 if (now - slot.last_send_time >= timeout_secs) {
