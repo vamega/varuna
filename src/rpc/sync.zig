@@ -274,6 +274,8 @@ const FreeSpace = struct {
     /// The directory may not exist yet, so its nearest existing parent counts.
     fn query(path: []const u8) ?u64 {
         if (builtin.os.tag != .linux or @sizeOf(usize) != 8) return null;
+        // The simulator must not see the disk of the machine it runs on.
+        if (comptime @import("posix_compat").sim != null) return null;
         // struct statfs of the 64-bit kernel ABI.
         const Statfs = extern struct {
             type: isize,
