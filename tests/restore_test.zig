@@ -693,6 +693,27 @@ test "a removed torrent leaves nothing behind for when it is added again" {
     try testing.expectEqualStrings("", stats.category);
 }
 
+test "a torrent added again at another path has only the pieces that are there" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "known");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "first", .{});
+    try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addTorrent(content.metainfo, world.path("second"), .{}));
+    try daemon.sm.removeTorrentEx(&content.hex, false);
+    try daemon.settle();
+
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("second"), .{});
+    try daemon.settle();
+    try testing.expectEqual(0, (try daemon.sm.getStats(&content.hex)).pieces_have);
+    try daemon.sm.removeTorrentEx(&content.hex, false);
+    try daemon.settle();
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("first"), .{});
+    try daemon.settle();
+    try testing.expectEqual(piece_count, (try daemon.sm.getStats(&content.hex)).pieces_have);
+}
+
 test "a torrent added again after an upgrade keeps finished pieces only where files are" {
     var world = try World.init();
     defer world.deinit();
