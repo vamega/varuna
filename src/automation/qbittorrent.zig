@@ -33,10 +33,6 @@ const utp_close: checks.KnownBug = .{
     .err = error.Stalled,
     .reason = "varuna never tells a uTP peer that it closes: cleanupPeer drops the RESET packet (src/io/event_loop.zig)",
 };
-const lost_pieces: checks.KnownBug = .{
-    .err = error.WrongByteCount,
-    .reason = "a clean stop does not sync or record the pieces of the last 30 s, so varuna downloads them again (src/main.zig, persistNewCompletions)",
-};
 
 const cells = [_]Cell{
     // Every combination of direction, encryption and transport.
@@ -53,7 +49,7 @@ const cells = [_]Cell{
     .{ .name = "leech-v2", .varuna = .leeches, .version = .v2, .known_bug = two_hashes },
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "varuna asks for metadata with a plaintext handshake, even with encryption forced, and a peer that needs encryption refuses it (src/io/metadata_handler.zig)" } },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
-    .{ .name = "leech-restart", .varuna = .leeches, .restart = true, .known_bug = lost_pieces },
+    .{ .name = "leech-restart", .varuna = .leeches, .restart = true },
     .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
     .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid, .known_bug = two_hashes },
     .{ .name = "seed-v2", .varuna = .seeds, .version = .v2, .known_bug = .{ .err = error.Timeout, .reason = "a recheck of a pure v2 torrent never ends" } },
@@ -171,8 +167,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         if (cell.restart and !restarted and progress > 0.3) {
             std.debug.print("restarting varuna with the leecher at {d:.2}\n", .{progress});
             node.stop();
-            try node.start();
-            try node.add(fixture);
+            try node.startAgain();
             if (cell.varuna == .seeds) try node.waitForProgress(1, 30);
             restarted = true;
             last_change = Shell.nowSeconds();

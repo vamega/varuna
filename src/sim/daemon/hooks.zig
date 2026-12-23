@@ -34,6 +34,37 @@ pub const Hooks = struct {
         return World.world.task.?.host.disk.?.makePath(path);
     }
 
+    fn disk() *Disk {
+        return World.world.task.?.host.disk.?;
+    }
+
+    pub fn deleteFile(path: []const u8) !void {
+        return disk().deleteFile(path);
+    }
+
+    pub fn access(path: []const u8) !void {
+        _ = try disk().stat(path);
+    }
+
+    pub fn statFile(path: []const u8) !std.Io.Dir.Stat {
+        return disk().stat(path);
+    }
+
+    pub fn isEmptyDir(path: []const u8) !bool {
+        return disk().isEmptyDir(path);
+    }
+
+    pub fn waitForSignal(condition: anytype, mutex: anytype, timeout_ns: ?u64) bool {
+        const w = World.world;
+        mutex.unlock();
+        defer mutex.lock();
+        return w.waitForSignal(@intFromPtr(condition), if (timeout_ns) |ns| w.now +| ns else std.math.maxInt(u64));
+    }
+
+    pub fn signal(condition: anytype, max: usize) void {
+        World.world.signal(@intFromPtr(condition), max);
+    }
+
     /// Not that of the machine: a seed has to give the same run everywhere.
     pub fn freeSpace() u64 {
         return 1 << 40;

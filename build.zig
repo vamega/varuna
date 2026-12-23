@@ -1194,6 +1194,23 @@ pub fn build(b: *std.Build) void {
     );
     test_sim_resume_backend_step.dependOn(&run_sim_resume_backend_tests.step);
 
+    // ── Torrent store: torrents that survive a restart ────
+    const test_torrent_store_step = b.step(
+        "test-torrent-store",
+        "Test that torrents survive a restart, with a crash at every database write",
+    );
+    for ([_][]const u8{ "tests/torrent_store_test.zig", "tests/torrent_store_crash_test.zig", "tests/restore_test.zig" }) |path| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &varuna_import,
+            }),
+        });
+        test_torrent_store_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
     // ── API endpoint tests ─────────────────────────────────
     const api_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1489,7 +1506,7 @@ pub fn build(b: *std.Build) void {
         // Short seeds in which every kind of event happens (`--pick` names them),
         // each run twice: the same seed must give the same run.
         const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
-        sim_short_cmd.addArgs(&.{ "--seeds", "101,335,37,191,279,378,257,323", "--jobs", "4", "--twice", "--require" });
+        sim_short_cmd.addArgs(&.{ "--seeds", "93,156,174,175,204,305,542", "--jobs", "4", "--twice", "--require" });
         b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
         test_step.dependOn(&sim_short_cmd.step);
 
@@ -1640,6 +1657,12 @@ pub fn build(b: *std.Build) void {
     ctl_e2e_cmd.addArg("ctl");
     ctl_e2e_cmd.step.dependOn(b.getInstallStep());
     ctl_e2e_step.dependOn(&ctl_e2e_cmd.step);
+
+    const restart_e2e_step = b.step("test-restart-e2e", "Stop and kill real daemons, and check that their torrents come back");
+    const restart_e2e_cmd = b.addRunArtifact(automation_exe);
+    restart_e2e_cmd.addArg("restart");
+    restart_e2e_cmd.step.dependOn(b.getInstallStep());
+    restart_e2e_step.dependOn(&restart_e2e_cmd.step);
 
     const selective_download_step = b.step("test-selective-download", "Run selective file priority integration scenario");
     const selective_download_cmd = b.addRunArtifact(automation_exe);

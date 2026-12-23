@@ -121,8 +121,11 @@ pub const MoveJob = struct {
 
     const EventStage = enum {
         idle,
+        find_at_src,
+        find_at_dst,
         mkdir_next,
         rename_file,
+        stat_missing_file,
         stat_src_file,
         open_copy_session,
         open_src,
@@ -160,11 +163,18 @@ pub const MoveJob = struct {
     pub const File = struct {
         relative_path: []const u8,
         length: u64,
+        /// Nothing moves if this file is neither at the old place nor at the
+        /// new one: one of the disks is probably missing, and the directory
+        /// where it belongs would get the files.
+        needed: bool = false,
     };
 
     const OwnedFile = struct {
         relative_path: []u8,
         length: u64,
+        needed: bool = false,
+        /// The file is neither at the old place nor at the new one.
+        missing: bool = false,
     };
 
     const DirMetadataEntry = struct {
@@ -284,6 +294,7 @@ pub const MoveJob = struct {
             owned_files[index] = .{
                 .relative_path = try allocator.dupe(u8, file.relative_path),
                 .length = file.length,
+                .needed = file.needed,
             };
             initialized = index + 1;
         }
@@ -330,7 +341,7 @@ pub const MoveJob = struct {
         self.completion_ctx = completion_ctx;
         self.completion_cb = completion_cb;
         self.runner = .event_loop;
-        self.event_stage = .mkdir_next;
+        self.event_stage = .find_at_src;
         self.total_files.store(@intCast(self.files.len), .release);
         self.dir_metadata = dir_metadata;
         var total_bytes: u64 = 0;
@@ -359,6 +370,7 @@ pub const MoveJob = struct {
         }
         if (self.progress().state != .running or self.io_pending) return;
 
+        if (self.event_stage == .find_at_src) try self.findNextNeededFile();
         if (self.event_stage == .mkdir_next and self.src_path_z == null) {
             try self.prepareCurrentEventLoopFile();
         }
@@ -367,9 +379,12 @@ pub const MoveJob = struct {
 
         switch (self.event_stage) {
             .idle => {},
+            .find_at_src => try self.submitStatFile(io, self.src_path_z.?),
+            .find_at_dst => try self.submitStatFile(io, self.dst_path_z.?),
             .mkdir_next => try self.submitMkdir(io),
             .rename_file => try self.submitRename(io),
-            .stat_src_file => try self.submitStatSourceFile(io),
+            .stat_missing_file => try self.submitStatFile(io, self.dst_path_z.?),
+            .stat_src_file => try self.submitStatFile(io, self.src_path_z.?),
             .open_copy_session => try self.submitOpenCopySession(io),
             .open_src => try self.submitOpenSource(io),
             .open_dst => try self.submitOpenDestination(io),
@@ -393,6 +408,23 @@ pub const MoveJob = struct {
             .finish_file => try self.finishCurrentEventLoopFile(),
             .done => self.completeEventLoop(.succeeded),
         }
+    }
+
+    /// Before anything moves. Stays in this stage until every needed file was
+    /// found, and then starts with the first file.
+    fn findNextNeededFile(self: *MoveJob) !void {
+        self.freeEventLoopFileState();
+        while (self.current_file_index < self.files.len and !self.files[self.current_file_index].needed) self.current_file_index += 1;
+        if (self.current_file_index == self.files.len) {
+            self.current_file_index = 0;
+            self.event_stage = .mkdir_next;
+            for (self.files) |file| if (file.missing) return error.FilesMissing;
+            return;
+        }
+        if (self.cancel_requested.load(.acquire)) return self.completeEventLoop(.canceled);
+        const relative_path = self.files[self.current_file_index].relative_path;
+        self.src_path_z = try joinPathZ(self.allocator, self.src_root, relative_path);
+        self.dst_path_z = try joinPathZ(self.allocator, self.dst_root, relative_path);
     }
 
     fn prepareCurrentEventLoopFile(self: *MoveJob) !void {
@@ -451,6 +483,23 @@ pub const MoveJob = struct {
 
     fn handleEventLoopResult(self: *MoveJob, result: ifc.Result) !void {
         switch (self.event_stage) {
+            .find_at_src, .find_at_dst => {
+                const at_src = self.event_stage == .find_at_src;
+                self.event_stage = .find_at_src;
+                switch (result) {
+                    .statx => |r| r catch |err| switch (err) {
+                        error.FileNotFound => if (at_src) {
+                            self.event_stage = .find_at_dst;
+                            return;
+                        } else {
+                            self.files[self.current_file_index].missing = true;
+                        },
+                        else => return err,
+                    },
+                    else => return error.UnexpectedMoveJobCompletion,
+                }
+                self.current_file_index += 1;
+            },
             .mkdir_next => {
                 switch (result) {
                     .mkdirat => |r| r catch |err| switch (err) {
@@ -472,9 +521,10 @@ pub const MoveJob = struct {
                             return;
                         },
                         // A torrent that never started has no files, and a
-                        // skipped file may be missing. The rest still move.
+                        // skipped file may be missing. The rest still move. An
+                        // earlier job may also have moved it already.
                         error.FileNotFound => {
-                            self.event_stage = .finish_file;
+                            self.event_stage = .stat_missing_file;
                             return;
                         },
                         else => return err,
@@ -486,6 +536,16 @@ pub const MoveJob = struct {
                 self.used_rename.store(true, .release);
                 self.pending_dir_sync = .dst_parent;
                 self.event_stage = .open_fsync_dir;
+            },
+            .stat_missing_file => {
+                switch (result) {
+                    .statx => |r| r catch |err| switch (err) {
+                        error.FileNotFound => self.files[self.current_file_index].missing = true,
+                        else => return err,
+                    },
+                    else => return error.UnexpectedMoveJobCompletion,
+                }
+                self.event_stage = .finish_file;
             },
             .stat_src_file => {
                 switch (result) {
@@ -769,11 +829,11 @@ pub const MoveJob = struct {
         };
     }
 
-    fn submitStatSourceFile(self: *MoveJob, io: anytype) !void {
+    fn submitStatFile(self: *MoveJob, io: anytype, path: [:0]const u8) !void {
         self.io_pending = true;
         io.statx(.{
             .dir_fd = at_fdcwd,
-            .path = self.src_path_z.?,
+            .path = path,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
             .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true },
             .buf = &self.src_file_stat,

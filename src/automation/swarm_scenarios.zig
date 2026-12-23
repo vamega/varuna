@@ -45,7 +45,6 @@ const scenarios = [_]Scenario{
     .{
         .name = "torrent-list",
         .run = runTorrentList,
-        .known_bug = .{ .err = error.UnexpectedTorrentCount, .reason = "a restarted daemon has no torrents: the resume database does not store them" },
     },
     .{
         .name = "limits",
@@ -150,9 +149,7 @@ fn runChurn(shell: *Shell, dir: []const u8) !void {
     if (before > 0.95) return error.TooLateToDisturb;
     seeders[1].crash();
     leechers[0].stop();
-    try leechers[0].start();
-    // It has forgotten the torrent (scenario torrent-list), but not its pieces.
-    try leechers[0].add(fixture);
+    try leechers[0].startAgain();
     // The seeder stands still, so this is what the leecher kept. It may have
     // lost pieces that were not on disk yet.
     try leechers[0].waitForProgress(before * 0.9, 20);
@@ -309,7 +306,7 @@ fn runTorrentList(shell: *Shell, dir: []const u8) !void {
     try node.start();
     try node.addAndCheck(fixture, 1);
     node.stop();
-    try node.start();
+    try node.startAgain();
     try node.waitForProgress(1, 20);
 }
 

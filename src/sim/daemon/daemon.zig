@@ -152,7 +152,8 @@ pub const Daemon = struct {
         p.sessions.default_save_path = save_root;
         p.sessions.min_announce_interval = 10;
         p.sessions.queue_manager.config = .{ .enabled = self.settings.queueing, .max_active_downloads = 2, .max_active_uploads = 2 };
-        p.sessions.loadCategoriesAndTags();
+        try p.sessions.loadCategoriesAndTags();
+        try p.sessions.restoreTorrents();
 
         p.handler = .{
             .session_manager = &p.sessions,

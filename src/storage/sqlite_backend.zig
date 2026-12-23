@@ -15,6 +15,7 @@
 const std = @import("std");
 const sqlite = @import("sqlite3.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
+const schema = @import("schema.zig");
 const state_db = @import("state_db.zig");
 
 pub const SqliteBackend = struct {
@@ -41,264 +42,7 @@ pub const SqliteBackend = struct {
     load_stats_stmt: *sqlite.Stmt,
 
     pub fn open(path: [*:0]const u8) !SqliteBackend {
-        var db: ?*sqlite.Db = null;
-        const flags = sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE | sqlite.SQLITE_OPEN_FULLMUTEX;
-
-        if (sqlite.sqlite3_open_v2(path, &db, flags, null) != sqlite.SQLITE_OK) {
-            if (db) |d| _ = sqlite.sqlite3_close(d);
-            return error.SqliteOpenFailed;
-        }
-        const d = db.?;
-
-        // Enable WAL mode for better concurrent read/write performance
-        if (sqlite.sqlite3_exec(d, "PRAGMA journal_mode=wal", null, null, null) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqlitePragmaFailed;
-        }
-
-        // Create schema
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS pieces (" ++
-                "info_hash BLOB NOT NULL, " ++
-                "piece_index INTEGER NOT NULL, " ++
-                "completed_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), " ++
-                "PRIMARY KEY (info_hash, piece_index)" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create transfer_stats table for lifetime byte counters
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS transfer_stats (" ++
-                "info_hash BLOB NOT NULL PRIMARY KEY, " ++
-                "total_uploaded INTEGER NOT NULL DEFAULT 0, " ++
-                "total_downloaded INTEGER NOT NULL DEFAULT 0, " ++
-                "total_wasted INTEGER NOT NULL DEFAULT 0" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        if (sqlite.sqlite3_exec(
-            d,
-            "ALTER TABLE transfer_stats ADD COLUMN total_wasted INTEGER NOT NULL DEFAULT 0",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            const errmsg = std.mem.span(sqlite.sqlite3_errmsg(d));
-            if (std.mem.indexOf(u8, errmsg, "duplicate column name") == null) {
-                _ = sqlite.sqlite3_close(d);
-                return error.SqliteSchemaFailed;
-            }
-        }
-
-        // Create categories table
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS categories (" ++
-                "name TEXT PRIMARY KEY, " ++
-                "save_path TEXT NOT NULL DEFAULT ''" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create torrent_categories table
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS torrent_categories (" ++
-                "info_hash BLOB NOT NULL, " ++
-                "category TEXT NOT NULL, " ++
-                "PRIMARY KEY (info_hash)" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create torrent_tags table
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS torrent_tags (" ++
-                "info_hash BLOB NOT NULL, " ++
-                "tag TEXT NOT NULL, " ++
-                "PRIMARY KEY (info_hash, tag)" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create rate_limits table for per-torrent speed limits
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS rate_limits (" ++
-                "info_hash BLOB NOT NULL PRIMARY KEY, " ++
-                "dl_limit INTEGER NOT NULL DEFAULT 0, " ++
-                "ul_limit INTEGER NOT NULL DEFAULT 0" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create global_tags table (all known tags, independent of torrents)
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS global_tags (" ++
-                "name TEXT PRIMARY KEY" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // BEP 52: v2 info-hash mapping table. For hybrid torrents, maps the v1
-        // info-hash (used as primary key elsewhere) to the full 32-byte v2 SHA-256 hash.
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS info_hash_v2 (" ++
-                "info_hash BLOB NOT NULL PRIMARY KEY, " ++
-                "info_hash_v2 BLOB NOT NULL" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create tracker_overrides table for user-modified tracker URLs
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS tracker_overrides (" ++
-                "info_hash BLOB NOT NULL, " ++
-                "url TEXT NOT NULL, " ++
-                "tier INTEGER NOT NULL DEFAULT 0, " ++
-                "action TEXT NOT NULL DEFAULT 'add', " ++
-                "orig_url TEXT, " ++
-                "PRIMARY KEY (info_hash, url)" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create banned_ips table for individual IP bans
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS banned_ips (" ++
-                "address TEXT NOT NULL PRIMARY KEY, " ++
-                "source INTEGER NOT NULL DEFAULT 0, " ++
-                "reason TEXT, " ++
-                "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create banned_ranges table for CIDR range bans
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS banned_ranges (" ++
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, " ++
-                "start_addr TEXT NOT NULL, " ++
-                "end_addr TEXT NOT NULL, " ++
-                "source INTEGER NOT NULL DEFAULT 0, " ++
-                "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create share_limits table for per-torrent ratio and seeding time limits
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS share_limits (" ++
-                "info_hash BLOB NOT NULL PRIMARY KEY, " ++
-                "ratio_limit REAL NOT NULL DEFAULT -2.0, " ++
-                "seeding_time_limit INTEGER NOT NULL DEFAULT -2, " ++
-                "completion_on INTEGER NOT NULL DEFAULT 0" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create ipfilter_config table (singleton)
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS ipfilter_config (" ++
-                "id INTEGER PRIMARY KEY CHECK (id = 1), " ++
-                "path TEXT, " ++
-                "enabled INTEGER NOT NULL DEFAULT 0, " ++
-                "rule_count INTEGER NOT NULL DEFAULT 0" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
-
-        // Create queue_positions table for torrent queue ordering
-        if (sqlite.sqlite3_exec(
-            d,
-            "CREATE TABLE IF NOT EXISTS queue_positions (" ++
-                "info_hash_hex TEXT NOT NULL PRIMARY KEY, " ++
-                "position INTEGER NOT NULL" ++
-                ")",
-            null,
-            null,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqliteSchemaFailed;
-        }
+        const d = try schema.open(path);
 
         // Prepare statements
         var insert_stmt: ?*sqlite.Stmt = null;
@@ -393,25 +137,44 @@ pub const SqliteBackend = struct {
         _ = sqlite.sqlite3_close(self.db);
     }
 
+    // Cached statements. One that is not reset keeps its transaction open, and
+    // this connection then cannot write once another one has written. So use
+    // them only through these three.
+
+    fn begin(stmt: *sqlite.Stmt, info_hash: *const [20]u8) *sqlite.Stmt {
+        end(stmt);
+        _ = sqlite.sqlite3_bind_blob(stmt, 1, info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        return stmt;
+    }
+
+    fn end(stmt: *sqlite.Stmt) void {
+        _ = sqlite.sqlite3_reset(stmt);
+    }
+
+    /// Runs a statement that returns no rows. Returns whether it worked.
+    fn finish(stmt: *sqlite.Stmt) bool {
+        defer end(stmt);
+        return sqlite.sqlite3_step(stmt) == sqlite.SQLITE_DONE;
+    }
+
     /// Record a completed piece.
     pub fn markComplete(self: *SqliteBackend, info_hash: [20]u8, piece_index: u32) !void {
-        _ = sqlite.sqlite3_reset(self.insert_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.insert_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        _ = begin(self.insert_stmt, &info_hash);
         _ = sqlite.sqlite3_bind_int(self.insert_stmt, 2, @intCast(piece_index));
 
-        if (sqlite.sqlite3_step(self.insert_stmt) != sqlite.SQLITE_DONE) {
+        if (!finish(self.insert_stmt)) {
             return error.SqliteInsertFailed;
         }
     }
 
     /// Batch-record multiple completed pieces in a single transaction.
     pub fn markCompleteBatch(self: *SqliteBackend, info_hash: [20]u8, piece_indices: []const u32) !void {
-        _ = sqlite.sqlite3_exec(self.db, "BEGIN", null, null, null);
+        if (sqlite.sqlite3_exec(self.db, "BEGIN IMMEDIATE", null, null, null) != sqlite.SQLITE_OK) {
+            return error.SqliteTransactionFailed;
+        }
+        errdefer _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
         for (piece_indices) |piece_index| {
-            self.markComplete(info_hash, piece_index) catch {
-                _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
-                return error.SqliteBatchFailed;
-            };
+            self.markComplete(info_hash, piece_index) catch return error.SqliteBatchFailed;
         }
         if (sqlite.sqlite3_exec(self.db, "COMMIT", null, null, null) != sqlite.SQLITE_OK) {
             return error.SqliteCommitFailed;
@@ -450,9 +213,8 @@ pub const SqliteBackend = struct {
         // delete and insert share a transaction so a concurrent reader
         // never observes a partial state where stale entries are gone but
         // the new set hasn't landed yet.
-        _ = sqlite.sqlite3_reset(self.delete_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.delete_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
-        if (sqlite.sqlite3_step(self.delete_stmt) != sqlite.SQLITE_DONE) {
+        _ = begin(self.delete_stmt, &info_hash);
+        if (!finish(self.delete_stmt)) {
             return error.SqliteDeleteFailed;
         }
 
@@ -470,12 +232,12 @@ pub const SqliteBackend = struct {
     /// Load completed pieces into a Bitfield.
     /// Returns the count of pieces loaded.
     pub fn loadCompletePieces(self: *SqliteBackend, info_hash: [20]u8, bitfield: *Bitfield) !u32 {
-        _ = sqlite.sqlite3_reset(self.query_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.query_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        const stmt = begin(self.query_stmt, &info_hash);
+        defer end(stmt);
 
         var count: u32 = 0;
-        while (sqlite.sqlite3_step(self.query_stmt) == sqlite.SQLITE_ROW) {
-            const piece_index: u32 = @intCast(sqlite.sqlite3_column_int(self.query_stmt, 0));
+        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+            const piece_index: u32 = @intCast(sqlite.sqlite3_column_int(stmt, 0));
             bitfield.set(piece_index) catch continue;
             count += 1;
         }
@@ -491,10 +253,9 @@ pub const SqliteBackend = struct {
         }
         errdefer _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
 
-        _ = sqlite.sqlite3_reset(self.delete_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.delete_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        _ = begin(self.delete_stmt, &info_hash);
 
-        if (sqlite.sqlite3_step(self.delete_stmt) != sqlite.SQLITE_DONE) {
+        if (!finish(self.delete_stmt)) {
             return error.SqliteDeleteFailed;
         }
 
@@ -525,27 +286,26 @@ pub const SqliteBackend = struct {
 
     /// Persist lifetime upload/download byte totals for a torrent.
     pub fn saveTransferStats(self: *SqliteBackend, info_hash: [20]u8, stats: TransferStats) !void {
-        _ = sqlite.sqlite3_reset(self.save_stats_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.save_stats_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        _ = begin(self.save_stats_stmt, &info_hash);
         _ = sqlite.sqlite3_bind_int64(self.save_stats_stmt, 2, @intCast(stats.total_uploaded));
         _ = sqlite.sqlite3_bind_int64(self.save_stats_stmt, 3, @intCast(stats.total_downloaded));
         _ = sqlite.sqlite3_bind_int64(self.save_stats_stmt, 4, @intCast(stats.total_wasted));
 
-        if (sqlite.sqlite3_step(self.save_stats_stmt) != sqlite.SQLITE_DONE) {
+        if (!finish(self.save_stats_stmt)) {
             return error.SqliteInsertFailed;
         }
     }
 
     /// Load lifetime upload/download byte totals for a torrent.
     pub fn loadTransferStats(self: *SqliteBackend, info_hash: [20]u8) TransferStats {
-        _ = sqlite.sqlite3_reset(self.load_stats_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.load_stats_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        const stmt = begin(self.load_stats_stmt, &info_hash);
+        defer end(stmt);
 
-        if (sqlite.sqlite3_step(self.load_stats_stmt) == sqlite.SQLITE_ROW) {
+        if (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
             return .{
-                .total_uploaded = @intCast(sqlite.sqlite3_column_int64(self.load_stats_stmt, 0)),
-                .total_downloaded = @intCast(sqlite.sqlite3_column_int64(self.load_stats_stmt, 1)),
-                .total_wasted = @intCast(sqlite.sqlite3_column_int64(self.load_stats_stmt, 2)),
+                .total_uploaded = @intCast(sqlite.sqlite3_column_int64(stmt, 0)),
+                .total_downloaded = @intCast(sqlite.sqlite3_column_int64(stmt, 1)),
+                .total_wasted = @intCast(sqlite.sqlite3_column_int64(stmt, 2)),
             };
         }
         return .{};
@@ -562,6 +322,15 @@ pub const SqliteBackend = struct {
             return error.SqlitePrepareFailed;
         }
         return stmt.?;
+    }
+
+    /// False at the end. A list that ends early because of an error must not
+    /// look complete.
+    fn nextRow(stmt: *sqlite.Stmt) sqlite.Error!bool {
+        const code = sqlite.sqlite3_step(stmt);
+        if (code == sqlite.SQLITE_ROW) return true;
+        if (code == sqlite.SQLITE_DONE) return false;
+        return sqlite.errorOf(code);
     }
 
     fn stepAndFinalize(stmt: *sqlite.Stmt) !void {
@@ -602,7 +371,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const name_ptr = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const name_len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const path_ptr = sqlite.sqlite3_column_text(stmt, 1) orelse continue;
@@ -731,7 +500,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const text = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const tag = try allocator.dupe(u8, text[0..len]);
@@ -903,7 +672,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const addr_ptr = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const addr_len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const source: u8 = @intCast(sqlite.sqlite3_column_int(stmt, 1));
@@ -954,7 +723,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const start_ptr = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const start_len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const end_ptr = sqlite.sqlite3_column_text(stmt, 1) orelse continue;

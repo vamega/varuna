@@ -18,7 +18,8 @@ pub const Call = struct {
     body: []const u8 = "",
     ctx: ?*anyopaque = null,
     done: ?*const fn (*Client, Call, u16, []const u8) void = null,
-    tag: u64 = 0,
+    /// When the user made it.
+    at: u64 = 0,
 };
 
 pub const Client = struct {
@@ -42,17 +43,23 @@ pub const Client = struct {
     }
 
     /// The daemon went away. Calls that wait for an answer are forgotten.
-    pub fn forget(self: *Client) void {
+    /// Returns when the first of them that changes anything was made.
+    pub fn forget(self: *Client) ?u64 {
+        const unanswered = for (self.queue.items) |c| {
+            if (std.mem.eql(u8, c.method, "POST")) break c.at;
+        } else null;
         self.queue.clearRetainingCapacity();
         self.busy = false;
         self.number += 1;
         self.sid = null;
         if (self.tcp) |t| t.close();
         self.tcp = null;
+        return unanswered;
     }
 
     pub fn call(self: *Client, c: Call) void {
         self.queue.append(gpa, c) catch @panic("OOM");
+        self.queue.items[self.queue.items.len - 1].at = self.world.now;
         self.next();
     }
 

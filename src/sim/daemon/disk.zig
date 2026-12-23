@@ -235,6 +235,37 @@ pub const Disk = struct {
         return true;
     }
 
+    pub fn isEmptyDir(self: *Disk, path: []const u8) !bool {
+        const full = try self.resolve(posix.AT.FDCWD, path);
+        defer gpa.free(full);
+        if (!self.dirs.contains(full)) return error.FileNotFound;
+        return self.isEmpty(full);
+    }
+
+    pub fn deleteFile(self: *Disk, path: []const u8) !void {
+        const text = gpa.dupeSentinel(u8, path, 0) catch @panic("OOM");
+        defer gpa.free(text);
+        return self.unlinkat(.{ .dir_fd = posix.AT.FDCWD, .path = text });
+    }
+
+    pub fn stat(self: *Disk, path: []const u8) !std.Io.File.Stat {
+        const full = try self.resolve(posix.AT.FDCWD, path);
+        defer gpa.free(full);
+        const inode = self.files.get(full);
+        if (inode == null and !self.dirs.contains(full)) return error.FileNotFound;
+        return .{
+            .inode = if (inode) |i| i.ino else 1,
+            .nlink = 1,
+            .size = if (inode) |i| i.data.items.len else 4096,
+            .permissions = .default_file,
+            .kind = if (inode != null) .file else .directory,
+            .atime = null,
+            .mtime = .fromNanoseconds(0),
+            .ctime = .fromNanoseconds(0),
+            .block_size = 4096,
+        };
+    }
+
     pub fn unlinkat(self: *Disk, op: ifc.UnlinkAtOp) anyerror!void {
         const full = try self.resolve(op.dir_fd, op.path);
         defer gpa.free(full);

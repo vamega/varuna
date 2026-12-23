@@ -164,15 +164,26 @@ pub const Dir = struct {
     }
 
     pub fn deleteFile(self: Dir, sub_path: []const u8) !void {
+        if (comptime posix_compat.sim) |s| return s.deleteFile(sub_path);
         return self.toIo().deleteFile(io(), sub_path);
     }
 
     pub fn access(self: Dir, sub_path: []const u8, options: AccessOptions) !void {
+        if (comptime posix_compat.sim) |s| return s.access(sub_path);
         return self.toIo().access(io(), sub_path, options);
     }
 
     pub fn statFile(self: Dir, sub_path: []const u8) !std.Io.Dir.Stat {
+        if (comptime posix_compat.sim) |s| return s.statFile(sub_path);
         return self.toIo().statFile(io(), sub_path, .{});
+    }
+
+    pub fn isEmptyDir(self: Dir, sub_path: []const u8) !bool {
+        if (comptime posix_compat.sim) |s| return s.isEmptyDir(sub_path);
+        const dir = try self.openDir(sub_path, .{ .iterate = true });
+        defer dir.close();
+        var entries = dir.iterate();
+        return try entries.next() == null;
     }
 
     pub fn realpathAlloc(self: Dir, allocator: std.mem.Allocator, sub_path: []const u8) ![]u8 {

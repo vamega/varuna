@@ -1,0 +1,272 @@
+//! A thread that writes changes to the torrent store, because SQLite blocks and
+//! must not run on the event-loop thread.
+//!
+//! Changes are written in the order of `submit`, and those that wait together
+//! share one commit. A ticket tells whether a change is on the disk; whoever
+//! deletes or moves files must wait for that first.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const sync = @import("sync_compat");
+const thread = @import("thread_compat");
+const store_mod = @import("torrent_store.zig");
+const TorrentStore = store_mod.TorrentStore;
+const Change = store_mod.Change;
+
+const log = std.log.scoped(.torrent_store);
+
+/// Say again that saving fails, so that it is not missed in a long log. This is
+/// about once a minute with the default delay.
+const failures_per_warning = 60;
+
+/// The number of a submitted change. They rise by one.
+pub const Ticket = u64;
+
+pub const Status = enum {
+    waiting,
+    saved,
+    /// The database refused this change, and would again.
+    rejected,
+};
+
+pub const Options = struct {
+    /// Memory for changes that wait. A database that stays unusable must not
+    /// use up all memory.
+    backlog_bytes_max: usize = 256 * 1024 * 1024,
+    /// Wait between attempts when the database is unusable.
+    retry_delay_ms: u64 = 1000,
+    /// Attempts after `stop`, before the changes are given up.
+    stop_attempts_max: u32 = 5,
+};
+
+pub const TorrentStoreWriter = struct {
+    allocator: std.mem.Allocator,
+    store: TorrentStore,
+    options: Options,
+    thread: thread.Worker,
+
+    mutex: sync.Mutex = .{},
+    changed: sync.Condition = .{},
+    waiting: Batch,
+    submitted: Ticket = 0,
+    /// All tickets up to this one are saved or rejected.
+    settled: Ticket = 0,
+    rejected: std.ArrayList(Ticket) = .empty,
+    stopping: bool = false,
+    disk_full: bool = false,
+
+    const Batch = struct {
+        arena: std.heap.ArenaAllocator,
+        changes: std.ArrayList(Change) = .empty,
+
+        fn init(allocator: std.mem.Allocator) Batch {
+            return .{ .arena = .init(allocator) };
+        }
+    };
+
+    /// Start the thread. The writer owns the store from now on.
+    pub fn create(allocator: std.mem.Allocator, store: TorrentStore, options: Options) !*TorrentStoreWriter {
+        const self = try allocator.create(TorrentStoreWriter);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .store = store,
+            .options = options,
+            .thread = undefined,
+            .waiting = .init(allocator),
+        };
+        self.thread = try thread.spawnWorker(work, self);
+        return self;
+    }
+
+    /// Write what waits, then end the thread and close the store. Returns the
+    /// number of changes that could not be written.
+    pub fn destroy(self: *TorrentStoreWriter) u64 {
+        self.mutex.lock();
+        self.stopping = true;
+        self.changed.broadcast();
+        self.mutex.unlock();
+        self.thread.join();
+
+        const lost = self.submitted - self.settled + self.rejected.items.len;
+        self.waiting.arena.deinit();
+        self.rejected.deinit(self.allocator);
+        self.store.close();
+        self.allocator.destroy(self);
+        return lost;
+    }
+
+    /// Queue a copy of `change`. Does not wait for the database.
+    pub fn submit(self: *TorrentStoreWriter, change: Change) error{ OutOfMemory, StoreBacklogFull }!Ticket {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        assert(!self.stopping);
+        if (self.waiting.arena.queryCapacity() >= self.options.backlog_bytes_max) return error.StoreBacklogFull;
+        const arena = self.waiting.arena.allocator();
+        try self.waiting.changes.append(arena, try clone(arena, change));
+        self.submitted += 1;
+        self.changed.broadcast();
+        return self.submitted;
+    }
+
+    pub fn status(self: *TorrentStoreWriter, ticket: Ticket) Status {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        assert(ticket > 0);
+        assert(ticket <= self.submitted);
+        if (ticket > self.settled) return .waiting;
+        return if (std.mem.findScalar(Ticket, self.rejected.items, ticket) == null) .saved else .rejected;
+    }
+
+    /// Whether changes wait because the disk with the database is full.
+    pub fn isDiskFull(self: *TorrentStoreWriter) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.disk_full;
+    }
+
+    /// Whether every change is saved or rejected.
+    pub fn isIdle(self: *TorrentStoreWriter) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.settled == self.submitted;
+    }
+
+    /// Wait until all changes so far are saved or rejected. Not for the
+    /// event-loop thread: it waits as long as the database is unusable.
+    pub fn flush(self: *TorrentStoreWriter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const last = self.submitted;
+        while (self.settled < last) self.changed.wait(&self.mutex);
+    }
+
+    fn work(self: *TorrentStoreWriter) void {
+        while (self.take()) |taken| {
+            var batch = taken;
+            defer batch.arena.deinit();
+            if (!self.write(batch.changes.items)) return;
+        }
+    }
+
+    /// The next changes, or null when there are none and none will come.
+    fn take(self: *TorrentStoreWriter) ?Batch {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.waiting.changes.items.len == 0) {
+            if (self.stopping) return null;
+            self.changed.wait(&self.mutex);
+        }
+        const batch = self.waiting;
+        self.waiting = .init(self.allocator);
+        return batch;
+    }
+
+    /// Returns false if the changes had to be given up.
+    fn write(self: *TorrentStoreWriter, changes: []const Change) bool {
+        self.applyWithRetries(changes) catch |err| switch (err) {
+            error.GivenUp => return false,
+            error.SqliteRejected => {
+                // One of them is bad. The others must not suffer from it.
+                for (changes) |change| {
+                    self.applyWithRetries(&.{change}) catch |single_err| switch (single_err) {
+                        error.GivenUp => return false,
+                        error.SqliteRejected => {
+                            log.warn("the database refused to save {t}: {s}", .{ change, self.store.failureText() });
+                            self.settle(1, .rejected);
+                            continue;
+                        },
+                    };
+                    self.settle(1, .saved);
+                }
+                return true;
+            },
+        };
+        self.settle(changes.len, .saved);
+        return true;
+    }
+
+    fn applyWithRetries(self: *TorrentStoreWriter, changes: []const Change) error{ GivenUp, SqliteRejected }!void {
+        var attempts_after_stop: u32 = 0;
+        var failures: u32 = 0;
+        while (true) {
+            self.store.apply(changes) catch |err| switch (err) {
+                error.SqliteRejected => return error.SqliteRejected,
+                error.SqliteUnavailable => {
+                    self.setDiskFull(self.store.failure.disk_full);
+                    if (failures % failures_per_warning == 0) {
+                        log.warn("cannot save torrents to the database: {s}. {d} changes wait, and are lost if the daemon ends now", .{
+                            self.store.failureText(), self.countWaiting(),
+                        });
+                    }
+                    failures += 1;
+                    if (self.pauseBeforeRetry()) attempts_after_stop += 1;
+                    if (attempts_after_stop < self.options.stop_attempts_max) continue;
+                    log.warn("gave up saving torrents to the database", .{});
+                    return error.GivenUp;
+                },
+            };
+            if (failures > 0) {
+                self.setDiskFull(false);
+                log.info("torrents are saved again", .{});
+            }
+            return;
+        }
+    }
+
+    fn setDiskFull(self: *TorrentStoreWriter, is_full: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.disk_full = is_full;
+    }
+
+    fn countWaiting(self: *TorrentStoreWriter) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.submitted - self.settled;
+    }
+
+    /// Returns whether the writer is stopping.
+    fn pauseBeforeRetry(self: *TorrentStoreWriter) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        // New changes also end the wait. That only means an earlier attempt.
+        self.changed.timedWait(&self.mutex, self.options.retry_delay_ms * std.time.ns_per_ms) catch {};
+        return self.stopping;
+    }
+
+    fn settle(self: *TorrentStoreWriter, count: u64, result: Status) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (0..count) |_| {
+            self.settled += 1;
+            // Without memory the refusal is only in the log.
+            if (result == .rejected) self.rejected.append(self.allocator, self.settled) catch {};
+        }
+        assert(self.settled <= self.submitted);
+        self.changed.broadcast();
+    }
+};
+
+/// Copy a value with everything that it points to.
+fn clone(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}!@TypeOf(value) {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .pointer => |pointer| {
+            comptime assert(pointer.size == .slice);
+            const copy = try arena.alloc(pointer.child, value.len);
+            for (copy, value) |*to, from| to.* = try clone(arena, from);
+            return copy;
+        },
+        .optional => return if (value) |v| try clone(arena, v) else null,
+        .@"struct" => |info| {
+            var copy = value;
+            inline for (info.field_names) |name| @field(copy, name) = try clone(arena, @field(value, name));
+            return copy;
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, tag| return @unionInit(T, @tagName(tag), try clone(arena, payload)),
+        },
+        else => return value,
+    }
+}

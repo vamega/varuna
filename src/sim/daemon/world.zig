@@ -65,6 +65,9 @@ pub const Counter = enum {
     moves,
     restarts,
     kills,
+    torrents_restored,
+    unsure_restarts,
+    adds_refused,
     announces,
     announces_ignored,
     announces_failed,
@@ -288,6 +291,10 @@ pub const Task = struct {
     /// Runs again when this ring has completions, or at `until`.
     handle: ?*Handle = null,
     until: u64 = 0,
+    /// Address of the condition variable that it waits for, and whether
+    /// someone signalled it.
+    condition: usize = 0,
+    signalled: bool = false,
     turn_started: u64 = 0,
     turn_limit: u64 = std.math.maxInt(u64),
     turn_ticks: u64 = 0,
@@ -452,7 +459,7 @@ pub const World = struct {
     /// Run one thread, or if all of them wait, the next event before `limit`.
     /// Returns the task that ran.
     pub fn step(self: *World, limit: u64) ?*Task {
-        var ready: [16]*Task = undefined;
+        var ready: [64]*Task = undefined;
         var n: usize = 0;
         for (self.tasks.items) |t| if (n < ready.len and t.ready()) {
             ready[n] = t;
@@ -505,6 +512,30 @@ pub const World = struct {
         if (t.late) {
             std.debug.dumpCurrentStackTrace(.{});
             self.fail("thread-blocked", "{s}: {s} did not end within {d} s", .{ t.host.name, t.turn_name, t.turn_limit / sec });
+        }
+    }
+
+    /// Returns whether a signal came before `until`.
+    pub fn waitForSignal(self: *World, condition: usize, until: u64) bool {
+        const t = self.task.?;
+        t.condition = condition;
+        t.signalled = false;
+        self.block(null, until);
+        t.condition = 0;
+        return t.signalled;
+    }
+
+    /// Wake at most `max` threads that wait for the condition. A thread needs
+    /// some time to wake up, and longer on a busy machine.
+    pub fn signal(self: *World, condition: usize, max: usize) void {
+        var left = max;
+        for (self.tasks.items) |t| {
+            if (left == 0) return;
+            if (t.state != .waiting or t.condition != condition or t.signalled) continue;
+            t.signalled = true;
+            const delay = if (self.trouble.slow_disk and self.chance(10)) self.between(0, 2 * sec) else self.between(0, 20 * ms);
+            t.until = @min(t.until, self.now + delay);
+            left -= 1;
         }
     }
 

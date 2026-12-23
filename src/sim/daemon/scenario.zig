@@ -50,8 +50,24 @@ const Entry = struct {
     announces: std.ArrayList(u64) = .empty,
     moving: bool = false,
     moved_at: u64 = 0,
-    /// How often the daemon loaded it.
-    loads: u32 = 0,
+    added_before: bool = false,
+    /// Rises with each `add`.
+    number: u32 = 0,
+    /// The daemon refused it, because it still deletes the old files. The user
+    /// tries again soon.
+    retrying: bool = false,
+    files_deleted_at: u64 = 0,
+    /// Settings that must stay, also over a restart.
+    up_limit: u64 = 0,
+    tag: ?u32 = null,
+    /// The API has listed it since the last start of the daemon.
+    seen: bool = false,
+    /// Not added since the last start of the daemon.
+    restored: bool = false,
+    restarted_at: u64 = 0,
+    /// The daemon went away so soon after a change that it may have saved it or
+    /// not. What it lists after its restart counts.
+    unsure: bool = false,
     /// Bytes of blocks that seeds sent for it.
     received: u64 = 0,
     /// Whether anything happened that can make a download start over.
@@ -238,24 +254,46 @@ pub const Run = struct {
     }
 
     fn stopped(self: *Run, d: *Daemon) void {
-        self.clients[d.index].forget();
-        self.stop_by[d.index] = null;
+        const w = self.world;
+        const di = d.index;
+        self.stop_by[di] = null;
+        const unanswered = self.clients[di].forget();
+        for (self.entries[di]) |*e| {
+            if (e.retrying) {
+                e.retrying = false;
+                e.present = false;
+            } else if (unanswered) |at| if (e.changed >= at) {
+                e.unsure = true;
+            };
+            if (e.unsure) @memset(e.kept, false);
+            if (e.unsure) w.count(.unsure_restarts);
+        }
     }
 
     fn restarted(self: *Run, i: usize) void {
         self.daemons[i].start();
         _ = self.spin(10 * ms, null);
-        // The daemon does not load its torrents by itself, so its user adds
-        // them again, with the same paths.
         self.forgetFlips(i);
+        const now = self.world.now;
         for (self.entries[i]) |*e| {
-            e.changed = self.world.now;
+            if (e.present and !e.unsure) self.world.count(.torrents_restored);
+            if (e.files_deleted_at != 0) e.files_deleted_at = now;
+            e.changed = now;
             e.queued = null;
+            e.seen = false;
+            e.restored = true;
+            e.restarted_at = now;
+            e.complete = false;
+            e.disturbed = true;
+            e.progress = 0;
+            e.announces.clearRetainingCapacity();
         }
-        for (self.entries[i], 0..) |*e, k| if (e.present) {
-            e.present = false;
-            self.add(i, k, e.path, false);
-        };
+    }
+
+    /// Whether every daemon has said what it has since it started.
+    fn sure(self: *Run) bool {
+        for (self.entries) |list| for (list) |*e| if (e.unsure or (e.present and !e.seen)) return false;
+        return true;
     }
 
     // ── The operator ────────────────────────────────────────
@@ -289,7 +327,6 @@ pub const Run = struct {
 
     fn operation(self: *Run, i: usize, r: std.Random) void {
         const w = self.world;
-        const known = self.options.known;
         const di = r.uintLessThan(usize, self.daemons.len);
         const ti = r.uintLessThan(usize, self.torrents.len);
         const d = self.daemons[di];
@@ -328,6 +365,11 @@ pub const Run = struct {
             else => {},
         }
         if (d.program == null or d.stopping) return;
+        for (self.entries[di]) |*x| if (x.unsure or (x.present and !x.seen and x.restored and !self.options.known.early_calls)) {
+            _ = self.spin(60 * sec, sure);
+            if (d.program == null or d.stopping) return;
+            break;
+        };
         const hash: []const u8 = if (e.present and r.uintLessThan(u8, 8) == 0) "all" else &t.hex;
         const all = hash.len == 3;
         for (self.entries[di], 0..) |*x, k| if (x.present and (all or k == ti)) switch (kind) {
@@ -361,6 +403,9 @@ pub const Run = struct {
                 const files = r.boolean();
                 self.said(i, "{s} deletes {s}{s}", .{ d.host.name, if (all) "all" else t.name, if (files) " with files" else "" });
                 self.change(di, ti, all, .delete);
+                if (files) for (self.entries[di], 0..) |*x, k| if (all or k == ti) {
+                    x.files_deleted_at = w.now;
+                };
                 client.post("/api/v2/torrents/delete", "hashes={s}&deleteFiles={}", .{ hash, files });
                 w.count(.deletes);
             },
@@ -383,7 +428,6 @@ pub const Run = struct {
                 self.said(i, "{s} moves {s} to {s}", .{ d.host.name, t.name, path });
                 self.change(di, ti, false, .move);
                 e.moved_at = w.now;
-                e.loads += 1;
                 const req = gpa.create(Request) catch @panic("OOM");
                 req.* = .{ .run = self, .entry = e, .path = path };
                 client.call(.{ .method = "POST", .path = "/api/v2/torrents/setLocation", .ctx = req, .done = moveAnswered, .body = std.fmt.allocPrint(gpa, "hashes={s}&location={s}", .{ &t.hex, path }) catch @panic("OOM") });
@@ -394,6 +438,16 @@ pub const Run = struct {
                 const values = [_][]const u8{ "0", "1", "-1", "65536", "1000000", "9223372036854775807", "99999999999999999999", "", "18446744073709551615" };
                 const value = values[r.uintLessThan(usize, values.len)];
                 const which = r.uintLessThan(u8, 3);
+                if (r.boolean()) {
+                    e.up_limit = r.intRangeAtMost(u64, 100_000, 10_000_000);
+                    if (e.tag) |old| client.post("/api/v2/torrents/removeTags", "hashes={s}&tags=t{d}", .{ &t.hex, old });
+                    e.tag = r.uintLessThan(u32, 1000);
+                    self.said(i, "{s} gives {s} the upload limit {d} and the tag t{d}", .{ d.host.name, t.name, e.up_limit, e.tag.? });
+                    e.changed = w.now;
+                    client.post("/api/v2/torrents/setUploadLimit", "hashes={s}&limit={d}", .{ &t.hex, e.up_limit });
+                    client.post("/api/v2/torrents/addTags", "hashes={s}&tags=t{d}", .{ &t.hex, e.tag.? });
+                    return;
+                }
                 self.said(i, "{s} sets limit {d} of {s} to {s} and back", .{ d.host.name, which, t.name, value });
                 for ([_][]const u8{ value, "0" }) |v| switch (which) {
                     0 => client.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit={s}", .{ &t.hex, v }),
@@ -413,19 +467,24 @@ pub const Run = struct {
             },
             .restart => {
                 self.said(i, "{s} is stopped and starts again", .{d.host.name});
-                self.keepPieces(di, if (known.unsynced_pieces) 0 else 40 * sec);
+                self.keepPieces(di, 0);
                 d.askToStop();
                 self.stop_by[di] = w.now + 45 * sec;
                 self.restart_at[di] = w.now + 46 * sec;
                 w.count(.restarts);
             },
             .kill => {
-                // Else it is not known whether a delete still happened.
-                if (!known.trusted_path and !self.spin(10 * sec, callsDone)) return;
-                if (d.program == null or d.stopping) return;
                 const power = r.boolean();
+                // Sometimes in the middle of a change, sometimes after it.
+                if (r.boolean()) {
+                    _ = self.spin(10 * sec, null);
+                    if (d.program == null or d.stopping) return;
+                }
                 self.said(i, "{s} is killed{s}, and starts again", .{ d.host.name, if (power) " by a power cut" else "" });
                 self.keepPieces(di, 60 * sec);
+                for (self.entries[di]) |*x| if (x.changed + 10 * sec > w.now) {
+                    x.unsure = true;
+                };
                 d.kill(power);
                 self.stopped(d);
                 self.restart_at[di] = w.now + r.intRangeAtMost(u64, 0, 20 * sec);
@@ -454,16 +513,8 @@ pub const Run = struct {
             if (what != .reannounce and !(what == .@"resume" and !e.paused)) e.disturbed = true;
             e.announces.clearRetainingCapacity();
             switch (what) {
-                .pause => {
-                    e.paused = true;
-                    if (!self.options.known.unsynced_pieces) for (e.have_since) |*since| {
-                        if (since.* + 40 * sec > self.world.now) since.* = 0;
-                    };
-                },
-                .@"resume" => {
-                    e.loads += @intFromBool(e.paused);
-                    e.paused = false;
-                },
+                .pause => e.paused = true,
+                .@"resume" => e.paused = false,
                 .delete => {
                     e.present = false;
                     e.paused = false;
@@ -500,17 +551,24 @@ pub const Run = struct {
         self.forgetFlips(di);
         e.queued = null;
         e.complete = false;
-        e.disturbed = e.loads > 0;
-        e.loads += 1;
+        e.disturbed = e.added_before;
+        e.added_before = true;
+        e.number += 1;
+        e.retrying = false;
+        e.up_limit = 0;
+        e.tag = null;
+        e.seen = false;
+        e.restored = false;
         e.progress = 0;
         e.announces.clearRetainingCapacity();
+        const again = gpa.create(Again) catch @panic("OOM");
+        again.* = .{ .run = self, .di = di, .ti = ti, .path = path, .magnet = magnet, .number = e.number };
         if (magnet) {
-            e.loads += 1; // Again when the metadata is there.
             self.world.count(.magnets_added);
             var body: std.ArrayList(u8) = .empty;
             body.print(gpa, "savepath={s}&urls=", .{path}) catch @panic("OOM");
             content.percent(&body, t.magnet);
-            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = e, .done = addAnswered });
+            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = again, .done = addAnswered });
             return;
         }
         self.world.count(.torrents_added);
@@ -525,20 +583,43 @@ pub const Run = struct {
             .path = "/api/v2/torrents/add",
             .content_type = "multipart/form-data; boundary=simulatedboundary",
             .body = body.items,
-            .ctx = e,
+            .ctx = again,
             .done = addAnswered,
         });
     }
 
-    fn addAnswered(client: *Client, _: client_mod.Call, status: u16, body: []const u8) void {
-        if (status >= 300) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
+    const Again = struct { run: *Run, di: usize, ti: usize, path: []const u8, magnet: bool, number: u32 };
+
+    fn addAgain(again: *Again) void {
+        const e = &again.run.entries[again.di][again.ti];
+        if (!e.retrying or e.number != again.number) return;
+        again.run.add(again.di, again.ti, again.path, again.magnet);
+    }
+
+    fn addAnswered(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
+        const again: *Again = @ptrCast(@alignCast(call.ctx.?));
+        const e = &again.run.entries[again.di][again.ti];
+        const w = client.world;
+        // The files of the same torrent must be gone first.
+        // A magnet link is refused with 200 and "Fails.", as in qBittorrent.
+        const refused = status == 409 or std.mem.eql(u8, body, "Fails.");
+        if (refused and e.files_deleted_at != 0 and w.now < e.files_deleted_at + 60 * sec) {
+            w.count(.adds_refused);
+            // Someone deleted it again meanwhile, or the daemon has it already.
+            if (e.number != again.number or !e.present) return;
+            e.retrying = true;
+            e.changed = w.now;
+            w.after(2 * sec, again, addAgain);
+            return;
+        }
+        if (status >= 300 or refused) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
     }
 
     fn keepPieces(self: *Run, di: usize, age: u64) void {
         for (self.entries[di]) |*e| {
-            for (e.kept, e.have_since) |*kept, since| kept.* = since != 0 and since + age <= self.world.now and
-                (e.loads <= 1 or self.options.known.unsaved_pieces);
+            for (e.kept, e.have_since) |*kept, since| kept.* = since != 0 and since + age <= self.world.now;
             @memset(e.have_since, 0);
+            e.restarted_at = std.math.maxInt(u64);
         }
     }
 
@@ -557,7 +638,7 @@ pub const Run = struct {
         return (e.paused or !e.present) and w.now > e.changed + grace and w.now > self.last_silence + 60 * sec;
     }
 
-    fn onObserved(ip: [4]u8, torrent: *Torrent, what: seed_mod.Observed) void {
+    fn onObserved(ip: [4]u8, opened: u64, torrent: *Torrent, what: seed_mod.Observed) void {
         const self = run_state;
         const e, const d, const t = self.entryOf(ip, &torrent.hash) orelse return;
         if (what == .block) {
@@ -566,7 +647,8 @@ pub const Run = struct {
         }
         if (self.mustBeQuiet(e, 60 * sec)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
         switch (what) {
-            .request => |piece| if (e.present and e.kept[piece])
+            // Not what the last process sent and the network brings only now.
+            .request => |piece| if (e.present and e.kept[piece] and opened > e.restarted_at)
                 self.world.fail("downloaded-again", "{s} asks for piece {d} of torrent {d}, which it had before it restarted", .{ d.host.name, piece, t.index }),
             else => {},
         }
@@ -609,17 +691,37 @@ pub const Run = struct {
         defer parsed.deinit();
         if (parsed.value != .array) w.fail("api-bad-json", "torrents/info is not a list: {s}", .{body});
         for (self.entries[di], self.torrents) |*e, t| {
+            const settled = w.now > e.changed + 20 * sec;
             const row = for (parsed.value.array.items) |v| {
                 if (std.mem.eql(u8, v.object.get("hash").?.string, &t.hex)) break v.object;
             } else {
+                if (settled and e.unsure) {
+                    e.unsure = false;
+                    e.present = false;
+                }
                 // An answer can be older than the change.
                 if (e.present and w.now > e.changed + 20 * sec) w.fail("torrent-lost", "{s} does not list torrent {d}", .{ client.daemon.host.name, t.index });
                 continue;
             };
+            const save_path = row.get("save_path").?.string;
+            const stopped_now = for ([_][]const u8{ "stopped", "paused" }) |s| {
+                if (std.mem.startsWith(u8, row.get("state").?.string, s)) break true;
+            } else false;
+            if (settled and e.unsure) {
+                e.unsure = false;
+                e.present = true;
+                e.paused = stopped_now;
+                e.path = gpa.dupe(u8, save_path) catch @panic("OOM");
+                e.up_limit = @intCast(row.get("up_limit").?.integer);
+                const tags = row.get("tags").?.string;
+                e.tag = if (tags.len == 0) null else std.fmt.parseInt(u32, tags[1..], 10) catch null;
+            }
             if (!e.present) {
-                if (w.now > e.changed + 20 * sec) w.fail("torrent-not-deleted", "{s} still lists torrent {d}", .{ client.daemon.host.name, t.index });
+                if (settled) w.fail("torrent-not-deleted", "{s} still lists torrent {d}", .{ client.daemon.host.name, t.index });
                 continue;
             }
+            e.seen = true;
+            if (settled) self.checkSettings(client, e, t, row, stopped_now, save_path);
             const state = row.get("state").?.string;
             @memset(&e.state, ' ');
             @memcpy(e.state[0..@min(16, state.len)], state[0..@min(16, state.len)]);
@@ -657,6 +759,23 @@ pub const Run = struct {
                 .done = pieces,
             });
         }
+    }
+
+    fn checkSettings(self: *Run, client: *Client, e: *Entry, t: *Torrent, row: std.json.ObjectMap, stopped_now: bool, save_path: []const u8) void {
+        const w = self.world;
+        const name = client.daemon.host.name;
+        const up_limit = row.get("up_limit").?.integer;
+        if (up_limit != e.up_limit) w.fail("setting-lost", "{s}: the upload limit of torrent {d} is {d}, but the user set {d}", .{ name, t.index, up_limit, e.up_limit });
+        var buf: [16]u8 = undefined;
+        const tag = if (e.tag) |n| std.fmt.bufPrint(&buf, "t{d}", .{n}) catch unreachable else "";
+        const tags = row.get("tags").?.string;
+        if (!std.mem.eql(u8, tags, tag)) w.fail("setting-lost", "{s}: the tags of torrent {d} are \"{s}\", but the user set \"{s}\"", .{ name, t.index, tags, tag });
+        // A move stops and starts the torrent, and it takes time.
+        if (w.now < e.moved_at + 120 * sec) return;
+        if (stopped_now != e.paused) w.fail("wrong-run-state", "{s}: torrent {d} is {s}, but the user {s} it", .{
+            name, t.index, row.get("state").?.string, if (e.paused) "stopped" else "started",
+        });
+        if (!std.mem.eql(u8, save_path, e.path)) w.fail("wrong-path", "{s}: torrent {d} is in {s}, but the user put it in {s}", .{ name, t.index, save_path, e.path });
     }
 
     fn pieces(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
@@ -716,6 +835,7 @@ pub const Run = struct {
         w.faults = false;
         for (w.hosts.items) |h| h.silent = false;
         _ = self.spin(60 * sec, allRun);
+        _ = self.spin(60 * sec, sure);
         w.log("no more faults", .{});
         for (self.clients, 0..) |c, i| {
             for (self.entries[i], 0..) |*e, k| {
@@ -782,7 +902,7 @@ pub const Run = struct {
         _ = self.spin(150 * sec, null);
         self.polling = false;
         _ = self.spin(10 * sec, callsDone);
-        for (self.clients) |c| c.forget();
+        for (self.clients) |c| _ = c.forget();
         _ = self.spin(5 * sec, null);
         for (self.daemons) |d| {
             const p = d.program.?;

@@ -24,7 +24,8 @@ pub const Seed = struct {
     moody: u8,
     /// Longest delay of an answer.
     delay: u64,
-    observe: ?*const fn (ip: [4]u8, *Torrent, Observed) void = null,
+    /// `opened` is when the connection began.
+    observe: ?*const fn (ip: [4]u8, opened: u64, *Torrent, Observed) void = null,
 
     pub fn create(w: *World.World, index: usize, moody: u8, delay: u64) *Seed {
         const self = gpa.create(Seed) catch @panic("OOM");
@@ -37,7 +38,7 @@ pub const Seed = struct {
     fn onOpen(ctx: *anyopaque, tcp: *World.Tcp) void {
         const self: *Seed = @ptrCast(@alignCast(ctx));
         const c = gpa.create(Connection) catch @panic("OOM");
-        c.* = .{ .seed = self, .tcp = tcp };
+        c.* = .{ .seed = self, .tcp = tcp, .opened = self.world.now };
         self.connections.append(gpa, c) catch @panic("OOM");
     }
 
@@ -75,6 +76,7 @@ pub const Seed = struct {
 const Connection = struct {
     seed: *Seed,
     tcp: *World.Tcp,
+    opened: u64,
     torrent: ?*Torrent = null,
     choking: bool = true,
     interested: bool = false,
@@ -117,7 +119,7 @@ const Connection = struct {
                 defer gpa.free(block);
                 self.message(7, block);
                 w.count(.pieces_served);
-                if (self.seed.observe) |f| f(self.tcp.remote_ip, self.torrent.?, .{ .block = b.len });
+                if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, self.torrent.?, .{ .block = b.len });
                 if (w.faults and w.chance(self.seed.moody)) {
                     if (w.rng().boolean()) {
                         w.count(.peer_disconnects);
@@ -168,7 +170,7 @@ const Connection = struct {
                 if (std.mem.eql(u8, &t.hash, bytes[28..48])) self.torrent = t;
             }
             const t = self.torrent orelse return self.hangUp();
-            if (self.seed.observe) |f| f(self.tcp.remote_ip, t, .handshake);
+            if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, t, .handshake);
             var hello: [68]u8 = undefined;
             hello[0..20].* = magic.*;
             hello[20..28].* = @splat(0);
@@ -213,7 +215,7 @@ const Connection = struct {
                 const want = std.mem.readInt(u32, body[8..12], .big);
                 if (index >= t.pieceCount() or want == 0 or want > 128 * 1024 or @as(u64, begin) + want > t.piece(index).len)
                     self.broken("request for piece {d}, offset {d}, length {d}", .{ index, begin, want });
-                if (self.seed.observe) |f| f(self.tcp.remote_ip, t, .{ .request = index });
+                if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, t, .{ .request = index });
                 if (!self.choking) {
                     const times = self.asked.getOrPutValue(gpa, .{ index, begin }, 0) catch @panic("OOM");
                     times.value_ptr.* += 1;
@@ -244,7 +246,7 @@ const Connection = struct {
         if (id != 3 or self.metadata_id == 0) return;
         const request = varuna.net.ut_metadata.decode(gpa, payload) catch self.broken("bad ut_metadata message", .{});
         if (request.msg_type != .request) return;
-        if (self.seed.observe) |f| f(self.tcp.remote_ip, t, .metadata);
+        if (self.seed.observe) |f| f(self.tcp.remote_ip, self.opened, t, .metadata);
         const from = @as(usize, request.piece) * 16384;
         if (from >= t.info.len) self.broken("metadata piece {d}", .{request.piece});
         var out: std.ArrayList(u8) = .empty;

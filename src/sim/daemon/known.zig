@@ -7,16 +7,10 @@
 const std = @import("std");
 
 pub const Known = struct {
-    /// Pieces are saved only after the periodic sync. A pause or a normal exit
-    /// loses those of the last 30 s, and they are downloaded again.
-    unsynced_pieces: bool = false,
-    /// A torrent that is added again with another path counts as complete,
-    /// because the database says so. Its files are not there.
-    trusted_path: bool = false,
-    /// `loadTransferStats` leaves its statement open. From the second time that
-    /// a torrent is loaded, SQLite then refuses to save its pieces.
-    unsaved_pieces: bool = false,
     /// At the end of a piece, a peer is asked for the same block again and
     /// again, because block stealing does not remember what it asked for.
     repeated_requests: bool = false,
+    /// A call for a torrent that the daemon still restores after its start is
+    /// answered with 200 and forgotten.
+    early_calls: bool = false,
 };
