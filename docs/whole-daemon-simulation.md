@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 11 short seeds, each twice, 2 to 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 15 short seeds, each twice, about 3 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -133,7 +133,7 @@ or a real bug, that makes the check fail.
 | Delete with files | The files are gone at the end | | `file-not-deleted` | see below |
 | IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
 
-**Runs in which nothing happens do not pass.** Each run counts 44 kinds of events
+**Runs in which nothing happens do not pass.** Each run counts 62 kinds of events
 (`World.Counter`): completed downloads, restarts, kills, each fault, each API
 operation, checked files. `--require` fails a batch in which one of them never
 happened.
@@ -258,6 +258,14 @@ stops the daemon at every write.
 | A torrent that a disk error stopped and the user then stopped starts after a recheck | fixed | 1066 without the fix |
 | `max_ratio` of `nan`, `inf` or `1e999` is accepted, and `/app/preferences` is no longer JSON | fixed | 43, 46 without the fix |
 | `banPeers` calls its empty answer JSON | fixed | 6, 26, 35 without the fix |
+| An honest peer is banned: the peer that sends the last block of a shared piece was blamed for it | fixed | 69 on 40f17a2 without the fix |
+| A banned peer stays connected for other torrents | fixed | 60, the same |
+| A piece that one bad peer spoils each time is shared each time, so nobody is to blame and it never completes | fixed | 173 on 4246098 |
+| Two peers that dialed the daemon and send nothing block a piece for ever | fixed | 682 on 4246098 |
+| Sequential download stops for ever when a peer lacks earlier pieces | fixed | 177 on 40f17a2 |
+| The DHT engine is used after it was freed at exit | fixed | 16, 83 without the fix |
+| A hash request for a hybrid torrent crashes the daemon | fixed by 43dc8ee | 331 before the merge of 43dc8ee |
+| A move renames a file, then the sync of the folder fails: the torrent goes on at the old path without the file | open, `renamed_file_lost` | 94 with `--all` |
 | The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
 | Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
 | Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |
