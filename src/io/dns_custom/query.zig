@@ -172,6 +172,9 @@ pub fn QueryOf(comptime IO: type) type {
             connecting,
             sending,
             receiving,
+            /// Waiting for the timer of the previous server to end, because
+            /// the next one needs it again.
+            switching_server,
             done,
         };
 
@@ -523,6 +526,7 @@ pub fn QueryOf(comptime IO: type) type {
             const self = enterCallback(ud);
             defer self.leaveCallback();
             self.timeout_in_flight = false;
+            self.continueSwitch();
             if (self.state != .receiving or !expired(result)) return .disarm;
             // This ends the recv, whose callback moves on to the next server.
             self.closeSocket();
@@ -626,7 +630,11 @@ pub fn QueryOf(comptime IO: type) type {
 
         fn rearmRecv(self: *Self) void {
             // The per-server timeout keeps running: packets we ignore must
-            // not extend it.
+            // not extend it. It may have closed the socket already.
+            if (self.socket_fd < 0) {
+                self.last_err = error.DnsTimeout;
+                return self.advanceServerOrFail();
+            }
             self.submitRecv() catch |err| {
                 self.last_err = err;
                 self.advanceServerOrFail();
@@ -641,6 +649,13 @@ pub fn QueryOf(comptime IO: type) type {
                 self.fail(self.last_err);
                 return;
             }
+            self.state = .switching_server;
+            self.continueSwitch();
+        }
+
+        fn continueSwitch(self: *Self) void {
+            if (self.state != .switching_server) return;
+            if (self.timeout_in_flight or self.cancel_timeout_in_flight) return;
             self.openSocket() catch |err| {
                 self.last_err = err;
                 self.fail(err);
@@ -702,6 +717,7 @@ pub fn QueryOf(comptime IO: type) type {
             const self = enterCallback(ud);
             defer self.leaveCallback();
             self.cancel_timeout_in_flight = false;
+            self.continueSwitch();
             return .disarm;
         }
 

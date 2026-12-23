@@ -177,6 +177,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             socket_in_flight: bool = false,
             connect_in_flight: bool = false,
             send_in_flight: bool = false,
+            /// Send again once the packet in flight is gone: the backend may
+            /// still read `send_buf`.
+            resend: bool = false,
             recv_in_flight: bool = false,
 
             const State = enum {
@@ -617,59 +620,64 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn startConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .connecting;
             slot.connect_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = Clock.realClock().now();
-
-            const pkt = udp.ConnectRequest{ .transaction_id = slot.connect_txid };
-            const encoded = pkt.encode();
-            @memcpy(slot.send_buf[0..16], &encoded);
-            slot.send_len = 16;
-
-            self.submitSendmsg(slot, slot_idx);
-            self.submitRecvmsg(slot, slot_idx);
+            self.sendRequest(slot, slot_idx);
         }
 
         fn startAnnounce(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .announcing;
             slot.request_txid = udp.generateTransactionId(self.random);
-            slot.last_send_time = Clock.realClock().now();
-
-            const req = udp.AnnounceRequest{
-                .connection_id = slot.connection_id,
-                .transaction_id = slot.request_txid,
-                .info_hash = slot.job.info_hash,
-                .peer_id = slot.job.peer_id,
-                .downloaded = slot.job.downloaded,
-                .left = slot.job.left,
-                .uploaded = slot.job.uploaded,
-                .event = slot.job.event,
-                .ip = 0,
-                .key = slot.job.key,
-                .num_want = slot.job.num_want,
-                .port = slot.job.listen_port,
-            };
-            const encoded = req.encode();
-            @memcpy(slot.send_buf[0..98], &encoded);
-            slot.send_len = 98;
-
-            self.submitSendmsg(slot, slot_idx);
-            self.submitRecvmsg(slot, slot_idx);
+            self.sendRequest(slot, slot_idx);
         }
 
         fn startScrape(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .scraping;
             slot.request_txid = udp.generateTransactionId(self.random);
+            self.sendRequest(slot, slot_idx);
+        }
+
+        /// Send the packet of the current state, and wait for the answer.
+        fn sendRequest(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.last_send_time = Clock.realClock().now();
-
-            const encoded = udp.ScrapeRequest.encodeSingle(
-                slot.connection_id,
-                slot.request_txid,
-                slot.job.info_hash,
-            );
-            @memcpy(slot.send_buf[0..36], &encoded);
-            slot.send_len = 36;
-
-            self.submitSendmsg(slot, slot_idx);
+            slot.resend = slot.send_in_flight;
+            if (!slot.resend) {
+                slot.send_len = encodeRequest(slot);
+                self.submitSendmsg(slot, slot_idx);
+            }
             self.submitRecvmsg(slot, slot_idx);
+        }
+
+        fn encodeRequest(slot: *RequestSlot) usize {
+            switch (slot.state) {
+                .connecting => {
+                    const encoded = (udp.ConnectRequest{ .transaction_id = slot.connect_txid }).encode();
+                    slot.send_buf[0..encoded.len].* = encoded;
+                    return encoded.len;
+                },
+                .announcing => {
+                    const encoded = (udp.AnnounceRequest{
+                        .connection_id = slot.connection_id,
+                        .transaction_id = slot.request_txid,
+                        .info_hash = slot.job.info_hash,
+                        .peer_id = slot.job.peer_id,
+                        .downloaded = slot.job.downloaded,
+                        .left = slot.job.left,
+                        .uploaded = slot.job.uploaded,
+                        .event = slot.job.event,
+                        .ip = 0,
+                        .key = slot.job.key,
+                        .num_want = slot.job.num_want,
+                        .port = slot.job.listen_port,
+                    }).encode();
+                    slot.send_buf[0..encoded.len].* = encoded;
+                    return encoded.len;
+                },
+                .scraping => {
+                    const encoded = udp.ScrapeRequest.encodeSingle(slot.connection_id, slot.request_txid, slot.job.info_hash);
+                    slot.send_buf[0..encoded.len].* = encoded;
+                    return encoded.len;
+                },
+                else => unreachable,
+            }
         }
 
         // ── io_uring sendmsg/recvmsg ─────────────────────────────
@@ -734,9 +742,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── CQE handlers ─────────────────────────────────────────
 
         fn handleSend(self: *Self, slot: *RequestSlot, slot_idx: u16, send_result: anyerror!usize) void {
-            _ = self;
-            _ = slot;
-            _ = slot_idx;
+            if (slot.resend) return self.sendRequest(slot, slot_idx);
             // For UDP, send completion just means the datagram was queued.
             // Errors are rare but possible.
             _ = send_result catch |err| {

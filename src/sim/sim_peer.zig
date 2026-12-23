@@ -151,6 +151,8 @@ pub const SimPeer = struct {
     /// outlive the schedule; storing here is the simplest lifetime answer.
     send_buf: [send_buf_size]u8 = undefined,
     send_in_flight: bool = false,
+    /// What is still to be sent of the message in `send_buf`.
+    unsent: []const u8 = &.{},
 
     /// Pending actions waiting for the in-flight send to drain. Sized
     /// large enough to hold the typical handshake + bitfield + a few
@@ -220,11 +222,12 @@ pub const SimPeer = struct {
     /// to put the peer's outstanding requests back in the picker pool
     /// for the remaining peers to claim.
     pub fn disconnect(self: *SimPeer) void {
-        if (self.fd >= 0) {
-            self.io.closeSocket(self.fd);
-            self.fd = -1;
-        }
+        // First, because callbacks can run inside `closeSocket`.
         self.state = .closed;
+        if (self.fd < 0) return;
+        const fd = self.fd;
+        self.fd = -1;
+        self.io.closeSocket(fd);
     }
 
     /// Drive any timing-dependent state forward. Today `step` is the
@@ -321,8 +324,7 @@ pub const SimPeer = struct {
             },
             .piece_response => |req| try self.dispatchPieceResponse(req),
             .close => {
-                self.io.closeSocket(self.fd);
-                self.state = .closed;
+                self.disconnect();
             },
         }
     }
@@ -362,8 +364,7 @@ pub const SimPeer = struct {
         // responses; handle them centrally before any work is done.
         switch (self.behavior) {
             .disconnect_after => |params| if (self.blocks_sent >= params.blocks) {
-                self.io.closeSocket(self.fd);
-                self.state = .closed;
+                self.disconnect();
                 return;
             },
             .silent_after => |params| if (self.blocks_sent >= params.blocks) {
@@ -446,6 +447,8 @@ pub const SimPeer = struct {
     fn submitSend(self: *SimPeer, buf: []const u8) !void {
         assert(!self.send_in_flight);
         self.send_in_flight = true;
+        self.unsent = buf;
+        errdefer self.send_in_flight = false;
         try self.io.send(.{ .fd = self.fd, .buf = buf }, &self.send_completion, self, sendCallback);
     }
 
@@ -505,12 +508,19 @@ pub const SimPeer = struct {
     fn sendCallback(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
         const self: *SimPeer = @ptrCast(@alignCast(ud.?));
         self.send_in_flight = false;
-        switch (result) {
-            .send => |r| _ = r catch {
+        const n = switch (result) {
+            .send => |r| r catch {
                 self.state = .closed;
                 return .disarm;
             },
             else => return .disarm,
+        };
+        if (self.state == .closed) return .disarm;
+        if (n < self.unsent.len) {
+            self.submitSend(self.unsent[n..]) catch {
+                self.state = .closed;
+            };
+            return .disarm;
         }
         // Drain any further queued actions.
         self.pumpActions() catch {

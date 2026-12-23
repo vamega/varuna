@@ -53,6 +53,11 @@ pub fn peerAcceptCompleteFor(comptime EL: type) io_interface.Callback {
                         log.warn("accept failed: {s}", .{@errorName(err)});
                         return .rearm;
                     }
+                    self.accept_pending = false;
+                    // The listener may have been restarted in the meantime.
+                    self.submitAccept() catch |submit_err| {
+                        log.err("failed to accept on the new listener: {t}", .{submit_err});
+                    };
                     return .disarm;
                 },
                 else => return .disarm,
@@ -498,6 +503,37 @@ fn handleConnectResult(self: anytype, slot: u16, res: i32) void {
     sendBtHandshake(self, slot);
 }
 
+/// Send bytes that the peer itself holds: a handshake or an MSE message. The
+/// callback submits again until everything is sent.
+fn submitUntrackedSend(self: anytype, slot: u16, bytes: []const u8) !void {
+    const peer = &self.peers[slot];
+    peer.untracked_unsent = bytes;
+    peer.untracked_send_pending = true;
+    peer.send_pending = true;
+    self.io.send(
+        .{ .fd = peer.fd, .buf = bytes },
+        &peer.send_completion,
+        self,
+        peerSendCompleteFor(@TypeOf(self.*)),
+    ) catch |err| {
+        peer.untracked_send_pending = false;
+        peer.send_pending = self.hasPendingSendForSlot(slot);
+        return err;
+    };
+}
+
+pub fn submitPeerRecv(self: anytype, slot: u16, buf: []u8) !void {
+    const peer = &self.peers[slot];
+    peer.recv_pending = true;
+    errdefer peer.recv_pending = false;
+    try self.io.recv(
+        .{ .fd = peer.fd, .buf = buf },
+        &peer.recv_completion,
+        self,
+        peerRecvCompleteFor(@TypeOf(self.*)),
+    );
+}
+
 /// Start the async MSE initiator handshake for an outbound peer.
 fn startMseInitiator(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
@@ -514,17 +550,9 @@ fn startMseInitiator(self: anytype, slot: u16) !void {
     switch (action) {
         .send => |data| {
             peer.state = .mse_handshake_send;
-            peer.mse_send_remaining = data;
-            self.io.send(
-                .{ .fd = peer.fd, .buf = data },
-                &peer.send_completion,
-                self,
-                peerSendCompleteFor(@TypeOf(self.*)),
-            ) catch {
+            submitUntrackedSend(self, slot, data) catch {
                 return error.SubmitFailed;
             };
-            peer.untracked_send_pending = true;
-            peer.send_pending = true;
         },
         else => return error.UnexpectedAction,
     }
@@ -570,17 +598,10 @@ pub fn sendBtHandshake(self: anytype, slot: u16) void {
     // MSE/PE: encrypt handshake before sending (if MSE was negotiated)
     peer.crypto.encryptBuf(peer.handshake_buf[0..68]);
 
-    self.io.send(
-        .{ .fd = peer.fd, .buf = peer.handshake_buf[0..68] },
-        &peer.send_completion,
-        self,
-        peerSendCompleteFor(@TypeOf(self.*)),
-    ) catch {
+    submitUntrackedSend(self, slot, peer.handshake_buf[0..68]) catch {
         self.removePeer(slot);
         return;
     };
-    peer.untracked_send_pending = true;
-    peer.send_pending = true;
 }
 
 /// Factory: callback for an untracked peer send (handshake / MSE /
@@ -644,42 +665,20 @@ pub fn pendingSendCompleteFor(comptime EL: type) io_interface.Callback {
 
 fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void {
     const peer = &self.peers[slot];
+    const pending_send = if (send_id != 0) self.findPendingSend(slot, send_id).? else null;
 
-    if (send_id != 0) {
-        if (self.findPendingSend(slot, send_id)) |ps| {
-            switch (ps.storage) {
-                .ghost => {
-                    self.freeOnePendingSend(slot, send_id);
-                    return;
-                },
-                else => {},
-            }
-        }
-    }
-
-    if (peer.state == .disconnecting) {
-        if (send_id != 0) self.freeOnePendingSend(slot, send_id);
-        if (send_id == 0) {
-            peer.untracked_send_pending = false;
-            self.completeDisconnectingPeerCompletion(slot);
-        }
-        return;
-    }
-
-    // Guard: if the peer slot was already freed (stale CQE from a
-    // previously-closed fd), just free the tracked buffer if any.
-    if (peer.state == .free) {
-        if (send_id != 0) self.freeOnePendingSend(slot, send_id);
-        return;
-    }
-
-    if (send_id == 0) {
+    if (pending_send) |ps| {
+        ps.in_flight = false;
+        // The peer that this belonged to is gone.
+        if (ps.abandoned) return self.freeOnePendingSend(slot, send_id);
+    } else {
         peer.untracked_send_pending = false;
+        if (peer.state == .disconnecting) return self.completeDisconnectingPeerCompletion(slot);
+        // Stale CQE from a previously-closed fd.
+        if (peer.state == .free) return;
     }
 
     if (send_res <= 0) {
-        // Check if this was a tracked send buffer -- free it on error.
-        // Only free ONE buffer: removePeer will clean up the rest.
         if (send_id != 0) self.freeOnePendingSend(slot, send_id);
         // Guard: if the peer is reconnecting (connecting state), this is a stale
         // send CQE from the previous connection's fd. Ignore it.
@@ -698,44 +697,28 @@ fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void 
         return;
     }
 
-    // Tracked send (PendingSend): handle partial / complete / failed.
-    if (send_id != 0) {
-        if (self.findPendingSend(slot, send_id)) |ps| {
-            const bytes_sent: usize = @intCast(send_res);
-            switch (self.handlePartialSend(ps, bytes_sent)) {
-                .resubmitted => {},
-                .complete => self.freeOnePendingSend(slot, send_id),
-                .failed => {
-                    self.freeOnePendingSend(slot, send_id);
-                    self.removePeer(slot);
-                    return;
-                },
-            }
-        }
+    // Finish a short send before anything else happens on the connection.
+    const bytes_sent: usize = @intCast(send_res);
+    if (pending_send) |ps| {
+        const more = self.continuePendingSend(ps, bytes_sent) catch {
+            self.removePeer(slot);
+            return;
+        };
+        if (more) return;
+        self.freeOnePendingSend(slot, send_id);
+    } else if (bytes_sent < peer.untracked_unsent.len) {
+        submitUntrackedSend(self, slot, peer.untracked_unsent[bytes_sent..]) catch self.removePeer(slot);
+        return;
     }
+    self.submitNextPendingSend(slot) catch {
+        self.removePeer(slot);
+        return;
+    };
 
-    peer.send_pending = peer.untracked_send_pending or self.hasPendingSendForSlot(slot);
+    peer.send_pending = self.hasPendingSendForSlot(slot);
 
     switch (peer.state) {
         .mse_handshake_send => {
-            // MSE initiator: handle partial send before advancing state machine
-            const bytes_sent: usize = @intCast(send_res);
-            peer.mse_send_remaining = peer.mse_send_remaining[bytes_sent..];
-            if (peer.mse_send_remaining.len > 0) {
-                // Partial send -- resubmit remaining bytes on the same untracked
-                // send_completion without advancing the state machine.
-                self.io.send(
-                    .{ .fd = peer.fd, .buf = peer.mse_send_remaining },
-                    &peer.send_completion,
-                    self,
-                    peerSendCompleteFor(@TypeOf(self.*)),
-                ) catch {
-                    self.removePeer(slot);
-                };
-                peer.untracked_send_pending = true;
-                peer.send_pending = true;
-                return;
-            }
             if (peer.mse_initiator) |mi| {
                 const action = mi.feedSend();
                 executeMseAction(self, slot, action, true);
@@ -744,21 +727,6 @@ fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void 
             }
         },
         .mse_resp_send => {
-            const bytes_sent: usize = @intCast(send_res);
-            peer.mse_send_remaining = peer.mse_send_remaining[bytes_sent..];
-            if (peer.mse_send_remaining.len > 0) {
-                self.io.send(
-                    .{ .fd = peer.fd, .buf = peer.mse_send_remaining },
-                    &peer.send_completion,
-                    self,
-                    peerSendCompleteFor(@TypeOf(self.*)),
-                ) catch {
-                    self.removePeer(slot);
-                };
-                peer.untracked_send_pending = true;
-                peer.send_pending = true;
-                return;
-            }
             if (peer.mse_responder) |mr| {
                 const action = mr.feedSend();
                 executeMseAction(self, slot, action, false);
@@ -1142,17 +1110,7 @@ fn continueInboundHandshake(self: anytype, slot: u16) void {
     @memcpy(peer.handshake_buf[0..68], &buf);
     // MSE/PE: encrypt handshake before sending
     peer.crypto.encryptBuf(peer.handshake_buf[0..68]);
-    self.io.send(
-        .{ .fd = peer.fd, .buf = peer.handshake_buf[0..68] },
-        &peer.send_completion,
-        self,
-        peerSendCompleteFor(@TypeOf(self.*)),
-    ) catch {
-        self.removePeer(slot);
-        return;
-    };
-    peer.untracked_send_pending = true;
-    peer.send_pending = true;
+    submitUntrackedSend(self, slot, peer.handshake_buf[0..68]) catch self.removePeer(slot);
 }
 
 /// Execute an MseAction returned by the async state machine.
@@ -1163,32 +1121,18 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
         .send => |data| {
             const state: PeerState = if (is_initiator) .mse_handshake_send else .mse_resp_send;
             peer.state = state;
-            peer.mse_send_remaining = data;
-            self.io.send(
-                .{ .fd = peer.fd, .buf = data },
-                &peer.send_completion,
-                self,
-                peerSendCompleteFor(@TypeOf(self.*)),
-            ) catch {
+            submitUntrackedSend(self, slot, data) catch {
                 handleMseFailure(self, slot, is_initiator);
                 return;
             };
-            peer.untracked_send_pending = true;
-            peer.send_pending = true;
         },
         .recv => |buf| {
             const state: PeerState = if (is_initiator) .mse_handshake_recv else .mse_resp_recv;
             peer.state = state;
-            self.io.recv(
-                .{ .fd = peer.fd, .buf = buf },
-                &peer.recv_completion,
-                self,
-                peerRecvCompleteFor(@TypeOf(self.*)),
-            ) catch {
+            submitPeerRecv(self, slot, buf) catch {
                 handleMseFailure(self, slot, is_initiator);
                 return;
             };
-            peer.recv_pending = true;
         },
         .complete => {
             // MSE handshake succeeded -- extract crypto state and proceed to BT handshake
@@ -1323,6 +1267,7 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
 
     // Submit async socket creation — peerSocketComplete will configure
     // the fd and chain the connect.
+    peer.connect_pending = true;
     const family = address.any.family;
     self.io.socket(
         .{ .domain = family, .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, .protocol = posix.IPPROTO.TCP },
@@ -1330,10 +1275,10 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
         self,
         peerSocketCompleteFor(@TypeOf(self.*)),
     ) catch {
+        peer.connect_pending = false;
         self.removePeer(slot);
         return;
     };
-    peer.connect_pending = true;
     if (self.half_open_count < self.max_half_open) {
         self.half_open_count += 1;
     }
@@ -1370,16 +1315,10 @@ fn startMseResponder(self: anytype, slot: u16, bytes_received: usize) void {
     if (mr.recv_offset < mse.dh_key_size) {
         peer.state = .mse_resp_recv;
         const recv_buf = mr.peer_public_key[mr.recv_offset..];
-        self.io.recv(
-            .{ .fd = peer.fd, .buf = recv_buf },
-            &peer.recv_completion,
-            self,
-            peerRecvCompleteFor(@TypeOf(self.*)),
-        ) catch {
+        submitPeerRecv(self, slot, recv_buf) catch {
             self.removePeer(slot);
             return;
         };
-        peer.recv_pending = true;
     } else {
         // Already have the full DH key -- feed it directly.
         const action = mr.feedRecv(mse.dh_key_size);

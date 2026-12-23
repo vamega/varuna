@@ -244,7 +244,11 @@ pub fn processMessage(self: anytype, slot: u16) void {
                             policy.incrementPrefetchBlocksReceived(peer, prefetch_idx);
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
-                            policy.tryFillPipeline(self, slot) catch {};
+                            if (next_dp.isComplete()) {
+                                policy.completePrefetchedPiece(self, slot, prefetch_idx);
+                            } else {
+                                policy.tryFillPipeline(self, slot) catch {};
+                            }
                         }
                     } else if (policy.prefetchBuffer(peer, prefetch_idx)) |nbuf| {
                         const start: usize = @intCast(block_offset);
@@ -455,37 +459,19 @@ fn sendUtMetadataReject(self: anytype, slot: u16, peer: *Peer, piece: u32) void 
 pub fn submitHandshakeRecv(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     const buf = peer.handshake_buf[peer.handshake_offset..68];
-    try self.io.recv(
-        .{ .fd = peer.fd, .buf = buf },
-        &peer.recv_completion,
-        self,
-        peer_handler.peerRecvCompleteFor(@TypeOf(self.*)),
-    );
-    peer.recv_pending = true;
+    return peer_handler.submitPeerRecv(self, slot, buf);
 }
 
 pub fn submitHeaderRecv(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     const buf = peer.header_buf[peer.header_offset..4];
-    try self.io.recv(
-        .{ .fd = peer.fd, .buf = buf },
-        &peer.recv_completion,
-        self,
-        peer_handler.peerRecvCompleteFor(@TypeOf(self.*)),
-    );
-    peer.recv_pending = true;
+    return peer_handler.submitPeerRecv(self, slot, buf);
 }
 
 pub fn submitBodyRecv(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     const buf = peer.body_buf orelse return error.NullBuffer;
-    try self.io.recv(
-        .{ .fd = peer.fd, .buf = buf[peer.body_offset..peer.body_expected] },
-        &peer.recv_completion,
-        self,
-        peer_handler.peerRecvCompleteFor(@TypeOf(self.*)),
-    );
-    peer.recv_pending = true;
+    return peer_handler.submitPeerRecv(self, slot, buf[peer.body_offset..peer.body_expected]);
 }
 
 pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !void {

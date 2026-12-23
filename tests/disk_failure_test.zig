@@ -183,6 +183,8 @@ const World = struct {
     fn keepDiskContents(self: *World, t: *Torrent) !void {
         const started = t.session.started.? catch return; // The files did not open.
         const fd = started.shared_fds.?[0];
+        // The start worker does this to the real file.
+        defer self.el.io.dropPageCache(fd);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
         if (self.el.io.file_state.fetchRemove(t.fd)) |kv| try self.el.io.file_state.put(fd, kv.value);
@@ -396,13 +398,15 @@ test "a write cut short is not continued after its torrent is gone" {
     try w.el.io.setFdFault(t.fd, .{ .max_write = piece_size / 4 });
     _ = try w.connectSeeder(t);
     try w.pump(5);
-    const written = w.el.io.file_state.get(t.fd).?.pending_dirty.count();
-    try testing.expect(written > 0 and written < t.data.len);
+    const written = if (w.el.io.file_state.get(t.fd)) |file| file.pending_dirty.count() else 0;
+    try testing.expect(written < t.data.len);
+    try testing.expect(w.el.pending_writes.count() > 0);
 
     t.session.stop();
     try w.pump(200);
     try testing.expectEqual(0, w.el.pending_writes.count());
-    try testing.expectEqual(written, w.el.io.file_state.get(t.fd).?.pending_dirty.count());
+    // Each write that was in flight may still reach the file, once.
+    try testing.expect(w.el.io.file_state.get(t.fd).?.pending_dirty.count() <= piece_count * piece_size / 4);
 }
 
 test "a torrent can be removed while it is rechecked" {
