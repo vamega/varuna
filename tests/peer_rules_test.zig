@@ -1044,6 +1044,30 @@ test "every peer that sent a bad block for a piece is banned, and no other" {
     try testing.expect(!s.isBanned(honest));
 }
 
+test "the peer that ends a shared piece is not blamed for the block of another one" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    const bad = try seeder(s);
+    const honest = try seeder(s);
+    try s.deliver(bad, 0, 0, .corrupt);
+    try s.deliver(honest, 0, 1, .good);
+    try testing.expect(!s.tracker.isPieceComplete(0));
+    try testing.expectEqual(0, s.el.peers[honest.slot].hashfails);
+}
+
+test "a banned peer loses its other connections too" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    const bad = try seeder(s);
+    // For another torrent it would come from the same address.
+    const again = try s.connect(.they_dialed);
+    s.el.peers[again.slot].address = bad.address;
+    for (0..4) |_| try s.deliver(bad, 0, 0, .corrupt);
+    try s.run();
+    try testing.expect(s.isBanned(bad));
+    try testing.expect(!s.isConnected(again));
+}
+
 test "a peer that always sends bad blocks cannot spoil a shared piece for good" {
     // Before, the piece was shared every time, was wrong every time, and
     // nobody was to blame.

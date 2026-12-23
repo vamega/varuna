@@ -1335,4 +1335,34 @@
         .old = ".buf_offset = @intCast(overlap_start - run_start),",
         .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",
     },
+    .{
+        .name = "blame-the-last-sender",
+        .file = "src/io/peer_policy.zig",
+        .old = "sb.sentAlone(torrent_id, result.piece_index, result.piece_buf, p.address) else true)",
+        .new = "sb.sentAlone(torrent_id, result.piece_index, result.piece_buf, p.address) or true else true)",
+    },
+    .{
+        .name = "banned-peer-kept-on-other-torrents",
+        .file = "src/io/peer_policy.zig",
+        .old = "                            self.ban_list_dirty.store(true, .release);\n                        }",
+        .new = "                        }",
+    },
+    .{
+        .name = "wrong-piece-shared-again",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (dp.one_peer_only and dp.peer_count > 0) continue;",
+        .new = "",
+    },
+    .{
+        .name = "dialed-in-peer-owes-for-ever",
+        .file = "src/io/peer_policy.zig",
+        .old = "peer.inflight_requests > 0 and\n            peer.request_started_at > 0",
+        .new = "peer.inflight_requests > 0 and peer.mode != .inbound and\n            peer.request_started_at > 0",
+    },
+    .{
+        .name = "sequential-skips-for-good",
+        .file = "src/torrent/piece_tracker.zig",
+        .old = "if (skipped == null) skipped = index;",
+        .new = "if (skipped == null and index > 99999) skipped = index;",
+    },
 }

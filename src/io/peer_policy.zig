@@ -1947,11 +1947,13 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         }
     };
     const FakeTorrentContext = struct {
+        wasted_bytes: u64 = 0,
         session: ?*FakeSession,
         piece_tracker: ?*PieceTracker,
         disk: @import("disk_failure.zig").Health = .{},
     };
     const FakeLoop = struct {
+        smart_ban: ?*SmartBan = null,
         allocator: std.mem.Allocator,
         peers: []Peer,
         downloading_pieces: dp_mod.DownloadingPieceMap = .{},
