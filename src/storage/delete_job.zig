@@ -65,6 +65,7 @@ pub const DeleteJob = struct {
         read_dir,
         close_dir,
         remove_dir,
+        close_canceled,
         done,
     };
 
@@ -226,8 +227,9 @@ pub const DeleteJob = struct {
         if (self.progress().state != .running or self.io_pending) return;
 
         if (self.cancel_requested.load(.acquire)) {
-            self.completeEventLoop(.canceled);
-            return;
+            const idx = self.lastOpenFrame() orelse return self.completeEventLoop(.canceled);
+            self.event_stage = .close_canceled;
+            return self.submitClose(io, self.dir_frames.items[idx].fd);
         }
 
         switch (self.event_stage) {
@@ -238,6 +240,7 @@ pub const DeleteJob = struct {
             .read_dir => try self.submitReadDir(io),
             .close_dir => try self.submitCloseDir(io),
             .remove_dir => try self.submitRemoveDir(io),
+            .close_canceled => {}, // Only after a cancel, which is above.
             .done => self.completeEventLoop(.succeeded),
         }
     }
@@ -314,6 +317,14 @@ pub const DeleteJob = struct {
                     self.dir_frames.items[idx].phase = .remove_dir;
                     self.event_stage = .remove_dir;
                 }
+            },
+            .close_canceled => {
+                switch (result) {
+                    .close => |r| r catch |err| self.recordBestEffortError(err),
+                    else => return error.UnexpectedDeleteJobCompletion,
+                }
+                const idx = self.lastOpenFrame() orelse return error.UnexpectedDeleteJobCompletion;
+                self.dir_frames.items[idx].fd = -1;
             },
             .remove_dir => {
                 var removed = false;
@@ -407,8 +418,12 @@ pub const DeleteJob = struct {
 
     fn submitCloseDir(self: *DeleteJob, io: anytype) !void {
         const idx = self.currentFrameIndex() orelse return error.UnexpectedDeleteJobCompletion;
+        return self.submitClose(io, self.dir_frames.items[idx].fd);
+    }
+
+    fn submitClose(self: *DeleteJob, io: anytype, fd: posix.fd_t) !void {
         self.io_pending = true;
-        io.close(.{ .fd = self.dir_frames.items[idx].fd }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        io.close(.{ .fd = fd }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
@@ -472,6 +487,15 @@ pub const DeleteJob = struct {
     fn currentFrameIndex(self: *DeleteJob) ?usize {
         if (self.dir_frames.items.len == 0) return null;
         return self.dir_frames.items.len - 1;
+    }
+
+    fn lastOpenFrame(self: *DeleteJob) ?usize {
+        var idx = self.dir_frames.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.dir_frames.items[idx].fd >= 0) return idx;
+        }
+        return null;
     }
 
     fn currentFrameStage(self: *DeleteJob) EventStage {
@@ -634,6 +658,37 @@ test "DeleteJob: single-file delete keeps save root" {
 
     try simExpectMissing(&io, "/downloads/piece.bin");
     try simExpectExists(&io, "/downloads");
+}
+
+test "DeleteJob: a canceled job closes the directories that it reads" {
+    const testing = std.testing;
+
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+
+    try simMkdir(&io, "/downloads");
+    try simMkdir(&io, "/downloads/root");
+    try simMkdir(&io, "/downloads/root/sub");
+    try simSeedFile(&io, "/downloads/root/sub/piece.bin", "piece-data");
+
+    var files = [_]DeleteJob.File{.{ .relative_path = "root/sub/piece.bin" }};
+    const job = try DeleteJob.createForFiles(testing.allocator, 1, "/downloads", &files);
+    defer job.destroy();
+    try job.startOnEventLoop(null, null);
+
+    // Both `root` and `root/sub` are open.
+    var ticks: u32 = 0;
+    while (job.dir_frames.items.len < 2 or job.dir_frames.items[1].fd < 0) : (ticks += 1) {
+        try testing.expect(ticks < 64);
+        job.tickOnEventLoop(&io);
+        try io.tick(1);
+    }
+
+    job.requestCancel();
+    try expectSimEventLoopEventuallyState(job, &io, .canceled, 64);
+    // A directory that stays open counts as an error.
+    try testing.expectEqual(@as(u32, 0), job.progress().errors_seen);
+    try simExpectExists(&io, "/downloads/root/sub");
 }
 
 const SimIO = @import("../io/sim_io.zig").SimIO;

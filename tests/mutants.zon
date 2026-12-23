@@ -454,6 +454,12 @@
         .new = "",
     },
     .{
+        .name = "canceled-delete-leaves-directories-open",
+        .file = "src/storage/delete_job.zig",
+        .old = "            if (self.dir_frames.items[idx].fd >= 0) return idx;",
+        .new = "            if (self.dir_frames.items[idx].fd >= 0 and false) return idx;",
+    },
+    .{
         .name = "move-files-before-saved",
         .file = "src/daemon/session_manager.zig",
         .old = "                .waiting => return,\n                .saved => {},\n                // A cancelled",
