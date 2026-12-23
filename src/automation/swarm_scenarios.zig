@@ -270,7 +270,8 @@ fn runTorrentList(shell: *Shell, dir: []const u8) !void {
 /// Speed limits slow a transfer down to about the limit, for either side.
 fn runLimits(shell: *Shell, dir: []const u8) !void {
     const fixture = try Fixture.create(shell, dir, unused_tracker, 6);
-    const limit = 6 * mib;
+    // So low that a busy machine without a limiter is still far faster.
+    const limit = 2 * mib;
     // A limiter may send one second's worth at once.
     const fastest = @as(f64, @floatFromInt(Fixture.total_size - limit)) / limit;
     for ([_][]const u8{ "upload", "download" }, 0..) |side, i| {
