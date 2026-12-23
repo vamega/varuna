@@ -1492,6 +1492,18 @@ pub fn build(b: *std.Build) void {
         const sim_daemon_cmd = b.addRunArtifact(sim_daemon_exe);
         sim_daemon_cmd.addPassthruArgs();
         sim_daemon_step.dependOn(&sim_daemon_cmd.step);
+
+        // Fixed seeds, each run twice: the same seed must give the same run.
+        const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
+        sim_short_cmd.addArgs(&.{ "--seeds", "1..12", "--jobs", "4", "--twice", "--require", "--quick" });
+        b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
+        test_step.dependOn(&sim_short_cmd.step);
+
+        const sim_long_cmd = b.addRunArtifact(sim_daemon_exe);
+        sim_long_cmd.addArgs(&.{ "--seeds", "1..1000000", "--minutes", "10", "--require", "--keep-going" });
+        sim_long_cmd.has_side_effects = true;
+        sim_long_cmd.addPassthruArgs();
+        b.step("sim-daemon-long", "Simulate whole daemons for 10 minutes; -- --minutes N changes that").dependOn(&sim_long_cmd.step);
         b.step("sim-daemon-build", "Build the whole-daemon simulator").dependOn(&b.addInstallArtifact(sim_daemon_exe, .{}).step);
     }
 
