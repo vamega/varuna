@@ -25,24 +25,39 @@ const Remote = struct {
     completion: ifc.Completion = .{},
     buf: [2048]u8 = undefined,
     len: usize = 0,
+    expects: enum { http_request, handshake },
 
     /// The next socket that the event loop opens leads here.
     fn listen(self: *Remote) !void {
         const pair = try self.io.createSocketpair();
         try self.io.enqueueSocketResult(pair[0]);
         self.near, self.fd = pair;
-        try self.io.recv(.{ .fd = self.fd, .buf = &self.buf }, &self.completion, self, received);
+        try self.receive();
+    }
+
+    fn receive(self: *Remote) !void {
+        try self.io.recv(.{ .fd = self.fd, .buf = self.buf[self.len..] }, &self.completion, self, received);
+    }
+
+    /// The bytes may arrive in pieces.
+    fn isComplete(self: *const Remote) bool {
+        return switch (self.expects) {
+            .http_request => std.mem.endsWith(u8, self.buf[0..self.len], "\r\n\r\n"),
+            .handshake => self.len >= 68,
+        };
     }
 
     fn received(ctx: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
         const self: *Remote = @ptrCast(@alignCast(ctx.?));
-        self.len = result.recv catch 0;
+        const n = result.recv catch 0;
+        self.len += n;
+        if (n > 0 and !self.isComplete()) self.receive() catch {};
         return .disarm;
     }
 
     fn wait(self: *const Remote, el: *EventLoop) ![]const u8 {
         for (0..patience) |_| {
-            if (self.len > 0) return self.buf[0..self.len];
+            if (self.isComplete()) return self.buf[0..self.len];
             try el.tick();
         }
         return error.NothingArrived;
@@ -105,8 +120,8 @@ fn expectPeers(head: []const u8, body: []const u8) !void {
         t.session.effective_trackers.deinit(allocator);
         t.loaded.deinit(allocator);
     };
-    var trackers: [3]Remote = @splat(.{ .io = &el.io });
-    var peers: [3]Remote = @splat(.{ .io = &el.io });
+    var trackers: [3]Remote = @splat(.{ .io = &el.io, .expects = .http_request });
+    var peers: [3]Remote = @splat(.{ .io = &el.io, .expects = .handshake });
     for (&torrents, &trackers, &peers, 0..) |*torrent, *tracker, *peer, i| {
         try torrent.init(&el, executor, 'a' + @as(u8, @intCast(i)));
         ready += 1;
