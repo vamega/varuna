@@ -47,6 +47,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - **Shared multi-torrent event loop**: all torrents on one EventLoop thread with TorrentContext per torrent.
 - **Dynamic shared-torrent registry**: the shared EventLoop now uses dynamic slot storage, free-list reuse, `u32` torrent IDs, and hashed info-hash lookup instead of the old fixed 64-slot table.
 - **Work outlives torrents and peers safely**: a torrent id holds an index and a generation, and is never given out twice. Peer slots have a generation count. So a late hash result, read or write finds no torrent or peer instead of the next one. `removeTorrent` also drops partly downloaded pieces. A recheck keeps the pieces that are downloaded while it runs, and a peer that chokes us leaves its piece to others. Tests: `tests/peer_rules_test.zig`, `tests/disk_failure_test.zig`. Details: `progress-reports/2026-12-23-simulation-bugs.md`.
+- **Stable torrent queue**: every torrent that runs, is checked, fetches metadata or has its files moved holds its slot, finished ones as uploads. So the queue changes a torrent once per user action or finished download. Details: `progress-reports/2026-12-23-simulation-bugs-2.md`.
 - **Shared announce ring**: tracker announces reuse a single ring instead of spawning per-announce threads. The blocking `multi_announce.zig` thread pool has been removed; all tracker I/O goes through the ring-based `TrackerExecutor` and `UdpTrackerExecutor`.
 - **Per-torrent announce handoff**: background tracker callbacks now queue discovered peers against the correct `torrent_id` instead of using one global mailbox, and background reannounce/scrape fan out across the full effective tracker set (metainfo plus overrides).
 - **Async torrent startup**: `doStart()` split into background-thread phase (SQLite+parse only) and event-loop phase. Piece verification uses io_uring reads pipelined through `AsyncRecheck` (4 concurrent pieces) with hasher pool for SHA. Announce scheduling uses timerfd for jittered delay. Background thread exits in milliseconds.
@@ -339,6 +340,8 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
+- **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. It logs both paths and downloads again. To keep the data, stop the torrent, move the file into the folder, and recheck.
+- **Queued torrents after queueing is turned off** stay queued until they are resumed.
 - **Magnet links, what is missing**: links with only a v2 hash (`btmh`), the parameters `x.pe` and `ws`, and metadata over an encrypted or a uTP connection. Before the metadata is there, varuna cannot know that a torrent is private, so the DHT may be asked for it, as libtorrent does. The search stops when the metadata says so.
 - Disk I/O that never completes (a hung NFS mount or a dying drive) is not detected: the torrent waits, and its requests keep their queue slots. A fix needs a deadline and a cancel for each disk operation.
 - Torrents on the same broken disk each find the error on their own. Stopping them together needs grouping by `st_dev`, and so does a request limit for each disk.

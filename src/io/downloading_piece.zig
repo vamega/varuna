@@ -126,6 +126,15 @@ pub const DownloadingPiece = struct {
         }
     }
 
+    /// Release one block, if it is requested from this peer.
+    pub fn releaseBlock(self: *DownloadingPiece, block_index: u32, peer_slot: u16) void {
+        const bi = &self.block_infos[block_index];
+        if (bi.state != .requested or bi.peer_slot != peer_slot) return;
+        bi.state = .none;
+        bi.peer_slot = 0;
+        if (self.blocks_requested > 0) self.blocks_requested -= 1;
+    }
+
     /// Returns the count of blocks in .none state (available for requesting).
     pub fn unrequestedCount(self: *const DownloadingPiece) u16 {
         var count: u16 = 0;

@@ -511,6 +511,92 @@ test "a missing disk stops the torrent, and the next start finds everything" {
     try testing.expectEqual(0, (try daemon.sm.getStats(&content.hex)).progress);
 }
 
+test "a torrent whose file is outside its folder stops and names both paths" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const data: [piece_size]u8 = @splat('d');
+    var hash: [20]u8 = undefined;
+    Sha1.hash(&data, &hash, .{});
+    const info = try std.fmt.allocPrint(arena, "d5:filesld6:lengthi{d}e4:pathl5:a.bineee4:name4:lone12:piece lengthi{d}e6:pieces20:{s}e", .{ piece_size, piece_size, &hash });
+    var info_hash: [20]u8 = undefined;
+    Sha1.hash(info, &info_hash, .{});
+    const hex = std.fmt.bytesToHex(info_hash, .lower);
+    try world.tmp.dir.makeDir("data");
+    try world.tmp.dir.writeFile(.{ .sub_path = "data/a.bin", .data = &data });
+    try world.apply(&.{ .{ .add = .{ .torrent = .{
+        .info_hash = info_hash,
+        .source = .{ .metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info}) },
+        .name = "lone",
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }, .{ .pieces_added = .{ .info_hash = info_hash, .pieces = &.{0} } } });
+
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&hex);
+    try testing.expectEqual(.@"error", stats.state);
+    for ([_][]const u8{ "data/lone/a.bin", "data/a.bin" }) |path| {
+        try testing.expect(std.mem.find(u8, stats.error_msg.?, world.path(path)) != null);
+    }
+    try testing.expect(!world.exists("data/lone"));
+
+    // It seeds once the user has moved the file.
+    try world.tmp.dir.makeDir("data/lone");
+    try testing.expectEqual(0, std.c.rename(
+        try arena.dupeSentinel(u8, world.path("data/a.bin"), 0),
+        try arena.dupeSentinel(u8, world.path("data/lone/a.bin"), 0),
+    ));
+    try daemon.sm.resumeTorrent(&hex);
+    try daemon.settle();
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&hex)).state);
+}
+
+test "the queue knows which torrents of the last run are finished before they start" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const names = [_][]const u8{ "seed1", "download1", "seed2", "download2" };
+    var contents: [names.len]*Content = undefined;
+    for (&contents, names) |*content, name| {
+        content.* = try Content.init(arena, name);
+        try content.*.write(world.tmp.dir, "data");
+        const finished = std.mem.startsWith(u8, name, "seed");
+        try world.apply(&.{ .{ .add = .{ .torrent = .{
+            .info_hash = content.*.info_hash,
+            .source = .{ .metainfo = content.*.metainfo },
+            .name = name,
+            .save_path = world.path("data"),
+            .added_on = 1,
+            // An older version did not save when a seed was finished.
+            .completed_on = 0,
+            .run_state = .running,
+            .files_created = true,
+        } } }, .{ .pieces_added = .{ .info_hash = content.*.info_hash, .pieces = if (finished) &.{ 0, 1, 2, 3, 4, 5 } else &.{0} } } });
+    }
+    const daemon = try Daemon.create(&world);
+    defer daemon.stop();
+    daemon.sm.queue_manager.config = .{ .enabled = true, .max_active_downloads = 1, .max_active_uploads = 1, .max_active_torrents = -1 };
+    try daemon.sm.restoreTorrents();
+    for (0..5_000) |_| {
+        try daemon.pass();
+        var active: usize = 0;
+        for (contents) |content| {
+            const session = daemon.sm.sessions.get(&content.hex) orelse continue;
+            active += @intFromBool(session.state != .queued and session.state != .paused);
+        }
+        try testing.expect(active <= 2);
+        if (daemon.isIdle()) break;
+    } else return error.DaemonNeverIdle;
+    for (contents, [_]State{ .seeding, .downloading, .queued, .queued }) |content, state| {
+        try testing.expectEqual(state, (try daemon.sm.getStats(&content.hex)).state);
+    }
+    try testing.expectEqual(names.len, daemon.sm.queue_manager.queue.items.len);
+}
+
 test "a missing disk stops a download that has no finished piece yet" {
     var world = try World.init();
     defer world.deinit();

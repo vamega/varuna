@@ -577,6 +577,27 @@ test "blocks lost to a choke are requested again" {
     try testing.expectEqual(@as(usize, 4), r.requestsFor(0));
 }
 
+test "blocks whose request could not be sent are requested again" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 4 * block_size });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{0x80}});
+    s.el.peers[r.slot].peer_choking = false;
+    try testing.expect(s.tracker.claimSpecificPiece(0));
+
+    // There is no memory for the message.
+    const free = s.el.pending_send_pool.free_head;
+    s.el.pending_send_pool.free_head = null;
+    try varuna.io.peer_policy.startPieceDownload(&s.el, r.slot, 0);
+    s.el.pending_send_pool.free_head = free;
+    try testing.expectEqual(@as(usize, 0), r.requestsFor(0));
+
+    try s.run();
+    try testing.expectEqual(@as(usize, 4), r.requestsFor(0));
+    for (0..4) |block| try s.deliver(r, 0, @intCast(block), .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+}
+
 /// Connects a peer that has all pieces and lets us download.
 fn seederOfAll(s: *Swarm) !*Remote {
     const r = try s.connect(.they_dialed);

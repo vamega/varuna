@@ -268,7 +268,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         const Self = @This();
         const EventLoop = event_loop_mod.EventLoopOf(IO);
         const PieceStore = storage.writer.PieceStoreOf(IO);
-        const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
+        pub const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
         const AsyncRecheck = EventLoop.AsyncRecheck;
         const AsyncMetadataFetch = EventLoop.AsyncMetadataFetch;
@@ -394,6 +394,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Timestamp when the torrent completed downloading (all pieces have).
         /// 0 means not yet completed. Used to compute seeding time accurately.
         completion_on: i64 = 0,
+        /// What `isFinished` said when the piece tracker was freed.
+        was_finished: ?bool = null,
 
         // Sequential download mode (stored, but actual piece picking depends on workstream B)
         sequential_download: bool = false,
@@ -710,6 +712,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
+        /// Whether nothing is left to download, as far as is known. A torrent that
+        /// is not loaded yet counts as what it was before.
+        pub fn isFinished(self: *Self) bool {
+            if (self.state == .seeding) return true;
+            if (self.piece_tracker) |*pt| return pt.isComplete();
+            return self.was_finished orelse (self.completion_on > 0);
+        }
+
         /// Apply a stop that came during a check. The main loop calls this after
         /// the check and before the torrent gets peers or announces.
         pub fn applyPauseRequest(self: *Self) void {
@@ -837,11 +847,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.resume_pieces = pieces;
         }
 
-        /// Whether a start would find all pieces, so that the torrent seeds.
-        pub fn hasAllPieces(self: *Self) bool {
-            if (self.piece_tracker) |*pt| return pt.isComplete();
-            const pieces = self.resume_pieces orelse return false;
-            return self.piece_count > 0 and pieces.count == self.piece_count;
+        fn describeFileOutsideFolder(self: *Self, path: []const u8) ?[]const u8 {
+            const loaded = if (self.session) |*s| s else return null;
+            const old_path = (storage.manifest.pathWithoutFolder(self.allocator, loaded.manifest, loaded.metainfo) catch return null) orelse return null;
+            defer self.allocator.free(old_path);
+            return std.fmt.allocPrint(self.allocator, "the file belongs at {s} but is at {s}, where an older version put it. Move it, and start the torrent again", .{ path, old_path }) catch null;
         }
 
         /// Show `failure` as the reason this torrent stopped. Caller must
@@ -852,7 +862,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 self.save_path;
             self.clearErrorMessage();
-            self.error_message = std.fmt.allocPrint(self.allocator, "{f}", .{failure.report(path)}) catch null;
+            self.error_message = if (failure.err == error.FileOutsideFolder)
+                self.describeFileOutsideFolder(path)
+            else
+                std.fmt.allocPrint(self.allocator, "{f}", .{failure.report(path)}) catch null;
             self.state = .@"error";
             std.log.warn("torrent {s} stopped: {s}", .{
                 self.info_hash_hex, self.error_message orelse @errorName(failure.err),
@@ -1318,6 +1331,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // In-place bitfield/bytes_complete update. Holds the
             // PieceTracker's own mutex internally so EL-side reads serialise
             // safely against this swap.
+            const downloaded_some = recheck.written.count > 0;
             const pt = &(self.piece_tracker orelse return);
             if (self.shared_event_loop) |sel| have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &recheck.complete_pieces);
             pt.applyRecheckResult(&recheck.complete_pieces, recheck_bytes_complete);
@@ -1328,11 +1342,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             if (recheck_bytes_complete == session.totalSize()) {
-                self.state = .seeding;
-                self.noteCompletion();
                 // Phase 2 of the piece-hash lifecycle: full verification means
                 // we don't need the SHA-1 table for the rest of the seed.
                 session.freePieces();
+                if (downloaded_some) {
+                    // The download ended during the recheck. The next
+                    // `checkSeedTransition` tells the tracker.
+                    self.state = .downloading;
+                    return;
+                }
+                self.state = .seeding;
+                self.noteCompletion();
                 log.info("force-recheck (live): all pieces valid, entering seed mode", .{});
             } else {
                 self.state = .downloading;
@@ -1868,6 +1888,22 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.background_init_done.store(false, .release);
         }
 
+        /// Versions before 2026-12-23 left out the folder of a torrent whose
+        /// `files` list has one entry. Returns whether its file is still there and
+        /// not where it belongs. A torrent that is new here starts without pieces
+        /// anyway. One of the last run must stop: its pieces are not in a new file.
+        fn isFileOutsideFolder(self: *const Self, session: *const session_mod.Session) !bool {
+            const old_path = try storage.manifest.pathWithoutFolder(self.allocator, session.manifest, session.metainfo) orelse return false;
+            defer self.allocator.free(old_path);
+            const file = session.manifest.files[0];
+            if (fs.cwd().access(file.full_path, .{})) |_| return false else |_| {}
+            const old = fs.cwd().statFile(old_path) catch return false;
+            if (old.kind != .file or old.size != file.length) return false;
+            std.log.warn("torrent {s}: its file belongs at {s} but is at {s}, where an older version put it. " ++
+                "It is not used there. Stop the torrent, move the file, and recheck.", .{ self.info_hash_hex, file.full_path, old_path });
+            return true;
+        }
+
         /// Background thread phase: parse the torrent, open its files, and for a
         /// new torrent see what the resume DB knows. Does NOT do piece
         /// verification (that moves to the event loop via AsyncRecheck)
@@ -1879,6 +1915,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             errdefer started.deinit(self.allocator);
             const session = &started.session;
 
+            const is_outside_folder = try self.isFileOutsideFolder(session);
+            if (is_outside_folder and self.files_created and !self.recreate_files) {
+                failure.* = .{ .operation = .open, .err = error.FileOutsideFolder, .file_index = 0 };
+                return error.FileOutsideFolder;
+            }
             if (!self.resume_loaded) self.loadResumeState(&started);
             if (!self.recreate_files) try self.checkFiles(&started, failure);
 
@@ -1987,6 +2028,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.store = null;
             }
             if (self.piece_tracker) |*pt| {
+                self.was_finished = pt.isComplete();
                 pt.deinit(self.allocator);
                 self.piece_tracker = null;
             }
@@ -2173,7 +2215,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         /// None of the callbacks runs after this.
-        fn cancelTrackerRequests(self: *Self) void {
+        pub fn cancelTrackerRequests(self: *Self) void {
             while (self.tracker_requests.pop()) |request| switch (request.handle) {
                 .http => |handle| self.tracker_executor.?.cancel(handle),
                 .udp => |handle| self.udp_tracker_executor.?.cancel(handle),
