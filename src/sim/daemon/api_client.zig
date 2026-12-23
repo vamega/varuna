@@ -153,6 +153,7 @@ pub const Client = struct {
         const status = std.fmt.parseInt(u16, head[9..12], 10) catch w.fail("api-bad-http", "{s}", .{head});
         const length = std.fmt.parseInt(usize, header(head, "Content-Length") orelse
             w.fail("api-bad-http", "{s} {s}: no Content-Length: {s}", .{ c.method, c.path, head }), 10) catch w.fail("api-bad-http", "{s}", .{head});
+        if (header(head, @import("hostile.zig").injected) != null) w.fail("injected-header", "{s} {s}: {s}", .{ c.method, c.path, head });
         if (text.len < end + 4 + length) return;
         const body = gpa.dupe(u8, text[end + 4 ..][0..length]) catch @panic("OOM");
         defer gpa.free(body);

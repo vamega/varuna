@@ -368,6 +368,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.move_saved = restored.move_target.len > 0;
             try self.dropRemovedLabels(session);
             session.force_start = restored.run_state == .forced;
+            session.stopped_by_user = restored.run_state == .stopped;
             try self.sessions.put(&session.info_hash_hex, session);
 
             // The user must look at the error first.
@@ -882,6 +883,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 else
                     session.resume_db_path = self.resume_db_path;
                 session.state = .paused;
+                session.stopped_by_user = options.stopped;
                 session.sequential_download = options.sequential_download;
                 session.first_last_piece_prio = options.first_last_piece_prio;
                 try self.sessions.put(hash, session);
@@ -1193,6 +1195,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.resume_after_move = false;
+            session.stopped_by_user = true;
             session.pause();
             session.savePatch(.{ .run_state = .stopped });
 
@@ -1207,6 +1210,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            session.stopped_by_user = false;
             session.savePatch(.{ .run_state = .running });
             if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
             self.startSessionLocked(session, false);
@@ -1468,7 +1472,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) return error.TorrentBusy;
             // A stopped torrent is checked, and then stays stopped.
-            const stopped = session.state == .paused or session.pause_requested;
+            const stopped = session.stopped_by_user or session.state == .paused or session.pause_requested;
 
             const took_live = session.forceRecheckLive() catch |err| blk: {
                 std.log.warn("forceRecheck: live path failed ({s}), falling back to stop+start", .{@errorName(err)});
@@ -2820,6 +2824,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            session.stopped_by_user = false;
             session.savePatch(.{ .run_state = if (enabled) .forced else .running });
             if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
             self.startSessionLocked(session, enabled);

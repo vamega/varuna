@@ -424,6 +424,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Start again when the running move ends.
         resume_after_move: bool = false,
+        /// The user stopped it. An error can hide that from `state`.
+        stopped_by_user: bool = false,
 
         /// Apply the running move without waiting for a commit request.
         commit_move: bool = false,

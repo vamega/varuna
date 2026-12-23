@@ -164,6 +164,10 @@ pub const Tracker = struct {
         if (!std.mem.eql(u8, method, "GET") or std.mem.indexOf(u8, request, "Host: ") == null)
             w.fail("bad-http-request", "{s} got: {s}", .{ self.host.name, request });
 
+        var lines = std.mem.splitAny(u8, request, "\r\n");
+        while (lines.next()) |header| if (std.mem.startsWith(u8, header, @import("hostile.zig").injected))
+            w.fail("injected-header", "{s} got: {s}", .{ self.host.name, request });
+
         const fate_now = self.fate();
         w.log("{s}: {s} from {d}.{d}.{d}.{d}: {s}", .{
             self.host.name,   target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len],

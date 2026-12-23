@@ -85,6 +85,16 @@ pub const Counter = enum {
     datagrams_lost,
     short_transfers,
     slow_disk_ops,
+    /// Requests with strange values, and torrent files with strange fields.
+    hostile_calls,
+    crafted_torrents,
+    /// A name, category or path with special characters came back unchanged.
+    texts_kept,
+    /// Operations that failed because of a broken or full disk.
+    disk_errors,
+    full_disks,
+    /// Torrents that stopped with an error because of that.
+    torrents_stopped,
     files_verified,
     shutdowns,
     /// Exits with no operation of a tracker request in flight. Only these are
@@ -660,6 +670,11 @@ pub const World = struct {
                 _ = self.ops.swapRemove(rec.id);
             } else i += 1;
         }
+        self.closeAll(host);
+    }
+
+    /// The kernel does this when a process ends.
+    pub fn closeAll(self: *World, host: *Host) void {
         for (host.fds.items) |*slot| {
             if (slot.*) |object| switch (object) {
                 .tcp => |t| if (t.state == .listening) self.hangUp(t) else t.reset(),
