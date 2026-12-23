@@ -55,7 +55,9 @@ pub const vc_bytes = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
 
 /// Maximum padding length per the spec (512 bytes).
 pub const max_pad_len: u16 = 512;
-pub const max_initial_payload_len: u16 = 512;
+/// The initial payload is one BitTorrent handshake. libtorrent sends its handshake
+/// this way, and it rejects a longer payload too.
+pub const max_initial_payload_len: u16 = 68;
 
 /// Crypto method flags.
 pub const crypto_plaintext: u32 = 0x01;
@@ -1013,7 +1015,8 @@ pub const MseResponderHandshake = struct {
     scan_len: usize = 0,
     scan_recv_buf: [64]u8 = undefined, // temp recv chunk
     req1_found: bool = false,
-    req1_end: usize = 0,
+    /// Start of the bytes in scan_buf that no later phase has used yet.
+    scan_pos: usize = 0,
 
     // req2 xor req3
     req2_xor_req3: [20]u8 = undefined,
@@ -1031,7 +1034,7 @@ pub const MseResponderHandshake = struct {
 
     // IA
     ia_len: u16 = 0,
-    ia_buf: [512]u8 = undefined, // max IA we expect
+    ia_buf: [max_initial_payload_len]u8 = undefined,
     ia_offset: usize = 0,
 
     // Result
@@ -1144,26 +1147,16 @@ pub const MseResponderHandshake = struct {
                     while (check_start + 20 <= self.scan_len) : (check_start += 1) {
                         if (std.mem.eql(u8, self.scan_buf[check_start .. check_start + 20], &self.expected_req1)) {
                             self.req1_found = true;
-                            self.req1_end = check_start + 20;
+                            self.scan_pos = check_start + 20;
                             break;
                         }
                     }
                 }
 
                 if (self.req1_found) {
-                    // Now get req2_xor_req3 (20 bytes after req1)
-                    const already_have = self.scan_len - self.req1_end;
-                    if (already_have >= 20) {
-                        @memcpy(&self.req2_xor_req3, self.scan_buf[self.req1_end .. self.req1_end + 20]);
-                        return self.processReq2();
-                    }
-                    // Need more bytes for req2
-                    if (already_have > 0) {
-                        @memcpy(self.req2_xor_req3[0..already_have], self.scan_buf[self.req1_end..self.scan_len]);
-                    }
-                    self.req2_offset = already_have;
                     self.phase = .recv_req2;
-                    return .{ .recv = self.req2_xor_req3[self.req2_offset..20] };
+                    self.req2_offset = 0;
+                    return self.take(&self.req2_xor_req3);
                 }
 
                 if (self.scan_len >= max_pad_len + 40) {
@@ -1206,12 +1199,8 @@ pub const MseResponderHandshake = struct {
                 // Recv PadC + len(IA)
                 self.remaining_len = self.pad_c_len + 2;
                 self.remaining_offset = 0;
-                if (self.remaining_len > 0) {
-                    self.phase = .recv_pad_c_ia_len;
-                    return .{ .recv = self.remaining_buf[0..self.remaining_len] };
-                }
-                // No PadC, len(IA) = 0 (shouldn't happen, always 2 bytes)
-                return self.buildAndSendResponse();
+                self.phase = .recv_pad_c_ia_len;
+                return self.take(self.remaining_buf[0..self.remaining_len]);
             },
             .recv_pad_c_ia_len => {
                 self.remaining_offset += n;
@@ -1223,23 +1212,19 @@ pub const MseResponderHandshake = struct {
                     dec.process(self.remaining_buf[0..self.remaining_len], self.remaining_buf[0..self.remaining_len]);
                 }
                 self.ia_len = std.mem.readInt(u16, self.remaining_buf[self.pad_c_len..][0..2], .big);
-                if (self.ia_len > max_initial_payload_len or self.ia_len > self.ia_buf.len) {
-                    return .{ .failed = .initial_payload_too_large };
-                }
+                if (self.ia_len > max_initial_payload_len) return .{ .failed = .initial_payload_too_large };
 
                 if (self.ia_len > 0) {
                     self.phase = .recv_ia;
                     self.ia_offset = 0;
-                    const recv_len = @min(@as(usize, self.ia_len), self.ia_buf.len);
-                    return .{ .recv = self.ia_buf[0..recv_len] };
+                    return self.take(self.ia_buf[0..self.ia_len]);
                 }
                 return self.buildAndSendResponse();
             },
             .recv_ia => {
                 self.ia_offset += n;
                 if (self.ia_offset < self.ia_len) {
-                    const recv_len = @min(@as(usize, self.ia_len) - self.ia_offset, self.ia_buf.len - self.ia_offset);
-                    return .{ .recv = self.ia_buf[self.ia_offset .. self.ia_offset + recv_len] };
+                    return .{ .recv = self.ia_buf[self.ia_offset..self.ia_len] };
                 }
                 // Decrypt IA
                 if (self.dec_cipher) |*dec| {
@@ -1273,68 +1258,19 @@ pub const MseResponderHandshake = struct {
         self.enc_cipher = Rc4.initDiscardBep6(&key_b); // encrypt our data
 
         // Now recv encrypted header (VC + crypto_provide + len(PadC))
-        // Check if we have leftover data from the scan buffer
-        const enc_start = self.req1_end + 20;
-        if (enc_start < self.scan_len) {
-            // We have leftover bytes from the scan -- use them for enc_header
-            const leftover = self.scan_len - enc_start;
-            if (leftover >= 14) {
-                @memcpy(&self.enc_header, self.scan_buf[enc_start .. enc_start + 14]);
-                self.enc_header_offset = 14;
-                // Process enc_header immediately
-                if (self.dec_cipher) |*dec| {
-                    dec.process(&self.enc_header, &self.enc_header);
-                }
-                if (!std.mem.eql(u8, self.enc_header[0..8], &vc_bytes)) return .{ .failed = .invalid_vc };
-
-                const crypto_provide_val = std.mem.readInt(u32, self.enc_header[8..12], .big);
-                self.pad_c_len = std.mem.readInt(u16, self.enc_header[12..14], .big);
-                if (self.pad_c_len > max_pad_len) return .{ .failed = .padding_too_large };
-
-                const crypto_select = selectCryptoMethod(crypto_provide_val, self.mode) orelse
-                    return .{ .failed = .no_crypto_method_available };
-                self.crypto_method = crypto_select;
-
-                // Handle further leftover for PadC + len(IA)
-                const after_header = enc_start + 14;
-                const leftover2 = if (after_header < self.scan_len) self.scan_len - after_header else 0;
-                self.remaining_len = self.pad_c_len + 2;
-                self.remaining_offset = 0;
-
-                if (leftover2 >= self.remaining_len) {
-                    @memcpy(self.remaining_buf[0..self.remaining_len], self.scan_buf[after_header .. after_header + self.remaining_len]);
-                    self.remaining_offset = self.remaining_len;
-                    if (self.dec_cipher) |*dec| {
-                        dec.process(self.remaining_buf[0..self.remaining_len], self.remaining_buf[0..self.remaining_len]);
-                    }
-                    self.ia_len = std.mem.readInt(u16, self.remaining_buf[self.pad_c_len..][0..2], .big);
-                    if (self.ia_len > max_initial_payload_len or self.ia_len > self.ia_buf.len) {
-                        return .{ .failed = .initial_payload_too_large };
-                    }
-                    if (self.ia_len > 0) {
-                        self.phase = .recv_ia;
-                        self.ia_offset = 0;
-                        return .{ .recv = self.ia_buf[0..@min(@as(usize, self.ia_len), self.ia_buf.len)] };
-                    }
-                    return self.buildAndSendResponse();
-                } else if (leftover2 > 0) {
-                    @memcpy(self.remaining_buf[0..leftover2], self.scan_buf[after_header..self.scan_len]);
-                    self.remaining_offset = leftover2;
-                }
-
-                self.phase = .recv_pad_c_ia_len;
-                return .{ .recv = self.remaining_buf[self.remaining_offset..self.remaining_len] };
-            } else {
-                // Partial enc_header from leftover
-                @memcpy(self.enc_header[0..leftover], self.scan_buf[enc_start..self.scan_len]);
-                self.enc_header_offset = leftover;
-            }
-        } else {
-            self.enc_header_offset = 0;
-        }
-
         self.phase = .recv_enc_header;
-        return .{ .recv = self.enc_header[self.enc_header_offset..14] };
+        self.enc_header_offset = 0;
+        return self.take(&self.enc_header);
+    }
+
+    /// Fills `want` for the current phase. The scan for req1 may have read past it,
+    /// so those bytes come first and the socket gives the rest.
+    fn take(self: *MseResponderHandshake, want: []u8) MseAction {
+        const n = @min(want.len, self.scan_len - self.scan_pos);
+        if (n == 0) return .{ .recv = want };
+        @memcpy(want[0..n], self.scan_buf[self.scan_pos..][0..n]);
+        self.scan_pos += n;
+        return self.feedRecv(n);
     }
 
     /// Build the crypto response and send it.
@@ -1372,6 +1308,12 @@ pub const MseResponderHandshake = struct {
             .decrypt = self.dec_cipher,
             .crypto_method = crypto_rc4,
         };
+    }
+
+    /// What the peer sent inside the handshake, decrypted: the first bytes of its
+    /// stream (valid only after successful handshake).
+    pub fn initialPayload(self: *const MseResponderHandshake) []const u8 {
+        return self.ia_buf[0..self.ia_len];
     }
 
     /// Get the matched info-hash (valid only after successful handshake).
@@ -2082,7 +2024,6 @@ test "MseResponderHandshake unknown info-hash fails" {
     hs.shared_secret = computeSharedSecret(priv_b, pub_a);
     hs.expected_req1 = hashReq1(hs.shared_secret);
     hs.expected_req3 = hashReq3(hs.shared_secret);
-    hs.req1_end = 0;
     hs.scan_len = 0;
 
     // Build req2_xor_req3 for the actual info_hash (not the wrong one)

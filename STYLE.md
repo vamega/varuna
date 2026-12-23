@@ -447,10 +447,13 @@ Asserts that the algorithm computes the right answer on the right inputs. No asy
 no `removePeer` reaping, no socket timing — just the bare data structure being driven through
 its state space.
 
-Canonical example: `tests/sim_smart_ban_protocol_test.zig` runs the smart-ban Phase 0
-trust-points decay/recovery + ban-at-threshold logic against scripted SimPeers, all in
-process, all synchronous. Locks in the *what*: trust goes 0 → -2 → -4 → -6 → -8 across
-four hash failures; banning fires at `<= -7`; honest peers' trust never drops.
+Canonical example: the trust-point tests in `src/io/peer_policy.zig`. Locks in the *what*:
+trust goes 0 → -2 → -4 → -6 → -8 across four hash failures; banning fires at `<= -7`.
+Test the production function, never a copy of it: a copy cannot fail when production breaks.
+
+When a plain model of the data structure exists, prefer a property test. `tests/property.zig`
+runs random commands, shrinks a failure and prints the seed; see
+`tests/piece_tracker_property_test.zig` and `tests/utp_property_test.zig`.
 
 ### 2. Integration test — real EventLoop, sim-driven, deterministic, multiple seeds
 

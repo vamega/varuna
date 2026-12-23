@@ -1,6 +1,7 @@
 const std = @import("std");
 const Shell = @import("shell.zig");
 const api_compat = @import("api_compat.zig");
+const mutants = @import("mutants.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
@@ -294,6 +295,8 @@ pub fn main(init: std.process.Init) !void {
         try runDockerConformance(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "api-compat")) {
         try api_compat.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "mutants")) {
+        try mutants.run(&shell, args[2..]);
     } else {
         std.debug.print("unknown automation command: {s}\n", .{args[1]});
         printUsage();
@@ -331,6 +334,7 @@ fn printUsage() void {
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
         \\  api-compat     compare the WebAPI with qBittorrent's
+        \\  mutants        seed known bugs and report the ones the tests miss
         \\
         \\real-torrents useful options:
         \\  --duration <seconds>      default 600
