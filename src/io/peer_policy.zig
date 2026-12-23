@@ -16,6 +16,7 @@ const MerkleCache = @import("../torrent/merkle_cache.zig").MerkleCache;
 const Hasher = @import("hasher.zig").Hasher;
 const utp_handler = @import("utp_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
+const have = @import("have.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
 const disk_io = @import("disk_io.zig");
 const SmartBan = @import("../net/smart_ban.zig").SmartBan;
@@ -1812,6 +1813,7 @@ pub fn onPieceVerifiedAndPersisted(
     const sess: *session_mod.Session = @constCast(sess_const);
     const pt = tc.piece_tracker orelse return;
 
+    have.note(self, tc, piece_index);
     for (self.rechecks.items) |rc| {
         if (rc.session == sess_const) rc.notePieceWritten(piece_index);
     }

@@ -177,6 +177,8 @@ pub const SimPeer = struct {
     handshakes_received: u32 = 0,
     interesteds_received: u32 = 0,
     requests_received: u32 = 0,
+    /// The pieces that `have` messages were about.
+    told: std.StaticBitSet(64) = .empty,
 
     pub const InitOpts = struct {
         io: *SimIO,
@@ -583,7 +585,11 @@ pub const SimPeer = struct {
                     try self.pumpActions();
                 }
             },
-            4 => {}, // have — accepted, ignored
+            4 => { // have
+                if (body.len != 4) return error.MalformedHave;
+                const piece = std.mem.readInt(u32, body[0..4], .big);
+                if (piece < self.told.capacity()) self.told.set(piece);
+            },
             5 => {}, // bitfield — accepted, ignored (we're the seeder)
             6 => { // request
                 if (body.len != 12) return error.MalformedRequest;

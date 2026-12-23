@@ -190,11 +190,11 @@ test "a timed-out HTTP request reports at once and leaves its slot usable" {
     const conn = try h.acceptRequest(server);
     defer posix.close(conn);
 
-    var healthy = Outcome{};
-    _ = try h.executor.submit(httpJob(&healthy, url, null));
     h.executor.slots[0].deadline = 0;
     h.executor.tick();
     try testing.expectEqual(@as(?anyerror, error.RequestTimedOut), stalled.err);
+    var healthy = Outcome{};
+    _ = try h.executor.submit(httpJob(&healthy, url, null));
 
     // The late answer must reach neither the finished request nor its successor.
     _ = posix.send(conn, "HTTP/1.1 404 No\r\nContent-Length: 4\r\n\r\nlate", posix.MSG.NOSIGNAL) catch 0;
@@ -563,6 +563,54 @@ test "a web seed that answers after its timeout does not write into the freed pi
     // Without the fix the body lands in the buffer that was just freed.
     _ = posix.send(conn, "HTTP/1.1 206 P\r\nContent-Length: 1048576\r\n\r\n" ++ @as([1024]u8, @splat('x')), posix.MSG.NOSIGNAL) catch 0;
     for (0..settle_ticks) |_| try tickLoop(&el);
+}
+
+test "the web seed requests of a removed torrent end at once" {
+    const allocator = testing.allocator;
+    const piece_len = 1024 * 1024;
+    const server = try Server.init(posix.SOCK.STREAM);
+    defer server.deinit();
+    const torrent = std.fmt.comptimePrint("d8:announce14:http://tracker4:infod6:lengthi{d}e4:name5:x.bin" ++
+        "12:piece lengthi{d}e6:pieces20:", .{ piece_len, piece_len }) ++ @as([20]u8, @splat('h')) ++ "ee";
+    const session = try Session.load(allocator, torrent, "unused");
+    defer session.deinit(allocator);
+    var none = try varuna.bitfield.Bitfield.init(allocator, 1);
+    defer none.deinit(allocator);
+    var pieces = try PieceTracker.init(allocator, 1, piece_len, piece_len, &none, 0);
+    defer pieces.deinit(allocator);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x.bin", .{server.port});
+
+    // The second time the program ends in the middle of the download.
+    for ([_]bool{ true, false }) |remove| {
+        var el = EventLoop.initBare(allocator, 0) catch return error.SkipZigTest;
+        defer el.deinit();
+        const executor = try EventLoop.HttpExecutor.create(allocator, &el.io, .{});
+        defer executor.destroy();
+        el.http_executor = executor;
+        const torrent_id = try el.addTorrent(&session, &pieces, &.{-1}, @splat('p'));
+        const seeds = try allocator.create(WebSeedManager); // owned by the event loop
+        seeds.* = try WebSeedManager.init(allocator, &.{url}, "x.bin", false, session.metainfo.files, piece_len, piece_len);
+        el.getTorrentContext(torrent_id).?.web_seed_manager = seeds;
+
+        const conn = for (0..patience) |_| {
+            try tickLoop(&el);
+            break posix.accept(server.fd, null, null, 0) catch continue;
+        } else return error.TestTimedOut;
+        defer posix.close(conn);
+        _ = try posix.send(conn, "HTTP/1.1 206 P\r\nContent-Length: 1048576\r\n\r\n" ++ @as([1024]u8, @splat('x')), posix.MSG.NOSIGNAL);
+        for (0..settle_ticks) |_| try tickLoop(&el);
+        if (!remove) continue;
+
+        el.removeTorrent(torrent_id);
+        for (&el.web_seed_slots) |*slot| try testing.expectEqual(.free, slot.state);
+        try testing.expect(pieces.claimSpecificPiece(0));
+        pieces.releasePiece(0);
+        for (0..settle_ticks) |_| try tickLoop(&el);
+        for (executor.slots) |*slot| try testing.expectEqual(.free, slot.state);
+        _ = posix.send(conn, &@as([1024]u8, @splat('x')), posix.MSG.NOSIGNAL) catch 0;
+        for (0..settle_ticks) |_| try tickLoop(&el);
+    }
 }
 
 fn tickLoop(el: *EventLoop) !void {

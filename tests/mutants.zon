@@ -570,8 +570,8 @@
     .{
         .name = "checking-torrent-holds-no-slot",
         .file = "src/daemon/queue_manager.zig",
-        .old = "                .paused, .stopped, .@\"error\" => return null,\n                .checking, .metadata_fetching, .downloading",
-        .new = "                .paused, .stopped, .@\"error\", .checking, .metadata_fetching => return null,\n                .downloading",
+        .old = "                .checking, .metadata_fetching, .downloading, .seeding, .queued => {},\n            }\n            if (!self",
+        .new = "                .checking, .metadata_fetching => return null,\n                .downloading, .seeding, .queued => {},\n            }\n            if (!self",
     },
     .{
         .name = "queued-seed-counts-as-download",
@@ -612,8 +612,8 @@
     .{
         .name = "web-seed-refused-piece-kept",
         .file = "src/io/web_seed_handler.zig",
-        .old = "            if (tc.piece_tracker) |pt| pt.releasePiece(piece_index);\n            continue;\n        };\n        submitted",
-        .new = "            continue;\n        };\n        submitted",
+        .old = "        defer if (!queued) if (tc.piece_tracker) |pt| pt.releasePiece(piece_index);\n",
+        .new = "        defer std.debug.assert(queued or !queued);\n",
     },
     .{
         .name = "unsent-request-keeps-block",
@@ -626,5 +626,41 @@
         .file = "src/daemon/torrent_session.zig",
         .old = "const downloaded_some = recheck.written.count > 0;",
         .new = "const downloaded_some = recheck.written.count > recheck.piece_count;",
+    },
+    .{
+        .name = "silent-tracker-takes-all-slots",
+        .file = "src/io/request_queue.zig",
+        .old = "if (server.active >= if (server.answers > 0) self.limit else 1) continue;",
+        .new = "",
+    },
+    .{
+        .name = "silent-tracker-asked-for-each-torrent",
+        .file = "src/io/http_executor.zig",
+        .old = "if (server_is_down) while",
+        .new = "if (server_is_down and self.slots.len == 0) while",
+    },
+    .{
+        .name = "peers-not-told-new-pieces",
+        .file = "src/io/peer_policy.zig",
+        .old = "    have.note(self, tc, piece_index);\n",
+        .new = "",
+    },
+    .{
+        .name = "peers-not-told-what-recheck-found",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &recheck.complete_pieces);",
+        .new = "have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &pt.complete);",
+    },
+    .{
+        .name = "web-seed-outlives-torrent",
+        .file = "src/io/event_loop.zig",
+        .old = "            web_seed_handler.cancelTorrent(self, torrent_id);\n",
+        .new = "",
+    },
+    .{
+        .name = "utp-peer-outlives-connection",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);",
+        .new = "",
     },
 }
