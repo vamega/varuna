@@ -486,7 +486,7 @@
     .{
         .name = "torrent-size-unlimited",
         .file = "src/torrent/metainfo.zig",
-        .old = "if (total > std.math.maxInt(i64)) return error.TorrentTooLarge;",
+        .old = "if (total > std.math.maxInt(i64) - part) return error.TorrentTooLarge;",
         .new = "",
     },
     .{
