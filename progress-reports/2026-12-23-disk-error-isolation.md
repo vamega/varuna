@@ -43,6 +43,8 @@ A real daemon also ran two torrents, one on a 20 MiB tmpfs that was filled. That
 - `epoll_mmap` and `kqueue_mmap` can still die from SIGBUS.
 - If a disk is unmounted, resuming creates the files in the empty mount directory.
 - Shutdown can wait up to 4 s for a retry timer.
+- In endgame a peer can be asked for a piece whose write is still in flight, so a slow disk causes duplicate downloads. This is older than this change; it stops while a disk operation waits to retry.
+- One of about 130 runs of the whole test program failed, and its log was lost. The new tests alone passed 480 runs under load.
 
 ## Key References
 
