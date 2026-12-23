@@ -450,37 +450,19 @@ fn sendUtMetadataReject(self: anytype, slot: u16, peer: *Peer, piece: u32) void 
 pub fn submitHandshakeRecv(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     const buf = peer.handshake_buf[peer.handshake_offset..68];
-    try self.io.recv(
-        .{ .fd = peer.fd, .buf = buf },
-        &peer.recv_completion,
-        self,
-        peer_handler.peerRecvCompleteFor(@TypeOf(self.*)),
-    );
-    peer.recv_pending = true;
+    return peer_handler.submitPeerRecv(self, slot, buf);
 }
 
 pub fn submitHeaderRecv(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     const buf = peer.header_buf[peer.header_offset..4];
-    try self.io.recv(
-        .{ .fd = peer.fd, .buf = buf },
-        &peer.recv_completion,
-        self,
-        peer_handler.peerRecvCompleteFor(@TypeOf(self.*)),
-    );
-    peer.recv_pending = true;
+    return peer_handler.submitPeerRecv(self, slot, buf);
 }
 
 pub fn submitBodyRecv(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     const buf = peer.body_buf orelse return error.NullBuffer;
-    try self.io.recv(
-        .{ .fd = peer.fd, .buf = buf[peer.body_offset..peer.body_expected] },
-        &peer.recv_completion,
-        self,
-        peer_handler.peerRecvCompleteFor(@TypeOf(self.*)),
-    );
-    peer.recv_pending = true;
+    return peer_handler.submitPeerRecv(self, slot, buf[peer.body_offset..peer.body_expected]);
 }
 
 pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !void {

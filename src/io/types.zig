@@ -191,10 +191,9 @@ pub const Peer = struct {
     mse_rejected: bool = false,
     // Track whether we're in MSE fallback (reconnecting without MSE)
     mse_fallback: bool = false,
-    // Remaining bytes to send for the current MSE send operation.
-    // Used to handle partial sends during MSE handshake without prematurely
-    // advancing the state machine.
-    mse_send_remaining: []const u8 = &.{},
+    // What is still to be sent of the message on `send_completion`. The state
+    // machine only advances once all of it was sent.
+    untracked_unsent: []const u8 = &.{},
     // Remaining buffer to fill for the current MSE recv operation on ordered
     // stream transports that do not submit a backend recv for each MSE chunk.
     mse_recv_remaining: []u8 = &.{},
