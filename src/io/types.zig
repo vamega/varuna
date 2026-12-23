@@ -150,6 +150,8 @@ pub const Peer = struct {
     current_piece: ?u32 = null,
     piece_buf: ?[]u8 = null,
     torrent_peer_index: ?u16 = null,
+    /// How many of the torrent's `new_pieces` this peer has been told.
+    new_pieces_told: u32 = 0,
     idle_peer_index: ?u16 = null,
     active_peer_index: ?u16 = null,
     blocks_received: u32 = 0,
@@ -297,6 +299,8 @@ pub const TorrentContext = struct {
     // Slots of peers currently attached to this torrent.
     peer_slots: std.ArrayList(u16) = std.ArrayList(u16).empty,
     torrent_peer_list_index: ?u32 = null,
+    /// Pieces that not all peers know about yet, see `have.zig`.
+    new_pieces: std.ArrayList(u32) = .empty,
 
     // In-memory peer candidates discovered by tracker, DHT, PEX, or API.
     // This is not persisted to disk; it only prevents discovery results
