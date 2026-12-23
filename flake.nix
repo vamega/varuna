@@ -32,12 +32,35 @@
             pkgs.pkg-config
             pkgs.git
           ];
+          # Debug builds link the prebuilt BoringSSL above instead of compiling
+          # vendor/boringssl. Release builds ignore this; see build.zig.
+          defaultEnv.VARUNA_DEBUG_TLS = "system_boringssl";
+          # All checkouts share one Zig cache, so a new worktree reuses finished
+          # builds. Zig never deletes old entries, and deleting only some of them
+          # breaks later builds. So each day gets a new cache, and only today's
+          # and yesterday's are kept.
+          sharedZigCache = ''
+            if [ -z "''${ZIG_LOCAL_CACHE_DIR:-}" ]; then
+              zig_caches="''${XDG_CACHE_HOME:-$HOME/.cache}/varuna-zig"
+              today=$(date +%F)
+              yesterday=$(date -d yesterday +%F)
+              for dir in "$zig_caches"/20??-??-??; do
+                case "''${dir##*/}" in
+                  "$today" | "$yesterday" | "20??-??-??") ;;
+                  *) rm -rf "$dir" ;;
+                esac
+              done
+              export ZIG_LOCAL_CACHE_DIR="$zig_caches/$today"
+              unset zig_caches today yesterday dir
+            fi
+          '';
         in
         {
           default = pkgs.mkShell {
             packages = defaultPackages;
+            env = defaultEnv;
 
-            shellHook = ''
+            shellHook = sharedZigCache + ''
               echo "varuna devshell — zig $(zig version)"
             '';
           };
@@ -48,8 +71,9 @@
               pkgs.perf
               pkgs.qbittorrent-nox
             ];
+            env = defaultEnv;
 
-            shellHook = ''
+            shellHook = sharedZigCache + ''
               echo "varuna performance devshell — zig $(zig version)"
             '';
           };

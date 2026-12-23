@@ -62,8 +62,8 @@ pub fn build(b: *std.Build) void {
     const tls_backend = b.option(
         TlsBackend,
         "tls",
-        "TLS backend: 'boringssl' compiles vendored BoringSSL (default), 'system_boringssl' links libssl/libcrypto from the host/dev shell, 'none' disables TLS",
-    ) orelse .boringssl;
+        "TLS backend: 'boringssl' compiles vendored BoringSSL, 'system_boringssl' links libssl/libcrypto from the host/dev shell, 'none' disables TLS. Default: 'boringssl', except that native debug builds use $VARUNA_DEBUG_TLS when it is set (the Nix dev shells set it to 'system_boringssl')",
+    ) orelse defaultTlsBackend(b, target, optimize);
 
     const crypto_backend = b.option(
         CryptoBackend,
@@ -1831,6 +1831,24 @@ const DnsBackend = enum {
     /// non-executor callers that still expect the threadpool-compatible shape.
     custom,
 };
+
+/// Compiling BoringSSL takes most of a clean debug build, and each new worktree
+/// repeats it. `VARUNA_DEBUG_TLS` lets a dev shell that ships a prebuilt copy
+/// use it instead. Release and cross builds ignore the variable, so what gets
+/// distributed always contains the vendored, pinned version.
+fn defaultTlsBackend(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) TlsBackend {
+    if (optimize != .debug or !target.query.isNative()) return .boringssl;
+    // Zig does not track environment variables, so build.zig must run every time
+    // for a change to take effect. `-Dtls` avoids that.
+    b.graph.poisonCache();
+    const name = b.graph.environ_map.get("VARUNA_DEBUG_TLS") orelse return .boringssl;
+    return std.meta.stringToEnum(TlsBackend, name) orelse
+        std.debug.panic("VARUNA_DEBUG_TLS is '{s}'; expected boringssl, system_boringssl or none", .{name});
+}
 
 /// TLS backend selection.
 pub const TlsBackend = enum {

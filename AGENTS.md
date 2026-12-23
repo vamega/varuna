@@ -57,6 +57,26 @@ Required local setup:
 - `vendor/boringssl` and `vendor/c-ares` initialized for default bundled builds, or use the system-link build flags with matching system packages
 - do not add checked-in `libsqlite3.so` symlinks; use system SQLite from the distro/Nix dev shell or pass Zig `--search-prefix`
 
+### Build speed and disk use
+
+Build inside `nix develop`. The shell sets two variables that matter here:
+- `VARUNA_DEBUG_TLS=system_boringssl`: native debug builds link a prebuilt BoringSSL instead of compiling it. Release and cross builds always compile `vendor/boringssl`. Pass `-Dtls=boringssl` to test the vendored copy in a debug build.
+- `ZIG_LOCAL_CACHE_DIR=~/.cache/varuna-zig/<date>`: all checkouts share one Zig cache per day, so a new worktree reuses finished builds. Entering a shell deletes caches older than yesterday.
+
+To work faster:
+- run one part of the suite with `zig build test -Dtest-filter="part of a name"` or a focused step such as `test-safety`
+- pass `-j1` on small machines; one compile of the test program needs about 1 GB of memory
+- do not use `-fno-llvm` on aarch64; Zig 0.17.1 then uses memory without limit
+
+To check and free space:
+- `du -sh ~/.cache/varuna-zig/* .zig-cache .claude/worktrees/*/.zig-cache perf/output`
+- every edit and rebuild adds roughly 200 MB, and Zig never deletes any of it
+- delete a whole cache directory, never some of its `o/` entries: Zig then fails with `FileNotFound`. A full rebuild takes about 30 s on x86_64 and 100 s on a 2-core aarch64 machine
+- do not delete a cache while another build uses it
+- `.zig-cache/` in a checkout is used by builds outside the Nix shell and for test temporary files
+- `perf/output/` keeps downloaded payloads of performance runs; remove runs you no longer need
+- when a worktree is finished, delete its `.zig-cache/` or remove the worktree
+
 ### Worktree setup
 
 `git worktree add` does NOT auto-populate submodules — they start empty in the new tree. After creating a worktree, run:
