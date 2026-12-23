@@ -118,6 +118,18 @@ pub const SmartBan = struct {
         try self.pending_attributions.put(key, .{ .block_peers = block_peers });
     }
 
+    /// Whether this peer sent every block of the piece, so that nobody else
+    /// can be the reason if the hash is wrong. Call it before `onPieceFailed`.
+    pub fn sentAlone(self: *const SmartBan, torrent_id: u32, piece_index: u32, piece_buf: []const u8, address: net.Address) bool {
+        // Only pieces that several peers may share have an attribution.
+        const attribution = self.pending_attributions.get(attributionKey(torrent_id, piece_index, piece_buf)) orelse return true;
+        for (attribution.block_peers) |maybe| {
+            const from = maybe orelse return false;
+            if (!from.eql(address)) return false;
+        }
+        return true;
+    }
+
     /// Called when a piece fails hash verification.  Computes per-block
     /// SHA-1 digests from the corrupt piece buffer and stores records
     /// keyed by (torrent_id, piece_index, block_index).  The attribution
@@ -473,4 +485,24 @@ test "smart ban: same piece overlapping hash jobs keep independent attribution" 
     try testing.expect(bad[0].eql(corrupt_peer));
     try testing.expectEqual(@as(usize, 0), sb.pendingAttributionCount());
     try testing.expectEqual(@as(usize, 0), sb.recordCount());
+}
+
+test "a peer sent a piece alone only if every block is from it" {
+    const allocator = std.testing.allocator;
+    var sb = SmartBan.init(allocator);
+    defer sb.deinit();
+    const a = try net.Address.parseIp4("10.0.0.1", 6881);
+    const b = try net.Address.parseIp4("10.0.0.2", 6881);
+    const cases = [_]struct { peers: [2]?net.Address, alone: bool }{
+        .{ .peers = .{ a, a }, .alone = true },
+        .{ .peers = .{ b, a }, .alone = false },
+        .{ .peers = .{ null, a }, .alone = false },
+    };
+    const buf: [32 * 1024]u8 = @splat(0);
+    for (cases, 0..) |case, i| {
+        const piece: u32 = @intCast(i);
+        try sb.snapshotAttribution(0, piece, &buf, try allocator.dupe(?net.Address, &case.peers));
+        try std.testing.expectEqual(case.alone, sb.sentAlone(0, piece, &buf, a));
+    }
+    try std.testing.expect(sb.sentAlone(0, 9, &buf, a));
 }

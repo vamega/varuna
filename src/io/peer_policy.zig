@@ -1192,6 +1192,15 @@ pub fn processHashResults(self: anytype) void {
         } else {
             tc.wasted_bytes +%= @as(u64, @intCast(result.piece_buf.len));
 
+            // The peer that sent the last block is to blame only if it sent
+            // all the others too. In a shared piece, smart ban finds the bad
+            // block when the piece is right the next time.
+            const contributor: ?*Peer = if (isWebSeedSentinelSlot(result.slot)) null else &self.peers[result.slot];
+            const alone = if (contributor) |p|
+                (if (self.smart_ban) |sb| sb.sentAlone(torrent_id, result.piece_index, result.piece_buf, p.address) else true)
+            else
+                false;
+
             // Smart Ban Phase 1: record per-block hashes + peer attribution
             // from the failed piece BEFORE freeing the buffer.  When the
             // piece is re-downloaded and passes, we'll compare block hashes
@@ -1208,16 +1217,16 @@ pub fn processHashResults(self: anytype) void {
             // Smart Ban Phase 0: penalize peer on hash failure.
             // Skip web seed sentinel slots -- those are handled by
             // WebSeedManager.markFailure with its own backoff.
-            if (!isWebSeedSentinelSlot(result.slot)) {
-                const contributor = &self.peers[result.slot];
-                if (contributor.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
-                    const should_ban = penalizePeerTrust(contributor);
+            if (alone) {
+                const peer = contributor.?;
+                if (peer.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
+                    const should_ban = penalizePeerTrust(peer);
                     if (should_ban) {
                         log.warn("banning peer {f} (slot {d}): trust_points={d}, hashfails={d}", .{
-                            contributor.address, result.slot, contributor.trust_points, contributor.hashfails,
+                            peer.address, result.slot, peer.trust_points, peer.hashfails,
                         });
                         if (self.ban_list) |bl| {
-                            _ = bl.banIp(contributor.address, "smart ban: too many hash failures", .manual) catch {};
+                            _ = bl.banIp(peer.address, "smart ban: too many hash failures", .manual) catch {};
                         }
                         self.removePeer(result.slot);
                     }
