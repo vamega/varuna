@@ -2,7 +2,8 @@ const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const server = @import("server.zig");
 const auth = @import("auth.zig");
-const multipart = @import("multipart.zig");
+const params_mod = @import("params.zig");
+const Params = params_mod.Params;
 const sync_mod = @import("sync.zig");
 const json_response = @import("json_body.zig");
 const json_mod = @import("json.zig");
@@ -59,7 +60,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                     return withCors(.{ .status = 500, .body = "{\"error\":\"internal\"}" });
                 request.body = owned_body.?;
             }
-            const route_path = pathWithoutQuery(request.path);
+            const query_start = std.mem.indexOfScalar(u8, request.path, '?') orelse request.path.len;
+            const route_path = request.path[0..query_start];
 
             // CORS preflight
             if (std.mem.eql(u8, request.method, "OPTIONS")) {
@@ -71,9 +73,16 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 };
             }
 
+            var params_storage = Params.parse(allocator, request) catch |err| return withCors(switch (err) {
+                error.OutOfMemory => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
+                error.MalformedMultipart => .{ .status = 400, .body = "{\"error\":\"malformed multipart body\"}" },
+            });
+            defer params_storage.deinit();
+            const params = &params_storage;
+
             // Auth endpoints are always accessible
             if (std.mem.eql(u8, route_path, "/api/v2/auth/login") and std.mem.eql(u8, request.method, "POST")) {
-                return self.handleLogin(allocator, request.body);
+                return self.handleLogin(allocator, params);
             }
             if (std.mem.eql(u8, route_path, "/api/v2/auth/logout")) {
                 return withCors(self.handleLogout(request.cookie_sid));
@@ -103,7 +112,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/setPreferences") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleSetPreferences(allocator, request.body));
+                return withCors(self.handleSetPreferences(allocator, params));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/defaultSavePath")) {
@@ -111,7 +120,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.startsWith(u8, route_path, "/api/v2/app/shutdown") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleShutdown(allocator, request.path, request.body));
+                return withCors(self.handleShutdown(params));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/info")) {
@@ -135,20 +144,20 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/setDownloadLimit") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleSetGlobalDlLimit(allocator, request.body));
+                return withCors(self.handleSetGlobalDlLimit(params));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/setUploadLimit") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleSetGlobalUlLimit(allocator, request.body));
+                return withCors(self.handleSetGlobalUlLimit(params));
             }
 
             // ── Ban management endpoints ──────────────────────────
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/banPeers") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleBanPeers(allocator, request.body));
+                return withCors(self.handleBanPeers(params));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/unbanPeers") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleUnbanPeers(allocator, request.body));
+                return withCors(self.handleUnbanPeers(allocator, params));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/bannedPeers")) {
@@ -156,37 +165,33 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/importBanList") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleImportBanList(allocator, request.body, request.content_type));
+                return withCors(self.handleImportBanList(allocator, params));
             }
 
             if (std.mem.startsWith(u8, route_path, "/api/v2/varuna/torrents/move")) {
-                return withCors(self.handleVarunaMove(allocator, request.method, request.path, request.body));
+                return withCors(self.handleVarunaMove(allocator, request.method, route_path, params));
             }
 
             if (std.mem.startsWith(u8, route_path, "/api/v2/torrents/")) {
-                const action = request.path["/api/v2/torrents/".len..];
-                return withCors(self.handleTorrents(allocator, request.method, action, request.body, request.content_type));
+                const action = route_path["/api/v2/torrents/".len..];
+                return withCors(self.handleTorrents(allocator, request.method, action, params));
             }
 
             if (std.mem.startsWith(u8, route_path, "/api/v2/sync/maindata")) {
-                return withCors(self.handleSyncMaindata(allocator, request.path));
+                return withCors(self.handleSyncMaindata(allocator, params));
             }
 
             if (std.mem.startsWith(u8, route_path, "/api/v2/sync/torrentPeers")) {
-                return withCors(self.handleSyncTorrentPeers(allocator, request.path));
+                return withCors(self.handleSyncTorrentPeers(allocator, params));
             }
 
             return withCors(.{ .status = 404, .body = "{\"error\":\"not found\"}" });
         }
 
-        fn handleLogin(self: *Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
-            var body_params = FormParams.parse(allocator, body) catch
-                return withCors(.{ .status = 500, .body = "{\"error\":\"internal\"}" });
-            defer body_params.deinit();
-
-            const username = extractParam(&body_params, "username") orelse
+        fn handleLogin(self: *Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const username = params.get("username") orelse
                 return withCors(.{ .status = 400, .body = "missing username" });
-            const password = extractParam(&body_params, "password") orelse
+            const password = params.get("password") orelse
                 return withCors(.{ .status = 400, .body = "missing password" });
 
             if (!std.mem.eql(u8, username, self.api_username) or !std.mem.eql(u8, password, self.api_password)) {
@@ -236,72 +241,53 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             });
         }
 
-        fn handleTorrents(self: *const Self, allocator: std.mem.Allocator, method: []const u8, action: []const u8, body: []const u8, content_type: ?[]const u8) server.Response {
-            // Split action from query string (e.g. "files?hash=abc" -> "files", "hash=abc")
-            const query_sep = std.mem.indexOf(u8, action, "?");
-            const action_name = if (query_sep) |q| action[0..q] else action;
-            const query = if (query_sep) |q| action[q + 1 ..] else "";
-
-            // For GET endpoints, parameters come from query string; for POST, from body.
-            // Some GET endpoints use query params (hash=...), so merge them.
-            // The `params` variable provides a unified source for parameter extraction.
-            // An uploaded file is not a form: text inside it must not set parameters.
-            const is_file = multipart.isMultipart(content_type) or isBencodedDictionary(body);
-            const form = if (is_file) "" else body;
-            var body_params = FormParams.parse(allocator, form) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params.deinit();
-            var query_params = FormParams.parse(allocator, query) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer query_params.deinit();
-            const params = if (form.len > 0) &body_params else &query_params;
-
+        fn handleTorrents(self: *const Self, allocator: std.mem.Allocator, method: []const u8, action_name: []const u8, params: *const Params) server.Response {
             if (std.mem.eql(u8, action_name, "info")) {
                 return self.handleTorrentsInfo(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "addTrackers") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsAddTrackers(allocator, &body_params);
+                return self.handleTorrentsAddTrackers(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "add") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsAdd(allocator, body, &body_params, &query_params, content_type);
+                return self.handleTorrentsAdd(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "removeTrackers") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsRemoveTrackers(allocator, &body_params);
+                return self.handleTorrentsRemoveTrackers(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "editTracker") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsEditTracker(allocator, &body_params);
+                return self.handleTorrentsEditTracker(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "delete") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsDelete(allocator, &body_params);
+                return self.handleTorrentsDelete(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "pause") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsPause(allocator, &body_params);
+                return self.handleTorrentsPause(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "resume") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsResume(allocator, &body_params);
+                return self.handleTorrentsResume(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "setDownloadLimit") and std.mem.eql(u8, method, "POST")) {
-                return self.handleSetTorrentDlLimit(allocator, &body_params);
+                return self.handleSetTorrentDlLimit(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "setUploadLimit") and std.mem.eql(u8, method, "POST")) {
-                return self.handleSetTorrentUlLimit(allocator, &body_params);
+                return self.handleSetTorrentUlLimit(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "downloadLimit") and std.mem.eql(u8, method, "POST")) {
-                return self.handleGetTorrentDlLimit(allocator, &body_params);
+                return self.handleGetTorrentDlLimit(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "uploadLimit") and std.mem.eql(u8, method, "POST")) {
-                return self.handleGetTorrentUlLimit(allocator, &body_params);
+                return self.handleGetTorrentUlLimit(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "files")) {
@@ -317,27 +303,27 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, action_name, "filePrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsFilePrio(allocator, &body_params);
+                return self.handleTorrentsFilePrio(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "setSequentialDownload") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsSetSequentialDownload(allocator, &body_params);
+                return self.handleTorrentsSetSequentialDownload(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "forceReannounce") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsForceReannounce(allocator, &body_params);
+                return self.handleTorrentsForceReannounce(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "setSuperSeeding") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsSetSuperSeeding(allocator, &body_params);
+                return self.handleTorrentsSetSuperSeeding(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "recheck") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsRecheck(allocator, &body_params);
+                return self.handleTorrentsRecheck(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "setLocation") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsSetLocation(allocator, body);
+                return self.handleTorrentsSetLocation();
             }
 
             if (std.mem.eql(u8, action_name, "connDiagnostics")) {
@@ -345,7 +331,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, action_name, "setShareLimits") and std.mem.eql(u8, method, "POST")) {
-                return self.handleSetShareLimits(allocator, &body_params);
+                return self.handleSetShareLimits(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "webSeeds")) {
@@ -396,27 +382,27 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             // Queue management endpoints (qBittorrent-compatible)
             if (std.mem.eql(u8, action_name, "increasePrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueIncreasePrio(allocator, &body_params);
+                return self.handleQueueIncreasePrio(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "decreasePrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueDecreasePrio(allocator, &body_params);
+                return self.handleQueueDecreasePrio(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "topPrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueTopPrio(allocator, &body_params);
+                return self.handleQueueTopPrio(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "bottomPrio") and std.mem.eql(u8, method, "POST")) {
-                return self.handleQueueBottomPrio(allocator, &body_params);
+                return self.handleQueueBottomPrio(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "rename") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsRename(allocator, &body_params);
+                return self.handleTorrentsRename(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "toggleSequentialDownload") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsToggleSequentialDownload(allocator, &body_params);
+                return self.handleTorrentsToggleSequentialDownload(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "setAutoManagement") and std.mem.eql(u8, method, "POST")) {
@@ -424,7 +410,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, action_name, "setForceStart") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsSetForceStart(allocator, &body_params);
+                return self.handleTorrentsSetForceStart(allocator, params);
             }
 
             if (std.mem.eql(u8, action_name, "pieceStates")) {
@@ -452,13 +438,13 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, action_name, "addPeers") and std.mem.eql(u8, method, "POST")) {
-                return self.handleTorrentsAddPeers(allocator, &body_params);
+                return self.handleTorrentsAddPeers(allocator, params);
             }
 
             return .{ .status = 404, .body = "{\"error\":\"unknown action\"}" };
         }
 
-        fn handleTorrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
+        fn handleTorrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const stats = self.session_manager.getAllStats(allocator) catch
                 return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             defer allocator.free(stats);
@@ -471,11 +457,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
             defer if (selected_hashes) |hashes| allocator.free(hashes);
 
-            const filter = extractParam(params, "filter") orelse "all";
-            const category = extractParam(params, "category");
-            const tag = extractParam(params, "tag");
-            const sort_key = extractParam(params, "sort");
-            const reverse = parseBoolLoose(extractParam(params, "reverse") orelse "false");
+            const filter = params.get("filter") orelse "all";
+            const category = params.get("category");
+            const tag = params.get("tag");
+            const sort_key = params.get("sort");
+            const reverse = parseBoolLoose(params.get("reverse") orelse "false");
             const limit = parseOptionalI64(params, "limit") orelse -1;
             const offset = parseOptionalI64(params, "offset") orelse 0;
 
@@ -509,85 +495,40 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = body, .owned_body = body };
         }
 
-        fn handleTorrentsAdd(self: *const Self, allocator: std.mem.Allocator, body: []const u8, body_params: *const FormParams, query_params: *const FormParams, content_type: ?[]const u8) server.Response {
-            var torrent_data: []const u8 = body;
-            var save_path: []const u8 = extractParam(query_params, "savepath") orelse
-                extractParam(body_params, "savepath") orelse
-                self.session_manager.default_save_path;
-            var category_param: ?[]const u8 = extractParam(query_params, "category") orelse extractParam(body_params, "category");
-            var tags_param: ?[]const u8 = extractParam(query_params, "tags") orelse extractParam(body_params, "tags");
-            var urls_param: ?[]const u8 = extractParam(query_params, "urls") orelse extractParam(body_params, "urls");
-            const is_multipart = multipart.isMultipart(content_type);
-
-            // Parse multipart/form-data if that's the content type (qBittorrent/Flood WebUI)
-            if (is_multipart) {
-                const parts = multipart.parse(allocator, content_type.?, body) catch {
-                    return .{ .status = 400, .body = "{\"error\":\"malformed multipart body\"}" };
-                };
-                defer multipart.freeParts(allocator, parts);
-
-                // qBittorrent-compatible newline-separated magnet and HTTP(S)
-                // torrent URLs in multipart "urls" field.
-                if (multipart.findPart(parts, "urls")) |urls_part| {
-                    if (urls_part.data.len > 0) urls_param = urls_part.data;
-                }
-
-                // Extract torrent file data (may be absent for magnet links)
-                if (multipart.findPart(parts, "torrents")) |torrent_part| {
-                    torrent_data = torrent_part.data;
-                } else {
-                    torrent_data = "";
-                }
-
-                // Extract optional parameters from form fields
-                if (multipart.findPart(parts, "savepath")) |sp| {
-                    if (sp.data.len > 0) save_path = sp.data;
-                }
-                if (multipart.findPart(parts, "category")) |cp| {
-                    if (cp.data.len > 0) category_param = cp.data;
-                }
-                if (multipart.findPart(parts, "tags")) |tp| {
-                    if (tp.data.len > 0) tags_param = tp.data;
-                }
-            }
+        fn handleTorrentsAdd(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const save_path = params.getNonEmpty("savepath") orelse self.session_manager.default_save_path;
+            const category_param = params.getNonEmpty("category");
+            const tags_param = params.getNonEmpty("tags");
 
             var accepted: usize = 0;
-            if (urls_param) |urls| {
-                if (std.mem.trim(u8, urls, " \t\r\n").len > 0) {
-                    accepted += self.session_manager.addTorrentUrls(urls, save_path, category_param, tags_param) catch |err| {
-                        return errorResponse(allocator, 400, err);
-                    };
-                    if (!is_multipart) {
-                        return json_response.ok(allocator);
-                    }
-                }
+            if (params.getNonEmpty("urls")) |urls| {
+                accepted += self.session_manager.addTorrentUrls(urls, save_path, category_param, tags_param) catch |err| {
+                    return errorResponse(allocator, 400, err);
+                };
+            }
+            for (params.files) |torrent_data| {
+                const session = self.session_manager.addTorrent(torrent_data, save_path) catch |err| {
+                    return errorResponse(allocator, 400, err);
+                };
+                self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
+                self.session_manager.applyTorrentAddTags(&session.info_hash_hex, tags_param) catch {};
+                accepted += 1;
             }
 
-            if (torrent_data.len == 0) {
-                if (accepted > 0) return json_response.ok(allocator);
-                return .{ .status = 400, .body = "{\"error\":\"no torrent data\"}" };
-            }
-
-            const session = self.session_manager.addTorrent(torrent_data, save_path) catch |err| {
-                return errorResponse(allocator, 400, err);
-            };
-
-            self.session_manager.applyTorrentAddCategory(&session.info_hash_hex, category_param) catch {};
-            self.session_manager.applyTorrentAddTags(&session.info_hash_hex, tags_param) catch {};
-
+            if (accepted == 0) return .{ .status = 400, .body = "{\"error\":\"no torrent data\"}" };
             return json_response.ok(allocator);
         }
 
-        fn handleTorrentsDelete(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
+        fn handleTorrentsDelete(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             // Expect hash in body as form param: hashes=<hash>&deleteFiles=true
-            const hashes_param = requireHashes(body_params) orelse
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
 
-            const delete_files = if (extractParam(body_params, "deleteFiles")) |v|
+            const delete_files = if (params.get("deleteFiles")) |v|
                 std.mem.eql(u8, v, "true")
             else
                 false;
@@ -601,8 +542,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.ok(allocator);
         }
 
-        fn handleTorrentsPause(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsPause(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -618,8 +559,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.ok(allocator);
         }
 
-        fn handleTorrentsResume(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsResume(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -694,18 +635,13 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             });
         }
 
-        fn handleSetPreferences(self: *const Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
+        fn handleSetPreferences(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const el = self.session_manager.shared_event_loop orelse
                 return .{ .status = 500, .body = "{\"error\":\"no event loop\"}" };
 
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            const trimmed_body = std.mem.trim(u8, body, " \t\r\n");
-            const json_param = extractParam(body_params, "json");
-            const expects_json = json_param != null or bodyLooksLikeJson(trimmed_body);
+            const trimmed_body = std.mem.trim(u8, params.body, " \t\r\n");
+            const json_param = params.get("json");
+            const expects_json = json_param != null or params_mod.looksLikeJson(trimmed_body);
 
             if (expects_json) {
                 const json_str = json_param orelse trimmed_body;
@@ -775,12 +711,12 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 // Reconcile listeners: start/stop UDP listener as needed
                 el.reconcileListeners();
             } else {
-                if (extractParam(body_params, "dl_limit")) |dl_str| {
+                if (params.get("dl_limit")) |dl_str| {
                     const dl = std.fmt.parseInt(u64, dl_str, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid dl_limit\"}" };
                     el.setGlobalDlLimit(dl);
                 }
-                if (extractParam(body_params, "up_limit")) |ul_str| {
+                if (params.get("up_limit")) |ul_str| {
                     const ul = std.fmt.parseInt(u64, ul_str, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid up_limit\"}" };
                     el.setGlobalUlLimit(ul);
@@ -788,37 +724,37 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
                 {
                     const sm = self.session_manager;
-                    if (extractParam(body_params, "max_ratio_enabled")) |v| sm.max_ratio_enabled = parseBoolPreference(v) catch
+                    if (params.get("max_ratio_enabled")) |v| sm.max_ratio_enabled = parseBoolPreference(v) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_ratio_enabled\"}" };
-                    if (extractParam(body_params, "max_ratio")) |v| sm.max_ratio = std.fmt.parseFloat(f64, v) catch
+                    if (params.get("max_ratio")) |v| sm.max_ratio = std.fmt.parseFloat(f64, v) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_ratio\"}" };
-                    if (extractParam(body_params, "max_ratio_act")) |v| sm.max_ratio_act = std.fmt.parseInt(u8, v, 10) catch
+                    if (params.get("max_ratio_act")) |v| sm.max_ratio_act = std.fmt.parseInt(u8, v, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_ratio_act\"}" };
-                    if (extractParam(body_params, "max_seeding_time_enabled")) |v| sm.max_seeding_time_enabled = parseBoolPreference(v) catch
+                    if (params.get("max_seeding_time_enabled")) |v| sm.max_seeding_time_enabled = parseBoolPreference(v) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_seeding_time_enabled\"}" };
-                    if (extractParam(body_params, "max_seeding_time")) |v| sm.max_seeding_time = std.fmt.parseInt(i64, v, 10) catch
+                    if (params.get("max_seeding_time")) |v| sm.max_seeding_time = std.fmt.parseInt(i64, v, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_seeding_time\"}" };
                 }
 
                 var queue_changed = false;
-                if (extractParam(body_params, "queueing_enabled")) |val| {
+                if (params.get("queueing_enabled")) |val| {
                     self.session_manager.queue_manager.config.enabled = parseBoolPreference(val) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid queueing_enabled\"}" };
                     queue_changed = true;
                 }
-                if (extractParam(body_params, "max_active_downloads")) |val| {
+                if (params.get("max_active_downloads")) |val| {
                     const v = std.fmt.parseInt(i32, val, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_active_downloads\"}" };
                     self.session_manager.queue_manager.config.max_active_downloads = v;
                     queue_changed = true;
                 }
-                if (extractParam(body_params, "max_active_uploads")) |val| {
+                if (params.get("max_active_uploads")) |val| {
                     const v = std.fmt.parseInt(i32, val, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_active_uploads\"}" };
                     self.session_manager.queue_manager.config.max_active_uploads = v;
                     queue_changed = true;
                 }
-                if (extractParam(body_params, "max_active_torrents")) |val| {
+                if (params.get("max_active_torrents")) |val| {
                     const v = std.fmt.parseInt(i32, val, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid max_active_torrents\"}" };
                     self.session_manager.queue_manager.config.max_active_torrents = v;
@@ -826,34 +762,34 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 }
                 if (queue_changed) self.session_manager.runQueueEnforcement();
 
-                if (extractParam(body_params, "dht")) |v| self.session_manager.setDhtEnabled(parseBoolPreference(v) catch
+                if (params.get("dht")) |v| self.session_manager.setDhtEnabled(parseBoolPreference(v) catch
                     return .{ .status = 400, .body = "{\"error\":\"invalid dht\"}" });
-                if (extractParam(body_params, "pex")) |v| el.pex_enabled = parseBoolPreference(v) catch
+                if (params.get("pex")) |v| el.pex_enabled = parseBoolPreference(v) catch
                     return .{ .status = 400, .body = "{\"error\":\"invalid pex\"}" };
 
                 // Granular transport disposition fields
                 var has_granular_transport = false;
-                if (extractParam(body_params, "outgoing_tcp")) |v| {
+                if (params.get("outgoing_tcp")) |v| {
                     el.transport_disposition.outgoing_tcp = parseBoolPreference(v) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid outgoing_tcp\"}" };
                     has_granular_transport = true;
                 }
-                if (extractParam(body_params, "outgoing_utp")) |v| {
+                if (params.get("outgoing_utp")) |v| {
                     el.transport_disposition.outgoing_utp = parseBoolPreference(v) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid outgoing_utp\"}" };
                     has_granular_transport = true;
                 }
-                if (extractParam(body_params, "incoming_tcp")) |v| {
+                if (params.get("incoming_tcp")) |v| {
                     el.transport_disposition.incoming_tcp = parseBoolPreference(v) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid incoming_tcp\"}" };
                     has_granular_transport = true;
                 }
-                if (extractParam(body_params, "incoming_utp")) |v| {
+                if (params.get("incoming_utp")) |v| {
                     el.transport_disposition.incoming_utp = parseBoolPreference(v) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid incoming_utp\"}" };
                     has_granular_transport = true;
                 }
-                if (extractParam(body_params, "transport_disposition")) |v| {
+                if (params.get("transport_disposition")) |v| {
                     const bitfield = std.fmt.parseInt(u8, v, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid transport_disposition\"}" };
                     el.transport_disposition = config_mod.TransportDisposition.fromBitfield(bitfield);
@@ -862,7 +798,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
                 // Legacy enable_utp: only apply if no granular fields were set
                 if (!has_granular_transport) {
-                    if (extractParam(body_params, "enable_utp")) |v| {
+                    if (params.get("enable_utp")) |v| {
                         const enable = parseBoolPreference(v) catch
                             return .{ .status = 400, .body = "{\"error\":\"invalid enable_utp\"}" };
                         el.transport_disposition = config_mod.TransportDisposition.fromEnableUtp(enable);
@@ -870,7 +806,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 }
 
                 // Web seed batching limit
-                if (extractParam(body_params, "web_seed_max_request_bytes")) |v| {
+                if (params.get("web_seed_max_request_bytes")) |v| {
                     el.web_seed_max_request_bytes = std.fmt.parseInt(u32, v, 10) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid web_seed_max_request_bytes\"}" };
                 }
@@ -880,7 +816,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             // Handle banned_IPs: newline-separated list of IPs and CIDRs (form-encoded only)
-            if (extractParam(body_params, "banned_IPs")) |banned_str| {
+            if (params.get("banned_IPs")) |banned_str| {
                 if (self.session_manager.ban_list) |bl| {
                     bl.setBannedIpsFromString(banned_str) catch
                         return .{ .status = 400, .body = "{\"error\":\"invalid banned_IPs\"}" };
@@ -898,14 +834,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "0" };
         }
 
-        fn handleSetTorrentDlLimit(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleSetTorrentDlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const limit_str = extractParam(body_params, "limit") orelse
+            const limit_str = params.get("limit") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
             const limit = std.fmt.parseInt(u64, limit_str, 10) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
@@ -918,14 +854,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleSetTorrentUlLimit(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleSetTorrentUlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const limit_str = extractParam(body_params, "limit") orelse
+            const limit_str = params.get("limit") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
             const limit = std.fmt.parseInt(u64, limit_str, 10) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
@@ -938,8 +874,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleGetTorrentDlLimit(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = requireHashes(body_params) orelse
+        fn handleGetTorrentDlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
 
             const stats = self.session_manager.getStats(hash) catch
@@ -950,8 +886,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = resp, .owned_body = resp };
         }
 
-        fn handleGetTorrentUlLimit(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = requireHashes(body_params) orelse
+        fn handleGetTorrentUlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
 
             const stats = self.session_manager.getStats(hash) catch
@@ -964,8 +900,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         // ── New endpoints ────────────────────────────────────
 
-        fn handleTorrentsFiles(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsFiles(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const files = self.session_manager.getSessionFiles(allocator, hash) catch |err| switch (err) {
@@ -994,8 +930,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.response(allocator, 200, response_files);
         }
 
-        fn handleTorrentsTrackers(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsTrackers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const trackers = self.session_manager.getSessionTrackers(allocator, hash) catch |err| switch (err) {
@@ -1024,8 +960,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.response(allocator, 200, response_trackers);
         }
 
-        fn handleTorrentsProperties(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsProperties(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const info = self.session_manager.getSessionProperties(allocator, hash) catch |err| switch (err) {
@@ -1094,12 +1030,12 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             });
         }
 
-        fn handleTorrentsFilePrio(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsFilePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const id_str = extractParam(body_params, "id") orelse
+            const id_str = params.get("id") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing id\"}" };
-            const prio_str = extractParam(body_params, "priority") orelse
+            const prio_str = params.get("priority") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing priority\"}" };
 
             const priority = std.fmt.parseInt(u8, prio_str, 10) catch
@@ -1131,14 +1067,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleTorrentsSetSequentialDownload(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsSetSequentialDownload(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const value_str = extractParam(body_params, "value") orelse
+            const value_str = params.get("value") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing value\"}" };
 
             const enabled = std.mem.eql(u8, value_str, "true");
@@ -1152,14 +1088,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleTorrentsSetSuperSeeding(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsSetSuperSeeding(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const value_str = extractParam(body_params, "value") orelse
+            const value_str = params.get("value") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing value\"}" };
 
             const enabled = std.mem.eql(u8, value_str, "true");
@@ -1175,10 +1111,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         // ── Tracker editing handlers ────────────────────────────
 
-        fn handleTorrentsAddTrackers(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsAddTrackers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const urls_str = extractParam(body_params, "urls") orelse
+            const urls_str = params.get("urls") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing urls\"}" };
 
             // URLs are newline-separated (qBittorrent compat: %0A is \n)
@@ -1207,10 +1143,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleTorrentsRemoveTrackers(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsRemoveTrackers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const urls_str = extractParam(body_params, "urls") orelse
+            const urls_str = params.get("urls") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing urls\"}" };
 
             // URLs are pipe-separated (qBittorrent compat: %7C is |)
@@ -1238,12 +1174,12 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleTorrentsEditTracker(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsEditTracker(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const orig_url = extractParam(body_params, "origUrl") orelse
+            const orig_url = params.get("origUrl") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing origUrl\"}" };
-            const new_url = extractParam(body_params, "newUrl") orelse
+            const new_url = params.get("newUrl") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing newUrl\"}" };
 
             self.session_manager.editTracker(hash, orig_url, new_url) catch |err| {
@@ -1253,8 +1189,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleTorrentsForceReannounce(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsForceReannounce(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -1270,8 +1206,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleTorrentsRecheck(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsRecheck(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -1296,10 +1232,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         /// immediately and exposes progress polling through
         /// `GET /api/v2/varuna/torrents/move/<id>`. See
         /// `docs/api-compatibility.md` for the full rationale.
-        fn handleTorrentsSetLocation(self: *const Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
-            _ = self;
-            _ = allocator;
-            _ = body;
+        fn handleTorrentsSetLocation(_: *const Self) server.Response {
             return .{
                 .status = 400,
                 .body = "{\"error\":\"setLocation is synchronous in qBittorrent's API; varuna requires async. Use POST /api/v2/varuna/torrents/move instead.\",\"endpoint\":\"/api/v2/varuna/torrents/move\"}",
@@ -1316,7 +1249,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         ///
         /// The path uses the `/varuna/` prefix to make it unambiguously
         /// non-qBittorrent (clients reaching it have explicitly opted in).
-        fn handleVarunaMove(self: *const Self, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8) server.Response {
+        fn handleVarunaMove(self: *const Self, allocator: std.mem.Allocator, method: []const u8, path: []const u8, params: *const Params) server.Response {
             const prefix = "/api/v2/varuna/torrents/move";
             const tail = path[prefix.len..];
 
@@ -1325,7 +1258,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 if (!std.mem.eql(u8, method, "POST")) {
                     return .{ .status = 405, .body = "{\"error\":\"method not allowed\"}" };
                 }
-                return self.handleVarunaMoveStart(allocator, body);
+                return self.handleVarunaMoveStart(allocator, params);
             }
 
             // tail begins with `/<id>`. Strip the leading slash.
@@ -1363,15 +1296,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .status = 404, .body = "{\"error\":\"not found\"}" };
         }
 
-        fn handleVarunaMoveStart(self: *const Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            const hash = requireHashes(body_params) orelse
+        fn handleVarunaMoveStart(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
-            const location = extractParam(body_params, "location") orelse
+            const location = params.get("location") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing location\"}" };
             if (location.len == 0) {
                 return .{ .status = 400, .body = "{\"error\":\"empty location\"}" };
@@ -1452,8 +1380,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.ok(allocator);
         }
 
-        fn handleTorrentsConnDiagnostics(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const hash = extractParam(params, "hash") orelse
+        fn handleTorrentsConnDiagnostics(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const diag = self.session_manager.getConnDiagnostics(hash) catch
@@ -1493,9 +1421,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             });
         }
 
-        fn handleSetShareLimits(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
+        fn handleSetShareLimits(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             // hashes=<hash1>|<hash2>&ratioLimit=<float>&seedingTimeLimit=<int>
-            const hashes_param = requireHashes(body_params) orelse
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -1503,13 +1431,13 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             defer allocator.free(hashes);
 
             // Parse ratio limit (-2 = use global, -1 = no limit, >=0 = specific)
-            const ratio_limit: f64 = if (extractParam(body_params, "ratioLimit")) |v|
+            const ratio_limit: f64 = if (params.get("ratioLimit")) |v|
                 std.fmt.parseFloat(f64, v) catch -2.0
             else
                 -2.0;
 
             // Parse seeding time limit in minutes (-2 = use global, -1 = no limit, >=0 = minutes)
-            const seeding_time_limit: i64 = if (extractParam(body_params, "seedingTimeLimit")) |v|
+            const seeding_time_limit: i64 = if (params.get("seedingTimeLimit")) |v|
                 std.fmt.parseInt(i64, v, 10) catch -2
             else
                 -2;
@@ -1522,8 +1450,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.ok(allocator);
         }
 
-        fn handleTorrentsWebSeeds(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const hash = extractParam(params, "hash") orelse
+        fn handleTorrentsWebSeeds(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const urls = self.session_manager.getWebSeedUrls(allocator, hash) catch
@@ -1555,10 +1483,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = body, .owned_body = body };
         }
 
-        fn handleCreateCategory(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const name = extractParam(params, "category") orelse
+        fn handleCreateCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const name = params.get("category") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing category\"}" };
-            const save_path = extractParam(params, "savePath") orelse "";
+            const save_path = params.get("savePath") orelse "";
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
@@ -1573,8 +1501,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleRemoveCategories(self: *const Self, params: *const FormParams) server.Response {
-            const names = extractParam(params, "categories") orelse
+        fn handleRemoveCategories(self: *const Self, params: *const Params) server.Response {
+            const names = params.get("categories") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing categories\"}" };
 
             self.session_manager.mutex.lock();
@@ -1609,10 +1537,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleEditCategory(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const name = extractParam(params, "category") orelse
+        fn handleEditCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const name = params.get("category") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing category\"}" };
-            const save_path = extractParam(params, "savePath") orelse "";
+            const save_path = params.get("savePath") orelse "";
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
@@ -1627,14 +1555,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleSetCategory(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
+        fn handleSetCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const category = extractParam(params, "category") orelse "";
+            const category = params.get("category") orelse "";
 
             for (hashes) |hash| {
                 self.session_manager.setTorrentCategory(hash[0..], category) catch |err| {
@@ -1656,8 +1584,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = body, .owned_body = body };
         }
 
-        fn handleCreateTags(self: *const Self, params: *const FormParams) server.Response {
-            const tags_str = extractParam(params, "tags") orelse
+        fn handleCreateTags(self: *const Self, params: *const Params) server.Response {
+            const tags_str = params.get("tags") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing tags\"}" };
 
             self.session_manager.mutex.lock();
@@ -1674,8 +1602,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleDeleteTags(self: *const Self, params: *const FormParams) server.Response {
-            const tags_str = extractParam(params, "tags") orelse
+        fn handleDeleteTags(self: *const Self, params: *const Params) server.Response {
+            const tags_str = params.get("tags") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing tags\"}" };
 
             self.session_manager.mutex.lock();
@@ -1713,14 +1641,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleAddTags(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
+        fn handleAddTags(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const tags_str = extractParam(params, "tags") orelse
+            const tags_str = params.get("tags") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing tags\"}" };
 
             for (hashes) |hash| {
@@ -1732,14 +1660,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleRemoveTags(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
+        fn handleRemoveTags(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const tags_str = extractParam(params, "tags") orelse
+            const tags_str = params.get("tags") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing tags\"}" };
 
             for (hashes) |hash| {
@@ -1751,18 +1679,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        fn handleSyncTorrentPeers(self: *Self, allocator: std.mem.Allocator, path: []const u8) server.Response {
-            // Parse hash from query string: /api/v2/sync/torrentPeers?hash=...&rid=...
-            const query = if (std.mem.indexOf(u8, path, "?")) |q| path[q + 1 ..] else "";
-            var query_params = FormParams.parse(allocator, query) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer query_params.deinit();
-
-            const hash = extractParam(&query_params, "hash");
-            var request_rid: u64 = 0;
-            if (extractParam(&query_params, "rid")) |rid_str| {
-                request_rid = std.fmt.parseInt(u64, rid_str, 10) catch 0;
-            }
+        fn handleSyncTorrentPeers(self: *Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash");
+            const request_rid = parseRid(params);
 
             const hash_val = hash orelse
                 return .{ .body = "{\"rid\":1,\"full_update\":true,\"peers\":{}}" };
@@ -1772,23 +1691,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = body, .owned_body = body };
         }
 
-        fn handleSyncMaindata(self: *Self, allocator: std.mem.Allocator, path: []const u8) server.Response {
-            // Parse rid from query string: /api/v2/sync/maindata?rid=N
-            var request_rid: u64 = 0;
-            if (std.mem.indexOf(u8, path, "?")) |q| {
-                const query = path[q + 1 ..];
-                var query_params = FormParams.parse(allocator, query) catch
-                    return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-                defer query_params.deinit();
-                if (extractParam(&query_params, "rid")) |rid_str| {
-                    request_rid = std.fmt.parseInt(u64, rid_str, 10) catch 0;
-                }
-            }
-
+        fn handleSyncMaindata(self: *Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const body = self.sync_state.computeDelta(
                 self.session_manager,
                 allocator,
-                request_rid,
+                parseRid(params),
             ) catch
                 return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             return .{ .body = body, .owned_body = body };
@@ -1798,16 +1705,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         /// POST /api/v2/transfer/banPeers -- qBittorrent-compatible ban endpoint.
         /// peers=ip:port|ip:port|... (pipe-separated)
-        fn handleBanPeers(self: *const Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
+        fn handleBanPeers(self: *const Self, params: *const Params) server.Response {
             const bl = self.session_manager.ban_list orelse
                 return .{ .status = 500, .body = "{\"error\":\"ban list not initialized\"}" };
 
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            const peers_str = extractParam(body_params, "peers") orelse
+            const peers_str = params.get("peers") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing peers parameter\"}" };
 
             // Parse pipe-separated peer list
@@ -1833,16 +1735,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         /// POST /api/v2/transfer/unbanPeers -- Varuna extension.
         /// ips=ip|ip|... (pipe-separated)
-        fn handleUnbanPeers(self: *const Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
+        fn handleUnbanPeers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const bl = self.session_manager.ban_list orelse
                 return .{ .status = 500, .body = "{\"error\":\"ban list not initialized\"}" };
 
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            const ips_str = extractParam(body_params, "ips") orelse
+            const ips_str = params.get("ips") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing ips parameter\"}" };
 
             var removed: usize = 0;
@@ -1924,21 +1821,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         /// POST /api/v2/transfer/importBanList -- import an ipfilter file.
         /// Accepts either raw body content or form-encoded with file= parameter.
-        fn handleImportBanList(self: *const Self, allocator: std.mem.Allocator, body: []const u8, content_type: ?[]const u8) server.Response {
-            _ = content_type;
+        fn handleImportBanList(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const bl = self.session_manager.ban_list orelse
                 return .{ .status = 500, .body = "{\"error\":\"ban list not initialized\"}" };
 
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            // Extract file content: try form-encoded file= parameter first, then raw body
-            const file_data: []const u8 = extractParam(body_params, "file") orelse body;
+            const file_data = params.get("file") orelse
+                if (params.files.len > 0) params.files[0] else params.body;
 
             // Determine format from form-encoded format= parameter
-            const format_str = extractParam(body_params, "format") orelse "auto";
+            const format_str = params.get("format") orelse "auto";
             const format: ipfilter_parser.Format = if (std.mem.eql(u8, format_str, "dat"))
                 .dat
             else if (std.mem.eql(u8, format_str, "p2p"))
@@ -1966,26 +1857,26 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         // ── Queue management endpoints (qBittorrent-compatible) ──
 
-        fn handleQueueIncreasePrio(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            return self.handleQueuePrioAction(allocator, body_params, .increase);
+        fn handleQueueIncreasePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            return self.handleQueuePrioAction(allocator, params, .increase);
         }
 
-        fn handleQueueDecreasePrio(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            return self.handleQueuePrioAction(allocator, body_params, .decrease);
+        fn handleQueueDecreasePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            return self.handleQueuePrioAction(allocator, params, .decrease);
         }
 
-        fn handleQueueTopPrio(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            return self.handleQueuePrioAction(allocator, body_params, .top);
+        fn handleQueueTopPrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            return self.handleQueuePrioAction(allocator, params, .top);
         }
 
-        fn handleQueueBottomPrio(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            return self.handleQueuePrioAction(allocator, body_params, .bottom);
+        fn handleQueueBottomPrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            return self.handleQueuePrioAction(allocator, params, .bottom);
         }
 
         const QueueAction = enum { increase, decrease, top, bottom };
 
-        fn handleQueuePrioAction(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams, action: QueueAction) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleQueuePrioAction(self: *const Self, allocator: std.mem.Allocator, params: *const Params, action: QueueAction) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -2025,7 +1916,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         /// main loop exits after in-flight transfers complete (or the deadline
         /// passes). Returns 200 immediately; the actual exit happens
         /// asynchronously.
-        fn handleShutdown(self: *const Self, allocator: std.mem.Allocator, path: []const u8, body: []const u8) server.Response {
+        fn handleShutdown(self: *const Self, params: *const Params) server.Response {
             const signal = @import("../io/signal.zig");
             const el = self.session_manager.shared_event_loop orelse {
                 // No event loop -- just request shutdown directly
@@ -2033,18 +1924,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return .{ .body = "Ok.", .content_type = "text/plain" };
             };
 
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            const query = if (std.mem.indexOf(u8, path, "?")) |q| path[q + 1 ..] else "";
-            var query_params_storage = FormParams.parse(allocator, query) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer query_params_storage.deinit();
-
-            // Parse optional timeout from body or query string
-            const timeout_str = extractParam(body_params, "timeout") orelse extractParam(&query_params_storage, "timeout");
+            const timeout_str = params.get("timeout");
 
             const timeout: u32 = if (timeout_str) |s|
                 std.fmt.parseInt(u32, s, 10) catch
@@ -2096,13 +1976,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// POST /api/v2/transfer/setDownloadLimit -- set global download speed limit.
-        fn handleSetGlobalDlLimit(self: *const Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            const limit_str = extractParam(body_params, "limit") orelse
+        fn handleSetGlobalDlLimit(self: *const Self, params: *const Params) server.Response {
+            const limit_str = params.get("limit") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
             const limit = std.fmt.parseInt(u64, limit_str, 10) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
@@ -2111,13 +1986,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// POST /api/v2/transfer/setUploadLimit -- set global upload speed limit.
-        fn handleSetGlobalUlLimit(self: *const Self, allocator: std.mem.Allocator, body: []const u8) server.Response {
-            var body_params_storage = FormParams.parse(allocator, body) catch
-                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer body_params_storage.deinit();
-            const body_params = &body_params_storage;
-
-            const limit_str = extractParam(body_params, "limit") orelse
+        fn handleSetGlobalUlLimit(self: *const Self, params: *const Params) server.Response {
+            const limit_str = params.get("limit") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
             const limit = std.fmt.parseInt(u64, limit_str, 10) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
@@ -2126,10 +1996,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// POST /api/v2/torrents/rename -- rename a torrent.
-        fn handleTorrentsRename(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hash = extractParam(body_params, "hash") orelse
+        fn handleTorrentsRename(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
-            const name = extractParam(body_params, "name") orelse
+            const name = params.get("name") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing name\"}" };
             if (name.len == 0) {
                 return .{ .status = 400, .body = "{\"error\":\"name cannot be empty\"}" };
@@ -2143,8 +2013,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// POST /api/v2/torrents/toggleSequentialDownload -- toggle sequential download mode.
-        fn handleTorrentsToggleSequentialDownload(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsToggleSequentialDownload(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -2175,8 +2045,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// POST /api/v2/torrents/setForceStart -- force-start torrents bypassing queue limits.
-        fn handleTorrentsSetForceStart(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsSetForceStart(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
@@ -2193,8 +2063,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// GET /api/v2/torrents/pieceStates -- return piece states as JSON array.
-        fn handleTorrentsPieceStates(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const hash = extractParam(params, "hash") orelse
+        fn handleTorrentsPieceStates(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const states = self.session_manager.getPieceStates(allocator, hash) catch |err| switch (err) {
@@ -2208,8 +2078,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// GET /api/v2/torrents/pieceHashes -- return piece hashes as JSON array of hex strings.
-        fn handleTorrentsPieceHashes(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const hash = extractParam(params, "hash") orelse
+        fn handleTorrentsPieceHashes(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const hashes = self.session_manager.getPieceHashes(allocator, hash) catch |err| switch (err) {
@@ -2226,8 +2096,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// GET /api/v2/torrents/pieceAvailability -- return peer availability count per piece.
-        fn handleTorrentsPieceAvailability(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const hash = extractParam(params, "hash") orelse
+        fn handleTorrentsPieceAvailability(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             const availability = self.session_manager.getPieceAvailability(allocator, hash) catch |err| switch (err) {
@@ -2260,8 +2130,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// GET /api/v2/torrents/export -- export .torrent file bytes.
-        fn handleTorrentsExport(self: *const Self, allocator: std.mem.Allocator, params: *const FormParams) server.Response {
-            const hash = extractParam(params, "hash") orelse
+        fn handleTorrentsExport(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
             self.session_manager.mutex.lock();
@@ -2280,14 +2150,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// POST /api/v2/torrents/addPeers -- manually add peers to a torrent.
-        fn handleTorrentsAddPeers(self: *const Self, allocator: std.mem.Allocator, body_params: *const FormParams) server.Response {
-            const hashes_param = requireHashes(body_params) orelse
+        fn handleTorrentsAddPeers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const hashes_param = requireHashes(params) orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hashes\"}" };
             const hashes = resolveHashesOrAll(self, allocator, hashes_param) catch |err| {
                 return hashSelectionErrorResponse(allocator, err);
             };
             defer allocator.free(hashes);
-            const peers_str = extractParam(body_params, "peers") orelse
+            const peers_str = params.get("peers") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing peers\"}" };
 
             for (hashes) |hash| {
@@ -2588,8 +2458,8 @@ fn errorResponse(allocator: std.mem.Allocator, status: u16, err: anyerror) serve
 /// Extract a torrent hash from the request body.  Tries `hashes` first (the
 /// multi-torrent key used by most qBittorrent endpoints), then falls back to
 /// the single-torrent `hash` key.
-fn requireHashes(params: *const FormParams) ?[]const u8 {
-    return extractParam(params, "hashes") orelse extractParam(params, "hash");
+fn requireHashes(params: *const Params) ?[]const u8 {
+    return params.get("hashes") orelse params.get("hash");
 }
 
 fn resolveHashesOrAll(self: anytype, allocator: std.mem.Allocator, hashes_param: []const u8) ![]const [40]u8 {
@@ -2677,8 +2547,8 @@ fn matchesTag(stat: TorrentSession.Stats, tag: ?[]const u8) bool {
     return false;
 }
 
-fn parseOptionalI64(params: *const FormParams, key: []const u8) ?i64 {
-    const value = extractParam(params, key) orelse return null;
+fn parseOptionalI64(params: *const Params, key: []const u8) ?i64 {
+    const value = params.get(key) orelse return null;
     return std.fmt.parseInt(i64, value, 10) catch null;
 }
 
@@ -2752,19 +2622,8 @@ fn compareTorrentStats(key: []const u8, lhs: TorrentSession.Stats, rhs: TorrentS
     return .eq;
 }
 
-/// Whether the bytes start as a .torrent file does. No form starts so, because
-/// a parameter name does not begin with `d` and a digit.
-fn isBencodedDictionary(bytes: []const u8) bool {
-    return bytes.len >= 2 and bytes[0] == 'd' and std.ascii.isDigit(bytes[1]);
-}
-
-fn bodyLooksLikeJson(body: []const u8) bool {
-    return body.len > 0 and (body[0] == '{' or body[0] == '[');
-}
-
-fn pathWithoutQuery(path: []const u8) []const u8 {
-    const query_start = std.mem.indexOfScalar(u8, path, '?') orelse return path;
-    return path[0..query_start];
+fn parseRid(params: *const Params) u64 {
+    return std.fmt.parseInt(u64, params.get("rid") orelse return 0, 10) catch 0;
 }
 
 fn parseBoolPreference(value: []const u8) error{InvalidBoolean}!bool {
@@ -2773,183 +2632,16 @@ fn parseBoolPreference(value: []const u8) error{InvalidBoolean}!bool {
     return error.InvalidBoolean;
 }
 
-const FormParamEntry = struct {
-    key: []const u8,
-    value: Value,
-
-    const Value = union(enum) {
-        raw: []const u8,
-        decoded: struct {
-            start: usize,
-            len: usize,
-        },
-    };
-};
-
-const FormParams = struct {
-    allocator: std.mem.Allocator,
-    entries: std.ArrayList(FormParamEntry) = .empty,
-    decoded: std.ArrayList(u8) = .empty,
-
-    fn parse(allocator: std.mem.Allocator, source: []const u8) !FormParams {
-        var params = FormParams{ .allocator = allocator };
-        errdefer params.deinit();
-
-        var pos: usize = 0;
-        while (pos <= source.len) {
-            const rest = source[pos..];
-            const rel_end = std.mem.indexOfScalar(u8, rest, '&');
-            const end = if (rel_end) |idx| pos + idx else source.len;
-            const pair = source[pos..end];
-
-            if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
-                const raw_value = pair[eq + 1 ..];
-                const value: FormParamEntry.Value = if (std.mem.indexOfAny(u8, raw_value, "%+") == null)
-                    .{ .raw = raw_value }
-                else
-                    try params.decodeValue(raw_value);
-                try params.entries.append(allocator, .{
-                    .key = pair[0..eq],
-                    .value = value,
-                });
-            }
-
-            if (rel_end == null) break;
-            pos = end + 1;
-        }
-
-        return params;
-    }
-
-    fn deinit(self: *FormParams) void {
-        self.entries.deinit(self.allocator);
-        self.decoded.deinit(self.allocator);
-    }
-
-    fn get(self: *const FormParams, key: []const u8) ?[]const u8 {
-        for (self.entries.items) |entry| {
-            if (std.mem.eql(u8, entry.key, key)) return self.valueSlice(entry);
-        }
-        return null;
-    }
-
-    fn valueSlice(self: *const FormParams, entry: FormParamEntry) []const u8 {
-        return switch (entry.value) {
-            .raw => |raw| raw,
-            .decoded => |decoded| self.decoded.items[decoded.start..][0..decoded.len],
-        };
-    }
-
-    fn decodeValue(self: *FormParams, raw: []const u8) !FormParamEntry.Value {
-        const start = self.decoded.items.len;
-        var read_idx: usize = 0;
-
-        while (read_idx < raw.len) {
-            const ch = raw[read_idx];
-            if (ch == '+') {
-                try self.decoded.append(self.allocator, ' ');
-                read_idx += 1;
-                continue;
-            }
-            if (ch == '%' and read_idx + 2 < raw.len) {
-                const hi = std.fmt.charToDigit(raw[read_idx + 1], 16) catch {
-                    try self.decoded.append(self.allocator, ch);
-                    read_idx += 1;
-                    continue;
-                };
-                const lo = std.fmt.charToDigit(raw[read_idx + 2], 16) catch {
-                    try self.decoded.append(self.allocator, ch);
-                    read_idx += 1;
-                    continue;
-                };
-                try self.decoded.append(self.allocator, @intCast((hi << 4) | lo));
-                read_idx += 3;
-                continue;
-            }
-
-            try self.decoded.append(self.allocator, ch);
-            read_idx += 1;
-        }
-
-        return .{ .decoded = .{ .start = start, .len = self.decoded.items.len - start } };
-    }
-};
-
-fn extractParam(params: *const FormParams, key: []const u8) ?[]const u8 {
-    return params.get(key);
-}
-
-fn expectExtractParam(body: []const u8, key: []const u8, expected: []const u8) !void {
-    var params = try FormParams.parse(std.testing.allocator, body);
-    defer params.deinit();
-    try std.testing.expectEqualStrings(expected, extractParam(&params, key).?);
-}
-
-fn expectNoParam(body: []const u8, key: []const u8) !void {
-    var params = try FormParams.parse(std.testing.allocator, body);
-    defer params.deinit();
-    try std.testing.expect(extractParam(&params, key) == null);
-}
-
 fn expectRequireHashes(body: []const u8, expected: []const u8) !void {
-    var params = try FormParams.parse(std.testing.allocator, body);
+    var params = try Params.parse(std.testing.allocator, .{ .method = "POST", .path = "/", .body = body });
     defer params.deinit();
     try std.testing.expectEqualStrings(expected, requireHashes(&params).?);
 }
 
 fn expectNoRequireHashes(body: []const u8) !void {
-    var params = try FormParams.parse(std.testing.allocator, body);
+    var params = try Params.parse(std.testing.allocator, .{ .method = "POST", .path = "/", .body = body });
     defer params.deinit();
     try std.testing.expect(requireHashes(&params) == null);
-}
-
-test "extract form param" {
-    try expectExtractParam("hashes=abc123&deleteFiles=false", "hashes", "abc123");
-    try expectExtractParam("hashes=abc123&deleteFiles=false", "deleteFiles", "false");
-    try expectNoParam("hashes=abc", "missing");
-}
-
-// ── Additional parameter extraction tests ────────────────
-
-test "extractParam returns empty string for key with no value" {
-    try expectExtractParam("hashes=&deleteFiles=true", "hashes", "");
-}
-
-test "extractParam returns first match for duplicate keys" {
-    try expectExtractParam("key=first&key=second", "key", "first");
-}
-
-test "extractParam handles single param without ampersand" {
-    try expectExtractParam("key=val", "key", "val");
-}
-
-test "extractParam percent-decodes values" {
-    try expectExtractParam("hash=abc%20123%2Fxyz+ok", "hash", "abc 123/xyz ok");
-}
-
-test "extractParam returns null for empty body" {
-    try expectNoParam("", "key");
-}
-
-test "extractParam does not match partial key names" {
-    // "hash" should not match "hashes=abc"
-    try expectNoParam("hashes=abc", "hash");
-}
-
-test "extractParam handles value with equals sign" {
-    // "url=http://host?a=b" -- value contains '='
-    try expectExtractParam("url=http://host?a=b", "url", "http://host?a=b");
-}
-
-test "extractParam handles url-encoded special chars in value" {
-    try expectExtractParam("name=hello%20world", "name", "hello world");
-}
-
-test "RPC parser repeated lookups ignore decoded delimiter bytes" {
-    var params = try FormParams.parse(std.testing.allocator, "a=one%26b%3Devil&b=real");
-    defer params.deinit();
-    try std.testing.expectEqualStrings("one&b=evil", extractParam(&params, "a").?);
-    try std.testing.expectEqualStrings("real", extractParam(&params, "b").?);
 }
 
 test "parseBoolPreference accepts booleans and rejects garbage" {
@@ -3418,12 +3110,6 @@ test "serializeTorrentInfo handles zero-size torrent" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"total_size\":0") != null);
 }
 
-test "enable_utp form param parsing" {
-    try expectExtractParam("enable_utp=true", "enable_utp", "true");
-    try expectExtractParam("enable_utp=false", "enable_utp", "false");
-    try expectExtractParam("pex=true&enable_utp=true&dht=false", "enable_utp", "true");
-}
-
 test "enable_utp json parsing via PreferencesUpdate" {
     const parsed = try std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, "{\"enable_utp\":true}", .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
@@ -3457,10 +3143,4 @@ test "transport disposition bitfield json parsing via PreferencesUpdate" {
     );
     defer parsed.deinit();
     try std.testing.expectEqual(@as(?u8, 5), parsed.value.transport_disposition);
-}
-
-test "transport disposition form param parsing" {
-    try expectExtractParam("outgoing_tcp=true", "outgoing_tcp", "true");
-    try expectExtractParam("outgoing_utp=false", "outgoing_utp", "false");
-    try expectExtractParam("transport_disposition=5", "transport_disposition", "5");
 }
