@@ -75,6 +75,7 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const FailedRearms = @import("failed_rearms.zig").FailedRearms;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
 const Result = ifc.Result;
@@ -129,6 +130,8 @@ pub const EpollState = struct {
     deadline_ns: u64 = 0,
     /// Position in the timer heap; `sentinel_index` means "not in heap".
     timer_heap_index: u32 = sentinel_index,
+    /// See `FailedRearms`.
+    rearm_error: anyerror = error.Unexpected,
 };
 
 comptime {
@@ -290,6 +293,7 @@ pub const EpollPosixIO = struct {
     /// worker has work in flight.
     active: u32 = 0,
     timers: TimerHeap,
+    failed_rearms: FailedRearms(EpollState) = .{},
     /// Cached monotonic-clock reading, refreshed in `tick`.
     cached_now_ns: u64 = 0,
     /// Blocking-op worker thread pool. Regular-file operations and blocking
@@ -406,6 +410,7 @@ pub const EpollPosixIO = struct {
     /// `docs/epoll-kqueue-design.md`, then offloads `close(2)` to the
     /// backend blocking pool.
     pub fn closeSocket(self: *EpollPosixIO, fd: posix.fd_t) void {
+        self.failed_rearms.cancelOn(fd);
         _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
         if (self.fd_registrations.fetchRemove(fd)) |entry| {
             self.cancelRegisteredCompletion(entry.value.read);
@@ -426,6 +431,7 @@ pub const EpollPosixIO = struct {
         var fired: u32 = 0;
         var polled_once = false;
         while (true) {
+            self.drainFailedRearms(&fired);
             try self.fireExpiredTimers(&fired);
             try self.drainPool(&fired);
 
@@ -487,28 +493,7 @@ pub const EpollPosixIO = struct {
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
-            .rearm => switch (c.op) {
-                .read => |op| try self.read(op, c, c.userdata, cb),
-                .write => |op| try self.write(op, c, c.userdata, cb),
-                .fsync => |op| try self.fsync(op, c, c.userdata, cb),
-                .close => |op| try self.close(op, c, c.userdata, cb),
-                .fallocate => |op| try self.fallocate(op, c, c.userdata, cb),
-                .truncate => |op| try self.truncate(op, c, c.userdata, cb),
-                .openat => |op| try self.openat(op, c, c.userdata, cb),
-                .mkdirat => |op| try self.mkdirat(op, c, c.userdata, cb),
-                .renameat => |op| try self.renameat(op, c, c.userdata, cb),
-                .unlinkat => |op| try self.unlinkat(op, c, c.userdata, cb),
-                .statx => |op| try self.statx(op, c, c.userdata, cb),
-                .getdents => |op| try self.getdents(op, c, c.userdata, cb),
-                .copy_file_chunk => |op| try self.copy_file_chunk(op, c, c.userdata, cb),
-                .fchown => |op| try self.fchown(op, c, c.userdata, cb),
-                .fchmod => |op| try self.fchmod(op, c, c.userdata, cb),
-                .socket => |op| try self.socket(op, c, c.userdata, cb),
-                .bind => |op| try self.bind(op, c, c.userdata, cb),
-                .listen => |op| try self.listen(op, c, c.userdata, cb),
-                .setsockopt => |op| try self.setsockopt(op, c, c.userdata, cb),
-                else => {}, // callback overwrote c.op with a non-file op; that path is its own armCompletion
-            },
+            .rearm => self.rearm(c),
         }
     }
 
@@ -567,7 +552,7 @@ pub const EpollPosixIO = struct {
             const cb = c.callback orelse continue;
             switch (cb(c.userdata, c, result)) {
                 .disarm => {},
-                .rearm => try self.resubmit(c),
+                .rearm => self.rearm(c),
             }
         }
     }
@@ -628,14 +613,28 @@ pub const EpollPosixIO = struct {
         const result = performInline(c, events);
         // Somebody else took the data, or an event was stale. Keep waiting:
         // the caller asked for a result, not for readiness.
-        if (wouldBlock(result)) return self.resubmit(c);
+        if (wouldBlock(result)) return self.rearm(c);
 
         fired.* += 1;
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
-            .rearm => try self.resubmit(c),
+            .rearm => self.rearm(c),
         }
+    }
+
+    fn drainFailedRearms(self: *EpollPosixIO, fired: *u32) void {
+        // Those that fail again wait for the next round.
+        for (0..self.failed_rearms.len) |_| {
+            const c, const result = self.failed_rearms.pop().?;
+            fired.* += 1;
+            if (c.callback.?(c.userdata, c, result) == .rearm) self.rearm(c);
+        }
+    }
+
+    /// Submit an operation again after its callback asked for that.
+    fn rearm(self: *EpollPosixIO, c: *Completion) void {
+        self.resubmit(c) catch |err| self.failed_rearms.add(c, err);
     }
 
     fn resubmit(self: *EpollPosixIO, c: *Completion) !void {
@@ -1016,7 +1015,7 @@ pub const EpollPosixIO = struct {
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
-            .rearm => self.resubmit(c) catch {},
+            .rearm => self.rearm(c),
         }
     }
 

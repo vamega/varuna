@@ -61,6 +61,7 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const FailedRearms = @import("failed_rearms.zig").FailedRearms;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
 const Result = ifc.Result;
@@ -103,12 +104,16 @@ pub const EpollState = struct {
     in_flight: bool = false,
     epoll_registered: bool = false,
     accept_multishot: bool = false,
+    /// `closeSocket` closed the file while it was being mapped.
+    closed: bool = false,
     interest: FdInterest = .none,
     mmap_setup_phase: MmapSetupPhase = .none,
     registered_fd: posix.fd_t = -1,
     deadline_ns: u64 = 0,
     mmap_setup_result: MmapSetupResult = error.OperationCanceled,
     timer_heap_index: u32 = sentinel_index,
+    /// See `FailedRearms`.
+    rearm_error: anyerror = error.Unexpected,
 };
 
 comptime {
@@ -266,6 +271,9 @@ pub const EpollMmapIO = struct {
     /// Active in-flight count (for `tick(wait_at_least)` semantics).
     active: u32 = 0,
     timers: TimerHeap,
+    /// Operations that wait for a mapping. Linked by `Completion.next`.
+    mmap_setups: ?*Completion = null,
+    failed_rearms: FailedRearms(EpollState) = .{},
     cached_now_ns: u64 = 0,
     /// Per-fd mmap state. Populated lazily on first file op against `fd`.
     file_mappings: std.AutoHashMap(posix.fd_t, MmapEntry),
@@ -367,7 +375,9 @@ pub const EpollMmapIO = struct {
     /// (the contract method is named `closeSocket` for historical reasons).
     /// Removes readiness state inline, then offloads any `munmap` + `close(2)`.
     pub fn closeSocket(self: *EpollMmapIO, fd: posix.fd_t) void {
+        self.abandonMmapSetups(fd);
         const mapping = self.takeMappedRegion(fd);
+        self.failed_rearms.cancelOn(fd);
         _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
         if (self.fd_registrations.fetchRemove(fd)) |entry| {
             self.cancelRegisteredCompletion(entry.value.read);
@@ -388,6 +398,7 @@ pub const EpollMmapIO = struct {
         var fired: u32 = 0;
         var polled_once = false;
         while (true) {
+            self.drainFailedRearms(&fired);
             try self.fireExpiredTimers(&fired);
             try self.drainMmapCompletions(&fired);
             try self.drainPool(&fired);
@@ -447,26 +458,7 @@ pub const EpollMmapIO = struct {
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
-            .rearm => switch (c.op) {
-                .fsync => |op| try self.fsync(op, c, c.userdata, cb),
-                .close => |op| try self.close(op, c, c.userdata, cb),
-                .fallocate => |op| try self.fallocate(op, c, c.userdata, cb),
-                .truncate => |op| try self.truncate(op, c, c.userdata, cb),
-                .openat => |op| try self.openat(op, c, c.userdata, cb),
-                .mkdirat => |op| try self.mkdirat(op, c, c.userdata, cb),
-                .renameat => |op| try self.renameat(op, c, c.userdata, cb),
-                .unlinkat => |op| try self.unlinkat(op, c, c.userdata, cb),
-                .statx => |op| try self.statx(op, c, c.userdata, cb),
-                .getdents => |op| try self.getdents(op, c, c.userdata, cb),
-                .copy_file_chunk => |op| try self.copy_file_chunk(op, c, c.userdata, cb),
-                .fchown => |op| try self.fchown(op, c, c.userdata, cb),
-                .fchmod => |op| try self.fchmod(op, c, c.userdata, cb),
-                .socket => |op| try self.socket(op, c, c.userdata, cb),
-                .bind => |op| try self.bind(op, c, c.userdata, cb),
-                .listen => |op| try self.listen(op, c, c.userdata, cb),
-                .setsockopt => |op| try self.setsockopt(op, c, c.userdata, cb),
-                else => {},
-            },
+            .rearm => self.rearm(c),
         }
     }
 
@@ -474,8 +466,15 @@ pub const EpollMmapIO = struct {
         const st = epollState(c);
         const phase = st.mmap_setup_phase;
         st.mmap_setup_phase = .none;
-        const setup_result = st.mmap_setup_result;
+        var setup_result = st.mmap_setup_result;
         st.mmap_setup_result = error.OperationCanceled;
+        self.removeMmapSetup(c);
+        if (st.closed) {
+            if (setup_result) |region| {
+                if (region.len > 0) posix.munmap(region.base[0..region.len]);
+            } else |_| {}
+            setup_result = error.OperationCanceled;
+        }
 
         const result: Result = switch (phase) {
             .none => unreachable,
@@ -487,11 +486,7 @@ pub const EpollMmapIO = struct {
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
-            .rearm => switch (c.op) {
-                .read => |op| try self.read(op, c, c.userdata, cb),
-                .write => |op| try self.write(op, c, c.userdata, cb),
-                else => {},
-            },
+            .rearm => self.rearm(c),
         }
     }
 
@@ -521,19 +516,7 @@ pub const EpollMmapIO = struct {
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
-            .rearm => switch (c.op) {
-                .read => |op| try self.read(op, c, c.userdata, cb),
-                .write => |op| try self.write(op, c, c.userdata, cb),
-                .fsync => |op| try self.fsync(op, c, c.userdata, cb),
-                .fallocate => |op| try self.fallocate(op, c, c.userdata, cb),
-                .truncate => |op| try self.truncate(op, c, c.userdata, cb),
-                .open_copy_file_session => |op| try self.open_copy_file_session(op, c, c.userdata, cb),
-                .copy_file_chunk => |op| try self.copy_file_chunk(op, c, c.userdata, cb),
-                .close_copy_file_session => |op| try self.close_copy_file_session(op, c, c.userdata, cb),
-                .fchown => |op| try self.fchown(op, c, c.userdata, cb),
-                .fchmod => |op| try self.fchmod(op, c, c.userdata, cb),
-                else => {},
-            },
+            .rearm => self.rearm(c),
         }
     }
 
@@ -592,7 +575,7 @@ pub const EpollMmapIO = struct {
             const cb = c.callback orelse continue;
             switch (cb(c.userdata, c, result)) {
                 .disarm => {},
-                .rearm => try self.resubmit(c),
+                .rearm => self.rearm(c),
             }
         }
     }
@@ -653,14 +636,28 @@ pub const EpollMmapIO = struct {
         const result = performInline(c, events);
         // Somebody else took the data, or an event was stale. Keep waiting:
         // the caller asked for a result, not for readiness.
-        if (wouldBlock(result)) return self.resubmit(c);
+        if (wouldBlock(result)) return self.rearm(c);
 
         fired.* += 1;
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
-            .rearm => try self.resubmit(c),
+            .rearm => self.rearm(c),
         }
+    }
+
+    fn drainFailedRearms(self: *EpollMmapIO, fired: *u32) void {
+        // Those that fail again wait for the next round.
+        for (0..self.failed_rearms.len) |_| {
+            const c, const result = self.failed_rearms.pop().?;
+            fired.* += 1;
+            if (c.callback.?(c.userdata, c, result) == .rearm) self.rearm(c);
+        }
+    }
+
+    /// Submit an operation again after its callback asked for that.
+    fn rearm(self: *EpollMmapIO, c: *Completion) void {
+        self.resubmit(c) catch |err| self.failed_rearms.add(c, err);
     }
 
     fn resubmit(self: *EpollMmapIO, c: *Completion) !void {
@@ -961,6 +958,31 @@ pub const EpollMmapIO = struct {
             st.mmap_setup_result = error.OperationCanceled;
             return err;
         };
+        c.next = self.mmap_setups;
+        self.mmap_setups = c;
+    }
+
+    fn removeMmapSetup(self: *EpollMmapIO, c: *Completion) void {
+        var link = &self.mmap_setups;
+        while (link.*) |other| : (link = &other.next) {
+            if (other != c) continue;
+            link.* = c.next;
+            c.next = null;
+            return;
+        }
+    }
+
+    /// `fd` is closed, so a mapping of it that is still on its way is not
+    /// installed: the number may name another file by then.
+    fn abandonMmapSetups(self: *EpollMmapIO, fd: posix.fd_t) void {
+        var next = self.mmap_setups;
+        while (next) |c| : (next = c.next) {
+            const used = switch (c.op) {
+                inline .read, .write => |op| op.fd,
+                else => unreachable,
+            };
+            if (used == fd) epollState(c).closed = true;
+        }
     }
 
     fn finishMmapSetupForRead(self: *EpollMmapIO, op: ifc.ReadOp, setup_result: MmapSetupResult) anyerror!usize {
@@ -1099,6 +1121,14 @@ pub const EpollMmapIO = struct {
     fn installMappedRegion(self: *EpollMmapIO, fd: posix.fd_t, region: MappedRegion) !MmapEntry {
         const entry: MmapEntry = .{ .ptr = region.base, .size = region.len };
         if (region.len == 0) return entry;
+        // Another operation may have mapped the file at the same time.
+        if (self.file_mappings.get(fd)) |other| {
+            if (other.size >= region.len) {
+                posix.munmap(region.base[0..region.len]);
+                return other;
+            }
+            posix.munmap(@alignCast(other.ptr[0..other.size]));
+        }
         self.file_mappings.put(fd, entry) catch |err| {
             posix.munmap(region.base[0..region.len]);
             return err;

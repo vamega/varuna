@@ -1158,6 +1158,12 @@ pub const SimIO = struct {
             .rearm => {
                 if (self.isInFlight(c)) loan.fail("its callback submitted a new operation and also returned .rearm", .{});
                 if (isCanceled(result)) loan.fail("it was canceled, and its callback returned .rearm", .{});
+                if (self.chance(self.config.hostility.submit_failure)) {
+                    self.resubmitting = true;
+                    defer self.resubmitting = false;
+                    try self.armCompletion(c, c.op, c.userdata, c.callback.?);
+                    return self.schedule(c, ifc.failedResult(c.op, error.SubmissionQueueFull), 0);
+                }
                 try self.resubmit(c);
             },
         }
