@@ -239,7 +239,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         background_init_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // signals main thread that background init finished
         resume_pieces: ?Bitfield = null, // known-complete pieces from resume DB, consumed by async recheck
         dht_registered: bool = false, // whether DHT requestPeers has been called
-        thread: ?std.Thread = null,
+        thread: ?thread.Worker = null,
         announcing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         announce_jobs_in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         announce_interval: std.atomic.Value(u32) = std.atomic.Value(u32).init(default_announce_interval_seconds),
@@ -451,7 +451,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             self.state = .checking;
-            self.thread = std.Thread.spawn(.{}, startWorker, .{self}) catch {
+            self.thread = thread.spawnWorker(startWorker, self) catch {
                 self.state = .@"error";
                 return;
             };

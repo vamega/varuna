@@ -5,7 +5,6 @@ const varuna = @import("varuna");
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
-const thread = @import("thread_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
     // Install SEGV handler to get a stack trace instead of silent crash
     std.debug.attachSegfaultHandler();
@@ -334,164 +333,22 @@ fn runDaemonWithBackend(
     defer if (listen_fd >= 0 and !peer_socket_activated) posix.close(listen_fd);
 
     // Main loop: tick shared event loop (API CQEs dispatched via shared ring)
-    var resume_tick_counter: u32 = 0;
-    var drain_announced = false; // track whether we've sent stopped announces
+    var main_loop = varuna.daemon.main_loop.MainLoopOf(IO){
+        .event_loop = shared_el,
+        .session_manager = &session_manager,
+        .listen_fd = &listen_fd,
+    };
     while (!varuna.io.signal.isShutdownRequested()) {
-        const is_draining = shared_el.draining;
-
-        // On first drain tick, send stopped announces to all trackers and
-        // persist state so we leave the swarm promptly.
-        if (is_draining and !drain_announced) {
-            drain_announced = true;
+        if (main_loop.beginDrain()) {
             varuna.daemon.systemd.notifyStopping();
             try stdout.print("\ndraining in-flight transfers...\n", .{});
             try stdout.flush();
-            session_manager.mutex.lock();
-            var drain_iter = session_manager.sessions.iterator();
-            while (drain_iter.next()) |entry| {
-                const sess = entry.value_ptr.*;
-                if (sess.state == .downloading or sess.state == .seeding) {
-                    sess.scheduleStoppedAnnounce();
-                    sess.persistNewCompletions();
-                    sess.flushResume();
-                }
-            }
-            session_manager.mutex.unlock();
         }
-
-        // Skip new work when draining — only keep ticking the event loop
-        // to let in-flight transfers complete.
-        if (!is_draining) {
-            // Check if any sessions need event loop integration:
-            // 1. Sessions in .checking with background_init_done -> start async recheck
-            // 2. Sessions with pending_peers -> register torrent and add peers
-            {
-                session_manager.mutex.lock();
-                var iter = session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-                    // Phase 1: background init done, start async recheck on event loop
-                    if (sess.background_init_done.load(.acquire) and sess.state == .checking) {
-                        _ = sess.integrateIntoEventLoop();
-                    }
-                    // Phase 2: recheck done, register torrent and add peers
-                    if (sess.pending_peers != null) {
-                        if (shared_el.peer_count < shared_el.max_connections) {
-                            _ = sess.addPeersToEventLoop();
-                        }
-                    }
-                    // Start DHT search immediately -- don't wait for tracker to finish.
-                    // The tracker may take minutes (UDP timeouts), but DHT can find
-                    // peers in parallel once bootstrapped. The is_private gate
-                    // (BEP 27) is enforced inside `TorrentSession.dhtRegisterPeers`.
-                    if (!sess.dht_registered) {
-                        if (shared_el.dht_engine) |engine| {
-                            if (sess.dhtRegisterPeers(engine)) {
-                                sess.dht_registered = true;
-                                std.log.info("DHT: registered {x} for peer search", .{sess.info_hash[0..4].*});
-                            }
-                        }
-                    }
-                }
-                session_manager.mutex.unlock();
-            }
-
-            // Check if any sessions need seed mode setup (completed download or 100% recheck)
-            {
-                session_manager.mutex.lock();
-                var iter = session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-
-                    // Check for download-to-seed transition
-                    _ = sess.checkSeedTransition();
-
-                    // Set up seed mode if flagged by background thread or transition
-                    if (sess.pending_seed_setup) {
-                        if (sess.integrateSeedIntoEventLoop()) {
-                            // Create listen socket once for the first seeding torrent
-                            if (listen_fd < 0 and shared_el.transport_disposition.incoming_tcp) {
-                                shared_el.startTcpListener() catch {};
-                                if (shared_el.listen_fd >= 0) {
-                                    listen_fd = shared_el.listen_fd;
-                                }
-                            }
-                        }
-                    }
-                }
-                session_manager.mutex.unlock();
-            }
-
-            // Periodically run queue enforcement (~every 5s at 100ms tick).
-            // This catches state transitions (download->seed) that free up slots.
-            resume_tick_counter +%= 1;
-            if (resume_tick_counter % 50 == 0) {
-                session_manager.runQueueEnforcement();
-            }
-
-            // Periodically persist completed pieces to resume DB (~every 5s at 100ms tick),
-            // refresh tracker announces when due, and trigger tracker scrapes for swarm
-            // health stats.
-            if (resume_tick_counter % 50 == 0) {
-                session_manager.mutex.lock();
-                var iter = session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-                    if (sess.state == .downloading or sess.state == .seeding) {
-                        sess.persistNewCompletions();
-                        sess.flushResume();
-                        sess.maybeAnnounce();
-                        sess.maybeScrape();
-                        // Persist completion_on if it was set but not yet saved
-                        if (sess.completion_on > 0) {
-                            session_manager.persistCompletionOn(
-                                sess.info_hash,
-                                sess.ratio_limit,
-                                sess.seeding_time_limit,
-                                sess.completion_on,
-                            );
-                        }
-                    }
-                }
-                session_manager.mutex.unlock();
-            }
-
-            // Check share ratio / seeding time limits (~every 30s at 100ms tick)
-            if (resume_tick_counter % 300 == 150) {
-                _ = session_manager.checkShareLimits();
-            }
-        }
-
-        // Tick shared event loop (non-blocking poll).
-        // Also tick when the DHT/uTP UDP socket is open so DHT bootstrap
-        // messages and incoming datagrams are processed even without TCP peers.
-        // Always tick during drain so the drain timeout and completion checks run.
-        const has_io = is_draining or session_manager.hasActiveMoveJobs() or session_manager.hasActiveDeleteJobs() or shared_el.peer_count > 0 or shared_el.listen_fd >= 0 or shared_el.udp_fd >= 0 or shared_el.rechecks.items.len > 0 or shared_el.metadata_fetch != null or shared_el.timer_pending;
-        if (has_io) {
-            session_manager.tickMoveJobs();
-            session_manager.tickDeleteJobs();
-            shared_el.submitTimeout(100 * std.time.ns_per_ms) catch {};
-            shared_el.tick() catch {};
-        } else {
-            thread.sleep(10 * std.time.ns_per_ms);
-        }
+        main_loop.tick();
     }
+    main_loop.persistAll();
 
-    // Final state persistence before exit
-    {
-        session_manager.mutex.lock();
-        var final_iter = session_manager.sessions.iterator();
-        while (final_iter.next()) |entry| {
-            const sess = entry.value_ptr.*;
-            if (sess.state == .downloading or sess.state == .seeding) {
-                sess.persistNewCompletions();
-                sess.flushResume();
-            }
-        }
-        session_manager.mutex.unlock();
-    }
-
-    if (!drain_announced) {
+    if (!main_loop.drain_announced) {
         varuna.daemon.systemd.notifyStopping();
     }
     try stdout.print("\nshutting down...\n", .{});

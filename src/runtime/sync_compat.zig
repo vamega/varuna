@@ -5,6 +5,7 @@
 //! while broader architecture stays on the in-tree I/O abstraction.
 
 const std = @import("std");
+const sim = @import("posix_compat").sim;
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -23,6 +24,8 @@ pub const Mutex = struct {
     inner: std.Io.Mutex = .init,
 
     pub fn lock(self: *Mutex) void {
+        // One thread runs a simulation, so waiting here would never end.
+        if (comptime sim) |s| if (s.lockOrReport(self)) return;
         self.inner.lockUncancelable(io());
     }
 

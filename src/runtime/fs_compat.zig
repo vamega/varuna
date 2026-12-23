@@ -50,6 +50,7 @@ pub const File = struct {
     }
 
     pub fn close(self: File) void {
+        if (comptime posix_compat.sim) |s| if (s.closeFile(self.handle)) return;
         self.toIo().close(io());
     }
 
@@ -131,6 +132,7 @@ pub const Dir = struct {
     }
 
     pub fn createFile(self: Dir, sub_path: []const u8, options: CreateFileOptions) !File {
+        if (comptime posix_compat.sim) |s| return .{ .handle = try s.createFile(sub_path, options.truncate) };
         return File.fromIo(try self.toIo().createFile(io(), sub_path, options));
     }
 
@@ -147,6 +149,7 @@ pub const Dir = struct {
     }
 
     pub fn makePath(self: Dir, sub_path: []const u8) !void {
+        if (comptime posix_compat.sim) |s| return s.makePath(sub_path);
         return self.toIo().createDirPath(io(), sub_path);
     }
 

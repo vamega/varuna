@@ -106,6 +106,7 @@ pub fn build(b: *std.Build) void {
     const sync_compat_mod = b.addModule("sync_compat", .{
         .root_source_file = b.path("src/runtime/sync_compat.zig"),
         .target = target,
+        .imports = &posix_compat_import,
     });
     const fs_compat_mod = b.addModule("fs_compat", .{
         .root_source_file = b.path("src/runtime/fs_compat.zig"),
@@ -115,6 +116,7 @@ pub fn build(b: *std.Build) void {
     const thread_compat_mod = b.addModule("thread_compat", .{
         .root_source_file = b.path("src/runtime/thread_compat.zig"),
         .target = target,
+        .imports = &posix_compat_import,
     });
 
     const compat_import = [_]std.Build.Module.Import{
