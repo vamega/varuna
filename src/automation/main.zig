@@ -1918,14 +1918,11 @@ fn runMagnets(shell: *Shell) !void {
         var tracker = try startTracker(shell, tracker_dir, tracker_port, info_hash);
         defer tracker.stop();
 
-        // A varuna client starts first, and so has to ask again for a seeder. A
-        // qBittorrent client starts last: varuna does not tell the peers that it
-        // has during a recheck what the recheck found.
+        // The client starts first. So a varuna client has to ask again for a
+        // seeder, and a varuna seeder has to tell what its recheck finds.
         var seeder: ?api_compat.Server = null;
         defer if (seeder) |*server| server.process.stop();
         errdefer if (seeder) |*server| server.process.printLogs();
-        if (case.client == .qbittorrent) seeder = try startMagnetSeeder(shell, case.seeder, work_dir, torrent, seed_dir, info_hash);
-
         const client_work = try shell.path(&.{ work_dir, "client-program" });
         var client = try switch (case.client) {
             .varuna => api_compat.startVaruna(shell, client_work),
@@ -1942,9 +1939,10 @@ fn runMagnets(shell: *Shell) !void {
         const before = try waitForState(shell, client.api_port, sid, info_path, "metaDL", 20);
         if (!std.mem.eql(u8, before.object.get("name").?.string, "from the link")) return error.WrongName;
 
-        if (seeder == null) seeder = try startMagnetSeeder(shell, case.seeder, work_dir, torrent, seed_dir, info_hash);
+        seeder = try startMagnetSeeder(shell, case.seeder, work_dir, torrent, seed_dir, info_hash);
 
-        const deadline = wallTimestamp() + 90;
+        const start = wallTimestamp();
+        const deadline = start + 90;
         while (true) {
             try apiPostForm(shell, client.api_port, sid, "/api/v2/torrents/reannounce", try shell.fmt("hashes={s}", .{info_hash}));
             thread.sleep(2 * std.time.ns_per_s);
@@ -1963,7 +1961,7 @@ fn runMagnets(shell: *Shell) !void {
         const files = try apiGet(shell, client.api_port, sid, try shell.fmt("/api/v2/torrents/files?hash={s}", .{info_hash}));
         if (files.array.items.len != 2) return error.WrongFiles;
         try shell.exec(&.{ "diff", "-r", content, try shell.path(&.{ client_dir, "content" }) }, .{});
-        std.debug.print("magnet link, {s}: succeeded, the files are equal\n", .{name});
+        std.debug.print("magnet link, {s}: succeeded after {d} s, the files are equal\n", .{ name, wallTimestamp() - start });
         client.process.stop();
         seeder.?.process.stop();
         tracker.stop();
@@ -1977,10 +1975,9 @@ const MagnetProgram = enum { varuna, qbittorrent };
 
 /// libtorrent bans an IP address for good after it connected to itself there,
 /// as it does when the tracker returns its own address. So give it an address of
-/// its own. Without uTP, because that takes several tries between the two.
+/// its own.
 const qbittorrent_config =
     \\Session\InterfaceAddress=127.0.0.2
-    \\Session\BTProtocol=TCP
 ;
 
 fn startMagnetSeeder(shell: *Shell, program: MagnetProgram, work_dir: []const u8, torrent: []const u8, seed_dir: []const u8, info_hash: []const u8) !api_compat.Server {

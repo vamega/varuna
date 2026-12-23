@@ -965,6 +965,14 @@ test "parse rejects non-dict input" {
     try std.testing.expectError(error.InvalidKrpc, result);
 }
 
+// As in libtorrent. Rejecting such a message could lose a real node.
+test "data after a message is ignored" {
+    var buf: [512]u8 = undefined;
+    const len = try encodePingQuery(&buf, 0x1234, @splat(0xAA));
+    @memcpy(buf[len..][0..4], "junk");
+    try std.testing.expectEqual(Method.ping, (try parse(buf[0 .. len + 4])).query.method);
+}
+
 test "parse rejects truncated input" {
     const result = parse("d");
     try std.testing.expectError(error.InvalidKrpc, result);

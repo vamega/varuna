@@ -18,6 +18,7 @@ const SimIO = varuna.io.sim_io.SimIO;
 const Completion = ifc.Completion;
 const LoanCheckingAllocator = varuna.io.kernel_loans.LoanCheckingAllocator;
 const Random = varuna.runtime.random.Random;
+const Clock = varuna.runtime.Clock;
 const HttpExecutor = varuna.io.http_executor.HttpExecutorOf(SimIO);
 const UdpExecutor = varuna.tracker.udp_executor.UdpTrackerExecutorOf(SimIO);
 const MetadataFetch = varuna.io.metadata_handler.AsyncMetadataFetchOf(SimIO);
@@ -68,6 +69,8 @@ const Servers = struct {
     tcp_port: u16 = 0,
     udp_port: u16 = 0,
     stopping: bool = false,
+    /// Answers well and at once.
+    reliable: bool = false,
     accept_c: Completion = .{},
     recv_c: Completion = .{},
     send_c: Completion = .{},
@@ -138,15 +141,16 @@ const Servers = struct {
         const self: *Servers = @ptrCast(@alignCast(ud.?));
         if (self.stopping) return .disarm;
         if (result.recvmsg) |n| self.answer(self.in_buf[0..n]) else |_| {}
-        self.receive();
+        // A reliable one loses nothing: it reads on when it has answered.
+        if (!self.reliable or !self.sending) self.receive();
         return .disarm;
     }
 
     fn answer(self: *Servers, request: []const u8) void {
         const r = self.rng.random();
-        if (self.sending or r.uintLessThan(u32, 3) == 0) return; // lost
+        if (self.sending or (!self.reliable and r.uintLessThan(u32, 3) == 0)) return; // lost
         var reply: []const u8 = undefined;
-        if (request.len >= 16 and r.uintLessThan(u32, 8) != 0) {
+        if (request.len >= 16 and (self.reliable or r.uintLessThan(u32, 8) != 0)) {
             @memset(&self.out_buf, 0);
             if (request.len < 98 and request.len != 16 and request.len != 36) {
                 @memcpy(self.out_buf[0..2], request[0..2]); // the id of a DNS query
@@ -158,7 +162,7 @@ const Servers = struct {
                 reply = self.out_buf[0 .. 12 + n];
             } else {
                 const action = std.mem.readInt(u32, request[8..12], .big);
-                std.mem.writeInt(u32, self.out_buf[0..4], if (r.uintLessThan(u32, 8) == 0) 3 else action, .big);
+                std.mem.writeInt(u32, self.out_buf[0..4], if (!self.reliable and r.uintLessThan(u32, 8) == 0) 3 else action, .big);
                 @memcpy(self.out_buf[4..8], request[12..16]);
                 r.bytes(self.out_buf[8..16]);
                 reply = self.out_buf[0..if (action == 0) 16 else 20];
@@ -183,6 +187,7 @@ const Servers = struct {
     fn onSent(ud: ?*anyopaque, _: *Completion, _: ifc.Result) ifc.CallbackAction {
         const self: *Servers = @ptrCast(@alignCast(ud.?));
         self.sending = false;
+        if (self.reliable and !self.stopping) self.receive();
         return .disarm;
     }
 };
@@ -224,6 +229,10 @@ const Conn = struct {
         const r = self.servers.rng.random();
         if (self.sending or self.waiting) {
             // It talks while we talk. Keep reading.
+        } else if (self.servers.reliable) {
+            self.out = self.goodAnswer(n);
+            self.send();
+            return .disarm;
         } else switch (r.uintLessThan(u32, 8)) {
             0 => {}, // never answers
             1 => {
@@ -282,7 +291,7 @@ const Conn = struct {
         self.sending = false;
         if (self.closed) return .disarm;
         self.out = self.out[result.send catch return .disarm ..];
-        if (self.out.len > 0) self.send();
+        if (self.out.len > 0) self.send() else if (self.servers.reliable) self.receive();
         return .disarm;
     }
 };
@@ -591,4 +600,96 @@ test "metadata fetches on a hostile kernel" {
 
 test "peers of an event loop on a hostile kernel" {
     try simulate(.peers);
+}
+
+const Counter = struct {
+    answered: u32 = 0,
+    failed: u32 = 0,
+
+    fn onHttp(ctx: *anyopaque, result: HttpExecutor.RequestResult) void {
+        const self: *Counter = @ptrCast(@alignCast(ctx));
+        if (result.err == null) self.answered += 1 else self.failed += 1;
+    }
+
+    fn onUdp(ctx: *anyopaque, result: UdpExecutor.RequestResult) void {
+        const self: *Counter = @ptrCast(@alignCast(ctx));
+        if (result.err == null) self.answered += 1 else self.failed += 1;
+    }
+};
+
+fn submitTo(executor: anytype, counter: *Counter, host: []const u8, port: u16) !void {
+    if (@TypeOf(executor) == *UdpExecutor) {
+        var job = UdpExecutor.Job{ .context = counter, .on_complete = Counter.onUdp, .port = port, .info_hash = @splat(1), .peer_id = @splat(2) };
+        try job.setHost(host);
+        _ = try executor.submit(job);
+    } else {
+        var job = HttpExecutor.Job{ .context = counter, .on_complete = Counter.onHttp };
+        job.url_len = @intCast((try std.fmt.bufPrint(&job.url, "http://{s}:{d}/x", .{ host, port })).len);
+        _ = try executor.submit(job);
+    }
+}
+
+/// A thousand torrents have a tracker that says nothing, and a few have one that
+/// works. `patience_s` is how long one request waits for an answer.
+fn expectSilentTrackerHoldsUpNobody(executor: anytype, io: *SimIO, port: u16, patience_s: u32) !void {
+    // Nobody reads what this one gets.
+    const silent = try boundSocket(io, if (@TypeOf(executor) == *UdpExecutor) posix.SOCK.DGRAM else posix.SOCK.STREAM);
+    defer io.closeSocket(silent);
+    if (@TypeOf(executor) == *HttpExecutor) {
+        var c = Completion{};
+        var wait = Wait{};
+        try io.listen(.{ .fd = silent }, &c, &wait, Wait.callback);
+        try (try wait.finish(io)).listen;
+    }
+    const silent_port = io.localAddress(silent).?.getPort();
+
+    executor.clock = Clock.simAtSecs(1_000_000);
+    var unlucky = Counter{};
+    var live = Counter{};
+    for (0..1000) |_| try submitTo(executor, &unlucky, "127.0.0.1", silent_port);
+    for (0..20) |_| try submitTo(executor, &live, "127.0.0.1", port);
+    for (1..patience_s + 5) |second| {
+        for (0..100) |_| {
+            executor.tick();
+            try io.advance(10 * std.time.ns_per_ms);
+        }
+        executor.clock.advanceSecs(1);
+        if (second == 2) {
+            try testing.expectEqual(20, live.answered);
+            try testing.expectEqual(0, unlucky.failed);
+        }
+    }
+    // The first one has found out for all.
+    try testing.expectEqual(1000, unlucky.failed);
+
+    // It is not given up for good.
+    try submitTo(executor, &unlucky, "127.0.0.1", silent_port);
+    executor.tick();
+    try testing.expectEqual(1000, unlucky.failed);
+}
+
+test "a silent tracker holds up nobody but itself" {
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    const allocator = testing.allocator;
+    for ([_]bool{ true, false }) |http| {
+        var io = try SimIO.init(allocator, .{ .seed = 1 });
+        defer io.deinit();
+        var servers = Servers{ .io = &io, .allocator = allocator, .rng = .init(1), .reliable = true };
+        defer servers.deinit();
+        try servers.start();
+        if (http) {
+            const executor = try HttpExecutor.create(allocator, &io, .{});
+            try expectSilentTrackerHoldsUpNobody(executor, &io, servers.tcp_port, 30);
+            executor.destroy();
+        } else {
+            var random = Random.simRandom(1);
+            const executor = try UdpExecutor.create(allocator, &io, &random, .{});
+            try expectSilentTrackerHoldsUpNobody(executor, &io, servers.udp_port, 120);
+            executor.destroy();
+        }
+        servers.stop();
+        for (0..100) |_| try io.advance(std.time.ns_per_s);
+    }
 }

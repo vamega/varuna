@@ -25,8 +25,8 @@ pub const web_seed = @import("web_seed.zig");
 // Mirrors the pattern in `src/io/root.zig` and `src/dht/root.zig`. Wired
 // into `mod_tests` via `_ = net;` in `src/root.zig`'s test block.
 //
-// `address.zig` has no inline tests today.
 test {
+    _ = address;
     _ = ban_list;
     _ = bencode_scanner;
     _ = extensions;

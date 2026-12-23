@@ -60,6 +60,8 @@ pub const RealHasher = struct {
         hash_type: HashType = .sha1,
         torrent_id: u32,
         is_recheck: bool = false,
+        /// See `EventLoop.slot_generations`.
+        slot_generation: u16 = 0,
     };
 
     pub const Result = struct {
@@ -70,6 +72,8 @@ pub const RealHasher = struct {
         actual_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
         torrent_id: u32,
         is_recheck: bool = false,
+        /// See `EventLoop.slot_generations`.
+        slot_generation: u16 = 0,
     };
 
     /// A job to build SHA-256 piece hashes for an entire file (BEP 52 Merkle tree).
@@ -182,6 +186,8 @@ pub const RealHasher = struct {
         hash_type: HashType = .sha1,
         expected_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
         is_recheck: bool = false,
+        /// See `EventLoop.slot_generations`.
+        slot_generation: u16 = 0,
     };
 
     /// Submit a piece for background SHA verification.
@@ -217,6 +223,7 @@ pub const RealHasher = struct {
             .hash_type = opts.hash_type,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
+            .slot_generation = opts.slot_generation,
         };
 
         if (self.isInline()) {
@@ -234,6 +241,7 @@ pub const RealHasher = struct {
                 .actual_hash_v2 = outcome.actual_hash_v2,
                 .torrent_id = job.torrent_id,
                 .is_recheck = job.is_recheck,
+                .slot_generation = job.slot_generation,
             });
             return;
         }
@@ -414,6 +422,7 @@ pub const RealHasher = struct {
                 .actual_hash_v2 = outcome.actual_hash_v2,
                 .torrent_id = job.torrent_id,
                 .is_recheck = job.is_recheck,
+                .slot_generation = job.slot_generation,
             }) catch {
                 // OOM: free the piece buffer to avoid leaking it. The piece
                 // will appear stuck in-progress; the peer timeout mechanism
@@ -701,6 +710,7 @@ pub const SimHasher = struct {
             .hash_type = opts.hash_type,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
+            .slot_generation = opts.slot_generation,
         };
         const outcome = RealHasher.computeOutcome(job);
         const result = RealHasher.Result{
@@ -711,6 +721,7 @@ pub const SimHasher = struct {
             .actual_hash_v2 = outcome.actual_hash_v2,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
+            .slot_generation = opts.slot_generation,
         };
 
         const delay_ticks = self.verifyResultDelayTicks();

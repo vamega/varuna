@@ -65,6 +65,9 @@
 //!    `.rearm` from a callback that submitted the completion again, that got
 //!    `error.OperationCanceled`, or that closed the descriptor.
 //!
+//!     An operation that cannot be submitted again after `.rearm` ends with
+//!     the reason as its result, at the next `tick`.
+//!
 //! 12. **Transfers may be short.** `recv`, `send`, `read` and `write` may move
 //!    fewer bytes than asked, at any time. A `send` or `write` of something
 //!    never returns 0. `error.WouldBlock` is never a result: a backend waits.
@@ -494,6 +497,14 @@ pub const Result = union(enum) {
     poll: anyerror!u32,
     cancel: anyerror!void,
 };
+
+/// The result of an operation that ended with `err`.
+pub fn failedResult(op: Operation, err: anyerror) Result {
+    return switch (op) {
+        .none => .{ .timeout = err },
+        inline else => |_, tag| @unionInit(Result, @tagName(tag), err),
+    };
+}
 
 // ── Callback contract ─────────────────────────────────────
 //

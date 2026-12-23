@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
@@ -13,6 +12,7 @@ const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
 const disk_failure = @import("../io/disk_failure.zig");
 const disk_io = @import("../io/disk_io.zig");
+const have = @import("../io/have.zig");
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 const file_priority = @import("../torrent/file_priority.zig");
 const FilePriority = file_priority.FilePriority;
@@ -1319,6 +1319,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // PieceTracker's own mutex internally so EL-side reads serialise
             // safely against this swap.
             const pt = &(self.piece_tracker orelse return);
+            if (self.shared_event_loop) |sel| have.noteRecheck(sel, recheck.torrent_id, &pt.complete, &recheck.complete_pieces);
             pt.applyRecheckResult(&recheck.complete_pieces, recheck_bytes_complete);
 
             // Free the AsyncRecheck struct (returns slot to the EL).
@@ -1781,11 +1782,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             /// earlier failure.
             fn dropPageCache(self: *Started, io: *IO) !void {
                 try self.store.?.sync(io);
-                if (builtin.os.tag == .linux) {
-                    for (self.shared_fds.?) |fd| {
-                        if (fd >= 0) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
-                    }
-                }
+                for (self.shared_fds.?) |fd| posix.dropCleanPages(fd);
             }
 
             fn deinitSettings(self: *Started, allocator: std.mem.Allocator) void {
@@ -2931,6 +2928,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.savePatch(.{ .needs_recheck = needs_recheck, .unverified_pieces = pieces.bits });
         }
 
+        /// A recheck may have found a piece broken since it was written.
+        fn dropBrokenPieces(self: *Self, pieces: *std.ArrayList(u32)) void {
+            const pt = &(self.piece_tracker orelse return);
+            var i: usize = 0;
+            while (i < pieces.items.len) {
+                if (pt.isPieceComplete(pieces.items[i])) i += 1 else _ = pieces.swapRemove(i);
+            }
+        }
+
         /// Save the pieces that an fsync has covered since the last call. A
         /// torrent that is not attached to the event loop has none, and
         /// detaching saves what is left.
@@ -2938,6 +2944,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const sel = self.shared_event_loop orelse return;
             const tid = self.torrent_id_in_shared orelse return;
             sel.drainDurableResumePieces(tid, self.allocator, &self.unsaved_pieces) catch return;
+            self.dropBrokenPieces(&self.unsaved_pieces);
             if (self.unsaved_pieces.items.len > 0) {
                 if (self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = self.unsaved_pieces.items } })) {
                     self.unsaved_pieces.clearRetainingCapacity();
@@ -2969,7 +2976,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             // If this cannot be saved, the pieces stay in doubt.
-            if (!self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = pieces } })) return;
+            var finished: std.ArrayList(u32) = .empty;
+            defer finished.deinit(self.allocator);
+            finished.appendSlice(self.allocator, pieces) catch return;
+            self.dropBrokenPieces(&finished);
+            if (!self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = finished.items } })) return;
             const doubt = if (self.unverified_pieces) |*doubt| doubt else return;
             for (pieces) |piece| doubt.clear(piece);
             if (doubt.count == 0) {

@@ -26,8 +26,7 @@
 
 ## Remaining
 
-See Known Issues in `STATUS.md`: no `have` after a recheck of a running torrent, slow uTP with qBittorrent, and the kinds of links that varuna does not read. Also:
+See Known Issues in `STATUS.md` for the kinds of links that varuna does not read. Also:
 
-- Web-seed requests of a removed torrent are not cancelled.
 - After the metadata arrives, a torrent can be over the queue limit for about 5 seconds.
 - A restart loses a magnet link, like every other torrent. To restore one, store the link (hash, name, trackers), the save path, the usual options, and `keep_name`; and the metadata when it arrives.

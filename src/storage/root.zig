@@ -1,6 +1,7 @@
 pub const huge_page_cache = @import("huge_page_cache.zig");
 pub const db_path = @import("db_path.zig");
 pub const delete_job = @import("delete_job.zig");
+pub const disk_space = @import("disk_space.zig");
 pub const manifest = @import("manifest.zig");
 pub const move_job = @import("move_job.zig");
 pub const resume_state = @import("state_db.zig");

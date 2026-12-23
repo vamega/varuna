@@ -165,6 +165,7 @@ pub const UtpManager = struct {
         // and `.st_reset` before reaching the data path — so an
         // empty `reorder_data` is the only safe outcome here.
         if (sock.state == .closed or sock.state == .reset) {
+            packet_result.closed = true;
             packet_result.reorder_delivered = 0;
             packet_result.reorder_data = @as([utp.max_reorder_buf]?[]const u8, @splat(null));
             self.freeSlot(slot);
@@ -461,6 +462,8 @@ pub const PacketResult = struct {
     reorder_data: [utp.max_reorder_buf]?[]const u8 = @as([utp.max_reorder_buf]?[]const u8, @splat(null)),
     remote: net.Address,
     new_connection: bool,
+    /// The other side ended the connection. `slot` is free for another one.
+    closed: bool = false,
 };
 
 // ── Tests ─────────────────────────────────────────────────

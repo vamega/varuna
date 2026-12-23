@@ -239,7 +239,20 @@ test "fuzz request parameters" {
                 _ = params.get("savepath");
             }
         }
-    }.run, .{});
+    }.run, .{
+        .corpus = @import("../fuzz_corpus.zig").slices(&.{
+            "",
+            "/add?savepath=%2Fdata&tags=a+b&=&&x",
+            "/add?savepath=100%&tags=%4",
+            // Uploads, cut off at different places
+            testPart("name=\"savepath\"", "/data") ++ testPart("name=\"f\"; filename=\"1\"", "d4:infoe") ++ "--x--",
+            testPart("name=\"savepath\"", "/data") ++ "--x",
+            testPart("name=\"savepath\"", "/data") ++ "--x\r",
+            "--x\r\nContent-Disposition: form-data; name=\"savepath",
+            "--x\r\nContent-Disposition: form-data; name=",
+            "{\"savepath\":\"/data\"}",
+        }),
+    });
 }
 
 test "form lookup" {

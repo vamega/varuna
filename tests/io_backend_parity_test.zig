@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fs = @import("fs_compat");
 const posix = @import("posix_compat");
 const linux = std.os.linux;
 const net = @import("net_compat");
@@ -848,6 +849,222 @@ test "the event loop keeps its peers until the pool has read their socket option
         el.deinit();
         releaser.join();
     }
+}
+
+// ── A rearm that cannot be submitted ─────────────────────
+
+const PoolTag = std.meta.Tag(varuna.io.posix_file_pool.BlockingOp);
+
+fn hold(pool: *BlockingOpPool, op: PoolTag) void {
+    pool.held_op.store(@backingInt(op), .release);
+}
+
+fn release(pool: *BlockingOpPool) void {
+    pool.held_op.store(std.math.maxInt(u8), .release);
+}
+
+/// Fills the only place in the queue of the pool, then asks to go again.
+fn Refiller(comptime IO: type) type {
+    return struct {
+        io: *IO,
+        fd: posix.fd_t,
+        fillers: [2]Completion = @splat(.{}),
+        filled: Counter = .{},
+        c: Completion = .{},
+        fires: u32 = 0,
+        last: anyerror!void = {},
+
+        fn mode(self: *@This(), c: *Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
+            try self.io.fchmod(.{ .fd = self.fd, .mode = 0o600 }, c, ud, cb);
+        }
+
+        fn done(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.fires += 1;
+            self.last = result.fchmod;
+            if (self.fires > 1) return .disarm;
+            const pool = self.io.pool;
+            hold(pool, .fchmod);
+            // One runs, and one waits.
+            for (&self.fillers) |*filler| {
+                self.mode(filler, &self.filled, counterCallback) catch unreachable;
+                while (pool.in_flight.load(.acquire) == 0) thread.sleep(std.time.ns_per_ms);
+            }
+            return .rearm;
+        }
+    };
+}
+
+fn runRearmWithoutRoom(comptime IO: type, io: *IO) !void {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile("f", .{});
+    defer file.close();
+
+    defer release(io.pool); // or `deinit` waits for the worker
+    var r: Refiller(IO) = .{ .io = io, .fd = file.handle };
+    try r.mode(&r.c, &r, Refiller(IO).done);
+    while (r.fires == 0) try io.tick(1);
+    release(io.pool);
+    // The operation ends with the reason. It does not just disappear.
+    for (0..200) |_| {
+        if (r.fires > 1 and r.filled.fires == 2) break;
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(2, r.filled.fires);
+    try testing.expectEqual(2, r.fires);
+    try testing.expectError(error.PendingQueueFull, r.last);
+}
+
+test "an operation whose rearm fails ends with the error" {
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{ .file_pool_workers = 1, .file_pool_pending_capacity = 1 });
+        defer io.deinit();
+        try runRearmWithoutRoom(IO, &io);
+    }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16, .file_pool_workers = 1, .file_pool_pending_capacity = 1 }) catch return;
+    defer io.deinit();
+    try runRearmWithoutRoom(RealIO, &io);
+}
+
+test "RealIO ticks with a full submission queue" {
+    if (!is_linux) return error.SkipZigTest;
+    var io = RealIO.init(.{ .entries = 4 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    // The pool has woken the ring, so the next tick has to listen again.
+    io.pool_wakeup_armed = false;
+    while (io.ring.sq_ready() < io.ring.sq.sqes.len) _ = try io.ring.nop(std.math.maxInt(u64) - 2);
+    try io.tick(0);
+}
+
+// ── Mappings ─────────────────────────────────────────────
+
+const EpollMmapIO = if (is_linux) varuna.io.epoll_mmap_io.EpollMmapIO else void;
+
+const MappedFile = struct {
+    tmp: fs.TmpDir,
+    file: fs.File,
+    /// `closeSocket` has closed the descriptor.
+    gave_up: bool = false,
+
+    fn init(name: []const u8) !MappedFile {
+        var tmp = fs.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const file = try tmp.dir.createFile(name, .{ .read = true });
+        try file.writeAll("0123456789");
+        return .{ .tmp = tmp, .file = file };
+    }
+
+    fn deinit(self: *MappedFile) void {
+        if (!self.gave_up) self.file.close();
+        self.tmp.cleanup();
+    }
+
+    /// How often this process maps a file with this name.
+    fn countMappings(name: []const u8) !usize {
+        const maps = try fs.openFileAbsolute("/proc/self/maps", .{});
+        defer maps.close();
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        // The kernel reports the size of this file as 0.
+        while (true) {
+            const n = try maps.read(try text.addManyAsSlice(testing.allocator, 4096));
+            text.items.len -= 4096 - n;
+            if (n == 0) return std.mem.count(u8, text.items, name);
+        }
+    }
+
+    fn expectUnmapped(io: anytype, name: []const u8) !void {
+        for (0..200) |_| {
+            try io.tick(0);
+            if (try countMappings(name) == 0) return;
+            thread.sleep(std.time.ns_per_ms);
+        }
+        return error.StillMapped;
+    }
+};
+
+test "closeSocket ends a read whose mapping is not installed yet" {
+    if (!is_linux) return error.SkipZigTest;
+    const name = "varuna-mapped-late";
+    for ([_]enum { finished, running }{ .finished, .running }) |when| {
+        var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 1 });
+        defer io.deinit();
+        defer release(io.pool);
+        var f = try MappedFile.init(name);
+        defer f.deinit();
+        if (when == .running) hold(io.pool, .mmap_setup);
+        var c: Completion = .{};
+        var counter: Counter = .{};
+        var buf: [4]u8 = undefined;
+        try io.read(.{ .fd = f.file.handle, .buf = &buf, .offset = 0 }, &c, &counter, counterCallback);
+        while (if (when == .running) io.pool.in_flight.load(.acquire) == 0 else !hasResult(io.pool)) thread.sleep(std.time.ns_per_ms);
+        io.closeSocket(f.file.handle);
+        f.gave_up = true;
+        release(io.pool);
+        while (counter.fires == 0) try io.tick(1);
+        try testing.expectError(error.OperationCanceled, counter.last_result.?.read);
+        // The next file with this number must not get the old content.
+        try testing.expectEqual(0, io.file_mappings.count());
+        try MappedFile.expectUnmapped(&io, name);
+    }
+}
+
+fn hasResult(pool: *BlockingOpPool) bool {
+    pool.completed_mutex.lock();
+    defer pool.completed_mutex.unlock();
+    return pool.completed.items.len > 0;
+}
+
+test "closeSocket unmaps a file whose resize still waits" {
+    if (!is_linux) return error.SkipZigTest;
+    const name = "varuna-mapped-resize";
+    var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 1 });
+    defer io.deinit();
+    defer release(io.pool);
+    var f = try MappedFile.init(name);
+    defer f.deinit();
+    var c: Completion = .{};
+    var counter: Counter = .{};
+    var buf: [4]u8 = undefined;
+    try io.read(.{ .fd = f.file.handle, .buf = &buf, .offset = 0 }, &c, &counter, counterCallback);
+    while (counter.fires == 0) try io.tick(1);
+    try testing.expectEqualStrings("0123", &buf);
+    try testing.expectEqual(1, try MappedFile.countMappings(name));
+
+    // The only worker is busy, so the resize stays in the queue.
+    hold(io.pool, .fchmod);
+    var busy: Completion = .{};
+    try io.fchmod(.{ .fd = f.tmp.dir.fd, .mode = 0o700 }, &busy, &counter, counterCallback);
+    while (io.pool.in_flight.load(.acquire) == 0) thread.sleep(std.time.ns_per_ms);
+    try io.truncate(.{ .fd = f.file.handle, .length = 5 }, &c, &counter, counterCallback);
+    io.closeSocket(f.file.handle);
+    f.gave_up = true;
+    release(io.pool);
+    while (counter.fires < 3) try io.tick(1);
+    try MappedFile.expectUnmapped(&io, name);
+}
+
+test "two first reads of a file leave one mapping" {
+    if (!is_linux) return error.SkipZigTest;
+    const name = "varuna-mapped-twice";
+    var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 1 });
+    defer io.deinit();
+    defer release(io.pool);
+    var f = try MappedFile.init(name);
+    defer f.deinit();
+    var cs: [2]Completion = @splat(.{});
+    var counter: Counter = .{};
+    var bufs: [2][4]u8 = undefined;
+    for (&cs, &bufs, 0..) |*c, *buf, i| {
+        try io.read(.{ .fd = f.file.handle, .buf = buf, .offset = 4 * i }, c, &counter, counterCallback);
+    }
+    while (counter.fires < 2) try io.tick(1);
+    try testing.expectEqualStrings("0123", &bufs[0]);
+    try testing.expectEqualStrings("4567", &bufs[1]);
+    try testing.expectEqual(1, try MappedFile.countMappings(name));
 }
 
 test "every backend reports OperationNotFound for stray cancels" {

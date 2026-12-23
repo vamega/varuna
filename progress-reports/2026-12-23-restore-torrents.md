@@ -11,6 +11,12 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 - `TorrentSession.checkFiles` (`src/daemon/torrent_session.zig:1902`) stops a torrent whose files are missing, and creates nothing. This error is not saved, so the next start tries again.
 - `saveDoubt` (`:3025`) saves disk errors and the pieces that are not synced yet. Only those are read again after a restart.
 - A torrent that is complete when it starts announces `started`, not `completed`. Otherwise each restart would count as a download of every seed.
+- Magnet links come back too, and get DHT peers. The metainfo is saved as soon as a link has its metadata.
+- A torrent that is added starts without pieces, whatever an old database says. If one of its files exists, a check reads them, as libtorrent does.
+- A pause syncs the last pieces after the torrent left the event loop (`EventLoop.startLastSync`) and then records them. An exit syncs in its drain. `POST /api/v2/app/shutdown` skipped that drain and no longer does. If the sync fails or is cut short, the pieces are saved as doubtful and read again.
+- A move first looks for all files. A move that was given up is forgotten. A deletion spares files that another torrent has, and waits for its disk.
+- On a full disk, files are deleted before the removal is saved. A kill at that moment brings the torrent back with an error.
+- The daemon does not start without a place for its database, or if it cannot read categories, tags or bans.
 - The torrent list needs less memory for each request. It failed above about 3,700 torrents.
 - `SqliteBackend` resets each cached statement. One that was left open blocked later writes. Failed writes are now logged with the reason, about once a minute.
 
@@ -31,8 +37,8 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 
 ## Remaining
 
-- A pause or a clean exit does not sync the last pieces. They are saved as doubtful and read again.
-- A known torrent that is added again with another path counts as complete without its files.
+- First announces are spread only by the pace of the restore, so 5,000 torrents announce within about 7 to 15 seconds. The UDP executor has 32 slots, no limit for each host, and one queue. If all use one dead tracker, a round takes about 5 hours, and torrents on healthy UDP trackers wait behind it.
+- A move to free space on a full disk waits until its plan can be saved.
 - The torrent list reaches the 64 MiB limit of a request somewhere between 6,000 and 10,000 torrents.
 - One row for each finished piece makes the database large: 672 MiB for the 5,000 torrents.
 - `queue_positions` and `info_hash_v2` are no longer used by the daemon.
