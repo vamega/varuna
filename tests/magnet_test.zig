@@ -637,3 +637,47 @@ test "metadata that cannot be used stops the magnet link with a reason" {
     } else return error.TestTimedOut;
     try testing.expect(std.mem.indexOf(u8, (try w.stats()).error_msg.?, "cannot be used") != null);
 }
+
+test "crafted metadata stops only its own magnet link" {
+    const w = try World.create(.{});
+    defer w.destroy();
+    const levels = 200_000;
+    const nested = try testing.allocator.alloc(u8, 2 * levels);
+    defer testing.allocator.free(nested);
+    @memset(nested[0..levels], 'l');
+    @memset(nested[levels..], 'e');
+    const deep = try std.fmt.allocPrint(testing.allocator, "d1:a{s}e", .{nested});
+    defer testing.allocator.free(deep);
+
+    const huge_file = "d6:lengthi9223372036854775807e4:pathl1:aee";
+    const crafted = [_][]const u8{
+        deep,
+        "d6:lengthi4e4:name18446744073709551610:real12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe",
+        "d5:filesl" ++ huge_file ++ huge_file ++ huge_file ++
+            "e4:name4:real12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe",
+    };
+    for (crafted, 0..) |info, i| {
+        errdefer std.debug.print("crafted metadata {d}\n", .{i});
+        w.peers[1].info = info;
+        var digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(info, &digest, .{});
+        const hash = std.fmt.bytesToHex(digest, .lower);
+        var buf: [64]u8 = undefined;
+        _ = try w.manager.addMagnet(try std.fmt.bufPrint(&buf, "magnet:?xt=urn:btih:{s}", .{&hash}), w.path, .{});
+        const peer = try net.Address.parseIp4("127.0.0.1", w.ports[1]);
+        try testing.expectEqual(1, try w.manager.addManualPeers(&hash, &.{peer}));
+        for (0..patience) |_| {
+            if ((try w.manager.getStats(&hash)).state != .metadata_fetching) break;
+            try w.tick();
+        } else return error.TestTimedOut;
+        const stats = try w.manager.getStats(&hash);
+        try testing.expectEqual(State.@"error", stats.state);
+        try testing.expect(std.mem.indexOf(u8, stats.error_msg.?, "cannot be used") != null);
+    }
+
+    // The daemon goes on with the others.
+    w.tracker.peers = w.ports[0..1];
+    try w.add();
+    try w.waitForState(.downloading);
+    try w.expectMetadata();
+}
