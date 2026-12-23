@@ -28,6 +28,7 @@ pub const peer_policy = @import("peer_policy.zig");
 pub const utp_handler = @import("utp_handler.zig");
 pub const hasher = @import("hasher.zig");
 pub const http_parse = @import("http_parse.zig");
+pub const http_chunked = @import("http_chunked.zig");
 pub const http_executor = @import("http_executor.zig");
 pub const metadata_handler = @import("metadata_handler.zig");
 pub const rate_limiter = @import("rate_limiter.zig");

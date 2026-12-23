@@ -122,7 +122,7 @@ const Exchange = struct {
 
     fn copy(self: *Exchange, result: HttpExecutor.RequestResult) !Response {
         if (result.err) |err| return err;
-        // The executor reports a connection that closed early this way.
+        // Something answered, but not with HTTP.
         if (result.status == 0) return error.NoResponse;
         return .{
             .status = result.status,

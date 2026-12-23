@@ -104,7 +104,43 @@ pub fn contentLength(headers: []const u8) error{InvalidContentLength}!?u64 {
     return found;
 }
 
+/// True if the body is chunked, false if its coding needs no decoding.
+pub fn isChunked(headers: []const u8) error{UnsupportedTransferEncoding}!bool {
+    var chunked = false;
+    var it = HeaderIterator.init(headers);
+    while (it.next()) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) continue;
+        var codings = std.mem.splitScalar(u8, header.value, ',');
+        while (codings.next()) |raw| {
+            const coding = std.mem.trim(u8, raw, " \t");
+            if (coding.len == 0 or std.ascii.eqlIgnoreCase(coding, "identity")) continue;
+            // Chunked must be the last coding, and we know no other.
+            if (chunked or !std.ascii.eqlIgnoreCase(coding, "chunked")) return error.UnsupportedTransferEncoding;
+            chunked = true;
+        }
+    }
+    return chunked;
+}
+
 const testing = std.testing;
+
+test "isChunked accepts only the coding that we can decode" {
+    for ([_]struct { []const u8, error{UnsupportedTransferEncoding}!bool }{
+        .{ "", false },
+        .{ "Transfer-Encoding: identity\r\n", false },
+        .{ "TRANSFER-encoding:\tChunked \r\n", true },
+        .{ "Transfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n", true },
+        .{ "Transfer-Encoding: gzip, chunked\r\n", error.UnsupportedTransferEncoding },
+        .{ "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n", error.UnsupportedTransferEncoding },
+        .{ "Transfer-Encoding: chunked, chunked\r\n", error.UnsupportedTransferEncoding },
+        .{ "Transfer-Encoding: xchunked\r\n", error.UnsupportedTransferEncoding },
+        .{ "\r\nTransfer-Encoding: chunked\r\n", false },
+    }) |case| {
+        var buf: [128]u8 = undefined;
+        const headers = try std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\n{s}\r\n", .{case[0]});
+        try testing.expectEqualDeep(case[1], isChunked(headers));
+    }
+}
 
 test "percent-encoding round-trips and uses only safe bytes" {
     var prng = std.Random.DefaultPrng.init(0x6874_7470);

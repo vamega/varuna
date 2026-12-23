@@ -209,6 +209,145 @@ test "a timed-out HTTP request reports at once and leaves its slot usable" {
     try testing.expectEqualStrings("keep", &target);
 }
 
+test "a request on a pooled connection that the server closed is sent once more" {
+    const server = try Server.init(posix.SOCK.STREAM);
+    defer server.deinit();
+    const other = try Server.init(posix.SOCK.STREAM);
+    defer other.deinit();
+    var io: backend.RealIO = undefined;
+    const h = try initHttp(&io);
+    defer h.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{server.port});
+    var other_buf: [64]u8 = undefined;
+    const other_url = try std.fmt.bufPrint(&other_buf, "http://127.0.0.1:{d}/x", .{other.port});
+
+    const Case = struct { method: []const u8, answer_again: bool, requests: u32, err: ?anyerror };
+    for ([_]Case{
+        .{ .method = "GET", .answer_again = true, .requests = 1, .err = null },
+        .{ .method = "GET", .answer_again = false, .requests = 1, .err = error.ConnectionClosed },
+        // Nobody knows whether the server acted on it.
+        .{ .method = "POST", .answer_again = true, .requests = 0, .err = error.ConnectionClosed },
+    }) |case| {
+        var first = Outcome{};
+        try h.executor.submit(httpJob(&first, url, null));
+        const conn = try h.acceptRequest(server);
+        _ = try posix.send(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 0);
+        try first.wait(h);
+        // Only the end of the stream tells the client, after it has sent.
+        _ = std.c.shutdown(conn, std.posix.SHUT.WR);
+        defer posix.close(conn);
+
+        // The slot must not remember the address of this server.
+        var between = Outcome{};
+        try h.executor.submit(httpJob(&between, other_url, null));
+        const other_conn = try h.acceptRequest(other);
+        defer posix.close(other_conn);
+        _ = try posix.send(other_conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0);
+        try between.wait(h);
+
+        var second = Outcome{};
+        var job = httpJob(&second, url, null);
+        try job.setMethodOn(case.method);
+        try h.executor.submit(job);
+        var requests: u32 = 0;
+        for (0..patience) |_| {
+            if (second.calls > 0) break;
+            try h.tick();
+            const again = posix.accept(server.fd, null, null, posix.SOCK.NONBLOCK) catch continue;
+            defer posix.close(again);
+            requests += 1;
+            var buf: [2048]u8 = undefined;
+            while (true) {
+                _ = posix.recv(again, &buf, 0) catch {
+                    try h.tick();
+                    continue;
+                };
+                break;
+            }
+            if (case.answer_again) _ = try posix.send(again, "HTTP/1.1 204 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 0);
+        }
+        try testing.expectEqual(@as(u32, 1), second.calls);
+        try testing.expectEqual(case.requests, requests);
+        try testing.expectEqual(case.err, second.err);
+        if (case.err == null) try testing.expectEqual(@as(u16, 204), second.status);
+    }
+}
+
+test "chunked responses are decoded, bounded and checked" {
+    const server = try Server.init(posix.SOCK.STREAM);
+    defer server.deinit();
+    var io: backend.RealIO = undefined;
+    const h = try initHttp(&io);
+    defer h.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{server.port});
+
+    const Capture = struct {
+        outcome: Outcome = .{},
+        body: [16]u8 = undefined,
+        len: usize = 0,
+        fn done(ctx: *anyopaque, result: HttpExecutor.RequestResult) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const body = result.body orelse "";
+            @memcpy(self.body[0..body.len], body);
+            self.len = body.len;
+            Outcome.http(&self.outcome, result);
+        }
+    };
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+    const Case = struct { reply: []const u8, body: []const u8 = "", err: ?anyerror = null, reused: bool = false };
+    for ([_]Case{
+        .{ .reply = chunked ++ "\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\nT: 1\r\n\r\n", .body = "abcde", .reused = true },
+        .{ .reply = chunked ++ "\r\n3\r\nabc\r\n0\r\n\r\nHTTP/1.1 666 No", .body = "abc" },
+        .{ .reply = chunked ++ "Content-Length: 1\r\n\r\n3\r\nabc\r\n0\r\n\r\n", .body = "abc" },
+        .{ .reply = chunked ++ "\r\n3\r\nabc\r\n0\r\n", .body = "abc" },
+        .{ .reply = chunked ++ "\r\n5\r\nabc", .err = error.UnexpectedEndOfStream },
+        .{ .reply = chunked ++ "\r\n3\r\nabcde\r\n0\r\n\r\n", .err = error.InvalidChunkedBody },
+        .{ .reply = chunked ++ "\r\n11111111111111111\r\n", .err = error.InvalidChunkedBody },
+        .{ .reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", .err = error.UnsupportedTransferEncoding },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcHTTP/1.1 666 No", .body = "abc" },
+    }) |case| {
+        var target: [8]u8 = @splat('-');
+        // The same reply, for a body in memory and for one in the buffer of the caller.
+        for ([_]?[]u8{ null, &target }) |into| {
+            var capture = Capture{};
+            var job = httpJob(&capture.outcome, url, into);
+            job.context = &capture;
+            job.on_complete = Capture.done;
+            try h.executor.submit(job);
+            const conn = try h.acceptRequest(server);
+            defer posix.close(conn);
+            _ = try posix.send(conn, case.reply, 0);
+            _ = std.c.shutdown(conn, std.posix.SHUT.WR);
+            try capture.outcome.wait(h);
+            try testing.expectEqual(case.err, capture.outcome.err);
+            if (case.err != null) continue;
+            const got = if (into != null) target[0..case.body.len] else capture.body[0..capture.len];
+            try testing.expectEqualStrings(case.body, got);
+            var pooled: u32 = 0;
+            for (h.executor.pool.entries) |entry| pooled += @intFromBool(entry.fd >= 0);
+            try testing.expectEqual(@intFromBool(case.reused), pooled);
+        }
+        if (case.err == null) try testing.expectEqual(@as(u8, '-'), target[case.body.len]);
+    }
+
+    // A server that never stops does not fill the memory.
+    var capture = Outcome{};
+    try h.executor.submit(httpJob(&capture, url, null));
+    const conn = try h.acceptRequest(server);
+    defer posix.close(conn);
+    _ = try posix.send(conn, chunked ++ "\r\nffffffffffffffff\r\n", 0);
+    const block: [65536]u8 = @splat('x');
+    var sent: usize = 0;
+    while (capture.calls == 0 and sent < 4 * (HttpExecutor.Config{}).max_response_size) {
+        sent += posix.send(conn, &block, posix.MSG.NOSIGNAL) catch 0;
+        h.executor.tick();
+        try io.tick(0);
+    }
+    try testing.expectEqual(@as(?anyerror, error.ResponseTooLarge), capture.err);
+}
+
 test "requests that fail before any I/O still report and free their slot" {
     {
         var io: backend.RealIO = undefined;
