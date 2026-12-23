@@ -2049,8 +2049,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 // A cancelled job moves nothing, and the torrent goes on.
                 .rejected => job.requestCancel(),
             }
+            // Without memory it starts at a later pass.
+            job.startOnEventLoop(null, null) catch return;
             _ = self.moves_saved_first.remove(id);
-            job.startOnEventLoop(null, null) catch unreachable;
         }
 
         pub fn hasActiveDeleteJobs(self: *Self) bool {
