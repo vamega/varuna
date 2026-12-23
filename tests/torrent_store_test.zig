@@ -1,0 +1,493 @@
+//! The store that keeps torrents across a restart, and its writer thread.
+
+const std = @import("std");
+const testing = std.testing;
+const varuna = @import("varuna");
+const fs = @import("fs_compat");
+const crash_vfs = @import("crash_vfs.zig");
+const sqlite = varuna.storage.sqlite3;
+const store_mod = varuna.storage.torrent_store;
+const ResumeDb = varuna.storage.resume_state.ResumeDb;
+const Bitfield = varuna.bitfield.Bitfield;
+const TorrentStore = store_mod.TorrentStore;
+const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
+const Torrent = store_mod.Torrent;
+const Change = store_mod.Change;
+const InfoHash = store_mod.InfoHash;
+
+const Fixture = struct {
+    tmp: fs.TmpDir,
+    path: [:0]u8,
+    arena: std.heap.ArenaAllocator,
+
+    fn init() !Fixture {
+        const tmp = fs.tmpDir(.{});
+        return .{
+            .tmp = tmp,
+            .path = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/resume.db", .{tmp.sub_path}, 0),
+            .arena = .init(testing.allocator),
+        };
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.arena.deinit();
+        testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn sql(self: *Fixture, text: [:0]const u8) !void {
+        var db: ?*sqlite.Db = null;
+        const flags = sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE;
+        try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(self.path, &db, flags, null));
+        defer _ = sqlite.sqlite3_close(db.?);
+        sqlite.exec(db.?, text) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ text, sqlite.sqlite3_errmsg(db.?) });
+            return err;
+        };
+    }
+
+    /// The first column of the first row.
+    fn number(self: *Fixture, text: [:0]const u8) !i64 {
+        var db: ?*sqlite.Db = null;
+        try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(self.path, &db, sqlite.SQLITE_OPEN_READWRITE, null));
+        defer _ = sqlite.sqlite3_close(db.?);
+        const stmt = try sqlite.prepare(db.?, text);
+        defer _ = sqlite.sqlite3_finalize(stmt);
+        try testing.expectEqual(sqlite.SQLITE_ROW, sqlite.sqlite3_step(stmt));
+        return sqlite.sqlite3_column_int64(stmt, 0);
+    }
+};
+
+fn hash(byte: u8) InfoHash {
+    return @splat(byte);
+}
+
+fn simple(byte: u8) Torrent {
+    return .{
+        .info_hash = hash(byte),
+        .source = .{ .metainfo = "d4:infode" },
+        .name = "simple",
+        .save_path = "/data",
+        .added_on = 100,
+    };
+}
+
+/// Every field differs from its default. The strings are not UTF-8, because
+/// file names on Linux need not be.
+const full: Torrent = .{
+    .info_hash = @splat(0xf1),
+    .source = .{ .metainfo = "d4:info\x00\xff'e" },
+    .name = "na'me \xff\xfe \"q\"; DROP TABLE torrents",
+    .save_path = "/data/\xc3\x28 dir",
+    .added_on = 1_700_000_000,
+    .completed_on = 1_700_000_100,
+    .run_state = .forced,
+    .move_target = "/new \xff",
+    .error_message = "disk full",
+    .needs_recheck = true,
+    .unverified_pieces = "\x00\x80\x01",
+    .files_created = true,
+    .sequential_download = true,
+    .first_last_piece_prio = true,
+    .super_seeding = true,
+    .file_priorities = &.{ 0, 1, 6, 7 },
+    .seeding_time = 77,
+    .last_activity = 1_700_000_050,
+    .category = "films \xff",
+    .tags = &.{ "a", "b c" },
+    .dl_limit = 1000,
+    .ul_limit = 2000,
+    .ratio_limit = 1.25,
+    .seeding_time_limit = 60,
+    .trackers = &.{
+        .{ .url = "http://new/announce", .tier = 0, .action = "edit", .orig_url = "http://old/announce" },
+        .{ .url = "udp://added", .tier = 3, .action = "add", .orig_url = null },
+    },
+};
+
+fn add(torrent: Torrent) Change {
+    return .{ .add = .{ .torrent = torrent } };
+}
+
+test "a torrent comes back with every field after the database is reopened" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    {
+        var store = try TorrentStore.open(fixture.path);
+        defer store.close();
+        try store.apply(&.{ add(full), add(simple(2)) });
+    }
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    try testing.expectEqualDeep(full, try store.load(arena, full.info_hash));
+    try testing.expectEqualDeep(simple(2), try store.load(arena, hash(2)));
+    try testing.expectError(error.TorrentNotFound, store.load(arena, hash(3)));
+}
+
+test "a patch changes the fields that it names and no others" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+
+    // From the defaults to `full` and back, one field at a time.
+    inline for (.{ .{ simple(1), full }, .{ full, simple(1) } }) |pair| {
+        var expected: Torrent = pair[0];
+        const target: Torrent = pair[1];
+        try store.apply(&.{ .{ .remove = .{ .info_hash = expected.info_hash } }, add(expected) });
+        inline for (@typeInfo(store_mod.Patch).@"struct".field_names) |name| {
+            var patch: store_mod.Patch = .{};
+            if (comptime std.mem.eql(u8, name, "metainfo")) {
+                patch.metainfo = target.source.metainfo;
+                expected.source = target.source;
+            } else {
+                @field(patch, name) = @field(target, name);
+                @field(expected, name) = @field(target, name);
+            }
+            try store.apply(&.{.{ .update = .{ .info_hash = expected.info_hash, .patch = patch } }});
+            testing.expectEqualDeep(expected, try store.load(arena, expected.info_hash)) catch |err| {
+                std.debug.print("after a patch of {s}\n", .{name});
+                return err;
+            };
+        }
+    }
+}
+
+test "a magnet link comes back as one until its metadata arrives" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    var torrent = simple(1);
+    torrent.source = .{ .magnet = "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=x" };
+    try store.apply(&.{add(torrent)});
+    try testing.expectEqualDeep(torrent, try store.load(arena, hash(1)));
+
+    try store.apply(&.{.{ .update = .{ .info_hash = hash(1), .patch = .{ .metainfo = "d4:infode", .name = "real name" } } }});
+    torrent.source = .{ .metainfo = "d4:infode" };
+    torrent.name = "real name";
+    try testing.expectEqualDeep(torrent, try store.load(arena, hash(1)));
+}
+
+test "the queue order follows adds, moves and removals" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const Step = struct { change: Change, order: []const u8 };
+    const steps = [_]Step{
+        .{ .change = add(simple(1)), .order = &.{1} },
+        .{ .change = add(simple(2)), .order = &.{ 1, 2 } },
+        .{ .change = .{ .add = .{ .torrent = simple(3), .top_of_queue = true } }, .order = &.{ 3, 1, 2 } },
+        .{ .change = add(simple(4)), .order = &.{ 3, 1, 2, 4 } },
+        .{ .change = .{ .move_in_queue = .{ .info_hash = hash(2), .to = .top } }, .order = &.{ 2, 3, 1, 4 } },
+        .{ .change = .{ .move_in_queue = .{ .info_hash = hash(3), .to = .bottom } }, .order = &.{ 2, 1, 4, 3 } },
+        .{ .change = .{ .swap_in_queue = .{ hash(1), hash(4) } }, .order = &.{ 2, 4, 1, 3 } },
+        .{ .change = .{ .swap_in_queue = .{ hash(1), hash(9) } }, .order = &.{ 2, 4, 1, 3 } },
+        .{ .change = .{ .remove = .{ .info_hash = hash(4) } }, .order = &.{ 2, 1, 3 } },
+    };
+    for (steps) |step| {
+        try store.apply(&.{step.change});
+        const order = try store.list(testing.allocator);
+        defer testing.allocator.free(order);
+        try testing.expectEqual(step.order.len, order.len);
+        for (step.order, order) |byte, info_hash| try testing.expectEqual(hash(byte), info_hash);
+    }
+}
+
+test "a removed torrent leaves nothing behind, even if a change comes late" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const v2_hash: [32]u8 = @splat(1);
+    {
+        var db = try ResumeDb.open(fixture.path);
+        defer db.close();
+        try db.saveInfoHashV2(full.info_hash, v2_hash);
+        try db.saveQueuePosition(std.fmt.bytesToHex(full.info_hash, .lower), 1);
+    }
+    const stats: Change = .{ .transfer_stats = .{ .info_hash = full.info_hash, .totals = .{ .total_uploaded = 5 } } };
+    const pieces: Change = .{ .pieces_added = .{ .info_hash = full.info_hash, .pieces = &.{ 0, 7 } } };
+    const checked: Change = .{ .pieces_checked = .{ .info_hash = full.info_hash, .pieces = &.{1} } };
+    const patch: Change = .{ .update = .{ .info_hash = full.info_hash, .patch = .{
+        .category = "x",
+        .tags = &.{"y"},
+        .dl_limit = 1,
+        .ratio_limit = 1,
+        .trackers = full.trackers,
+        .metainfo = "late",
+    } } };
+    const everything =
+        \\SELECT (SELECT count(*) FROM torrents) + (SELECT count(*) FROM torrent_metainfo) +
+        \\ (SELECT count(*) FROM pieces) + (SELECT count(*) FROM transfer_stats) +
+        \\ (SELECT count(*) FROM torrent_categories) + (SELECT count(*) FROM torrent_tags) +
+        \\ (SELECT count(*) FROM rate_limits) + (SELECT count(*) FROM share_limits) +
+        \\ (SELECT count(*) FROM info_hash_v2) + (SELECT count(*) FROM tracker_overrides) +
+        \\ (SELECT count(*) FROM queue_positions) + (SELECT count(*) FROM pending_deletions)
+    ;
+    try store.apply(&.{ add(full), stats, pieces });
+    // The metainfo, 2 pieces, 2 tags and 2 trackers, and one row in the others.
+    try testing.expectEqual(14, try fixture.number(everything));
+    try store.apply(&.{.{ .remove = .{ .info_hash = full.info_hash } }});
+    try testing.expectEqual(0, try fixture.number(everything));
+    try store.apply(&.{ stats, pieces, checked, patch });
+    try testing.expectEqual(0, try fixture.number(everything));
+}
+
+test "the files of a removed torrent are remembered until they are deleted" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    var magnet = simple(2);
+    magnet.source = .{ .magnet = "magnet:?" };
+    try store.apply(&.{
+        add(full),                                                             add(magnet),                                                    add(simple(3)),
+        .{ .remove = .{ .info_hash = full.info_hash, .delete_files = true } }, .{ .remove = .{ .info_hash = hash(2), .delete_files = true } }, .{ .remove = .{ .info_hash = hash(3), .delete_files = true } },
+    });
+    try testing.expectEqual(0, (try store.list(arena)).len);
+
+    const pending = try store.pendingDeletions(arena);
+    try testing.expectEqual(2, pending.len);
+    try testing.expectEqual(full.info_hash, pending[0].info_hash);
+    try testing.expectEqualStrings(full.save_path, pending[0].save_path);
+    try testing.expectEqualStrings(full.source.metainfo, pending[0].metainfo);
+
+    // The third torrent is added again. Its files are wanted now.
+    try store.apply(&.{ .{ .deletion_done = pending[0].id }, add(simple(3)) });
+    try testing.expectEqual(0, (try store.pendingDeletions(arena)).len);
+}
+
+test "the end of a check replaces the pieces and settles the doubt" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    var torrent = simple(1);
+    torrent.needs_recheck = true;
+    torrent.unverified_pieces = "\x40";
+    try testing.expect(torrent.mustBypassPageCache());
+    try store.apply(&.{ add(torrent), .{ .pieces_added = .{ .info_hash = hash(1), .pieces = &.{ 0, 2 } } } });
+    try store.apply(&.{.{ .pieces_checked = .{ .info_hash = hash(1), .pieces = &.{ 1, 2 } } }});
+
+    const loaded = try store.load(arena, hash(1));
+    try testing.expectEqualDeep(simple(1), loaded);
+    try testing.expect(!loaded.mustBypassPageCache());
+    var db = try ResumeDb.open(fixture.path);
+    defer db.close();
+    var pieces = try Bitfield.init(arena, 8);
+    try testing.expectEqual(2, try db.loadCompletePieces(hash(1), &pieces));
+    try testing.expectEqual(0b0110_0000, pieces.bits[0]);
+}
+
+test "a damaged torrent is reported and does not stop the others" {
+    const hex = "x'0202020202020202020202020202020202020202'";
+    const Damage = struct { sql: [:0]const u8, field: []const u8 };
+    const cases = [_]Damage{
+        .{ .sql = "UPDATE torrents SET name = x'00'", .field = "name" },
+        .{ .sql = "UPDATE torrents SET save_path = ''", .field = "save_path" },
+        .{ .sql = "UPDATE torrents SET save_path = CAST(x'2f6100' AS TEXT)", .field = "save_path" },
+        .{ .sql = "UPDATE torrents SET run_state = 3", .field = "run_state" },
+        .{ .sql = "UPDATE torrents SET run_state = 'on'", .field = "run_state" },
+        .{ .sql = "UPDATE torrents SET needs_recheck = 2", .field = "needs_recheck" },
+        .{ .sql = "UPDATE torrents SET unverified_pieces = 5", .field = "unverified_pieces" },
+        .{ .sql = "UPDATE torrents SET file_priorities = x'0108'", .field = "file_priorities" },
+        .{ .sql = "UPDATE torrents SET added_on = 1.5", .field = "added_on" },
+        .{ .sql = "DELETE FROM torrent_metainfo", .field = "metainfo" },
+        .{ .sql = "UPDATE torrent_metainfo SET bytes = x''", .field = "metainfo" },
+        .{ .sql = "UPDATE rate_limits SET dl_limit = -1", .field = "dl_limit" },
+        .{ .sql = "UPDATE share_limits SET ratio_limit = 'x'", .field = "ratio_limit" },
+        .{ .sql = "UPDATE torrent_categories SET category = x'01'", .field = "category" },
+        .{ .sql = "UPDATE torrent_tags SET tag = CAST(tag AS BLOB)", .field = "tags" },
+        .{ .sql = "UPDATE tracker_overrides SET tier = 9999999999", .field = "trackers" },
+    };
+    for (cases) |case| {
+        var fixture = try Fixture.init();
+        defer fixture.deinit();
+        var store = try TorrentStore.open(fixture.path);
+        defer store.close();
+        const arena = fixture.arena.allocator();
+        var victim = full;
+        victim.info_hash = hash(2);
+        try store.apply(&.{ add(simple(1)), add(victim), add(full) });
+        try fixture.sql(try std.fmt.allocPrintSentinel(arena, "{s} WHERE info_hash = {s}", .{ case.sql, hex }, 0));
+
+        const all = try store.list(arena);
+        try testing.expectEqual(3, all.len);
+        try testing.expectEqualDeep(simple(1), try store.load(arena, all[0]));
+        try testing.expectError(error.TorrentDamaged, store.load(arena, all[1]));
+        try testing.expectEqualStrings(case.field, store.damaged_field);
+        try testing.expectEqualDeep(full, try store.load(arena, all[2]));
+
+        // Adding it again repairs it.
+        try store.apply(&.{add(victim)});
+        try testing.expectEqualDeep(victim, try store.load(arena, hash(2)));
+    }
+
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    try store.apply(&.{ add(simple(1)), add(simple(2)) });
+    try fixture.sql("UPDATE torrents SET info_hash = x'01' WHERE info_hash = " ++ hex);
+    try testing.expectEqualSlices(InfoHash, &.{hash(1)}, try store.list(fixture.arena.allocator()));
+}
+
+test "a database from before torrents were kept opens with its data" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    // From the time before transfer_stats counted wasted bytes.
+    try fixture.sql(
+        \\PRAGMA journal_mode=wal;
+        \\CREATE TABLE pieces (info_hash BLOB NOT NULL, piece_index INTEGER NOT NULL,
+        \\  completed_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (info_hash, piece_index));
+        \\CREATE TABLE transfer_stats (info_hash BLOB NOT NULL PRIMARY KEY,
+        \\  total_uploaded INTEGER NOT NULL DEFAULT 0, total_downloaded INTEGER NOT NULL DEFAULT 0);
+        \\CREATE TABLE torrent_categories (info_hash BLOB NOT NULL, category TEXT NOT NULL, PRIMARY KEY (info_hash));
+        \\INSERT INTO pieces (info_hash, piece_index) VALUES (x'0101010101010101010101010101010101010101', 3);
+        \\INSERT INTO transfer_stats VALUES (x'0101010101010101010101010101010101010101', 10, 20);
+        \\INSERT INTO torrent_categories VALUES (x'0101010101010101010101010101010101010101', 'old');
+    );
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    try testing.expectEqual(1, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(0, (try store.list(arena)).len);
+
+    // That version forgot the torrents, so the user adds them again.
+    try store.apply(&.{add(simple(1))});
+    try testing.expectEqualStrings("old", (try store.load(arena, hash(1))).category);
+    var db = try ResumeDb.open(fixture.path);
+    defer db.close();
+    var pieces = try Bitfield.init(arena, 8);
+    try testing.expectEqual(1, try db.loadCompletePieces(hash(1), &pieces));
+    try testing.expectEqual(20, db.loadTransferStats(hash(1)).total_downloaded);
+}
+
+test "a database from a newer varuna is refused and left alone" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    try fixture.sql("CREATE TABLE torrents (future TEXT); INSERT INTO torrents VALUES ('x'); PRAGMA user_version = 2");
+    const before = try fs.cwd().readFileAlloc(arena, fixture.path, 1 << 20);
+    try testing.expectError(error.SqliteSchemaTooNew, TorrentStore.open(fixture.path));
+    try testing.expectError(error.SqliteSchemaTooNew, ResumeDb.open(fixture.path));
+    try testing.expectEqualSlices(u8, before, try fs.cwd().readFileAlloc(arena, fixture.path, 1 << 20));
+}
+
+// ── Writer ────────────────────────────────────────────────
+
+const quick: varuna.storage.torrent_store_writer.Options = .{ .retry_delay_ms = 5 };
+
+fn waitWhileWaiting(writer: *TorrentStoreWriter, ticket: u64) void {
+    while (writer.status(ticket) == .waiting) @import("thread_compat").sleep(std.time.ns_per_ms);
+}
+
+test "the writer saves copies of all changes, in order" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const writer = try TorrentStoreWriter.create(testing.allocator, try TorrentStore.open(fixture.path), quick);
+    for (0..200) |index| {
+        var name: [16]u8 = undefined;
+        var torrent = full;
+        torrent.info_hash = hash(@intCast(index));
+        torrent.name = try std.fmt.bufPrint(&name, "first {d}", .{index});
+        _ = try writer.submit(add(torrent));
+        const patched = try std.fmt.bufPrint(&name, "second {d}", .{index});
+        const ticket = try writer.submit(.{ .update = .{ .info_hash = torrent.info_hash, .patch = .{ .name = patched } } });
+        if (index == 100) {
+            waitWhileWaiting(writer, ticket);
+            try testing.expectEqual(.saved, writer.status(ticket));
+        }
+    }
+    try testing.expectEqual(0, writer.destroy());
+
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    const all = try store.list(arena);
+    try testing.expectEqual(200, all.len);
+    for (all, 0..) |info_hash, index| {
+        var expected = full;
+        expected.info_hash = hash(@intCast(index));
+        expected.name = try std.fmt.allocPrint(arena, "second {d}", .{index});
+        try testing.expectEqualDeep(expected, try store.load(arena, info_hash));
+    }
+}
+
+test "the writer loses nothing when the disk is full for a while" {
+    defer crash_vfs.disarm();
+    crash_vfs.setFull(false);
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const writer = try TorrentStoreWriter.create(testing.allocator, try TorrentStore.open(fixture.path), quick);
+    crash_vfs.setFull(true);
+    const first = try writer.submit(add(simple(1)));
+    _ = try writer.submit(.{ .update = .{ .info_hash = hash(1), .patch = .{ .name = "patched" } } });
+    const last = try writer.submit(add(simple(2)));
+    @import("thread_compat").sleep(30 * std.time.ns_per_ms);
+    try testing.expectEqual(.waiting, writer.status(first));
+    crash_vfs.setFull(false);
+    waitWhileWaiting(writer, last);
+    try testing.expectEqual(.saved, writer.status(first));
+    try testing.expectEqual(0, writer.destroy());
+
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    try testing.expectEqualStrings("patched", (try store.load(fixture.arena.allocator(), hash(1))).name);
+}
+
+test "the writer ends and reports the loss if the disk stays full" {
+    defer crash_vfs.disarm();
+    crash_vfs.setFull(false);
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const writer = try TorrentStoreWriter.create(testing.allocator, try TorrentStore.open(fixture.path), quick);
+    crash_vfs.setFull(true);
+    _ = try writer.submit(add(simple(1)));
+    _ = try writer.submit(add(simple(2)));
+    try testing.expectEqual(2, writer.destroy());
+}
+
+test "a change that the database refuses does not stop the others" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const store = try TorrentStore.open(fixture.path);
+    try fixture.sql("CREATE TRIGGER t BEFORE UPDATE ON torrents WHEN new.name = 'bad' BEGIN SELECT RAISE(ABORT, 'no'); END");
+    const writer = try TorrentStoreWriter.create(testing.allocator, store, quick);
+    var bad = simple(2);
+    bad.name = "bad";
+    const tickets = [_]u64{ try writer.submit(add(simple(1))), try writer.submit(add(bad)), try writer.submit(add(simple(3))) };
+    waitWhileWaiting(writer, tickets[2]);
+    try testing.expectEqual(.saved, writer.status(tickets[0]));
+    try testing.expectEqual(.rejected, writer.status(tickets[1]));
+    try testing.expectEqual(.saved, writer.status(tickets[2]));
+    try testing.expectEqual(1, writer.destroy());
+}
+
+test "the writer refuses more changes than its memory limit" {
+    defer crash_vfs.disarm();
+    crash_vfs.setFull(false);
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const writer = try TorrentStoreWriter.create(testing.allocator, try TorrentStore.open(fixture.path), .{
+        .backlog_bytes_max = 64 * 1024,
+        .retry_delay_ms = 5,
+    });
+    crash_vfs.setFull(true);
+    const accepted = for (0..100_000) |count| {
+        _ = writer.submit(add(full)) catch |err| {
+            try testing.expectEqual(error.StoreBacklogFull, err);
+            break count;
+        };
+    } else return error.TestNoLimit;
+    try testing.expect(accepted > 10);
+    crash_vfs.setFull(false);
+    try testing.expectEqual(0, writer.destroy());
+}

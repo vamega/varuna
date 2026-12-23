@@ -3,7 +3,10 @@ pub const delete_job = @import("delete_job.zig");
 pub const manifest = @import("manifest.zig");
 pub const move_job = @import("move_job.zig");
 pub const resume_state = @import("state_db.zig");
+pub const schema = @import("schema.zig");
 pub const sqlite3 = @import("sqlite3.zig");
+pub const torrent_store = @import("torrent_store.zig");
+pub const torrent_store_writer = @import("torrent_store_writer.zig");
 pub const verify = @import("verify.zig");
 pub const writer = @import("writer.zig");
 
@@ -17,6 +20,8 @@ test {
     _ = manifest;
     _ = move_job;
     _ = resume_state;
+    _ = torrent_store;
+    _ = torrent_store_writer;
     _ = verify;
     _ = writer;
 }

@@ -1237,6 +1237,23 @@ pub fn build(b: *std.Build) void {
     );
     test_sim_resume_backend_step.dependOn(&run_sim_resume_backend_tests.step);
 
+    // ── Torrent store: torrents that survive a restart ────
+    const test_torrent_store_step = b.step(
+        "test-torrent-store",
+        "Run the tests of the torrent store, with a crash at every database write",
+    );
+    for ([_][]const u8{ "tests/torrent_store_test.zig", "tests/torrent_store_crash_test.zig" }) |path| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &varuna_import,
+            }),
+        });
+        test_torrent_store_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
     // ── Recheck live-pipeline BUGGIFY harness (Track 2 #6) ─
     //
     // Wraps the `AsyncRecheckOf(SimIO)` integration tests in
