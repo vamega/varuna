@@ -2,6 +2,7 @@
 //! short summary. Each check writes to its own log.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 const fs = @import("fs_compat");
 
@@ -49,7 +50,8 @@ pub fn expectKnownBug(name: []const u8, bug: KnownBug, result: anyerror!void) !v
             std.debug.print("{s} FAILED: {t}, but its known bug gives {t}\n", .{ name, err, bug.err });
             return err;
         }
-        std.debug.print("{s} in {s} ({t}): {s}\n", .{ known_bug_mark, name, err, bug.reason });
+        // `verify` would take the mark for a bug of the unit tests.
+        if (!builtin.is_test) std.debug.print("{s} in {s} ({t}): {s}\n", .{ known_bug_mark, name, err, bug.reason });
     }
 }
 
