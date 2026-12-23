@@ -340,7 +340,7 @@ test "chunked responses are decoded, bounded and checked" {
     _ = try posix.send(conn, chunked ++ "\r\nffffffffffffffff\r\n", 0);
     const block: [65536]u8 = @splat('x');
     var sent: usize = 0;
-    while (capture.calls == 0 and sent < 4 * HttpExecutor.max_response_size) {
+    while (capture.calls == 0 and sent < 4 * (HttpExecutor.Config{}).max_response_size) {
         sent += posix.send(conn, &block, posix.MSG.NOSIGNAL) catch 0;
         h.executor.tick();
         try io.tick(0);
