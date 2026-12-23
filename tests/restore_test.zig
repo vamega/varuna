@@ -511,6 +511,24 @@ test "a missing disk stops the torrent, and the next start finds everything" {
     try testing.expectEqual(0, (try daemon.sm.getStats(&content.hex)).progress);
 }
 
+test "a torrent stops if one file with finished pieces is gone" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "hole");
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.stop();
+
+    try world.tmp.dir.deleteFile("data/hole/1");
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(.@"error", stats.state);
+    try testing.expect(std.mem.find(u8, stats.error_msg.?, "hole/1") != null);
+    try testing.expect(!world.exists("data/hole/1"));
+}
+
 test "a torrent whose file is outside its folder stops and names both paths" {
     var world = try World.init();
     defer world.deinit();
@@ -565,17 +583,24 @@ test "the queue knows which torrents of the last run are finished before they st
         content.* = try Content.init(arena, name);
         try content.*.write(world.tmp.dir, "data");
         const finished = std.mem.startsWith(u8, name, "seed");
-        try world.apply(&.{ .{ .add = .{ .torrent = .{
-            .info_hash = content.*.info_hash,
-            .source = .{ .metainfo = content.*.metainfo },
-            .name = name,
-            .save_path = world.path("data"),
-            .added_on = 1,
-            // An older version did not save when a seed was finished.
-            .completed_on = 0,
-            .run_state = .running,
-            .files_created = true,
-        } } }, .{ .pieces_added = .{ .info_hash = content.*.info_hash, .pieces = if (finished) &.{ 0, 1, 2, 3, 4, 5 } else &.{0} } } });
+        try world.apply(&.{
+            .{
+                .add = .{
+                    .torrent = .{
+                        .info_hash = content.*.info_hash,
+                        .source = .{ .metainfo = content.*.metainfo },
+                        .name = name,
+                        .save_path = world.path("data"),
+                        .added_on = 1,
+                        // An older version did not save when a seed was finished.
+                        .completed_on = 0,
+                        .run_state = .running,
+                        .files_created = true,
+                    },
+                },
+            },
+            .{ .pieces_added = .{ .info_hash = content.*.info_hash, .pieces = if (finished) &.{ 0, 1, 2, 3, 4, 5 } else &.{0} } },
+        });
     }
     const daemon = try Daemon.create(&world);
     defer daemon.stop();
@@ -1162,6 +1187,28 @@ test "a kill while a magnet link becomes a torrent leaves one or the other" {
         try testing.expectEqual(files_per_torrent, stats.num_files);
     }
     try testing.expect(links >= 2 and torrents >= 1);
+}
+
+test "files stay where they are until the database knows about their move" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "slow");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "old", .{});
+
+    // Someone else holds the database.
+    var other: ?*sqlite.Db = null;
+    try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(world.db_path, &other, sqlite.SQLITE_OPEN_READWRITE, null));
+    defer _ = sqlite.sqlite3_close(other.?);
+    try sqlite.exec(other.?, "BEGIN IMMEDIATE");
+    try daemon.sm.setLocation(&content.hex, world.path("new"));
+    for (0..50) |_| try daemon.pass();
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "old"));
+
+    try sqlite.exec(other.?, "COMMIT");
+    try daemon.settle();
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
 }
 
 test "a move whose disk went missing waits for the disk" {

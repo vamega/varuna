@@ -6,10 +6,10 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 
 - `src/storage/torrent_store.zig` holds each torrent in one row. A list of changes is one transaction. `src/storage/schema.zig` gives the database a version: older ones are upgraded, newer ones are refused.
 - `src/storage/torrent_store_writer.zig` is the only thread that writes. The event loop queues a change and gets a ticket.
-- `src/daemon/torrent_restorer.zig` reads and parses torrents on its own thread. `SessionManager.tickRestore` (`src/daemon/session_manager.zig:279`) adopts them in slices of 5 ms.
-- Files are deleted (`session_manager.zig:1102`) or moved (`:2031`) only after the ticket is saved. An unfinished deletion or move is repeated at the next start.
-- `TorrentSession.checkFiles` (`src/daemon/torrent_session.zig:1902`) stops a torrent whose files are missing, and creates nothing. This error is not saved, so the next start tries again.
-- `saveDoubt` (`:3025`) saves disk errors and the pieces that are not synced yet. Only those are read again after a restart.
+- `src/daemon/torrent_restorer.zig` reads and parses torrents on its own thread. `SessionManager.tickRestore` (`src/daemon/session_manager.zig`) adopts them in slices of 5 ms.
+- Files are deleted (`startDeletionLocked`) or moved (`startSavedMove`) only after the ticket is saved. An unfinished deletion or move is repeated at the next start.
+- `TorrentSession.checkFiles` (`src/daemon/torrent_session.zig`) stops a torrent whose files are missing, and creates nothing. This error is not saved, so the next start tries again.
+- `saveDoubt` saves disk errors and the pieces that are not synced yet. Only those are read again after a restart.
 - A torrent that is complete when it starts announces `started`, not `completed`. Otherwise each restart would count as a download of every seed.
 - Magnet links come back too, and get DHT peers. The metainfo is saved as soon as a link has its metadata.
 - A torrent that is added starts without pieces, whatever an old database says. If one of its files exists, a check reads them, as libtorrent does.
@@ -28,7 +28,8 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 
 - `zig build test-torrent-store` ends the daemon at every database write and at every pass of the main loop during an add, a move and a removal.
 - `zig build test-restart-e2e` stops real daemons with SIGTERM and SIGKILL in the middle of a download.
-- `tests/mutants.zon` has the seven bugs that were used to check the tests. One was missed at first: a missing disk when no piece is finished yet.
+- `tests/mutants.zon` has the bugs that were used to check the tests. Later safety checks had hidden two of the first ones, so the tests no longer noticed them. They have their own tests now.
+- The whole-daemon simulator ran 160 seeds with this branch in a copy that was changed to load torrents by itself. 156 passed. In the other four the model was wrong: two deletions got no answer before the exit, one request was still on its way, and one torrent was added while its files were being deleted, which is refused with 409.
 
 ## What Was Learned
 

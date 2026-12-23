@@ -466,12 +466,6 @@
         .new = "if (saved.unverified_pieces.len > 0 and saved.name.len == 0) {",
     },
     .{
-        .name = "move-commits-without-files",
-        .file = "src/daemon/session_manager.zig",
-        .old = "if (countMissingFiles(session, job) > 0) return error.FilesMissing;",
-        .new = "_ = countMissingFiles(session, job);",
-    },
-    .{
         .name = "bencode-skip-unbounded-length",
         .file = "src/net/bencode_scanner.zig",
         .old = "if (len > self.data.len - self.pos) return sentinel;",

@@ -340,7 +340,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
-- **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. It logs both paths and downloads again. To keep the data, stop the torrent, move the file into the folder, and recheck.
+- **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. For a new torrent it logs both paths and downloads again. A torrent of the last run stops with an error that names both. To keep the data, move the file into the folder, and recheck.
 - **Queued torrents after queueing is turned off** stay queued until they are resumed.
 - **Magnet links, what is missing**: links with only a v2 hash (`btmh`), the parameters `x.pe` and `ws`, and metadata over an encrypted or a uTP connection. Before the metadata is there, varuna cannot know that a torrent is private, so the DHT may be asked for it, as libtorrent does. The search stops when the metadata says so.
 - Disk I/O that never completes (a hung NFS mount or a dying drive) is not detected: the torrent waits, and its requests keep their queue slots. A fix needs a deadline and a cancel for each disk operation.
