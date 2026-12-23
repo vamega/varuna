@@ -97,7 +97,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 ### Configuration
 - TOML config file with daemon, storage, network, performance sections. XDG config path support. Malformed discovered config now aborts startup instead of silently falling back to defaults.
 - Bind interface (SO_BINDTODEVICE), bind address, port ranges (port_min/port_max).
-- Download/upload speed limits (per-torrent + global), connection limits, hasher threads, piece cache sizing.
+- **Speed limits hold** (per torrent and global, TCP and uTP, web seeds too): a request pays for its block when it is sent, and a peer's request over the upload limit waits instead of being dropped. The daemon simulator checks download limits. Code: `src/io/rate_limiter.zig`, `src/io/peer_policy.zig`, `src/io/seed_handler.zig`. Report: `progress-reports/2026-12-23-speed-limits.md`.
+- Connection limits, hasher threads, piece cache sizing.
 - API credentials (api_username, api_password).
 - Build options: `-Dsqlite=system|bundled`, `-Ddns=threadpool|c-ares|custom`, `-Dtls=boringssl|system_boringssl|none`, `-Dcrypto=varuna|stdlib|boringssl`.
 - Configurable crypto backend (`-Dcrypto`): `varuna` (default, SHA-1 with runtime SHA-NI/AArch64 hardware detection), `stdlib` (Zig std.crypto), `boringssl` (vendored BoringSSL SHA/RC4). Unified dispatch via `src/crypto/backend.zig`. Build-time validation prevents `-Dcrypto=boringssl` when `-Dtls=none`.
@@ -118,7 +119,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - **varuna-tui**: terminal client on libvaxis. Live list through `sync/maindata` deltas, filters, sorting, search, details (general, files, trackers, peers), add by file, magnet or URL, pause, resume, remove with or without files, recheck, reannounce, file priority, limits, categories, tags. It keeps the list while the daemon is away and signs in again after a restart. `zig build tui-screen` shows its screen to an agent; `test-tui` and `test-tui-pty` test it. It shows the daemon's `error_msg` for a failed torrent, and `space` resumes such a torrent. Limits: http only, no mouse, and an answer of the daemon can have at most 256 MiB (10,000 torrents need 17.4 MiB). `zig build measure-tui` measures long lists. Details: `progress-reports/2026-12-23-terminal-client.md`.
 
 ### Daemon Features
-- Graceful SIGINT/SIGTERM shutdown with in-flight transfer draining: on signal, stops new work, drains pending disk writes/hashes/downloads, sends tracker stopped announces and waits at most 3 s for the answers, flushes resume DB, configurable timeout (default 10s), double-signal escape hatch for forced exit.
+- Graceful SIGINT/SIGTERM shutdown with in-flight transfer draining: on signal, stops new work, drains pending disk writes/hashes/downloads, sends tracker stopped announces and waits at most 3 s for the answers (a paused, failed or removed torrent also says `stopped`, and a later `started` for the same swarm waits for it), flushes resume DB, configurable timeout (default 10s), double-signal escape hatch for forced exit.
 - systemd-notify: READY=1 / STOPPING=1 via AF_UNIX.
 - systemd socket activation: inherits listen fds from systemd via $LISTEN_FDS/$LISTEN_PID (sd_listen_fds protocol). Supports API server and peer listener sockets.
 - Daemon seeding after download: announces completed, creates listen socket, multi-torrent handshake matching.
@@ -347,8 +348,9 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 ## Known Issues
 
 - **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. For a new torrent it logs both paths and downloads again. A torrent of the last run stops with an error that names both. To keep the data, move the file into the folder, and recheck.
-- **BEP 52, what is missing**: a v2 magnet link whose files have several pieces cannot be verified, because varuna does not ask for the piece hashes, and its hash messages name a file by index where BEP 52 wants its root. Web seeds do not check v2 pieces. The magnet link that the API gives for a v2 torrent says `btih`. The padding files of a hybrid torrent (BEP 47) are written into its folder (cell `leech-hybrid` of `zig build test-qbittorrent`), and `varuna-tools create --hybrid` makes none.
-- **`stopped` announces**: only the end of the daemon sends them. A torrent that is paused or removed stays in the list of its trackers until they forget it.
+- **BEP 52, what is missing**: a v2 magnet link whose files have several pieces cannot be verified, because varuna does not ask for the piece hashes, and its hash messages name a file by index where BEP 52 wants its root. Web seeds do not check v2 pieces. The magnet link that the API gives for a v2 torrent says `btih`. `varuna-tools create --hybrid` makes no padding files (BEP 47).
+- **Padding files of older versions** stay on the disk, usually in `.pad/` in the folder of the torrent. varuna does not write or read them any more, and a removal with files leaves them.
+- **`stopped` announces, what is missing**: a tracker whose URL is removed or edited is not told that the torrent leaves it. After a kill, a torrent that is then removed stays in the list of its trackers until they forget it. A tracker that is down when a torrent leaves is not asked again.
 - **Magnet links, what is missing**: links with only a v2 hash (`btmh`), the parameters `x.pe` and `ws`, and metadata over a uTP connection. Before the metadata is there, varuna cannot know that a torrent is private, so the DHT may be asked for it, as libtorrent does. The search stops when the metadata says so.
 - Disk I/O that never completes (a hung NFS mount or a dying drive) is not detected: the torrent waits, and its requests keep their queue slots. A fix needs a deadline and a cancel for each disk operation.
 - Torrents on the same broken disk each find the error on their own. Stopping them together needs grouping by `st_dev`, and so does a request limit for each disk.

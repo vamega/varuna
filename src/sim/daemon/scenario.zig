@@ -44,6 +44,11 @@ const Entry = struct {
     path: []const u8 = daemon_mod.save_root,
     /// Last accepted call that changed anything.
     changed: u64 = 0,
+    added_at: u64 = 0,
+    /// When the user paused or deleted it while it was not paused.
+    left_at: ?u64 = null,
+    /// Since when the API says that it exchanges data, or could.
+    active_since: ?u64 = null,
     progress: f64 = 0,
     complete: bool = false,
     state: [16]u8 = @splat(' '),
@@ -72,6 +77,9 @@ const Entry = struct {
     unsure: bool = false,
     /// Bytes of blocks that seeds sent for it.
     received: u64 = 0,
+    /// The download limit that it has had since then, or 0.
+    down_limit: u64 = 0,
+    limited_since: u64 = 0,
     /// Whether anything happened that can make a download start over.
     disturbed: bool = false,
     /// What the last answer said, and how often the torrent went in or out of
@@ -153,6 +161,8 @@ pub const Run = struct {
     disk_error_at: []u64,
     polling: bool = true,
     last_silence: u64 = 0,
+    /// Since when every tracker request gets an answer.
+    calm_since: u64 = std.math.maxInt(u64),
     operations: std.ArrayList([]u8) = .empty,
     restart_at: []?u64,
     stop_by: []?u64,
@@ -199,6 +209,7 @@ pub const Run = struct {
             .torrents = alloc(*Torrent, r.intRangeAtMost(usize, 1, 5)),
             .entries = undefined,
             .quiet = quiet,
+            .calm_since = if (quiet) 0 else std.math.maxInt(u64),
             .hostile = r.boolean(),
             .bad_disks = !quiet and r.boolean(),
             .strangers = undefined,
@@ -290,6 +301,8 @@ pub const Run = struct {
                 else => .bytes,
             };
             t.* = content.generate(w, i, urls.items, names);
+            t.*.trackers = alloc(usize, n);
+            for (t.*.trackers, 0..) |*index, k| index.* = (first + k) % self.trackers.len;
             for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
                 for (self.trackers) |tr| joinSwarms(tr, t.*, s);
@@ -318,8 +331,7 @@ pub const Run = struct {
 
     fn joinSwarms(tracker: *tracker_mod.Tracker, t: *const Torrent, s: *const seed_mod.Seed) void {
         const member: tracker_mod.Member = .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 };
-        tracker.join(t.hash, member);
-        if (t.hash2) |hash| tracker.join(hash, member);
+        for (t.swarms()) |hash| tracker.join(hash, member);
     }
 
     // ── Time ────────────────────────────────────────────────
@@ -377,6 +389,7 @@ pub const Run = struct {
             if (e.files_deleted_at != 0) e.files_deleted_at = now;
             e.changed = now;
             e.queued = null;
+            e.active_since = null;
             e.seen = false;
             e.writes_fail_since = 0;
             e.restarted_at = now;
@@ -551,6 +564,7 @@ pub const Run = struct {
                     client.post("/api/v2/torrents/addTags", "hashes={s}&tags=t{d}", .{ &t.hex, e.tag.? });
                     return;
                 }
+                if (which == 0) e.down_limit = 0;
                 self.said(i, "{s} sets limit {d} of {s} to {s} and back", .{ d.host.name, which, t.name, value });
                 for ([_][]const u8{ value, "0" }) |v| switch (which) {
                     0 => client.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit={s}", .{ &t.hex, v }),
@@ -609,7 +623,7 @@ pub const Run = struct {
                         limits_seeding = true;
                     };
                 }
-                self.undo(client);
+                self.undoHostile(di);
                 // Such a limit may have stopped a torrent before it was undone.
                 if (limits_seeding) for (self.entries[di], self.torrents, 0..) |*x, other, k| if (x.present and !x.paused) {
                     self.change(di, k, false, .@"resume");
@@ -724,6 +738,8 @@ pub const Run = struct {
         for (self.daemons) |d| {
             for (foreign_files) |path| if (!std.mem.eql(u8, d.disk.contents(path) orelse "", path))
                 w.fail("foreign-file-changed", "{s} changed {s}, which is not its own", .{ d.host.name, path });
+            for (d.disk.files.keys()) |path| if (std.mem.indexOf(u8, path, "/.pad/") != null)
+                w.fail("padding-on-disk", "{s} made the padding file {f}", .{ d.host.name, std.json.fmt(path, .{}) });
             for (d.disk.files.keys()) |path| if (!self.belongs(path) and !isOneOf(&foreign_files, path))
                 w.fail("wrote-outside", "{s} made the file {f}", .{ d.host.name, std.json.fmt(path, .{}) });
             for (d.disk.dirs.keys()) |path| if (!self.belongs(path) and !isOneOf(&.{ "/", "/etc", "/evil", daemon_mod.save_root }, path))
@@ -787,12 +803,6 @@ pub const Run = struct {
             if (std.mem.eql(u8, full, path)) return .file;
             if (std.mem.startsWith(u8, full, path) and full[path.len] == '/') return .folder;
         };
-        // varuna also makes the padding files, which nobody needs.
-        if (t.version == .hybrid) for ([_][]const u8{ e.path, e.next_path, e.old_path }) |root| {
-            const full = std.fmt.allocPrint(gpa, "{s}/{s}/.pad", .{ root, t.name }) catch @panic("OOM");
-            defer gpa.free(full);
-            if (root.len > 0 and std.mem.startsWith(u8, path, full)) return if (path.len == full.len) .folder else .file;
-        };
         return .no;
     }
 
@@ -814,15 +824,21 @@ pub const Run = struct {
             self.forgetFlips(di);
             if (what != .reannounce and !(what == .@"resume" and !e.paused)) e.disturbed = true;
             e.announces.clearRetainingCapacity();
+            e.active_since = null;
             switch (what) {
-                .pause => e.paused = true,
+                .pause => {
+                    if (!e.paused) e.left_at = self.world.now;
+                    e.paused = true;
+                },
                 .@"resume" => {
                     e.paused = false;
+                    e.left_at = null;
                     e.resumed_at = self.world.now;
                     e.writes_fail_since = 0;
                     e.stopped_by_disk = false;
                 },
                 .delete => {
+                    if (!e.paused) e.left_at = self.world.now;
                     e.present = false;
                     e.paused = false;
                     e.complete = false;
@@ -856,6 +872,9 @@ pub const Run = struct {
         e.paused = false;
         e.path = path;
         e.changed = self.world.now;
+        e.added_at = self.world.now;
+        e.left_at = null;
+        e.active_since = null;
         self.forgetFlips(di);
         e.queued = null;
         e.complete = false;
@@ -877,6 +896,9 @@ pub const Run = struct {
         const with_settings = (self.world.seed + ti + e.number) % 3 == 0;
         e.up_limit = if (with_settings) 1_000_000 + e.number else 0;
         e.tag = if (with_settings) e.number else null;
+        // So that the download takes about 15 seconds.
+        e.down_limit = if ((self.world.seed + ti + e.number) % 3 == 1) t.data.len / 15 + 1 else 0;
+        e.limited_since = self.world.now;
         e.seen = false;
         e.progress = 0;
         e.magnet = magnet;
@@ -890,6 +912,7 @@ pub const Run = struct {
             body.appendSlice(gpa, "savepath=") catch @panic("OOM");
             content.percent(&body, path);
             if (e.tag) |tag| body.print(gpa, "&upLimit={d}&tags=t{d}", .{ e.up_limit, tag }) catch @panic("OOM");
+            if (e.down_limit > 0) body.print(gpa, "&dlLimit={d}", .{e.down_limit}) catch @panic("OOM");
             body.appendSlice(gpa, "&urls=") catch @panic("OOM");
             content.percent(&body, t.magnet);
             self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = again, .done = addAnswered });
@@ -898,6 +921,7 @@ pub const Run = struct {
         self.world.count(.torrents_added);
         if (!with_settings and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
             // Some programs send only the file. No text in it is a parameter.
+            e.down_limit = 0;
             const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
             self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = t.bytes, .ctx = again, .done = addAnswered });
             return;
@@ -909,6 +933,7 @@ pub const Run = struct {
             body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"upLimit\"\r\n\r\n{d}\r\n", .{e.up_limit}) catch @panic("OOM");
             body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nt{d}\r\n", .{tag}) catch @panic("OOM");
         }
+        if (e.down_limit > 0) body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"dlLimit\"\r\n\r\n{d}\r\n", .{e.down_limit}) catch @panic("OOM");
         body.appendSlice(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n") catch @panic("OOM");
         body.appendSlice(gpa, t.bytes) catch @panic("OOM");
         body.appendSlice(gpa, "\r\n" ++ line ++ "--\r\n") catch @panic("OOM");
@@ -951,6 +976,15 @@ pub const Run = struct {
         if (status >= 300 or refused) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
     }
 
+    fn undoHostile(self: *Run, di: usize) void {
+        hostile.undo(self.clients[di], self.daemons[di].settings.queueing);
+        // It takes the download limits of all torrents away.
+        for (self.entries[di]) |*e| e.down_limit = 0;
+        // And all bans.
+        @memset(self.banned_since[di], 0);
+        @memset(self.wrong_blocks[di], 0);
+    }
+
     fn keepPieces(self: *Run, di: usize, age: u64) void {
         for (self.entries[di]) |*e| {
             for (e.kept, e.have_since) |*kept, since| kept.* = since != 0 and since + age <= self.world.now;
@@ -985,13 +1019,6 @@ pub const Run = struct {
             liar.dial(d.host.ip, daemon_mod.peer_port, t);
         }
         w.after(w.between(sec, 120 * sec), liar, dialIn);
-    }
-
-    /// Set back what a strange request may have changed. That lifts all bans.
-    fn undo(self: *Run, client: *Client) void {
-        hostile.undo(client, client.daemon.settings.queueing);
-        @memset(self.banned_since[client.daemon.index], 0);
-        @memset(self.wrong_blocks[client.daemon.index], 0);
     }
 
     fn liarOf(self: *Run, seed: *seed_mod.Seed) ?usize {
@@ -1037,6 +1064,12 @@ pub const Run = struct {
             self.world.fail("private-peer-source", "{s} connects to a peer that no tracker told for torrent {d}, which is private", .{ d.host.name, t.index });
         if (what == .block) {
             e.received += what.block;
+            if (self.quiet and !e.disturbed and e.down_limit > 0) {
+                // A second's worth may come at once, and the last blocks from
+                // several peers.
+                const allowed = e.down_limit + e.down_limit * (self.world.now - e.limited_since) / sec + 4 * 16 * 1024;
+                if (e.received > allowed) self.world.fail("limit-exceeded", "{s} received {d} bytes from seeds for torrent {d}, but its download limit of {d} allows {d} by now", .{ d.host.name, e.received, t.index, e.down_limit, allowed });
+            }
             return;
         }
         if (self.mustBeQuiet(e, 60 * sec)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
@@ -1052,7 +1085,11 @@ pub const Run = struct {
         const self = run_state;
         const w = self.world;
         const e, const d, const t = self.entryOf(a.from, &a.hash) orelse return;
-        if (a.event == .stopped) return;
+        if (a.event == .stopped) {
+            // Strange requests can give a torrent the same tracker twice.
+            if (self.quiet and !self.hostile and !a.was_member) w.fail("left-twice", "{s} leaves the swarm of torrent {d}, but it is not in it", .{ d.host.name, t.index });
+            return;
+        }
         // BEP 15 repeats an unanswered request after 15, 30, 60 and 120 s.
         if (self.mustBeQuiet(e, if (self.quiet) 60 * sec else 300 * sec)) w.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} announces torrent {d}", .{ d.host.name, t.index });
         // A tracker bans clients that ask much more often than it allows.
@@ -1064,9 +1101,38 @@ pub const Run = struct {
             w.fail("announce-flood", "{s} announced torrent {d} {d} times in one minute", .{ d.host.name, t.index, limit });
     }
 
+    /// The trackers must know which torrents run. Private ones count the time
+    /// that a peer is in the swarm, and others get its address from them.
+    fn checkSwarms(self: *Run) void {
+        const w = self.world;
+        const grace = 60 * sec;
+        for (self.daemons, self.entries) |d, list| for (list, self.torrents) |*e, t| {
+            if (d.program == null or d.stopping or e.unsure) continue;
+            if (e.left_at) |left_at| if (left_at >= self.calm_since and w.now > left_at + grace) {
+                e.left_at = null;
+                w.count(.swarms_left);
+                for (t.trackers) |k| for (t.swarms()) |hash| {
+                    const member = self.trackers[k].memberAt(hash, d.host.ip) orelse continue;
+                    // A process that was killed, or a torrent that was deleted
+                    // while a tracker was down, may have left it there.
+                    if (member.seen <= @max(e.restarted_at, e.added_at)) continue;
+                    w.fail("still-in-swarm", "{s} {s} torrent {d}, but {s} still has it in the swarm", .{
+                        d.host.name, if (e.present) "paused" else "deleted", t.index, self.trackers[k].host.name,
+                    });
+                };
+            };
+            if (e.active_since) |since| if (self.quiet and w.now > since + grace) {
+                w.count(.swarms_joined);
+                for (t.trackers) |k| for (t.swarms()) |hash| if (self.trackers[k].memberAt(hash, d.host.ip) == null)
+                    w.fail("not-in-swarm", "{s} runs torrent {d}, but {s} does not have it in the swarm", .{ d.host.name, t.index, self.trackers[k].host.name });
+            };
+        };
+    }
+
     fn poll(self: *Run) void {
         if (!self.polling) return;
         const w = self.world;
+        self.checkSwarms();
         for (self.clients, self.daemons) |c, d| {
             const p = d.program orelse continue;
             if (d.stopping) continue;
@@ -1119,7 +1185,7 @@ pub const Run = struct {
             } else false;
             if (settled and e.unsure) {
                 // A strange value may have stayed.
-                if (self.hostile) self.undo(client);
+                if (self.hostile) self.undoHostile(di);
                 e.shown = null;
                 e.category = gpa.dupe(u8, row.get("category").?.string) catch @panic("OOM");
                 e.unsure = false;
@@ -1146,6 +1212,10 @@ pub const Run = struct {
             };
             if (e.progress > 0 and e.known_since == 0) e.known_since = w.now;
             if (e.progress < 0 or e.progress > 1) w.fail("api-bad-value", "progress is {d}", .{e.progress});
+            const active = for ([_][]const u8{ "downloading", "stalled", "uploading" }) |s| {
+                if (std.mem.startsWith(u8, state, s)) break true;
+            } else false;
+            e.active_since = if (active) e.active_since orelse w.now else null;
             if (std.mem.eql(u8, state, "error") and self.diskMayStop(e)) {
                 if (!e.stopped_by_disk) w.count(.torrents_stopped);
                 e.stopped_by_disk = true;
@@ -1294,10 +1364,12 @@ pub const Run = struct {
         // The last retries.
         if (self.bad_disks) _ = self.spin(15 * sec, null);
         w.log("no more faults", .{});
+        // Requests from before may still wait for their time limit.
+        if (!self.quiet) self.calm_since = w.now + 300 * sec;
         for (self.crafted.items) |x| self.clients[x.di].post("/api/v2/torrents/delete", "hashes={s}&deleteFiles=true", .{&x.hex});
         for (self.clients, 0..) |c, i| {
             if (self.hostile) {
-                self.undo(c);
+                self.undoHostile(i);
                 for (self.torrents) |t| hostile.undoFiles(c, t);
             }
             for (self.entries[i], 0..) |*e, k| {
@@ -1339,6 +1411,7 @@ pub const Run = struct {
             }
             if (self.quiet and !e.disturbed and self.liars.len == 0) {
                 w.count(.clean_downloads);
+                if (e.down_limit > 0) w.count(.limited_downloads);
                 // The last blocks may come from several peers at once.
                 const allowed = t.data.len + t.data.len / 10 + 4 * @as(usize, t.piece_length);
                 if (e.received > allowed)

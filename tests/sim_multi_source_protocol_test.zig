@@ -125,7 +125,7 @@ test "multi-source: releaseBlocksForPeer returns only that peer's requested bloc
     try testing.expect(dp.markBlockReceived(1, slot_b, test_address, 16 * 1024, &block_data));
 
     // Peer A disconnects — release blocks 0 and 2.
-    dp.releaseBlocksForPeer(slot_a);
+    try testing.expectEqual(2, dp.releaseBlocksForPeer(slot_a));
 
     // Blocks 0 and 2: back to .none.
     try testing.expectEqual(BlockState.none, dp.block_infos[0].state);

@@ -97,12 +97,13 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
         const now = el.clock.now();
         if (wsm.availableCount(now) == 0) continue;
 
-        const max_bytes = el.web_seed_max_request_bytes;
         const piece_count_total = sess.pieceCount();
 
         // Try to fill free web seed slots
         for (&el.web_seed_slots) |*slot| {
             if (slot.state != .free) continue;
+            const max_bytes = @min(el.web_seed_max_request_bytes, el.allowance(torrent_id, .download));
+            if (max_bytes == 0) break;
 
             // Claim a contiguous run of pieces up to max_bytes
             const claimed = pt.claimPiece(null);
@@ -149,9 +150,8 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             // Compute the multi-piece file ranges
             var ranges_buf: [max_ranges]MultiPieceRange = undefined;
             const ranges = wsm.computeMultiPieceRanges(
-                first_piece,
-                run_count,
-                piece_count_total,
+                sess.layout.pieceOffset(first_piece) catch unreachable, // it has a size
+                run_bytes,
                 &ranges_buf,
             ) catch {
                 el.allocator.free(run_buf);
@@ -160,12 +160,9 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 continue;
             };
 
-            if (ranges.len == 0) {
-                el.allocator.free(run_buf);
-                releaseRun(el, torrent_id, first_piece, run_count);
-                wsm.markFailure(seed_index, now);
-                continue;
-            }
+            var asked: u64 = 0;
+            for (ranges) |range| asked += range.length;
+            if (asked < total_bytes) @memset(run_buf, 0); // the rest is padding
 
             // Populate the slot
             const slot_idx = slotIndex(el, slot);
@@ -180,6 +177,11 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             slot.ranges_completed = 0;
             slot.ranges_failed = false;
             slot.started_at = now;
+
+            if (ranges.len == 0) {
+                submitPieces(el, slot, slot_idx);
+                continue;
+            }
 
             // Submit one HTTP request per file range
             var submitted: u8 = 0;
@@ -197,6 +199,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 failSlot(el, slot);
                 continue;
             }
+            el.spend(torrent_id, .download, total_bytes);
 
             log.debug("web seed: assigned pieces {d}..{d} ({d} pieces, {d} bytes) to seed {d} ({d} ranges)", .{
                 first_piece,
@@ -757,6 +760,12 @@ const FakeEventLoop = struct {
     written: Bitfield = undefined,
 
     pub fn dropDownloadingPiece(_: *FakeEventLoop, _: TorrentId, _: u32) void {}
+
+    pub fn allowance(_: *FakeEventLoop, _: TorrentId, comptime _: anytype) u64 {
+        return std.math.maxInt(u64);
+    }
+
+    pub fn spend(_: *FakeEventLoop, _: TorrentId, comptime _: anytype, _: u64) void {}
 
     pub fn getTorrentContext(self: *FakeEventLoop, torrent_id: TorrentId) ?*TorrentContext {
         if (torrent_id != self.torrent_id) return null;

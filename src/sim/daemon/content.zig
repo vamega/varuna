@@ -16,9 +16,11 @@ pub const Torrent = struct {
     /// The `info` dictionary inside it.
     info: []u8,
     version: Version,
+    /// The name of the torrent, and of its swarm. A hybrid torrent also has
+    /// the swarm `hash2`, the start of its v2 hash.
     hash: [20]u8,
-    /// Its other swarm: the start of the v2 hash of a hybrid torrent.
     hash2: ?[20]u8,
+    both: [2][20]u8,
     private: bool,
     hex: [40]u8,
     name: []u8,
@@ -26,6 +28,8 @@ pub const Torrent = struct {
     piece_length: u32,
     data: []u8,
     files: []File,
+    /// Indices of its trackers.
+    trackers: []usize = &.{},
 
     pub const File = struct { path: []u8, offset: usize, length: usize };
 
@@ -41,6 +45,10 @@ pub const Torrent = struct {
             end = @min(end, f.offset + f.length);
         };
         return self.data[from..end];
+    }
+
+    pub fn swarms(self: *const Torrent) []const [20]u8 {
+        return self.both[0..if (self.hash2 == null) 1 else 2];
     }
 
     pub fn has(self: *const Torrent, hash: []const u8) bool {
@@ -293,6 +301,7 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
         .version = version,
         .hash = hash,
         .hash2 = if (version == .hybrid) sha256[0..20].* else null,
+        .both = .{ hash, sha256[0..20].* },
         .private = private,
         .hex = hex,
         .name = name,

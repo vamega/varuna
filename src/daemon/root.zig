@@ -17,5 +17,6 @@ test {
     _ = session_manager;
     _ = session_scan;
     _ = systemd;
+    _ = torrent_restorer;
     _ = torrent_session;
 }

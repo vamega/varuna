@@ -193,8 +193,7 @@ pub const Daemon = struct {
     pub fn askToStop(self: *Daemon) void {
         self.stopping = true;
         const p = self.program orelse return;
-        p.event_loop.draining = true;
-        p.event_loop.drain_deadline = @intCast(self.world.now / sec + p.event_loop.shutdown_timeout);
+        p.event_loop.startDraining(p.event_loop.shutdown_timeout);
     }
 
     fn exit(self: *Daemon) void {

@@ -40,6 +40,7 @@ test {
     _ = @import("private_tracker_test.zig");
     _ = @import("recheck_buggify_test.zig");
     _ = @import("received_once_test.zig");
+    _ = @import("speed_limit_test.zig");
     _ = @import("recheck_test.zig");
     _ = @import("rpc_arena_buggify_test.zig");
     _ = @import("rpc_arena_test.zig");
@@ -68,6 +69,7 @@ test {
     _ = @import("torrent_sync_test.zig");
     _ = @import("tracker_announce_test.zig");
     _ = @import("transfer_integration_test.zig");
+    _ = @import("padding_files_test.zig");
     _ = @import("transport_disposition_test.zig");
     _ = @import("udp_tracker_test.zig");
     _ = @import("ut_metadata_buggify_test.zig");

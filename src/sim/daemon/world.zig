@@ -57,10 +57,16 @@ pub const Counter = enum {
     /// Of these: with no fault, restart or change on the way. Only these are
     /// checked for wasted bytes.
     clean_downloads,
+    /// Of these: with a download limit all the time.
+    limited_downloads,
     pieces_served,
     deletes,
     pauses,
     resumes,
+    /// Paused or deleted torrents of which the trackers were asked.
+    swarms_left,
+    /// The same for running torrents.
+    swarms_joined,
     rechecks,
     moves,
     restarts,

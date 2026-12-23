@@ -6,7 +6,9 @@ const EventLoop = @import("event_loop.zig").EventLoop;
 const buffer_pools = @import("buffer_pools.zig");
 const PieceBuffer = buffer_pools.PieceBuffer;
 const VectoredSendState = buffer_pools.VectoredSendState;
-const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
+const BlockRequest = @import("types.zig").BlockRequest;
+const Layout = @import("../torrent/layout.zig").Layout;
+const LayoutSpan = Layout.Span;
 const utp_handler = @import("utp_handler.zig");
 const disk_io = @import("disk_io.zig");
 
@@ -192,15 +194,52 @@ fn submitUtpPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
     return true;
 }
 
+/// qBittorrent has at most 500 requests on their way to one peer.
+const max_waiting_requests = 512;
+
+fn parseRequest(payload: []const u8) BlockRequest {
+    return .{
+        .piece_index = std.mem.readInt(u32, payload[0..4], .big),
+        .block_offset = std.mem.readInt(u32, payload[4..8], .big),
+        .block_length = std.mem.readInt(u32, payload[8..12], .big),
+    };
+}
+
+/// Answer a REQUEST now, or when the upload limit permits it.
 pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
-    const piece_index = std.mem.readInt(u32, payload[0..4], .big);
-    const block_offset = std.mem.readInt(u32, payload[4..8], .big);
-    const block_length = std.mem.readInt(u32, payload[8..12], .big);
-
     const peer = &self.peers[slot];
+    const request = parseRequest(payload);
+    if (peer.waiting_requests.items.len == 0 and self.allowance(peer.torrent_id, .upload) > 0) return serveBlock(self, slot, request);
+    if (peer.waiting_requests.items.len >= max_waiting_requests) return;
+    peer.waiting_requests.append(self.allocator, request) catch return;
+    self.requests_wait = true;
+}
 
-    // Check upload rate limit -- drop request if throttled
-    if (self.isUploadThrottled(peer.torrent_id)) return;
+/// Answer what the upload limit held back: one block of each peer in turn.
+pub fn serveWaitingRequests(self: anytype) void {
+    // An exit does not wait for uploads.
+    if (!self.requests_wait or self.draining) return;
+    self.requests_wait = false;
+    var idle: usize = 0;
+    // Serving can remove a peer.
+    while (idle < self.active_peer_slots.items.len) {
+        const slot = self.active_peer_slots.items[self.upload_turn % self.active_peer_slots.items.len];
+        const peer = &self.peers[slot];
+        self.upload_turn +%= 1;
+        idle += 1;
+        if (peer.waiting_requests.items.len == 0) continue;
+        self.requests_wait = true;
+        if (self.allowance(peer.torrent_id, .upload) == 0) continue;
+        idle = 0;
+        serveBlock(self, slot, peer.waiting_requests.orderedRemove(0));
+    }
+}
+
+fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
+    const piece_index = request.piece_index;
+    const block_offset = request.block_offset;
+    const block_length = request.block_length;
+    const peer = &self.peers[slot];
 
     const tc = self.getTorrentContext(peer.torrent_id) orelse return;
     const sess = tc.session orelse return;
@@ -221,6 +260,7 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
         piece_size;
     // Use u64 arithmetic to prevent u32 overflow in offset+length check
     if (@as(u64, block_offset) + @as(u64, block_length) > served_size) return;
+    self.spend(peer.torrent_id, .upload, block_length);
 
     // If piece is cached, queue for batched send (flushed after CQE dispatch)
     if (self.cached_piece) |cached| {
@@ -256,17 +296,6 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
     };
     defer plan.deinit(self.allocator);
 
-    if (plan.spans.len == 0) {
-        // pieceSpanCount returning 0 for an in-bounds piece is a layout
-        // invariant violation — every piece must touch at least one file.
-        // Surface this and drop the peer.
-        log.warn("seed: planPieceSpans yielded 0 spans piece={d} torrent={d} slot={d}; dropping peer", .{
-            piece_index, peer.torrent_id, slot,
-        });
-        self.removePeer(slot);
-        return;
-    }
-
     const piece_buffer = self.createPieceBuffer(served_size) catch |err| {
         // Buffer pool exhausted / OOM: log so this isn't invisible during
         // a seed-side stall investigation. Still recoverable (peer will
@@ -276,7 +305,7 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
         });
         return;
     };
-    @memset(piece_buffer.buf[piece_size..served_size], 0);
+    Layout.zeroPadding(plan.spans, piece_buffer.buf[0..served_size]);
     const read_id = nextSeedReadId(self);
 
     // The extra span held here keeps the entry alive until every span has
@@ -376,20 +405,25 @@ fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     };
 }
 
-/// Handle a CANCEL message: remove matching queued response so we don't
+/// Handle a CANCEL message: remove what waits for the block, so we don't
 /// waste bandwidth sending a block the peer no longer wants.
 pub fn cancelQueuedResponse(self: anytype, slot: u16, payload: []const u8) void {
-    const piece_index = std.mem.readInt(u32, payload[0..4], .big);
-    const block_offset = std.mem.readInt(u32, payload[4..8], .big);
-    const block_length = std.mem.readInt(u32, payload[8..12], .big);
+    const request = parseRequest(payload);
+    const peer = &self.peers[slot];
+    for (peer.waiting_requests.items, 0..) |waiting, i| {
+        if (!std.meta.eql(waiting, request)) continue;
+        _ = peer.waiting_requests.orderedRemove(i);
+        break;
+    }
 
     var i: usize = 0;
     while (i < self.queued_responses.items.len) {
         const r = self.queued_responses.items[i];
-        if (r.slot == slot and r.piece_index == piece_index and
-            r.block_offset == block_offset and r.block_length == block_length)
+        if (r.slot == slot and r.piece_index == request.piece_index and
+            r.block_offset == request.block_offset and r.block_length == request.block_length)
         {
             _ = self.queued_responses.swapRemove(i);
+            self.giveBack(peer.torrent_id, .upload, request.block_length);
             // Don't increment i -- swapRemove moved the last element here
         } else {
             i += 1;
@@ -465,7 +499,6 @@ pub fn flushQueuedResponses(self: anytype) void {
         }
 
         if (submitted) {
-            _ = self.consumeUploadTokens(peer.torrent_id, total_uploaded);
             peer.bytes_uploaded_to += total_uploaded;
             self.accountTorrentBytes(peer.torrent_id, 0, total_uploaded);
             i = j;
@@ -489,9 +522,6 @@ pub fn sendPieceBlock(self: anytype, slot: u16, piece_index: u32, block_offset: 
     if (start + len > piece_buffer.buf.len) return;
 
     const peer = &self.peers[slot];
-
-    // Check upload rate limit
-    if (self.isUploadThrottled(peer.torrent_id)) return;
 
     const QueuedBlockResponse = @TypeOf(self.*).QueuedBlockResponse;
     const batch = [_]QueuedBlockResponse{.{
@@ -517,7 +547,6 @@ pub fn sendPieceBlock(self: anytype, slot: u16, piece_index: u32, block_offset: 
     }
     if (!submitted) return;
 
-    _ = self.consumeUploadTokens(peer.torrent_id, block_length);
     peer.bytes_uploaded_to += block_length;
     self.accountTorrentBytes(peer.torrent_id, 0, block_length);
 }
