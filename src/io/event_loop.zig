@@ -48,6 +48,7 @@ const utp_handler = @import("utp_handler.zig");
 const dht_handler = @import("dht_handler.zig");
 const metadata_handler = @import("metadata_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
+const file_space_mod = @import("file_space.zig");
 const have = @import("have.zig");
 const peer_candidates_mod = @import("peer_candidates.zig");
 
@@ -494,6 +495,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         open_rechecks: u32 = 0,
         /// Files of removed torrents, see `closeStore`.
         retired_stores: std.ArrayList(PieceStore) = .empty,
+        file_space: file_space_mod.Queue = .{},
         /// See `startLastSync`.
         last_syncs: std.ArrayList(*LastSync) = .empty,
 
@@ -768,6 +770,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             for (self.retired_stores.items) |*s| s.deinit();
             self.retired_stores.deinit(self.allocator);
+            self.file_space.deinit(self.allocator);
             // One that is left here waits for an fsync that the kernel still
             // holds, so its memory must stay.
             self.last_syncs.deinit(self.allocator);
@@ -940,7 +943,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             var count = self.pending_writes.count() + self.pending_sends.items.len + self.pending_reads.items.len;
             count += self.utp_recv_active + self.utp_send_inflight;
             count += self.shutdown_cancels + self.ending_fetches + self.open_rechecks + self.syncs_in_flight;
-            for ([_]bool{ self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
+            for ([_]bool{ self.file_space.current != null, self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
                 count += @intFromBool(pending);
             }
             for (self.peers) |*peer| count += peerEmbeddedCompletionCount(peer);
@@ -1050,6 +1053,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         fn hasOrphanedDiskOps(self: *Self) bool {
             if (self.syncs_in_flight > 0) return true;
+            if (self.file_space.current) |file| if (self.getTorrentContext(file.torrent_id) == null) return true;
             if (self.open_rechecks > self.rechecks.items.len) return true;
             var writes = self.pending_writes.valueIterator();
             while (writes.next()) |w| if (self.getTorrentContext(w.torrent_id) == null) return true;
@@ -2285,6 +2289,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             self.closeRetiredStores();
+            file_space_mod.step(self);
             self.retryStalledSends();
             peer_policy.processHashResults(self);
             peer_policy.processMerkleResults(self);

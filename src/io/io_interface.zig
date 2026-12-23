@@ -202,6 +202,9 @@ pub const WriteOp = struct {
     fd: posix.fd_t,
     buf: []const u8,
     offset: u64,
+    /// The file may have no space here yet. A backend that writes through a
+    /// mapping must then use a call: on a full disk, SIGBUS would end the daemon.
+    may_lack_space: bool = false,
 };
 
 pub const FsyncOp = struct {

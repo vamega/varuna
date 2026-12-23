@@ -421,3 +421,81 @@ test "a reply in parts is given up when the client leaves" {
         text.deinit(testing.allocator);
     }
 }
+
+/// The handler of the daemon, behind a function without a context.
+const Api = struct {
+    var handler: varuna.rpc.handlers.ApiHandler = undefined;
+    var sid: [32]u8 = undefined;
+
+    fn respond(allocator: std.mem.Allocator, request: rpc.Request) rpc.Response {
+        var with_session = request;
+        with_session.cookie_sid = &sid;
+        return handler.handle(allocator, with_session);
+    }
+};
+
+test "all torrents of a request are added after the client has left" {
+    const count = 300;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n");
+    try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n");
+    for (0..count / 2) |i| try body.print(a, "magnet:?xt=urn:btih:{x:0>40}\n", .{i + 1});
+    try body.appendSlice(a, "\r\n");
+    for (0..count / 2) |i| {
+        try body.print(a, "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n" ++
+            "d4:infod6:lengthi4e4:name3:{d:0>3}12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee\r\n", .{i});
+    }
+    try body.appendSlice(a, "--b--\r\n");
+    const head = try std.fmt.allocPrint(a, "POST /api/v2/torrents/add HTTP/1.1\r\nHost: x\r\n" ++
+        "Content-Type: multipart/form-data; boundary=b\r\nContent-Length: {d}\r\n\r\n", .{body.items.len});
+    const request = try std.mem.concat(a, u8, &.{ head, body.items });
+
+    for ([_]bool{ false, true }) |busy| {
+        var el = varuna.io.event_loop.EventLoop.initBare(testing.allocator, 0) catch |err| {
+            if (err == error.SystemResources) return error.SkipZigTest;
+            return err;
+        };
+        defer el.deinit();
+        var sm: varuna.daemon.session_manager.SessionManager = .init(testing.allocator);
+        defer sm.deinit();
+        sm.default_save_path = "/tmp/test-downloads";
+        sm.shared_event_loop = &el;
+        Api.handler = .{
+            .session_manager = &sm,
+            .sync_state = .{ .allocator = testing.allocator },
+            .peer_sync_state = .{ .allocator = testing.allocator },
+        };
+        var rng = varuna.runtime.Random.simRandom(1);
+        Api.sid = Api.handler.session_store.createSession(&rng);
+
+        var io = try SimIO.init(testing.allocator, .{ .recv_queue_capacity_bytes = 128 * 1024, .max_ops_per_tick = 1 });
+        defer io.deinit();
+        var server = try Server.init(testing.allocator, &io, "127.0.0.1", 0);
+        server.setHandler(Api.respond);
+        try server.submitAccept();
+        var client: Client = .{ .fd = try Socket.open(&io) };
+        defer {
+            server.deinit();
+            io.endAll() catch unreachable;
+        }
+        try client.connect(&io, io.localAddress(server.listen_fd).?.getPort());
+        while (server.clients[0].fd < 0) try io.tick(1);
+        try io.pushSocketRecvBytes(server.clients[0].fd, request);
+        while (sm.sessions.count() == 0) try io.tick(1);
+        try testing.expect(sm.sessions.count() < count / 2);
+        io.closeSocket(client.fd);
+        // The kernel takes no more operations.
+        if (busy) io.config.hostility.submit_failure = 1;
+        for (0..10_000) |_| {
+            if (server.clients[0].fd < 0) break;
+            try io.tick(1);
+            try io.advance(std.time.ns_per_ms);
+        }
+        io.config.hostility.submit_failure = 0;
+        try testing.expectEqual(count, sm.sessions.count());
+        try testing.expectEqual(-1, server.clients[0].fd);
+    }
+}

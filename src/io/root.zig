@@ -8,6 +8,7 @@ pub const dht_handler = @import("dht_handler.zig");
 pub const downloading_piece = @import("downloading_piece.zig");
 pub const disk_failure = @import("disk_failure.zig");
 pub const disk_io = @import("disk_io.zig");
+pub const file_space = @import("file_space.zig");
 pub const dns = @import("dns.zig");
 pub const dns_custom = struct {
     pub const message = @import("dns_custom/message.zig");
@@ -73,6 +74,7 @@ test {
     _ = buffer_pools;
     _ = disk_failure;
     _ = disk_io;
+    _ = file_space;
     _ = dns;
     _ = dns_custom.message;
     _ = dns_custom.resolv_conf;

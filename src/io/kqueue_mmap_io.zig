@@ -1037,6 +1037,7 @@ pub const KqueueMmapIO = struct {
 
     pub fn write(self: *KqueueMmapIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
+        if (op.may_lack_space) return self.submitBlockingOp(.{ .write = op }, c);
         if (comptime !is_kqueue_platform) {
             return self.pushCompleted(c, .{ .write = error.UnsupportedPlatform });
         }
@@ -1152,6 +1153,10 @@ pub const KqueueMmapIO = struct {
 
     pub fn fallocate(self: *KqueueMmapIO, op: ifc.FallocateOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .fallocate = op }, ud, cb);
+        // The mapping stays valid, and an msync may be using it.
+        if (self.mappedRegion(op.fd)) |mapping| if (op.offset + op.len <= mapping.len) {
+            return self.submitBlockingOp(.{ .fallocate = op }, c);
+        };
         const mapping = self.takeMappedRegion(op.fd);
         self.submitBlockingOp(.{ .mmap_fallocate = .{
             .fd = op.fd,

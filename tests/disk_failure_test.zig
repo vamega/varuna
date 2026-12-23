@@ -201,7 +201,7 @@ const World = struct {
         const started = t.session.started.? catch return; // The files did not open.
         const fd = started.shared_fds.?[0];
         // SimIO did not make the real file longer, but the next start looks at it.
-        try started.store.?.files[0].?.setEndPos(t.data.len);
+        try started.store.?.files[0].setEndPos(t.data.len);
         defer if (posix.takePageDrop(fd)) self.el.io.dropPageCache(fd);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
