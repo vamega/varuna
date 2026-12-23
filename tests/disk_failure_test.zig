@@ -288,6 +288,8 @@ test "a full disk stops the torrent without retries" {
 }
 
 test "pieces covered by a failed fsync are not trusted after resume" {
+    // `dropCleanPages` does nothing elsewhere.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var w: World = undefined;
     try w.init();
     defer w.deinit();

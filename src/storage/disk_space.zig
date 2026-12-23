@@ -39,21 +39,29 @@ pub const Missing = struct {
 /// What `fallocate` would still have to take to give the file `length` bytes.
 /// Null where that is not known.
 pub fn missing(fd: std.posix.fd_t, length: u64) ?Missing {
-    if (builtin.os.tag != .linux) return null;
-    var info: linux.Statx = undefined;
-    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &info);
-    if (linux.errno(rc) != .SUCCESS) return null;
-    var present = @min(info.size, info.blocks *| 512);
+    const file = fileInfo(fd) orelse return null;
+    var present = @min(file.size, file.blocks *| 512);
     // Compressed files use fewer blocks than their size, and have no holes.
-    if (present < @min(info.size, length)) {
-        const seek_hole = 4;
-        const hole = linux.lseek(fd, 0, seek_hole);
-        if (linux.errno(hole) == .SUCCESS and hole >= info.size) present = info.size;
+    if (present < @min(file.size, length)) {
+        const seek_hole: c_int = if (builtin.os.tag == .linux) 4 else 3;
+        const hole = std.c.lseek(fd, 0, seek_hole);
+        if (hole >= 0 and hole >= file.size) present = file.size;
     }
-    return .{
-        .device = @as(u64, info.dev_major) << 32 | info.dev_minor,
-        .bytes = length -| present,
-    };
+    return .{ .device = file.device, .bytes = length -| present };
+}
+
+const FileInfo = struct { device: u64, size: u64, blocks: u64 };
+
+fn fileInfo(fd: std.posix.fd_t) ?FileInfo {
+    if (builtin.os.tag == .linux) {
+        var info: linux.Statx = undefined;
+        const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &info);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return .{ .device = @as(u64, info.dev_major) << 32 | info.dev_minor, .size = info.size, .blocks = info.blocks };
+    }
+    var info: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &info) != 0) return null;
+    return .{ .device = @as(u32, @bitCast(info.dev)), .size = @intCast(info.size), .blocks = @intCast(info.blocks) };
 }
 
 test "a directory that does not exist yet has the free space of its parent" {

@@ -13,6 +13,9 @@ pub const DaemonPorts = struct {
     api: u16,
 };
 
+/// The IO backend that users of this system get.
+pub const default_backend = if (@import("builtin").os.tag == .macos) "kqueue_posix" else "io_uring";
+
 pub const TorrentSnapshot = struct {
     hash: []const u8 = "",
     name: []const u8 = "",
@@ -146,7 +149,7 @@ pub const DaemonConfig = struct {
     ports: DaemonPorts,
     /// Where torrents without a save path go.
     data_dir: []const u8,
-    backend: []const u8 = "io_uring",
+    backend: []const u8 = default_backend,
     transport: []const u8 = "tcp_and_utp",
     encryption: []const u8 = "preferred",
     /// Local address of the daemon's peer connections. Loopback peers need one

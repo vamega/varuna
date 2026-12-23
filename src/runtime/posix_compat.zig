@@ -161,7 +161,7 @@ pub fn observeClose(fd: fd_t) bool {
 }
 
 /// Make later reads of `fd` come from the disk. The kernel keeps pages that
-/// still have to be written, so sync first.
+/// still have to be written, so sync first. Only Linux can do this.
 pub fn dropCleanPages(fd: fd_t) void {
     if (builtin.os.tag != .linux or fd < 0) return;
     _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);

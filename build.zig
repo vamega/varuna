@@ -235,22 +235,17 @@ pub fn build(b: *std.Build) void {
         .{ .name = "thread_compat", .module = thread_compat_mod },
     };
 
-    // The daemon (varuna) and the thin RPC client (varuna-ctl) run on any
+    // The daemon (varuna), its client (varuna-ctl) and varuna-tools run on any
     // backend that the target system has. The simulator is only for tests.
-    const build_daemon = switch (io_backend) {
+    const build_programs = switch (io_backend) {
         .io_uring, .epoll_posix, .epoll_mmap => target.result.os.tag == .linux,
         .kqueue_posix, .kqueue_mmap => target.result.os.tag == .macos,
         .sim => false,
     };
 
-    // varuna-tools and varuna-perf are CLI / benchmark binaries that
-    // stay hard-coded to io_uring (`src/app.zig`, `src/storage/verify.zig`,
-    // `src/perf/workloads.zig`). AGENTS.md exempts them from the io_uring
-    // policy — they're allowed std-lib I/O and are not on the hot daemon
-    // path. They build only under `-Dio=io_uring` to preserve that
-    // exemption boundary; rewiring them would force backend cascades into
-    // code that has no production motivation to abstract over IO backends.
-    const build_companion_tools = io_backend == .io_uring;
+    // varuna-perf measures io_uring itself (`src/perf/workloads.zig`), so it
+    // builds only with that backend.
+    const build_perf_workload = io_backend == .io_uring;
 
     // ── varuna (daemon) ───────────────────────────────────
     const daemon_exe = b.addExecutable(.{
@@ -268,7 +263,7 @@ pub fn build(b: *std.Build) void {
     // pending queries (~42 KB) = ~896 KB for DhtEngine alone.  Combined with other
     // stack frames (getaddrinfo in glibc can use 1-4 MB), 8 MB is insufficient.
     daemon_exe.stack_size = 32 * 1024 * 1024; // 32 MB
-    if (build_daemon) b.installArtifact(daemon_exe);
+    if (build_programs) b.installArtifact(daemon_exe);
 
     // ── varuna-ctl (CLI client) ───────────────────────────
     const ctl_exe = b.addExecutable(.{
@@ -280,7 +275,7 @@ pub fn build(b: *std.Build) void {
             .imports = &varuna_import,
         }),
     });
-    if (build_daemon) b.installArtifact(ctl_exe);
+    if (build_programs) b.installArtifact(ctl_exe);
 
     // ── varuna-tools (standalone utilities) ────────────────
     const tools_exe = b.addExecutable(.{
@@ -292,7 +287,7 @@ pub fn build(b: *std.Build) void {
             .imports = &varuna_import,
         }),
     });
-    if (build_companion_tools) b.installArtifact(tools_exe);
+    if (build_programs) b.installArtifact(tools_exe);
 
     // ── varuna-automation (Zig replacement for repo shell scripts) ──
     //
@@ -313,7 +308,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Run targets ───────────────────────────────────────
     // The `run` step is only meaningful when the daemon is built.
-    if (build_daemon) {
+    if (build_programs) {
         const run_step = b.step("run", "Run the varuna daemon");
         const run_cmd = b.addRunArtifact(daemon_exe);
         run_cmd.step.dependOn(b.getInstallStep());
@@ -1105,7 +1100,7 @@ pub fn build(b: *std.Build) void {
     //   zig build test-backends -Dio=epoll_mmap
     //   zig build test-backends                     # default io_uring
     //
-    // Sim builds skip the daemon install entirely (`build_daemon == false`
+    // Sim builds skip the daemon install entirely (`build_programs == false`
     // when -Dio=sim), so this step is meaningful only for the three
     // production Linux backends.
     const test_backends_step = b.step(
@@ -1113,7 +1108,7 @@ pub fn build(b: *std.Build) void {
         "Run cross-backend boot/tick smoke (selected via -Dio=...)",
     );
     test_backends_step.dependOn(&run_el_health.step);
-    if (build_daemon) {
+    if (build_programs) {
         // The IO-parity test compiles only against `varuna.io.real_io.RealIO`
         // (always io_uring) and `SimIO`, so re-running it under -Dio=epoll_*
         // doesn't add coverage; the contract surface check is comptime
@@ -1726,7 +1721,7 @@ pub fn build(b: *std.Build) void {
             .imports = &varuna_import,
         }),
     });
-    if (build_companion_tools) b.installArtifact(perf_workload_exe);
+    if (build_perf_workload) b.installArtifact(perf_workload_exe);
 
     const perf_workload_step = b.step("perf-workload", "Run synthetic allocation and cache workload scenarios");
     const perf_workload_run = b.addRunArtifact(perf_workload_exe);
@@ -1773,7 +1768,7 @@ pub fn build(b: *std.Build) void {
 
     compile_all.add(b, if (target.result.os.tag != .linux)
         &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
-    else if (!build_companion_tools)
+    else if (!build_perf_workload)
         &.{perf_workload_exe}
     else
         &.{});
