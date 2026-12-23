@@ -1,6 +1,7 @@
 const std = @import("std");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
+const swarm_scenarios = @import("swarm_scenarios.zig");
 
 const apiLogin = harness.apiLogin;
 const apiLoginHost = harness.apiLoginHost;
@@ -11,6 +12,7 @@ const apiPostTorrentMultipart = harness.apiPostTorrentMultipart;
 const apiTorrentSnapshots = harness.apiTorrentSnapshots;
 const argsContain = harness.argsContain;
 const clearDir = harness.clearDir;
+const createPatternFile = harness.createPatternFile;
 const createTorrent = harness.createTorrent;
 const DaemonPorts = harness.DaemonPorts;
 const deleteAllTorrents = harness.deleteAllTorrents;
@@ -266,6 +268,8 @@ pub fn main(init: std.process.Init) !void {
             result.seed_log,
             result.download_log,
         });
+    } else if (std.mem.eql(u8, args[1], "scenarios")) {
+        try swarm_scenarios.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "backend-swarm")) {
         try runBackendSwarmMatrix(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "real-torrents")) {
@@ -315,6 +319,7 @@ fn printUsage() void {
         \\
         \\commands:
         \\  swarm          run one local tracker/seeder/downloader transfer
+        \\  scenarios      run harder transfers: churn, halves, chain, poison (default all)
         \\  backend-swarm  run the local swarm transfer across IO backends
         \\  real-torrents  run a real-public-torrent Varuna performance sample
         \\  real-torrent-parity compare Varuna and qBittorrent public-torrent samples
@@ -1169,34 +1174,15 @@ fn buildForBackend(shell: *Shell, zig_exe: []const u8, backend: []const u8, extr
 }
 
 fn createPayload(path: []const u8, payload_bytes: u64) !u64 {
-    var file = try fs.cwd().createFile(path, .{ .truncate = true, .read = true });
+    if (payload_bytes > 0) {
+        try createPatternFile(path, payload_bytes);
+        return payload_bytes;
+    }
+    const data = "hello from varuna swarm automation\n";
+    var file = try fs.cwd().createFile(path, .{ .truncate = true });
     defer file.close();
-
-    if (payload_bytes == 0) {
-        const data = "hello from varuna swarm automation\n";
-        try file.writeAll(data);
-        return data.len;
-    }
-
-    try file.setEndPos(payload_bytes);
-    const piece_length = autoPieceLength(payload_bytes);
-    var offset: u64 = 0;
-    const marker = [_]u8{1};
-    while (offset < payload_bytes) : (offset += piece_length) {
-        try file.pwriteAll(&marker, offset);
-    }
-    return payload_bytes;
-}
-
-fn autoPieceLength(total_size: u64) u64 {
-    if (total_size == 0) return 256 * 1024;
-    const target_pieces = 1500;
-    const ideal = total_size / target_pieces;
-    var piece_length: u64 = 16 * 1024;
-    while (piece_length < 16 * 1024 * 1024 and piece_length < ideal) {
-        piece_length *= 2;
-    }
-    return piece_length;
+    try file.writeAll(data);
+    return data.len;
 }
 
 fn materializeTorrent(shell: *Shell, torrent_dir: []const u8, source: TorrentSource) ![]const u8 {
@@ -1927,23 +1913,6 @@ fn dumpComposeLogs(shell: *Shell, compose_file: []const u8, tail: []const u8) vo
     if (result.stderr.len > 0) std.debug.print("{s}\n", .{result.stderr});
 }
 
-fn createPatternFile(path: []const u8, bytes: u64) !void {
-    var file = try fs.cwd().createFile(path, .{ .truncate = true });
-    defer file.close();
-    var buf: [8192]u8 = undefined;
-    var seed: u8 = 17;
-    var remaining = bytes;
-    while (remaining > 0) {
-        for (&buf) |*b| {
-            seed = seed *% 131 +% 29;
-            b.* = seed;
-        }
-        const n: usize = @intCast(@min(remaining, buf.len));
-        try file.writeAll(buf[0..n]);
-        remaining -= n;
-    }
-}
-
 fn waitForFileText(path: []const u8, needle: []const u8, timeout_ms: u64) !void {
     const deadline = wallMilliTimestamp() + @as(i64, @intCast(timeout_ms));
     while (wallMilliTimestamp() < deadline) {
@@ -2008,6 +1977,9 @@ test {
     _ = @import("PortAllocator.zig");
     _ = Shell;
     _ = harness;
+    _ = swarm_scenarios;
+    _ = @import("checks.zig");
+    _ = @import("harness.zig");
 }
 
 test "swarm ports follow the port base only when one is set" {

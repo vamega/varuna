@@ -20,6 +20,7 @@ pub const TorrentSnapshot = struct {
     downloaded: u64 = 0,
     total_size: u64 = 0,
     dl_speed: u64 = 0,
+    state: []const u8 = "",
 };
 
 pub fn createTorrent(
@@ -152,6 +153,7 @@ pub const DaemonConfig = struct {
     bind_address: ?[]const u8 = null,
     /// Bytes per second; zero is unlimited.
     upload_limit: u64 = 0,
+    download_limit: u64 = 0,
     disable_trackers: bool = false,
     /// Turns on DHT and PEX. Without them a daemon on a loopback tracker cannot
     /// reach anything outside this machine.
@@ -184,6 +186,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         \\encryption = "{s}"
         \\transport = "{s}"
         \\ul_limit = {d}
+        \\dl_limit = {d}
         \\{s}
     , .{
         config.backend,
@@ -198,6 +201,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         config.encryption,
         config.transport,
         config.upload_limit,
+        config.download_limit,
         bind_line,
     }));
 }
@@ -238,7 +242,12 @@ pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, str
 
 /// Starts opentracker for one torrent and waits until it accepts connections.
 pub fn startTracker(shell: *Shell, tracker_dir: []const u8, port: u16, info_hash: []const u8) !Shell.ManagedProcess {
-    const config_path = try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", port, &.{info_hash});
+    return try startTrackerFor(shell, tracker_dir, port, &.{info_hash});
+}
+
+/// Like `startTracker`, for every hash of one or more torrents.
+pub fn startTrackerFor(shell: *Shell, tracker_dir: []const u8, port: u16, info_hashes: []const []const u8) !Shell.ManagedProcess {
+    const config_path = try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", port, info_hashes);
     var tracker = try shell.spawnLogged(try opentrackerArgv(shell, config_path), .{
         .cwd = tracker_dir,
         .stdout_log = try shell.path(&.{ tracker_dir, "stdout.log" }),
@@ -250,13 +259,18 @@ pub fn startTracker(shell: *Shell, tracker_dir: []const u8, port: u16, info_hash
 }
 
 pub fn parseInfoHash(shell: *Shell, inspect_output: []const u8) ![]const u8 {
+    return try parseField(shell, inspect_output, "info_hash") orelse error.MissingInfoHash;
+}
+
+/// Reads a line `name=value` from the output of `varuna-tools inspect`.
+pub fn parseField(shell: *Shell, inspect_output: []const u8, name: []const u8) !?[]const u8 {
     var it = std.mem.splitScalar(u8, inspect_output, '\n');
     while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "info_hash=")) {
-            return try shell.fmt("{s}", .{line["info_hash=".len..]});
+        if (line.len > name.len and line[name.len] == '=' and std.mem.startsWith(u8, line, name)) {
+            return try shell.fmt("{s}", .{line[name.len + 1 ..]});
         }
     }
-    return error.MissingInfoHash;
+    return null;
 }
 
 pub fn apiLogin(shell: *Shell, port: u16) ![]const u8 {
@@ -298,13 +312,20 @@ pub fn apiPostForm(shell: *Shell, port: u16, sid: []const u8, path: []const u8, 
     try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-d", body }, .{});
 }
 
-pub fn apiTorrentSnapshots(shell: *Shell, port: u16, sid: []const u8) ![]TorrentSnapshot {
-    const url = try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/info", .{port});
+/// Returns the body of the response, whatever its status. The caller frees it.
+pub fn apiGet(shell: *Shell, port: u16, sid: []const u8, path: []const u8) ![]u8 {
+    const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
     const cookie = try shell.fmt("SID={s}", .{sid});
-    const result = try shell.execCapture(&.{ "curl", "-s", "-b", cookie, url }, .{});
-    defer result.deinit(shell.allocator);
+    const result = try shell.execCapture(&.{ "curl", "-s", "-b", cookie, url }, .{ .quiet = true });
+    shell.allocator.free(result.stderr);
+    return result.stdout;
+}
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, shell.allocator, result.stdout, .{});
+pub fn apiTorrentSnapshots(shell: *Shell, port: u16, sid: []const u8) ![]TorrentSnapshot {
+    const response = try apiGet(shell, port, sid, "/api/v2/torrents/info");
+    defer shell.allocator.free(response);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, shell.allocator, response, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return error.UnexpectedJson;
 
@@ -322,6 +343,7 @@ pub fn apiTorrentSnapshots(shell: *Shell, port: u16, sid: []const u8) ![]Torrent
             snapshot.downloaded = jsonU64(object.get("downloaded"));
             snapshot.total_size = jsonU64(object.get("size"));
             snapshot.dl_speed = jsonU64(object.get("dlspeed"));
+            snapshot.state = try dupeJsonString(shell.allocator, object.get("state"));
         }
         snapshots[idx] = snapshot;
     }
@@ -360,6 +382,7 @@ pub fn freeSnapshots(allocator: std.mem.Allocator, snapshots: []TorrentSnapshot)
     for (snapshots) |snapshot| {
         if (snapshot.hash.len > 0) allocator.free(snapshot.hash);
         if (snapshot.name.len > 0) allocator.free(snapshot.name);
+        if (snapshot.state.len > 0) allocator.free(snapshot.state);
     }
     allocator.free(snapshots);
 }
@@ -402,6 +425,47 @@ pub fn torrentName(shell: *Shell, torrent_path: []const u8) ![]const u8 {
         if (std.mem.startsWith(u8, line, "name=")) return try shell.fmt("{s}", .{line["name=".len..]});
     }
     return error.MissingTorrentName;
+}
+
+/// Writes data in which no two pieces are equal, so that a piece in the wrong
+/// place or file shows in a comparison. The same name gives the same data.
+pub fn createPatternFile(path: []const u8, bytes: u64) !void {
+    try writeRandomFile(path, bytes, std.hash.Wyhash.hash(0, fs.path.basename(path)));
+}
+
+pub fn writeRandomFile(path: []const u8, bytes: u64, seed: u64) !void {
+    var file = try fs.cwd().createFile(path, .{ .truncate = true });
+    defer file.close();
+    var prng = std.Random.DefaultPrng.init(seed);
+    var buf: [64 * 1024]u8 = undefined;
+    var left = bytes;
+    while (left > 0) {
+        const n: usize = @intCast(@min(left, buf.len));
+        prng.random().bytes(buf[0..n]);
+        try file.writeAll(buf[0..n]);
+        left -= n;
+    }
+}
+
+test "pattern files differ in every block and between names" {
+    const block = 16 * 1024;
+    var shell = try Shell.initForTest(std.testing.allocator, std.testing.io);
+    defer shell.deinit();
+    const dir = try shell.createTempDir("varuna-pattern");
+    defer shell.removeTree(dir);
+    var seen = std.AutoHashMap(u64, void).init(std.testing.allocator);
+    defer seen.deinit();
+    for ([_][]const u8{ "a.bin", "b.bin" }) |name| {
+        const path = try shell.path(&.{ dir, name });
+        try createPatternFile(path, 20 * block + 5);
+        const data = try fs.cwd().readFileAlloc(std.testing.allocator, path, 1024 * 1024);
+        defer std.testing.allocator.free(data);
+        try std.testing.expectEqual(20 * block + 5, data.len);
+        for (0..20) |i| {
+            const entry = try seen.getOrPut(std.hash.Wyhash.hash(0, data[i * block ..][0..block]));
+            try std.testing.expect(!entry.found_existing);
+        }
+    }
 }
 
 pub fn urlEncode(shell: *Shell, input: []const u8) ![]const u8 {

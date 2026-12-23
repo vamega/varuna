@@ -337,10 +337,25 @@ pub const ManagedProcess = struct {
         self.reportLogFaults(faults);
     }
 
+    /// Stops the process from running until `thaw`. Its sockets stay open.
+    pub fn freeze(self: *ManagedProcess) !void {
+        try std.posix.kill(self.child.id.?, .STOP);
+    }
+
+    pub fn thaw(self: *ManagedProcess) !void {
+        try std.posix.kill(self.child.id.?, .CONT);
+    }
+
     fn stopChecked(self: *ManagedProcess, faults: *usize) void {
+        const begin = nowSeconds();
+        defer {
+            const seconds = nowSeconds() - begin;
+            if (seconds > 3) std.debug.print("{s} took {d:.1} s to stop\n  log: {s}\n", .{ self.name, seconds, self.stderr_log });
+        }
         if (self.hasExited()) {
             self.reportFault(faults, "ended by itself", .{});
         } else {
+            self.thaw() catch {};
             std.posix.kill(self.child.id.?, .TERM) catch {};
             const deadline = wallMilliTimestampFor(self.io) + stop_timeout_ms;
             while (!self.hasExited()) {
@@ -496,13 +511,18 @@ const testing = std.testing;
 const posix = @import("posix_compat");
 
 fn testShell() !Shell {
+    return initForTest(testing.allocator, testing.io);
+}
+
+/// A shell without the user's environment.
+pub fn initForTest(allocator: std.mem.Allocator, io: std.Io) !Shell {
     return .{
-        .allocator = testing.allocator,
-        .arena = .init(testing.allocator),
-        .io = testing.io,
+        .allocator = allocator,
+        .arena = .init(allocator),
+        .io = io,
         .root = ".",
-        .env = .init(testing.allocator),
-        .ports = .init(PortAllocator.systemRange(), randomInt(testing.io)),
+        .env = .init(allocator),
+        .ports = .init(PortAllocator.systemRange(), randomInt(io)),
     };
 }
 

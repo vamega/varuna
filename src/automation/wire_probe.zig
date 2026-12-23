@@ -1,0 +1,142 @@
+//! A small hand-written BitTorrent peer that asks for things it should not get.
+//! Varuna never sends such requests to itself, so no swarm of daemons tests this.
+
+const std = @import("std");
+const Shell = @import("shell.zig");
+const Fixture = @import("fixture.zig");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+
+const Message = struct { id: u8, payload: []const u8 };
+
+const Probe = struct {
+    stream: net.Stream,
+    buf: [64 * 1024]u8 = undefined,
+
+    fn connect(shell: *Shell, address: []const u8, port: u16, info_hash_hex: []const u8) !Probe {
+        const stream = try net.tcpConnectToHost(shell.allocator, address, port);
+        errdefer stream.close();
+        const timeout: posix.timeval = .{ .sec = 1, .usec = 0 };
+        try posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+
+        var handshake: [68]u8 = @splat(0);
+        handshake[0] = 19;
+        @memcpy(handshake[1..20], "BitTorrent protocol");
+        _ = try std.fmt.hexToBytes(handshake[28..48], info_hash_hex);
+        @memcpy(handshake[48..68], "-XX0001-wire-probe--");
+        var self: Probe = .{ .stream = stream };
+        try self.send(&handshake);
+        try self.receiveAll(&handshake, Shell.nowSeconds() + 10);
+        if (!std.mem.eql(u8, handshake[1..20], "BitTorrent protocol")) {
+            std.debug.print("the daemon answered the handshake with {x}\n", .{&handshake});
+            return error.BadHandshake;
+        }
+        return self;
+    }
+
+    fn send(self: *Probe, bytes: []const u8) !void {
+        var sent: usize = 0;
+        while (sent < bytes.len) sent += try posix.write(self.stream.handle, bytes[sent..]);
+    }
+
+    fn request(self: *Probe, piece: u32, offset: u32, length: u32) !void {
+        var message: [17]u8 = undefined;
+        std.mem.writeInt(u32, message[0..4], 13, .big);
+        message[4] = 6;
+        std.mem.writeInt(u32, message[5..9], piece, .big);
+        std.mem.writeInt(u32, message[9..13], offset, .big);
+        std.mem.writeInt(u32, message[13..17], length, .big);
+        try self.send(&message);
+    }
+
+    fn receiveAll(self: *Probe, out: []u8, deadline: f64) !void {
+        var done: usize = 0;
+        while (done < out.len) {
+            if (Shell.nowSeconds() > deadline) return error.Timeout;
+            const n = posix.read(self.stream.handle, out[done..]) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                error.ConnectionResetByPeer => return error.Closed,
+                else => return err,
+            };
+            if (n == 0) return error.Closed;
+            done += n;
+        }
+    }
+
+    fn receive(self: *Probe, deadline: f64) !Message {
+        while (true) {
+            var length_bytes: [4]u8 = undefined;
+            try self.receiveAll(&length_bytes, deadline);
+            const length = std.mem.readInt(u32, &length_bytes, .big);
+            if (length == 0) continue;
+            if (length > self.buf.len) return error.MessageTooLong;
+            try self.receiveAll(self.buf[0..length], deadline);
+            return .{ .id = self.buf[0], .payload = self.buf[1..length] };
+        }
+    }
+};
+
+/// Asks a node that has piece `have` but not piece `missing` for blocks that it
+/// must not serve. The node may ignore such a request or close the connection.
+pub fn expectOnlyValidBlocks(
+    shell: *Shell,
+    address: []const u8,
+    port: u16,
+    info_hash: []const u8,
+    have: u32,
+    missing: u32,
+) !void {
+    const cases = [_]struct { name: []const u8, piece: u32, offset: u32 }{
+        .{ .name = "a piece it does not have", .piece = missing, .offset = 0 },
+        .{ .name = "bytes after the end of a piece", .piece = have, .offset = Fixture.piece_length - 100 },
+        .{ .name = "a piece after the last one", .piece = Fixture.piece_count, .offset = 0 },
+    };
+    if (!try serves(shell, address, port, info_hash, .{ have, 0 }, null)) {
+        std.debug.print("wire probe: the node did not serve a piece it has\n", .{});
+        return error.WrongBlocksServed;
+    }
+    for (cases) |case| {
+        if (!try serves(shell, address, port, info_hash, .{ case.piece, case.offset }, .{ have, 0 })) continue;
+        std.debug.print("wire probe: the node served {s}\n", .{case.name});
+        return error.WrongBlocksServed;
+    }
+}
+
+/// Reports whether the node answers a request for `block`. The request for
+/// `next`, which the node must answer, ends the wait. No request is left open
+/// when the connection closes.
+fn serves(shell: *Shell, address: []const u8, port: u16, info_hash: []const u8, block: [2]u32, next: ?[2]u32) !bool {
+    var probe = try Probe.connect(shell, address, port, info_hash);
+    defer probe.stream.close();
+    try probe.send(&.{ 0, 0, 0, 1, 2 }); // interested
+    const deadline = Shell.nowSeconds() + 40;
+    while ((try probe.receive(deadline)).id != 1) {}
+    try probe.request(block[0], block[1], 16 * 1024);
+    if (next) |after| try probe.request(after[0], after[1], 16 * 1024);
+    while (true) {
+        const message = probe.receive(deadline) catch |err| switch (err) {
+            error.Closed => return false,
+            else => return err,
+        };
+        if (message.id != 7 or message.payload.len < 8) continue;
+        const piece = std.mem.readInt(u32, message.payload[0..4], .big);
+        const offset = std.mem.readInt(u32, message.payload[4..8], .big);
+        return piece == block[0] and offset == block[1];
+    }
+}
+
+/// Leaves while the node reads blocks for it and connects again, many times. A
+/// new connection must begin with a handshake, not with blocks for the last one.
+pub fn expectNoLeftoverBlocks(shell: *Shell, address: []const u8, port: u16, info_hash: []const u8) !void {
+    for (0..1200) |round| {
+        var probe = try Probe.connect(shell, address, port, info_hash);
+        defer probe.stream.close();
+        try probe.send(&.{ 0, 0, 0, 1, 2 }); // interested
+        const deadline = Shell.nowSeconds() + 40;
+        while ((try probe.receive(deadline)).id != 1) {}
+        // Each request before the piece is in the cache starts a read of its own.
+        // The first block shows that the others are on their way.
+        for (0..8) |i| try probe.request(@intCast(round % Fixture.piece_count), @intCast(i * 1024), 1024);
+        while ((try probe.receive(deadline)).id != 7) {}
+    }
+}

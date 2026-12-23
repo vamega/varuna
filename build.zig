@@ -1519,6 +1519,13 @@ pub fn build(b: *std.Build) void {
     swarm_cmd.step.dependOn(b.getInstallStep());
     swarm_step.dependOn(&swarm_cmd.step);
 
+    const scenarios_step = b.step("test-scenarios", "Run harder daemon transfers: churn, halves, chain, poison (requires opentracker)");
+    const scenarios_cmd = b.addRunArtifact(automation_exe);
+    scenarios_cmd.addArg("scenarios");
+    scenarios_cmd.step.dependOn(b.getInstallStep());
+    scenarios_cmd.addPassthruArgs();
+    scenarios_step.dependOn(&scenarios_cmd.step);
+
     const swarm_backends_step = b.step("test-swarm-backends", "Run end-to-end swarm transfer test across Linux IO backends");
     const swarm_backends_cmd = b.addRunArtifact(automation_exe);
     swarm_backends_cmd.addArgs(&.{ "backend-swarm", "--mode", "test", "--zig-exe", b.graph.zig_exe });
