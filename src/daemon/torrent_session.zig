@@ -1,4 +1,5 @@
 const std = @import("std");
+const thread = @import("thread_compat");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
@@ -313,7 +314,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// start, and between a stop and the next start.
         resume_pieces: ?Bitfield = null,
         dht_registered: bool = false, // whether DHT requestPeers has been called
-        thread: ?std.Thread = null,
+        thread: ?thread.Worker = null,
         /// Requests that this session has with a tracker executor. Their
         /// callbacks use the session, so all of them are cancelled before it
         /// leaves the event loop. Belongs to the event-loop thread.
@@ -653,7 +654,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn startLoading(self: *Self) void {
             self.state = .checking;
             self.start_failure = null;
-            self.thread = std.Thread.spawn(.{}, startWorker, .{self}) catch {
+            self.thread = thread.spawnWorker(startWorker, self) catch {
                 self.state = .@"error";
                 return;
             };

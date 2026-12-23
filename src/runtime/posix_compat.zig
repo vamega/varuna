@@ -146,6 +146,12 @@ fn check(rc: anytype) anyerror!usize {
     };
 }
 
+/// The whole-daemon simulator (`src/sim/daemon/`) stands in for the clock,
+/// sleeping, threads, randomness and files that the daemon reaches without the
+/// IO contract. It takes over when the root source file of the program declares
+/// `varuna_sim`; in every other program this is null and costs nothing.
+pub const sim: ?type = if (@hasDecl(@import("root"), "varuna_sim")) @import("root").varuna_sim else null;
+
 fn checkVoid(rc: anytype) anyerror!void {
     _ = try check(rc);
 }
@@ -163,6 +169,7 @@ pub fn observeClose(fd: fd_t) bool {
 /// Make later reads of `fd` come from the disk. The kernel keeps pages that
 /// still have to be written, so sync first. Only Linux can do this.
 pub fn dropCleanPages(fd: fd_t) void {
+    if (comptime sim != null) return;
     if (builtin.os.tag != .linux or fd < 0) return;
     _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
     if (builtin.is_test and fd < page_drops.len) page_drops[@intCast(fd)].store(true, .release);
@@ -178,6 +185,7 @@ pub fn takePageDrop(fd: fd_t) bool {
 }
 
 pub fn close(fd: fd_t) void {
+    if (comptime sim) |s| if (s.closeFile(fd)) return;
     if (observeClose(fd)) return;
     switch (sysErrno(sys.close(fd))) {
         .SUCCESS, .BADF => return,
@@ -193,6 +201,7 @@ pub fn write(fd: fd_t, bytes: []const u8) anyerror!usize {
 
 pub fn pread(fd: fd_t, buf: []u8, offset: u64) anyerror!usize {
     if (buf.len == 0) return 0;
+    if (comptime sim) |s| return s.pread(fd, buf, offset);
     if (offset > std.math.maxInt(i64)) return error.InvalidArgument;
     const max_count = @min(buf.len, @as(usize, 0x7ffff000));
     const rc = sys.pread(fd, buf.ptr, max_count, @intCast(offset));
@@ -444,6 +453,10 @@ pub fn fstatatZ(dirfd: fd_t, path: [:0]const u8, flags: u32) anyerror!Stat {
 }
 
 pub fn clock_gettime(clk_id: clockid_t) anyerror!timespec {
+    if (comptime sim) |s| {
+        const ns = s.nowNs();
+        return .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    }
     var tp: timespec = undefined;
     try checkVoid(sys.clock_gettime(clk_id, &tp));
     return tp;

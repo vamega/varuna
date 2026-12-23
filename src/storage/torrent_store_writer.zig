@@ -8,6 +8,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const sync = @import("sync_compat");
+const thread = @import("thread_compat");
 const store_mod = @import("torrent_store.zig");
 const TorrentStore = store_mod.TorrentStore;
 const Change = store_mod.Change;
@@ -42,7 +43,7 @@ pub const TorrentStoreWriter = struct {
     allocator: std.mem.Allocator,
     store: TorrentStore,
     options: Options,
-    thread: std.Thread,
+    thread: thread.Worker,
 
     mutex: sync.Mutex = .{},
     changed: sync.Condition = .{},
@@ -74,7 +75,7 @@ pub const TorrentStoreWriter = struct {
             .thread = undefined,
             .waiting = .init(allocator),
         };
-        self.thread = try std.Thread.spawn(.{}, work, .{self});
+        self.thread = try thread.spawnWorker(work, self);
         return self;
     }
 
