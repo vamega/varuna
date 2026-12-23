@@ -520,6 +520,12 @@
         .new = "",
     },
     .{
+        .name = "rpc-failed-pause-drops-the-rest",
+        .file = "src/rpc/server.zig",
+        .old = "return self.submitPause(slot, 0) catch continue;",
+        .new = "return self.submitPause(slot, 0) catch self.closeClient(slot);",
+    },
+    .{
         .name = "pex-flags-not-bounded",
         .file = "src/net/pex.zig",
         .old = "if (added6_flags != null and i < added6_flags.?.len)",
