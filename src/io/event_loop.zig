@@ -263,6 +263,12 @@ pub fn EventLoopOf(comptime IO: type) type {
         free_torrent_ids: std.ArrayList(TorrentId),
         active_torrent_ids: std.ArrayList(TorrentId),
         torrents_with_peers: std.ArrayList(TorrentId),
+        /// Torrents that may have a peer to connect to now. The event loop looks
+        /// at these in each pass, and at all torrents once a second.
+        dialing_torrents: std.AutoArrayHashMapUnmanaged(TorrentId, void) = .empty,
+        candidates_checked_at: ?i64 = null,
+        web_seed_torrents: std.AutoArrayHashMapUnmanaged(TorrentId, void) = .empty,
+        torrent_speeds_at: ?i64 = null,
         /// Some torrent has `new_pieces` that a peer may not know about.
         has_new_pieces: bool = false,
         info_hash_to_torrent: std.AutoHashMap([20]u8, TorrentId),
@@ -866,6 +872,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.torrents.deinit(self.allocator);
             self.free_torrent_ids.deinit(self.allocator);
             self.active_torrent_ids.deinit(self.allocator);
+            self.dialing_torrents.deinit(self.allocator);
+            self.web_seed_torrents.deinit(self.allocator);
             self.info_hash_to_torrent.deinit();
             self.mse_req2_to_hash.deinit();
             for (self.announce_results.items) |result| self.allocator.free(result.peers);
@@ -1215,6 +1223,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.getTorrentContext(torrent_id) == null) return;
             self.torrents.items[torrentIndex(torrent_id)] = null;
             self.removeActiveTorrentId(torrent_id);
+            _ = self.dialing_torrents.swapRemove(torrent_id);
+            _ = self.web_seed_torrents.swapRemove(torrent_id);
             // A slot whose ids are used up stays empty.
             const next_id = @addWithOverflow(torrent_id, types.torrent_generation_step);
             if (next_id[1] == 0) self.free_torrent_ids.append(self.allocator, next_id[0]) catch {};
@@ -1383,7 +1393,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             const selected_hash = try self.normalizeOutboundSwarmHash(torrent_id, swarm_hash);
-            return tc.peer_candidates.add(self.allocator, address, selected_hash, source, self.clock.now());
+            const added = try tc.peer_candidates.add(self.allocator, address, selected_hash, source, self.clock.now());
+            // Without memory for this, the check of each second finds it.
+            if (added) self.dialing_torrents.put(self.allocator, torrent_id, {}) catch {};
+            return added;
         }
 
         pub fn peerCandidateCount(self: *const Self, torrent_id: TorrentId) usize {
@@ -1402,17 +1415,33 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn processPeerCandidates(self: *Self) void {
-            for (self.active_torrent_ids.items) |torrent_id| {
-                self.processPeerCandidatesForTorrent(torrent_id);
+            // The times to try again are whole seconds.
+            const now = self.clock.now();
+            if (self.candidates_checked_at != now) {
+                self.candidates_checked_at = now;
+                for (self.active_torrent_ids.items) |torrent_id| {
+                    const tc = self.getTorrentContext(torrent_id) orelse continue;
+                    if (tc.peer_candidates.nextConnectableIndex(now) == null) continue;
+                    self.dialing_torrents.put(self.allocator, torrent_id, {}) catch {};
+                }
+            }
+            var i: usize = 0;
+            while (i < self.dialing_torrents.count()) {
+                if (self.processPeerCandidatesForTorrent(self.dialing_torrents.keys()[i])) {
+                    i += 1;
+                } else {
+                    self.dialing_torrents.swapRemoveAt(i);
+                }
             }
         }
 
-        fn processPeerCandidatesForTorrent(self: *Self, torrent_id: TorrentId) void {
+        /// Returns whether a limit leaves a candidate waiting.
+        fn processPeerCandidatesForTorrent(self: *Self, torrent_id: TorrentId) bool {
             while (self.peer_count < self.max_connections and self.half_open_count < self.max_half_open) {
-                if (self.establishedPeerCountForTorrent(torrent_id) >= self.max_peers_per_torrent) return;
+                if (self.establishedPeerCountForTorrent(torrent_id) >= self.max_peers_per_torrent) return true;
                 const now = self.clock.now();
                 const candidate = blk: {
-                    const tc = self.getTorrentContext(torrent_id) orelse return;
+                    const tc = self.getTorrentContext(torrent_id) orelse return false;
                     var idx_opt = tc.peer_candidates.nextConnectableIndex(now);
                     while (idx_opt) |idx| {
                         const entry = tc.peer_candidates.entries.items[idx];
@@ -1427,7 +1456,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                         tc.peer_candidates.markAttempt(idx, now);
                         break :blk entry;
                     }
-                    return;
+                    return false;
                 };
 
                 _ = self.addPeerAutoTransportWithSwarmHash(
@@ -1439,10 +1468,18 @@ pub fn EventLoopOf(comptime IO: type) type {
                     error.TorrentConnectionLimitReached,
                     error.HalfOpenLimitReached,
                     error.TooManyPeers,
-                    => return,
+                    => return true,
                     else => continue,
                 };
             }
+            return true;
+        }
+
+        /// The torrent owns `manager` after this.
+        pub fn setWebSeeds(self: *Self, torrent_id: TorrentId, manager: *@import("../net/web_seed.zig").WebSeedManager) !void {
+            const tc = self.getTorrentContext(torrent_id) orelse return error.TorrentNotFound;
+            try self.web_seed_torrents.put(self.allocator, torrent_id, {});
+            tc.web_seed_manager = manager;
         }
 
         /// Add a peer using the transport selected by `selectTransport()`.
@@ -3885,7 +3922,7 @@ test "removing a torrent frees its web seed manager" {
         allocator.destroy(wsm);
         return err;
     };
-    el.getTorrentContext(torrent_id).?.web_seed_manager = wsm;
+    try el.setWebSeeds(torrent_id, wsm);
 
     el.removeTorrent(torrent_id);
 }
@@ -3936,6 +3973,8 @@ test "peer candidates persist when connection capacity is exhausted" {
     try std.testing.expectEqual(@as(usize, 2), el.peerCandidateCount(tid));
     try std.testing.expectEqual(@as(u32, 0), el.peer_count);
     try std.testing.expectEqual(@as(u32, 0), el.half_open_count);
+    // It goes on in the pass in which a connection becomes free.
+    try std.testing.expectEqual(1, el.dialing_torrents.count());
 }
 
 test "a peer that closes the connection is dialed again after 30 seconds" {
@@ -3951,6 +3990,8 @@ test "a peer that closes the connection is dialed again after 30 seconds" {
 
     el.processPeerCandidates();
     try std.testing.expectEqual(@as(u32, 1), el.peer_count);
+    // A pass must not look at each torrent that has nobody to connect to.
+    try std.testing.expectEqual(0, el.dialing_torrents.count());
     // libtorrent does this while it still has the connection of the time before
     // a restart, so the first attempt of a restarted seed can fail.
     el.removePeer(el.getTorrentContext(tid).?.peer_slots.items[0]);

@@ -5,36 +5,79 @@ const SessionManager = @import("../daemon/session_manager.zig").SessionManager;
 const compat = @import("compat.zig");
 const disk_space = @import("../storage/disk_space.zig");
 const json_body = @import("json_body.zig");
+const BodyStream = @import("body_stream.zig").BodyStream;
 
-/// Delta sync state for the /api/v2/sync/maindata endpoint.
+/// What clients of /api/v2/sync/maindata know.
 ///
-/// Remembers what each recent response said, so that a client that polls every
-/// second or two gets only the torrents, categories, tags and trackers that
-/// were added, changed or removed since the response it names.
+/// Remembers the last value of each torrent, category, tag and tracker, and the
+/// response that first had it. So a client that polls every second or two gets
+/// only what was added, changed or removed since the response it names.
 pub const SyncState = struct {
     allocator: std.mem.Allocator,
-    /// ID of the last response.
+    /// ID of the last response that was begun.
     current_rid: u64 = 0,
-    /// Ring buffer of snapshots, indexed by rid % max_snapshots.
-    snapshots: [max_snapshots]?Snapshot = @splat(null),
+    /// Removals before this response are forgotten.
+    oldest_rid: u64 = 0,
+    /// Responses that are being made.
+    walks: u32 = 0,
+    torrents: Section = .{},
+    categories: Section = .{},
+    tags: Section = .{},
+    trackers: Section = .{},
     free_space: FreeSpace = .{},
 
-    const max_snapshots = 100;
+    /// More removals than this are forgotten when no response needs them.
+    const max_removals = 1000;
 
-    /// The names in one section of a response, with a hash of each value.
-    const Section = std.StringArrayHashMapUnmanaged(u64);
+    /// The names in one part of the response.
+    const Section = struct {
+        /// Owns the names.
+        entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+        removals: usize = 0,
 
-    /// Tracker URL to the torrents that use it.
-    const Trackers = std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8));
+        const Entry = struct {
+            hash: u64,
+            /// The response that first had this value, or first missed the name.
+            rid: u64,
+            exists: bool,
+        };
 
-    const Snapshot = struct {
-        rid: u64,
-        /// Owns the sections and their names.
-        arena: std.heap.ArenaAllocator.State,
-        torrents: Section = .empty,
-        categories: Section = .empty,
-        tags: Section = .empty,
-        trackers: Section = .empty,
+        /// Takes note of a value, and returns the response that first had it.
+        fn note(self: *Section, gpa: std.mem.Allocator, name: []const u8, hash: u64, rid: u64) !u64 {
+            if (self.entries.getPtr(name)) |entry| {
+                if (!entry.exists) self.removals -= 1;
+                if (!entry.exists or entry.hash != hash) entry.* = .{ .hash = hash, .rid = rid, .exists = true };
+                return entry.rid;
+            }
+            const owned = try gpa.dupe(u8, name);
+            errdefer gpa.free(owned);
+            try self.entries.put(gpa, owned, .{ .hash = hash, .rid = rid, .exists = true });
+            return rid;
+        }
+
+        fn noteRemoval(self: *Section, entry: *Entry, rid: u64) void {
+            if (!entry.exists) return;
+            entry.exists = false;
+            entry.rid = rid;
+            self.removals += 1;
+        }
+
+        fn forgetRemovals(self: *Section, gpa: std.mem.Allocator) void {
+            var i = self.entries.count();
+            while (i > 0) {
+                i -= 1;
+                if (self.entries.values()[i].exists) continue;
+                const name = self.entries.keys()[i];
+                self.entries.swapRemoveAt(i);
+                gpa.free(name);
+            }
+            self.removals = 0;
+        }
+
+        fn deinit(self: *Section, gpa: std.mem.Allocator) void {
+            for (self.entries.keys()) |name| gpa.free(name);
+            self.entries.deinit(gpa);
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator) SyncState {
@@ -42,172 +85,296 @@ pub const SyncState = struct {
     }
 
     pub fn deinit(self: *SyncState) void {
-        for (&self.snapshots) |*slot| {
-            if (slot.*) |*snapshot| snapshot.arena.promote(self.allocator).deinit();
-            slot.* = null;
-        }
+        inline for (.{ "torrents", "categories", "tags", "trackers" }) |name| @field(self, name).deinit(self.allocator);
     }
 
-    /// Compute a response as JSON. Returns an owned slice. `request_rid` is the
-    /// ID that the client sent; 0 or an unknown one gets everything.
-    pub fn computeDelta(
-        self: *SyncState,
-        session_manager: anytype,
-        allocator: std.mem.Allocator,
-        request_rid: u64,
-    ) ![]u8 {
-        const SessionManagerType = @TypeOf(session_manager.*);
-        const transfer = session_manager.getTransferInfo(allocator) catch SessionManagerType.TransferInfo{};
-        const stats = try session_manager.getAllStats(allocator);
-        defer allocator.free(stats);
-
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        const trackers = try trackerMap(scratch.allocator(), stats);
-
-        session_manager.mutex.lock();
-        defer session_manager.mutex.unlock();
-        const categories = &session_manager.category_store.categories;
-        const tags = &session_manager.tag_store.tags;
-
-        const rid = self.current_rid + 1;
-        const slot = &self.snapshots[rid % max_snapshots];
-        const previous = self.getSnapshot(request_rid);
-
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        errdefer arena.deinit();
-        const a = arena.allocator();
-        var current: Snapshot = .{ .rid = rid, .arena = undefined };
-        for (stats) |stat| {
-            try current.torrents.put(a, try a.dupe(u8, &stat.info_hash_hex), statsHash(stat));
-        }
-        var category_iter = categories.valueIterator();
-        while (category_iter.next()) |category| {
-            try current.categories.put(a, try a.dupe(u8, category.name), deepHash(category.save_path));
-        }
-        var tag_iter = tags.keyIterator();
-        while (tag_iter.next()) |tag| try current.tags.put(a, try a.dupe(u8, tag.*), 0);
-        for (trackers.keys(), trackers.values()) |url, hashes| {
-            try current.trackers.put(a, try a.dupe(u8, url), deepHash(hashes.items));
-        }
-
+    /// The whole response at once, for a caller without an event loop. Returns
+    /// an owned slice. `request_rid` is the ID that the client sent; 0 or an
+    /// unknown one gets everything.
+    pub fn computeDelta(self: *SyncState, session_manager: anytype, allocator: std.mem.Allocator, request_rid: u64) ![]u8 {
+        const walk = try SyncWalk(@TypeOf(session_manager.*)).create(self, session_manager, request_rid);
+        defer walk.deinit();
         var out: std.Io.Writer.Allocating = .init(allocator);
         errdefer out.deinit();
-        var json: std.json.Stringify = .{ .writer = &out.writer };
-
-        try json.beginObject();
-        try json.objectField("rid");
-        try json.write(rid);
-        try json.objectField("full_update");
-        try json.write(previous == null);
-
-        try json.objectField("torrents");
-        try json.beginObject();
-        var object: std.ArrayList(u8) = .empty;
-        defer object.deinit(allocator);
-        for (stats) |stat| {
-            if (!isNew(&current, previous, "torrents", &stat.info_hash_hex)) continue;
-            try json.objectField(&stat.info_hash_hex);
-            object.clearRetainingCapacity();
-            try compat.serializeTorrentJson(allocator, &object, stat, false);
-            try json.print("{s}", .{object.items});
-        }
-        try json.endObject();
-        try writeRemoved(&json, &current, previous, "torrents");
-
-        try json.objectField("categories");
-        try json.beginObject();
-        category_iter = categories.valueIterator();
-        while (category_iter.next()) |category| {
-            if (!isNew(&current, previous, "categories", category.name)) continue;
-            try json_body.text(category.name).writeField(&json);
-            try json.write(.{
-                .name = json_body.text(category.name),
-                .savePath = json_body.text(category.save_path),
-            });
-        }
-        try json.endObject();
-        try writeRemoved(&json, &current, previous, "categories");
-
-        try json.objectField("tags");
-        try json.beginArray();
-        for (current.tags.keys()) |tag| {
-            if (isNew(&current, previous, "tags", tag)) try json.write(json_body.text(tag));
-        }
-        try json.endArray();
-        try writeRemoved(&json, &current, previous, "tags");
-
-        try json.objectField("trackers");
-        try json.beginObject();
-        for (trackers.keys(), trackers.values()) |url, hashes| {
-            if (!isNew(&current, previous, "trackers", url)) continue;
-            try json_body.text(url).writeField(&json);
-            try json.write(hashes.items);
-        }
-        try json.endObject();
-        try writeRemoved(&json, &current, previous, "trackers");
-
-        try json.objectField("server_state");
-        try json.write(ServerState{
-            .dht_nodes = transfer.dht_nodes,
-            .dl_info_speed = transfer.dl_speed,
-            .up_info_speed = transfer.ul_speed,
-            .dl_info_data = transfer.dl_data,
-            .up_info_data = transfer.ul_data,
-            .dl_rate_limit = transfer.dl_limit,
-            .up_rate_limit = transfer.ul_limit,
-            .alltime_dl = transfer.dl_data,
-            .alltime_ul = transfer.ul_data,
-            .global_ratio = .{ .uploaded = transfer.ul_data, .downloaded = transfer.dl_data },
-            .queueing = session_manager.queue_manager.config.enabled,
-            .free_space_on_disk = self.free_space.get(session_manager.default_save_path),
-            .total_peer_connections = transfer.total_peer_connections,
-        });
-        try json.endObject();
-        const body = try out.toOwnedSlice();
-
-        // The old snapshot in the slot may be `previous`, so replace it last.
-        if (slot.*) |*old| old.arena.promote(self.allocator).deinit();
-        current.arena = arena.state;
-        slot.* = current;
-        self.current_rid = rid;
-        return body;
+        while (try walk.next(&out.writer)) {}
+        return out.toOwnedSlice();
     }
 
-    fn getSnapshot(self: *const SyncState, rid: u64) ?*const Snapshot {
-        if (rid == 0) return null;
-        const snapshot = if (self.snapshots[rid % max_snapshots]) |*s| s else return null;
-        return if (snapshot.rid == rid) snapshot else null;
-    }
-
-    fn isNew(current: *const Snapshot, previous: ?*const Snapshot, comptime section: []const u8, name: []const u8) bool {
-        const before = @field(previous orelse return true, section).get(name) orelse return true;
-        return before != @field(current, section).get(name).?;
-    }
-
-    /// Writes the names that were in the previous response and are gone now.
-    fn writeRemoved(json: *std.json.Stringify, current: *const Snapshot, previous: ?*const Snapshot, comptime section: []const u8) !void {
-        try json.objectField(section ++ "_removed");
-        try json.beginArray();
-        if (previous) |before| {
-            for (@field(before, section).keys()) |name| {
-                if (!@field(current, section).contains(name)) try json.write(json_body.text(name));
-            }
+    /// The response that the client has, or null if it needs everything.
+    fn begin(self: *SyncState, request_rid: u64) ?u64 {
+        const removals = self.torrents.removals + self.categories.removals + self.tags.removals + self.trackers.removals;
+        if (self.walks == 0 and removals > max_removals) {
+            inline for (.{ "torrents", "categories", "tags", "trackers" }) |name| @field(self, name).forgetRemovals(self.allocator);
+            self.oldest_rid = self.current_rid;
         }
-        try json.endArray();
-    }
-
-    fn trackerMap(arena: std.mem.Allocator, stats: []const TorrentStats) !Trackers {
-        var trackers: Trackers = .empty;
-        for (stats) |*stat| {
-            for (stat.trackers) |url| {
-                const entry = try trackers.getOrPutValue(arena, url, .empty);
-                try entry.value_ptr.append(arena, &stat.info_hash_hex);
-            }
-        }
-        return trackers;
+        const known = request_rid > 0 and request_rid >= self.oldest_rid and request_rid <= self.current_rid;
+        self.walks += 1;
+        self.current_rid += 1;
+        return if (known) request_rid else null;
     }
 };
+
+/// Makes one response of /api/v2/sync/maindata, in parts.
+///
+/// Two of them can be on their way at the same time, and each notes changes that
+/// the other may have passed already. A change gets the newest ID, and a response
+/// that was not alone gets the ID before its own. So its client may get a value
+/// twice, but misses none. The same goes for a torrent that came back after this
+/// response had passed it.
+pub fn SyncWalk(comptime Manager: type) type {
+    return struct {
+        const Self = @This();
+
+        state: *SyncState,
+        manager: *Manager,
+        /// The response that the client has. Null for a full update.
+        base: ?u64,
+        rid: u64,
+        was_alone: bool,
+        arena: std.heap.ArenaAllocator,
+        /// Emptied after each torrent.
+        scratch: std.heap.ArenaAllocator,
+        torrents: []const [40]u8,
+        /// The torrents in this response.
+        sent: std.AutoHashMapUnmanaged([40]u8, void) = .empty,
+        /// Whether the client must get the changes of this response again.
+        repeat: bool = false,
+        trackers: std.StringArrayHashMapUnmanaged(TrackerUse) = .empty,
+        sum: Manager.TransferInfo = .{},
+        json: std.json.Stringify = undefined,
+        stage: enum { torrents, removed_torrents, trackers, end } = .torrents,
+        next_index: usize = 0,
+        next_user: usize = 0,
+        /// A test makes it small.
+        part_torrents: usize = BodyStream.part_torrents,
+
+        /// The torrents that use a tracker.
+        const TrackerUse = struct {
+            /// Does not depend on the order.
+            hash: u64 = 0,
+            /// Indices into `torrents`.
+            torrents: std.ArrayList(u32) = .empty,
+        };
+
+        pub fn create(state: *SyncState, manager: *Manager, request_rid: u64) !*Self {
+            const gpa = state.allocator;
+            const self = try gpa.create(Self);
+            errdefer gpa.destroy(self);
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            errdefer arena.deinit();
+            const torrents = try manager.listTorrents(arena.allocator());
+            const base = state.begin(request_rid);
+            self.* = .{
+                .state = state,
+                .manager = manager,
+                .base = base,
+                .rid = state.current_rid,
+                .was_alone = state.walks == 1,
+                .arena = arena,
+                .scratch = .init(gpa),
+                .torrents = torrents,
+            };
+            return self;
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.state.walks -= 1;
+            self.scratch.deinit();
+            self.arena.deinit();
+            self.state.allocator.destroy(self);
+        }
+
+        pub fn isShort(self: *const Self) bool {
+            return self.torrents.len <= BodyStream.part_torrents;
+        }
+
+        pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
+            switch (self.stage) {
+                .torrents => try self.writeTorrents(out),
+                .removed_torrents => try self.writeRemovedTorrents(),
+                .trackers => try self.writeTrackers(out),
+                .end => {
+                    try self.writeEnd();
+                    return false;
+                },
+            }
+            return true;
+        }
+
+        fn isNew(self: *const Self, rid: u64) bool {
+            return rid > self.base orelse return true;
+        }
+
+        fn writeTorrents(self: *Self, out: *std.Io.Writer) !void {
+            const json = &self.json;
+            if (self.next_index == 0) {
+                json.* = .{ .writer = out };
+                try json.beginObject();
+                try json.objectField("full_update");
+                try json.write(self.base == null);
+                try json.objectField("torrents");
+                try json.beginObject();
+            }
+            const a = self.arena.allocator();
+            const begin = out.end;
+            const end = @min(self.next_index + self.part_torrents, self.torrents.len);
+            while (self.next_index < end and out.end - begin < BodyStream.part_bytes) {
+                const index: u32 = @intCast(self.next_index);
+                self.next_index += 1;
+                const name = &self.torrents[index];
+                const stat = self.manager.getStats(name) catch continue;
+                self.sum.addTorrent(stat);
+                for (stat.trackers) |url| {
+                    const entry = try self.trackers.getOrPut(a, url);
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = .{};
+                        // The text goes when the torrent goes.
+                        entry.key_ptr.* = a.dupe(u8, url) catch |err| {
+                            self.trackers.swapRemoveAt(entry.index);
+                            return err;
+                        };
+                    }
+                    entry.value_ptr.hash +%= std.hash.Wyhash.hash(0, name);
+                    try entry.value_ptr.torrents.append(a, index);
+                }
+                if (!self.isNew(try self.state.torrents.note(self.state.allocator, name, statsHash(stat), self.state.current_rid))) continue;
+                defer _ = self.scratch.reset(.retain_capacity);
+                var object: std.ArrayList(u8) = .empty;
+                try compat.serializeTorrentJson(self.scratch.allocator(), &object, stat, false);
+                try self.sent.put(a, name.*, {});
+                try json.objectField(name);
+                try json.print("{s}", .{object.items});
+            }
+            if (self.next_index < self.torrents.len) return;
+            try json.endObject();
+            try json.objectField("torrents_removed");
+            try json.beginArray();
+            self.next_index = 0;
+            self.stage = .removed_torrents;
+        }
+
+        fn writeRemovedTorrents(self: *Self) !void {
+            const section = &self.state.torrents;
+            // Only a response that is alone forgets names, so the indices hold.
+            const end = @min(self.next_index + 4 * self.part_torrents, section.entries.count());
+            for (section.entries.keys()[self.next_index..end], section.entries.values()[self.next_index..end]) |name, *entry| {
+                if (entry.exists and !self.manager.hasTorrent(name)) section.noteRemoval(entry, self.state.current_rid);
+                const is_sent = self.sent.contains(name[0..40].*);
+                if (entry.exists) {
+                    if (is_sent or !self.isNew(entry.rid)) continue;
+                    entry.rid = self.state.current_rid;
+                    self.repeat = true;
+                } else if (is_sent or (self.base != null and self.isNew(entry.rid))) try self.json.write(name);
+            }
+            self.next_index = end;
+            if (end < section.entries.count()) return;
+            try self.json.endArray();
+            try self.writeNames();
+            try self.json.objectField("trackers");
+            try self.json.beginObject();
+            self.next_index = 0;
+            self.stage = .trackers;
+        }
+
+        fn writeNames(self: *Self) !void {
+            const json = &self.json;
+            const gpa = self.state.allocator;
+            const rid = self.state.current_rid;
+            self.manager.mutex.lock();
+            defer self.manager.mutex.unlock();
+            const categories = &self.manager.category_store.categories;
+            const tags = &self.manager.tag_store.tags;
+
+            try json.objectField("categories");
+            try json.beginObject();
+            var category_iter = categories.valueIterator();
+            while (category_iter.next()) |category| {
+                if (!self.isNew(try self.state.categories.note(gpa, category.name, std.hash.Wyhash.hash(0, category.save_path), rid))) continue;
+                try json_body.text(category.name).writeField(json);
+                try json.write(.{
+                    .name = json_body.text(category.name),
+                    .savePath = json_body.text(category.save_path),
+                });
+            }
+            try json.endObject();
+            try self.writeRemoved("categories", categories);
+
+            try json.objectField("tags");
+            try json.beginArray();
+            var tag_iter = tags.keyIterator();
+            while (tag_iter.next()) |tag| {
+                if (self.isNew(try self.state.tags.note(gpa, tag.*, 0, rid))) try json.write(json_body.text(tag.*));
+            }
+            try json.endArray();
+            try self.writeRemoved("tags", tags);
+        }
+
+        /// Writes the names that the client has and that are not in `present`.
+        fn writeRemoved(self: *Self, comptime name: []const u8, present: anytype) !void {
+            const section = &@field(self.state, name);
+            try self.json.objectField(name ++ "_removed");
+            try self.json.beginArray();
+            for (section.entries.keys(), section.entries.values()) |key, *entry| {
+                if (entry.exists and !present.contains(key)) section.noteRemoval(entry, self.state.current_rid);
+                if (!entry.exists and self.base != null and self.isNew(entry.rid)) try self.json.write(json_body.text(key));
+            }
+            try self.json.endArray();
+        }
+
+        fn writeTrackers(self: *Self, out: *std.Io.Writer) !void {
+            const json = &self.json;
+            const begin = out.end;
+            while (self.next_index < self.trackers.count()) {
+                const url = self.trackers.keys()[self.next_index];
+                const use = &self.trackers.values()[self.next_index];
+                if (self.next_user == 0) {
+                    if (!self.isNew(try self.state.trackers.note(self.state.allocator, url, use.hash, self.state.current_rid))) {
+                        self.next_index += 1;
+                        continue;
+                    }
+                    try json_body.text(url).writeField(json);
+                    try json.beginArray();
+                }
+                while (self.next_user < use.torrents.items.len) {
+                    if (out.end - begin >= BodyStream.part_bytes) return;
+                    try json.write(&self.torrents[use.torrents.items[self.next_user]]);
+                    self.next_user += 1;
+                }
+                try json.endArray();
+                self.next_index += 1;
+                self.next_user = 0;
+            }
+            try json.endObject();
+            try self.writeRemoved("trackers", &self.trackers);
+            self.stage = .end;
+        }
+
+        fn writeEnd(self: *Self) !void {
+            const json = &self.json;
+            const transfer = self.manager.withLoopInfo(self.sum);
+            try json.objectField("server_state");
+            try json.write(ServerState{
+                .dht_nodes = transfer.dht_nodes,
+                .dl_info_speed = transfer.dl_speed,
+                .up_info_speed = transfer.ul_speed,
+                .dl_info_data = transfer.dl_data,
+                .up_info_data = transfer.ul_data,
+                .dl_rate_limit = transfer.dl_limit,
+                .up_rate_limit = transfer.ul_limit,
+                .alltime_dl = transfer.dl_data,
+                .alltime_ul = transfer.ul_data,
+                .global_ratio = .{ .uploaded = transfer.ul_data, .downloaded = transfer.dl_data },
+                .queueing = self.manager.queue_manager.config.enabled,
+                .free_space_on_disk = self.state.free_space.get(self.manager.default_save_path),
+                .total_peer_connections = transfer.total_peer_connections,
+            });
+            const is_whole = self.was_alone and !self.repeat and self.state.current_rid == self.rid;
+            try json.objectField("rid");
+            try json.write(if (is_whole) self.rid else self.rid - 1);
+            try json.endObject();
+        }
+    };
+}
 
 const ServerState = struct {
     connection_status: []const u8 = "connected",
@@ -445,12 +612,6 @@ fn statsHash(stat: TorrentStats) u64 {
     return hasher.final();
 }
 
-fn deepHash(value: anytype) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    std.hash.autoHashStrat(&hasher, value, .DeepRecursive);
-    return hasher.final();
-}
-
 fn peerHash(peer: anytype) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(peer.ip);
@@ -607,12 +768,23 @@ const FakeManager = struct {
     queue_manager: struct { config: struct { enabled: bool = false } = .{} } = .{},
     default_save_path: []const u8 = "/",
 
-    fn getAllStats(self: *FakeManager, allocator: std.mem.Allocator) ![]TorrentStats {
-        return allocator.dupe(TorrentStats, self.stats);
+    pub fn listTorrents(self: *FakeManager, allocator: std.mem.Allocator) ![][40]u8 {
+        const hashes = try allocator.alloc([40]u8, self.stats.len);
+        for (hashes, self.stats) |*hash, stat| hash.* = stat.info_hash_hex;
+        return hashes;
     }
 
-    fn getTransferInfo(_: *FakeManager, _: std.mem.Allocator) !TransferInfo {
-        return .{};
+    pub fn getStats(self: *FakeManager, hash: []const u8) !TorrentStats {
+        for (self.stats) |stat| if (std.mem.eql(u8, &stat.info_hash_hex, hash)) return stat;
+        return error.TorrentNotFound;
+    }
+
+    pub fn hasTorrent(self: *FakeManager, hash: []const u8) bool {
+        return if (self.getStats(hash)) |_| true else |_| false;
+    }
+
+    pub fn withLoopInfo(_: *FakeManager, sum: TransferInfo) TransferInfo {
+        return sum;
     }
 };
 
@@ -700,10 +872,116 @@ test "maindata sends what was added, changed and removed" {
     try std.testing.expect(changed.trackers.map.contains("http://a"));
     try std.testing.expectEqualDeep(&[_][]const u8{"http://b"}, changed.trackers_removed);
 
-    // A response that is too old, or never was, gets everything.
-    for (0..SyncState.max_snapshots) |_| _ = try Sync.get(&state, &manager, a, 0);
-    try std.testing.expect((try Sync.get(&state, &manager, a, full.rid)).full_update);
+    // A response that never was gets everything.
     try std.testing.expect((try Sync.get(&state, &manager, a, 1 << 60)).full_update);
+}
+
+/// A client that keeps what the responses tell it.
+const FakeClient = struct {
+    rid: u64 = 0,
+    names: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    walk: ?*SyncWalk(FakeManager) = null,
+    out: std.Io.Writer.Allocating,
+
+    fn begin(self: *FakeClient, state: *SyncState, manager: *FakeManager) !void {
+        self.walk = try .create(state, manager, self.rid);
+        self.walk.?.part_torrents = 1;
+    }
+
+    fn step(self: *FakeClient, a: std.mem.Allocator) !void {
+        const walk = self.walk orelse return;
+        if (try walk.next(&self.out.writer)) return;
+        try self.apply(a, try std.json.parseFromSliceLeaky(Delta, a, try a.dupe(u8, self.out.written()), .{ .ignore_unknown_fields = true }));
+        self.leave();
+    }
+
+    fn leave(self: *FakeClient) void {
+        const walk = self.walk orelse return;
+        walk.deinit();
+        self.walk = null;
+        self.out.clearRetainingCapacity();
+    }
+
+    fn apply(self: *FakeClient, a: std.mem.Allocator, delta: Delta) !void {
+        if (delta.full_update) self.names.clearRetainingCapacity();
+        for (delta.torrents.map.keys(), delta.torrents.map.values()) |hash, value| {
+            try self.names.put(a, hash, value.object.get("name").?.string);
+        }
+        for (delta.torrents_removed) |hash| _ = self.names.swapRemove(hash);
+        self.rid = delta.rid;
+    }
+};
+
+test "clients whose responses overlap miss no change" {
+    for (0..200) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+
+        var state = SyncState.init(std.testing.allocator);
+        defer state.deinit();
+        var manager: FakeManager = .{ .category_store = .init(a), .tag_store = .init(a) };
+        var stats: [6]TorrentStats = undefined;
+        for (&stats, 'a'..) |*stat, char| stat.* = .{ .state = .downloading, .progress = 0, .info_hash_hex = @splat(@intCast(char)), .name = "0" };
+        var count: usize = 3;
+        manager.stats = stats[0..count];
+        var clients: [3]FakeClient = @splat(.{ .out = .init(a) });
+        defer for (&clients) |*client| client.leave();
+
+        for (0..300) |i| {
+            const client = &clients[random.uintLessThan(usize, clients.len)];
+            switch (random.uintLessThan(u8, 16)) {
+                0 => stats[random.uintLessThan(usize, count)].name = try std.fmt.allocPrint(a, "{d}", .{i}),
+                1 => if (count < stats.len) {
+                    count += 1;
+                },
+                2 => if (count > 1) {
+                    count -= 1;
+                    std.mem.swap(TorrentStats, &stats[count], &stats[random.uintLessThan(usize, count + 1)]);
+                },
+                3 => client.leave(),
+                4, 5, 6 => if (client.walk == null) try client.begin(&state, &manager),
+                else => try client.step(a),
+            }
+            manager.stats = stats[0..count];
+        }
+        for (&clients) |*client| {
+            while (client.walk != null) try client.step(a);
+        }
+        for (&clients) |*client| {
+            try client.begin(&state, &manager);
+            while (client.walk != null) try client.step(a);
+            try std.testing.expectEqual(count, client.names.count());
+            for (manager.stats) |*stat| try std.testing.expectEqualStrings(stat.name, client.names.get(&stat.info_hash_hex) orelse return error.MissingTorrent);
+        }
+    }
+}
+
+test "maindata forgets old removals, and tells clients that need them everything" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state = SyncState.init(std.testing.allocator);
+    defer state.deinit();
+    var manager: FakeManager = .{ .category_store = .init(a), .tag_store = .init(a) };
+
+    const names = try a.alloc([]const u8, SyncState.max_removals + 1);
+    for (names, 0..) |*name, i| {
+        name.* = try std.fmt.allocPrint(a, "tag-{d}", .{i});
+        try manager.tag_store.create(name.*);
+    }
+    _ = try state.computeDelta(&manager, a, 0);
+    for (names) |name| manager.tag_store.delete(name);
+    _ = try state.computeDelta(&manager, a, 1);
+    try std.testing.expectEqual(names.len, state.tags.entries.count());
+    const recent = try std.json.parseFromSliceLeaky(Delta, a, try state.computeDelta(&manager, a, 2), .{ .ignore_unknown_fields = true });
+    try std.testing.expect(!recent.full_update);
+    try std.testing.expectEqual(0, state.tags.entries.count());
+    const old = try std.json.parseFromSliceLeaky(Delta, a, try state.computeDelta(&manager, a, 1), .{ .ignore_unknown_fields = true });
+    try std.testing.expect(old.full_update);
 }
 
 test "peer sync snapshot is scoped by torrent hash" {

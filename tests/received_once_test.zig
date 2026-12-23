@@ -163,7 +163,7 @@ const Download = struct {
             const seeds = try a.create(WebSeedManager); // owned by the event loop
             const info = self.session.metainfo;
             seeds.* = try WebSeedManager.init(a, &.{url}, info.name, info.isMultiFile(), info.files, opts.piece_size, self.data.len);
-            self.el.getTorrentContext(self.tid).?.web_seed_manager = seeds;
+            try self.el.setWebSeeds(self.tid, seeds);
         }
     }
 

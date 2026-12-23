@@ -28,6 +28,9 @@ pub const QueueManager = struct {
     /// Ordered list of info-hash hex keys (borrowed from TorrentSession).
     /// Index 0 = queue position 1, index 1 = position 2, etc.
     queue: std.ArrayList([40]u8) = std.ArrayList([40]u8).empty,
+    /// Index in `queue` of each torrent. Empty after a removal, until the next
+    /// search builds it again.
+    index: std.AutoHashMapUnmanaged([40]u8, u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) QueueManager {
         return .{
@@ -37,96 +40,78 @@ pub const QueueManager = struct {
 
     pub fn deinit(self: *QueueManager) void {
         self.queue.deinit(self.allocator);
+        self.index.deinit(self.allocator);
+    }
+
+    fn find(self: *QueueManager, info_hash_hex: [40]u8) ?usize {
+        if (self.index.count() != self.queue.items.len) {
+            self.index.clearRetainingCapacity();
+            self.index.ensureTotalCapacity(self.allocator, @intCast(self.queue.items.len)) catch {
+                for (self.queue.items, 0..) |*item, i| if (std.mem.eql(u8, item, &info_hash_hex)) return i;
+                return null;
+            };
+            for (self.queue.items, 0..) |item, i| self.index.putAssumeCapacity(item, @intCast(i));
+        }
+        return self.index.get(info_hash_hex) orelse return null;
+    }
+
+    /// Move a torrent in the queue, and shift those between the two places.
+    fn move(self: *QueueManager, from: usize, to: usize) void {
+        const items = self.queue.items;
+        const moved = items[from];
+        if (from > to) {
+            std.mem.copyBackwards([40]u8, items[to + 1 .. from + 1], items[to..from]);
+        } else {
+            std.mem.copyForwards([40]u8, items[from..to], items[from + 1 .. to + 1]);
+        }
+        items[to] = moved;
+        for (@min(from, to)..@max(from, to) + 1) |i| {
+            if (self.index.getPtr(items[i])) |index| index.* = @intCast(i);
+        }
     }
 
     /// Add a torrent to the bottom of the queue. Returns its 1-based position.
     /// A torrent that is restored after a restart already has its place.
     pub fn addTorrent(self: *QueueManager, info_hash_hex: [40]u8) !u32 {
         if (self.getPosition(info_hash_hex)) |position| return position;
+        try self.index.ensureUnusedCapacity(self.allocator, 1);
         try self.queue.append(self.allocator, info_hash_hex);
+        self.index.putAssumeCapacity(info_hash_hex, @intCast(self.queue.items.len - 1));
         return @intCast(self.queue.items.len);
     }
 
     /// Remove a torrent from the queue and compact positions.
     pub fn removeTorrent(self: *QueueManager, info_hash_hex: [40]u8) void {
-        for (self.queue.items, 0..) |item, i| {
-            if (std.mem.eql(u8, &item, &info_hash_hex)) {
-                _ = self.queue.orderedRemove(i);
-                return;
-            }
-        }
+        const i = self.find(info_hash_hex) orelse return;
+        _ = self.queue.orderedRemove(i);
+        self.index.clearRetainingCapacity();
     }
 
     /// Get the 1-based queue position of a torrent. Returns null if not found.
-    pub fn getPosition(self: *const QueueManager, info_hash_hex: [40]u8) ?u32 {
-        for (self.queue.items, 0..) |item, i| {
-            if (std.mem.eql(u8, &item, &info_hash_hex)) {
-                return @intCast(i + 1);
-            }
-        }
-        return null;
+    pub fn getPosition(self: *QueueManager, info_hash_hex: [40]u8) ?u32 {
+        return @intCast((self.find(info_hash_hex) orelse return null) + 1);
     }
 
     /// Move a torrent to the top of the queue (position 1).
     pub fn moveToTop(self: *QueueManager, info_hash_hex: [40]u8) void {
-        for (self.queue.items, 0..) |item, i| {
-            if (std.mem.eql(u8, &item, &info_hash_hex)) {
-                if (i == 0) return; // already at top
-                const saved = item;
-                // Shift everything down
-                var j: usize = i;
-                while (j > 0) : (j -= 1) {
-                    self.queue.items[j] = self.queue.items[j - 1];
-                }
-                self.queue.items[0] = saved;
-                return;
-            }
-        }
+        self.move(self.find(info_hash_hex) orelse return, 0);
     }
 
     /// Move a torrent to the bottom of the queue.
     pub fn moveToBottom(self: *QueueManager, info_hash_hex: [40]u8) void {
-        for (self.queue.items, 0..) |item, i| {
-            if (std.mem.eql(u8, &item, &info_hash_hex)) {
-                if (i == self.queue.items.len - 1) return; // already at bottom
-                const saved = item;
-                // Shift everything up
-                var j: usize = i;
-                while (j < self.queue.items.len - 1) : (j += 1) {
-                    self.queue.items[j] = self.queue.items[j + 1];
-                }
-                self.queue.items[self.queue.items.len - 1] = saved;
-                return;
-            }
-        }
+        self.move(self.find(info_hash_hex) orelse return, self.queue.items.len - 1);
     }
 
     /// Increase priority (move up one position, lower number = higher priority).
     pub fn increasePriority(self: *QueueManager, info_hash_hex: [40]u8) void {
-        for (self.queue.items, 0..) |item, i| {
-            if (std.mem.eql(u8, &item, &info_hash_hex)) {
-                if (i == 0) return; // already at top
-                // Swap with the item above
-                const tmp = self.queue.items[i - 1];
-                self.queue.items[i - 1] = self.queue.items[i];
-                self.queue.items[i] = tmp;
-                return;
-            }
-        }
+        const i = self.find(info_hash_hex) orelse return;
+        if (i > 0) self.move(i, i - 1);
     }
 
     /// Decrease priority (move down one position, higher number = lower priority).
     pub fn decreasePriority(self: *QueueManager, info_hash_hex: [40]u8) void {
-        for (self.queue.items, 0..) |item, i| {
-            if (std.mem.eql(u8, &item, &info_hash_hex)) {
-                if (i == self.queue.items.len - 1) return; // already at bottom
-                // Swap with the item below
-                const tmp = self.queue.items[i + 1];
-                self.queue.items[i + 1] = self.queue.items[i];
-                self.queue.items[i] = tmp;
-                return;
-            }
-        }
+        const i = self.find(info_hash_hex) orelse return;
+        if (i + 1 < self.queue.items.len) self.move(i, i + 1);
     }
 
     /// Whether this torrent may start now.

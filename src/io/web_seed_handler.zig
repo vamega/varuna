@@ -82,7 +82,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
 
     const he = el.http_executor orelse return;
 
-    for (el.active_torrent_ids.items) |torrent_id| {
+    for (el.web_seed_torrents.keys()) |torrent_id| {
         const tc = el.getTorrentContext(torrent_id) orelse continue;
 
         // Skip torrents without web seeds

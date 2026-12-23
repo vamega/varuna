@@ -171,6 +171,70 @@ test "a chunked tracker reply gives the peers" {
     );
 }
 
+test "the trackers hear of a completion that comes while another announce is in flight" {
+    const allocator = testing.allocator;
+    const reply = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ peers_reply.len, peers_reply });
+    for ([_][]const u8{ reply, "HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n" }) |first_answer| {
+        var el = EventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{ .socket_capacity = 32 }), 0) catch |err|
+            return if (err == error.SystemResources) error.SkipZigTest else err;
+        defer el.deinit();
+        const executor = try HttpExecutor.create(allocator, &el.io, .{});
+        el.http_executor = executor;
+        defer executor.destroy();
+
+        var complete = try varuna.bitfield.Bitfield.init(allocator, 1);
+        defer complete.deinit(allocator);
+        var torrent: Torrent = undefined;
+        try torrent.init(&el, executor, "d6:lengthi4e4:name1:a12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe");
+        const session = &torrent.session;
+        defer {
+            session.cancelTrackerRequests();
+            session.tracker_requests.deinit(allocator);
+            session.effective_trackers.deinit(allocator);
+            torrent.loaded.deinit(allocator);
+        }
+        session.piece_tracker = try .init(allocator, 1, 4, 4, &complete, 0);
+        defer session.piece_tracker.?.deinit(allocator);
+
+        var tracker: Remote = .{ .io = &el.io, .expects = .http_request };
+        try tracker.listen();
+        try session.scheduleStartedAnnounce();
+        try testing.expect(std.mem.find(u8, try tracker.wait(&el), "event=started") != null);
+
+        _ = session.piece_tracker.?.completePiece(0, 4);
+        try testing.expect(session.checkSeedTransition());
+        session.maybeAnnounce();
+        try testing.expectEqual(1, session.tracker_requests.items.len);
+
+        // A tracker that said no is asked again later, first about the start.
+        for ([_][]const u8{ first_answer, reply }) |answer| {
+            tracker.len = 0;
+            try tracker.receive();
+            try el.io.pushSocketRecvBytes(tracker.near, answer);
+            for (0..patience) |_| {
+                if (session.tracker_requests.items.len == 0) break;
+                try el.tick();
+            }
+            try testing.expectEqual(0, session.tracker_requests.items.len);
+            session.maybeAnnounce();
+            if (session.unconfirmed_event != .started) break;
+            try testing.expectEqual(0, session.tracker_requests.items.len);
+            session.next_announce_time.store(0, .release);
+            session.maybeAnnounce();
+            try testing.expect(std.mem.find(u8, try tracker.wait(&el), "event=started") != null);
+        }
+        try testing.expect(std.mem.find(u8, try tracker.wait(&el), "event=completed") != null);
+
+        tracker.len = 0;
+        try tracker.receive();
+        try el.io.pushSocketRecvBytes(tracker.near, reply);
+        for (0..patience) |_| try el.tick();
+        session.maybeAnnounce();
+        try testing.expectEqual(0, session.tracker_requests.items.len);
+        try testing.expect(!session.completion_unconfirmed);
+    }
+}
+
 const v2_file_tree = "9:file treed1:ad0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "eee";
 
 /// Every announce has one info hash, which must be the next of `hashes`, and

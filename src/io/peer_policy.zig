@@ -1593,7 +1593,9 @@ pub fn updateSpeedCounters(self: anytype) void {
         peer.last_ul_bytes = peer.bytes_uploaded_to;
     }
 
-    // Update per-torrent speed counters
+    // Update per-torrent speed counters. The time is in whole seconds.
+    if (self.torrent_speeds_at == now) return;
+    self.torrent_speeds_at = now;
     for (self.active_torrent_ids.items) |tid| {
         const tc = self.getTorrentContext(tid) orelse continue;
         const dl_total = tc.downloaded_bytes;

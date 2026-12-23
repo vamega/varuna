@@ -62,8 +62,6 @@ const Entry = struct {
     tag: ?u32 = null,
     /// The API has listed it since the last start of the daemon.
     seen: bool = false,
-    /// Not added since the last start of the daemon.
-    restored: bool = false,
     restarted_at: u64 = 0,
     /// The daemon went away so soon after a change that it may have saved it or
     /// not. What it lists after its restart counts.
@@ -284,7 +282,6 @@ pub const Run = struct {
             e.changed = now;
             e.queued = null;
             e.seen = false;
-            e.restored = true;
             e.restarted_at = now;
             e.complete = false;
             e.disturbed = true;
@@ -368,7 +365,7 @@ pub const Run = struct {
             else => {},
         }
         if (d.program == null or d.stopping) return;
-        for (self.entries[di]) |*x| if (x.unsure or (x.present and !x.seen and x.restored and !self.options.known.early_calls)) {
+        for (self.entries[di]) |*x| if (x.unsure) {
             _ = self.spin(60 * sec, sure);
             if (d.program == null or d.stopping) return;
             break;
@@ -442,7 +439,6 @@ pub const Run = struct {
                 const value = values[r.uintLessThan(usize, values.len)];
                 const which = r.uintLessThan(u8, 3);
                 if (r.boolean()) {
-                    if (e.tag != null and e.progress == 0 and !self.options.known.cleared_settings) return;
                     e.up_limit = r.intRangeAtMost(u64, 100_000, 10_000_000);
                     if (e.tag) |old| client.post("/api/v2/torrents/removeTags", "hashes={s}&tags=t{d}", .{ &t.hex, old });
                     e.tag = r.uintLessThan(u32, 1000);
@@ -568,7 +564,6 @@ pub const Run = struct {
         e.down_limit = if ((self.world.seed + ti + e.number) % 3 == 1) t.data.len / 15 + 1 else 0;
         e.limited_since = self.world.now;
         e.seen = false;
-        e.restored = false;
         e.progress = 0;
         e.announces.clearRetainingCapacity();
         const again = gpa.create(Again) catch @panic("OOM");
