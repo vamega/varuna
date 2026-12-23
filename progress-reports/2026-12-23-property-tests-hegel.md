@@ -1,6 +1,6 @@
 # Property Tests With Hegel
 
-`zig build test-properties` checks 32 properties of the parsers, the stores and the connection code with generated input. A failing input is shortened, and the message says how to repeat it. Why Hegel: `DECISIONS.md`.
+`zig build test-properties` checks 31 properties of the parsers, the stores and the connection code with generated input. A failing input is shortened, and the message says how to repeat it. Why Hegel: `DECISIONS.md`.
 
 ## How It Works
 
