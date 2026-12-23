@@ -26,6 +26,14 @@
 //!     are mandatory parts of the IO contract and may block, so the mmap
 //!     strategy does not run them inline on the event-loop thread.
 //!
+//! ## Disk errors can kill the process
+//!
+//! A page fault that the disk cannot serve (EIO, or a full disk behind a
+//! sparse file) or that lies past the end of a file truncated by another
+//! program raises SIGBUS in the `memcpy`. There is no handler, so every
+//! torrent stops, not just the affected one. The non-mmap backends return
+//! an error instead; see `disk_io.zig`.
+//!
 //! ## Why mmap for a dev backend
 //!
 //! The daemon's piece-store hot path is positional reads/writes against

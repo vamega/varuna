@@ -28,6 +28,14 @@
 //!      to `BlockingOpPool`; the worker unmaps before resizing or closing.
 //!      The next read/write remaps at the new size.
 //!
+//! ## Disk errors can kill the process
+//!
+//! A page fault that the disk cannot serve (EIO, or a full disk behind a
+//! sparse file) or that lies past the end of a file truncated by another
+//! program raises SIGBUS in the `memcpy`. There is no handler, so every
+//! torrent stops, not just the affected one. The non-mmap backends return
+//! an error instead; see `disk_io.zig`.
+//!
 //! ## Page-fault discussion (deliberate MVP limitation)
 //!
 //! Page faults can block the EL thread. That is an explicit limitation of

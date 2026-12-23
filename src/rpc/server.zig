@@ -501,7 +501,8 @@ pub fn ApiServerOf(comptime IO: type) type {
                 self.sendErrorResponse(slot, 400, "Bad Request");
                 return;
             };
-            const headers = data[first_line_end + 2 .. header_end];
+            // With the line end, so that a request without headers has a range too.
+            const headers = data[first_line_end + 2 .. header_end + 2];
             const content_length = http_text.contentLength(headers) catch {
                 self.sendErrorResponse(slot, 400, "Bad Request");
                 return;
@@ -727,7 +728,7 @@ fn parseRequest(data: []const u8) ?ParsedRequest {
     const version = first_line[path_end + 1 ..];
 
     // Extract headers
-    const headers = data[first_line_end + 2 .. header_end];
+    const headers = data[first_line_end + 2 .. header_end + 2];
     const content_length = (http_text.contentLength(headers) catch return null) orelse 0;
     const body_start = header_end + 4;
     if (content_length > data.len - body_start) return null;
@@ -1065,7 +1066,8 @@ test "a bad content length gets one 400 and closes the connection" {
         defer posix.close(client_fd);
         try posix.connect(client_fd, &addr, addr_len);
 
-        // The first request is good, so the connection is kept alive.
+        // The first request is good, so the connection is kept alive. It has
+        // no headers, which once crashed the daemon.
         var request_buf: [256]u8 = undefined;
         const requests = try std.fmt.bufPrint(
             &request_buf,

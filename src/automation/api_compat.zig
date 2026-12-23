@@ -326,7 +326,8 @@ const Comparison = struct {
     failures: usize = 0,
     accepted_counts: [accepted.len]usize = @splat(0),
 
-    /// Fields that only varuna has are ignored, because clients ignore them.
+    /// Fields that only varuna has, such as `error_msg`, are ignored, because
+    /// clients ignore them.
     fn compare(
         self: *Comparison,
         path: []const u8,

@@ -77,6 +77,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - fdatasync, fallocate pre-allocation via io_uring.
 - io_uring op coverage: shutdown, statx, renameat, unlinkat, send_zc, cancel, timeout, link_timeout, fixed buffers (READ_FIXED/WRITE_FIXED with registered buffer pool).
 
+- **Disk failure isolation**: a disk error stops only the torrent it hits. Transient read and write errors get three retries on event-loop timers; a full disk, unusable storage, or a failed fsync stops the torrent at once. The torrent goes to the `error` state with the operation, path, piece, and cause in `error_msg`, and stays there until it is resumed. Pieces that no successful fsync covers are never recorded, and are read back from disk on resume. Code: `src/io/disk_failure.zig`, `src/io/disk_io.zig`. Details: `progress-reports/2026-12-23-disk-error-isolation.md`.
+
 ### Configuration
 - TOML config file with daemon, storage, network, performance sections. XDG config path support. Malformed discovered config now aborts startup instead of silently falling back to defaults.
 - Bind interface (SO_BINDTODEVICE), bind address, port ranges (port_min/port_max).
@@ -98,6 +100,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - **Multipart form-data**: zero-copy parser for Flood/WebUI torrent uploads.
 - **Tracker editing**: add, remove, and edit tracker URLs per-torrent via API and CLI. User overrides persisted to SQLite `tracker_overrides` table, loaded on startup. Overrides applied on top of metainfo announce-list. Re-announce triggered on add/edit. qBittorrent-compatible endpoints: `addTrackers`, `removeTrackers`, `editTracker`.
 - **varuna-ctl**: list, add (--save-path), pause, resume, delete (--delete-files), move, conn-diag, add-tracker, remove-tracker, edit-tracker, version, stats, speed limits (set/get), --username/--password auth.
+- **varuna-tui**: terminal client on libvaxis. Live list through `sync/maindata` deltas, filters, sorting, search, details (general, files, trackers, peers), add by file, magnet or URL, pause, resume, remove with or without files, recheck, reannounce, file priority, limits, categories, tags. It keeps the list while the daemon is away and signs in again after a restart. `zig build tui-screen` shows its screen to an agent; `test-tui` and `test-tui-pty` test it. Limits: http only, no mouse, and an answer of the daemon can have at most 8 MiB (`HttpExecutor.max_response_size`). Details: `progress-reports/2026-12-23-terminal-client.md`.
 
 ### Daemon Features
 - Graceful SIGINT/SIGTERM shutdown with in-flight transfer draining: on signal, stops new work, drains pending disk writes/hashes/downloads, sends tracker stopped announces, flushes resume DB, configurable timeout (default 10s), double-signal escape hatch for forced exit.
@@ -326,6 +329,12 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
+- **Later torrents may find no peers from the tracker** (found 2026-12-23, cause not known). With one tracker, one seeding and one downloading daemon, the first torrent downloads. A second one that is added later stays at 0 connections, the tracker does not list the downloading daemon for it, and `torrents/reannounce` does not help.
+- **A restarted daemon does not list its torrents again** (found 2026-12-23). Nothing calls `SessionManager.addTorrent` at startup. Categories and tags come back.
+- Disk I/O that never completes (a hung NFS mount or a dying drive) is not detected: the torrent waits, and its requests keep their queue slots. A fix needs a deadline and a cancel for each disk operation.
+- Torrents on the same broken disk each find the error on their own. Stopping them together needs grouping by `st_dev`, and so does a request limit for each disk.
+- A disk error is not stored in the resume DB. After a daemon restart the torrent starts again and stops again if the disk is still bad.
+- `epoll_mmap` and `kqueue_mmap` can die from SIGBUS on a disk error, which stops every torrent.
 - **`bind_device` is silently bypassed by the threadpool DNS backend (the build default).** `network.bind_device = "wg0"` is correctly applied to peer connections (TCP listen + connect), uTP / DHT UDP listener, RPC server accept, HTTP tracker client, and UDP tracker client — but DNS queries via the default `-Ddns=threadpool` backend leak out the default route. `getaddrinfo` owns its own UDP socket internally and offers no hook for the application to apply `SO_BINDTODEVICE`. Workaround: build with `-Ddns=c_ares`, which registers an `ares_set_socket_callback` on the c-ares channel that calls `applyBindDevice` for every UDP/TCP socket the channel opens, or build with `-Ddns=custom`, where `HttpExecutorOf(IO)` and `UdpTrackerExecutorOf(IO)` now use `DnsResolverOf(IO).resolveAsync()` and apply bind_device through `io.setsockopt` before DNS connect/send. The default threadpool leak remains tracked because it is still the build default. (Updated 2026-05-02)
 - **The epoll backends ignore `ConnectOp.deadline_ns`**, so a connect there ends only when the kernel gives up or the socket is closed. On io_uring an expired deadline reports `error.OperationCanceled`, not `error.ConnectionTimedOut` as `io_interface.zig` says. Only kqueue and SimIO match the contract.
 - The packaged Ubuntu `opentracker` build requires explicit info-hash whitelisting (`--whitelist-hash`).

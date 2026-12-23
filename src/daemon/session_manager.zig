@@ -1603,6 +1603,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     const owned_new_path = try self.allocator.dupe(u8, job.dst_root);
                     self.allocator.free(session.save_path);
                     session.save_path = owned_new_path;
+                    // The error was about the old place. The torrent stays
+                    // stopped, and a recheck that it needs is still noted.
+                    session.clearError();
 
                     _ = self.torrent_move_jobs.remove(hash);
                     session.commit_move = false;
@@ -1654,7 +1657,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     log.err("move job {d} ended as {s} after {d} of {d} files: {s}", .{
                         id, @tagName(p.state), p.files_done, p.total_files, p.error_message orelse @errorName(err),
                     });
-                    if (p.files_done == 0) self.endMoveJob(id);
+                    self.endMoveJob(id);
                 };
                 self.forgetMoveJob(id) catch |err| {
                     log.err("cannot forget move job {d}: {s}", .{ id, @errorName(err) });
@@ -1663,8 +1666,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         /// Resume the torrent of a job that moved nothing. If some files did
-        /// move, the torrent stays stopped, because it would download those
-        /// again.
+        /// move, the torrent gets an error, because it would download those
+        /// again. The user can repeat the move, or resume after a recheck.
         fn endMoveJob(self: *Self, id: MoveJobId) void {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -1674,6 +1677,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const hash = entry.key_ptr.*;
                 _ = self.torrent_move_jobs.remove(hash);
                 const session = self.sessions.get(&hash) orelse return;
+                const job = self.move_jobs.get(id) orelse return;
+                const p = job.progress();
+                if (p.files_done > 0) {
+                    session.resume_after_move = false;
+                    session.startup_recheck_requested = true;
+                    session.setError("only {d} of {d} files were moved to {s}, the others are still in {s}: {s}", .{
+                        p.files_done, p.total_files, job.dst_root, job.src_root, p.error_message orelse @tagName(p.state),
+                    });
+                    return;
+                }
                 if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
                 session.resume_after_move = false;
                 return;
@@ -2888,6 +2901,46 @@ test "checkTorrentShareLimit ratio enforcement" {
     // Change action to remove
     sm.max_ratio_act = 1;
     try std.testing.expectEqual(SessionManager.ShareLimitAction.remove, sm.checkTorrentShareLimit(&session, stats));
+}
+
+test "a move that ends halfway shows which files moved" {
+    const allocator = std.testing.allocator;
+    var session = DefaultTorrentSession{
+        .allocator = allocator,
+        .torrent_bytes = "",
+        .save_path = "/old",
+        .info_hash = @splat(0),
+        .info_hash_hex = @splat('0'),
+        .name = "",
+        .total_size = 0,
+        .piece_count = 0,
+        .added_on = 0,
+        .peer_id = @splat(0),
+        .tracker_key = @splat(0),
+        .state = .paused,
+        .resume_after_move = true,
+    };
+    defer if (session.error_message) |msg| allocator.free(msg);
+    var sm = SessionManager.init(allocator);
+    defer sm.deinit();
+    try sm.sessions.put(&session.info_hash_hex, &session);
+    defer _ = sm.sessions.remove(&session.info_hash_hex);
+
+    const job = try MoveJob.create(allocator, 1, "/old", "/new");
+    job.files_done.store(2, .release);
+    job.total_files.store(5, .release);
+    job.state_atomic.store(@backingInt(move_job_mod.State.canceled), .release);
+    try sm.move_jobs.put(1, job);
+    try sm.torrent_move_jobs.put(session.info_hash_hex, 1);
+
+    sm.endMoveJob(1);
+    try std.testing.expectEqual(.@"error", session.state);
+    try std.testing.expect(session.startup_recheck_requested);
+    try std.testing.expectEqualStrings(
+        "only 2 of 5 files were moved to /new, the others are still in /old: canceled",
+        session.error_message.?,
+    );
+    try sm.forgetMoveJob(1);
 }
 
 test "move job reverse map owns hash key bytes" {

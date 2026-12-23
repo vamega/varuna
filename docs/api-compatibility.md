@@ -25,6 +25,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - The `eta` of a seed does not predict its share limit.
 - There is no limit on inactive seeding.
 - `setLocation` to a directory that cannot be created gives 200, and the daemon logs the error.
+- If a move ends halfway, the torrent gets the state `error`, and `error_msg` says how many files moved. Only varuna has this field, so the check ignores it.
 
 ### Not in the check
 
@@ -70,11 +71,11 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 ### Torrents
 | Endpoint | Status |
 |---|---|
-| `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data) |
+| `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data). Varuna extension: `error_msg` says why a torrent is in the `error` state (empty otherwise); also in `/sync/maindata` |
 | `POST /api/v2/torrents/add` | Full (multipart + raw, newline-separated magnet and HTTP(S) `.torrent` URLs via `urls`) |
 | `POST /api/v2/torrents/delete` | Full (with --delete-files) |
 | `POST /api/v2/torrents/stop`, `pause` | Full |
-| `POST /api/v2/torrents/start`, `resume` | Full |
+| `POST /api/v2/torrents/start`, `resume` | Full; also retries a torrent in the `error` state |
 | `GET /api/v2/torrents/count` | Full |
 | `GET /api/v2/torrents/properties` | Full (scrape-based peers/seeds totals, v2 info-hash, creation_date, qBittorrent-style derived stats) |
 | `GET /api/v2/torrents/files` | Full (index, availability, piece_range) |

@@ -9,10 +9,11 @@
 - The options of `torrents/add` take effect before the torrent starts (`src/daemon/session_manager.zig:40`).
 - State names, share limits, trackers and other fields match (`src/rpc/compat.zig:18`). A stopped torrent can be rechecked and stays stopped.
 - `sync/maindata` reports removed categories, tags and trackers, and the real free space (`src/rpc/sync.zig:54`).
-- `setLocation` starts a move and commits it (`src/daemon/session_manager.zig:1541`). A move no longer fails on a missing file (`src/storage/move_job.zig`).
+- `setLocation` starts a move and commits it (`src/daemon/session_manager.zig`, `setLocation`). A move no longer fails on a missing file (`src/storage/move_job.zig`).
 - A GET can no longer change torrents (`src/rpc/handlers.zig:256`).
-- `src/rpc/` uses `src/net/http_text.zig`. Parameter names are decoded, and one malformed escape leaves the whole name or value as it is, as qBittorrent does (`src/rpc/params.zig`). A bad or conflicting Content-Length gives 400. Every error reply of the server itself closes the connection; before, a bad request on a kept connection was answered again and again (`src/rpc/server.zig`).
-- The start worker collects its results in `Started`, and the main thread adopts them (`src/daemon/torrent_session.zig:1494`). Before, it wrote the metainfo, trackers, category and limits while the API read them.
+- `src/rpc/` uses `src/net/http_text.zig`. Parameter names are decoded, and one malformed escape leaves the whole name or value as it is, as qBittorrent does (`src/rpc/params.zig`). A bad or conflicting Content-Length gives 400. A request without headers no longer crashes the daemon; it needed no login. Every error reply of the server itself closes the connection; before, a bad request on a kept connection was answered again and again (`src/rpc/server.zig`).
+- A move that ends halfway puts the torrent in the `error` state. `error_msg` says how many files moved, and a resume rechecks first (`src/daemon/session_manager.zig`, `endMoveJob`).
+- The start worker collects its results in `Started`, and the main thread adopts them (`src/daemon/torrent_session.zig`, `Started`). Before, it wrote the metainfo, trackers, category and limits while the API read them.
 
 The decisions about versions, `setLocation` and free space are in `DECISIONS.md`.
 
@@ -32,7 +33,7 @@ The decisions about versions, `setLocation` and free space are in `DECISIONS.md`
 
 ## Verified
 
-On Linux x86_64: `zig build test`, `test-swarm` and `test-api-compat` pass. The five regression tests that the check cannot replace fail when their fixes are reverted. One comparison with qBittorrent 5.3.1 showed 31 more differences, listed in `docs/api-compatibility.md`.
+On Linux x86_64: `zig build test`, `test-swarm` and `test-api-compat` pass. The five regression tests that the check cannot replace fail when their fixes are reverted. So do the later tests for the start worker, form decoding, a request without headers and a bad Content-Length. One comparison with qBittorrent 5.3.1 showed 31 more differences, listed in `docs/api-compatibility.md`.
 
 ## Remaining
 

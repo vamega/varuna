@@ -1,0 +1,258 @@
+//! varuna-tui: a terminal client for the daemon. This file connects the state
+//! in `model.zig` to a terminal and to the network.
+const std = @import("std");
+const vaxis = @import("vaxis");
+const varuna = @import("varuna");
+const tui = @import("tui");
+const Net = @import("net.zig").Net;
+const terminal = @import("terminal.zig");
+
+pub const panic = terminal.Panic;
+pub const debug = terminal.debug;
+/// Log lines would be drawn over the screen.
+pub const std_options: std.Options = .{ .logFn = noLog };
+fn noLog(comptime _: std.log.Level, comptime _: @EnumLiteral(), comptime _: []const u8, _: anytype) void {}
+
+const usage =
+    \\Usage: varuna-tui [options] [host:port]
+    \\
+    \\Without host:port it uses the address and login from varuna's config file.
+    \\
+    \\  --username NAME        user name of the WebAPI
+    \\  --password-file FILE   read the password from the first line of FILE
+    \\  --colour MODE          rgb, 256, none, or auto (the default)
+    \\  -h, --help             show this text
+    \\
+    \\The password can also be in the environment variable VARUNA_PASSWORD.
+    \\Without a password the program asks. Press ? inside for the keys.
+    \\
+;
+
+const Options = struct {
+    host: []const u8,
+    port: u16,
+    username: []const u8,
+    password: ?[]const u8,
+    depth: ?tui.theme.Depth = null,
+};
+
+const Event = union(enum) {
+    key_press: vaxis.Key,
+    paste: []const u8,
+    winsize: vaxis.Winsize,
+    response: tui.api.Response,
+    tick,
+};
+
+const Loop = vaxis.Loop(Event);
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const options = parseArgs(arena, io, init) catch |err| switch (err) {
+        error.Reported => std.process.exit(2),
+        error.Help => return,
+        else => return err,
+    };
+    run(init, options) catch |err| {
+        terminal.restore();
+        if (err == error.NoDevice or err == error.FileNotFound or err == error.NotATerminal) {
+            std.debug.print("varuna-tui needs a terminal.\n", .{});
+            std.process.exit(1);
+        }
+        return err;
+    };
+}
+
+fn run(init: std.process.Init, options: Options) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    var buffer: [16384]u8 = undefined;
+    var tty: vaxis.Tty = try .init(io, &buffer);
+    terminal.guard(tty.fd.handle, tty.termios);
+    const w = tty.writer();
+    var vx = try vaxis.init(io, gpa, init.environ_map, .{});
+    vx.setPasteAllocator(gpa);
+
+    var loop: Loop = .init(io, &tty, &vx);
+    try loop.installResizeHandler();
+    try loop.start();
+    try vx.enterAltScreen(w);
+    try w.flush();
+    try vx.queryTerminal(w, .fromMilliseconds(500));
+    try vx.setBracketedPaste(w, true);
+    try vx.setTitle(w, "varuna");
+    try w.flush();
+
+    var state: tui.model.State = .init(gpa);
+    state.address = try std.fmt.allocPrint(init.arena.allocator(), "{s}:{d}", .{ options.host, options.port });
+    if (options.password) |p| state.setLogin(options.username, p) else state.user.set(options.username);
+
+    var net: Net = .{
+        .gpa = gpa,
+        .io = io,
+        .host = options.host,
+        .port = options.port,
+        .home = init.environ_map.get("HOME") orelse "/",
+        .context = &loop,
+        .deliver = deliver,
+    };
+    try net.start();
+    (try std.Thread.spawn(.{}, tickForever, .{ io, &loop })).detach();
+
+    const theme: tui.theme.Theme = .{ .depth = options.depth orelse if (vx.caps.no_color) .mono else if (vx.caps.rgb) .rgb else .indexed };
+    // Cells point to text of the frame, and the next frame is compared with
+    // them. So two arenas take turns.
+    var arenas: [2]std.heap.ArenaAllocator = .{ .init(gpa), .init(gpa) };
+    var turn: usize = 0;
+
+    while (!state.quit) {
+        try handle(&state, &vx, w, gpa, try loop.nextEvent());
+        while (try loop.tryEvent()) |event| try handle(&state, &vx, w, gpa, event);
+        try state.tick(now(io));
+        for (state.outbox.items) |r| try net.send(r);
+        state.outbox.clearRetainingCapacity();
+        if (state.quit) break;
+        if (state.repaint) vx.queueRefresh();
+        state.repaint = false;
+
+        turn ^= 1;
+        _ = arenas[turn].reset(.retain_capacity);
+        tui.render.draw(&state, vx.window(), arenas[turn].allocator(), theme);
+        try vx.render(w);
+        try w.flush();
+    }
+    vx.resetState(w) catch {};
+    w.flush() catch {};
+    terminal.restore();
+    // Workers may still wait for an answer. Do not wait for them.
+    std.process.exit(0);
+}
+
+fn now(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
+fn deliver(context: *anyopaque, response: tui.api.Response) void {
+    const loop: *Loop = @ptrCast(@alignCast(context));
+    // This fails only when the terminal is gone, and then the program ends.
+    loop.postEvent(.{ .response = response }) catch {};
+}
+
+fn tickForever(io: std.Io, loop: *Loop) void {
+    while (true) {
+        io.sleep(.fromMilliseconds(200), .awake) catch return;
+        _ = loop.tryPostEvent(.tick) catch return;
+    }
+}
+
+fn handle(state: *tui.model.State, vx: *vaxis.Vaxis, w: *std.Io.Writer, gpa: std.mem.Allocator, event: Event) !void {
+    switch (event) {
+        .key_press => |k| {
+            // A key can stand for several characters, for example from an input
+            // method.
+            if (keyOf(k)) |key| {
+                try state.key(key);
+            } else if (k.text) |text| if (!k.mods.ctrl and !k.mods.alt and !k.mods.super) {
+                const view = std.unicode.Utf8View.init(text) catch return;
+                var it = view.iterator();
+                while (it.nextCodepoint()) |c| if (c >= 0x20 and c != 0x7f) try state.key(.{ .char = c });
+            };
+        },
+        .paste => |text| {
+            defer gpa.free(text);
+            try state.paste(text);
+        },
+        .winsize => |size| try vx.resize(gpa, w, size),
+        .response => |r| {
+            state.now = now(vx.io);
+            try state.receive(r);
+        },
+        .tick => {},
+    }
+}
+
+fn keyOf(k: vaxis.Key) ?tui.key.Key {
+    const K = vaxis.Key;
+    if (k.mods.ctrl and k.codepoint >= 'a' and k.codepoint <= 'z') return .{ .ctrl = @intCast(k.codepoint) };
+    if (k.mods.ctrl and k.codepoint >= 'A' and k.codepoint <= 'Z') return .{ .ctrl = @intCast(k.codepoint + 32) };
+    return switch (k.codepoint) {
+        K.enter, K.kp_enter => .enter,
+        K.escape => .esc,
+        K.tab => if (k.mods.shift) .backtab else .tab,
+        K.backspace => .backspace,
+        K.delete, K.kp_delete => .delete,
+        K.up, K.kp_up => .up,
+        K.down, K.kp_down => .down,
+        K.left, K.kp_left => .left,
+        K.right, K.kp_right => .right,
+        K.home, K.kp_home => .home,
+        K.end, K.kp_end => .end,
+        K.page_up, K.kp_page_up => .pgup,
+        K.page_down, K.kp_page_down => .pgdn,
+        else => null,
+    };
+}
+
+fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Options {
+    const args = try init.minimal.args.toSlice(arena);
+    var address: ?[]const u8 = null;
+    var username: ?[]const u8 = null;
+    var password: ?[]const u8 = init.environ_map.get("VARUNA_PASSWORD");
+    var depth: ?tui.theme.Depth = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try std.Io.File.stdout().writeStreamingAll(io, usage);
+            return error.Help;
+        }
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            if (address != null) return complain("only one address, please", arg);
+            address = arg;
+            continue;
+        }
+        if (i + 1 == args.len) return complain("unknown option, or its value is missing", arg);
+        i += 1;
+        const value = args[i];
+        if (std.mem.eql(u8, arg, "--username")) {
+            username = value;
+        } else if (std.mem.eql(u8, arg, "--password-file")) {
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, value, arena, .limited(4096)) catch |err|
+                return complain(@errorName(err), value);
+            password = bytes[0 .. std.mem.indexOfAny(u8, bytes, "\r\n") orelse bytes.len];
+        } else if (std.mem.eql(u8, arg, "--colour") or std.mem.eql(u8, arg, "--color")) {
+            const modes = std.StaticStringMap(?tui.theme.Depth).initComptime(.{
+                .{ "rgb", .rgb }, .{ "256", .indexed }, .{ "none", .mono }, .{ "auto", null },
+            });
+            depth = modes.get(value) orelse return complain("unknown colour mode", value);
+        } else return complain("unknown option", arg);
+    }
+
+    if (address) |given| {
+        const text = if (std.mem.startsWith(u8, given, "http://")) given[7..] else given;
+        if (std.mem.startsWith(u8, text, "https:")) return complain("https is not supported; use a tunnel or http", given);
+        const host_port = std.mem.trimEnd(u8, text, "/");
+        const colon = std.mem.lastIndexOfScalar(u8, host_port, ':');
+        const host = host_port[0 .. colon orelse host_port.len];
+        const port = if (colon) |c| std.fmt.parseInt(u16, host_port[c + 1 ..], 10) catch return complain("bad port", given) else 8080;
+        if (host.len == 0) return complain("bad address", given);
+        // The login in the config file belongs to another daemon.
+        return .{ .host = host, .port = port, .username = username orelse "admin", .password = password, .depth = depth };
+    }
+    const config = varuna.config.loadDefault(arena) catch |err| return complain("cannot read the config file", @errorName(err));
+    const d = config.value.daemon;
+    return .{
+        .host = if (std.mem.eql(u8, d.api_bind, "0.0.0.0")) "127.0.0.1" else d.api_bind,
+        .port = d.api_port,
+        .username = username orelse d.api_username,
+        .password = password orelse d.api_password,
+        .depth = depth,
+    };
+}
+
+fn complain(what: []const u8, value: []const u8) error{Reported} {
+    std.debug.print("varuna-tui: {s}: {s}\n\n{s}", .{ what, value, usage });
+    return error.Reported;
+}

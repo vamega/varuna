@@ -60,6 +60,42 @@ Reasoning:
 Follow-up triggers:
 - If the call shows up in a latency profile, move it to a worker thread.
 
+### 2026-12-23: Build The Terminal Client On libvaxis, Outside The Normal Build
+
+Context:
+`varuna-tui` needs a terminal library, and its screens must be testable without a person looking at them.
+
+Decision:
+- Use libvaxis for the client and Ghostty's terminal emulator for the test harness. Both are pinned by commit and hash, without a fork.
+- Build them only in a nested build with `-Dtui=client` or `-Dtui=harness`. `zig build` and `zig build test` neither fetch nor compile them.
+
+Reasoning:
+- Five libraries were tried with Zig 0.17.1. With zigzag, the runner-up, a torrent name with escape sequences erased the screen. libvaxis dropped them. Torrent names come from strangers.
+- The emulator shares no code with libvaxis except the Unicode tables, so the two do not hide each other's mistakes.
+- A lazy package is fetched as soon as `build.zig` asks for it, whatever step runs. Only a nested build keeps the daemon's build small.
+
+Follow-up triggers:
+- `zig build test` does not cover the client. A change to the WebAPI needs `zig build test-tui-pty` as well.
+
+### 2026-12-23: Stop One Torrent On A Disk Error
+
+Context:
+Disk errors were logged and dropped. A failed write was downloaded and written again without limit, a failed fsync was retried at the next interval, and a recheck counted unreadable pieces as missing.
+
+Decision:
+- One classification function (`disk_failure.classify`) and one failure path (`disk_io.failTorrent`, then `TorrentSession.checkDiskFailure`) serve every read, write, sync, and recheck.
+- Retries belong to the single operation: 250 ms, 1 s, 4 s, then the torrent stops. While any operation is waiting to retry, the torrent claims no new pieces, so the operations in flight bound the total.
+- A failed fsync is never retried. Linux may drop the dirty pages and report success the next time.
+- A torrent id is not reused while any write, read, sync, hash, or web-seed transfer that could carry it is in flight. This replaces a generation number in every key.
+- Only an fsync makes a piece eligible for the resume DB. A pause keeps the list of unsynced pieces, and resume verifies them.
+
+Reasoning:
+- Counting retries for each operation needs no reset rule: an operation that succeeds is gone. A torrent-wide counter must decide which success clears it.
+- A generation would have to pass through the pending-write map, the read list, the hasher queue, and the sync context. Checking for in-flight work is one function, and the only cost is an extra slot in the torrent list.
+
+Follow-up triggers:
+- Hung I/O or many torrents on one disk in practice: add per-operation deadlines, then group torrents by `st_dev`.
+
 ### 2026-04-02: Simplify TorrentSession To The Daemon Runtime Path
 
 Context:
