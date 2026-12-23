@@ -541,7 +541,7 @@ test "a web seed that answers after its timeout does not write into the freed pi
     const torrent_id = try el.addTorrent(&session, &pieces, &.{-1}, @splat('p'));
     const seeds = try allocator.create(WebSeedManager); // owned by the event loop
     seeds.* = try WebSeedManager.init(allocator, &.{url}, "x.bin", false, session.metainfo.files, piece_len, piece_len);
-    el.getTorrentContext(torrent_id).?.web_seed_manager = seeds;
+    try el.setWebSeeds(torrent_id, seeds);
 
     const conn = for (0..patience) |_| {
         try tickLoop(&el);
@@ -591,7 +591,7 @@ test "the web seed requests of a removed torrent end at once" {
         const torrent_id = try el.addTorrent(&session, &pieces, &.{-1}, @splat('p'));
         const seeds = try allocator.create(WebSeedManager); // owned by the event loop
         seeds.* = try WebSeedManager.init(allocator, &.{url}, "x.bin", false, session.metainfo.files, piece_len, piece_len);
-        el.getTorrentContext(torrent_id).?.web_seed_manager = seeds;
+        try el.setWebSeeds(torrent_id, seeds);
 
         const conn = for (0..patience) |_| {
             try tickLoop(&el);

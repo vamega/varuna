@@ -1477,12 +1477,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 std.log.warn("web seed: failed to init WebSeedManager", .{});
                 return;
             };
-            if (sel.getTorrentContext(tid)) |tc| {
-                tc.web_seed_manager = wsm;
+            if (sel.setWebSeeds(tid, wsm)) {
                 std.log.info("web seed: initialized {d} seed(s) for torrent {s}", .{
                     wsm.seedCount(), sess.metainfo.name,
                 });
-            } else {
+            } else |err| {
+                std.log.warn("web seed: {s}", .{@errorName(err)});
                 wsm.deinit();
                 self.allocator.destroy(wsm);
             }
