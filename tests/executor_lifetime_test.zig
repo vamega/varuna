@@ -190,11 +190,11 @@ test "a timed-out HTTP request reports at once and leaves its slot usable" {
     const conn = try h.acceptRequest(server);
     defer posix.close(conn);
 
-    var healthy = Outcome{};
-    _ = try h.executor.submit(httpJob(&healthy, url, null));
     h.executor.slots[0].deadline = 0;
     h.executor.tick();
     try testing.expectEqual(@as(?anyerror, error.RequestTimedOut), stalled.err);
+    var healthy = Outcome{};
+    _ = try h.executor.submit(httpJob(&healthy, url, null));
 
     // The late answer must reach neither the finished request nor its successor.
     _ = posix.send(conn, "HTTP/1.1 404 No\r\nContent-Length: 4\r\n\r\nlate", posix.MSG.NOSIGNAL) catch 0;
