@@ -13,8 +13,10 @@ pub fn available(path: []const u8) ?u64 {
         blocks: u64,
         bfree: u64,
         bavail: u64,
-        rest: [9]u64,
+        rest: [10]u64,
     };
+    // The kernel writes all of it.
+    comptime std.debug.assert(@sizeOf(Statfs) == 120);
     var dir = path;
     while (dir.len > 0) {
         const dir_z = std.posix.toPosixPath(dir) catch return null;
