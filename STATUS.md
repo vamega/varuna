@@ -69,6 +69,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ### Storage & Resume
 - SQLite resume state: WAL mode, prepared statements, background thread. Daemon persists completions every ~5s.
+- **Torrents survive a restart**: `src/storage/torrent_store.zig` holds everything the user set, `torrent_store_writer.zig` writes it on one thread, and `src/daemon/torrent_restorer.zig` reads it back. Files are moved or deleted only after the database knows. Disk errors and unsynced pieces are saved too, and only those pieces are read again. `zig build test-torrent-store` kills the daemon at every database write; `zig build test-restart-e2e` does it with real processes. See [the report](progress-reports/2026-12-23-restore-torrents.md).
 - Bundled SQLite option: `-Dsqlite=bundled` or `-Dsqlite=system`.
 - Resume fast path: loads known-complete pieces from SQLite, skips SHA-1 rehashing. Now integrated with `AsyncRecheck` — known-complete pieces are skipped without io_uring reads.
 - Session-owned metadata arena: `Session.load` now allocates torrent bytes, metainfo, layout, and manifest from one arena and frees them as a unit on session teardown.
@@ -331,10 +332,10 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 ## Known Issues
 
 - **Later torrents may find no peers from the tracker** (found 2026-12-23, cause not known). With one tracker, one seeding and one downloading daemon, the first torrent downloads. A second one that is added later stays at 0 connections, the tracker does not list the downloading daemon for it, and `torrents/reannounce` does not help.
-- **A restarted daemon does not list its torrents again** (found 2026-12-23). Nothing calls `SessionManager.addTorrent` at startup. Categories and tags come back.
+- **Download limits barely work on fast links** (found 2026-12-23). A limit of 1 MiB/s let 14 MiB through in 1.3 s on loopback. The limit is only checked before requests are sent, and `TokenBucket` cannot owe anything for blocks that arrive after it is empty.
+- **Magnet links may never fetch their metadata** (from reading the code, not tested). `SessionManager.tickSessions` integrates only sessions in `.checking`, and a magnet link waits in `.metadata_fetching`.
 - Disk I/O that never completes (a hung NFS mount or a dying drive) is not detected: the torrent waits, and its requests keep their queue slots. A fix needs a deadline and a cancel for each disk operation.
 - Torrents on the same broken disk each find the error on their own. Stopping them together needs grouping by `st_dev`, and so does a request limit for each disk.
-- A disk error is not stored in the resume DB. After a daemon restart the torrent starts again and stops again if the disk is still bad.
 - `epoll_mmap` and `kqueue_mmap` can die from SIGBUS on a disk error, which stops every torrent.
 - **`bind_device` is silently bypassed by the threadpool DNS backend (the build default).** `network.bind_device = "wg0"` is correctly applied to peer connections (TCP listen + connect), uTP / DHT UDP listener, RPC server accept, HTTP tracker client, and UDP tracker client — but DNS queries via the default `-Ddns=threadpool` backend leak out the default route. `getaddrinfo` owns its own UDP socket internally and offers no hook for the application to apply `SO_BINDTODEVICE`. Workaround: build with `-Ddns=c_ares`, which registers an `ares_set_socket_callback` on the c-ares channel that calls `applyBindDevice` for every UDP/TCP socket the channel opens, or build with `-Ddns=custom`, where `HttpExecutorOf(IO)` and `UdpTrackerExecutorOf(IO)` now use `DnsResolverOf(IO).resolveAsync()` and apply bind_device through `io.setsockopt` before DNS connect/send. The default threadpool leak remains tracked because it is still the build default. (Updated 2026-05-02)
 - **The epoll backends ignore `ConnectOp.deadline_ns`**, so a connect there ends only when the kernel gives up or the socket is closed. On io_uring an expired deadline reports `error.OperationCanceled`, not `error.ConnectionTimedOut` as `io_interface.zig` says. Only kqueue and SimIO match the contract.
