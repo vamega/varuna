@@ -187,8 +187,8 @@ stops the daemon at every write.
 | A `files` list with one entry loses its folder | fixed | 9, 12, 15 with its switch |
 | One block is requested again and again: 91 times the size of a torrent downloaded | fixed | 2, 4, 5 |
 | A piece is fetched again while it is hashed or written | open, `repeated_requests` | 2, 5, 61 with its switch |
-| A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | open, `early_calls` | 73, 354 with its switch |
-| A tag or limit that is removed right after the torrent was added comes back (`adoptStarted`) | open, `cleared_settings` | 725 on 746e093 |
+| A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | fixed | 73, 354 |
+| A tag or limit that is removed right after the torrent was added comes back (`adoptStarted`) | fixed | 725 on 746e093 |
 | The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
 | Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
 | Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |
