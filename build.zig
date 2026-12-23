@@ -1629,6 +1629,12 @@ pub fn build(b: *std.Build) void {
     web_seed_e2e_cmd.addPassthruArgs();
     web_seed_e2e_step.dependOn(&web_seed_e2e_cmd.step);
 
+    const ctl_e2e_step = b.step("test-ctl-e2e", "Run varuna-ctl against a real daemon");
+    const ctl_e2e_cmd = b.addRunArtifact(automation_exe);
+    ctl_e2e_cmd.addArg("ctl");
+    ctl_e2e_cmd.step.dependOn(b.getInstallStep());
+    ctl_e2e_step.dependOn(&ctl_e2e_cmd.step);
+
     const selective_download_step = b.step("test-selective-download", "Run selective file priority integration scenario");
     const selective_download_cmd = b.addRunArtifact(automation_exe);
     selective_download_cmd.addArgs(&.{ "selective-download", "--skip-build" });

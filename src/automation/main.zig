@@ -283,6 +283,8 @@ pub fn main(init: std.process.Init) !void {
         try runDaemonSeed(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "web-seed")) {
         try runWebSeed(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "ctl")) {
+        try runCtl(&shell);
     } else if (std.mem.eql(u8, args[1], "selective-download")) {
         try runSelectiveDownload(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "e2e-downloads")) {
@@ -321,6 +323,7 @@ fn printUsage() void {
         \\  daemon-swarm   run tools-seeder to daemon-downloader smoke test
         \\  daemon-seed    verify daemon can serve after completing a download
         \\  web-seed       run the BEP 19 web seed integration scenarios
+        \\  ctl            run varuna-ctl against a real daemon
         \\  selective-download run selective file priority integration scenario
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
@@ -1950,6 +1953,70 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         try deleteAllTorrents(shell, api_port, sid);
     }
     std.debug.print("web seed scenarios PASSED\nwork dir: {s}\n", .{work_dir});
+}
+
+/// Values with `&`, `+` and `%` must reach the daemon whole, and a refused
+/// request must give a non-zero exit code.
+fn runCtl(shell: *Shell) !void {
+    const work_dir = try shell.createTempDir("varuna-ctl");
+    const api_port = try shell.envPortOrFree("API_PORT");
+    const peer_port = try shell.envPortOrFree("PEER_PORT");
+    try shell.writeFile(try shell.path(&.{ work_dir, "varuna.toml" }), try shell.fmt(
+        \\[daemon]
+        \\api_port = {d}
+        \\api_bind = "127.0.0.1"
+        \\api_username = "admin"
+        \\api_password = "a+b&c=%41"
+        \\
+        \\[storage]
+        \\data_dir = "{s}"
+        \\resume_db = ":memory:"
+        \\
+        \\[network]
+        \\port_min = {d}
+        \\port_max = {d}
+        \\dht = false
+        \\pex = false
+        \\
+    , .{ api_port, work_dir, peer_port, peer_port }));
+    var daemon = try startDaemon(shell, work_dir, "ctl", null);
+    defer daemon.stop();
+    try shell.waitForService(&daemon, api_port, 20_000);
+
+    const hash = "0102030405060708091011121314151617181920";
+    const save_path = try shell.path(&.{ work_dir, "a&b+c" });
+    try ctlExpect(shell, work_dir, &.{ "add", "--magnet", "magnet:?xt=urn:btih:" ++ hash ++ "&dn=AT%26T&tr=http%3A%2F%2F127.0.0.1%3A1%2Fa", "--save-path", save_path }, "ok");
+    try ctlExpect(shell, work_dir, &.{ "status", hash }, "\"name\":\"AT&T\"");
+    try ctlExpect(shell, work_dir, &.{ "status", hash }, save_path);
+
+    const list = try shell.path(&.{ work_dir, "list.p2p" });
+    try shell.writeFile(list, "AT&T:1.0.0.0-1.0.0.255\nB+C:2.0.0.0-2.0.0.255\n");
+    try ctlExpect(shell, work_dir, &.{ "import-banlist", list }, "\"imported\":2");
+
+    for ([_][]const []const u8{
+        &.{ "pause", "0000000000000000000000000000000000000000" },
+        &.{ "--password", "a b&c=%41", "version" },
+        &.{ "version", "extra" },
+        &.{ "shutdown", "--timeout", "soon" },
+    }) |args| {
+        if (ctlExpect(shell, work_dir, args, "")) |_| return error.CtlHidAnError else |err| switch (err) {
+            error.CommandFailed => {},
+            else => return err,
+        }
+    }
+    try ctlExpect(shell, work_dir, &.{ "shutdown", "--timeout", "0" }, "Shutdown initiated");
+    std.debug.print("varuna-ctl scenarios PASSED\nwork dir: {s}\n", .{work_dir});
+}
+
+fn ctlExpect(shell: *Shell, config_dir: []const u8, args: []const []const u8, needle: []const u8) !void {
+    const exe = try shell.path(&.{ shell.root, "zig-out/bin/varuna-ctl" });
+    const argv = try std.mem.concat(shell.allocator, []const u8, &.{ &.{exe}, args });
+    defer shell.allocator.free(argv);
+    const result = try shell.execCapture(argv, .{ .cwd = config_dir });
+    defer result.deinit(shell.allocator);
+    if (std.mem.indexOf(u8, result.stdout, needle) != null) return;
+    std.debug.print("expected {s} in: {s}\n", .{ needle, result.stdout });
+    return error.UnexpectedCtlOutput;
 }
 
 fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {

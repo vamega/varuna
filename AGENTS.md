@@ -111,6 +111,7 @@ Core commands:
 - `zig build perf-real-torrents -- ...`
 - `zig build perf-real-torrent-parity -- ...`
 - `zig build test-web-seed-e2e`
+- `zig build test-ctl-e2e`
 - `zig build validate-strace -- <strace-summary-file>`
 - `zig build trace-syscalls -- ...`
 - `zig build perf-stat -- ...`
