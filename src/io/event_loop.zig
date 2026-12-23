@@ -267,6 +267,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         // second signal forces immediate shutdown.
         signal_fd: posix.fd_t = -1,
         signal_completion: io_interface.Completion = .{},
+        signal_pending: bool = false,
 
         // Accept socket for seeding (-1 if not seeding)
         listen_fd: posix.fd_t = -1,
@@ -275,10 +276,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         // storage; the callback rearms after each completion.
         accept_completion: io_interface.Completion = .{},
         accept_addr: io_interface.AcceptAddressBuffer = .{},
-        /// Tracking completion for cancelling the pending accept during
-        /// `stopTcpListener`. Lives on the EventLoop because the cancel
-        /// CQE must arrive before the accept's `accept_completion` is
-        /// reused.
+        accept_pending: bool = false,
+        /// Ends the accept in `deinit`, which does not own `listen_fd`.
         accept_cancel_completion: io_interface.Completion = .{},
 
         // uTP over UDP: single UDP socket + connection multiplexer
@@ -335,6 +334,13 @@ pub fn EventLoopOf(comptime IO: type) type {
         tick_timeout_completion: io_interface.Completion = .{},
         timer_pending: bool = false,
         timer_callbacks: std.ArrayList(TimerCallback) = std.ArrayList(TimerCallback).empty,
+
+        /// Cancels in flight that `deinit` has submitted.
+        shutdown_cancels: u8 = 0,
+        shutdown_timer_cancels: [2]io_interface.Completion = @splat(.{}),
+        /// Metadata fetches that were destroyed, but still have operations in
+        /// flight.
+        ending_fetches: usize = 0,
 
         // Pending disk writes: track buffers that io_uring is writing to disk.
         pending_writes: std.AutoHashMapUnmanaged(u32, PendingWrite),
@@ -523,6 +529,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             const signal = @import("signal.zig");
             const fd = try signal.createSignalFd();
             self.signal_fd = fd;
+            self.signal_pending = true;
+            errdefer self.signal_pending = false;
             try self.io.poll(
                 .{ .fd = fd, .events = posix.POLL.IN },
                 &self.signal_completion,
@@ -543,6 +551,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const signal = @import("signal.zig");
+            self.signal_pending = false;
+            if (self.signal_fd < 0) return .disarm; // closed by `deinit`
             signal.consume(self.signal_fd);
             if (self.draining) {
                 log.info("second shutdown signal received, forcing immediate exit", .{});
@@ -560,6 +570,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.draining = true;
             self.drain_deadline = self.clock.now() + @as(i64, @intCast(self.shutdown_timeout));
             // Re-arm so a second signal during drain forces immediate exit.
+            self.signal_pending = true;
             return .rearm;
         }
 
@@ -653,15 +664,11 @@ pub fn EventLoopOf(comptime IO: type) type {
             // pending io_uring operations that reference our buffers.
             // Do NOT free buffers yet -- the kernel may still be
             // completing cancelled SQEs that reference them.
-            if (self.listen_fd >= 0) {
-                self.listen_fd = -1;
-                self.io.cancel(
-                    .{ .target = &self.accept_completion },
-                    &self.accept_cancel_completion,
-                    null,
-                    ignoredCancelComplete,
-                ) catch {};
-            }
+            self.listen_fd = -1;
+            if (self.accept_pending) self.cancelForShutdown(&self.accept_completion, &self.accept_cancel_completion);
+            self.timer_callbacks.clearRetainingCapacity();
+            if (self.timeout_pending) self.cancelForShutdown(&self.wake_timeout_completion, &self.shutdown_timer_cancels[0]);
+            if (self.timer_pending) self.cancelForShutdown(&self.tick_timeout_completion, &self.shutdown_timer_cancels[1]);
             for (self.peers, 0..) |*peer, slot_index| {
                 // Clean up uTP slot state
                 if (peer.transport == .utp) {
@@ -674,7 +681,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
                 if (peer.fd >= 0) {
                     const slot: u16 = @intCast(slot_index);
-                    self.freeAllPendingSends(slot);
+                    self.abandonPendingSends(slot);
                     const embedded_completions = peerEmbeddedCompletionCount(peer);
                     if (embedded_completions > 0 and peer.state != .disconnecting) {
                         peer.state = .disconnecting;
@@ -687,14 +694,18 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             // Note: listen_fd is NOT closed here -- it is owned by the caller
             // (e.g. net.Server in client.zig) and will be closed by the caller's defer.
+            // The descriptors are forgotten first, because callbacks can run
+            // inside `closeSocket`.
             if (self.udp_fd >= 0) {
-                self.io.closeSocket(self.udp_fd);
+                const fd = self.udp_fd;
                 self.udp_fd = -1;
+                self.io.closeSocket(fd);
             }
             if (self.signal_fd >= 0) {
                 @import("signal.zig").releaseSignalFd();
-                self.io.closeSocket(self.signal_fd);
+                const fd = self.signal_fd;
                 self.signal_fd = -1;
+                self.io.closeSocket(fd);
             }
 
             // ── Phase 2: Drain the ring ──────────────────────────────
@@ -708,11 +719,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             self.http_executor = null;
             self.udp_tracker_executor = null;
-            self.drainRemainingCqes();
-
-            // Clean up active async state machines (metadata fetch, recheck)
             self.cancelMetadataFetch();
             self.cancelAllRechecks();
+            self.drainRemainingCqes();
 
             // Free the shared metadata-assembly buffer (Stage 4 zero-alloc).
             if (self.metadata_assembly_buffer) |buf| {
@@ -854,7 +863,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// buffers we're about to free.
         fn drainRemainingCqes(self: *Self) void {
             var drain_rounds: u32 = 0;
-            while (drain_rounds < 256 and self.pendingBufferOperations() > 0) : (drain_rounds += 1) {
+            // Every operation was ended, so this comes to an end. The limit is
+            // only there to report a bug instead of hanging.
+            while (drain_rounds < 100_000 and self.pendingBufferOperations() > 0) : (drain_rounds += 1) {
                 self.io.tick(1) catch break;
             }
             // Best-effort non-blocking sweep.
@@ -865,12 +876,12 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             if (self.pendingBufferOperations() > 0) {
                 log.warn(
-                    "event loop shutdown left tracked resources pending (writes={d}, sends={d}, reads={d}, timeout_pending={})",
+                    "event loop shutdown left operations in flight (writes={d}, sends={d}, reads={d}, total={d})",
                     .{
                         self.pending_writes.count(),
                         self.pending_sends.items.len,
                         self.pending_reads.items.len,
-                        self.timeout_pending,
+                        self.pendingBufferOperations(),
                     },
                 );
             }
@@ -878,8 +889,30 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         fn pendingBufferOperations(self: *const Self) usize {
             var count = self.pending_writes.count() + self.pending_sends.items.len + self.pending_reads.items.len;
-            if (self.timeout_pending) count += 1;
+            count += self.utp_recv_active + self.utp_send_inflight;
+            count += self.shutdown_cancels + self.ending_fetches + self.open_rechecks + self.syncs_in_flight;
+            for ([_]bool{ self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
+                count += @intFromBool(pending);
+            }
+            for (self.peers) |*peer| count += peerEmbeddedCompletionCount(peer);
             return count;
+        }
+
+        fn cancelForShutdown(self: *Self, target: *io_interface.Completion, c: *io_interface.Completion) void {
+            self.shutdown_cancels += 1;
+            self.io.cancel(.{ .target = target }, c, self, shutdownCancelComplete) catch {
+                self.shutdown_cancels -= 1;
+            };
+        }
+
+        fn shutdownCancelComplete(
+            userdata: ?*anyopaque,
+            _: *io_interface.Completion,
+            _: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            self.shutdown_cancels -= 1;
+            return .disarm;
         }
 
         // ── Torrent management ─────────────────────────────────
@@ -1458,6 +1491,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self,
                 peer_handler.peerSocketCompleteFor(Self),
             ) catch |err| {
+                peer.connect_pending = false;
                 self.removePeer(slot);
                 return err;
             };
@@ -1958,34 +1992,16 @@ pub fn EventLoopOf(comptime IO: type) type {
             log.info("TCP listener started on port {d}", .{self.port});
         }
 
-        /// Stop the TCP listener. Cancels the pending ACCEPT,
-        /// then closes the listen socket via io_uring. Setting listen_fd = -1
-        /// immediately ensures the dispatch loop ignores stale CQEs.
+        /// Stop the TCP listener. Closing the socket also ends the accept.
+        /// `listen_fd` is -1 before that, so its callback knows to stop.
         pub fn stopTcpListener(self: *Self) void {
             if (self.listen_fd < 0) return;
             const fd = self.listen_fd;
             self.listen_fd = -1;
 
-            // Cancel the in-flight accept on the io_interface ring.
-            self.io.cancel(
-                .{ .target = &self.accept_completion },
-                &self.accept_cancel_completion,
-                null,
-                ignoredCancelComplete,
-            ) catch {};
             self.io.closeSocket(fd);
 
             log.info("TCP listener stopped", .{});
-        }
-
-        /// No-op callback used when we don't care about a cancel result —
-        /// e.g. the accept cancel during `stopTcpListener`.
-        fn ignoredCancelComplete(
-            _: ?*anyopaque,
-            _: *io_interface.Completion,
-            _: io_interface.Result,
-        ) io_interface.CallbackAction {
-            return .disarm;
         }
 
         /// Ensure listeners match the current transport disposition.
@@ -2070,9 +2086,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.unmarkIdle(slot);
             self.unmarkActivePeer(slot);
 
-            // Free any tracked send buffers before closing the fd. Ghost
-            // PendingSends stay claimed until their CQEs arrive.
-            self.freeAllPendingSends(slot);
+            self.abandonPendingSends(slot);
 
             const torrent_id = peer.torrent_id;
             const embedded_completions = peerEmbeddedCompletionCount(peer);
@@ -2222,13 +2236,14 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// no I/O completes. This allows the caller to do periodic work.
         pub fn submitTimeout(self: *Self, timeout_ns: u64) !void {
             if (self.timeout_pending) return; // previous timeout still in flight
+            self.timeout_pending = true;
+            errdefer self.timeout_pending = false;
             try self.io.timeout(
                 .{ .ns = timeout_ns },
                 &self.wake_timeout_completion,
                 self,
                 wakeTimeoutComplete,
             );
-            self.timeout_pending = true;
         }
 
         fn wakeTimeoutComplete(
@@ -2785,6 +2800,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Cancel and destroy an active metadata fetch. Safe to call if none is active.
         pub fn cancelMetadataFetch(self: *Self) void {
             if (self.metadata_fetch) |mf| {
+                self.ending_fetches += 1;
+                mf.ending_count = &self.ending_fetches;
                 mf.destroy();
                 self.metadata_fetch = null;
             }
@@ -2989,9 +3006,13 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (!isIdleCandidate(peer)) return;
             if (peer.idle_peer_index != null) return;
 
+            const policy = @import("peer_policy.zig");
+            // Another peer may have finished the current piece of this one,
+            // which leaves the prefetched pieces without anyone in charge.
+            if (policy.hasPrefetchedPiece(peer)) return policy.promoteNextPieceOrMarkIdle(self, slot);
+
             // Try to claim a piece and start the download immediately rather than
             // waiting for the next tick's processIdlePeers pass.
-            const policy = @import("peer_policy.zig");
             if (self.getTorrentContext(peer.torrent_id)) |tc| {
                 if (!tc.upload_only and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
                     if (tc.piece_tracker) |pt| {
@@ -3066,6 +3087,10 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn submitAccept(self: *Self) !void {
             if (self.listen_fd < 0) return;
+            // Still ending on the previous listener. Its callback comes here.
+            if (self.accept_pending) return;
+            self.accept_pending = true;
+            errdefer self.accept_pending = false;
             try self.io.accept(
                 .{ .fd = self.listen_fd, .multishot = true, .addr = &self.accept_addr },
                 &self.accept_completion,
@@ -3126,52 +3151,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             return id;
         }
 
-        pub const PartialSendResult = enum {
-            resubmitted,
-            complete,
-            failed,
-        };
-
-        /// Handle partial send for a tracked PendingSend: re-submit remaining bytes
-        /// via the io_interface backend on the same completion.
-        pub fn handlePartialSend(self: *Self, ps: *PendingSend, bytes_sent: usize) PartialSendResult {
-            ps.sent += bytes_sent;
-            switch (ps.storage) {
-                .owned => |owned| {
-                    if (ps.sent < owned.buf.len) {
-                        const remaining = owned.buf[ps.sent..];
-                        self.io.send(
-                            .{ .fd = self.peers[ps.slot].fd, .buf = remaining },
-                            &ps.completion,
-                            self,
-                            peer_handler.pendingSendCompleteFor(Self),
-                        ) catch {
-                            return .failed;
-                        };
-                        self.peers[ps.slot].send_pending = true;
-                        return .resubmitted;
-                    }
-                },
-                .vectored => |state| {
-                    if (state.advance(bytes_sent)) {
-                        self.io.sendmsg(
-                            .{ .fd = self.peers[ps.slot].fd, .msg = &state.msg },
-                            &ps.completion,
-                            self,
-                            peer_handler.pendingSendCompleteFor(Self),
-                        ) catch {
-                            return .failed;
-                        };
-                        self.peers[ps.slot].send_pending = true;
-                        return .resubmitted;
-                    }
-                },
-                .ghost => return .complete, // peer was removed; the CQE will route through the peer-freed branch in handleSendResult
-                .free => unreachable, // active PendingSend can't be in `free` state
-            }
-            return .complete;
-        }
-
         /// Find a PendingSend by (slot, send_id). Returns null if not present.
         pub fn findPendingSend(self: *Self, slot: u16, send_id: u32) ?*PendingSend {
             for (self.pending_sends.items) |ps| {
@@ -3195,41 +3174,27 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
-        /// Mark all pending sends for a peer as ghosts (buffer freed,
-        /// pool slot retained until CQE fires). Called during peer
-        /// removal. The entries stay in `pending_sends` so that when
-        /// the in-flight send's CQE eventually arrives — possibly with
-        /// a -EBADF / BrokenPipe error after the fd close, possibly
-        /// successfully if the kernel already flushed — the callback's
-        /// peer-freed branch can find the (slot, send_id) entry and
-        /// route through `releasePendingSend(.ghost)` for the final
-        /// pool release.
-        ///
-        /// Eagerly returning the pool slot here would be a UAF: the
-        /// SimIO/RealIO completion heap still references the
-        /// Completion, and the next pool claim would re-hand-out the
-        /// slot to a different peer's send. When the original send
-        /// finally fires, the @fieldParentPtr recovery would resolve
-        /// to the new peer's data — wrong-peer trust adjustments,
-        /// double-free of the new peer's buffer, etc.
-        fn freeAllPendingSends(self: *Self, slot: u16) void {
-            for (self.pending_sends.items) |ps| {
-                if (ps.slot == slot) {
-                    self.markPendingSendGhost(ps);
+        /// Give up all sends of a peer that is about to be removed. One that is
+        /// in flight stays in `pending_sends` until its callback, because the
+        /// kernel still has its completion and reads its buffer.
+        fn abandonPendingSends(self: *Self, slot: u16) void {
+            var i = self.pending_sends.items.len;
+            while (i > 0) {
+                i -= 1;
+                const ps = self.pending_sends.items[i];
+                if (ps.slot != slot or ps.abandoned) continue;
+                if (ps.in_flight) {
+                    ps.abandoned = true;
+                } else {
+                    self.releasePendingSend(ps);
+                    _ = self.pending_sends.swapRemove(i);
                 }
             }
         }
 
         pub fn hasPendingSendForSlot(self: *const Self, slot: u16) bool {
             for (self.pending_sends.items) |ps| {
-                if (ps.slot == slot) return true;
-            }
-            return false;
-        }
-
-        fn hasPendingSendForSlotExcept(self: *const Self, slot: u16, excluded: *const PendingSend) bool {
-            for (self.pending_sends.items) |ps| {
-                if (ps != excluded and ps.slot == slot) return true;
+                if (ps.slot == slot and !ps.abandoned) return true;
             }
             return false;
         }
@@ -3251,40 +3216,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                     }
                 },
                 .vectored => |state| self.releaseVectoredSendState(state),
-                .ghost => {
-                    // Buffer was already freed by `freeAllPendingSends` when
-                    // the peer was removed mid-send. The pool slot was kept
-                    // claimed until now (CQE fired) so SimIO/RealIO's heap
-                    // reference to `completion` resolved cleanly. Pool
-                    // release below is the only remaining cleanup.
-                },
                 .free => unreachable, // releasing an already-released PendingSend
             }
             self.pending_send_pool.release(pending_send);
-        }
-
-        /// Mark a PendingSend as a "ghost": free its buffer (peer is
-        /// gone, the bytes are dead) but keep the pool slot claimed
-        /// until the in-flight CQE fires. This avoids a UAF where the
-        /// pool would re-hand the slot to a new caller before SimIO/
-        /// RealIO finishes with the original Completion. The CQE
-        /// callback (`handleSendResult` peer-freed branch) drives the
-        /// final pool release via `freeOnePendingSend` →
-        /// `releasePendingSend(.ghost)`.
-        fn markPendingSendGhost(self: *Self, pending_send: *PendingSend) void {
-            switch (pending_send.storage) {
-                .owned => |owned| {
-                    if (owned.small_slot) |small_slot| {
-                        self.small_send_pool.release(small_slot);
-                    } else {
-                        self.allocator.free(owned.buf);
-                    }
-                },
-                .vectored => |state| self.releaseVectoredSendState(state),
-                .ghost => return, // idempotent: already marked
-                .free => unreachable, // marking an already-released PendingSend
-            }
-            pending_send.storage = .ghost;
         }
 
         /// Claim a PendingSend slot from the per-EventLoop pool and append it to
@@ -3306,41 +3240,75 @@ pub fn EventLoopOf(comptime IO: type) type {
             return slot;
         }
 
-        /// Submit the in-flight send for a PendingSend through the io_interface
-        /// backend on the PendingSend's embedded completion. Picks `io.send` or
-        /// `io.sendmsg` based on the storage variant.
+        /// Send `ps` after everything else that was submitted for its peer.
         ///
-        /// Lifetime note: for the vectored variant, `ps.storage.vectored` is a
-        /// heap-allocated `*VectoredSendState` from `vectored_send_pool` and the
-        /// `&state.msg` pointer the kernel sees outlives the SQE because (a) the
-        /// PendingSend itself has a stable heap address (carrying the Completion
-        /// the kernel CQE references), and (b) the VectoredSendState is only
-        /// freed by `freeOnePendingSend(slot, send_id)` after the CQE arrives.
+        /// Only one send of a connection is in flight at a time. A send can be
+        /// short, and the kernel gives no order to sends that wait for space
+        /// in the socket, so a second one could end up inside the first.
         pub fn submitPendingSend(self: *Self, ps: *PendingSend) !void {
             const peer = &self.peers[ps.slot];
-            peer.send_pending = true;
+            if (peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) {
+                peer.send_pending = true;
+                return;
+            }
+            try self.startPendingSend(ps);
+        }
+
+        /// Start the oldest send that waits for its turn, once the one before
+        /// it has ended.
+        pub fn submitNextPendingSend(self: *Self, slot: u16) !void {
+            var next: ?*PendingSend = null;
+            for (self.pending_sends.items) |ps| {
+                if (ps.slot != slot or ps.abandoned) continue;
+                std.debug.assert(!ps.in_flight);
+                // Send ids wrap around.
+                if (next == null or @as(i32, @bitCast(ps.send_id -% next.?.send_id)) < 0) next = ps;
+            }
+            if (next) |ps| try self.startPendingSend(ps);
+        }
+
+        fn hasSendInFlight(self: *const Self, slot: u16) bool {
+            for (self.pending_sends.items) |ps| {
+                if (ps.slot == slot and ps.in_flight and !ps.abandoned) return true;
+            }
+            return false;
+        }
+
+        /// Hand what is left of `ps` to the kernel.
+        fn startPendingSend(self: *Self, ps: *PendingSend) !void {
+            const peer = &self.peers[ps.slot];
+            const callback = peer_handler.pendingSendCompleteFor(Self);
+            ps.in_flight = true;
+            errdefer ps.in_flight = false;
             switch (ps.storage) {
-                .owned => |owned| self.io.send(
-                    .{ .fd = peer.fd, .buf = owned.buf },
+                .owned => |owned| try self.io.send(
+                    .{ .fd = peer.fd, .buf = owned.buf[ps.sent..] },
                     &ps.completion,
                     self,
-                    peer_handler.pendingSendCompleteFor(Self),
-                ) catch |err| {
-                    peer.send_pending = peer.untracked_send_pending or self.hasPendingSendForSlotExcept(ps.slot, ps);
-                    return err;
-                },
-                .vectored => |state| self.io.sendmsg(
+                    callback,
+                ),
+                .vectored => |state| try self.io.sendmsg(
                     .{ .fd = peer.fd, .msg = &state.msg },
                     &ps.completion,
                     self,
-                    peer_handler.pendingSendCompleteFor(Self),
-                ) catch |err| {
-                    peer.send_pending = peer.untracked_send_pending or self.hasPendingSendForSlotExcept(ps.slot, ps);
-                    return err;
-                },
-                .ghost => unreachable, // submitPendingSend is called only on freshly-claimed slots; ghost is a post-removal state
+                    callback,
+                ),
                 .free => unreachable, // active PendingSend can't be in `free` state
             }
+            peer.send_pending = true;
+        }
+
+        /// Account for the bytes that one submission of `ps` has sent. Returns
+        /// true if there is more, which is then on its way.
+        pub fn continuePendingSend(self: *Self, ps: *PendingSend, bytes_sent: usize) !bool {
+            ps.sent += bytes_sent;
+            const more = switch (ps.storage) {
+                .owned => |owned| ps.sent < owned.buf.len,
+                .vectored => |state| state.advance(bytes_sent),
+                .free => unreachable, // active PendingSend can't be in `free` state
+            };
+            if (more) try self.startPendingSend(ps);
+            return more;
         }
 
         pub fn trackPendingSendCopy(self: *Self, slot: u16, send_id: u32, data: []const u8) !*PendingSend {

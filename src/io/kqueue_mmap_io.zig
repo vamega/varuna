@@ -341,13 +341,10 @@ pub const KqueueMmapIO = struct {
     pub fn closeSocket(self: *KqueueMmapIO, fd: posix.fd_t) void {
         self.cancelAllOn(fd);
         const mapping = self.takeMappedRegion(fd);
-        self.pool.submitDetached(.{ .mmap_close = .{
+        self.pool.closeFd(.{ .mmap_close = .{
             .fd = fd,
             .mapping = mapping,
-        } }) catch {
-            if (mapping) |m| posix.munmap(m.base[0..m.len]);
-            posix.close(fd);
-        };
+        } });
     }
 
     fn cancelAllOn(self: *KqueueMmapIO, fd: posix.fd_t) void {

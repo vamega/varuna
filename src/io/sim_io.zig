@@ -25,6 +25,24 @@
 //!   * **No threads, no fds, no syscalls.** Submissions run on the test
 //!     thread; delivery happens during `tick` on the same thread.
 //!
+//!
+//! ## Hostility
+//!
+//! A real kernel is slower, less tidy and less forgiving than a naive
+//! simulation, and the difference hides bugs. So `SimIO` uses the freedom
+//! that the contract in `io_interface.zig` gives it. Driven by the seed, it
+//! delays and reorders completions, does the work of an operation early or
+//! late, returns short transfers, lets operations win the race against a
+//! cancel, and runs callbacks inside `closeSocket`, `cancel` and `connect`.
+//! `Config.hostility` sets how often.
+//!
+//! It also enforces the caller's side of the contract, always: see
+//! `kernel_loans.zig` for borrowed memory. Using or closing a descriptor
+//! after it was closed, submitting a completion that is in flight, and
+//! rearming an operation that was canceled all panic. `deinit` panics if
+//! anything is still in flight, and `checkAllReturned` also finds
+//! descriptors that were never closed.
+//!
 //! See `docs/io-abstraction-plan.md` for the broader design.
 
 const std = @import("std");
@@ -35,6 +53,8 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const kernel_loans = @import("kernel_loans.zig");
+const Loan = kernel_loans.Loan;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
 const Result = ifc.Result;
@@ -48,30 +68,18 @@ pub const Op = ifc.Operation;
 // ── Backend state ─────────────────────────────────────────
 //
 // SimIO stores per-completion bookkeeping in `Completion._backend_state`.
-// It records the heap index so cancel can find the entry without a linear
-// scan, the socket slot the completion is parked on (if any), and an
-// `in_flight` flag.
+// That is only what identifies the operation in flight. Everything else is in
+// the `Loan`, because the caller may have damaged or freed the completion.
 //
-// NOTE on layout: this is a regular struct, not a packed struct. We tried
-// a packed-struct form earlier (heap_index: u32 + in_flight: bool +
-// _padding: u31, total 64 bits / 8 bytes / 8-byte align). Adding
-// `parked_socket_index: u32` pushes the packed bit-width to 96 bits, and
-// Zig 0.15.2 rounds packed-struct alignment up to the smallest
-// power-of-two integer that fits — that's `@alignOf(u128) == 16`, which
-// blows past `backend_state_align = 8` and trips the comptime assert
-// below. The regular-struct form sits at 12 bytes / 4-byte align, well
-// inside the 64-byte / 8-byte budget. Don't try to "fix" this back to
-// packed without verifying alignment against `backend_state_align`.
+// This is a regular struct because a packed one would get the alignment of
+// its backing integer, which may exceed `backend_state_align`.
 
 pub const SimState = struct {
-    /// Index into `pending` while in the heap; `sentinel_index` means
-    /// "not in the heap" (delivered, never submitted, or parked on a
-    /// socket — see `parked_socket_index`).
-    heap_index: u32 = sentinel_index,
-    /// Slot index into `sockets` while parked on a socket waiting for
-    /// data; `sentinel_index` means "not parked".
-    parked_socket_index: u32 = sentinel_index,
-    in_flight: bool = false,
+    /// 1 while in flight. Not a bool, because it must be safe to read when
+    /// the caller has overwritten it.
+    in_flight: u8 = 0,
+    /// `Loan.serial` of the operation in flight.
+    serial: u64 = 0,
 };
 
 comptime {
@@ -84,7 +92,7 @@ inline fn simState(c: *Completion) *SimState {
     return c.backendStateAs(SimState);
 }
 
-/// Sentinel for `heap_index` and `parked_socket_index` ("not present").
+/// Sentinel for heap and socket indices ("not present").
 const sentinel_index: u32 = std.math.maxInt(u32);
 
 // ── Fault injection configuration ─────────────────────────
@@ -139,6 +147,11 @@ pub const FaultConfig = struct {
     fsync_error_probability: f32 = 0.0,
     /// Probability that a connect completes with `error.ConnectionRefused`.
     connect_error_probability: f32 = 0.0,
+    /// Probability that a connect gets no answer at all. It then ends with
+    /// `error.ConnectionTimedOut` at its deadline, or never.
+    connect_stall_probability: f32 = 0.0,
+    /// Added to every connect delivery time.
+    connect_latency_ns: u64 = 0,
     /// Added to every recv delivery time (simulates network latency).
     recv_latency_ns: u64 = 0,
     /// Added to every send delivery time.
@@ -161,6 +174,67 @@ pub const FaultConfig = struct {
     cqe_reorder_window_ticks_max: u32 = 0,
 };
 
+/// How much of its freedom the simulated kernel uses. Everything here is
+/// behaviour that the contract allows, so correct code must survive any
+/// setting. All values are probabilities unless they say otherwise.
+pub const Hostility = struct {
+    /// Hold a completion back for up to `max_delay_ticks` ticks.
+    delay: f32 = 0,
+    max_delay_ticks: u32 = 3,
+    /// Do the work of an operation just before its callback instead of at
+    /// the submit, so that data arrives in a buffer late.
+    late_effect: f32 = 0,
+    /// Transfer less than possible on a stream socket.
+    short_stream: f32 = 0,
+    /// End a connection in order, instead of with a reset.
+    orderly_close: f32 = 0,
+    /// Transfer less than possible on a file.
+    short_file: f32 = 0,
+    /// Let an operation succeed that could have been canceled.
+    cancel_loses: f32 = 0,
+    /// Run a callback inside `closeSocket`, `cancel`, `connect` or a copy
+    /// session operation, as the readiness-based backends do.
+    inline_callback: f32 = 0,
+    /// Fail a submit with `error.SubmissionQueueFull`.
+    submit_failure: f32 = 0,
+    /// Fail an operation with an error that its system call can return.
+    spurious_error: f32 = 0,
+    /// Lose, or duplicate, a datagram.
+    datagram_loss: f32 = 0,
+    /// Give a new descriptor the lowest number that was closed before, as
+    /// the kernel does. Otherwise it gets a number that was never used, and
+    /// then `SimIO` notices when somebody still uses the old one.
+    fd_reuse: f32 = 0,
+
+    /// A tidy kernel, for tests that check the exact behaviour of `SimIO`.
+    pub const none: Hostility = .{};
+
+    /// Never prevents progress, so it is the default.
+    pub const standard: Hostility = .{
+        .delay = 0.25,
+        .late_effect = 0.5,
+        .short_stream = 0.2,
+        .orderly_close = 0.5,
+        .short_file = 0.05,
+        .cancel_loses = 0.5,
+        .inline_callback = 0.2,
+        .fd_reuse = 0.5,
+    };
+
+    /// Also fails operations. Only for simulations that check safety, or
+    /// that expect the code under test to try again.
+    pub const severe: Hostility = blk: {
+        var h = standard;
+        h.delay = 0.5;
+        h.max_delay_ticks = 8;
+        h.submit_failure = 0.02;
+        h.spurious_error = 0.02;
+        h.datagram_loss = 0.1;
+        h.fd_reuse = 1;
+        break :blk h;
+    };
+};
+
 /// Scripted fault for one fd, so a test can break one torrent's disk while
 /// the others stay healthy. `FaultConfig` probabilities apply to every fd.
 pub const FdFault = struct {
@@ -176,7 +250,7 @@ pub const FdFault = struct {
 };
 
 pub const Config = struct {
-    /// Capacity of the pending-completion heap. Submissions past this
+    /// Limit on operations in flight, including parked ones. Submissions past this
     /// capacity fail with `error.PendingQueueFull`.
     pending_capacity: u32 = 4096,
     /// Number of socket slots in the pool. Each `createSocketpair` consumes
@@ -192,6 +266,7 @@ pub const Config = struct {
     /// per-test seed and print it on failure.
     seed: u64 = 0,
     faults: FaultConfig = .{},
+    hostility: Hostility = .standard,
     /// Cap on ops processed per `tick(...)` call. Models real io_uring's
     /// batched CQE behaviour (the kernel returns to userspace after a
     /// finite batch even if more CQEs are ready). Lets the EventLoop's
@@ -212,14 +287,15 @@ pub const Config = struct {
 // sequence numbers from a seeded PRNG produces a deterministic but
 // order-stressing schedule.
 //
-// `result` is the result to deliver when the entry pops.
+// `result` is the result to deliver when the entry pops. If it is null, the
+// work is still to be done, and `perform` produces the result at that point.
 
 const Pending = struct {
     deadline_ns: u64,
     ready_tick: u64,
     seq: u64,
     completion: *Completion,
-    result: Result,
+    result: ?Result,
 };
 
 fn pendingLess(_: void, a: Pending, b: Pending) std.math.Order {
@@ -286,15 +362,37 @@ const RecvQueue = struct {
 pub const SimSocket = struct {
     in_use: bool = false,
     closed: bool = false,
+    datagram: bool = false,
+    listening: bool = false,
+    fd: posix.fd_t = -1,
     /// Slot index of the partner; `sentinel_index` when not paired.
     partner_index: u32 = sentinel_index,
     /// Free-list link when the slot is in the free pool. `sentinel_index`
     /// while the slot is in use.
     next_free: u32 = sentinel_index,
-    /// At most one parked recv per socket. The parked completion is
-    /// `in_flight` but is not in the heap.
-    parked_recv: ?*Completion = null,
+    /// The recv or recvmsg in flight on this socket. At most one.
+    receiver: ?*Completion = null,
+    /// Number of sends that wait for space in the partner's queue.
+    parked_sends: u32 = 0,
     recv_queue: RecvQueue = .{},
+    /// How the connection ends once `recv_queue` is empty and the partner
+    /// has closed: with an error, or with an orderly end of stream.
+    reset: bool = true,
+
+    // Addressed sockets (`bind` / `listen` / `connect`).
+    local: ?net.Address = null,
+    remote: ?net.Address = null,
+    datagrams: std.ArrayListUnmanaged(Datagram) = .empty,
+    /// A datagram reached a port that nobody listens on.
+    refused: bool = false,
+    /// Slots of connections that no accept has taken yet.
+    backlog: std.ArrayListUnmanaged(u32) = .empty,
+    acceptor: ?*Completion = null,
+};
+
+const Datagram = struct {
+    from: net.Address,
+    bytes: []u8,
 };
 
 const SimPipeEndpointKind = enum {
@@ -321,18 +419,40 @@ const SimPipe = struct {
 
 // ── Constants ─────────────────────────────────────────────
 
-/// Base value for fake socket fds. Chosen large enough that it never
-/// collides with stdin/stdout/stderr or typical kernel-issued fds the
-/// test process might hold open at the same time.
-const socket_fd_base: i32 = 1000;
+/// First descriptor that `SimIO` hands out. It is larger than any descriptor
+/// the test process is likely to have open. Numbers are never used twice, so
+/// a descriptor that is used after it was closed can be recognised.
+/// The simulated kernels of this thread. Each hands out its own range of
+/// descriptors, so a number shows whose it is.
+threadlocal var kernels: [16]struct { used: bool = false, io: ?*SimIO = null } = @splat(.{});
+const fds_per_sim: posix.fd_t = 1_000_000;
+/// Above every number that the real kernel hands out.
+const first_sim_fd: posix.fd_t = 10_000_000;
 
-/// Base value for synthetic fds returned by the `socket` op (when the
-/// caller wants an fd-like value but doesn't care about routing data
-/// through it). Far above the `[socket_fd_base, socket_fd_base + cap)`
-/// range so legacy callers never collide with sim-socket fds.
-const synthetic_fd_base: i32 = 100_000;
+fn takeLiveIndex() ?usize {
+    for (&kernels, 0..) |*entry, i| {
+        if (entry.used) continue;
+        entry.* = .{ .used = true };
+        return i;
+    }
+    return null; // too many to watch
+}
 
-const pipe_fd_base: i32 = 200_000;
+/// Called for every descriptor that is closed without the IO backend, for
+/// example by `File.close`. Returns true if the descriptor was simulated.
+fn closedOutside(fd: posix.fd_t) bool {
+    for (&kernels) |*entry| {
+        const io = entry.io orelse continue;
+        io.checkUnused(fd, null);
+        if (!io.open_fds.contains(fd)) continue;
+        io.endFd(fd);
+        return true;
+    }
+    return false;
+}
+
+/// Local ports for sockets that did not ask for one.
+const first_ephemeral_port: u16 = 40_000;
 
 // ── Sim file state (durability model) ─────────────────────
 //
@@ -354,7 +474,11 @@ const pipe_fd_base: i32 = 200_000;
 // file length metadata is dirty) then clears those bits. `crash()` clears
 // all bits and resets `pending_len`.
 //
-// All three buffers grow as needed when a `write` extends past their
+//   - `lost`: bytes whose fsync failed. Linux marks such pages clean, so
+//     they can still be read but a later fsync does not write them, and
+//     reports success. Writing them again is the only way to save them.
+//
+// All these buffers grow as needed when a `write` extends past their
 // current length; bytes added by growth are zeroed and marked
 // non-dirty (pending bits clear).
 pub const SimFile = struct {
@@ -362,8 +486,10 @@ pub const SimFile = struct {
     pending: std.ArrayListUnmanaged(u8) = .empty,
     pending_len: ?usize = null,
     pending_dirty: std.DynamicBitSetUnmanaged = .{},
+    lost: std.DynamicBitSetUnmanaged = .{},
 
     pub fn deinit(self: *SimFile, allocator: std.mem.Allocator) void {
+        self.lost.deinit(allocator);
         self.durable.deinit(allocator);
         self.pending.deinit(allocator);
         self.pending_dirty.deinit(allocator);
@@ -395,6 +521,7 @@ pub const SimFile = struct {
         if (self.pending_dirty.bit_length < n) {
             try self.pending_dirty.resize(allocator, n, false);
         }
+        if (self.lost.bit_length < n) try self.lost.resize(allocator, n, false);
     }
 
     fn markPendingLen(self: *SimFile, len: usize) void {
@@ -407,7 +534,22 @@ pub const SimFile = struct {
 
     fn markDirtyRange(self: *SimFile, start: usize, end: usize) void {
         var i: usize = start;
-        while (i < end) : (i += 1) self.pending_dirty.set(i);
+        while (i < end) : (i += 1) {
+            self.pending_dirty.set(i);
+            self.lost.unset(i);
+        }
+    }
+
+    /// An fsync failed: nothing written so far will reach the disk.
+    fn losePending(self: *SimFile) void {
+        self.lost.setUnion(self.pending_dirty);
+    }
+
+    /// Forget the lost bytes, which only the page cache still holds.
+    fn dropLost(self: *SimFile) void {
+        var it = self.lost.iterator(.{});
+        while (it.next()) |i| self.pending_dirty.unset(i);
+        self.lost.unsetAll();
     }
 
     fn writePendingBytes(
@@ -486,7 +628,7 @@ pub const SimFile = struct {
         if (self.pending_dirty.bit_length > 0) {
             var it = self.pending_dirty.iterator(.{});
             while (it.next()) |idx| {
-                if (idx + 1 > need) need = idx + 1;
+                if (!self.lost.isSet(idx) and idx + 1 > need) need = idx + 1;
             }
         }
 
@@ -498,13 +640,10 @@ pub const SimFile = struct {
 
         var it2 = self.pending_dirty.iterator(.{});
         while (it2.next()) |idx| {
-            if (idx < self.durable.items.len) {
-                self.durable.items[idx] = self.pending.items[idx];
-            }
+            if (self.lost.isSet(idx) or idx >= self.durable.items.len) continue;
+            self.durable.items[idx] = self.pending.items[idx];
+            self.pending_dirty.unset(idx);
         }
-        // Clear the dirty mask in one shot. We keep the bit-set
-        // capacity around; the next write will set bits again.
-        self.pending_dirty.unsetAll();
         self.pending_len = null;
     }
 
@@ -515,6 +654,7 @@ pub const SimFile = struct {
     fn dropPending(self: *SimFile) void {
         self.pending_len = null;
         self.pending_dirty.unsetAll();
+        self.lost.unsetAll();
         self.pending.clearRetainingCapacity();
     }
 };
@@ -543,7 +683,6 @@ const SimMetadata = struct {
 
 const SimCopyFileSessionState = struct {
     open: bool = false,
-    in_flight: bool = false,
     poisoned: bool = false,
 };
 
@@ -573,6 +712,20 @@ pub const SimIO = struct {
     pending: []Pending,
     pending_len: u32 = 0,
 
+    /// What the simulated kernel has borrowed, one entry for each operation
+    /// in flight. Kept outside the test's allocator so that a test for leaks
+    /// or allocation failures does not see it.
+    loans: std.ArrayListUnmanaged(Loan) = .empty,
+    loan_index: std.AutoHashMapUnmanaged(*Completion, u32) = .empty,
+    next_serial: u64 = 1,
+
+    /// Decides on hostile behaviour. Separate from `rng` so that the fault
+    /// probabilities do not depend on the hostility.
+    hostile_rng: std.Random.DefaultPrng,
+    /// Number of callbacks on the stack that were started inside a submit.
+    inline_depth: u32 = 0,
+    resubmitting: bool = false,
+
     /// Re-entrancy guard for `tick`. Callbacks may submit new operations,
     /// but they may not call `tick` recursively.
     in_tick: bool = false,
@@ -585,13 +738,29 @@ pub const SimIO = struct {
     /// Head of the free-list of unallocated socket slots.
     free_socket_head: u32 = sentinel_index,
 
+    /// Which slot belongs to a descriptor.
+    fd_slots: std.AutoHashMapUnmanaged(posix.fd_t, u32) = .empty,
+    /// Descriptors handed out by `socket`, `accept` and `openat` that were
+    /// not closed yet, with the operation that made them.
+    open_fds: std.AutoArrayHashMapUnmanaged(posix.fd_t, OpenFd) = .empty,
+    /// Descriptors of the real kernel that the code under test polls, such as
+    /// an eventfd. `closeSocket` really closes them.
+    real_fds: std.AutoHashMapUnmanaged(posix.fd_t, void) = .empty,
+    next_fd: posix.fd_t,
+    first_fd: posix.fd_t,
+    /// Position in `kernels`.
+    live_index: ?usize,
+    next_port: u16 = first_ephemeral_port,
+    /// Once a simulation has a listener, addresses are taken seriously: a
+    /// connect to an address without a listener is refused.
+    has_network: bool = false,
+
     /// Synthetic pipes used by MoveJob's file -> pipe -> file splice
     /// fallback. These are not socket-pool entries; they exist only so
     /// SimIO can model byte movement through `splice` without touching
     /// the host kernel.
     pipe_endpoints: std.AutoHashMap(posix.fd_t, SimPipeEndpoint),
     pipe_states: std.ArrayListUnmanaged(*SimPipe) = .empty,
-    next_pipe_id: u32 = 0,
 
     /// Optional per-fd file state, populated by `setFileBytes` (seed)
     /// and by subsequent `write` / `fsync` ops (durability model). When
@@ -657,6 +826,13 @@ pub const SimIO = struct {
     pre_tick_hook: ?*const fn (sim: *SimIO, ctx: ?*anyopaque) void = null,
     pre_tick_ctx: ?*anyopaque = null,
 
+    const OpenFd = struct {
+        made_by: std.meta.Tag(Operation),
+        datagram: bool = false,
+    };
+
+    const loan_allocator = std.heap.page_allocator;
+
     pub fn init(allocator: std.mem.Allocator, config: Config) !SimIO {
         const slots = try allocator.alloc(Pending, config.pending_capacity);
         errdefer allocator.free(slots);
@@ -680,7 +856,6 @@ pub const SimIO = struct {
                 .closed = false,
                 .partner_index = sentinel_index,
                 .next_free = head,
-                .parked_recv = null,
                 .recv_queue = .{
                     .buf = queue_buf[offset..][0..config.recv_queue_capacity_bytes],
                 },
@@ -688,9 +863,17 @@ pub const SimIO = struct {
             head = i;
         }
 
+        const live_index = takeLiveIndex();
+        const own_fds = first_sim_fd + fds_per_sim * @as(posix.fd_t, @intCast(live_index orelse kernels.len));
+        if (builtin.is_test) posix.close_observer = closedOutside;
+
         var self = SimIO{
             .allocator = allocator,
+            .next_fd = own_fds,
+            .first_fd = own_fds,
+            .live_index = live_index,
             .rng = std.Random.DefaultPrng.init(config.seed),
+            .hostile_rng = std.Random.DefaultPrng.init(config.seed ^ 0x9e37_79b9_7f4a_7c15),
             .config = config,
             .pending = slots,
             .sockets = sockets,
@@ -709,7 +892,21 @@ pub const SimIO = struct {
         return self;
     }
 
+    /// Everything must have been returned by now. A kernel may go on writing
+    /// for a moment after its ring was closed, so the owner has to end all
+    /// operations (contract item 9) before it frees their memory.
     pub fn deinit(self: *SimIO) void {
+        self.checkNothingLent();
+        if (self.live_index) |i| kernels[i] = .{};
+        self.loans.deinit(loan_allocator);
+        self.loan_index.deinit(loan_allocator);
+        self.fd_slots.deinit(self.allocator);
+        self.open_fds.deinit(self.allocator);
+        for (self.sockets) |*sock| {
+            clearDatagrams(self.allocator, sock);
+            sock.datagrams.deinit(self.allocator);
+            sock.backlog.deinit(self.allocator);
+        }
         var it = self.file_state.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.file_state.deinit();
@@ -731,6 +928,7 @@ pub const SimIO = struct {
         self.fd_paths.deinit();
         self.fd_dir_offsets.deinit();
         self.closed_fds.deinit();
+        self.real_fds.deinit(self.allocator);
         for (self.pipe_states.items) |pipe| {
             pipe.deinit(self.allocator);
             self.allocator.destroy(pipe);
@@ -742,6 +940,44 @@ pub const SimIO = struct {
         self.allocator.free(self.recv_queue_pool);
         self.allocator.free(self.sockets);
         self.* = undefined;
+    }
+
+    /// Panic if any completion or buffer is still lent to the kernel.
+    pub fn checkNothingLent(self: *const SimIO) void {
+        if (self.loans.items.len == 0) return;
+        for (self.loans.items) |*loan| {
+            std.debug.print("still in flight: {f}\n", .{loan});
+            loan.printCallback();
+        }
+        std.debug.panic("IO contract broken: {d} operations are still in flight at the end of the simulation", .{self.loans.items.len});
+    }
+
+    /// Panic if any completion, buffer or descriptor was not given back. For
+    /// the end of a simulation, once the code under test is gone. Socketpair
+    /// halves do not count unless they went through `socket`.
+    pub fn checkAllReturned(self: *const SimIO) void {
+        self.checkNothingLent();
+        if (self.open_fds.count() == 0) return;
+        for (self.open_fds.keys(), self.open_fds.values()) |fd, info| {
+            std.debug.print("never closed: fd {d}, made by {t}\n", .{ fd, info.made_by });
+        }
+        std.debug.panic("{d} descriptors were never closed", .{self.open_fds.count()});
+    }
+
+    /// End every operation in flight and run the callbacks, for the end of a
+    /// test whose operations belong to the test itself. Code under test has
+    /// to end its own operations, so do not use this to clean up after it.
+    pub fn endAll(self: *SimIO) !void {
+        for (0..1000) |_| {
+            if (self.loans.items.len == 0) return;
+            var i = self.loans.items.len;
+            while (i > 0) : (i -= 1) {
+                _ = self.tryCancel(self.loans.items[i - 1].completion);
+            }
+            try self.advance(std.time.ns_per_s);
+        }
+        std.debug.print("callbacks keep submitting new operations\n", .{});
+        self.checkNothingLent();
     }
 
     /// Seed durable byte content for `fd`. Subsequent `read` submissions
@@ -757,6 +993,7 @@ pub const SimIO = struct {
     /// Calling twice with the same fd replaces the durable layer and
     /// drops any pending bytes.
     pub fn setFileBytes(self: *SimIO, fd: posix.fd_t, bytes: []const u8) !void {
+        _ = self.closed_fds.remove(fd);
         const sf = try self.getOrPutFileStateForFd(fd);
         try self.resetFileBytes(sf, bytes);
     }
@@ -785,10 +1022,17 @@ pub const SimIO = struct {
     /// matching fsync CQE. Subsequent reads see only durable content.
     /// Test-only — the public daemon code never calls this.
     pub fn crash(self: *SimIO) void {
+        self.settleFiles();
         var it = self.file_state.iterator();
         while (it.next()) |entry| entry.value_ptr.dropPending();
         var path_it = self.path_file_state.iterator();
         while (path_it.next()) |entry| entry.value_ptr.dropPending();
+    }
+
+    /// What `fadvise(DONTNEED)` does: reads of clean pages go to the disk
+    /// again. The daemon calls it on the real file, so a test has to call this.
+    pub fn dropPageCache(self: *SimIO, fd: posix.fd_t) void {
+        if (self.file_state.getPtr(fd)) |file| file.dropLost();
     }
 
     /// Enqueue `fd` so the next `socket()` submission returns it
@@ -824,25 +1068,7 @@ pub const SimIO = struct {
 
         const written = sock.recv_queue.append(bytes);
         if (written != bytes.len) return error.RecvQueueFull;
-
-        if (sock.parked_recv) |waiter| {
-            sock.parked_recv = null;
-            const wst = simState(waiter);
-            assert(wst.in_flight);
-            assert(wst.parked_socket_index == slot);
-            wst.parked_socket_index = sentinel_index;
-            switch (waiter.op) {
-                .recv => |recv_op| {
-                    const want = @min(recv_op.buf.len, sock.recv_queue.count);
-                    const got = if (want > 0)
-                        sock.recv_queue.consume(recv_op.buf[0..want])
-                    else
-                        @as(usize, 0);
-                    try self.schedule(waiter, .{ .recv = got }, self.config.faults.recv_latency_ns);
-                },
-                else => unreachable, // only recv ops park on a socket
-            }
-        }
+        self.wakeReceiver(slot);
     }
 
     /// Current simulated time.
@@ -866,17 +1092,17 @@ pub const SimIO = struct {
     /// Contract: state is cleared to "not in flight" before the callback
     /// runs, so a callback that submits a new op on the same completion
     /// (e.g. recv into a different buffer slice after the previous chunk
-    /// was processed) sees a clean `in_flight=false`. Callbacks must not
-    /// both submit a new op AND return `.rearm` — that would double-arm.
+    /// was processed) sees a clean completion. Callbacks must not both
+    /// submit a new op AND return `.rearm`.
     ///
-    /// `wait_at_least` is accepted for signature parity with
-    /// `RealIO.tick(wait_at_least)` — production code generic over the
-    /// IO type uniformly calls `io.tick(1)`. SimIO is synchronous and
-    /// never blocks; the parameter is ignored.
+    /// With `wait_at_least` > 0 the call does not return empty-handed while
+    /// a completion is due but held back. A real backend blocks in that
+    /// case, and callers wait for their results in loops around `tick(1)`.
+    /// Time does not advance, so completions that are due later do not count.
     pub fn tick(self: *SimIO, wait_at_least: u32) !void {
-        _ = wait_at_least;
         assert(!self.in_tick); // no recursive ticks
-        self.delivery_tick +%= 1;
+        self.noteAddress();
+        for (self.loans.items) |*loan| verifyLoan(loan, false);
 
         // Pre-tick hook (BUGGIFY harness entry-point). Fires before the
         // `in_tick` flag is set so the hook may invoke any non-tick
@@ -888,42 +1114,118 @@ pub const SimIO = struct {
         self.in_tick = true;
         defer self.in_tick = false;
 
-        // Cap ops processed per tick (Config.max_ops_per_tick). See
-        // Config docstring for rationale.
-        var ops: u32 = 0;
-        while (ops < self.config.max_ops_per_tick) : (ops += 1) {
-            const ready_idx = self.findReadyPendingIndex() orelse break;
-            const entry = self.removeAt(ready_idx);
-            const c = entry.completion;
-            // Trips when the owner reset or reused a completion that was
-            // still in flight. The kernel would write through it regardless.
-            assert(simState(c).in_flight);
-            const callback = c.callback orelse continue; // disarmed mid-flight
-
-            // Mark the completion no-longer-in-flight before the callback
-            // runs. removeAt already cleared heap_index; a parked completion
-            // would never reach the heap. So clearing in_flight here means
-            // the callback can submit a new op on the same completion via
-            // the public API without armCompletion tripping AlreadyInFlight.
-            simState(c).in_flight = false;
-
-            const action = callback(c.userdata, c, entry.result);
-            switch (action) {
-                .disarm => {},
-                .rearm => {
-                    // Reset state fully (callback may have left fields
-                    // dirty from an earlier op) and resubmit through the
-                    // public path.
-                    simState(c).* = .{};
-                    try self.resubmit(c);
-                },
+        while (true) {
+            self.delivery_tick +%= 1;
+            self.wakePolls();
+            // Cap ops processed per tick (Config.max_ops_per_tick). See
+            // Config docstring for rationale.
+            var ops: u32 = 0;
+            while (ops < self.config.max_ops_per_tick) : (ops += 1) {
+                const ready_idx = self.findReadyPendingIndex() orelse break;
+                try self.deliver(ready_idx);
             }
+            if (ops > 0 or wait_at_least == 0 or !self.isHoldingBack()) return;
         }
+    }
+
+    /// Whether something is due but has to wait for a later tick.
+    fn isHoldingBack(self: *const SimIO) bool {
+        for (self.pending[0..self.pending_len]) |entry| {
+            if (entry.deadline_ns <= self.now_ns) return true;
+        }
+        return false;
+    }
+
+    /// Finish the operation at `pending[idx]` and run its callback.
+    fn deliver(self: *SimIO, idx: u32) !void {
+        const entry = self.removeAt(idx);
+        const c = entry.completion;
+        const live = self.loanOf(c).?;
+        verifyLoan(live, true);
+        const result = entry.result orelse self.perform(c);
+
+        // Like io_uring, a multishot accept is still in flight while its
+        // callback runs.
+        if (isMultishot(live.op) and newFdIn(result) != null) return self.deliverMultishot(c, result);
+
+        var loan = live.*;
+        self.forgetWaiter(c, loan.op);
+        self.endLoan(c);
+        simState(c).* = .{};
+
+        switch (loan.callback(loan.userdata, c, result)) {
+            .disarm => {},
+            .rearm => {
+                if (self.isInFlight(c)) loan.fail("its callback submitted a new operation and also returned .rearm", .{});
+                if (isCanceled(result)) loan.fail("it was canceled, and its callback returned .rearm", .{});
+                try self.resubmit(c);
+            },
+        }
+    }
+
+    fn deliverMultishot(self: *SimIO, c: *Completion, result: Result) void {
+        const loan = self.loanOf(c).?;
+        const serial = loan.serial;
+        const callback = loan.callback;
+        const fd = loan.op.accept.fd;
+        if (loan.ending) {
+            self.scheduleCloseReset(c, cancelResultFor(loan.op));
+        } else {
+            self.parkUntilWoken(c);
+            self.completeAccept(self.slotForFd(fd).?);
+        }
+
+        if (callback(c.userdata, c, result) == .rearm) return;
+        const after = self.loanOf(c) orelse return;
+        // The kernel would go on accepting connections that nobody expects.
+        if (after.serial == serial and !after.ending) {
+            after.fail("its callback returned .disarm, which does not end a multishot accept", .{});
+        }
+    }
+
+    /// Run the callback of `c` now, in the middle of a submit.
+    fn deliverInline(self: *SimIO, c: *Completion) void {
+        self.inline_depth += 1;
+        defer self.inline_depth -= 1;
+        const idx = self.loanOf(c).?.heap_index.?;
+        self.deliver(idx) catch |err| std.debug.panic("rearm inside a submit failed: {t}", .{err});
+    }
+
+    fn mayRunInline(self: *SimIO) bool {
+        return self.inline_depth < 4 and self.chance(self.config.hostility.inline_callback);
+    }
+
+    // ── Loans ─────────────────────────────────────────────
+
+    fn loanOf(self: *const SimIO, c: *Completion) ?*Loan {
+        const index = self.loan_index.get(c) orelse return null;
+        return &self.loans.items[index];
+    }
+
+    fn isInFlight(self: *const SimIO, c: *Completion) bool {
+        return self.loan_index.contains(c);
+    }
+
+    fn endLoan(self: *SimIO, c: *Completion) void {
+        const index = self.loan_index.fetchRemove(c).?.value;
+        self.loans.items[index].release();
+        _ = self.loans.swapRemove(index);
+        if (index < self.loans.items.len) {
+            self.loan_index.getPtr(self.loans.items[index].completion).?.* = index;
+        }
+    }
+
+    fn verifyLoan(loan: *const Loan, thorough: bool) void {
+        if (!loan.completionIsMapped()) loan.fail("its completion was unmapped", .{});
+        const st = simState(loan.completion);
+        loan.verify(if (st.in_flight == 1) st.serial else null, thorough);
     }
 
     /// Resubmit a completion through the appropriate public method.
     /// Used by the rearm path; callers shouldn't invoke directly.
     fn resubmit(self: *SimIO, c: *Completion) !void {
+        self.resubmitting = true;
+        defer self.resubmitting = false;
         const ud = c.userdata;
         const cb = c.callback orelse return;
         switch (c.op) {
@@ -963,11 +1265,12 @@ pub const SimIO = struct {
 
     // ── Heap operations ───────────────────────────────────
 
-    fn pushPending(self: *SimIO, entry: Pending) !void {
-        if (self.pending_len == self.pending.len) return error.PendingQueueFull;
+    /// Every entry has a loan, and `armCompletion` limits the loans.
+    fn pushPending(self: *SimIO, entry: Pending) void {
+        assert(self.pending_len < self.pending.len);
         const i = self.pending_len;
         self.pending[i] = entry;
-        simState(entry.completion).heap_index = i;
+        self.loanOf(entry.completion).?.heap_index = i;
         self.pending_len += 1;
         self.siftUp(i);
     }
@@ -1001,20 +1304,20 @@ pub const SimIO = struct {
         const tmp = self.pending[a];
         self.pending[a] = self.pending[b];
         self.pending[b] = tmp;
-        simState(self.pending[a].completion).heap_index = a;
-        simState(self.pending[b].completion).heap_index = b;
+        self.loanOf(self.pending[a].completion).?.heap_index = a;
+        self.loanOf(self.pending[b].completion).?.heap_index = b;
     }
 
     fn removeAt(self: *SimIO, idx: u32) Pending {
         assert(idx < self.pending_len);
         const removed = self.pending[idx];
-        simState(removed.completion).heap_index = sentinel_index;
+        self.loanOf(removed.completion).?.heap_index = null;
 
         self.pending_len -= 1;
         if (idx != self.pending_len) {
             const moved = self.pending[self.pending_len];
             self.pending[idx] = moved;
-            simState(moved.completion).heap_index = idx;
+            self.loanOf(moved.completion).?.heap_index = idx;
             // Restore heap order from idx (could need to sift either way).
             self.siftDown(idx);
             self.siftUp(idx);
@@ -1043,56 +1346,153 @@ pub const SimIO = struct {
 
     // ── Submission helpers ────────────────────────────────
 
-    /// Initialise a completion for a new submission. Refuses to re-arm a
-    /// completion that's still in flight.
-    fn armCompletion(_: *SimIO, c: *Completion, op: Operation, ud: ?*anyopaque, cb: Callback) !void {
+    /// Initialise a completion for a new submission and lend its memory to
+    /// the kernel. Nothing is borrowed if this fails.
+    fn armCompletion(self: *SimIO, c: *Completion, op: Operation, ud: ?*anyopaque, cb: Callback) !void {
+        self.noteAddress();
+        if (self.loanOf(c)) |loan| loan.fail("{t} was submitted on the same completion", .{op});
         const st = simState(c);
-        if (st.in_flight) return error.AlreadyInFlight;
-        st.* = .{};
-        st.in_flight = true;
+        if (st.in_flight != 0) std.debug.panic(
+            "IO contract broken: {t} was submitted on a completion that was never initialised, or is a copy of one in flight",
+            .{op},
+        );
+        for (kernel_loans.fdsOf(op)) |maybe_fd| {
+            const fd = maybe_fd orelse continue;
+            if (self.closed_fds.contains(fd)) {
+                std.debug.panic("IO contract broken: {t} on fd {d}, which was closed before", .{ op, fd });
+            }
+        }
+        if (copySession(op)) |session| for (self.loans.items) |*loan| {
+            if (copySession(loan.op) == session) loan.fail("{t} was submitted on the same copy session", .{op});
+        };
+
+        if (!self.resubmitting and self.chance(self.config.hostility.submit_failure)) return error.SubmissionQueueFull;
+        if (self.loans.items.len >= self.pending.len) return error.PendingQueueFull;
+        try self.loans.ensureUnusedCapacity(loan_allocator, 1);
+        try self.loan_index.ensureUnusedCapacity(loan_allocator, 1);
+
         c.op = op;
         c.userdata = ud;
         c.callback = cb;
         c.next = null;
+        st.* = .{ .in_flight = 1, .serial = self.next_serial };
+        self.next_serial += 1;
+        self.loan_index.putAssumeCapacity(c, @intCast(self.loans.items.len));
+        self.loans.appendAssumeCapacity(Loan.init(c, st.serial, self.delivery_tick));
     }
 
-    /// Push a completion into the heap with a pre-resolved result. The
-    /// caller is responsible for arming the completion (in_flight=true)
-    /// before calling.
-    fn schedule(self: *SimIO, c: *Completion, result: Result, delay_ns: u64) !void {
-        return self.scheduleWithTickDelay(c, result, delay_ns, self.cqeReorderDelayTicks());
+    fn chance(self: *SimIO, probability: f32) bool {
+        if (probability <= 0) return false;
+        return self.hostile_rng.random().float(f32) < probability;
     }
 
-    fn scheduleCloseReset(self: *SimIO, c: *Completion, result: Result) !void {
+    /// How much of a transfer of `n` bytes happens.
+    fn shorten(self: *SimIO, n: usize, probability: f32) usize {
+        if (n < 2 or !self.chance(probability)) return n;
+        return self.hostile_rng.random().intRangeLessThan(usize, 1, n);
+    }
+
+    /// Fail the operation for no reason the caller can see.
+    fn failsSpuriously(self: *SimIO, c: *Completion) bool {
+        if (!self.chance(self.config.hostility.spurious_error)) return false;
+        self.schedule(c, buggifyResultFor(c.op), 0);
+        return true;
+    }
+
+    /// Start an operation whose work can be done now, or as late as just
+    /// before the callback.
+    fn startEffect(self: *SimIO, c: *Completion, delay_ns: u64) void {
+        if (self.failsSpuriously(c)) return;
+        self.schedule(c, if (self.chance(self.config.hostility.late_effect)) null else self.perform(c), delay_ns);
+    }
+
+    /// Do the work of an operation that was armed before.
+    fn perform(self: *SimIO, c: *Completion) Result {
+        const loan = self.loanOf(c).?;
+        verifyLoan(loan, true);
+        loan.performed = true;
+        const result: Result = switch (loan.op) {
+            .recv => |op| .{ .recv = self.doReceive(op.fd, .{ .recv = op }) },
+            .recvmsg => |op| .{ .recvmsg = self.doReceive(op.fd, .{ .recvmsg = op }) },
+            .read => |op| .{ .read = self.doRead(op) },
+            .write => |op| .{ .write = self.doWrite(op) },
+            .fsync => |op| .{ .fsync = self.doFsync(op) },
+            .fallocate => |op| .{ .fallocate = self.doFallocate(op) },
+            .truncate => |op| .{ .truncate = self.doTruncate(op) },
+            .openat => |op| .{ .openat = self.doOpenat(op) },
+            .mkdirat => |op| .{ .mkdirat = self.doMkdirat(op) },
+            .renameat => |op| .{ .renameat = self.doRenameat(op) },
+            .unlinkat => |op| .{ .unlinkat = self.doUnlinkat(op) },
+            .statx => |op| .{ .statx = self.doStatx(op) },
+            .getdents => |op| .{ .getdents = self.doGetdents(op) },
+            .open_copy_file_session => |op| .{ .open_copy_file_session = self.doOpenCopySession(op) },
+            .copy_file_chunk => |op| .{ .copy_file_chunk = self.doCopyFileChunk(op) },
+            .close_copy_file_session => |op| .{ .close_copy_file_session = self.doCloseCopySession(op) },
+            .fchown => |op| .{ .fchown = self.doFchown(op) },
+            .fchmod => |op| .{ .fchmod = self.doFchmod(op) },
+            else => unreachable,
+        };
+        loan.seal();
+        return result;
+    }
+
+    /// Do the outstanding work on files, because the names or descriptors
+    /// it refers to are about to change.
+    fn settleFiles(self: *SimIO) void {
+        for (self.pending[0..self.pending_len]) |*entry| {
+            if (entry.result != null) continue;
+            switch (self.loanOf(entry.completion).?.op) {
+                .read, .write, .fsync, .fallocate, .truncate, .statx, .getdents, .copy_file_chunk, .fchown, .fchmod => {},
+                else => continue,
+            }
+            entry.result = self.perform(entry.completion);
+        }
+    }
+
+    /// Queue the result of an operation that `armCompletion` has armed. A
+    /// null result means that `perform` still has to run.
+    fn schedule(self: *SimIO, c: *Completion, result: ?Result, delay_ns: u64) void {
+        self.scheduleWithTickDelay(c, result, delay_ns, self.cqeReorderDelayTicks());
+    }
+
+    fn scheduleCloseReset(self: *SimIO, c: *Completion, result: ?Result) void {
         const close_delay = self.closeCqeDelayTicks();
         const reorder_delay = self.cqeReorderDelayTicks();
-        return self.scheduleWithTickDelay(c, result, 0, close_delay +| reorder_delay);
+        self.scheduleWithTickDelay(c, result, 0, close_delay +| reorder_delay);
     }
 
     fn scheduleWithTickDelay(
         self: *SimIO,
         c: *Completion,
-        result: Result,
+        result: ?Result,
         delay_ns: u64,
         delay_ticks: u32,
-    ) !void {
-        const st = simState(c);
-        assert(st.in_flight);
-        // Either fresh (heap_index=sentinel) or being moved off a socket
-        // park (parked_socket_index already cleared by caller).
-        assert(st.heap_index == sentinel_index);
-
+    ) void {
+        assert(self.loanOf(c).?.heap_index == null);
         const jitter_ns = self.jitter();
-        const deadline = self.now_ns +| delay_ns +| jitter_ns;
-        self.submit_seq +%= 1;
-        const seq = self.submit_seq ^ self.rng.random().int(u64);
-        try self.pushPending(.{
-            .deadline_ns = deadline,
+        self.pushPending(.{
+            .deadline_ns = self.now_ns +| delay_ns +| jitter_ns,
             .ready_tick = self.readyTick(delay_ticks),
-            .seq = seq,
+            .seq = self.nextSeq(),
             .completion = c,
             .result = result,
         });
+    }
+
+    /// Keep an operation in the heap that only another event can finish.
+    fn parkUntilWoken(self: *SimIO, c: *Completion) void {
+        self.pushPending(.{
+            .deadline_ns = std.math.maxInt(u64),
+            .ready_tick = 0,
+            .seq = self.nextSeq(),
+            .completion = c,
+            .result = null,
+        });
+    }
+
+    fn nextSeq(self: *SimIO) u64 {
+        self.submit_seq +%= 1;
+        return self.submit_seq ^ self.rng.random().int(u64);
     }
 
     fn readyTick(self: *const SimIO, delay_ticks: u32) u64 {
@@ -1114,7 +1514,11 @@ pub const SimIO = struct {
     }
 
     fn cqeReorderDelayTicks(self: *SimIO) u32 {
-        return self.sampleTickDelay(
+        const hostile = if (self.chance(self.config.hostility.delay))
+            self.hostile_rng.random().intRangeAtMost(u32, 0, self.config.hostility.max_delay_ticks)
+        else
+            0;
+        return hostile +| self.sampleTickDelay(
             self.config.faults.cqe_reorder_window_ticks_min,
             self.config.faults.cqe_reorder_window_ticks_max,
         );
@@ -1126,13 +1530,47 @@ pub const SimIO = struct {
         return min + self.rng.random().uintLessThan(u32, span + 1);
     }
 
-    /// Synthesise a fake file descriptor for the `socket` op. The returned
-    /// values fit in the `posix.fd_t` range and never collide with the
-    /// sim-socket fd range issued by `createSocketpair`.
-    fn nextSyntheticFd(self: *SimIO) posix.fd_t {
-        self.submit_seq +%= 1;
-        const offset: i32 = @intCast(@as(u32, @truncate(self.submit_seq)) & 0xffff);
-        return @as(posix.fd_t, synthetic_fd_base + offset);
+    fn newFd(self: *SimIO) posix.fd_t {
+        if (self.chance(self.config.hostility.fd_reuse)) {
+            if (self.lowestClosedFd()) |fd| {
+                _ = self.closed_fds.remove(fd);
+                // Nothing may be left of the old owner.
+                if (self.file_state.fetchRemove(fd)) |kv| {
+                    var file = kv.value;
+                    file.deinit(self.allocator);
+                }
+                _ = self.fd_faults.remove(fd);
+                if (self.fd_slots.fetchRemove(fd)) |kv| self.sockets[kv.value].fd = -1;
+                return fd;
+            }
+        }
+        defer self.next_fd += 1;
+        assert(self.next_fd < self.first_fd + fds_per_sim);
+        return self.next_fd;
+    }
+
+    fn lowestClosedFd(self: *const SimIO) ?posix.fd_t {
+        var lowest: ?posix.fd_t = null;
+        var it = self.closed_fds.keyIterator();
+        while (it.next()) |fd| {
+            if (fd.* < self.first_fd or fd.* >= self.next_fd) continue; // the test made it up
+            if (lowest == null or fd.* < lowest.?) lowest = fd.*;
+        }
+        return lowest;
+    }
+
+    /// The owner may move a `SimIO` until it is used.
+    fn noteAddress(self: *SimIO) void {
+        if (self.live_index) |i| kernels[i].io = self;
+    }
+
+    /// Panic if an operation other than `except` still needs `fd`. It may
+    /// look the number up late, and find a file that was opened meanwhile.
+    fn checkUnused(self: *const SimIO, fd: posix.fd_t, except: ?*const Completion) void {
+        for (self.loans.items) |*loan| {
+            if (loan.completion == except or loan.fd_closed or !usesFd(loan.op, fd)) continue;
+            loan.fail("fd {d} was closed", .{fd});
+        }
     }
 
     fn putFsNode(self: *SimIO, path: []const u8, kind: SimFsKind) !void {
@@ -1324,71 +1762,68 @@ pub const SimIO = struct {
 
     // ── Socket pool helpers ───────────────────────────────
 
-    fn allocSocketSlot(self: *SimIO) !u32 {
+    fn allocSocketSlot(self: *SimIO, fd: posix.fd_t) !u32 {
         if (self.free_socket_head == sentinel_index) return error.SocketCapacityExhausted;
         const slot = self.free_socket_head;
-        assert(slot < self.sockets.len);
         const sock = &self.sockets[slot];
         assert(!sock.in_use);
+        try self.fd_slots.putNoClobber(self.allocator, fd, slot);
         self.free_socket_head = sock.next_free;
-        sock.in_use = true;
-        sock.closed = false;
-        sock.partner_index = sentinel_index;
-        sock.next_free = sentinel_index;
-        sock.parked_recv = null;
-        sock.recv_queue.reset();
+        sock.* = .{
+            .in_use = true,
+            .fd = fd,
+            .recv_queue = .{ .buf = sock.recv_queue.buf },
+            .reset = !self.chance(self.config.hostility.orderly_close),
+        };
         return slot;
     }
 
     fn releaseSocketSlot(self: *SimIO, slot: u32) void {
-        assert(slot < self.sockets.len);
         const sock = &self.sockets[slot];
-        sock.in_use = false;
-        sock.closed = false;
-        sock.partner_index = sentinel_index;
-        sock.parked_recv = null;
-        sock.recv_queue.reset();
-        sock.next_free = self.free_socket_head;
+        assert(sock.in_use);
+        if (sock.fd >= 0) _ = self.fd_slots.remove(sock.fd);
+        clearDatagrams(self.allocator, sock);
+        sock.datagrams.deinit(self.allocator);
+        sock.backlog.deinit(self.allocator);
+        sock.* = .{ .recv_queue = .{ .buf = sock.recv_queue.buf }, .next_free = self.free_socket_head };
         self.free_socket_head = slot;
     }
 
-    fn fdForSlot(_: *const SimIO, slot: u32) posix.fd_t {
-        return @as(posix.fd_t, socket_fd_base + @as(i32, @intCast(slot)));
+    fn clearDatagrams(allocator: std.mem.Allocator, sock: *SimSocket) void {
+        for (sock.datagrams.items) |datagram| allocator.free(datagram.bytes);
+        sock.datagrams.clearRetainingCapacity();
     }
 
     fn slotForFd(self: *const SimIO, fd: posix.fd_t) ?u32 {
-        if (fd < socket_fd_base) return null;
-        const offset: i64 = @as(i64, fd) - @as(i64, socket_fd_base);
-        if (offset < 0) return null;
-        if (@as(u64, @intCast(offset)) >= self.sockets.len) return null;
-        const slot: u32 = @intCast(offset);
-        if (!self.sockets[slot].in_use) return null;
-        return slot;
+        return self.fd_slots.get(fd);
+    }
+
+    fn partnerOf(self: *SimIO, slot: u32) ?*SimSocket {
+        const index = self.sockets[slot].partner_index;
+        return if (index == sentinel_index) null else &self.sockets[index];
     }
 
     /// Allocate two paired socket slots and return their fake fds. The
     /// fds are linked so a `send` on one delivers to the other's recv
-    /// queue. Use `closeSocket` to release a side; slots are not
-    /// reclaimed until `deinit`.
+    /// queue. Use `closeSocket` to release a side; the slots can be used
+    /// again when both sides are closed, but the fds are not.
     pub fn createSocketpair(self: *SimIO) ![2]posix.fd_t {
-        const a = try self.allocSocketSlot();
-        const b = self.allocSocketSlot() catch |err| {
-            self.releaseSocketSlot(a);
-            return err;
-        };
+        const a = try self.allocSocketSlot(self.newFd());
+        errdefer self.releaseSocketSlot(a);
+        const b = try self.allocSocketSlot(self.newFd());
+        self.link(a, b);
+        return .{ self.sockets[a].fd, self.sockets[b].fd };
+    }
+
+    fn link(self: *SimIO, a: u32, b: u32) void {
         assert(a != b);
         self.sockets[a].partner_index = b;
         self.sockets[b].partner_index = a;
-        assert(self.sockets[a].partner_index == b);
-        assert(self.sockets[b].partner_index == a);
-        return .{ self.fdForSlot(a), self.fdForSlot(b) };
     }
 
     pub fn createPipe(self: *SimIO) ![2]posix.fd_t {
-        const id = self.next_pipe_id;
-        self.next_pipe_id +%= 1;
-        const read_fd: posix.fd_t = pipe_fd_base + @as(posix.fd_t, @intCast(id * 2));
-        const write_fd: posix.fd_t = read_fd + 1;
+        const read_fd = self.newFd();
+        const write_fd = self.newFd();
 
         const pipe = try self.allocator.create(SimPipe);
         errdefer self.allocator.destroy(pipe);
@@ -1404,9 +1839,6 @@ pub const SimIO = struct {
         try self.pipe_endpoints.put(read_fd, .{ .pipe = pipe, .kind = .read });
         errdefer _ = self.pipe_endpoints.remove(read_fd);
         try self.pipe_endpoints.put(write_fd, .{ .pipe = pipe, .kind = .write });
-
-        _ = self.closed_fds.remove(read_fd);
-        _ = self.closed_fds.remove(write_fd);
         return .{ read_fd, write_fd };
     }
 
@@ -1416,7 +1848,6 @@ pub const SimIO = struct {
             .read => kv.value.pipe.read_closed = true,
             .write => kv.value.pipe.write_closed = true,
         }
-        self.closed_fds.put(fd, {}) catch {};
         if (kv.value.pipe.read_closed and kv.value.pipe.write_closed) {
             for (self.pipe_states.items, 0..) |pipe, idx| {
                 if (pipe == kv.value.pipe) {
@@ -1430,227 +1861,425 @@ pub const SimIO = struct {
         return true;
     }
 
-    /// Mark a socket as closed. Any parked recv on that slot completes
-    /// with `error.OperationCanceled` on a later tick, as `closeSocket`
-    /// promises in `io_interface.zig` and as `RealIO` does by cancelling
-    /// before it closes. (The `close` op does not; see there.) The partner's
-    /// parked recv (if any) fails with `error.ConnectionResetByPeer`. Slots
-    /// are not returned to the free pool.
+    /// Close `fd` and end every operation on it, as `io_interface.zig`
+    /// promises. An operation that already had its data may still succeed.
+    /// Each callback runs either in here or on a later tick.
     pub fn closeSocket(self: *SimIO, fd: posix.fd_t) void {
+        if (fd < 0) std.debug.panic("IO contract broken: closeSocket on fd {d}", .{fd});
+        if (self.closed_fds.contains(fd)) std.debug.panic("IO contract broken: fd {d} was closed twice", .{fd});
+
+        const Ended = struct { completion: *Completion, serial: u64 };
+        var ended: std.ArrayListUnmanaged(Ended) = .empty;
+        defer ended.deinit(loan_allocator);
+        for (self.loans.items) |*loan| {
+            if (loan.fd_closed or !usesFd(loan.op, fd)) continue;
+            loan.fd_closed = true;
+            ended.append(loan_allocator, .{ .completion = loan.completion, .serial = loan.serial }) catch @panic("out of memory");
+        }
+        for (ended.items) |e| _ = self.tryCancel(e.completion);
+        self.endFd(fd);
+
+        // Everything is in its final state now, so callbacks can run.
+        for (ended.items) |e| {
+            const loan = self.loanOf(e.completion) orelse continue;
+            if (loan.serial == e.serial and self.mayRunInline()) self.deliverInline(e.completion);
+        }
+    }
+
+    /// Forget a descriptor that nothing uses any more.
+    fn endFd(self: *SimIO, fd: posix.fd_t) void {
+        self.settleFiles();
+        if (self.real_fds.remove(fd)) {
+            _ = std.c.close(fd);
+        } else self.closed_fds.put(fd, {}) catch @panic("out of memory");
+        _ = self.open_fds.swapRemove(fd);
         if (self.fd_paths.fetchRemove(fd)) |kv| {
             self.allocator.free(kv.value);
             _ = self.fd_dir_offsets.remove(fd);
-            self.closed_fds.put(fd, {}) catch {};
+        }
+        _ = self.closePipeEndpoint(fd);
+        if (self.slotForFd(fd)) |slot| self.shutSlot(slot);
+    }
+
+    /// The socket is gone: tell the other side.
+    fn shutSlot(self: *SimIO, slot: u32) void {
+        const sock = &self.sockets[slot];
+        sock.closed = true;
+        while (sock.backlog.pop()) |waiting| self.shutSlot(waiting);
+
+        const partner_index = sock.partner_index;
+        if (partner_index == sentinel_index) return self.releaseSocketSlot(slot);
+        const partner = &self.sockets[partner_index];
+        if (partner.closed) {
+            self.releaseSocketSlot(slot);
+            self.releaseSocketSlot(partner_index);
             return;
         }
+        self.wakeReceiver(partner_index);
+        self.unparkSends(partner_index);
+    }
 
-        if (self.closePipeEndpoint(fd)) return;
-
+    /// `c` no longer waits on the socket of `op`.
+    fn forgetWaiter(self: *SimIO, c: *Completion, op: Operation) void {
+        const fd = kernel_loans.fdsOf(op)[0] orelse return;
         const slot = self.slotForFd(fd) orelse return;
         const sock = &self.sockets[slot];
-        if (sock.closed) return;
-        sock.closed = true;
+        if (sock.receiver == c) sock.receiver = null;
+        if (sock.acceptor == c) sock.acceptor = null;
+    }
 
-        // Cancel this side's parked recv first.
-        if (sock.parked_recv) |waiter| {
-            sock.parked_recv = null;
-            const wst = simState(waiter);
-            assert(wst.parked_socket_index == slot);
-            wst.parked_socket_index = sentinel_index;
-            // Pre-condition for schedule: in_flight stays true. heap_index
-            // is already sentinel because waiter was parked, not queued.
-            self.scheduleCloseReset(waiter, .{ .recv = error.OperationCanceled }) catch unreachable;
-        }
+    fn isReadable(self: *SimIO, slot: u32) bool {
+        const sock = &self.sockets[slot];
+        if (sock.datagram) return sock.datagrams.items.len > 0 or sock.refused;
+        const partner = self.partnerOf(slot) orelse return true; // not connected
+        return sock.recv_queue.count > 0 or partner.closed;
+    }
 
-        // Fail partner's parked recv.
-        if (sock.partner_index != sentinel_index) {
-            const partner_idx = sock.partner_index;
-            assert(partner_idx < self.sockets.len);
-            const partner = &self.sockets[partner_idx];
-            if (partner.in_use and !partner.closed) {
-                if (partner.parked_recv) |waiter| {
-                    partner.parked_recv = null;
-                    const wst = simState(waiter);
-                    assert(wst.parked_socket_index == partner_idx);
-                    wst.parked_socket_index = sentinel_index;
-                    self.scheduleCloseReset(waiter, .{ .recv = error.ConnectionResetByPeer }) catch unreachable;
-                }
+    /// Finish the receive that waits on `slot`, if there is something for it.
+    fn wakeReceiver(self: *SimIO, slot: u32) void {
+        const sock = &self.sockets[slot];
+        const c = sock.receiver orelse return;
+        const loan = self.loanOf(c).?;
+        // Taking bytes out of the queue lets the other side send more, which
+        // leads back here.
+        if (loan.performed or loan.heap_index != null or !self.isReadable(slot)) return;
+        const at_end = !sock.datagram and sock.recv_queue.count == 0;
+        const result = if (self.chance(self.config.hostility.late_effect)) null else self.perform(c);
+        if (at_end) return self.scheduleCloseReset(c, result);
+        self.schedule(c, result, self.config.faults.recv_latency_ns);
+    }
+
+    /// Finish the sends that wait on `slot`, as far as there is space. They
+    /// were submitted in the order of their serials.
+    fn unparkSends(self: *SimIO, slot: u32) void {
+        const sock = &self.sockets[slot];
+        while (sock.parked_sends > 0) {
+            var first: ?*Loan = null;
+            for (self.loans.items) |*loan| {
+                if (loan.op != .send and loan.op != .sendmsg) continue;
+                if (loan.heap_index != null or loan.fd_closed or !usesFd(loan.op, sock.fd)) continue;
+                if (first == null or loan.serial < first.?.serial) first = loan;
             }
+            const loan = first.?;
+            const sent = self.sendStream(slot, loan.op) orelse return;
+            sock.parked_sends -= 1;
+            self.schedule(loan.completion, sendResult(loan.op, sent), self.config.faults.send_latency_ns);
         }
+    }
+
+    fn sendResult(op: Operation, n: anyerror!usize) Result {
+        return if (op == .send) .{ .send = n } else .{ .sendmsg = n };
+    }
+
+    fn payloadLen(op: Operation) usize {
+        switch (op) {
+            .send => |o| return o.buf.len,
+            .sendmsg => |o| {
+                var total: usize = 0;
+                for (o.msg.iov[0..@intCast(o.msg.iovlen)]) |iov| total += iov.len;
+                return total;
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Put bytes into the partner's queue. Null means that it is full.
+    fn sendStream(self: *SimIO, slot: u32, op: Operation) ?anyerror!usize {
+        const partner_index = self.sockets[slot].partner_index;
+        const len = payloadLen(op);
+        if (partner_index == sentinel_index or self.sockets[partner_index].closed) {
+            // The first send after the other side has closed is accepted;
+            // the reset that it causes comes later.
+            if (partner_index != sentinel_index and self.chance(self.config.hostility.orderly_close)) return len;
+            return error.BrokenPipe;
+        }
+        const queue = &self.sockets[partner_index].recv_queue;
+        const space = queue.buf.len - queue.count;
+        if (space == 0 and len > 0) return null;
+        const total = self.shorten(@min(space, len), self.config.hostility.short_stream);
+        var left = total;
+        switch (op) {
+            .send => |o| assert(queue.append(o.buf[0..left]) == left),
+            .sendmsg => |o| for (o.msg.iov[0..@intCast(o.msg.iovlen)]) |iov| {
+                const part = @min(iov.len, left);
+                assert(queue.append(iov.base[0..part]) == part);
+                left -= part;
+            },
+            else => unreachable,
+        }
+        self.wakeReceiver(partner_index);
+        return total;
+    }
+
+    fn sendDatagram(self: *SimIO, slot: u32, op: Operation) !usize {
+        const sock = &self.sockets[slot];
+        const to = if (op == .sendmsg and op.sendmsg.msg.name != null)
+            net.Address.initPosix(@ptrCast(@alignCast(op.sendmsg.msg.name.?)))
+        else
+            sock.remote orelse return error.DestinationAddressRequired;
+        if (sock.local == null) sock.local = self.ephemeralAddress();
+
+        const len = payloadLen(op);
+        if (self.chance(self.config.hostility.datagram_loss)) return len;
+        const target_index = self.findBound(to, true) orelse {
+            if (sock.remote != null) sock.refused = true;
+            self.wakeReceiver(slot);
+            return len;
+        };
+        const target = &self.sockets[target_index];
+        const copies: u32 = if (self.chance(self.config.hostility.datagram_loss)) 2 else 1;
+        for (0..copies) |_| {
+            const bytes = try self.allocator.alloc(u8, len);
+            errdefer self.allocator.free(bytes);
+            var at: usize = 0;
+            switch (op) {
+                .send => |o| @memcpy(bytes, o.buf),
+                .sendmsg => |o| for (o.msg.iov[0..@intCast(o.msg.iovlen)]) |iov| {
+                    @memcpy(bytes[at..][0..iov.len], iov.base[0..iov.len]);
+                    at += iov.len;
+                },
+                else => unreachable,
+            }
+            try target.datagrams.append(self.allocator, .{ .from = sock.local.?, .bytes = bytes });
+        }
+        self.wakeReceiver(target_index);
+        return len;
+    }
+
+    const Receive = union(enum) { recv: ifc.RecvOp, recvmsg: ifc.RecvmsgOp };
+
+    fn doReceive(self: *SimIO, fd: posix.fd_t, into: Receive) anyerror!usize {
+        // Descriptors that are not sockets of ours have nothing to say.
+        const slot = self.slotForFd(fd) orelse return 0;
+        const sock = &self.sockets[slot];
+        if (sock.datagram) {
+            if (sock.datagrams.items.len == 0) {
+                sock.refused = false;
+                return error.ConnectionRefused;
+            }
+            // UDP does not promise any order.
+            const any = self.chance(self.config.hostility.datagram_loss);
+            const pick = if (any) self.hostile_rng.random().uintLessThan(usize, sock.datagrams.items.len) else 0;
+            const datagram = sock.datagrams.orderedRemove(pick);
+            defer self.allocator.free(datagram.bytes);
+            if (into == .recvmsg) setSender(into.recvmsg.msg, datagram.from);
+            return scatter(into, datagram.bytes);
+        }
+        if (sock.recv_queue.count == 0) return if (sock.reset) error.ConnectionResetByPeer else 0;
+
+        const n = self.shorten(@min(sock.recv_queue.count, capacityOf(into)), self.config.hostility.short_stream);
+        switch (into) {
+            .recv => |op| assert(sock.recv_queue.consume(op.buf[0..n]) == n),
+            .recvmsg => |op| {
+                var left = n;
+                for (op.msg.iov[0..@intCast(op.msg.iovlen)]) |iov| {
+                    const part = @min(iov.len, left);
+                    assert(sock.recv_queue.consume(iov.base[0..part]) == part);
+                    left -= part;
+                }
+                op.msg.namelen = 0;
+            },
+        }
+        if (self.sockets[slot].partner_index != sentinel_index) self.unparkSends(sock.partner_index);
+        return n;
+    }
+
+    fn capacityOf(into: Receive) usize {
+        switch (into) {
+            .recv => |op| return op.buf.len,
+            .recvmsg => |op| {
+                var total: usize = 0;
+                for (op.msg.iov[0..@intCast(op.msg.iovlen)]) |iov| total += iov.len;
+                return total;
+            },
+        }
+    }
+
+    /// Copy a datagram out. What does not fit is lost.
+    fn scatter(into: Receive, bytes: []const u8) usize {
+        switch (into) {
+            .recv => |op| {
+                const n = @min(op.buf.len, bytes.len);
+                @memcpy(op.buf[0..n], bytes[0..n]);
+                return n;
+            },
+            .recvmsg => |op| {
+                var at: usize = 0;
+                for (op.msg.iov[0..@intCast(op.msg.iovlen)]) |iov| {
+                    const part = @min(iov.len, bytes.len - at);
+                    @memcpy(iov.base[0..part], bytes[at..][0..part]);
+                    at += part;
+                }
+                return at;
+            },
+        }
+    }
+
+    fn setSender(msg: *posix.msghdr, from: net.Address) void {
+        const name = msg.name orelse return;
+        const len = from.getOsSockLen();
+        const n = @min(len, msg.namelen);
+        @memcpy(@as([*]u8, @ptrCast(name))[0..n], @as([*]const u8, @ptrCast(&from.any))[0..n]);
+        msg.namelen = len;
     }
 
     // ── Public submission methods (interface) ─────────────
 
+    /// The descriptor must have nothing in flight. IORING_OP_CLOSE ends
+    /// nothing: a recv goes on, and can still fill its buffer.
     pub fn close(self: *SimIO, op: ifc.CloseOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .close = op }, ud, cb);
-        const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.close_error_probability) {
-            return self.schedule(c, .{ .close = error.InputOutput }, 0);
-        }
+        self.checkUnused(op.fd, c);
+        const known = self.open_fds.contains(op.fd) or self.fd_paths.contains(op.fd) or
+            self.pipe_endpoints.contains(op.fd) or self.fd_slots.contains(op.fd) or self.file_state.contains(op.fd);
+        if (!known) return self.schedule(c, .{ .close = error.BadFileDescriptor }, 0);
 
-        if (self.fd_paths.fetchRemove(op.fd)) |kv| {
-            self.allocator.free(kv.value);
-            _ = self.fd_dir_offsets.remove(op.fd);
-            try self.closed_fds.put(op.fd, {});
-            return self.schedule(c, .{ .close = {} }, 0);
-        }
-
-        if (self.closePipeEndpoint(op.fd)) {
-            return self.schedule(c, .{ .close = {} }, 0);
-        }
-
-        if (self.slotForFd(op.fd)) |slot| {
-            // Like IORING_OP_CLOSE, this does not end a recv parked on the
-            // socket: it keeps the socket open and can still fill its buffer.
-            if (self.sockets[slot].parked_recv == null) self.closeSocket(op.fd);
-            try self.closed_fds.put(op.fd, {});
-            return self.schedule(c, .{ .close = {} }, 0);
-        }
-
-        if (self.file_state.contains(op.fd)) {
-            try self.closed_fds.put(op.fd, {});
-            return self.schedule(c, .{ .close = {} }, 0);
-        }
-
-        return self.schedule(c, .{ .close = error.BadFileDescriptor }, 0);
+        // The descriptor is gone even when close reports an error.
+        self.endFd(op.fd);
+        const failed = self.rng.random().float(f32) < self.config.faults.close_error_probability;
+        self.schedule(c, .{ .close = if (failed) error.InputOutput else {} }, 0);
     }
 
     pub fn recv(self: *SimIO, op: ifc.RecvOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .recv = op }, ud, cb);
-
-        // Fault injection — applies to socket and legacy fds alike, so
-        // tests can stress every recv site uniformly.
-        const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.recv_error_probability) {
-            return self.schedule(c, .{ .recv = error.ConnectionResetByPeer }, self.config.faults.recv_latency_ns);
-        }
-
-        if (self.slotForFd(op.fd)) |slot| {
-            const sock = &self.sockets[slot];
-            if (sock.closed) {
-                return self.schedule(c, .{ .recv = error.ConnectionResetByPeer }, 0);
-            }
-            if (sock.recv_queue.count > 0) {
-                const want = @min(op.buf.len, sock.recv_queue.count);
-                const got = sock.recv_queue.consume(op.buf[0..want]);
-                assert(got == want);
-                return self.schedule(c, .{ .recv = got }, self.config.faults.recv_latency_ns);
-            }
-            // If the partner has already closed, no more bytes will ever
-            // arrive — fail the recv now instead of parking forever.
-            if (sock.partner_index != sentinel_index) {
-                const partner = &self.sockets[sock.partner_index];
-                if (partner.closed) {
-                    return self.schedule(c, .{ .recv = error.ConnectionResetByPeer }, 0);
-                }
-            }
-            // Park: stay in-flight, leave the heap, point at this slot.
-            assert(sock.parked_recv == null);
-            sock.parked_recv = c;
-            const st = simState(c);
-            assert(st.heap_index == sentinel_index);
-            assert(st.parked_socket_index == sentinel_index);
-            st.parked_socket_index = slot;
-            return;
-        }
-
-        // Legacy fd: zero-byte success (matches the pre-socket
-        // behaviour for any caller that didn't go through createSocketpair).
-        return self.schedule(c, .{ .recv = @as(usize, 0) }, self.config.faults.recv_latency_ns);
-    }
-
-    pub fn send(self: *SimIO, op: ifc.SendOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .send = op }, ud, cb);
-
-        const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.send_error_probability) {
-            return self.schedule(c, .{ .send = error.BrokenPipe }, self.config.faults.send_latency_ns);
-        }
-
-        if (self.slotForFd(op.fd)) |slot| {
-            const sock = &self.sockets[slot];
-            if (sock.closed) {
-                return self.schedule(c, .{ .send = error.BrokenPipe }, 0);
-            }
-            if (sock.partner_index == sentinel_index) {
-                return self.schedule(c, .{ .send = error.BrokenPipe }, 0);
-            }
-            const partner = &self.sockets[sock.partner_index];
-            if (partner.closed) {
-                return self.schedule(c, .{ .send = error.BrokenPipe }, 0);
-            }
-
-            // Append into partner queue. May write less than op.buf.len if
-            // capacity is reached; we surface the byte count in the result
-            // so the caller can detect partial writes.
-            const written = partner.recv_queue.append(op.buf);
-            assert(written <= op.buf.len);
-
-            try self.wakeParkedRecv(sock.partner_index);
-            return self.schedule(c, .{ .send = written }, self.config.faults.send_latency_ns);
-        }
-
-        // Legacy fd: zero-byte success (matches pre-socket behaviour).
-        return self.schedule(c, .{ .send = @as(usize, 0) }, self.config.faults.send_latency_ns);
-    }
-
-    /// Completes the recv that waits on this socket, if there is one.
-    fn wakeParkedRecv(self: *SimIO, socket_index: u32) !void {
-        const sock = &self.sockets[socket_index];
-        if (sock.parked_recv) |waiter| {
-            sock.parked_recv = null;
-            const wst = simState(waiter);
-            assert(wst.in_flight);
-            assert(wst.parked_socket_index == socket_index);
-            wst.parked_socket_index = sentinel_index;
-            switch (waiter.op) {
-                .recv => |recv_op| {
-                    const want = @min(recv_op.buf.len, sock.recv_queue.count);
-                    // Bytes just arrived: an empty queue parks no recv here.
-                    assert(want > 0);
-                    const got = sock.recv_queue.consume(recv_op.buf[0..want]);
-                    try self.schedule(waiter, .{ .recv = got }, self.config.faults.recv_latency_ns);
-                },
-                else => unreachable, // only recv ops park on a socket
-            }
-        }
+        self.startReceive(op.fd, c, .{ .recv = error.ConnectionResetByPeer });
     }
 
     pub fn recvmsg(self: *SimIO, op: ifc.RecvmsgOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .recvmsg = op }, ud, cb);
-        const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.recv_error_probability) {
-            return self.schedule(c, .{ .recvmsg = error.ConnectionResetByPeer }, self.config.faults.recv_latency_ns);
+        self.startReceive(op.fd, c, .{ .recvmsg = error.ConnectionResetByPeer });
+    }
+
+    fn startReceive(self: *SimIO, fd: posix.fd_t, c: *Completion, fault: Result) void {
+        const latency = self.config.faults.recv_latency_ns;
+        // Fault injection — applies to socket and legacy fds alike, so
+        // tests can stress every recv site uniformly.
+        if (self.rng.random().float(f32) < self.config.faults.recv_error_probability) {
+            return self.schedule(c, fault, latency);
         }
-        // Datagram fds aren't routed through the socket pool yet.
-        return self.schedule(c, .{ .recvmsg = @as(usize, 0) }, self.config.faults.recv_latency_ns);
+        const slot = self.slotForFd(fd) orelse return self.startEffect(c, latency);
+        if (self.failsSpuriously(c)) return;
+        const sock = &self.sockets[slot];
+        if (sock.receiver) |other| {
+            self.loanOf(other).?.fail("a second receive was submitted on its socket, and either could get the data", .{});
+        }
+        sock.receiver = c;
+        self.wakeReceiver(slot);
+    }
+
+    pub fn send(self: *SimIO, op: ifc.SendOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .send = op }, ud, cb);
+        self.startSend(op.fd, c);
     }
 
     pub fn sendmsg(self: *SimIO, op: ifc.SendmsgOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .sendmsg = op }, ud, cb);
-        const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.send_error_probability) {
-            return self.schedule(c, .{ .sendmsg = error.BrokenPipe }, self.config.faults.send_latency_ns);
-        }
-        var written: usize = 0;
-        if (self.slotForFd(op.fd)) |slot| {
-            const sock = &self.sockets[slot];
-            if (sock.closed or sock.partner_index == sentinel_index or self.sockets[sock.partner_index].closed) {
-                return self.schedule(c, .{ .sendmsg = error.BrokenPipe }, 0);
-            }
-            for (op.msg.iov[0..@intCast(op.msg.iovlen)]) |part| {
-                const n = self.sockets[sock.partner_index].recv_queue.append(part.base[0..part.len]);
-                written += n;
-                if (n < part.len) break;
-            }
-            if (written > 0) try self.wakeParkedRecv(sock.partner_index);
-        }
-        return self.schedule(c, .{ .sendmsg = written }, self.config.faults.send_latency_ns);
+        self.startSend(op.fd, c);
     }
+
+    fn startSend(self: *SimIO, fd: posix.fd_t, c: *Completion) void {
+        const latency = self.config.faults.send_latency_ns;
+        if (self.rng.random().float(f32) < self.config.faults.send_error_probability) {
+            return self.schedule(c, sendResult(c.op, error.BrokenPipe), latency);
+        }
+        if (self.failsSpuriously(c)) return;
+        // Descriptors that are not sockets of ours take nothing.
+        const slot = self.slotForFd(fd) orelse return self.schedule(c, sendResult(c.op, 0), latency);
+        const sock = &self.sockets[slot];
+        if (sock.datagram) return self.schedule(c, sendResult(c.op, self.sendDatagram(slot, c.op)), latency);
+        const sent = self.sendStream(slot, c.op) orelse {
+            sock.parked_sends += 1; // until the partner reads
+            return;
+        };
+        self.schedule(c, sendResult(c.op, sent), latency);
+    }
+
+    // Files. `perform` calls the `do…` function of each one.
 
     pub fn read(self: *SimIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .read = op }, ud, cb);
-        if (self.takeFdFault(op.fd, "read")) |err| return self.schedule(c, .{ .read = err }, self.config.faults.read_latency_ns);
+        self.startEffect(c, self.config.faults.read_latency_ns);
+    }
+
+    pub fn write(self: *SimIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .write = op }, ud, cb);
+        self.startEffect(c, self.config.faults.write_latency_ns);
+    }
+
+    pub fn fsync(self: *SimIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .fsync = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn fallocate(self: *SimIO, op: ifc.FallocateOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .fallocate = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn truncate(self: *SimIO, op: ifc.TruncateOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .truncate = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn openat(self: *SimIO, op: ifc.OpenAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .openat = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn mkdirat(self: *SimIO, op: ifc.MkdirAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .mkdirat = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn renameat(self: *SimIO, op: ifc.RenameAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .renameat = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn unlinkat(self: *SimIO, op: ifc.UnlinkAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .unlinkat = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn statx(self: *SimIO, op: ifc.StatxOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .statx = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn getdents(self: *SimIO, op: ifc.GetdentsOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .getdents = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn fchown(self: *SimIO, op: ifc.FchownOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .fchown = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn fchmod(self: *SimIO, op: ifc.FchmodOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .fchmod = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn open_copy_file_session(self: *SimIO, op: ifc.OpenCopyFileSessionOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .open_copy_file_session = op }, ud, cb);
+        self.startEffect(c, 0);
+        if (self.mayRunInline()) self.deliverInline(c);
+    }
+
+    pub fn copy_file_chunk(self: *SimIO, op: ifc.CopyFileChunkOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .copy_file_chunk = op }, ud, cb);
+        self.startEffect(c, 0);
+    }
+
+    pub fn close_copy_file_session(self: *SimIO, op: ifc.CloseCopyFileSessionOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        try self.armCompletion(c, .{ .close_copy_file_session = op }, ud, cb);
+        self.startEffect(c, 0);
+        if (self.mayRunInline()) self.deliverInline(c);
+    }
+
+    fn doRead(self: *SimIO, op: ifc.ReadOp) anyerror!usize {
+        if (self.takeFdFault(op.fd, "read")) |err| return err;
         const r = self.rng.random();
         // Fault injection is the higher-priority signal: when both a
         // registered content map and a fault probability fire, the fault
@@ -1658,7 +2287,7 @@ pub const SimIO = struct {
         // against a fd with `setFileBytes` need to see `error.InputOutput`,
         // not the registered bytes.
         if (r.float(f32) < self.config.faults.read_error_probability) {
-            return self.schedule(c, .{ .read = error.InputOutput }, self.config.faults.read_latency_ns);
+            return error.InputOutput;
         }
 
         // If content was registered via setFileBytes (or grown by prior
@@ -1666,25 +2295,22 @@ pub const SimIO = struct {
         // offset. Otherwise fall through to the legacy zero-byte
         // success for callers that don't care about disk content.
         const maybe_sf = self.fileStatePtrForFd(op.fd) catch |err| {
-            return self.schedule(c, .{ .read = err }, self.config.faults.read_latency_ns);
+            return err;
         };
         if (maybe_sf) |sf| {
             const off: usize = @intCast(op.offset);
-            const n = sf.readUnion(off, op.buf);
-            return self.schedule(c, .{ .read = n }, self.config.faults.read_latency_ns);
+            const available = @min(op.buf.len, sf.visibleLen() -| off);
+            return sf.readUnion(off, op.buf[0..self.shorten(available, self.config.hostility.short_file)]);
         }
 
-        return self.schedule(c, .{ .read = @as(usize, 0) }, self.config.faults.read_latency_ns);
+        return @as(usize, 0);
     }
 
-    pub fn write(self: *SimIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .write = op }, ud, cb);
-        if (self.takeFdFault(op.fd, "write")) |err| {
-            return self.schedule(c, .{ .write = err }, self.config.faults.write_latency_ns);
-        }
+    fn doWrite(self: *SimIO, op: ifc.WriteOp) anyerror!usize {
+        if (self.takeFdFault(op.fd, "write")) |err| return err;
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.write_error_probability) {
-            return self.schedule(c, .{ .write = error.NoSpaceLeft }, self.config.faults.write_latency_ns);
+            return error.NoSpaceLeft;
         }
 
         // Apply the write into the per-fd pending layer (auto-creating
@@ -1698,67 +2324,57 @@ pub const SimIO = struct {
         const max_write = if (self.fd_faults.get(op.fd)) |fault| fault.max_write else op.buf.len;
         const buf = op.buf[0..@min(op.buf.len, max_write)];
         const off: usize = @intCast(op.offset);
-        const end: usize = off + buf.len;
+        const bytes = buf[0..self.shorten(buf.len, self.config.hostility.short_file)];
+        const end: usize = off + bytes.len;
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             // Out of memory while creating the entry — surface as EIO
             // through the normal completion path so the caller's error
             // handling fires.
             const result_err = if (err == error.BadFileDescriptor) err else error.NoSpaceLeft;
-            return self.schedule(c, .{ .write = result_err }, self.config.faults.write_latency_ns);
+            return result_err;
         };
         sf.ensurePending(self.allocator, end) catch {
-            return self.schedule(c, .{ .write = error.NoSpaceLeft }, self.config.faults.write_latency_ns);
+            return error.NoSpaceLeft;
         };
         sf.extendPendingLen(end);
-        @memcpy(sf.pending.items[off..end], buf);
+        @memcpy(sf.pending.items[off..end], bytes);
         sf.markDirtyRange(off, end);
 
-        // Real `write(2)` / `IORING_OP_WRITE` returns the number of bytes
-        // accepted, normally the full buffer length on regular files.
-        // Returning the full length lets `PieceStoreOf(SimIO).writePiece`
-        // (which loops on short writes the same way `pwriteAll` did) treat
-        // a successful write as "span done" instead of looping forever on
-        // a 0-byte response.
-        return self.schedule(c, .{ .write = buf.len }, self.config.faults.write_latency_ns);
+        return bytes.len;
     }
 
-    pub fn fsync(self: *SimIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .fsync = op }, ud, cb);
+    fn doFsync(self: *SimIO, op: ifc.FsyncOp) anyerror!void {
         const r = self.rng.random();
         var fault: ?anyerror = null;
         if (r.float(f32) < self.config.faults.fsync_error_probability) fault = error.InputOutput;
         if (self.takeFdFault(op.fd, "fsync")) |err| fault = err;
         if (fault) |err| {
-            // Linux may drop the pages it failed to write, and then a second
-            // fsync succeeds with nothing left to do. Lose the bytes here, so
-            // that code which retries an fsync is caught out.
-            if (self.fileStatePtrForFd(op.fd) catch null) |sf| sf.dropPending();
-            return self.schedule(c, .{ .fsync = err }, 0);
+            if (self.fileStatePtrForFd(op.fd) catch null) |sf| sf.losePending();
+            return err;
         }
         // Success: promote dirty pending bytes into durable. This is
         // the kernel-pagecache barrier the daemon is supposed to wait
         // for before recording resume-DB completions.
         const maybe_sf = self.fileStatePtrForFd(op.fd) catch |err| {
-            return self.schedule(c, .{ .fsync = err }, 0);
+            return err;
         };
         if (maybe_sf) |sf| {
             sf.promotePending(self.allocator) catch {
                 // Allocation failure during promotePending — surface as
                 // EIO so the caller's error path runs.
-                return self.schedule(c, .{ .fsync = error.InputOutput }, 0);
+                return error.InputOutput;
             };
         }
-        return self.schedule(c, .{ .fsync = {} }, 0);
+        return;
     }
 
-    pub fn fallocate(self: *SimIO, op: ifc.FallocateOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .fallocate = op }, ud, cb);
+    fn doFallocate(self: *SimIO, op: ifc.FallocateOp) anyerror!void {
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.fallocate_unsupported_probability) {
-            return self.schedule(c, .{ .fallocate = error.OperationNotSupported }, 0);
+            return error.OperationNotSupported;
         }
         if (r.float(f32) < self.config.faults.fallocate_error_probability) {
-            return self.schedule(c, .{ .fallocate = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         }
 
         const keep_size = (op.mode & linux.FALLOC.FL_KEEP_SIZE) != 0;
@@ -1768,7 +2384,7 @@ pub const SimIO = struct {
             linux.FALLOC.FL_ZERO_RANGE;
 
         if ((op.mode & ~modeled_bits) != 0) {
-            return self.schedule(c, .{ .fallocate = error.OperationNotSupported }, 0);
+            return error.OperationNotSupported;
         }
 
         const off: usize = @intCast(op.offset);
@@ -1787,46 +2403,43 @@ pub const SimIO = struct {
         if (zero_range) {
             const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
                 const result_err = if (err == error.BadFileDescriptor) err else error.NoSpaceLeft;
-                return self.schedule(c, .{ .fallocate = result_err }, 0);
+                return result_err;
             };
             sf.fillPendingBytes(self.allocator, off, len, 0, keep_size) catch {
-                return self.schedule(c, .{ .fallocate = error.NoSpaceLeft }, 0);
+                return error.NoSpaceLeft;
             };
         } else if (!keep_size) {
             const end = off + len;
             const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
                 const result_err = if (err == error.BadFileDescriptor) err else error.NoSpaceLeft;
-                return self.schedule(c, .{ .fallocate = result_err }, 0);
+                return result_err;
             };
             sf.extendPendingLen(end);
         }
-        return self.schedule(c, .{ .fallocate = {} }, 0);
+        return;
     }
 
     /// Truncate updates the simulated visible file length, but the
     /// metadata is pending until `fsync` promotes it. A later `crash()`
     /// reverts the length to the durable layer.
-    pub fn truncate(self: *SimIO, op: ifc.TruncateOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .truncate = op }, ud, cb);
+    fn doTruncate(self: *SimIO, op: ifc.TruncateOp) anyerror!void {
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.truncate_error_probability) {
-            return self.schedule(c, .{ .truncate = error.InputOutput }, 0);
+            return error.InputOutput;
         }
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             const result_err = if (err == error.BadFileDescriptor) err else error.InputOutput;
-            return self.schedule(c, .{ .truncate = result_err }, 0);
+            return result_err;
         };
         sf.markPendingLen(@intCast(op.length));
-        return self.schedule(c, .{ .truncate = {} }, 0);
+        return;
     }
 
-    pub fn open_copy_file_session(self: *SimIO, op: ifc.OpenCopyFileSessionOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .open_copy_file_session = op }, ud, cb);
+    fn doOpenCopySession(_: *SimIO, op: ifc.OpenCopyFileSessionOp) anyerror!void {
         const st = op.session.backendStateAs(SimCopyFileSessionState);
-        if (st.in_flight) return self.schedule(c, .{ .open_copy_file_session = error.AlreadyInFlight }, 0);
-        if (st.open) return self.schedule(c, .{ .open_copy_file_session = error.InvalidState }, 0);
+        if (st.open) return error.InvalidState;
         st.* = .{ .open = true };
-        return self.schedule(c, .{ .open_copy_file_session = {} }, 0);
+        return;
     }
 
     /// Sim copy_file_chunk copies visible source bytes into the
@@ -1836,37 +2449,32 @@ pub const SimIO = struct {
     /// If the source fd has no SimFile state, preserve the legacy opaque
     /// full-count success used by state-machine tests that do not inspect
     /// file content.
-    pub fn copy_file_chunk(self: *SimIO, op: ifc.CopyFileChunkOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .copy_file_chunk = op }, ud, cb);
+    fn doCopyFileChunk(self: *SimIO, op: ifc.CopyFileChunkOp) anyerror!usize {
         const st = op.session.backendStateAs(SimCopyFileSessionState);
-        if (!st.open or st.poisoned) return self.schedule(c, .{ .copy_file_chunk = error.InvalidState }, 0);
-        if (st.in_flight) return self.schedule(c, .{ .copy_file_chunk = error.AlreadyInFlight }, 0);
-        st.in_flight = true;
-        defer st.in_flight = false;
-
-        if (op.len == 0) return self.schedule(c, .{ .copy_file_chunk = error.InvalidArgument }, 0);
+        if (!st.open or st.poisoned) return error.InvalidState;
+        if (op.len == 0) return error.InvalidArgument;
 
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.copy_file_chunk_error_probability) {
             st.poisoned = true;
-            return self.schedule(c, .{ .copy_file_chunk = error.InputOutput }, 0);
+            return error.InputOutput;
         }
 
         const src = (self.fileStatePtrForFd(op.src_fd) catch |err| {
-            return self.schedule(c, .{ .copy_file_chunk = err }, 0);
+            return err;
         }) orelse {
-            return self.schedule(c, .{ .copy_file_chunk = op.len }, 0);
+            return op.len;
         };
 
         const in_off: usize = @intCast(op.src_offset);
         const visible = src.visibleLen();
         if (in_off >= visible) {
-            return self.schedule(c, .{ .copy_file_chunk = @as(usize, 0) }, 0);
+            return @as(usize, 0);
         }
 
-        const copied_len = @min(op.len, visible - in_off);
+        const copied_len = self.shorten(@min(op.len, visible - in_off), self.config.hostility.short_file);
         const scratch = self.allocator.alloc(u8, copied_len) catch {
-            return self.schedule(c, .{ .copy_file_chunk = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
         defer self.allocator.free(scratch);
 
@@ -1876,181 +2484,177 @@ pub const SimIO = struct {
         const out_off: usize = @intCast(op.dst_offset);
         const dst = self.getOrPutFileStateForFd(op.dst_fd) catch |err| {
             const result_err = if (err == error.BadFileDescriptor) err else error.NoSpaceLeft;
-            return self.schedule(c, .{ .copy_file_chunk = result_err }, 0);
+            return result_err;
         };
         dst.writePendingBytes(self.allocator, out_off, scratch) catch {
-            return self.schedule(c, .{ .copy_file_chunk = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
 
-        return self.schedule(c, .{ .copy_file_chunk = copied_len }, 0);
+        return copied_len;
     }
 
-    pub fn close_copy_file_session(self: *SimIO, op: ifc.CloseCopyFileSessionOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .close_copy_file_session = op }, ud, cb);
+    fn doCloseCopySession(_: *SimIO, op: ifc.CloseCopyFileSessionOp) anyerror!void {
         const st = op.session.backendStateAs(SimCopyFileSessionState);
-        if (st.in_flight) return self.schedule(c, .{ .close_copy_file_session = error.AlreadyInFlight }, 0);
         st.* = .{};
-        return self.schedule(c, .{ .close_copy_file_session = {} }, 0);
+        return;
     }
 
-    pub fn openat(self: *SimIO, op: ifc.OpenAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .openat = op }, ud, cb);
+    fn doOpenat(self: *SimIO, op: ifc.OpenAtOp) anyerror!posix.fd_t {
+        self.settleFiles();
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.openat_error_probability) {
-            return self.schedule(c, .{ .openat = error.InputOutput }, 0);
+            return error.InputOutput;
         }
 
         const path = self.resolveAt(op.dir_fd, op.path) catch |err| {
-            return self.schedule(c, .{ .openat = err }, 0);
+            return err;
         };
         defer self.allocator.free(path);
 
         const kind = self.fs_nodes.get(path);
         if (kind == null) {
-            if (!op.flags.CREAT) return self.schedule(c, .{ .openat = error.FileNotFound }, 0);
-            if (!self.hasDir(parentPath(path))) return self.schedule(c, .{ .openat = error.FileNotFound }, 0);
+            if (!op.flags.CREAT) return error.FileNotFound;
+            if (!self.hasDir(parentPath(path))) return error.FileNotFound;
             self.putFsNode(path, .file) catch {
-                return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+                return error.NoSpaceLeft;
             };
             self.setPathMode(path, .file, op.mode) catch {
-                return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+                return error.NoSpaceLeft;
             };
             _ = self.getOrPutPathFileState(path) catch {
-                return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+                return error.NoSpaceLeft;
             };
         } else if (op.flags.CREAT and op.flags.EXCL) {
-            return self.schedule(c, .{ .openat = error.PathAlreadyExists }, 0);
+            return error.PathAlreadyExists;
         } else if (op.flags.DIRECTORY and kind.? != .dir) {
-            return self.schedule(c, .{ .openat = error.NotDir }, 0);
+            return error.NotDir;
         } else if (kind.? == .file and op.flags.TRUNC) {
             const sf = self.getOrPutPathFileState(path) catch {
-                return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+                return error.NoSpaceLeft;
             };
             self.resetFileBytes(sf, "") catch {
-                return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+                return error.NoSpaceLeft;
             };
         }
 
-        const fd = self.nextSyntheticFd();
-        _ = self.closed_fds.remove(fd);
+        const fd = self.newFd();
+        try self.open_fds.put(self.allocator, fd, .{ .made_by = .openat });
         const owned = self.allocator.dupe(u8, path) catch {
-            return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
         self.fd_paths.put(fd, owned) catch {
             self.allocator.free(owned);
-            return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
         if (self.fs_nodes.get(path)) |opened_kind| {
             if (opened_kind == .dir) {
                 self.fd_dir_offsets.put(fd, 0) catch {
                     _ = self.fd_paths.remove(fd);
                     self.allocator.free(owned);
-                    return self.schedule(c, .{ .openat = error.NoSpaceLeft }, 0);
+                    return error.NoSpaceLeft;
                 };
             }
         }
-        return self.schedule(c, .{ .openat = fd }, 0);
+        return fd;
     }
 
-    pub fn mkdirat(self: *SimIO, op: ifc.MkdirAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .mkdirat = op }, ud, cb);
+    fn doMkdirat(self: *SimIO, op: ifc.MkdirAtOp) anyerror!void {
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.mkdirat_error_probability) {
-            return self.schedule(c, .{ .mkdirat = error.InputOutput }, 0);
+            return error.InputOutput;
         }
 
         const path = self.resolveAt(op.dir_fd, op.path) catch |err| {
-            return self.schedule(c, .{ .mkdirat = err }, 0);
+            return err;
         };
         defer self.allocator.free(path);
-        if (self.fs_nodes.contains(path)) return self.schedule(c, .{ .mkdirat = error.PathAlreadyExists }, 0);
-        if (!self.hasDir(parentPath(path))) return self.schedule(c, .{ .mkdirat = error.FileNotFound }, 0);
+        if (self.fs_nodes.contains(path)) return error.PathAlreadyExists;
+        if (!self.hasDir(parentPath(path))) return error.FileNotFound;
         self.putFsNode(path, .dir) catch {
-            return self.schedule(c, .{ .mkdirat = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
         self.setPathMode(path, .dir, op.mode) catch {
-            return self.schedule(c, .{ .mkdirat = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
-        return self.schedule(c, .{ .mkdirat = {} }, 0);
+        return;
     }
 
-    pub fn renameat(self: *SimIO, op: ifc.RenameAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .renameat = op }, ud, cb);
+    fn doRenameat(self: *SimIO, op: ifc.RenameAtOp) anyerror!void {
+        self.settleFiles();
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.renameat_error_probability) {
-            return self.schedule(c, .{ .renameat = error.InputOutput }, 0);
+            return error.InputOutput;
         }
         if (self.rng.random().float(f32) < self.config.faults.renameat_exdev_probability) {
-            return self.schedule(c, .{ .renameat = error.RenameAcrossMountPoints }, 0);
+            return error.RenameAcrossMountPoints;
         }
-        if (op.flags != 0) return self.schedule(c, .{ .renameat = error.OperationNotSupported }, 0);
+        if (op.flags != 0) return error.OperationNotSupported;
 
         const old_path = self.resolveAt(op.old_dir_fd, op.old_path) catch |err| {
-            return self.schedule(c, .{ .renameat = err }, 0);
+            return err;
         };
         defer self.allocator.free(old_path);
         const new_path = self.resolveAt(op.new_dir_fd, op.new_path) catch |err| {
-            return self.schedule(c, .{ .renameat = err }, 0);
+            return err;
         };
         defer self.allocator.free(new_path);
 
         const kind = self.fs_nodes.get(old_path) orelse {
-            return self.schedule(c, .{ .renameat = error.FileNotFound }, 0);
+            return error.FileNotFound;
         };
-        if (!self.hasDir(parentPath(new_path))) return self.schedule(c, .{ .renameat = error.FileNotFound }, 0);
+        if (!self.hasDir(parentPath(new_path))) return error.FileNotFound;
         const metadata = self.fs_metadata.get(old_path) orelse SimMetadata.default(kind);
 
         self.removeFsNode(old_path);
         self.putFsNode(new_path, kind) catch {
-            return self.schedule(c, .{ .renameat = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
         self.putMetadata(new_path, metadata) catch {
-            return self.schedule(c, .{ .renameat = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
         self.movePathFileState(old_path, new_path) catch {
-            return self.schedule(c, .{ .renameat = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
-        return self.schedule(c, .{ .renameat = {} }, 0);
+        return;
     }
 
-    pub fn unlinkat(self: *SimIO, op: ifc.UnlinkAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .unlinkat = op }, ud, cb);
+    fn doUnlinkat(self: *SimIO, op: ifc.UnlinkAtOp) anyerror!void {
+        self.settleFiles();
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.unlinkat_error_probability) {
-            return self.schedule(c, .{ .unlinkat = error.InputOutput }, 0);
+            return error.InputOutput;
         }
 
         const path = self.resolveAt(op.dir_fd, op.path) catch |err| {
-            return self.schedule(c, .{ .unlinkat = err }, 0);
+            return err;
         };
         defer self.allocator.free(path);
         const kind = self.fs_nodes.get(path) orelse {
-            return self.schedule(c, .{ .unlinkat = error.FileNotFound }, 0);
+            return error.FileNotFound;
         };
         const remove_dir = (op.flags & posix.AT.REMOVEDIR) != 0;
-        if (remove_dir and kind != .dir) return self.schedule(c, .{ .unlinkat = error.NotDir }, 0);
-        if (!remove_dir and kind == .dir) return self.schedule(c, .{ .unlinkat = error.IsDir }, 0);
-        if (remove_dir and self.hasChild(path)) return self.schedule(c, .{ .unlinkat = error.DirNotEmpty }, 0);
+        if (remove_dir and kind != .dir) return error.NotDir;
+        if (!remove_dir and kind == .dir) return error.IsDir;
+        if (remove_dir and self.hasChild(path)) return error.DirNotEmpty;
 
         self.removeFsNode(path);
         if (kind == .file) self.removePathFileState(path);
-        return self.schedule(c, .{ .unlinkat = {} }, 0);
+        return;
     }
 
-    pub fn statx(self: *SimIO, op: ifc.StatxOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .statx = op }, ud, cb);
+    fn doStatx(self: *SimIO, op: ifc.StatxOp) anyerror!void {
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.statx_error_probability) {
-            return self.schedule(c, .{ .statx = error.InputOutput }, 0);
+            return error.InputOutput;
         }
 
         const path = self.resolveAt(op.dir_fd, op.path) catch |err| {
-            return self.schedule(c, .{ .statx = err }, 0);
+            return err;
         };
         defer self.allocator.free(path);
 
         const kind = self.fs_nodes.get(path) orelse {
-            return self.schedule(c, .{ .statx = error.FileNotFound }, 0);
+            return error.FileNotFound;
         };
 
         op.buf.* = std.mem.zeroes(linux.Statx);
@@ -2068,45 +2672,42 @@ pub const SimIO = struct {
             @intCast(if (self.path_file_state.getPtr(path)) |sf| sf.visibleLen() else 0)
         else
             0;
-        return self.schedule(c, .{ .statx = {} }, 0);
+        return;
     }
 
-    pub fn fchown(self: *SimIO, op: ifc.FchownOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .fchown = op }, ud, cb);
+    fn doFchown(self: *SimIO, op: ifc.FchownOp) anyerror!void {
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.fchown_error_probability) {
-            return self.schedule(c, .{ .fchown = error.PermissionDenied }, 0);
+            return error.PermissionDenied;
         }
         self.setFdOwner(op.fd, op.uid, op.gid) catch |err| {
-            return self.schedule(c, .{ .fchown = err }, 0);
+            return err;
         };
-        return self.schedule(c, .{ .fchown = {} }, 0);
+        return;
     }
 
-    pub fn fchmod(self: *SimIO, op: ifc.FchmodOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .fchmod = op }, ud, cb);
+    fn doFchmod(self: *SimIO, op: ifc.FchmodOp) anyerror!void {
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.fchmod_error_probability) {
-            return self.schedule(c, .{ .fchmod = error.PermissionDenied }, 0);
+            return error.PermissionDenied;
         }
         self.setFdMode(op.fd, op.mode) catch |err| {
-            return self.schedule(c, .{ .fchmod = err }, 0);
+            return err;
         };
-        return self.schedule(c, .{ .fchmod = {} }, 0);
+        return;
     }
 
-    pub fn getdents(self: *SimIO, op: ifc.GetdentsOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
-        try self.armCompletion(c, .{ .getdents = op }, ud, cb);
+    fn doGetdents(self: *SimIO, op: ifc.GetdentsOp) anyerror!usize {
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.getdents_error_probability) {
-            return self.schedule(c, .{ .getdents = error.InputOutput }, 0);
+            return error.InputOutput;
         }
 
         const dir_path = self.fd_paths.get(op.fd) orelse {
-            return self.schedule(c, .{ .getdents = error.BadFileDescriptor }, 0);
+            return error.BadFileDescriptor;
         };
         if (!self.hasDir(dir_path)) {
-            return self.schedule(c, .{ .getdents = error.NotDir }, 0);
+            return error.NotDir;
         }
 
         const start_index = self.fd_dir_offsets.get(op.fd) orelse 0;
@@ -2131,7 +2732,7 @@ pub const SimIO = struct {
                 name,
             ) orelse {
                 if (out == 0) {
-                    return self.schedule(c, .{ .getdents = error.InvalidArgument }, 0);
+                    return error.InvalidArgument;
                 }
                 break;
             };
@@ -2141,79 +2742,221 @@ pub const SimIO = struct {
         }
 
         self.fd_dir_offsets.put(op.fd, start_index + emitted) catch {
-            return self.schedule(c, .{ .getdents = error.NoSpaceLeft }, 0);
+            return error.NoSpaceLeft;
         };
-        return self.schedule(c, .{ .getdents = out }, 0);
+        return out;
     }
 
     pub fn socket(self: *SimIO, op: ifc.SocketOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .socket = op }, ud, cb);
+        if (self.failsSpuriously(c)) return;
         // Consume a pre-prepared fd if any, so tests can script which
-        // fd the caller's next `socket()` resolves to. Falls back to a
-        // fresh synthetic fd (the legacy behaviour) when the queue is
-        // empty.
+        // fd the caller's next `socket()` resolves to.
         const fd = if (self.prepared_socket_fds.items.len > 0)
             self.prepared_socket_fds.orderedRemove(0)
         else
-            self.nextSyntheticFd();
-        return self.schedule(c, .{ .socket = fd }, 0);
+            self.newFd();
+        const kind = op.sock_type & 0xf;
+        const made: anyerror!posix.fd_t = if (self.open_fds.put(self.allocator, fd, .{
+            .made_by = .socket,
+            .datagram = kind == posix.SOCK.DGRAM,
+        })) |_| fd else |err| err;
+        self.schedule(c, .{ .socket = made }, 0);
     }
 
     pub fn connect(self: *SimIO, op: ifc.ConnectOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .connect = op }, ud, cb);
+        const faults = self.config.faults;
         const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.connect_error_probability) {
+        if (r.float(f32) < faults.connect_error_probability) {
             return self.schedule(c, .{ .connect = error.ConnectionRefused }, 0);
         }
-        return self.schedule(c, .{ .connect = {} }, 0);
+        if (self.failsSpuriously(c)) return;
+
+        const stalls = faults.connect_stall_probability > 0 and r.float(f32) < faults.connect_stall_probability;
+        const late = if (op.deadline_ns) |deadline| faults.connect_latency_ns > deadline else false;
+        if (stalls or late) {
+            const deadline = op.deadline_ns orelse return self.parkUntilWoken(c);
+            return self.schedule(c, .{ .connect = error.ConnectionTimedOut }, deadline);
+        }
+        self.schedule(c, .{ .connect = self.doConnect(op) }, faults.connect_latency_ns);
+        if (faults.connect_latency_ns == 0 and self.mayRunInline()) self.deliverInline(c);
     }
 
+    fn doConnect(self: *SimIO, op: ifc.ConnectOp) !void {
+        const info = self.open_fds.get(op.fd) orelse return;
+        if (info.datagram) {
+            // Without a free slot this socket stays silent.
+            const slot = self.slotForFd(op.fd) orelse self.allocSocketSlot(op.fd) catch return;
+            self.sockets[slot].datagram = true;
+            self.sockets[slot].remote = op.addr;
+            return;
+        }
+        if (self.slotForFd(op.fd)) |slot| {
+            if (self.partnerOf(slot) != null) return; // one half of a socketpair
+        }
+        const listener = self.findBound(op.addr, false) orelse
+            return if (self.has_network) error.ConnectionRefused else {};
+
+        const client = self.slotForFd(op.fd) orelse try self.allocSocketSlot(op.fd);
+        const server = try self.allocSocketSlot(self.newFd());
+        self.link(client, server);
+        const from = self.sockets[client].local orelse self.ephemeralAddress();
+        self.sockets[client].local = from;
+        self.sockets[client].remote = op.addr;
+        self.sockets[server].local = op.addr;
+        self.sockets[server].remote = from;
+        try self.sockets[listener].backlog.append(self.allocator, server);
+        self.completeAccept(listener);
+    }
+
+    /// The socket that receives what is sent to `address`.
+    fn findBound(self: *const SimIO, address: net.Address, datagram: bool) ?u32 {
+        for (self.sockets, 0..) |*sock, i| {
+            if (!sock.in_use or sock.closed or sock.datagram != datagram) continue;
+            if (!datagram and !sock.listening) continue;
+            const local = sock.local orelse continue;
+            if (local.getPort() != address.getPort()) continue;
+            if (local.eql(address) or isAnyAddress(local)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn isAnyAddress(address: net.Address) bool {
+        var any = address;
+        any.setPort(0);
+        return any.eql(net.Address.initIp4(.{ 0, 0, 0, 0 }, 0)) or
+            any.eql(net.Address.initIp6(@splat(0), 0, 0, 0));
+    }
+
+    fn ephemeralAddress(self: *SimIO) net.Address {
+        defer self.next_port +%= 1;
+        return net.Address.initIp4(.{ 127, 0, 0, 1 }, self.next_port);
+    }
+
+    /// Accepts connections from `connect` calls on the same `SimIO` if the
+    /// socket was bound and listens. Otherwise nothing will ever arrive.
     pub fn accept(self: *SimIO, op: ifc.AcceptOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .accept = op }, ud, cb);
-        // Without a SimPeer pushing a connection there's no way to fire
-        // accept, so park it on a sentinel deadline. Cancel will pull it
-        // out via the heap path.
-        self.submit_seq +%= 1;
-        const seq = self.submit_seq ^ self.rng.random().int(u64);
-        try self.pushPending(.{
-            .deadline_ns = std.math.maxInt(u64),
-            .ready_tick = 0,
-            .seq = seq,
-            .completion = c,
-            .result = .{ .accept = error.WouldBlock },
-        });
+        self.parkUntilWoken(c);
+        const slot = self.slotForFd(op.fd) orelse return;
+        const sock = &self.sockets[slot];
+        if (!sock.listening) return;
+        if (sock.acceptor) |other| self.loanOf(other).?.fail("a second accept was submitted on its socket", .{});
+        sock.acceptor = c;
+        self.completeAccept(slot);
     }
 
-    /// SimIO doesn't model real socket binding, so bind succeeds
-    /// inline. No fault knob today — listener bring-up paths exercise
-    /// this once at startup; the simulator's interesting failures
-    /// happen on the wire (recv/send/connect), not on local-only ops
-    /// like bind/listen/setsockopt.
+    /// Give the oldest connection in the backlog to the accept in flight.
+    fn completeAccept(self: *SimIO, listener: u32) void {
+        const sock = &self.sockets[listener];
+        const c = sock.acceptor orelse return;
+        const loan = self.loanOf(c).?;
+        const idx = loan.heap_index orelse return;
+        if (self.pending[idx].deadline_ns != std.math.maxInt(u64)) return; // has a connection
+        if (sock.backlog.items.len == 0) return;
+
+        const server = &self.sockets[sock.backlog.orderedRemove(0)];
+        const from = server.remote.?;
+        self.open_fds.put(self.allocator, server.fd, .{ .made_by = .accept }) catch @panic("out of memory");
+        if (loan.op.accept.addr) |buffer| {
+            buffer.len = from.getOsSockLen();
+            @memcpy(std.mem.asBytes(&buffer.storage)[0..buffer.len], @as([*]const u8, @ptrCast(&from.any))[0..buffer.len]);
+        }
+        _ = self.removeAt(idx);
+        self.schedule(c, .{ .accept = .{ .fd = server.fd, .addr = from } }, 0);
+    }
+
+    /// Only a socket that came from the `socket` operation has an address.
+    /// For any other descriptor this just succeeds.
     pub fn bind(self: *SimIO, op: ifc.BindOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .bind = op }, ud, cb);
-        return self.schedule(c, .{ .bind = {} }, 0);
+        if (self.failsSpuriously(c)) return;
+        self.schedule(c, .{ .bind = self.doBind(op) }, 0);
     }
 
-    /// Synchronous-success completion. See `bind`.
+    fn doBind(self: *SimIO, op: ifc.BindOp) !void {
+        const info = self.open_fds.get(op.fd) orelse return;
+        var address = op.addr;
+        if (address.getPort() == 0) address.setPort(self.ephemeralAddress().getPort());
+        for (self.sockets) |*sock| {
+            if (!sock.in_use or sock.closed or sock.datagram != info.datagram) continue;
+            if (sock.partner_index != sentinel_index) continue; // a connection
+            if (sock.local) |local| if (local.eql(address)) return error.AddressInUse;
+        }
+        const slot = self.slotForFd(op.fd) orelse self.allocSocketSlot(op.fd) catch return;
+        self.sockets[slot].datagram = info.datagram;
+        self.sockets[slot].local = address;
+    }
+
     pub fn listen(self: *SimIO, op: ifc.ListenOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .listen = op }, ud, cb);
-        return self.schedule(c, .{ .listen = {} }, 0);
+        if (self.failsSpuriously(c)) return;
+        if (self.slotForFd(op.fd)) |slot| {
+            self.sockets[slot].listening = true;
+            self.has_network = true;
+        }
+        self.schedule(c, .{ .listen = {} }, 0);
     }
 
-    /// Synchronous-success completion. See `bind`.
+    /// The address that a socket got from `bind` or `connect`. The simulated
+    /// `getsockname`.
+    pub fn localAddress(self: *const SimIO, fd: posix.fd_t) ?net.Address {
+        return self.sockets[self.slotForFd(fd) orelse return null].local;
+    }
+
     pub fn setsockopt(self: *SimIO, op: ifc.SetsockoptOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .setsockopt = op }, ud, cb);
-        return self.schedule(c, .{ .setsockopt = {} }, 0);
+        if (self.failsSpuriously(c)) return;
+        self.schedule(c, .{ .setsockopt = {} }, 0);
     }
 
     pub fn timeout(self: *SimIO, op: ifc.TimeoutOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .timeout = op }, ud, cb);
-        return self.schedule(c, .{ .timeout = {} }, op.ns);
+        self.schedule(c, .{ .timeout = {} }, op.ns);
     }
 
     pub fn poll(self: *SimIO, op: ifc.PollOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .poll = op }, ud, cb);
-        return self.schedule(c, .{ .poll = @as(u32, 0) }, 0);
+        self.parkUntilWoken(c);
+        self.wakePoll(self.loanOf(c).?);
+    }
+
+    fn wakePolls(self: *SimIO) void {
+        for (self.loans.items) |*loan| {
+            if (loan.op == .poll) self.wakePoll(loan);
+        }
+    }
+
+    fn wakePoll(self: *SimIO, loan: *const Loan) void {
+        const idx = loan.heap_index orelse return;
+        if (self.pending[idx].deadline_ns != std.math.maxInt(u64)) return; // has a result
+        const events = self.readyEvents(loan.op.poll);
+        if (events == 0) return;
+        const c = loan.completion;
+        _ = self.removeAt(idx);
+        self.schedule(c, .{ .poll = events }, 0);
+    }
+
+    fn readyEvents(self: *SimIO, op: ifc.PollOp) u32 {
+        if (self.slotForFd(op.fd)) |slot| {
+            var events: u32 = 0;
+            if (self.isReadable(slot)) events |= posix.POLL.IN;
+            if (self.partnerOf(slot)) |partner| {
+                if (partner.closed) events |= posix.POLL.HUP;
+                if (partner.recv_queue.count < partner.recv_queue.buf.len) events |= posix.POLL.OUT;
+            } else events |= posix.POLL.OUT;
+            return events & (op.events | @as(u32, posix.POLL.HUP));
+        }
+        if (op.fd >= self.first_fd) return op.events; // a file is always ready
+        // Not one of ours, such as an eventfd that a thread writes to.
+        var fds = [_]std.posix.pollfd{.{ .fd = op.fd, .events = @intCast(op.events), .revents = 0 }};
+        _ = std.posix.poll(&fds, 0) catch return 0;
+        const revents: u16 = @bitCast(fds[0].revents);
+        if (revents & @as(u16, @bitCast(@as(i16, posix.POLL.NVAL))) == 0) {
+            self.real_fds.put(self.allocator, op.fd, {}) catch @panic("out of memory");
+        }
+        return revents;
     }
 
     /// Result of a BUGGIFY fault injection — describes the op kind that
@@ -2233,59 +2976,156 @@ pub const SimIO = struct {
     /// `accept` sentinel deadline (`u64.maxInt`) is skipped.
     pub fn injectRandomFault(self: *SimIO, rng: *std.Random.DefaultPrng) ?BuggifyHit {
         if (self.pending_len == 0) return null;
-        // Probe a few entries — the heap may contain non-schedulable
-        // sentinel entries (parked accept), so skip those.
-        var probes: u32 = 0;
-        while (probes < 8) : (probes += 1) {
+        // Probe a few entries. Some cannot fail: a kernel never ends a timer,
+        // a poll or a cancel with an error of its own, and a result that
+        // holds a new descriptor is too late to change.
+        for (0..8) |_| {
             const idx = rng.random().uintLessThan(u32, self.pending_len);
             const entry = &self.pending[idx];
-            if (entry.deadline_ns == std.math.maxInt(u64)) {
-                probes += 1;
-                continue;
+            if (entry.deadline_ns == std.math.maxInt(u64)) continue;
+            const op = self.loanOf(entry.completion).?.op;
+            switch (op) {
+                .timeout, .poll, .cancel => continue,
+                else => {},
             }
-            const op_tag = std.meta.activeTag(entry.completion.op);
-            entry.result = buggifyResultFor(entry.completion.op);
-            return .{ .op_tag = op_tag };
+            if (entry.result) |result| if (newFdIn(result) != null) continue;
+            entry.result = buggifyResultFor(op);
+            return .{ .op_tag = op };
         }
         return null;
     }
 
-    /// Cancel an in-flight operation by completion pointer. The cancelled
-    /// op's callback fires with `error.OperationCanceled` on the same
-    /// tick; the cancel completion itself fires with `.cancel = {}` on
-    /// success or `.cancel = error.OperationNotFound` if the target was
-    /// not in flight.
+    /// Cancel an in-flight operation by completion pointer.
+    ///
+    /// If the cancel wins, it reports success and the target ends with
+    /// `error.OperationCanceled`. If the target could not be stopped any
+    /// more, it ends normally, and the cancel reports
+    /// `error.OperationNotFound` or `error.AlreadyCompleted`. The two
+    /// callbacks can come in either order, and can run inside this call.
     pub fn cancel(self: *SimIO, op: ifc.CancelOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        const target = op.target;
         try self.armCompletion(c, .{ .cancel = op }, ud, cb);
 
-        const target = op.target;
-        const ts = simState(target);
-
-        // Branch 1: target was never in flight (or already delivered).
-        if (!ts.in_flight) {
-            return self.schedule(c, .{ .cancel = error.OperationNotFound }, 0);
+        if (!self.isInFlight(target)) {
+            self.schedule(c, .{ .cancel = error.OperationNotFound }, 0);
+            if (self.mayRunInline()) self.deliverInline(c);
+            return;
         }
+        const cancel_serial = self.loanOf(c).?.serial;
+        const lost = if (self.chance(0.5)) error.AlreadyCompleted else error.OperationNotFound;
+        self.schedule(c, .{ .cancel = if (self.tryCancel(target)) {} else lost }, 0);
 
-        // Branch 2: target is parked on a socket waiting for data.
-        if (ts.parked_socket_index != sentinel_index) {
-            const slot = ts.parked_socket_index;
-            assert(slot < self.sockets.len);
-            const sock = &self.sockets[slot];
-            assert(sock.parked_recv == target);
-            sock.parked_recv = null;
-            ts.parked_socket_index = sentinel_index;
-            try self.schedule(target, cancelResultFor(target.op), 0);
-            return self.schedule(c, .{ .cancel = {} }, 0);
+        if (self.mayRunInline()) self.deliverInline(target);
+        // The callback may have submitted something new on either one.
+        if (self.loanOf(c)) |own| {
+            if (own.serial == cancel_serial and self.mayRunInline()) self.deliverInline(c);
         }
+    }
 
-        // Branch 3: target is in the heap.
-        assert(ts.heap_index != sentinel_index);
-        const idx = ts.heap_index;
-        _ = self.removeAt(idx);
-        try self.schedule(target, cancelResultFor(target.op), 0);
-        return self.schedule(c, .{ .cancel = {} }, 0);
+    /// End an operation early. Returns false if it completes normally.
+    fn tryCancel(self: *SimIO, c: *Completion) bool {
+        const loan = self.loanOf(c).?;
+        const op = loan.op;
+        if (loan.heap_index) |idx| {
+            if (self.pending[idx].result != null) {
+                if (isMultishot(op) and newFdIn(self.pending[idx].result.?) != null) {
+                    // It ends after it has delivered this connection.
+                    loan.ending = true;
+                    self.expedite(idx);
+                    self.forgetWaiter(c, op);
+                    return true;
+                }
+                if (self.isTooLateToCancel(idx)) {
+                    self.expedite(idx);
+                    return false;
+                }
+            } else if (self.pending[idx].deadline_ns != std.math.maxInt(u64) and
+                self.chance(self.config.hostility.cancel_loses))
+            {
+                const result = self.perform(c); // may move heap entries
+                const at = self.loanOf(c).?.heap_index.?;
+                self.pending[at].result = result;
+                self.expedite(at);
+                return false;
+            }
+            _ = self.removeAt(self.loanOf(c).?.heap_index.?);
+        } else if (op == .send or op == .sendmsg) {
+            self.sockets[self.slotForFd(kernel_loans.fdsOf(op)[0].?).?].parked_sends -= 1;
+        }
+        self.scheduleCloseReset(c, cancelResultFor(op));
+        self.forgetWaiter(c, op);
+        return true;
+    }
+
+    /// The work is done, so report it without the simulated latency.
+    fn expedite(self: *SimIO, idx: u32) void {
+        if (self.pending[idx].deadline_ns <= self.now_ns) return;
+        var entry = self.removeAt(idx);
+        entry.deadline_ns = self.now_ns;
+        self.pushPending(entry);
+    }
+
+    fn isTooLateToCancel(self: *SimIO, idx: u32) bool {
+        const entry = &self.pending[idx];
+        const result = entry.result.?;
+        // Something happened that the caller has to know about.
+        if (newFdIn(result) != null or bytesMoved(result) > 0 or isError(result)) {
+            return entry.deadline_ns <= self.now_ns or !isError(result);
+        }
+        if (entry.deadline_ns > self.now_ns) return false;
+        return self.chance(self.config.hostility.cancel_loses);
     }
 };
+
+fn isMultishot(op: Operation) bool {
+    return op == .accept and op.accept.multishot and op.accept.addr == null;
+}
+
+fn usesFd(op: Operation, fd: posix.fd_t) bool {
+    const fds = kernel_loans.fdsOf(op);
+    return fds[0] == fd or fds[1] == fd;
+}
+
+fn copySession(op: Operation) ?*ifc.CopyFileSession {
+    return switch (op) {
+        inline .open_copy_file_session, .copy_file_chunk, .close_copy_file_session => |o| o.session,
+        else => null,
+    };
+}
+
+/// The descriptor that the owner has to close once it gets this result.
+fn newFdIn(result: Result) ?posix.fd_t {
+    return switch (result) {
+        .socket, .openat => |r| r catch null,
+        .accept => |r| if (r) |accepted| accepted.fd else |_| null,
+        else => null,
+    };
+}
+
+fn bytesMoved(result: Result) usize {
+    return switch (result) {
+        .recv, .send, .recvmsg, .sendmsg, .read, .write, .getdents, .copy_file_chunk => |r| r catch 0,
+        else => 0,
+    };
+}
+
+fn isError(result: Result) bool {
+    switch (result) {
+        inline else => |r| {
+            _ = r catch return true;
+            return false;
+        },
+    }
+}
+
+fn isCanceled(result: Result) bool {
+    switch (result) {
+        inline else => |r| {
+            _ = r catch |err| return err == error.OperationCanceled;
+            return false;
+        },
+    }
+}
 
 fn cancelResultFor(op: Operation) Result {
     return switch (op) {
@@ -2387,7 +3227,7 @@ fn testCallback(
 }
 
 test "SimIO timeout fires after specified delay" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     var c = Completion{};
@@ -2412,7 +3252,7 @@ test "SimIO timeout fires after specified delay" {
 }
 
 test "SimIO multiple timeouts deliver in deadline order" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const N: u32 = 8;
@@ -2460,6 +3300,7 @@ var completions_for_test: []Completion = &.{};
 
 test "SimIO recv with fault probability 1.0 always errors" {
     var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
         .seed = 12345,
         .faults = .{ .recv_error_probability = 1.0 },
     });
@@ -2480,6 +3321,7 @@ test "SimIO recv with fault probability 1.0 always errors" {
 
 test "SimIO connect with fault probability 0.0 always succeeds" {
     var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
         .seed = 1,
         .faults = .{ .connect_error_probability = 0.0 },
     });
@@ -2499,7 +3341,7 @@ test "SimIO connect with fault probability 0.0 always succeeds" {
 }
 
 test "SimIO PendingQueueFull when capacity exhausted" {
-    var io = try SimIO.init(testing.allocator, .{ .pending_capacity = 4 });
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none, .pending_capacity = 4 });
     defer io.deinit();
 
     var completions: [5]Completion = @splat(Completion{});
@@ -2513,10 +3355,11 @@ test "SimIO PendingQueueFull when capacity exhausted" {
         error.PendingQueueFull,
         io.timeout(.{ .ns = 1_000_000_000 }, &completions[4], &ctx, testCallback),
     );
+    try io.advance(1_000_000_000);
 }
 
 test "SimIO cancel removes target and delivers OperationCanceled" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     var target = Completion{};
@@ -2566,7 +3409,7 @@ test "SimIO cancel removes target and delivers OperationCanceled" {
 }
 
 test "SimIO cancel returns OperationNotFound for unsubmitted target" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     var unsubmitted = Completion{};
@@ -2589,7 +3432,7 @@ test "SimIO bind/listen/setsockopt deliver synchronous-success" {
     // the next `advance(1)`. This mirrors the truncate path: useful as a
     // no-fault stub so listener bring-up code under test exercises the
     // happy path without needing a real ring.
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const addr = try net.Address.parseIp4("127.0.0.1", 0);
@@ -2633,7 +3476,7 @@ test "SimIO bind cancellation delivers OperationCanceled" {
     // The cancel pulls the entry out of the heap and delivers
     // OperationCanceled on the target completion via cancelResultFor —
     // exercises the bind arm of that switch.
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const addr = try net.Address.parseIp4("127.0.0.1", 0);
@@ -2657,7 +3500,7 @@ test "SimIO bind cancellation delivers OperationCanceled" {
 }
 
 test "SimIO rearm resubmits the same operation" {
-    var io = try SimIO.init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
     defer io.deinit();
 
     const Counter = struct { fires: u32 = 0, target: u32 = 3 };
@@ -2681,6 +3524,7 @@ test "SimIO rearm resubmits the same operation" {
 
 test "SimIO closeSocket can delay parked recv reset by ticks" {
     var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
         .faults = .{
             .delayed_close_cqe_min_ticks = 1,
             .delayed_close_cqe_max_ticks = 1,
@@ -2709,6 +3553,7 @@ test "SimIO closeSocket can delay parked recv reset by ticks" {
 
 test "SimIO CQE reorder window defers otherwise ready completions by ticks" {
     var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
         .faults = .{
             .cqe_reorder_window_ticks_min = 1,
             .cqe_reorder_window_ticks_max = 1,

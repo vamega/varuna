@@ -29,6 +29,7 @@ const ready_backends = if (is_linux)
 else
     .{ KqueuePosixIO, KqueueMmapIO };
 
+const BlockingOpPool = varuna.io.posix_file_pool.BlockingOpPool;
 const Completion = ifc.Completion;
 const Result = ifc.Result;
 const CallbackAction = ifc.CallbackAction;
@@ -400,7 +401,7 @@ fn runCloseEndsRecv(comptime IO: type, io: *IO, fds: [2]posix.fd_t) !void {
     var send_counter = Counter{};
     try io.send(.{ .fd = fds[1], .buf = "late", .flags = posix.MSG.NOSIGNAL }, &send_c, &send_counter, counterCallback);
     while (send_counter.fires == 0) try io.tick(1);
-    try testing.expectEqualStrings("keep", &buf);
+    try testing.expect(!std.mem.eql(u8, "late", &buf)); // undefined, but not from the peer
 }
 
 fn tickUntil(io: anytype, fires: *const u32, expected: u32) !void {
@@ -539,9 +540,7 @@ fn runConnectAfterDeadline(comptime IO: type, io: *IO) !void {
     var counter = Counter{};
     try io.connect(.{ .fd = fd, .addr = listener.addr, .deadline_ns = std.time.ns_per_ms }, &c, &counter, counterCallback);
     try tickUntil(io, &counter.fires, 1);
-    // io_uring does not say that it was the deadline.
-    const expected = if (is_linux) error.OperationCanceled else error.ConnectionTimedOut;
-    try testing.expectError(expected, counter.last_result.?.connect);
+    try testing.expectError(error.ConnectionTimedOut, counter.last_result.?.connect);
 
     // The kernel tries again after about a second, and connects.
     for (0..5000) |_| {
@@ -554,6 +553,73 @@ fn runConnectAfterDeadline(comptime IO: type, io: *IO) !void {
     } else return error.TestTimedOut;
     try settle(io);
     try testing.expectEqual(@as(u32, 1), counter.fires);
+}
+
+const Thief = struct {
+    counter: Counter = .{},
+    other_fd: posix.fd_t,
+
+    fn callback(userdata: ?*anyopaque, c: *Completion, result: Result) CallbackAction {
+        const self: *Thief = @ptrCast(@alignCast(userdata.?));
+        var buf: [16]u8 = undefined;
+        _ = posix.recv(self.other_fd, &buf, posix.MSG.DONTWAIT) catch 0;
+        return counterCallback(&self.counter, c, result);
+    }
+};
+
+/// A recv waits for data. If the data is gone when the backend looks, for
+/// example because another reader was faster, it goes on waiting.
+fn runRecvAfterTheft(comptime IO: type, io: *IO) !void {
+    const pairs = [_][2]posix.fd_t{ try socketpair(), try socketpair() };
+    defer for (pairs) |fds| for (fds) |fd| posix.close(fd);
+
+    var bufs: [2][16]u8 = undefined;
+    var completions: [2]Completion = @splat(.{});
+    var thieves = [_]Thief{ .{ .other_fd = pairs[1][0] }, .{ .other_fd = pairs[0][0] } };
+    for (&completions, &thieves, &bufs, pairs) |*c, *thief, *buf, fds| {
+        try io.recv(.{ .fd = fds[0], .buf = buf }, c, thief, Thief.callback);
+        _ = try posix.send(fds[1], "data", 0);
+    }
+    for (0..5) |_| try io.tick(0);
+    for (pairs) |fds| _ = try posix.send(fds[1], "more", 0);
+    for (&thieves) |*thief| {
+        try tickUntil(io, &thief.counter.fires, 1);
+        try testing.expectEqual(@as(usize, 4), try thief.counter.last_result.?.recv);
+    }
+}
+
+fn Closer(comptime IO: type) type {
+    return struct {
+        io: *IO,
+        fd: posix.fd_t,
+
+        fn callback(userdata: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.io.closeSocket(self.fd);
+            thread.sleep(5 * std.time.ns_per_ms); // the fd is really closed now
+            return .disarm;
+        }
+    };
+}
+
+/// Both directions of a socket are ready, and the callback of the send closes
+/// it. The recv must not go on to use the number of the closed descriptor.
+fn runCloseInCallback(comptime IO: type, io: *IO) !void {
+    const fds = try socketpair();
+    defer posix.close(fds[1]);
+    _ = try posix.send(fds[1], "data", 0);
+
+    var closer = Closer(IO){ .io = io, .fd = fds[0] };
+    var send_c = Completion{};
+    try io.send(.{ .fd = fds[0], .buf = "bye" }, &send_c, &closer, Closer(IO).callback);
+    var buf: [16]u8 = undefined;
+    var recv_c = Completion{};
+    var counter = Counter{};
+    try io.recv(.{ .fd = fds[0], .buf = &buf }, &recv_c, &counter, counterCallback);
+    try tickUntil(io, &counter.fires, 1);
+    if (counter.last_result.?.recv) |n| {
+        try testing.expectEqualStrings("data", buf[0..n]);
+    } else |err| try testing.expectEqual(error.OperationCanceled, err);
 }
 
 const AcceptLog = struct {
@@ -632,6 +698,7 @@ fn drainReady(comptime IO: type) fn (io: *IO) anyerror!void {
 
 fn drainSim(io: *SimIO) !void {
     try io.advance(2_000_000); // past any 1ms deadline
+    for (0..16) |_| try io.tick(0); // past any hostile delay
 }
 
 // ── Tests ─────────────────────────────────────────────────
@@ -697,16 +764,39 @@ test "a connect that succeeds drops its deadline" {
 }
 
 test "a connect that reaches its deadline gets no later event" {
-    if (is_linux) { // the epoll backends ignore the deadline
-        var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
-        defer io.deinit();
-        return runConnectAfterDeadline(RealIO, &io);
-    }
     inline for (ready_backends) |IO| {
         var io = try IO.init(testing.allocator, .{});
         defer io.deinit();
         try runConnectAfterDeadline(IO, &io);
     }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try runConnectAfterDeadline(RealIO, &io);
+}
+
+test "a recv never ends because there is nothing to read" {
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runRecvAfterTheft(IO, &io);
+    }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try runRecvAfterTheft(RealIO, &io);
+}
+
+test "a socket closed by one callback is not used for the next" {
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runCloseInCallback(IO, &io);
+    }
+    if (!is_linux) return;
+    var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try runCloseInCallback(RealIO, &io);
 }
 
 test "closing a listener ends its multishot accept once" {
@@ -725,6 +815,39 @@ test "RealIO queues more operations than its ring has entries" {
     var completions: [5]Completion = @splat(.{});
     for (&completions) |*c| try io.timeout(.{ .ns = 1 }, c, &counter, counterCallback);
     while (counter.fires < completions.len) try io.tick(1);
+}
+
+fn setsockoptIsHeld(pool: *BlockingOpPool) void {
+    pool.held_op.store(@backingInt(@as(std.meta.Tag(varuna.io.posix_file_pool.BlockingOp), .setsockopt)), .release);
+}
+
+fn releaseLater(pool: *BlockingOpPool) void {
+    thread.sleep(100 * std.time.ns_per_ms);
+    pool.held_op.store(std.math.maxInt(u8), .release);
+}
+
+test "the event loop keeps its peers until the pool has read their socket options" {
+    inline for (ready_backends) |IO| {
+        const EventLoop = varuna.io.event_loop.EventLoopOf(IO);
+        var el = try EventLoop.initBareWithIO(testing.allocator, try IO.init(testing.allocator, .{}), 0);
+        const pool = el.io.pool;
+        const no_fds = [_]posix.fd_t{};
+        const torrent = try el.addTorrentContext(.{
+            .shared_fds = no_fds[0..],
+            .info_hash = @splat(1),
+            .peer_id = @splat(2),
+        });
+        setsockoptIsHeld(pool);
+        const slot = try el.addPeerForTorrent(try net.Address.parseIp4("127.0.0.1", 6882), torrent);
+        // A worker has the operation now, so it cannot be canceled any more.
+        while (el.peers[slot].fd < 0 or !pool.uses(el.peers[slot].fd) or pool.in_flight.load(.acquire) == 0) {
+            try el.io.tick(0);
+            thread.sleep(std.time.ns_per_ms);
+        }
+        const releaser = try std.Thread.spawn(.{}, releaseLater, .{pool});
+        el.deinit();
+        releaser.join();
+    }
 }
 
 test "every backend reports OperationNotFound for stray cancels" {

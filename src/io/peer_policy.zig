@@ -788,9 +788,42 @@ fn submitPipelineRequests(
     peer.inflight_requests += total;
 }
 
+pub fn hasPrefetchedPiece(peer: *const Peer) bool {
+    for (0..prefetch_piece_count) |idx| {
+        if (prefetchPiece(peer, idx) != null) return true;
+    }
+    return false;
+}
+
+/// The peer has delivered the last block of a piece that it only prefetches.
+/// No other peer has a block to wait for then, so this one has to finish the
+/// piece now. Its current piece goes to the head of the prefetch queue, and
+/// comes back when the finished one is out of the way.
+pub fn completePrefetchedPiece(self: anytype, slot: u16, prefetch_idx: usize) void {
+    const peer = &self.peers[slot];
+    const complete = getPrefetchSlot(peer, prefetch_idx);
+    var idx = prefetch_idx;
+    while (idx > 0) : (idx -= 1) setPrefetchSlotFrom(peer, idx, getPrefetchSlot(peer, idx - 1));
+    setPrefetchSlotFrom(peer, 0, .{
+        .piece = peer.current_piece,
+        .buf = peer.piece_buf,
+        .downloading_piece = peer.downloading_piece,
+        .blocks_expected = peer.blocks_expected,
+        .blocks_received = peer.blocks_received,
+        .pipeline_sent = peer.pipeline_sent,
+    });
+    peer.current_piece = complete.piece;
+    peer.piece_buf = complete.buf;
+    peer.downloading_piece = complete.downloading_piece;
+    peer.blocks_expected = complete.blocks_expected;
+    peer.blocks_received = complete.blocks_received;
+    peer.pipeline_sent = complete.pipeline_sent;
+    completePieceDownload(self, slot);
+}
+
 /// After current piece completes: promote the head prefetch piece to current,
 /// or fall back to markIdle if no prefetch piece is queued.
-fn promoteNextPieceOrMarkIdle(self: anytype, slot: u16) void {
+pub fn promoteNextPieceOrMarkIdle(self: anytype, slot: u16) void {
     const peer = &self.peers[slot];
     compactPrefetchSlots(peer);
     if (prefetchPiece(peer, 0) != null) {
@@ -1106,6 +1139,13 @@ fn detachAllPeersExcept(self: anytype, dp: *DownloadingPiece, except_slot: u16) 
     for (self.peers, 0..) |*p, i| {
         const s: u16 = @intCast(i);
         const is_except_slot = s == except_slot;
+        var prefetch_idx: usize = 0;
+        while (prefetch_idx < prefetch_piece_count) : (prefetch_idx += 1) {
+            if (prefetchDownloadingPiece(p, prefetch_idx) == dp) {
+                clearPrefetchSlot(p, prefetch_idx);
+            }
+        }
+        compactPrefetchSlots(p);
         if (!is_except_slot and p.downloading_piece == dp) {
             p.downloading_piece = null;
             p.piece_buf = null;
@@ -1115,13 +1155,6 @@ fn detachAllPeersExcept(self: anytype, dp: *DownloadingPiece, except_slot: u16) 
             p.pipeline_sent = 0;
             self.markIdle(s);
         }
-        var prefetch_idx: usize = 0;
-        while (prefetch_idx < prefetch_piece_count) : (prefetch_idx += 1) {
-            if (prefetchDownloadingPiece(p, prefetch_idx) == dp) {
-                clearPrefetchSlot(p, prefetch_idx);
-            }
-        }
-        compactPrefetchSlots(p);
     }
 }
 

@@ -82,6 +82,7 @@ const PeerMseDriver = struct {
 
     send_buf: [2048]u8 = undefined,
     send_len: usize = 0,
+    sent: usize = 0,
     send_in_flight: bool = false,
 
     /// What slice the state machine asked us to recv into.
@@ -144,6 +145,7 @@ const PeerMseDriver = struct {
                 std.debug.assert(data.len <= self.send_buf.len);
                 @memcpy(self.send_buf[0..data.len], data);
                 self.send_len = data.len;
+                self.sent = 0;
                 try self.submitSend();
             },
             .recv => |buf| {
@@ -176,7 +178,7 @@ const PeerMseDriver = struct {
         std.debug.assert(!self.send_in_flight);
         self.send_in_flight = true;
         try self.io.send(
-            .{ .fd = self.fd, .buf = self.send_buf[0..self.send_len] },
+            .{ .fd = self.fd, .buf = self.send_buf[self.sent..self.send_len] },
             &self.send_completion,
             self,
             sendCb,
@@ -215,7 +217,7 @@ const PeerMseDriver = struct {
     fn sendCb(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
         const self: *PeerMseDriver = @ptrCast(@alignCast(ud.?));
         self.send_in_flight = false;
-        _ = switch (result) {
+        const n = switch (result) {
             .send => |r| r catch {
                 self.outcome = .failed;
                 self.failure = .connection_closed;
@@ -223,6 +225,14 @@ const PeerMseDriver = struct {
             },
             else => return .disarm,
         };
+        self.sent += n;
+        if (self.sent < self.send_len) {
+            self.submitSend() catch {
+                self.outcome = .failed;
+                self.failure = .internal;
+            };
+            return .disarm;
+        }
         // Forward send to state machine.
         const action = switch (self.role) {
             .initiator => self.initiator.?.feedSend(),
@@ -378,8 +388,9 @@ fn runSimultaneousFaults(seed: u64, knobs: FaultKnobs) !RunResult {
         {
             // Drive a couple of extra ticks so the EL absorbs any
             // remaining sends from the peer-side's last action and
-            // clears its own state machine.
-            for (0..4) |_| try el.tick();
+            // clears its own state machine. It may still have to look for
+            // the end of the padding, one byte at a time.
+            for (0..2048) |_| try el.tick();
             break;
         }
     }
@@ -480,7 +491,8 @@ test "MSE removePeer during in-flight handshake — does not crash or corrupt ne
         // Step 2: forcibly remove the peer (simulates checkPeerTimeouts
         // firing on a stalled MSE handshake).
         el.removePeer(out_slot);
-        try testing.expectEqual(varuna.io.event_loop.PeerState.disconnecting, el.peers[out_slot].state);
+        // Already free if its callback ran inside `closeSocket`.
+        try testing.expect(el.peers[out_slot].state == .disconnecting or el.peers[out_slot].state == .free);
 
         // Drive ticks so any pending CQEs (the closeSocket-fired
         // recv-error CQE) drain on the quarantined slot. The slot only
