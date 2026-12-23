@@ -13,7 +13,6 @@ const Failure = disk_failure.Failure;
 const types = @import("types.zig");
 const TorrentId = types.TorrentId;
 const peer_policy = @import("peer_policy.zig");
-const have = @import("have.zig");
 
 /// One span of a piece. Heap-allocated because the completion must stay in
 /// place until the kernel is done; frees itself when the span is finished.
@@ -272,8 +271,7 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     // Duplicate completions (endgame) wrote the same bytes: no new dirty
     // state, and the first one already ran the lifecycle hook.
     if (!pt.completePiece(done.piece_index, piece_length)) return;
-    have.note(el, tc, done.piece_index);
-    for (el.rechecks.items) |rc| if (rc.torrent_id == done.torrent_id) rc.pieceArrived(done.piece_index);
+    el.pieceArrived(done.torrent_id, done.piece_index);
 
     // The page cache holds the piece until the next `submitTorrentSync`;
     // only then may the resume DB say that we have it.

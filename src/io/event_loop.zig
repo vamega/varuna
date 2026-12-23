@@ -1108,6 +1108,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             // this torrent (otherwise they'd leak).
             if (self.smart_ban) |sb| sb.clearTorrent(torrent_id);
 
+            web_seed_handler.cancelTorrent(self, torrent_id);
+
             // Disconnect all peers for this torrent
             var to_remove = std.ArrayList(u16).empty;
             defer to_remove.deinit(self.allocator);
@@ -1132,6 +1134,11 @@ pub fn EventLoopOf(comptime IO: type) type {
                     ss.deinit();
                     self.allocator.destroy(ss);
                     tc.super_seed = null;
+                }
+                if (tc.web_seed_manager) |wsm| {
+                    wsm.deinit();
+                    self.allocator.destroy(wsm);
+                    tc.web_seed_manager = null;
                 }
                 // Clean up BEP 52 Merkle tree cache
                 if (tc.merkle_cache) |mc| {
@@ -2548,6 +2555,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             const tc = self.getTorrentContext(torrent_id) orelse return error.TorrentNotFound;
             tc.dirty_writes_since_sync +|= 1;
             try tc.pending_resume_durability.append(self.allocator, piece_index);
+        }
+
+        /// A torrent has got a piece that it did not have.
+        pub fn pieceArrived(self: *Self, torrent_id: TorrentId, piece_index: u32) void {
+            if (self.getTorrentContext(torrent_id)) |tc| have.note(self, tc, piece_index);
+            for (self.rechecks.items) |rc| if (rc.torrent_id == torrent_id) rc.pieceArrived(piece_index);
         }
 
         pub fn drainDurableResumePieces(
