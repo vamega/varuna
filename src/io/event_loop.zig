@@ -93,6 +93,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const small_send_capacity: usize = 256;
         const small_send_slots: usize = max_peers * 2;
         const default_torrent_capacity: usize = 64;
+        const PieceStore = @import("../storage/writer.zig").PieceStoreOf(IO);
 
         // Per-IO instantiation of the recheck state machine. The daemon
         // sees `AsyncRecheck = AsyncRecheckOf(RealIO)`; sim tests see
@@ -463,6 +464,10 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Sync sweeps in flight, including those of removed torrents.
         syncs_in_flight: u32 = 0,
         next_recheck_id: u32 = 1,
+        /// Rechecks not yet freed, including cancelled ones that still read.
+        open_rechecks: u32 = 0,
+        /// Files of removed torrents, see `closeStore`.
+        retired_stores: std.ArrayList(PieceStore) = .empty,
 
         // ── Lifecycle ──────────────────────────────────────────
 
@@ -738,6 +743,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                 ws.* = .{};
             }
 
+            for (self.retired_stores.items) |*s| s.deinit();
+            self.retired_stores.deinit(self.allocator);
+
             // ── Phase 3: Free all buffers ────────────────────────────
             // Now that the kernel has completed all pending operations,
             // it is safe to free the buffers they referenced.
@@ -958,6 +966,31 @@ pub fn EventLoopOf(comptime IO: type) type {
             for (self.pending_reads.items) |r| if (r.torrent_id == id) return null;
             for (&self.web_seed_slots) |*s| if (s.state != .free and s.torrent_id == id) return null;
             return self.free_torrent_ids.pop();
+        }
+
+        /// Close the files of a torrent that was removed from the event loop. An
+        /// op that is prepared but has not reached the kernel names its file
+        /// only by fd, and would hit another file that got the same number. So
+        /// the files stay open until no op of a removed torrent is left.
+        pub fn closeStore(self: *Self, store: PieceStore) void {
+            var s = store;
+            if (!self.hasOrphanedDiskOps()) return s.deinit();
+            self.retired_stores.append(self.allocator, s) catch s.deinit();
+        }
+
+        fn closeRetiredStores(self: *Self) void {
+            if (self.retired_stores.items.len == 0 or self.hasOrphanedDiskOps()) return;
+            for (self.retired_stores.items) |*s| s.deinit();
+            self.retired_stores.clearRetainingCapacity();
+        }
+
+        fn hasOrphanedDiskOps(self: *Self) bool {
+            if (self.syncs_in_flight > 0) return true;
+            if (self.open_rechecks > self.rechecks.items.len) return true;
+            var writes = self.pending_writes.valueIterator();
+            while (writes.next()) |w| if (self.getTorrentContext(w.torrent_id) == null) return true;
+            for (self.pending_reads.items) |r| if (self.getTorrentContext(r.torrent_id) == null) return true;
+            return false;
         }
 
         /// Check whether peer discovery (DHT, PEX, LSD) is allowed for a torrent.
@@ -2125,6 +2158,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.enforceBans();
             }
 
+            self.closeRetiredStores();
             peer_policy.processHashResults(self);
             peer_policy.processMerkleResults(self);
             peer_policy.checkPeerTimeouts(self);
@@ -2661,6 +2695,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             rc.id = self.next_recheck_id;
             self.next_recheck_id +%= 1;
             rc.candidates = candidates;
+            rc.open_count = &self.open_rechecks;
+            self.open_rechecks += 1;
             self.rechecks.append(self.allocator, rc) catch |err| {
                 rc.destroy();
                 return err;

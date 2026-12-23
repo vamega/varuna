@@ -1649,7 +1649,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.shared_fds = null;
             }
             if (self.store) |*s| {
-                s.deinit();
+                if (self.shared_event_loop) |sel| sel.closeStore(s.*) else s.deinit();
                 self.store = null;
             }
             if (self.piece_tracker) |*pt| {

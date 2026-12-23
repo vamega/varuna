@@ -363,8 +363,12 @@ test "a write that outlives its torrent does not count for the next one" {
 
     const next = try w.add("next.bin");
     try testing.expect(w.el.pending_writes.count() > 0);
+    // An op that has not reached the kernel yet would write to whichever file
+    // has the fd number by then, so the number must not be free.
+    try testing.expect(next.fd != removed.fd);
     try w.pump(50);
     try testing.expectEqual(0, w.el.pending_writes.count());
+    try testing.expectEqual(0, w.el.retired_stores.items.len);
     try testing.expectEqual(0, next.stats().pieces_have);
 }
 
