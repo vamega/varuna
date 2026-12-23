@@ -882,12 +882,17 @@ pub fn utpSendData(self: anytype, peer_slot: u16, data: []const u8) !void {
         const encrypted = try self.allocator.alloc(u8, data.len);
         defer self.allocator.free(encrypted);
         @memcpy(encrypted, data);
+        const cipher = peer.crypto.encrypt;
+        errdefer peer.crypto.encrypt = cipher;
         peer.crypto.encryptBuf(encrypted);
         try sock.queueSendBytes(encrypted);
     } else {
         try sock.queueSendBytes(data);
     }
-    try flushUtpPendingData(self, utp_slot);
+    // The data is in the stream now. What cannot be sent yet follows later.
+    flushUtpPendingData(self, utp_slot) catch |err| {
+        log.debug("uTP flush failed for slot {d}: {s}", .{ peer_slot, @errorName(err) });
+    };
 }
 
 fn flushUtpPendingData(self: anytype, utp_slot: u16) !void {

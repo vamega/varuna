@@ -535,6 +535,9 @@ fn peerSlot(self: anytype, peer: *const Peer) u16 {
     return @intCast((addr - base) / @sizeOf(Peer));
 }
 
+/// 17 bytes per REQUEST: 4-byte len + 1-byte id + 12-byte payload
+const request_size: usize = 17;
+
 pub fn tryFillPipeline(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     if (peer.current_piece == null) return;
@@ -554,8 +557,6 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
     const sess = tc.session orelse return;
     const geometry = sess.geometry();
 
-    // 17 bytes per REQUEST: 4-byte len + 1-byte id + 12-byte payload
-    const request_size: usize = 17;
     var send_buf: [request_size * pipeline_depth]u8 = undefined;
     const target_depth = requestPipelineDepth(peer);
     peer.request_target_depth = target_depth;
@@ -800,6 +801,21 @@ fn writeRequestMsg(buf: []u8, req: anytype) void {
     std.mem.writeInt(u32, buf[13..17], req.length, .big);
 }
 
+/// Give back the blocks of requests that could not be sent, and try again soon.
+/// Requests for blocks of other peers claimed nothing.
+fn releaseUnsentRequests(self: anytype, slot: u16, requests: []const u8) void {
+    self.refill_needed = true;
+    var i: usize = 0;
+    while (i < requests.len) : (i += request_size) {
+        const key = DownloadingPieceKey{
+            .torrent_id = self.peers[slot].torrent_id,
+            .piece_index = std.mem.readInt(u32, requests[i + 5 ..][0..4], .big),
+        };
+        const dp = self.downloading_pieces.get(key) orelse continue;
+        dp.releaseBlock(std.mem.readInt(u32, requests[i + 9 ..][0..4], .big) / @import("../torrent/blocks.zig").default_block_size, slot);
+    }
+}
+
 /// Submit the request batch via io_uring and update peer pipeline state.
 fn submitPipelineRequests(
     self: anytype,
@@ -817,7 +833,7 @@ fn submitPipelineRequests(
     // uTP peers: route through the uTP byte stream instead of io_uring send.
     if (peer.transport == .utp) {
         if (comptime !@hasField(@TypeOf(self.*), "utp_manager")) return error.NoUtpManager;
-        utp_handler.utpSendData(self, slot, buf) catch return;
+        utp_handler.utpSendData(self, slot, buf) catch return releaseUnsentRequests(self, slot, buf);
         markRequestQueueStarted(self, peer);
         peer.pipeline_sent += p1;
         for (prefetch_counts, 0..) |count, idx| {
@@ -827,15 +843,17 @@ fn submitPipelineRequests(
         return;
     }
 
-    // MSE/PE: encrypt in-place before copying into tracked buffer
-    peer.crypto.encryptBuf(buf);
-
     const send_id = self.nextSendId();
-    const ps = self.trackPendingSendCopy(slot, send_id, buf) catch return;
+    const ps = self.trackPendingSendCopy(slot, send_id, buf) catch return releaseUnsentRequests(self, slot, buf);
 
+    // MSE/PE: encrypt the copy. If it is not sent, the cipher must not move on,
+    // or the peer could not read anything that follows.
+    const cipher = peer.crypto.encrypt;
+    peer.crypto.encryptBuf(ps.storage.owned.buf);
     self.submitPendingSend(ps) catch {
+        peer.crypto.encrypt = cipher;
         self.freeOnePendingSend(slot, send_id);
-        return;
+        return releaseUnsentRequests(self, slot, buf);
     };
     markRequestQueueStarted(self, peer);
     peer.pipeline_sent += p1;
@@ -2010,12 +2028,14 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
             return 1;
         }
 
-        fn trackPendingSendCopy(self: *@This(), _: u16, _: u64, buf: []const u8) !usize {
+        fn trackPendingSendCopy(self: *@This(), _: u16, _: u64, buf: []const u8) !Sent {
             self.sent_bytes += buf.len;
-            return 0;
+            return .{};
         }
 
-        fn submitPendingSend(_: *@This(), _: usize) !void {}
+        fn submitPendingSend(_: *@This(), _: Sent) !void {}
+
+        const Sent = struct { storage: struct { owned: struct { buf: []u8 = &.{} } = .{} } = .{} };
 
         fn freeOnePendingSend(_: *@This(), _: u16, _: u64) void {}
     };
