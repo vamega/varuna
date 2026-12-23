@@ -11,6 +11,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - Full UDP tracker support (BEP 15): connect/announce/scrape protocol, connection ID caching (2-minute TTL), exponential backoff retries (15 * 2^n seconds), error response handling. io_uring-based async executor (`IORING_OP_SENDMSG`/`IORING_OP_RECVMSG`) owns all live UDP tracker I/O; `src/tracker/udp.zig` is now packet codec/cache logic only. Daemon auto-detects `udp://` URLs and routes to UDP executor.
 - Tracker scrape (HTTP + UDP): seeders/leechers/snatches queried every 30 minutes.
 - Private tracker support: private flag parsing and enforcement (BEP 27). Per-session key, numwant, compact=1. PEX disabled for private torrents.
+- Crafted metainfo cannot crash the daemon through deep nesting, a string length past the end of the address space, or file lengths whose sum does not fit in 63 bits. See `progress-reports/2026-12-23-crafted-torrents.md`.
 - IPv6 peer support (BEP 7): compact peers6, IPv6-aware connect.
 - BEP 10 Extension Protocol: handshake negotiation, extension message dispatch, advertises ut_metadata and ut_pex (ut_pex omitted for private torrents). Extension handshake includes metadata_size (BEP 9).
 - BEP 11 Peer Exchange (PEX): parse incoming ut_pex messages (added/dropped IPv4/IPv6 peers with flags), build and send outbound PEX messages every ~60s with delta encoding, enqueue PEX-discovered peers through the in-memory peer candidate list, private torrent enforcement (PEX completely disabled).
@@ -82,6 +83,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - io_uring op coverage: shutdown, statx, renameat, unlinkat, send_zc, cancel, timeout, link_timeout, fixed buffers (READ_FIXED/WRITE_FIXED with registered buffer pool).
 
 - **Disk failure isolation**: a disk error stops only the torrent it hits. Transient read and write errors get three retries on event-loop timers; a full disk, unusable storage, or a failed fsync stops the torrent at once. The torrent goes to the `error` state with the operation, path, piece, and cause in `error_msg`, and stays there until it is resumed. Pieces that no successful fsync covers are never recorded, and are read back from disk on resume. Code: `src/io/disk_failure.zig`, `src/io/disk_io.zig`. Details: `progress-reports/2026-12-23-disk-error-isolation.md`.
+- **A torrent that does not fit is refused before it takes space**: `PieceStore.init` compares what the files still need with what is free, and fails with "disk full". When `fallocate` fails anyway, the files that this start created are deleted; files that were there before stay. A torrent with an empty file starts. Code: `src/storage/writer.zig`, `src/storage/disk_space.zig`. Details: `progress-reports/2026-12-23-crafted-torrents.md`.
 
 ### Configuration
 - TOML config file with daemon, storage, network, performance sections. XDG config path support. Malformed discovered config now aborts startup instead of silently falling back to defaults.
@@ -259,7 +261,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 - ~~**PEX (BEP 11)**~~: (DONE) peer exchange via BEP 10 extensions, delta encoding, private torrent enforcement.
 - ~~**DHT (BEP 5)**~~: (DONE) trackerless peer discovery — Phases 1-3 (core protocol, active lookups, announce and persistence).
 - ~~**DHT Phase 4 (partial)**~~: (DONE) IPv6 support (BEP 32 dual-stack socket, `nodes6`/`values6` parsing, IPv4-mapped address normalization). Remaining: rate limiting outbound queries, fuzz tests for incoming KRPC messages.
-- ~~**Magnet links (BEP 9)**~~: (DONE) metadata download via ut_metadata extension.
+- **Magnet links (BEP 9)**: metadata download via ut_metadata extension works, but nothing starts it (see Known Issues).
 - ~~**Magnet link resilience**~~: (DONE) multi-peer retry with per-peer/overall timeouts, DHT peer provider interface stub, metadata fetch progress reporting via Stats/API.
 - ~~**MSE encryption (BEP 6)**~~: (DONE) message stream encryption/obfuscation.
 - ~~**BEP 52 Phase 4**~~: (DONE) peer wire handshake dual info-hash matching, tracker announce with v2 info-hash, resume DB v2 info-hash column, TorrentSession v2 hash propagation.
@@ -335,6 +337,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 - **Removing a torrent during an announce or scrape hangs the daemon for good** (found 2026-12-23). `TorrentSession.stop` runs on the event-loop thread and sleeps in `waitForBackgroundNetworkJobs` until the request ends, but only that thread can end it. The daemon then ignores requests and SIGTERM. A tracker that needs three seconds to answer shows it every time. `zig build test-tui-pty` can hit it when it removes the torrent that it has just added.
 - **A file that is skipped and wanted again before the torrent is complete stays broken** (found 2026-12-23 with `varuna-tui`). When all wanted pieces are done, `peer_policy` frees the piece hashes (`pt.isComplete()` covers only the wanted pieces). Pieces that are wanted later cannot be verified, so the daemon bans the honest peer that sends them. Until then the torrent can show 100% and "seeding" with zeros on the disk. A file that was skipped when the torrent started also has no file handle in the event loop, and `disk_io.startPieceWrite` drops its data without an error.
 - **A restarted daemon does not list its torrents again** (found 2026-12-23). Nothing calls `SessionManager.addTorrent` at startup. Categories and tags come back.
+- **A magnet link never fetches its metadata** (confirmed 2026-12-23). `src/main.zig` calls `integrateIntoEventLoop` only for a session in `.checking`, and a magnet waits in `.metadata_fetching`, so its announce is never sent. Letting that state through is not enough: from reading the code, a tracker answer without peers would then cause a new announce at once, without a pause.
 - Disk I/O that never completes (a hung NFS mount or a dying drive) is not detected: the torrent waits, and its requests keep their queue slots. A fix needs a deadline and a cancel for each disk operation.
 - Torrents on the same broken disk each find the error on their own. Stopping them together needs grouping by `st_dev`, and so does a request limit for each disk.
 - A disk error is not stored in the resume DB. After a daemon restart the torrent starts again and stops again if the disk is still bad.
