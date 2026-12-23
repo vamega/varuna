@@ -177,4 +177,6 @@ Alternate IO backends exist for narrow reasons:
 - `epoll` (`src/io/epoll_posix_io.zig`, `src/io/epoll_mmap_io.zig`) — for users who want to run varuna inside a container or sandbox that blocks the `io_uring` syscalls.
 - `kqueue` (`src/io/kqueue_*.zig`) — for development on macOS only.
 
+The mmap variants (`epoll_mmap`, `kqueue_mmap`) do not isolate disk failures. A failed page read, a full disk behind a sparse file, or a file truncated by another program raises SIGBUS in the `memcpy`, and that kills the whole daemon. The other backends get an error code and stop only the affected torrent. Use `epoll_posix` when `io_uring` is not available.
+
 These are not the primary deployment target. New daemon I/O code must still use the ring (see io_uring Policy); the alternate backends ride on the same `EventLoopOf(...)` contract surface so they pick up new behavior automatically when the contract is implemented correctly.
