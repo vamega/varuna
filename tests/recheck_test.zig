@@ -275,7 +275,8 @@ test "explicit recheck after fast resume works" {
     el.cancelAllRechecks();
 }
 
-test "AsyncRecheckOf(SimIO): cancel drains delayed read before freeing recheck" {
+/// Starts a recheck of one piece, then runs `stop`.
+fn stopRecheck(stop: *const fn (*event_loop_mod.EventLoopOf(SimIO)) anyerror!void) !void {
     const allocator = std.testing.allocator;
     const EL_SimIO = event_loop_mod.EventLoopOf(SimIO);
 
@@ -308,10 +309,28 @@ test "AsyncRecheckOf(SimIO): cancel drains delayed read before freeing recheck" 
     try el.startRecheck(&session, &fds, 7, null, null, null);
     try std.testing.expectEqual(@as(usize, 1), el.rechecks.items.len);
 
-    el.cancelRecheckForTorrent(7);
-    try std.testing.expectEqual(@as(usize, 0), el.rechecks.items.len);
+    try stop(&el);
+}
 
-    try el.io.tick(0);
+test "AsyncRecheckOf(SimIO): cancel drains delayed read before freeing recheck" {
+    try stopRecheck(struct {
+        fn stop(el: *event_loop_mod.EventLoopOf(SimIO)) !void {
+            el.cancelRecheckForTorrent(7);
+            try std.testing.expectEqual(@as(usize, 0), el.rechecks.items.len);
+            try el.io.tick(0);
+        }
+    }.stop);
+}
+
+test "the event loop can stop while the hasher holds a recheck piece" {
+    // Regression for 4e0df65: the hasher and the recheck both freed the piece.
+    try stopRecheck(struct {
+        fn stop(el: *event_loop_mod.EventLoopOf(SimIO)) !void {
+            // Delivers the read, but no hash result.
+            try el.io.tick(0);
+            try std.testing.expectEqual(@as(u32, 1), el.rechecks.items[0].in_flight_hashes);
+        }
+    }.stop);
 }
 
 // ── Test 4: Fast resume with resume_pieces should NOT start recheck ──

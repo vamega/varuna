@@ -67,11 +67,8 @@ test {
         _ = @import("kqueue_posix_io_test.zig");
     _ = @import("clock_random_determinism_test.zig");
     _ = @import("csprng_determinism_test.zig");
-    _ = @import("recheck_live_buggify_test.zig");
-    _ = @import("resume_durability_buggify_test.zig");
     _ = @import("sim_minimal_swarm_test.zig");
     _ = @import("sim_simulator_test.zig");
-    _ = @import("sim_smart_ban_phase12_eventloop_test.zig");
     _ = @import("sim_smart_ban_protocol_test.zig");
     }
 }

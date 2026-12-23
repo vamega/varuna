@@ -299,8 +299,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             // path that walks slots and frees `slot.buf`) doesn't double-
             // free against the hasher.
             //
-            // BUGGIFY harness `tests/recheck_live_buggify_test.zig`
-            // surfaced this: under `EventLoop.deinit`, `hasher.deinit`
+            // `tests/recheck_test.zig` covers this: under `EventLoop.deinit`, `hasher.deinit`
             // frees pending jobs' `piece_buf`s first (line 140 of
             // hasher.zig), then `cancelAllRechecks` runs and `destroy()`
             // sees `slot.state = .hashing` with `slot.buf` still pointing

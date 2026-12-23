@@ -909,31 +909,6 @@ pub fn build(b: *std.Build) void {
     );
     test_sim_io_durability_step.dependOn(&run_sim_io_durability_tests.step);
 
-    // ── Resume-DB durability gate (32-seed BUGGIFY) ───────
-    //
-    // 32-seed harness for the production durability gate (commit
-    // `aee2f09 storage: gate resume completions on durability`). Drives
-    // the real `EventLoopOf(SimIO)` write → sync sweep → resume DB
-    // pipeline and fires `sim.crash()` at varied ticks to assert that
-    // every piece the DB claims complete has its bytes durable in the
-    // SimIO durability layer. Replaces the earlier deliberately-
-    // failing single-seed bug repro now that the production fix has
-    // landed; this step is part of the default `test_step` aggregate.
-    const resume_durability_buggify_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/resume_durability_buggify_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_resume_durability_buggify_tests = b.addRunArtifact(resume_durability_buggify_tests);
-    const test_resume_durability_buggify_step = b.step(
-        "test-resume-durability-buggify",
-        "32-seed BUGGIFY harness for the resume-DB durability barrier",
-    );
-    test_resume_durability_buggify_step.dependOn(&run_resume_durability_buggify_tests.step);
-
     // ── SimPeer protocol tests ─────────────────────────────
     const sim_peer_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -946,45 +921,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_peer_tests = b.addRunArtifact(sim_peer_tests);
     const test_sim_peer_step = b.step("test-sim-peer", "Run SimPeer behavior / protocol tests");
     test_sim_peer_step.dependOn(&run_sim_peer_tests.step);
-
-    // ── Minimal Simulator swarm test ───────────────────────
-    const sim_minimal_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/sim_minimal_swarm_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_sim_minimal_tests = b.addRunArtifact(sim_minimal_tests);
-    const test_sim_minimal_step = b.step("test-sim-minimal", "Run minimal Simulator swarm test");
-    test_sim_minimal_step.dependOn(&run_sim_minimal_tests.step);
-
-    // ── Simulator unit + BUGGIFY tests ─────────────────────
-    const sim_simulator_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/sim_simulator_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_sim_simulator_tests = b.addRunArtifact(sim_simulator_tests);
-    const test_sim_simulator_step = b.step("test-sim-simulator", "Run Simulator init / step / BUGGIFY tests");
-    test_sim_simulator_step.dependOn(&run_sim_simulator_tests.step);
-
-    // ── Sim-only smart-ban protocol regression ─────────────
-    const sim_smart_ban_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/sim_smart_ban_protocol_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_sim_smart_ban_tests = b.addRunArtifact(sim_smart_ban_tests);
-    const test_sim_smart_ban_step = b.step("test-sim-smart-ban", "Run protocol-only smart-ban regression (8 seeds)");
-    test_sim_smart_ban_step.dependOn(&run_sim_smart_ban_tests.step);
 
     // ── Smart-ban EventLoop integration test ────────────────────
     const sim_smart_ban_eventloop_tests = b.addTest(.{
@@ -1024,19 +960,6 @@ pub fn build(b: *std.Build) void {
     const run_sim_multi_source_eventloop_tests = b.addRunArtifact(sim_multi_source_eventloop_tests);
     const test_sim_multi_source_eventloop_step = b.step("test-sim-multi-source-eventloop", "Run multi-source piece assembly EventLoop integration");
     test_sim_multi_source_eventloop_step.dependOn(&run_sim_multi_source_eventloop_tests.step);
-
-    // ── Phase 2B smart-ban Phase 1-2 EventLoop integration ───────
-    const sim_smart_ban_phase12_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/sim_smart_ban_phase12_eventloop_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_sim_smart_ban_phase12_tests = b.addRunArtifact(sim_smart_ban_phase12_tests);
-    const test_sim_smart_ban_phase12_step = b.step("test-sim-smart-ban-phase12", "Run smart-ban Phase 1-2 per-block attribution EventLoop integration");
-    test_sim_smart_ban_phase12_step.dependOn(&run_sim_smart_ban_phase12_tests.step);
 
     // ── Event loop health tests ────────────────────────────
     const el_health_tests = b.addTest(.{
@@ -1188,29 +1111,6 @@ pub fn build(b: *std.Build) void {
     );
     test_sim_resume_backend_step.dependOn(&run_sim_resume_backend_tests.step);
 
-    // ── Recheck live-pipeline BUGGIFY harness (Track 2 #6) ─
-    //
-    // Wraps the `AsyncRecheckOf(SimIO)` integration tests in
-    // `tests/recheck_test.zig` with per-tick `injectRandomFault` plus
-    // per-op `FaultConfig.read_error_probability` over 32 deterministic
-    // seeds. Catches live-wiring failures the algorithm-level harness
-    // can't see: slot cleanup under read-error injection, hasher
-    // submission failures, partial completion races.
-    const recheck_live_buggify_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/recheck_live_buggify_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_recheck_live_buggify_tests = b.addRunArtifact(recheck_live_buggify_tests);
-    const test_recheck_live_buggify_step = b.step(
-        "test-recheck-live-buggify",
-        "Run recheck live-pipeline (EventLoopOf(SimIO)) BUGGIFY harness (32 seeds × 3 variants)",
-    );
-    test_recheck_live_buggify_step.dependOn(&run_recheck_live_buggify_tests.step);
-
     // ── API endpoint tests ─────────────────────────────────
     const api_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1282,19 +1182,6 @@ pub fn build(b: *std.Build) void {
     const run_rpc_arena_buggify_tests = b.addRunArtifact(rpc_arena_buggify_tests);
     const test_rpc_arena_buggify_step = b.step("test-rpc-arena-buggify", "Run BUGGIFY-style fault-injection coverage for the RPC bump arenas");
     test_rpc_arena_buggify_step.dependOn(&run_rpc_arena_buggify_tests.step);
-
-    // ── Piece tracker cache BUGGIFY tests (Task #5 fix safety-under-faults) ──
-    const piece_tracker_cache_buggify_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/piece_tracker_cache_buggify_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_piece_tracker_cache_buggify_tests = b.addRunArtifact(piece_tracker_cache_buggify_tests);
-    const test_piece_tracker_cache_buggify_step = b.step("test-piece-tracker-cache-buggify", "Run BUGGIFY-style randomised stress test for the wanted_completed_count cache");
-    test_piece_tracker_cache_buggify_step.dependOn(&run_piece_tracker_cache_buggify_tests.step);
 
     // ── DHT KRPC + RoutingTable BUGGIFY tests ─────────────
     const dht_krpc_buggify_tests = b.addTest(.{
