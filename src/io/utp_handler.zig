@@ -421,7 +421,7 @@ fn checkOutboundUtpConnect(self: anytype, utp_slot: u16, mgr: *utp_mgr.UtpManage
     if (sock.state != .connected) return;
 
     // uTP handshake complete -- connection is established.
-    if (self.half_open_count > 0) self.half_open_count -= 1;
+    self.endHalfOpen(peer);
     peer.state = .handshake_send;
     peer.last_activity = self.clock.now();
 

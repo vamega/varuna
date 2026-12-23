@@ -104,6 +104,8 @@ pub const Peer = struct {
     send_pending: bool = false,
     recv_pending: bool = false,
     connect_pending: bool = false,
+    /// `half_open_count` counts this peer.
+    half_open: bool = false,
     socket_setup_stage: SocketSetupStage = .none,
     socket_setup_after: SocketSetupAfter = .none,
     socket_setup_optval: [16]u8 = undefined,

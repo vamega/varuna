@@ -457,6 +457,22 @@ test "a listener that was restarted at once accepts connections" {
     }
 }
 
+test "a failed connect is no longer half-open, but the others still are" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    const faults = &s.el.io.config.faults;
+    faults.connect_stall_probability = 1;
+    _ = try s.el.addPeerForTorrent(.initIp4(.{ 10, 0, 1, 1 }, 6881), s.tid);
+    try s.run();
+    try testing.expectEqual(1, s.el.half_open_count);
+    faults.* = .{ .connect_error_probability = 1 };
+    _ = try s.el.addPeerForTorrent(.initIp4(.{ 10, 0, 1, 2 }, 6881), s.tid);
+    try testing.expectEqual(2, s.el.half_open_count);
+    try s.run();
+    try testing.expectEqual(1, s.el.peer_count);
+    try testing.expectEqual(1, s.el.half_open_count);
+}
+
 // ── Availability ─────────────────────────────────────────────
 
 test "availability is the number of connected peers that have the piece" {

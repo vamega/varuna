@@ -1480,7 +1480,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             peer.connect_pending = true;
             self.peer_count += 1;
-            self.half_open_count += 1;
+            self.startHalfOpen(peer);
             self.markActivePeer(slot);
             self.attachPeerToTorrent(torrent_id, slot);
 
@@ -1748,7 +1748,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             };
             self.storePeerSwarmHash(peer, selected_hash);
             self.peer_count += 1;
-            self.half_open_count += 1;
+            self.startHalfOpen(peer);
             self.markActivePeer(peer_slot);
             self.attachPeerToTorrent(torrent_id, peer_slot);
 
@@ -2045,13 +2045,23 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
+        pub fn startHalfOpen(self: *Self, peer: *Peer) void {
+            if (peer.half_open) return;
+            peer.half_open = true;
+            self.half_open_count += 1;
+        }
+
+        /// The connection exists now, or never will.
+        pub fn endHalfOpen(self: *Self, peer: *Peer) void {
+            if (!peer.half_open) return;
+            peer.half_open = false;
+            self.half_open_count -= 1;
+        }
+
         pub fn removePeer(self: *Self, slot: u16) void {
             const peer = &self.peers[slot];
             if (peer.state == .disconnecting) return;
-            // Track half-open connection cleanup
-            if (peer.state == .connecting and self.half_open_count > 0) {
-                self.half_open_count -= 1;
-            }
+            self.endHalfOpen(peer);
             // Detach from DownloadingPiece (releases requested blocks, manages lifecycle)
             if (peer.downloading_piece != null) {
                 peer_policy.detachPeerFromDownloadingPiece(self, peer);
