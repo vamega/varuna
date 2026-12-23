@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const buffer_pools = @import("buffer_pools.zig");
 pub const clock = @import("clock.zig");
@@ -91,17 +92,20 @@ test {
     _ = protocol;
     _ = rate_limiter;
     _ = backend;
-    _ = epoll_posix_io;
-    _ = epoll_mmap_io;
     _ = posix_file_pool;
     _ = kqueue_posix_io;
     _ = kqueue_mmap_io;
-    _ = real_io;
     _ = recheck;
-    _ = ring;
     _ = seed_handler;
     _ = sim_io;
     _ = super_seed;
     _ = tls;
     _ = web_seed_handler;
+
+    if (builtin.os.tag == .linux) {
+        _ = epoll_posix_io;
+        _ = epoll_mmap_io;
+        _ = real_io;
+        _ = ring;
+    }
 }

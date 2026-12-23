@@ -1,7 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
-const linux = std.os.linux;
 const log = std.log.scoped(.event_loop);
 const Sha1 = @import("../crypto/root.zig").Sha1;
 const Sha256 = @import("../crypto/root.zig").Sha256;
@@ -2658,9 +2657,7 @@ test "sendKeepAlives queues send for quiet peer" {
     peer.send_pending = false;
     // Set last_activity well beyond the keepalive interval
     peer.last_activity = el.clock.now() - (keepalive_interval_secs + 10);
-    var fds: [2]i32 = undefined;
-    const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const fds = posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch return error.SkipZigTest;
     peer.fd = fds[0];
     defer posix.close(fds[1]);
     el.markActivePeer(slot);

@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const posix = std.posix;
-const linux = std.os.linux;
+const posix_compat = @import("posix_compat");
 
 pub const path = std.fs.path;
 pub const max_path_bytes = std.Io.Dir.max_path_bytes;
@@ -97,29 +97,11 @@ pub const File = struct {
     }
 
     pub fn seekFromEnd(self: File, offset: i64) !void {
-        const rc = linux.lseek(self.handle, offset, linux.SEEK.END);
-        switch (linux.errno(rc)) {
-            .SUCCESS => return,
-            .BADF => return error.FileNotOpen,
-            .INVAL => return error.Unseekable,
-            .OVERFLOW => return error.Overflow,
-            .SPIPE => return error.Unseekable,
-            else => return error.Unexpected,
-        }
+        return posix_compat.seekFromEnd(self.handle, offset);
     }
 
     pub fn setEndPos(self: File, length: u64) !void {
-        if (length > std.math.maxInt(i64)) return error.FileTooBig;
-        const rc = linux.ftruncate(self.handle, @intCast(length));
-        switch (linux.errno(rc)) {
-            .SUCCESS => return,
-            .FBIG => return error.FileTooBig,
-            .INVAL => return error.InvalidArgument,
-            .IO => return error.InputOutput,
-            .NOSPC => return error.NoSpaceLeft,
-            .PERM, .ACCES => return error.AccessDenied,
-            else => return error.Unexpected,
-        }
+        return posix_compat.ftruncate(self.handle, length);
     }
 
     pub fn writer(self: File, buffer: []u8) std.Io.File.Writer {
@@ -200,14 +182,7 @@ pub const Dir = struct {
     }
 
     pub fn setAsCwd(self: Dir) !void {
-        switch (linux.errno(linux.fchdir(self.fd))) {
-            .SUCCESS => return,
-            .ACCES => return error.AccessDenied,
-            .BADF => return error.FileNotFound,
-            .NOTDIR => return error.NotDir,
-            .IO => return error.InputOutput,
-            else => return error.Unexpected,
-        }
+        return posix_compat.fchdir(self.fd);
     }
 
     pub fn symLink(self: Dir, target_path: []const u8, sym_link_path: []const u8, flags: std.Io.Dir.SymLinkFlags) !void {

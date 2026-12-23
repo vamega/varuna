@@ -865,7 +865,7 @@ test "AsyncRecheckOf(SimIO): all pieces verify against registered file content" 
     var ticks: u32 = 0;
     while (ticks < 32 * 1024 and !ctx.completed) : (ticks += 1) {
         try el.tick();
-        _ = std.os.linux.sched_yield(); // give the real hasher OS thread CPU time
+        posix.sched_yield(); // give the real hasher OS thread CPU time
     }
 
     try std.testing.expect(ctx.completed);
@@ -960,7 +960,7 @@ test "AsyncRecheckOf(SimIO): corrupt piece is reported incomplete" {
     var ticks: u32 = 0;
     while (ticks < 32 * 1024 and !ctx.completed) : (ticks += 1) {
         try el.tick();
-        _ = std.os.linux.sched_yield(); // give the real hasher OS thread CPU time
+        posix.sched_yield(); // give the real hasher OS thread CPU time
     }
 
     try std.testing.expect(ctx.completed);

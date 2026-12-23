@@ -16,15 +16,11 @@ test {
     _ = @import("api_sync_export_test.zig");
     _ = @import("api_tracker_edits_test.zig");
     _ = @import("bencode_scanner_buggify_test.zig");
-    _ = @import("bind_device_test.zig");
     _ = @import("clock_random_determinism_test.zig");
     _ = @import("csprng_determinism_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
     _ = @import("dns_custom_integration_test.zig");
-    _ = @import("epoll_mmap_io_test.zig");
-    _ = @import("epoll_posix_io_test.zig");
     _ = @import("event_loop_health_test.zig");
-    _ = @import("io_backend_parity_test.zig");
     _ = @import("memory_safety_validation_test.zig");
     _ = @import("metadata_fetch_live_buggify_test.zig");
     _ = @import("metadata_fetch_shared_test.zig");
@@ -67,6 +63,10 @@ test {
     _ = @import("utp_bytestream_test.zig");
     _ = @import("web_seed_buggify_test.zig");
     if (builtin.os.tag == .linux) {
+        _ = @import("bind_device_test.zig");
+        _ = @import("epoll_mmap_io_test.zig");
+        _ = @import("epoll_posix_io_test.zig");
+        _ = @import("io_backend_parity_test.zig");
         _ = @import("kqueue_mmap_io_test.zig");
         _ = @import("kqueue_posix_io_test.zig");
     }

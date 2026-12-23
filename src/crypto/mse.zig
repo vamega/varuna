@@ -1408,19 +1408,8 @@ pub fn looksLikeMse(first_bytes: []const u8) bool {
 
 // ── Tests ──────────────────────────────────────────────────
 
-/// Test helper: create a Unix socket pair via the linux syscall directly.
-/// `posix.socketpair` was removed in Zig 0.15; we wrap the raw syscall
-/// instead so test code stays readable.
 fn testSocketPair() !struct { fd_t, fd_t } {
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(
-        std.os.linux.AF.UNIX,
-        std.os.linux.SOCK.STREAM,
-        0,
-        &fds,
-    );
-    const errno = posix.errno(rc);
-    if (errno != .SUCCESS) return error.SocketPairFailed;
+    const fds = try posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0);
     return .{ fds[0], fds[1] };
 }
 const fd_t = posix.fd_t;

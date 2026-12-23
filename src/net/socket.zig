@@ -12,7 +12,7 @@ pub fn applyBindDevice(fd: posix.fd_t, device: []const u8) !void {
     @memcpy(buf[0..device.len], device);
     buf[device.len] = 0;
 
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.BINDTODEVICE, buf[0 .. device.len + 1]) catch |err| switch (err) {
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.bind_to_device, buf[0 .. device.len + 1]) catch |err| switch (err) {
         error.PermissionDenied => return error.BindDevicePermissionDenied,
         error.NoDevice => return error.BindDeviceNotFound,
         else => return err,

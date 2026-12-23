@@ -25,7 +25,7 @@ test "socket binds to loopback device" {
     // Verify the socket option was actually set by reading it back.
     var buf: [16]u8 = undefined;
     var len: u32 = buf.len;
-    const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.BINDTODEVICE, &buf, &len);
+    const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.bind_to_device, &buf, &len);
     const errno = posix.errno(rc);
     if (errno != .SUCCESS) return error.GetSockOptFailed;
 
@@ -45,7 +45,7 @@ test "fresh socket does not have SO_BINDTODEVICE set" {
     // getsockopt on an unbound socket should return an empty name.
     var buf: [16]u8 = undefined;
     var len: u32 = buf.len;
-    const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.BINDTODEVICE, &buf, &len);
+    const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.bind_to_device, &buf, &len);
     const errno = posix.errno(rc);
     if (errno != .SUCCESS) return error.GetSockOptFailed;
 
@@ -100,7 +100,7 @@ test "applyBindDevice result can be read back" {
     // Verify device was bound.
     var buf: [16]u8 = undefined;
     var len: u32 = buf.len;
-    const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.BINDTODEVICE, &buf, &len);
+    const rc = std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.bind_to_device, &buf, &len);
     const errno = posix.errno(rc);
     if (errno != .SUCCESS) return error.GetSockOptFailed;
 

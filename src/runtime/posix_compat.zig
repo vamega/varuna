@@ -13,7 +13,6 @@ pub const system = std.posix.system;
 pub const E = std.posix.E;
 pub const UnexpectedError = std.posix.UnexpectedError;
 pub const errno = std.posix.errno;
-pub const unexpectedErrno = std.posix.unexpectedErrno;
 pub const toPosixPath = std.posix.toPosixPath;
 
 pub const AF = std.posix.AF;
@@ -32,6 +31,13 @@ pub const SIG = std.posix.SIG;
 pub const SO = std.posix.SO;
 pub const SOCK = std.posix.SOCK;
 pub const SOL = std.posix.SOL;
+
+/// IPV6_V6ONLY.
+pub const ipv6_v6only: u32 = if (is_linux) linux.IPV6.V6ONLY else 27;
+
+/// Only Linux has SO_BINDTODEVICE. Elsewhere this is an option that no system
+/// has, so that a configured `bind_device` fails instead of being ignored.
+pub const bind_to_device: u32 = if (is_linux) SO.BINDTODEVICE else std.math.maxInt(i32);
 
 pub const Sigaction = std.posix.Sigaction;
 pub const addrinfo = std.posix.addrinfo;
@@ -78,6 +84,12 @@ pub const Stat = struct {
     ino: i64 = 0,
     blocks: i64 = 0,
 };
+
+/// Also takes errors from Linux backends, which other systems compile but
+/// never run.
+pub fn unexpectedErrno(e: anytype) UnexpectedError {
+    return if (@TypeOf(e) == E) std.posix.unexpectedErrno(e) else error.Unexpected;
+}
 
 fn errnoToError(e: E) anyerror {
     return switch (e) {
@@ -204,6 +216,17 @@ pub fn connect(fd: fd_t, addr: *const anyopaque, len: socklen_t) anyerror!void {
     return checkVoid(sys.connect(fd, @ptrCast(@alignCast(addr)), len));
 }
 
+/// Ends both directions. Best effort, for cleanup.
+pub fn shutdownBoth(fd: fd_t) void {
+    _ = sys.shutdown(fd, 2);
+}
+
+pub fn socketpair(domain: u32, socket_type: u32, protocol: u32) anyerror![2]fd_t {
+    var fds: [2]fd_t = undefined;
+    try checkVoid(sys.socketpair(domain, socket_type, protocol, &fds));
+    return fds;
+}
+
 pub fn getsockname(fd: fd_t, addr: *sockaddr, len: *socklen_t) anyerror!void {
     return checkVoid(sys.getsockname(fd, addr, len));
 }
@@ -293,6 +316,15 @@ pub fn fsync(fd: fd_t) anyerror!void {
 pub fn ftruncate(fd: fd_t, length: u64) anyerror!void {
     if (length > std.math.maxInt(i64)) return error.FileTooBig;
     return checkVoid(sys.ftruncate(fd, @intCast(length)));
+}
+
+pub fn fchdir(fd: fd_t) anyerror!void {
+    return checkVoid(sys.fchdir(fd));
+}
+
+pub fn seekFromEnd(fd: fd_t, offset: i64) anyerror!void {
+    const rc = if (is_linux) linux.lseek(fd, offset, linux.SEEK.END) else std.c.lseek(fd, offset, std.c.SEEK.END);
+    return checkVoid(rc);
 }
 
 pub fn fchmod(fd: fd_t, mode: mode_t) anyerror!void {

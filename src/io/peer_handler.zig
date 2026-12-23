@@ -178,7 +178,7 @@ fn submitNextPeerSocketSetup(self: anytype, slot: u16) !void {
             try self.io.setsockopt(.{
                 .fd = peer.fd,
                 .level = posix.SOL.SOCKET,
-                .optname = posix.SO.BINDTODEVICE,
+                .optname = posix.bind_to_device,
                 .optval = optval,
             }, &peer.connect_completion, self, peerSocketSetupCompleteFor(@TypeOf(self.*)));
         },

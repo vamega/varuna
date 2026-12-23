@@ -252,7 +252,7 @@ pub fn QueryOf(comptime IO: type) type {
                 .{
                     .fd = self.socket_fd,
                     .level = posix.SOL.SOCKET,
-                    .optname = posix.SO.BINDTODEVICE,
+                    .optname = posix.bind_to_device,
                     .optval = self.bind_device_opt[0..self.bind_device_opt_len],
                 },
                 &self.op_completion,

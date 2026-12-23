@@ -2,7 +2,6 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
-const linux = std.os.linux;
 const log = std.log.scoped(.event_loop);
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const config_mod = @import("../config.zig");
@@ -527,7 +526,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const fd = try signal.createSignalFd();
             self.signal_fd = fd;
             try self.io.poll(
-                .{ .fd = fd, .events = linux.POLL.IN },
+                .{ .fd = fd, .events = posix.POLL.IN },
                 &self.signal_completion,
                 self,
                 signalPollComplete,
@@ -1762,7 +1761,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.setsockoptForStartup(.{
                 .fd = fd,
                 .level = posix.SOL.SOCKET,
-                .optname = posix.SO.BINDTODEVICE,
+                .optname = posix.bind_to_device,
                 .optval = buf[0 .. device.len + 1],
             }) catch |err| switch (err) {
                 error.PermissionDenied => return error.BindDevicePermissionDenied,
@@ -1804,8 +1803,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             const v6only_zero = std.mem.toBytes(@as(c_int, 0));
             self.setsockoptForStartup(.{
                 .fd = fd,
-                .level = linux.IPPROTO.IPV6,
-                .optname = linux.IPV6.V6ONLY,
+                .level = posix.IPPROTO.IPV6,
+                .optname = posix.ipv6_v6only,
                 .optval = &v6only_zero,
             }) catch {};
 
@@ -3009,7 +3008,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .name = null,
                 .namelen = 0,
                 .iov = state.iovecs.ptr,
-                .iovlen = state.iovecs.len,
+                .iovlen = @intCast(state.iovecs.len),
                 .control = null,
                 .controllen = 0,
                 .flags = 0,
@@ -3486,7 +3485,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Uses conventional syscall since this is a cleanup path (not hot path).
         /// Best-effort: errors do not prevent close().
         fn shutdownPeerFd(_: *Self, fd: posix.fd_t) void {
-            _ = linux.shutdown(fd, linux.SHUT.RDWR);
+            posix.shutdownBoth(fd);
         }
     };
 }

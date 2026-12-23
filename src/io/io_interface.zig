@@ -38,7 +38,6 @@
 //! See `docs/io-abstraction-plan.md` for the full design rationale.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const linux = std.os.linux;

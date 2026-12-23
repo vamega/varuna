@@ -565,7 +565,7 @@ test "QueryOf(ScriptedIo): bind_device is applied through IO before DNS connect"
     const connect_idx = io.firstOperationIndex(.connect) orelse return error.MissingDnsConnect;
     try testing.expect(setsockopt_idx < connect_idx);
     try testing.expectEqual(posix.SOL.SOCKET, io.last_setsockopt_level);
-    try testing.expectEqual(posix.SO.BINDTODEVICE, io.last_setsockopt_optname);
+    try testing.expectEqual(posix.bind_to_device, io.last_setsockopt_optname);
     try testing.expectEqualSlices(u8, "wg0\x00", io.last_setsockopt_value[0..io.last_setsockopt_value_len]);
 }
 

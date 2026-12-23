@@ -66,7 +66,7 @@ pub fn listenFds() ?[]const posix.fd_t {
 
     // LISTEN_PID must match our PID
     const expected_pid = std.fmt.parseInt(posix.pid_t, pid_str, 10) catch return null;
-    const our_pid = std.os.linux.getpid();
+    const our_pid = posix.system.getpid();
     if (expected_pid != our_pid) return null;
 
     const count = std.fmt.parseInt(usize, fds_str, 10) catch return null;

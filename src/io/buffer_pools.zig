@@ -188,7 +188,7 @@ pub const VectoredSendState = struct {
         }
 
         self.msg.iov = self.iovecs.ptr + self.iov_index;
-        self.msg.iovlen = self.iovecs.len - self.iov_index;
+        self.msg.iovlen = @intCast(self.iovecs.len - self.iov_index);
         return self.iov_index < self.iovecs.len;
     }
 };

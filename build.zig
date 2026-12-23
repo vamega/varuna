@@ -89,9 +89,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const toml_mod = toml_dep.module("toml");
+    const posix_compat_mod = b.addModule("posix_compat", .{
+        .root_source_file = b.path("src/runtime/posix_compat.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    const posix_compat_import = [_]std.Build.Module.Import{
+        .{ .name = "posix_compat", .module = posix_compat_mod },
+    };
     const net_compat_mod = b.addModule("net_compat", .{
         .root_source_file = b.path("src/net/std_net_compat.zig"),
         .target = target,
+        .imports = &posix_compat_import,
         .link_libc = true,
     });
     const sync_compat_mod = b.addModule("sync_compat", .{
@@ -101,11 +110,7 @@ pub fn build(b: *std.Build) void {
     const fs_compat_mod = b.addModule("fs_compat", .{
         .root_source_file = b.path("src/runtime/fs_compat.zig"),
         .target = target,
-    });
-    const posix_compat_mod = b.addModule("posix_compat", .{
-        .root_source_file = b.path("src/runtime/posix_compat.zig"),
-        .target = target,
-        .link_libc = true,
+        .imports = &posix_compat_import,
     });
     const thread_compat_mod = b.addModule("thread_compat", .{
         .root_source_file = b.path("src/runtime/thread_compat.zig"),

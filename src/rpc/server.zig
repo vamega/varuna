@@ -152,7 +152,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             setsockoptForStartup(io, .{
                 .fd = fd,
                 .level = posix.SOL.SOCKET,
-                .optname = posix.SO.BINDTODEVICE,
+                .optname = posix.bind_to_device,
                 .optval = buf[0 .. device.len + 1],
             }) catch |err| switch (err) {
                 error.PermissionDenied => return error.BindDevicePermissionDenied,
@@ -368,7 +368,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 .name = null,
                 .namelen = 0,
                 .iov = @ptrCast(&client.send_iov),
-                .iovlen = iov_len,
+                .iovlen = @intCast(iov_len),
                 .control = null,
                 .controllen = 0,
                 .flags = 0,

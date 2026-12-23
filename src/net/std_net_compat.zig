@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const mem = std.mem;
 const posix = std.posix;
-const linux = std.os.linux;
+const posix_compat = @import("posix_compat");
 
 pub const has_unix_sockets = switch (builtin.os.tag) {
     .windows => builtin.os.version_range.windows.isAtLeast(.win10_rs4) orelse false,
@@ -426,7 +426,7 @@ pub const Stream = struct {
     handle: posix.fd_t,
 
     pub fn close(self: Stream) void {
-        _ = linux.close(self.handle);
+        posix_compat.close(self.handle);
     }
 };
 
@@ -457,29 +457,25 @@ pub fn tcpConnectToHost(allocator: std.mem.Allocator, name: []const u8, port: u1
 }
 
 pub fn tcpConnectToAddress(address: Address) TcpConnectToHostError!Stream {
-    const rc = linux.socket(address.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        .AFNOSUPPORT => return error.AddressFamilyNotSupported,
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NFILE => return error.SystemFdQuotaExceeded,
-        .NOBUFS, .NOMEM => return error.SystemResources,
-        else => return error.Unexpected,
-    }
-    const fd: posix.fd_t = @intCast(rc);
-    errdefer _ = linux.close(fd);
+    const fd = posix_compat.socket(address.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP) catch |err|
+        return connectError(err);
+    errdefer posix_compat.close(fd);
+    posix_compat.connect(fd, &address.any, address.getOsSockLen()) catch |err| return connectError(err);
+    return .{ .handle = fd };
+}
 
-    const connect_rc = linux.connect(fd, &address.any, address.getOsSockLen());
-    switch (linux.errno(connect_rc)) {
-        .SUCCESS => return .{ .handle = fd },
-        .ACCES, .PERM => return error.AccessDenied,
-        .ADDRNOTAVAIL, .AFNOSUPPORT => return error.AddressFamilyNotSupported,
-        .CONNREFUSED => return error.ConnectionRefused,
-        .HOSTUNREACH => return error.HostUnreachable,
-        .NETUNREACH => return error.NetworkUnreachable,
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NFILE => return error.SystemFdQuotaExceeded,
-        .NOBUFS, .NOMEM => return error.SystemResources,
-        else => return error.Unexpected,
-    }
+fn connectError(err: anyerror) TcpConnectToHostError {
+    return switch (err) {
+        error.AddressNotAvailable => error.AddressFamilyNotSupported,
+        error.AddressFamilyNotSupported,
+        error.ConnectionRefused,
+        error.HostUnreachable,
+        error.NetworkUnreachable,
+        error.AccessDenied,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => |e| e,
+        else => error.Unexpected,
+    };
 }

@@ -155,7 +155,7 @@ fn createPlaintextBatchSendState(
             .name = null,
             .namelen = 0,
             .iov = iovecs.ptr,
-            .iovlen = iovecs.len,
+            .iovlen = @intCast(iovecs.len),
             .control = null,
             .controllen = 0,
             .flags = 0,

@@ -190,14 +190,14 @@ pub const HugePageCache = struct {
     }
 
     fn mmapRegular(size: usize) ?[]align(std.heap.page_size_min) u8 {
-        const flags: linux.MAP = .{
+        const flags: posix.MAP = .{
             .TYPE = .PRIVATE,
             .ANONYMOUS = true,
         };
         return doMmap(size, flags);
     }
 
-    fn doMmap(size: usize, flags: linux.MAP) ?[]align(std.heap.page_size_min) u8 {
+    fn doMmap(size: usize, flags: posix.MAP) ?[]align(std.heap.page_size_min) u8 {
         const result = posix.mmap(
             null,
             size,
