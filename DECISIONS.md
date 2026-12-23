@@ -60,6 +60,22 @@ Reasoning:
 Follow-up triggers:
 - If the call shows up in a latency profile, move it to a worker thread.
 
+### 2026-12-23: Do Not Split The Large Files Yet
+
+Context:
+Several branches at once change `event_loop.zig`, the torrent session, and `build.zig`, so they conflict. Splitting the code by owner would let more work run in parallel.
+
+Decision:
+- Defer it. Resolve the conflicts as they come. The refactorings accepted in the review (see "Refactoring Review Outcomes") go ahead where a bug fix needs them.
+- If it is done later, split by who owns the data, not by file size: first `build.zig` and `src/automation/main.zig`, then the API handlers and `SessionManager`, then announces and magnets out of `TorrentSession`, last the state in `EventLoop`.
+
+Reasoning:
+- Moving this code now would conflict with nearly every open branch.
+- Five files write the fields of a peer directly. More files alone would hide such conflicts from Git instead of removing them.
+
+Follow-up triggers:
+- Merges keep breaking behavior without a Git conflict, or resolving them takes longer than the work itself.
+
 ### 2026-12-23: Build The Terminal Client On libvaxis, Outside The Normal Build
 
 Context:
