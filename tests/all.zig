@@ -20,6 +20,7 @@ test {
     _ = @import("clock_random_determinism_test.zig");
     _ = @import("csprng_determinism_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
+    _ = @import("disk_failure_test.zig");
     _ = @import("dns_custom_integration_test.zig");
     _ = @import("epoll_mmap_io_test.zig");
     _ = @import("epoll_posix_io_test.zig");

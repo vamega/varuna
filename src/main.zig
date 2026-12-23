@@ -355,6 +355,7 @@ fn runDaemonWithBackend(
                 var iter = session_manager.sessions.iterator();
                 while (iter.next()) |entry| {
                     const sess = entry.value_ptr.*;
+                    if (sess.checkDiskFailure()) continue;
                     // Phase 1: background init done, start async recheck on event loop
                     if (sess.background_init_done.load(.acquire) and sess.state == .checking) {
                         _ = sess.integrateIntoEventLoop();

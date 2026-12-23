@@ -14,6 +14,7 @@ const MerkleCache = @import("../torrent/merkle_cache.zig").MerkleCache;
 const LeafHashStore = @import("../torrent/leaf_hashes.zig").LeafHashStore;
 const WebSeedManager = @import("../net/web_seed.zig").WebSeedManager;
 const peer_candidates = @import("peer_candidates.zig");
+const disk_failure = @import("disk_failure.zig");
 
 // ── Constants ────────────────────────────────────────────
 
@@ -292,7 +293,7 @@ pub const TorrentContext = struct {
 
     // ── Durability tracking ───────────────────────────────────
     // Number of piece writes that have completed but not yet been
-    // fsync'd. Bumped by `peer_handler.handleDiskWriteResult` when a
+    // fsync'd. Bumped by `disk_io.finishWriteSpan` when a
     // piece's spans land on disk; cleared by
     // `EventLoop.submitTorrentSync` once every fsync CQE returns.
     // Periodic sync timer skips torrents whose count is zero.
@@ -310,4 +311,7 @@ pub const TorrentContext = struct {
     /// torrent so the periodic timer / completion hook don't pile
     /// duplicate fsync sweeps on top of one another.
     sync_in_flight: bool = false,
+
+    /// Set when this torrent's storage is failing; see `disk_io.zig`.
+    disk: disk_failure.Health = .{},
 };

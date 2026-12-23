@@ -2309,7 +2309,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (session.state == .queued) {
                 session.state = .paused;
                 session.unpause();
-            } else if (session.state == .paused or session.state == .stopped) {
+            } else if (session.state == .paused or session.state == .stopped or session.state == .@"error") {
                 session.unpause();
             }
             // If already downloading/seeding, no-op.

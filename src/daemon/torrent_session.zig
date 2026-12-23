@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const session_mod = @import("../torrent/session.zig");
@@ -10,6 +11,8 @@ const sync = @import("sync_compat");
 const thread = @import("thread_compat");
 const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
+const disk_failure = @import("../io/disk_failure.zig");
+const disk_io = @import("../io/disk_io.zig");
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 const file_priority = @import("../torrent/file_priority.zig");
 const FilePriority = file_priority.FilePriority;
@@ -247,6 +250,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// One-shot request set only by explicit force-recheck fallback paths.
         /// Normal add/start/restart must not infer recheck from files on disk.
         startup_recheck_requested: bool = false,
+        /// Pieces whose fsync had not succeeded when a disk error stopped the
+        /// torrent. They are not in the resume DB; the next start reads them
+        /// back from disk before trusting them.
+        unverified_pieces: ?Bitfield = null,
+        /// The next recheck must see the disk, not the page cache.
+        bypass_page_cache: bool = false,
 
         // Resume state persistence (runs on background thread)
         resume_writer: ?ResumeWriter = null,
@@ -414,6 +423,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn deinit(self: *Self) void {
             self.stop();
             if (self.resume_pieces) |*rp| rp.deinit(self.allocator);
+            if (self.unverified_pieces) |*up| up.deinit(self.allocator);
             if (self.pending_peers) |pp| self.allocator.free(pp);
             if (self.torrent_bytes.len > 0) self.allocator.free(self.torrent_bytes);
             self.allocator.free(self.save_path);
@@ -442,6 +452,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn startLocked(self: *Self) void {
             if (self.state == .downloading or self.state == .seeding or self.state == .checking or self.state == .metadata_fetching) return;
+            self.clearErrorMessage();
             if (self.shared_event_loop == null) {
                 self.state = .@"error";
                 if (self.error_message == null) {
@@ -472,13 +483,84 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
+        /// Start a paused torrent, or retry one that stopped with an error.
+        ///
+        /// Does not wait for announces in flight: they complete on this very
+        /// thread, and their callbacks work on a restarted session too.
         pub fn unpause(self: *Self) void {
-            if (self.state == .paused) {
-                // Clean up old resources before restarting
-                self.waitForBackgroundNetworkJobs();
-                self.stopInternal();
-                self.start();
+            if (self.state != .paused and self.state != .@"error") return;
+            if (self.thread) |t| {
+                t.join();
+                self.thread = null;
             }
+            self.stopInternal();
+            self.start();
+        }
+
+        fn clearErrorMessage(self: *Self) void {
+            if (self.error_message) |msg| self.allocator.free(msg);
+            self.error_message = null;
+        }
+
+        /// Stop this torrent if the event loop reported a disk failure for
+        /// it. Called on every main-loop pass, because the failure is found
+        /// inside I/O callbacks where the torrent cannot be torn down.
+        /// Returns true if the torrent was stopped.
+        pub fn checkDiskFailure(self: *Self) bool {
+            const sel = self.shared_event_loop orelse return false;
+            const tid = self.torrent_id_in_shared orelse return false;
+            const tc = sel.getTorrentContext(tid) orelse return false;
+            const failure = tc.disk.failure orelse return false;
+
+            self.persistNewCompletions();
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                // A force-recheck is cut short; run it on resume.
+                if (self.state == .checking) self.startup_recheck_requested = true;
+                self.noteUnverified(tc.pending_resume_durability.items);
+                self.enterDiskError(failure);
+            }
+            // What is queued for the resume DB is flushed on resume or shutdown:
+            // SQLite must not run on this thread.
+            self.detachFromSharedEventLoop();
+            return true;
+        }
+
+        /// Caller must hold `self.mutex`.
+        fn noteUnverified(self: *Self, pieces: []const u32) void {
+            if (pieces.len == 0) return;
+            if (self.unverified_pieces == null) {
+                self.unverified_pieces = Bitfield.init(self.allocator, self.piece_count) catch {
+                    self.startup_recheck_requested = true;
+                    return;
+                };
+            }
+            for (pieces) |piece_index| self.unverified_pieces.?.set(piece_index) catch {};
+        }
+
+        /// Show `failure` as the reason this torrent stopped. Caller must
+        /// hold `self.mutex` and detach the torrent if it is attached.
+        fn enterDiskError(self: *Self, failure: disk_failure.Failure) void {
+            const path = if (failure.file_index) |file_index|
+                if (self.session) |*s| s.manifest.files[file_index].full_path else self.save_path
+            else
+                self.save_path;
+            self.clearErrorMessage();
+            self.error_message = std.fmt.allocPrint(self.allocator, "{f}", .{failure.report(path)}) catch null;
+            self.state = .@"error";
+            std.log.warn("torrent {s} stopped: {s}", .{
+                self.info_hash_hex, self.error_message orelse @errorName(failure.err),
+            });
+
+            self.bypass_page_cache = true;
+            // A failed open says nothing about files that were fine before.
+            if (failure.operation != .open and failure.storageMayHaveChanged()) {
+                self.startup_recheck_requested = true;
+            }
+            if (self.pending_peers) |peers| self.allocator.free(peers);
+            self.pending_peers = null;
+            self.pending_seed_setup = false;
         }
 
         pub fn stop(self: *Self) void {
@@ -516,6 +598,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             var action: Action = .none;
             var sel_ptr: ?*EventLoop = null;
             var peers_snapshot: ?[]const net.Address = null;
+            var candidates: ?*const Bitfield = null;
 
             {
                 self.mutex.lock();
@@ -539,6 +622,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     if (self.startup_recheck_requested) {
                         self.startup_recheck_requested = false;
                         action = .recheck;
+                    } else if (self.unverified_pieces) |*pieces| {
+                        action = .recheck;
+                        // A v2 file is verified as a whole.
+                        if (self.session.?.layout.version != .v2) candidates = pieces;
                     } else {
                         // Normal startup trusts Varuna's resume DB as the
                         // source of truth. If there is no resume bitfield, start
@@ -576,11 +663,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     return true;
                 },
                 .recheck => {
-                    sel.startRecheck(
+                    // A full recheck trusts nothing. Otherwise only the
+                    // pieces in doubt are read, and the resume DB covers
+                    // the rest.
+                    const known: ?*const Bitfield = if (candidates == null)
+                        null
+                    else if (self.resume_pieces) |*rp| rp else null;
+                    sel.startRecheckOf(
                         &self.session.?,
                         self.shared_fds.?,
                         0,
-                        null, // no known_complete — recheck everything
+                        known,
+                        candidates,
                         onRecheckComplete,
                         @ptrCast(self),
                     ) catch {
@@ -772,6 +866,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             const session = &(self.session orelse return);
 
+            if (recheck.failure) |failure| {
+                // Leave the resume DB alone: pieces we could not read are
+                // not missing. Resuming runs the same recheck again.
+                if (recheck.candidates == null) self.startup_recheck_requested = true;
+                self.enterDiskError(failure);
+                if (self.shared_event_loop) |sel| _ = sel.cancelRechecksOf(self);
+                return;
+            }
+
             // Persist recheck results to resume DB for next startup. Use the
             // atomic replace so stale entries (pieces that were marked complete
             // pre-recheck but the recheck found incomplete) are dropped in the
@@ -807,14 +910,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.state = .@"error";
                 self.error_message = std.fmt.allocPrint(self.allocator, "failed to create piece tracker", .{}) catch null;
                 // Still clean up the recheck
-                if (self.shared_event_loop) |sel| sel.cancelRecheckForTorrent(recheck.torrent_id);
+                if (self.shared_event_loop) |sel| _ = sel.cancelRechecksOf(self);
                 return;
             };
             self.piece_tracker = piece_tracker;
 
             // Clean up the async recheck on the event loop (frees recheck struct)
             if (self.shared_event_loop) |sel| {
-                sel.cancelRecheckForTorrent(recheck.torrent_id);
+                _ = sel.cancelRechecksOf(self);
+            }
+
+            if (self.unverified_pieces) |*up| {
+                up.deinit(self.allocator);
+                self.unverified_pieces = null;
             }
 
             // Free resume_pieces now that recheck is done
@@ -918,6 +1026,22 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             const session = &(self.session orelse return);
 
+            if (recheck.failure) |failure| {
+                // `checkDiskFailure` stops the torrent on the next pass. The
+                // resume DB and the piece tracker keep what they had.
+                const sel = self.shared_event_loop orelse return;
+                if (self.torrent_id_in_shared) |tid| disk_io.failTorrent(sel, tid, failure);
+                _ = sel.cancelRechecksOf(self);
+                return;
+            }
+
+            // The recheck may have read pieces from the page cache that no
+            // fsync has covered yet. They are recorded once theirs succeeds.
+            const unsynced: []const u32 = if (self.shared_event_loop) |sel|
+                if (sel.getTorrentContext(recheck.torrent_id)) |tc| tc.pending_resume_durability.items else &.{}
+            else
+                &.{};
+
             // Persist recheck results to resume DB. The atomic
             // `replaceCompletePieces` (delete-then-insert in one transaction)
             // ensures stale rows from the pre-recheck state are dropped at the
@@ -929,7 +1053,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 defer completed_pieces.deinit(self.allocator);
                 var idx: u32 = 0;
                 while (idx < session.pieceCount()) : (idx += 1) {
-                    if (recheck.complete_pieces.has(idx)) {
+                    if (recheck.complete_pieces.has(idx) and std.mem.findScalar(u32, unsynced, idx) == null) {
                         completed_pieces.append(self.allocator, idx) catch {};
                     }
                 }
@@ -948,7 +1072,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             // Free the AsyncRecheck struct (returns slot to the EL).
             if (self.shared_event_loop) |sel| {
-                sel.cancelRecheckForTorrent(recheck.torrent_id);
+                _ = sel.cancelRechecksOf(self);
             }
 
             if (recheck_bytes_complete == session.totalSize()) {
@@ -1370,7 +1494,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             defer self.mutex.unlock();
             self.doStartBackground() catch |err| {
                 self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "{s}", .{@errorName(err)}) catch null;
+                if (self.error_message == null) self.error_message = std.fmt.allocPrint(self.allocator, "{s}", .{@errorName(err)}) catch null;
             };
         }
 
@@ -1400,8 +1524,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // contract-routed and BUGGIFY-injectable from sim tests.
             var init_io = try backend.initOneshotFor(IO, self.allocator);
             defer init_io.deinit();
-            const store = try PieceStore.init(self.allocator, &self.session.?, &init_io);
-            self.store = store;
+            self.store = PieceStore.init(self.allocator, &self.session.?, &init_io) catch |err| {
+                self.enterDiskError(.{ .operation = .open, .err = err });
+                return err;
+            };
 
             // Open resume DB and load known-complete pieces (fast path: skip rehash)
             if (self.resume_db_path) |db_path| {
@@ -1483,11 +1609,33 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const shared_fds = try self.store.?.fileHandles(self.allocator);
             self.shared_fds = shared_fds;
 
+            if (self.bypass_page_cache) self.dropPageCache(&init_io) catch |err| {
+                self.enterDiskError(.{ .operation = .sync, .err = err });
+                return err;
+            };
+
             // Stay in .checking state -- the main loop will finish startup on
             // the event loop. Normal startup creates the PieceTracker without
             // reading disk; explicit force-recheck fallback requests a recheck.
             self.state = .checking;
             self.background_init_done.store(true, .release);
+        }
+
+        /// Make the coming recheck read the disk instead of pages that a failed
+        /// write left in memory. Only clean pages can be dropped, hence the
+        /// sync; its success alone proves nothing after an earlier failure.
+        /// Runs on the worker thread, which holds `self.mutex`.
+        fn dropPageCache(self: *Self, io: *IO) !void {
+            // Do not block status requests on a struggling disk.
+            self.mutex.unlock();
+            defer self.mutex.lock();
+            try self.store.?.sync(io);
+            if (builtin.os.tag == .linux) {
+                for (self.shared_fds.?) |fd| {
+                    if (fd >= 0) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+                }
+            }
+            self.bypass_page_cache = false;
         }
 
         fn stopInternal(self: *Self) void {
@@ -2278,7 +2426,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.store = pstore;
             } else |err| {
                 self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "piece store init failed: {s}", .{@errorName(err)}) catch null;
+                self.enterDiskError(.{ .operation = .open, .err = err });
                 return;
             }
 
@@ -2623,6 +2771,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
             }
 
+            // A torrent that stopped with an error has saved what is durable.
+            if (self.state == .@"error") return;
+
             const current_count = pt.completedCount();
             if (current_count == self.resume_last_count) return;
 
@@ -2671,7 +2822,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     }
                 }
             }
+            // They read from fds and a session that the caller may free.
+            _ = sel.cancelRechecksOf(self);
             if (self.torrent_id_in_shared) |tid| {
+                const totals = sel.getSpeedStats(tid);
+                self.baseline_uploaded += totals.ul_total;
+                self.baseline_downloaded += totals.dl_total;
+                self.baseline_wasted += totals.wasted_total;
                 sel.removeTorrent(tid);
                 self.torrent_id_in_shared = null;
             }
