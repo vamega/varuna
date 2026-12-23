@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const World = @import("world.zig");
-const Known = @import("known.zig").Known;
 const gpa = World.gpa;
 
 pub const Torrent = struct {
@@ -68,7 +67,7 @@ pub fn percent(out: *std.ArrayList(u8), s: []const u8) void {
     }
 }
 
-pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, names: Names, known: Known) *Torrent {
+pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, names: Names) *Torrent {
     const r = w.rng();
     const t = gpa.create(Torrent) catch @panic("OOM");
     const piece_length = @as(u32, 16 * 1024) << r.uintLessThan(u5, 3);
@@ -91,7 +90,6 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
         }
         lengths.append(gpa, left) catch @panic("OOM");
         // A folder with one file.
-        if (lengths.items.len == 1 and !known.lone_file) lengths.clearRetainingCapacity();
     }
     const multi = lengths.items.len > 0;
     info.append(gpa, 'd') catch @panic("OOM");

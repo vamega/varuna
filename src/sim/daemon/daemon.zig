@@ -151,7 +151,7 @@ pub const Daemon = struct {
         p.sessions.resume_db_path = self.db_path.ptr;
         p.sessions.default_save_path = save_root;
         p.sessions.min_announce_interval = 10;
-        p.sessions.queue_manager.config.enabled = self.settings.queueing;
+        p.sessions.queue_manager.config = .{ .enabled = self.settings.queueing, .max_active_downloads = 2, .max_active_uploads = 2 };
         p.sessions.loadCategoriesAndTags();
 
         p.handler = .{

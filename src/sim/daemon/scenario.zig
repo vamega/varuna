@@ -56,6 +56,12 @@ const Entry = struct {
     received: u64 = 0,
     /// Whether anything happened that can make a download start over.
     disturbed: bool = false,
+    /// What the last answer said, and how often the torrent went in or out of
+    /// the queue since anything happened to any torrent of this daemon.
+    queued: ?bool = null,
+    was_done: bool = false,
+    was_busy: bool = false,
+    flips: u32 = 0,
 };
 
 const OpKind = enum {
@@ -148,7 +154,7 @@ pub const Run = struct {
                 .pex = r.boolean(),
                 .listen_for_peers = r.uintLessThan(u8, 4) != 0,
                 .utp = false,
-                .queueing = r.uintLessThan(u8, 4) == 0 and known.queue_flaps,
+                .queueing = r.uintLessThan(u8, 4) == 0,
             }, options.db_dir);
             self.clients[i] = Client.create(w, d.*);
             self.entries[i] = alloc(Entry, self.torrents.len);
@@ -184,7 +190,7 @@ pub const Run = struct {
                 2 => .text,
                 else => .bytes,
             };
-            t.* = content.generate(w, i, urls.items, names, known);
+            t.* = content.generate(w, i, urls.items, names);
             for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
                 for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
@@ -241,7 +247,11 @@ pub const Run = struct {
         _ = self.spin(10 * ms, null);
         // The daemon does not load its torrents by itself, so its user adds
         // them again, with the same paths.
-        for (self.entries[i]) |*e| e.changed = self.world.now;
+        self.forgetFlips(i);
+        for (self.entries[i]) |*e| {
+            e.changed = self.world.now;
+            e.queued = null;
+        }
         for (self.entries[i], 0..) |*e, k| if (e.present) {
             e.present = false;
             self.add(i, k, e.path, false);
@@ -431,10 +441,16 @@ pub const Run = struct {
 
     const Change = enum { pause, @"resume", delete, recheck, reannounce, move };
 
+    /// Every change can move other torrents through the queue.
+    fn forgetFlips(self: *Run, di: usize) void {
+        for (self.entries[di]) |*e| e.flips = 0;
+    }
+
     fn change(self: *Run, di: usize, ti: usize, all: bool, what: Change) void {
         for (self.entries[di], 0..) |*e, k| {
             if (!e.present or !(all or k == ti)) continue;
             e.changed = self.world.now;
+            self.forgetFlips(di);
             if (what != .reannounce and !(what == .@"resume" and !e.paused)) e.disturbed = true;
             e.announces.clearRetainingCapacity();
             switch (what) {
@@ -481,6 +497,8 @@ pub const Run = struct {
         e.paused = false;
         e.path = path;
         e.changed = self.world.now;
+        self.forgetFlips(di);
+        e.queued = null;
         e.complete = false;
         e.disturbed = e.loads > 0;
         e.loads += 1;
@@ -611,8 +629,23 @@ pub const Run = struct {
             };
             if (e.progress < 0 or e.progress > 1) w.fail("api-bad-value", "progress is {d}", .{e.progress});
             if (std.mem.eql(u8, state, "error")) w.fail("torrent-error", "{s} reports an error for torrent {d}, but nothing is wrong with it", .{ client.daemon.host.name, t.index });
+            const queued = std.mem.startsWith(u8, state, "queued");
+            // A torrent that is checked, moved or stopped leaves a place free.
+            const busy = for ([_][]const u8{ "checking", "moving", "stopped", "paused" }) |s| {
+                if (std.mem.startsWith(u8, state, s)) break true;
+            } else false;
+            if ((e.progress == 1) != e.was_done or busy != e.was_busy) self.forgetFlips(client.daemon.index);
+            e.was_done = e.progress == 1;
+            e.was_busy = busy;
+            if (e.queued) |before| if (before != queued) {
+                w.count(.queue_moves);
+                e.flips += 1;
+                // The first move may be the queue at work after a change.
+                if (e.flips > 1) w.fail("queue-flaps", "{s} moved torrent {d} into the queue and out again, but nothing happened", .{ client.daemon.host.name, t.index });
+            };
+            e.queued = queued;
             if (w.now < e.changed + 20 * sec) continue;
-            const done = e.progress == 1 and (std.mem.eql(u8, state, "uploading") or std.mem.eql(u8, state, "stalledUP"));
+            const done = e.progress == 1 and (std.mem.eql(u8, state, "uploading") or std.mem.eql(u8, state, "stalledUP") or std.mem.eql(u8, state, "queuedUP"));
             if (done and !e.complete) w.count(.completions);
             e.complete = done;
             if (e.progress > 0 and !e.paused) client.call(.{
