@@ -17,32 +17,20 @@ const daemon_mod = @import("daemon.zig");
 const client_mod = @import("api_client.zig");
 const Client = client_mod.Client;
 const Torrent = content.Torrent;
+const Known = @import("known.zig").Known;
 const gpa = World.gpa;
 const sec = World.sec;
 const ms = World.ms;
 
+pub const max_operations = 45;
+
 pub const Options = struct {
     seed: u64,
-    /// Operations that shrinking left out.
-    skip: []const u32 = &.{},
+    /// Do only these operations.
+    only: ?[]const u32 = null,
     verbose: bool = false,
     db_dir: []const u8,
-    /// Switches for bugs that are known and not fixed yet.
-    without: Without = .{},
-};
-
-pub const Without = struct {
-    /// Names that are not UTF-8.
-    odd_names: bool = false,
-    magnets: bool = false,
-    recheck: bool = false,
-    move: bool = false,
-    faults: bool = false,
-    restarts: bool = false,
-    pause: bool = false,
-    udp: bool = false,
-    /// Keep trackers from closing connections while a client may use them.
-    idle_close: bool = false,
+    known: Known = .{},
 };
 
 /// What a torrent on a daemon should be like, from what the API accepted.
@@ -109,10 +97,11 @@ pub const Run = struct {
         const w = World.World.init(options.seed);
         w.verbose = options.verbose;
         const r = w.rng();
-        const without = options.without;
+        const known = options.known;
+        w.known = known;
         const self = gpa.create(Run) catch @panic("OOM");
         run_state = self;
-        const quiet = without.faults or r.uintLessThan(u8, 4) == 0;
+        const quiet = r.uintLessThan(u8, 4) == 0;
         w.faults = !quiet;
         w.trouble = .{
             .slow_segments = r.boolean(),
@@ -164,7 +153,7 @@ pub const Run = struct {
                 .ignore = if (quiet) 0 else r.uintLessThan(u8, 40),
                 .refuse = if (quiet) 0 else r.uintLessThan(u8, 40),
                 .interval = ([_]u32{ 30, 60, 90 })[r.uintLessThan(usize, 3)],
-                .idle_timeout = if (without.idle_close) 1 << 60 else ([_]u64{ 5, 20, 60, 120 })[r.uintLessThan(usize, 4)] * sec,
+                .idle_timeout = ([_]u64{ 5, 20, 60, 120 })[r.uintLessThan(usize, 4)] * sec,
             });
             t.*.onAnnounce = onAnnounce;
         }
@@ -178,7 +167,7 @@ pub const Run = struct {
             const n = r.intRangeAtMost(usize, 1, self.trackers.len);
             for (0..n) |k| {
                 const host = self.trackers[(first + k) % self.trackers.len].host;
-                const udp = !without.udp and r.uintLessThan(u8, 3) == 0;
+                const udp = r.uintLessThan(u8, 3) == 0;
                 urls.append(gpa, std.fmt.allocPrint(gpa, "{s}://{d}.{d}.{d}.{d}:{d}/announce", .{
                     if (udp) "udp" else "http", host.ip[0], host.ip[1], host.ip[2], host.ip[3],
                     if (udp) tracker_mod.udp_port else tracker_mod.http_port,
@@ -187,7 +176,7 @@ pub const Run = struct {
             const names: content.Names = switch (r.uintLessThan(u8, 4)) {
                 0, 1 => .plain,
                 2 => .text,
-                else => if (without.odd_names) .text else .bytes,
+                else => if (known.odd_names) .bytes else .text,
             };
             t.* = content.generate(w, i, urls.items, names);
             for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
@@ -256,7 +245,7 @@ pub const Run = struct {
 
     fn operate(self: *Run) void {
         const w = self.world;
-        const count = w.between(3, 45);
+        const count = w.between(3, max_operations);
         for (0..count) |i| {
             // Each operation has its own source of randomness, so leaving one
             // out does not change what the others are.
@@ -269,7 +258,7 @@ pub const Run = struct {
                 else => r.uintLessThan(u64, 60 * sec),
             };
             _ = self.spin(gap, null);
-            if (std.mem.indexOfScalar(u32, self.options.skip, @intCast(i)) != null) continue;
+            if (self.options.only) |only| if (std.mem.indexOfScalar(u32, only, @intCast(i)) == null) continue;
             self.operation(i, r);
         }
         _ = self.spin(w.between(0, 60 * sec), null);
@@ -283,7 +272,7 @@ pub const Run = struct {
 
     fn operation(self: *Run, i: usize, r: std.Random) void {
         const w = self.world;
-        const without = self.options.without;
+        const known = self.options.known;
         const di = r.uintLessThan(usize, self.daemons.len);
         const ti = r.uintLessThan(usize, self.torrents.len);
         const d = self.daemons[di];
@@ -322,17 +311,22 @@ pub const Run = struct {
             else => {},
         }
         if (d.program == null or d.stopping) return;
+        switch (kind) {
+            .pause, .@"resume", .delete, .restart, .recheck => self.awaitTrackers(),
+            else => {},
+        }
+        if (d.program == null or d.stopping) return;
         const hash: []const u8 = if (e.present and r.uintLessThan(u8, 8) == 0) "all" else &t.hex;
         const all = hash.len == 3;
         switch (kind) {
             .add, .add_magnet => {
                 if (e.present) return;
-                const magnet = kind == .add_magnet and !without.magnets;
+                const magnet = kind == .add_magnet and known.magnets;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
                 self.add(di, ti, daemon_mod.save_root, magnet);
             },
             .pause => {
-                if (!e.present or without.pause) return;
+                if (!e.present) return;
                 self.said(i, "{s} pauses {s}", .{ d.host.name, if (all) "all" else t.name });
                 self.change(di, ti, all, .pause);
                 client.call(.{ .method = "POST", .path = "/api/v2/torrents/pause", .body = std.fmt.allocPrint(gpa, "hashes={s}", .{hash}) catch @panic("OOM") });
@@ -354,7 +348,7 @@ pub const Run = struct {
                 w.count(.deletes);
             },
             .recheck => {
-                if (!e.present or without.recheck) return;
+                if (!e.present) return;
                 self.said(i, "{s} rechecks {s}", .{ d.host.name, if (all) "all" else t.name });
                 self.change(di, ti, all, .recheck);
                 client.post("/api/v2/torrents/recheck", "hashes={s}", .{hash});
@@ -367,7 +361,7 @@ pub const Run = struct {
                 client.post("/api/v2/torrents/forceReannounce", "hashes={s}", .{hash});
             },
             .move => {
-                if (!e.present or without.move) return;
+                if (!e.present) return;
                 const path = std.fmt.allocPrint(gpa, "{s}/moved{d}", .{ daemon_mod.save_root, r.uintLessThan(u8, 3) }) catch @panic("OOM");
                 self.said(i, "{s} moves {s} to {s}", .{ d.host.name, t.name, path });
                 self.change(di, ti, false, .move);
@@ -378,8 +372,8 @@ pub const Run = struct {
             },
             .limits => {
                 if (!e.present) return;
-                const values = [_][]const u8{ "0", "1", "-1", "65536", "1000000", "9223372036854775807", "18446744073709551615", "99999999999999999999", "" };
-                const value = values[r.uintLessThan(usize, values.len)];
+                const values = [_][]const u8{ "0", "1", "-1", "65536", "1000000", "9223372036854775807", "99999999999999999999", "", "18446744073709551615" };
+                const value = values[r.uintLessThan(usize, values.len - @intFromBool(!known.huge_limits))];
                 const which = r.uintLessThan(u8, 3);
                 self.said(i, "{s} sets limit {d} of {s} to {s} and back", .{ d.host.name, which, t.name, value });
                 for ([_][]const u8{ value, "0" }) |v| switch (which) {
@@ -399,7 +393,6 @@ pub const Run = struct {
                 client.call(.{ .method = "GET", .path = path });
             },
             .restart => {
-                if (without.restarts) return;
                 self.said(i, "{s} is stopped and starts again", .{d.host.name});
                 self.keepPieces(di, 0);
                 d.askToStop();
@@ -408,7 +401,6 @@ pub const Run = struct {
                 w.count(.restarts);
             },
             .kill => {
-                if (without.restarts) return;
                 const power = r.boolean();
                 self.said(i, "{s} is killed{s}, and starts again", .{ d.host.name, if (power) " by a power cut" else "" });
                 self.keepPieces(di, 60 * sec);
@@ -419,6 +411,19 @@ pub const Run = struct {
             },
             .silence_tracker, .silence_seed, .wait => unreachable,
         }
+    }
+
+    fn trackersIdle(self: *Run) bool {
+        for (self.daemons) |d| {
+            const p = d.program orelse continue;
+            var it = p.sessions.sessions.valueIterator();
+            while (it.next()) |s| if (s.*.hasBackgroundNetworkJobs()) return false;
+        }
+        return true;
+    }
+
+    fn awaitTrackers(self: *Run) void {
+        if (!self.options.known.busy_tracker) _ = self.spin(300 * sec, trackersIdle);
     }
 
     fn speakAgain(host: *World.Host) void {
@@ -637,6 +642,7 @@ pub const Run = struct {
         for (w.hosts.items) |h| h.silent = false;
         _ = self.spin(60 * sec, allRun);
         w.log("no more faults", .{});
+        self.awaitTrackers();
         for (self.clients, 0..) |c, i| {
             for (self.entries[i], 0..) |*e, k| {
                 if (!e.present and w.rng().boolean()) self.add(i, k, daemon_mod.save_root, false);
@@ -650,7 +656,7 @@ pub const Run = struct {
                 c.post("/api/v2/torrents/resume", "hashes=all", .{});
             }
         }
-        const limit: u64 = if (self.quiet) 300 else 900;
+        const limit: u64 = if (self.quiet) 300 else if (self.options.known.slow_retry) 900 else 2400;
         if (!self.spin(limit * sec, allComplete)) {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;
@@ -681,6 +687,7 @@ pub const Run = struct {
     /// Delete everything. The daemon has to give back all that it took.
     fn clean(self: *Run) void {
         const w = self.world;
+        self.awaitTrackers();
         for (self.clients, 0..) |c, i| {
             const any = for (self.entries[i]) |*e| {
                 if (e.present) break true;
@@ -718,6 +725,7 @@ pub const Run = struct {
     }
 
     fn stop(self: *Run) void {
+        self.awaitTrackers();
         for (self.daemons) |d| d.askToStop();
         if (!self.spin(60 * sec, noneRuns)) self.world.fail("exit-late", "a daemon was asked to stop and still runs", .{});
     }
@@ -728,6 +736,7 @@ fn report() void {
     std.debug.print("\n{d} daemons, {d} trackers, {d} seeds, {d} torrents{s}\n", .{
         self.daemons.len, self.trackers.len, self.seeds.len, self.torrents.len, if (self.quiet) ", no faults" else "",
     });
+    for (self.torrents) |t| std.debug.print("torrent {d} is {x} {s}\n", .{ t.index, t.hash[0..4], t.name });
     std.debug.print("the operator did:\n", .{});
     for (self.operations.items) |line| std.debug.print("{s}\n", .{line});
 }

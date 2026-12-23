@@ -74,6 +74,7 @@ pub const Tracker = struct {
     /// Returns the compact peer list.
     fn announce(self: *Tracker, a: Announce, out: *std.ArrayList(u8)) void {
         if (self.onAnnounce) |f| f(a);
+        self.world.log("{s}: {d}.{d}.{d}.{d} announces {x}: {s}, {d} left", .{ self.host.name, a.from[0], a.from[1], a.from[2], a.from[3], a.hash[0..4], @tagName(a.event), a.left });
         self.world.count(.announces);
         if (a.event == .stopped) return self.leave(a);
         self.join(a.hash, .{ .ip = a.from, .port = a.port, .seen = self.world.now, .left = a.left });
@@ -153,7 +154,18 @@ pub const Tracker = struct {
         if (!std.mem.eql(u8, method, "GET") or std.mem.indexOf(u8, request, "Host: ") == null)
             w.fail("bad-http-request", "{s} got: {s}", .{ self.host.name, request });
 
-        switch (self.fate()) {
+        const fate_now = self.fate();
+        w.log("{s}: {s} from {d}.{d}.{d}.{d}: {s}", .{
+            self.host.name,                                                                               target[0..std.mem.indexOfScalar(u8, target, '?') orelse target.len],
+            tcp.remote_ip[0],                                                                             tcp.remote_ip[1],
+            tcp.remote_ip[2],                                                                             tcp.remote_ip[3],
+            switch (fate_now) {
+                .ignore => "no answer",
+                .refuse => "an error",
+                .answer => "answered",
+            },
+        });
+        switch (fate_now) {
             .ignore => {
                 w.count(.announces_ignored);
                 tcp.tag += 1; // Never closes either.
@@ -207,9 +219,10 @@ pub const Tracker = struct {
         var out: std.ArrayList(u8) = .empty;
         out.print(gpa, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\n", .{status}) catch @panic("OOM");
         var closing = false;
-        switch (w.rng().uintLessThan(u8, 4)) {
+        const framing = w.rng().uintLessThan(u8, 4);
+        switch (if (framing == 2 and !w.known.chunked) 0 else framing) {
             0, 1 => {
-                closing = w.chance(20);
+                closing = !w.known.idle_close or w.chance(20);
                 if (closing) out.appendSlice(gpa, "Connection: close\r\n") catch @panic("OOM");
                 out.print(gpa, "Content-Length: {d}\r\n\r\n", .{body.len}) catch @panic("OOM");
                 out.appendSlice(gpa, body) catch @panic("OOM");

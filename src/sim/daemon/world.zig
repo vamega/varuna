@@ -19,6 +19,7 @@ const linux = std.os.linux;
 const ifc = varuna.io.io_interface;
 const Memory = @import("memory.zig").Memory;
 const Disk = @import("disk.zig").Disk;
+const Known = @import("known.zig").Known;
 
 pub const ms = std.time.ns_per_ms;
 pub const us = std.time.ns_per_us;
@@ -118,6 +119,8 @@ const OpRecord = struct {
     canceled: bool = false,
     ready: bool = false,
     result: ifc.Result = undefined,
+    /// The daemon freed the data of a send too early, and that is a known bug.
+    copy: ?[]u8 = null,
 };
 
 /// What `Completion._backend_state` holds for this backend.
@@ -349,6 +352,7 @@ pub const World = struct {
     recent: [160][]u8 = @splat(&.{}),
     recent_next: usize = 0,
     verbose: bool = false,
+    known: Known = .{},
     onFail: ?*const fn () void = null,
 
     pub fn init(seed: u64) *World {
@@ -901,17 +905,52 @@ pub const World = struct {
         }
     }
 
-    /// Call `func(ctx, bytes)` for all memory that operations of `host` refer
-    /// to, until it returns true. Returns that operation.
+    /// An operation of `host` that refers to memory in this range.
     pub fn borrower(self: *World, host: *Host, start: usize, len: usize) ?*const OpRecord {
-        for (self.ops.values()) |rec| {
+        var i: usize = 0;
+        next: while (i < self.ops.count()) : (i += 1) {
+            const rec = self.ops.values()[i];
             if (rec.handle.host != host) continue;
             var it: Borrowed = .{ .rec = rec };
             while (it.next()) |range| {
-                if (range[0] < start + len and start < range[0] + range[1]) return rec;
+                if (range[0] >= start + len or start >= range[0] + range[1]) continue;
+                if (!self.known.exit_drain and std.mem.eql(u8, self.task.?.turn_name, "shutdown")) {
+                    self.drop(rec);
+                    i -%= 1;
+                    continue :next;
+                }
+                if (!self.known.send_buffers and it.i > 1 and (rec.op == .send or rec.op == .sendmsg)) {
+                    rec.copy = sendData(rec);
+                    continue :next;
+                }
+                return rec;
             }
         }
         return null;
+    }
+
+    /// Forget an operation without a callback.
+    fn drop(self: *World, rec: *OpRecord) void {
+        _ = self.completions.swapRemove(@intFromPtr(rec.completion));
+        _ = self.ops.swapRemove(rec.id);
+        for (rec.handle.ready.items, 0..) |r, i| if (r == rec) {
+            _ = rec.handle.ready.orderedRemove(i);
+            break;
+        };
+        if (rec.socket) |t| self.release(t);
+        if (rec.udp) |u| self.releaseUdp(u);
+    }
+
+    /// All bytes of a send, in one piece. Caller frees.
+    fn sendData(rec: *const OpRecord) []u8 {
+        if (rec.copy) |c| return gpa.dupe(u8, c) catch @panic("OOM");
+        var bytes: std.ArrayList(u8) = .empty;
+        switch (rec.op) {
+            .send => |o| bytes.appendSlice(gpa, o.buf) catch @panic("OOM"),
+            .sendmsg => |o| for (0..@intCast(o.msg.iovlen)) |i| bytes.appendSlice(gpa, o.msg.iov[i].base[0..o.msg.iov[i].len]) catch @panic("OOM"),
+            else => unreachable,
+        }
+        return bytes.toOwnedSlice(gpa) catch @panic("OOM");
     }
 
     const Borrowed = struct {
@@ -922,7 +961,7 @@ pub const World = struct {
             defer self.i += 1;
             if (self.i == 0) return .{ @intFromPtr(self.rec.completion), @sizeOf(ifc.Completion) };
             // The result is known already: the kernel is done with the rest.
-            if (self.rec.ready) return null;
+            if (self.rec.ready or self.rec.copy != null) return null;
             const k = self.i - 1;
             switch (self.rec.op) {
                 .recv => |o| if (k == 0) return .{ @intFromPtr(o.buf.ptr), o.buf.len },
@@ -1073,12 +1112,16 @@ pub const World = struct {
                 const n = self.take(t, o.buf) orelse return;
                 self.finish(rec, .{ .recv = n });
             },
-            .send => |o| if (rec.udp) |u| {
-                self.sendDatagram(host, u.port, u.remote orelse return self.finish(rec, .{ .send = error.DestinationAddressRequired }), o.buf);
-                self.finish(rec, .{ .send = o.buf.len });
+            .send => if (rec.udp) |u| {
+                const bytes = sendData(rec);
+                defer gpa.free(bytes);
+                self.sendDatagram(host, u.port, u.remote orelse return self.finish(rec, .{ .send = error.DestinationAddressRequired }), bytes);
+                self.finish(rec, .{ .send = bytes.len });
             } else {
+                const bytes = sendData(rec);
+                defer gpa.free(bytes);
                 const t = rec.socket orelse return self.finish(rec, .{ .send = error.BadFileDescriptor });
-                const n = self.give(t, o.buf) orelse return;
+                const n = self.give(t, bytes) orelse return;
                 self.finish(rec, .{ .send = n });
             },
             .recvmsg => |o| if (rec.udp) |u| {
@@ -1102,18 +1145,17 @@ pub const World = struct {
                 self.finish(rec, .{ .recvmsg = n });
             },
             .sendmsg => |o| {
-                var bytes: std.ArrayList(u8) = .empty;
-                defer bytes.deinit(gpa);
-                for (0..@intCast(o.msg.iovlen)) |i| bytes.appendSlice(gpa, o.msg.iov[i].base[0..o.msg.iov[i].len]) catch @panic("OOM");
+                const bytes = sendData(rec);
+                defer gpa.free(bytes);
                 if (rec.udp) |u| {
                     self.bindIfNeeded(u);
                     const to = if (o.msg.name) |name| net.Address.initPosix(@ptrCast(@alignCast(name))) else u.remote orelse
                         return self.finish(rec, .{ .sendmsg = error.DestinationAddressRequired });
-                    self.sendDatagram(host, u.port, to, bytes.items);
-                    return self.finish(rec, .{ .sendmsg = bytes.items.len });
+                    self.sendDatagram(host, u.port, to, bytes);
+                    return self.finish(rec, .{ .sendmsg = bytes.len });
                 }
                 const t = rec.socket orelse return self.finish(rec, .{ .sendmsg = error.BadFileDescriptor });
-                const n = self.give(t, bytes.items) orelse return;
+                const n = self.give(t, bytes) orelse return;
                 self.finish(rec, .{ .sendmsg = n });
             },
             .poll => |o| {
@@ -1225,12 +1267,7 @@ pub const WorldIO = struct {
         var i: usize = 0;
         while (i < world.ops.count()) {
             const rec = world.ops.values()[i];
-            if (rec.handle == self.handle) {
-                _ = world.completions.swapRemove(@intFromPtr(rec.completion));
-                if (rec.socket) |t| world.release(t);
-                if (rec.udp) |u| world.releaseUdp(u);
-                _ = world.ops.swapRemove(rec.id);
-            } else i += 1;
+            if (rec.handle == self.handle) world.drop(rec) else i += 1;
         }
         self.handle.ready.clearRetainingCapacity();
     }

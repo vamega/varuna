@@ -5,6 +5,7 @@ const std = @import("std");
 const varuna = @import("varuna");
 const World = @import("world.zig");
 const scenario = @import("scenario.zig");
+const Known = @import("known.zig").Known;
 const gpa = World.gpa;
 const c = std.c;
 
@@ -32,10 +33,10 @@ const usage =
     \\  --require             with --seeds: fail if a kind of event never happened
     \\  --keep-going          with --seeds: do not stop at the first failure
     \\  --shrink N            find a short list of operations that still fails
-    \\  --skip 3,5,7          leave out these operations
-    \\  --without a,b         leave out what is known to fail: odd_names,
-    \\                        magnets, recheck, move, faults, restarts, pause,
-    \\                        udp, idle_close
+    \\  --only 3,5,7          do only these operations (`none`: no operation)
+    \\  --with a,b            include what is known to fail; the names are in
+    \\                        src/sim/daemon/known.zig
+    \\  --all                 include everything that is known to fail
     \\  --twice               run each seed twice and compare the runs
     \\  --verbose             print everything as it happens
     \\
@@ -53,8 +54,8 @@ const Args = struct {
     require: bool = false,
     keep_going: bool = false,
     shrink: ?u64 = null,
-    skip: []u32 = &.{},
-    without: scenario.Without = .{},
+    only: ?[]const u32 = null,
+    known: Known = .{},
     twice: bool = false,
     verbose: bool = false,
 };
@@ -83,22 +84,26 @@ fn parse(init: std.process.Init.Minimal) Args {
             const dots = std.mem.indexOf(u8, text, "..") orelse bad("--seeds wants FROM..TO", .{});
             out.from = std.fmt.parseInt(u64, text[0..dots], 10) catch bad("--seeds {s}", .{text});
             out.to = std.fmt.parseInt(u64, text[dots + 2 ..], 10) catch bad("--seeds {s}", .{text});
-        } else if (std.mem.eql(u8, arg, "--skip")) {
+        } else if (std.mem.eql(u8, arg, "--only")) {
             var list: std.ArrayList(u32) = .empty;
-            var parts = std.mem.splitScalar(u8, value.get(&it, arg), ',');
-            while (parts.next()) |p| list.append(gpa, std.fmt.parseInt(u32, p, 10) catch bad("--skip {s}", .{p})) catch @panic("OOM");
-            out.skip = list.items;
-        } else if (std.mem.eql(u8, arg, "--without")) {
+            const text = value.get(&it, arg);
+            var parts = std.mem.splitScalar(u8, text, ',');
+            if (!std.mem.eql(u8, text, "none")) while (parts.next()) |p|
+                list.append(gpa, std.fmt.parseInt(u32, p, 10) catch bad("--only {s}", .{p})) catch @panic("OOM");
+            out.only = list.items;
+        } else if (std.mem.eql(u8, arg, "--with")) {
             var parts = std.mem.splitScalar(u8, value.get(&it, arg), ',');
             next: while (parts.next()) |p| {
-                inline for (comptime std.meta.fieldNames(scenario.Without)) |name| {
+                inline for (comptime std.meta.fieldNames(Known)) |name| {
                     if (std.mem.eql(u8, name, p)) {
-                        @field(out.without, name) = true;
+                        @field(out.known, name) = true;
                         continue :next;
                     }
                 }
-                bad("--without {s}", .{p});
+                bad("--with {s}", .{p});
             }
+        } else if (std.mem.eql(u8, arg, "--all")) {
+            inline for (comptime std.meta.fieldNames(Known)) |name| @field(out.known, name) = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
             std.debug.print(usage, .{});
             std.process.exit(0);
@@ -108,8 +113,8 @@ fn parse(init: std.process.Init.Minimal) Args {
 }
 
 /// In the process of one run: simulate, and print what it covered.
-fn runOne(args: Args, seed: u64, skip: []const u32, db_dir: []const u8) void {
-    scenario.Run.execute(.{ .seed = seed, .skip = skip, .verbose = args.verbose, .db_dir = db_dir, .without = args.without });
+fn runOne(args: Args, seed: u64, only: ?[]const u32, db_dir: []const u8) void {
+    scenario.Run.execute(.{ .seed = seed, .only = only, .verbose = args.verbose, .db_dir = db_dir, .known = args.known });
     const w = World.world;
     std.debug.print("RUN {x:0>16} {d} {d}", .{ w.history.final(), w.history_events, (w.now - World.epoch_ns) / World.sec });
     for (w.counters.values) |n| std.debug.print(" {d}", .{n});
@@ -131,7 +136,7 @@ const Child = struct {
     dir: [:0]u8,
     log: [:0]u8,
 
-    fn start(args: Args, seed: u64, skip: []const u32, again: bool, parent: []const u8) Child {
+    fn start(args: Args, seed: u64, only: ?[]const u32, again: bool, parent: []const u8) Child {
         const dir = std.fmt.allocPrintSentinel(gpa, "{s}/{d}{s}", .{ parent, seed, if (again) "b" else "" }, 0) catch @panic("OOM");
         const log = std.fmt.allocPrintSentinel(gpa, "{s}/log", .{dir}, 0) catch @panic("OOM");
         if (c.mkdir(dir.ptr, 0o700) != 0) @panic("mkdir");
@@ -144,7 +149,7 @@ const Child = struct {
                 _ = c.dup2(fd, 2);
             }
             _ = alarm(wall_clock_limit);
-            runOne(args, seed, skip, dir);
+            runOne(args, seed, only, dir);
             std.process.exit(0);
         }
         return .{ .pid = pid, .seed = seed, .dir = dir, .log = log };
@@ -230,8 +235,8 @@ fn runMany(args: Args, dir: []const u8) u8 {
         const late = if (args.minutes) |m| seconds() - started >= m * 60 else false;
         const enough = late or (failures > 0 and !args.keep_going);
         while (!enough and children.items.len < args.jobs and next <= args.to) : (next += 1) {
-            children.append(gpa, .start(args, next, args.skip, false, dir)) catch @panic("OOM");
-            if (args.twice) children.append(gpa, .start(args, next, args.skip, true, dir)) catch @panic("OOM");
+            children.append(gpa, .start(args, next, args.only, false, dir)) catch @panic("OOM");
+            if (args.twice) children.append(gpa, .start(args, next, args.only, true, dir)) catch @panic("OOM");
         }
         if (children.items.len == 0) break;
         const pid, const status = wait(-1);
@@ -297,44 +302,38 @@ fn runMany(args: Args, dir: []const u8) u8 {
 /// Leave out operations, half of them first, as long as the same check fails.
 fn shrink(args: Args, seed: u64, dir: []const u8) u8 {
     const attempt = struct {
-        fn run(a: Args, s: u64, skip: []const u32, d: []const u8) Outcome {
-            const child: Child = .start(a, s, skip, false, d);
+        fn run(a: Args, n: u64, only: []const u32, d: []const u8) Outcome {
+            const child: Child = .start(a, n, only, false, d);
             _, const status = wait(child.pid);
             defer removeTree(child.dir);
             return .of(child, status);
         }
     }.run;
-    var best = attempt(args, seed, args.skip, dir);
+    var kept: std.ArrayList(u32) = .empty;
+    if (args.only) |only| kept.appendSlice(gpa, only) catch @panic("OOM") else for (0..scenario.max_operations) |i| kept.append(gpa, @intCast(i)) catch @panic("OOM");
+    var best = attempt(args, seed, kept.items, dir);
     if (best.signature.len == 0) {
         std.debug.print("seed {d} passes\n", .{seed});
         return 1;
     }
     const signature = best.signature;
-    var kept: std.ArrayList(u32) = .empty;
-    for (0..64) |i| if (std.mem.indexOfScalar(u32, args.skip, @intCast(i)) == null) kept.append(gpa, @intCast(i)) catch @panic("OOM");
-    var size = kept.items.len / 2;
+    var size = kept.items.len;
     while (size > 0) : (size /= 2) {
         var at: usize = 0;
         while (at < kept.items.len) {
-            var skip: std.ArrayList(u32) = .empty;
             const end = @min(at + size, kept.items.len);
-            for (0..64) |i| {
-                const where = std.mem.indexOfScalar(u32, kept.items, @intCast(i));
-                if (where == null or (where.? >= at and where.? < end)) skip.append(gpa, @intCast(i)) catch @panic("OOM");
-            }
-            const outcome = attempt(args, seed, skip.items, dir);
+            const only = std.mem.concat(gpa, u32, &.{ kept.items[0..at], kept.items[end..] }) catch @panic("OOM");
+            defer gpa.free(only);
+            const outcome = attempt(args, seed, only, dir);
             if (std.mem.eql(u8, outcome.signature, signature)) {
                 best = outcome;
                 kept.replaceRange(gpa, at, end - at, &.{}) catch @panic("OOM");
             } else at = end;
         }
     }
-    std.debug.print("{s}\n\nThe shortest run found:\n  zig build sim-daemon -- --seed {d} --skip ", .{ best.tail(), seed });
-    var first = true;
-    for (0..64) |i| if (std.mem.indexOfScalar(u32, kept.items, @intCast(i)) == null) {
-        std.debug.print("{s}{d}", .{ if (first) "" else ",", i });
-        first = false;
-    };
+    std.debug.print("{s}\n\nThe shortest run found:\n  zig build sim-daemon -- --seed {d} --only ", .{ best.tail(), seed });
+    if (kept.items.len == 0) std.debug.print("none", .{});
+    for (kept.items, 0..) |op, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ",", op });
     std.debug.print("\n", .{});
     return 1;
 }
@@ -345,7 +344,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const dir = std.mem.span(mkdtemp(&template) orelse @panic("cannot make a directory in /dev/shm"));
     defer removeTree(dir);
     if (args.seed) |seed| {
-        const child: Child = .start(args, seed, args.skip, false, dir);
+        const child: Child = .start(args, seed, args.only, false, dir);
         _, const status = wait(child.pid);
         return @intFromBool(status != 0);
     }
