@@ -39,6 +39,8 @@ as `total_wasted`.
 
 ## Tests
 
+- The simulator checks `asked-again` and `downloaded-too-much` in every run now.
+  The switch `repeated_requests` is gone. Seeds 1..300 pass.
 - `tests/received_once_test.zig` counts every block that peers and a web seed
   send, with slow hashes and writes. One source: each block once. Several peers:
   twice at most.
