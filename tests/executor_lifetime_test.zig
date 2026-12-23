@@ -452,7 +452,7 @@ test "destroying a metadata fetch while it opens a socket closes the socket" {
     defer io.deinit();
     const lowest_free_fd = try nextFd();
     const peer = net.Address.initIp4(.{ 127, 0, 0, 1 }, 1);
-    const fetch = try varuna.io.metadata_handler.AsyncMetadataFetch.create(testing.allocator, &io, @splat(1), @splat(2), 6881, false, &.{peer}, null, null, null, null);
+    const fetch = try varuna.io.metadata_handler.AsyncMetadataFetch.create(testing.allocator, &io, @splat(1), @splat(2), 6881, false, &.{peer}, null, null);
     fetch.start();
     fetch.destroy();
     for (0..settle_ticks) |_| {
