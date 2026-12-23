@@ -16,6 +16,7 @@ const ResumeDb = state_db.ResumeDb;
 const SavedBannedIp = state_db.SavedBannedIp;
 const SavedBannedRange = state_db.SavedBannedRange;
 const Clock = @import("../runtime/clock.zig").Clock;
+const SessionScan = @import("session_scan.zig").SessionScan;
 const torrent_store = @import("../storage/torrent_store.zig");
 const TorrentStore = torrent_store.TorrentStore;
 const writer_mod = @import("../storage/torrent_store_writer.zig");
@@ -212,6 +213,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
         removed: std.AutoHashMap([20]u8, void),
         /// Some queued torrents may start as soon as a start worker is free.
         starts_waiting: bool = false,
+        /// Sessions that need a step in every pass of the main loop. The scan
+        /// finds those that are not here yet.
+        busy: std.AutoArrayHashMapUnmanaged([40]u8, void) = .empty,
+        step_scan: SessionScan = .{ .period_ms = 0 },
+        active_scan: SessionScan = .{ .period_ms = 5 * std.time.ms_per_s },
+        share_limit_scan: SessionScan = .{ .period_ms = 30 * std.time.ms_per_s },
 
         /// Shared ban list for peer IP filtering. Owned by SessionManager,
         /// shared with EventLoop (read-only ban checks) and API handlers (mutations).
@@ -449,6 +456,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.allocator.destroy(session);
             }
             self.sessions.deinit();
+            self.busy.deinit(self.allocator);
             self.category_store.deinit();
             self.tag_store.deinit();
             self.queue_manager.deinit();
@@ -933,6 +941,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// torrent whose files are moving starts when the move ends.
         fn startSessionLocked(self: *Self, session: *TorrentSession, forced: bool) void {
             session.force_start = forced;
+            // Without memory for this, the scan finds it.
+            self.busy.put(self.allocator, session.info_hash_hex, {}) catch {};
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) {
                 session.resume_after_move = true;
                 return;
@@ -955,8 +965,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         fn countStartWorkers(self: *Self) u32 {
             var running: u32 = 0;
-            var iter = self.sessions.valueIterator();
-            while (iter.next()) |session| running += @intFromBool(session.*.thread != null);
+            for (self.busy.keys()) |*hash| {
+                const session = self.sessions.get(hash) orelse continue;
+                running += @intFromBool(session.thread != null);
+            }
             return running;
         }
 
@@ -2202,7 +2214,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Check all seeding torrents against share ratio and seeding time limits.
         /// Pauses or removes torrents that exceed their limits.
-        /// Called periodically from the main loop (~every 30 seconds).
+        /// The main loop calls this in each pass, and it visits a torrent every 30
+        /// seconds.
         /// Returns the number of torrents acted upon.
         pub fn checkShareLimits(self: *Self) u32 {
             self.mutex.lock();
@@ -2214,10 +2227,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var pause_count: u32 = 0;
             var remove_count: u32 = 0;
 
-            var iter = self.sessions.iterator();
-            while (iter.next()) |entry| {
-                const session = entry.value_ptr.*;
+            var budget = self.share_limit_scan.begin(self.sessions.count(), self.nowMs());
+            while (budget > 0) : (budget -= 1) {
+                const session = self.share_limit_scan.next(&self.sessions) orelse break;
                 if (session.state != .seeding) continue;
+                if (self.effectiveRatioLimit(session) < 0 and self.effectiveSeedingTimeLimit(session) < 0) continue;
 
                 const stats = session.getStats();
                 const act = self.checkTorrentShareLimit(session, stats);
@@ -2292,31 +2306,59 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return .none;
         }
 
-        /// Take each torrent one step on: a start that is ready, a check that
-        /// ended, a disk error, a finished download. The main loop calls this on
-        /// each pass. Returns whether a torrent began to seed.
+        /// Let the sessions go on: those that are starting in each pass, and with
+        /// many torrents the others about once a second. Returns whether there is a
+        /// new seed.
         pub fn tickSessions(self: *Self) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
             var new_seed = false;
-            var iter = self.sessions.valueIterator();
-            while (iter.next()) |entry| {
-                const session = entry.*;
-                session.advance();
-                _ = session.checkSeedTransition();
-                if (session.pending_seed_setup and session.integrateSeedIntoEventLoop()) new_seed = true;
+            var i = self.busy.count();
+            while (i > 0) {
+                i -= 1;
+                const session = self.sessions.get(&self.busy.keys()[i]) orelse {
+                    self.busy.swapRemoveAt(i);
+                    continue;
+                };
+                if (stepSession(session)) new_seed = true;
+                if (!isBusy(session)) self.busy.swapRemoveAt(i);
+            }
+
+            const total = self.sessions.count();
+            self.step_scan.period_ms = if (total <= SessionScan.part_size) 0 else std.time.ms_per_s;
+            var budget = self.step_scan.begin(total, self.nowMs());
+            while (budget > 0) : (budget -= 1) {
+                const session = self.step_scan.next(&self.sessions) orelse break;
+                if (self.busy.contains(session.info_hash_hex)) continue;
+                if (stepSession(session)) new_seed = true;
+                if (isBusy(session)) self.busy.put(self.allocator, session.info_hash_hex, {}) catch {};
             }
             return new_seed;
         }
 
+        fn stepSession(session: *TorrentSession) bool {
+            session.advance();
+            _ = session.checkSeedTransition();
+            return session.pending_seed_setup and session.integrateSeedIntoEventLoop();
+        }
+
+        fn isBusy(session: *const TorrentSession) bool {
+            return session.state == .checking or session.state == .metadata_fetching or session.pending_seed_setup;
+        }
+
+        fn nowMs(self: *const Self) i64 {
+            const el = self.shared_event_loop orelse return Clock.realClock().nowMs();
+            return el.clock.nowMs();
+        }
+
         /// Save progress, refresh announces that are due, and scrape. The main
-        /// loop calls this every few seconds.
+        /// loop calls this in each pass, and it visits a torrent every 5 seconds.
         pub fn tickActiveSessions(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
-            var iter = self.sessions.valueIterator();
-            while (iter.next()) |entry| {
-                const session = entry.*;
+            var budget = self.active_scan.begin(self.sessions.count(), self.nowMs());
+            while (budget > 0) : (budget -= 1) {
+                const session = self.active_scan.next(&self.sessions) orelse break;
                 if (session.state != .downloading and session.state != .seeding) continue;
                 session.noteActivity();
                 session.persistNewCompletions();

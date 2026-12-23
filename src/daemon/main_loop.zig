@@ -17,7 +17,8 @@ pub fn MainLoopOf(comptime IO: type) type {
         session_manager: *session_manager_mod.SessionManagerOf(IO),
         /// Listen socket for inbound peers, or -1. The caller closes it.
         listen_fd: *posix.fd_t,
-        tick_count: u32 = 0,
+        /// When the queue was last looked at.
+        queue_checked_ms: i64 = 0,
         /// Whether the stopped announces have been sent.
         drain_announced: bool = false,
 
@@ -78,24 +79,15 @@ pub fn MainLoopOf(comptime IO: type) type {
                 if (self.event_loop.listen_fd >= 0) self.listen_fd.* = self.event_loop.listen_fd;
             }
 
-            // Periodically run queue enforcement (~every 5s at 100ms tick).
-            // This catches state transitions (download->seed) that free up slots.
-            self.tick_count +%= 1;
-            if (self.tick_count % 50 == 0) {
+            // A download that became a seed frees a place in the queue.
+            const now_ms = self.event_loop.clock.nowMs();
+            if (@abs(now_ms - self.queue_checked_ms) >= 5 * std.time.ms_per_s) {
+                self.queue_checked_ms = now_ms;
                 self.session_manager.runQueueEnforcement();
             }
-
-            // Periodically persist completed pieces to resume DB (~every 5s at 100ms tick),
-            // refresh tracker announces when due, and trigger tracker scrapes for swarm
-            // health stats.
-            if (self.tick_count % 50 == 0) {
-                self.session_manager.tickActiveSessions();
-            }
-
-            // Check share ratio / seeding time limits (~every 30s at 100ms tick)
-            if (self.tick_count % 300 == 150) {
-                _ = self.session_manager.checkShareLimits();
-            }
+            // These two choose when they have something to do.
+            self.session_manager.tickActiveSessions();
+            _ = self.session_manager.checkShareLimits();
         }
     };
 }
