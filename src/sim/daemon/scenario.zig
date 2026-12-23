@@ -505,6 +505,7 @@ pub const Run = struct {
         e.progress = 0;
         e.announces.clearRetainingCapacity();
         if (magnet) {
+            e.loads += 1; // Again when the metadata is there.
             self.world.count(.magnets_added);
             var body: std.ArrayList(u8) = .empty;
             body.print(gpa, "savepath={s}&urls=", .{path}) catch @panic("OOM");
@@ -640,8 +641,9 @@ pub const Run = struct {
             if (e.queued) |before| if (before != queued) {
                 w.count(.queue_moves);
                 e.flips += 1;
-                // The first move may be the queue at work after a change.
-                if (e.flips > 1) w.fail("queue-flaps", "{s} moved torrent {d} into the queue and out again, but nothing happened", .{ client.daemon.host.name, t.index });
+                // A torrent may wait for the next pass of the queue, so one way
+                // in and out is allowed.
+                if (e.flips > 2) w.fail("queue-flaps", "{s} moved torrent {d} in and out of the queue {d} times, but nothing happened", .{ client.daemon.host.name, t.index, e.flips });
             };
             e.queued = queued;
             if (w.now < e.changed + 20 * sec) continue;
@@ -727,7 +729,9 @@ pub const Run = struct {
                 c.post("/api/v2/torrents/resume", "hashes=all", .{});
             }
         }
-        const limit: u64 = if (self.quiet) 300 else 900;
+        // After failures a daemon waits longer before each announce, at most 30
+        // minutes, and a request times out after 2.
+        const limit: u64 = if (self.quiet) 300 else 2400;
         if (!self.spin(limit * sec, allComplete)) {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;
