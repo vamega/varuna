@@ -43,6 +43,9 @@ pub const PieceTracker = struct {
     /// When true, claimPiece uses sequential (lowest-index) selection instead of
     /// rarest-first. This allows streaming playback while downloading.
     sequential: bool = false,
+    /// Pieces that claimPiece tries before all others, in this order. Used for
+    /// the first and last pieces of each file. Owned; empty for no preference.
+    preferred: []const u32 = &.{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -90,6 +93,7 @@ pub const PieceTracker = struct {
         self.complete.deinit(allocator);
         self.in_progress.deinit(allocator);
         if (self.wanted) |*w| w.deinit(allocator);
+        allocator.free(self.preferred);
         self.* = undefined;
     }
 
@@ -210,6 +214,16 @@ pub const PieceTracker = struct {
         }
     }
 
+    /// Replace the pieces to claim first. Takes ownership of `pieces` and
+    /// returns the old list, which the caller must free.
+    pub fn swapPreferred(self: *PieceTracker, pieces: []const u32) []const u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const old = self.preferred;
+        self.preferred = pieces;
+        return old;
+    }
+
     /// Report that a peer has a specific piece (from have message).
     pub fn addAvailability(self: *PieceTracker, piece_index: u32) void {
         self.mutex.lock();
@@ -266,6 +280,14 @@ pub const PieceTracker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        for (self.preferred) |index| {
+            if (!self.isEligible(index) or self.in_progress.has(index)) continue;
+            if (peer_has) |bf| {
+                if (!bf.has(index)) continue;
+            }
+            self.in_progress.set(index) catch return null;
+            return index;
+        }
         if (self.sequential) {
             return self.claimSequentialLocked(peer_has);
         }
@@ -1213,4 +1235,22 @@ test "claimSpecificPiece claims adjacent pieces for contiguous runs" {
     // Release piece 3 and verify it can be claimed again
     tracker.releasePiece(3);
     try std.testing.expect(tracker.claimSpecificPiece(3));
+}
+
+test "preferred pieces are claimed before the others" {
+    const allocator = std.testing.allocator;
+    var empty = try Bitfield.init(allocator, 6);
+    defer empty.deinit(allocator);
+    var tracker = try PieceTracker.init(allocator, 6, 4, 24, &empty, 0);
+    defer tracker.deinit(allocator);
+    tracker.setSequential(true);
+    allocator.free(tracker.swapPreferred(try allocator.dupe(u32, &.{ 5, 3 })));
+
+    for ([_]u32{ 5, 3, 0, 1, 2, 4 }) |expected| {
+        try std.testing.expectEqual(expected, tracker.claimPiece(null));
+    }
+
+    // A piece that failed goes back to the front.
+    tracker.releasePiece(3);
+    try std.testing.expectEqual(3, tracker.claimPiece(null));
 }
