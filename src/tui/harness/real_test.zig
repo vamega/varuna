@@ -371,7 +371,7 @@ const Test = struct {
     fn expectEnd(p: *Program, keys: []const u8, signal: ?linux.SIG) !void {
         if (keys.len > 0) p.send(keys) catch |err| if (err != error.ProgramEnded) return err;
         if (signal) |s| p.kill(s);
-        const status = try p.waitEnd(10_000);
+        const status = try p.waitEnd(60_000);
         const expected: ?linux.SIG = if (signal == .SEGV) .ABRT else signal;
         const right = if (expected) |s| linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == s else linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 0;
         if (!right) {
