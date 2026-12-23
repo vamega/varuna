@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const Shell = @import("shell.zig");
-const harness = @import("main.zig");
+const harness = @import("harness.zig");
 const thread = @import("thread_compat");
 const posix = std.posix;
 
@@ -37,26 +37,22 @@ const Daemon = struct {
         const data_dir = try shell.path(&.{ dir, "data" });
         try shell.makePath(data_dir);
         const ports: harness.DaemonPorts = .{ .peer = try shell.ports.take(), .api = try shell.ports.take() };
-        try harness.writeDaemonConfig(shell, dir, data_dir, "io_uring", "tcp_only", ports, false);
+        try harness.writeDaemonConfig(shell, dir, .{ .data_dir = data_dir, .ports = ports, .transport = "tcp_only" });
         var self: Daemon = .{ .shell = shell, .name = name, .dir = dir, .data_dir = data_dir, .api_port = ports.api, .process = undefined, .sid = undefined };
         try self.launch();
         return self;
     }
 
     fn launch(self: *Daemon) !void {
-        self.process = try harness.startDaemon(self.shell, self.dir, self.name, null);
+        self.process = try harness.startDaemon(self.shell, self.dir, self.name, &.{});
         errdefer self.process.stop();
         try self.shell.waitForService(&self.process, self.api_port, 20_000);
         self.sid = try harness.apiLogin(self.shell, self.api_port);
     }
 
-    fn end(self: *Daemon, signal: posix.SIG) !void {
-        try posix.kill(self.process.child.id.?, signal);
-        const term = try self.process.wait();
-        if (signal == .TERM and !(term == .exited and term.exited == 0)) {
-            self.process.printLogs();
-            return error.DaemonStoppedBadly;
-        }
+    /// A bad exit or a leak counts as a fault, which fails the run.
+    fn end(self: *Daemon, signal: posix.SIG) void {
+        if (signal == .KILL) self.process.crash() else self.process.stop();
     }
 
     fn post(self: *Daemon, path: []const u8, comptime body: []const u8, args: anytype) !void {
@@ -118,12 +114,16 @@ const Daemon = struct {
 };
 
 pub fn run(shell: *Shell) !void {
-    for ([_]posix.SIG{ .TERM, .KILL }) |signal| try runOne(shell, signal);
+    for ([_]posix.SIG{ .TERM, .KILL }) |signal| {
+        const work_dir = try shell.createTempDir("varuna-restart");
+        try runOne(shell, work_dir, signal);
+        // The daemons have stopped, and their logs were checked.
+        shell.removeTree(work_dir);
+    }
     std.debug.print("restart scenarios PASSED\n", .{});
 }
 
-fn runOne(shell: *Shell, signal: posix.SIG) !void {
-    const work_dir = try shell.createTempDir("varuna-restart");
+fn runOne(shell: *Shell, work_dir: []const u8, signal: posix.SIG) !void {
     std.debug.print("ending daemons with SIG{t} in {s}\n", .{ signal, work_dir });
 
     const tracker_port = try shell.ports.take();
@@ -158,7 +158,7 @@ fn runOne(shell: *Shell, signal: posix.SIG) !void {
     try leech.add(big.torrent);
     try leech.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit=123000", .{small.hash});
     try leech.waitFor(big.hash, .{ .progress = 0.2 });
-    try seeder.end(signal);
+    seeder.end(signal);
     try leech.post("/api/v2/torrents/delete", "hashes={s}&deleteFiles=true", .{gone.hash});
     // The daemon answers before the removal is on disk.
     const gone_path = try shell.path(&.{ leech.data_dir, "gone.bin" });
@@ -175,8 +175,8 @@ fn runOne(shell: *Shell, signal: posix.SIG) !void {
     try leech.waitFor(big.hash, .{ .progress = @as(f64, @floatFromInt(settled)) / payload_bytes + 0.1 });
 
     const before = try leech.list();
-    try leech.end(signal);
-    try seeder.end(signal);
+    leech.end(signal);
+    seeder.end(signal);
     const had = doneBytes(before, big.hash);
     if (had == payload_bytes) return error.DownloadEndedTooEarly;
 
@@ -193,7 +193,6 @@ fn runOne(shell: *Shell, signal: posix.SIG) !void {
     try leech.waitFor(big.hash, .{ .progress = 1 });
     try shell.exec(&.{ "cmp", big.payload, try shell.path(&.{ leech.data_dir, "big.bin" }) }, .{});
     if (shell.fileExists(gone_path)) return error.RemovedTorrentCameBack;
-    shell.removeTree(work_dir);
 }
 
 const Made = struct { torrent: []const u8, payload: []const u8, hash: []const u8 };

@@ -38,7 +38,7 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 
 ## Remaining
 
-- First announces are spread only by the pace of the restore, so 5,000 torrents announce within about 7 to 15 seconds. The UDP executor has 32 slots, no limit for each host, and one queue. If all use one dead tracker, a round takes about 5 hours, and torrents on healthy UDP trackers wait behind it.
+- First announces are spread only by the pace of the restore, so 5,000 torrents announce within about 7 to 15 seconds. A tracker gets one request until it answers, and then up to 8 (UDP) or 3 (HTTP) at a time. A dead one holds up only its own torrents (`src/io/request_queue.zig`).
 - A move to free space on a full disk waits until its plan can be saved.
 - The torrent list reaches the 64 MiB limit of a request somewhere between 6,000 and 10,000 torrents.
 - One row for each finished piece makes the database large: 672 MiB for the 5,000 torrents.

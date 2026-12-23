@@ -175,6 +175,8 @@ def wait_for(check, seconds=20):
 
 def settled(torrent_hash, *names):
     """Waits until the state stops changing, then returns the fields."""
+    # qBittorrent answers a request to add a torrent before it lists it.
+    wait_for(lambda: client.torrents_info(torrent_hashes=torrent_hash))
     previous, since = None, time.monotonic()
     deadline = since + 20
     while time.monotonic() < deadline and time.monotonic() - since < 1.5:

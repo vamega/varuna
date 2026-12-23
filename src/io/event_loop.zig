@@ -3855,6 +3855,28 @@ test "event loop supports high torrent counts with hashed lookup and slot reuse"
     try std.testing.expectEqual(@as(?TorrentId, replacement_id), el.findTorrentIdByInfoHash(&replacement_hash));
 }
 
+test "removing a torrent frees its web seed manager" {
+    const web_seed = @import("../net/web_seed.zig");
+    const SimIO = @import("sim_io.zig").SimIO;
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+    defer el.deinit();
+
+    const torrent_id = try el.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = @splat(1),
+        .peer_id = @splat(2),
+    });
+    const wsm = try allocator.create(web_seed.WebSeedManager);
+    wsm.* = web_seed.WebSeedManager.init(allocator, &.{"http://127.0.0.1/a"}, "a", false, &.{}, 1, 1) catch |err| {
+        allocator.destroy(wsm);
+        return err;
+    };
+    el.getTorrentContext(torrent_id).?.web_seed_manager = wsm;
+
+    el.removeTorrent(torrent_id);
+}
+
 test "announce results are queued per torrent" {
     var el = try EventLoop.initBare(std.testing.allocator, 0);
     defer el.deinit();
