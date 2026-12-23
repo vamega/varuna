@@ -40,8 +40,6 @@ pub const Lie = enum {
     flood,
     /// Blocks that nobody asked for.
     unasked,
-    /// Wrong metadata for magnet links.
-    wrong_metadata,
 };
 
 /// A peer that others tell about: address and port as in a compact list.
@@ -61,6 +59,8 @@ pub const Seed = struct {
     lie: Lie = .none,
     /// Percent of its blocks that are wrong.
     wrong: u8 = 0,
+    /// It also gives wrong metadata for magnet links.
+    wrong_metadata: bool = false,
     /// It tells every daemon about this peer, also for private torrents.
     rumour: ?Rumour = null,
 
@@ -405,7 +405,7 @@ const Connection = struct {
         out.append(gpa, self.metadata_id) catch @panic("OOM");
         out.print(gpa, "d8:msg_typei1e5:piecei{d}e10:total_sizei{d}ee", .{ request.piece, t.info.len }) catch @panic("OOM");
         out.appendSlice(gpa, t.info[from..@min(from + 16384, t.info.len)]) catch @panic("OOM");
-        if (self.seed.lie == .wrong_metadata) {
+        if (self.seed.wrong_metadata) {
             w.count(.wrong_metadata);
             switch (w.between(0, 2)) {
                 0 => out.items[out.items.len - 1 - w.rng().uintLessThan(usize, out.items.len - 40)] ^= 1,

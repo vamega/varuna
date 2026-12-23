@@ -158,6 +158,9 @@ pub const Run = struct {
     crafted: std.ArrayList(Crafted) = .empty,
     /// Of torrents that the model does not know: their states, to see a change.
     strangers: []u64,
+    /// Someone gave a torrent of this daemon strange trackers. One that never
+    /// answers makes it leave out other requests to the same host.
+    odd_trackers: []bool,
     disk_error_at: []u64,
     polling: bool = true,
     last_silence: u64 = 0,
@@ -213,6 +216,7 @@ pub const Run = struct {
             .hostile = r.boolean(),
             .bad_disks = !quiet and r.boolean(),
             .strangers = undefined,
+            .odd_trackers = undefined,
             .disk_error_at = undefined,
             .restart_at = undefined,
             .stop_by = undefined,
@@ -225,6 +229,8 @@ pub const Run = struct {
         self.strangers = alloc(u64, self.daemons.len);
         self.disk_error_at = alloc(u64, self.daemons.len);
         @memset(self.strangers, 0);
+        self.odd_trackers = alloc(bool, self.daemons.len);
+        @memset(self.odd_trackers, false);
         @memset(self.disk_error_at, 0);
         @memset(self.restart_at, null);
         @memset(self.stop_by, null);
@@ -280,6 +286,7 @@ pub const Run = struct {
             s.*.lie = r.enumValue(seed_mod.Lie);
             if (s.*.lie == .none) s.*.lie = .wrong_data;
             if (s.*.lie == .wrong_data) s.*.wrong = ([_]u8{ 10, 50, 100 })[r.uintLessThan(usize, 3)];
+            s.*.wrong_metadata = r.boolean();
             w.count(.liars);
             if (r.boolean()) w.after(w.between(sec, 60 * sec), s.*, dialIn);
         }
@@ -622,6 +629,7 @@ pub const Run = struct {
                     for ([_][]const u8{ "ShareLimits", "ratio", "seeding" }) |word| if (std.mem.indexOf(u8, text, word) != null) {
                         limits_seeding = true;
                     };
+                    if (std.mem.indexOf(u8, text, "Tracker") != null) self.odd_trackers[di] = true;
                 }
                 self.undoHostile(di);
                 // Such a limit may have stopped a torrent before it was undone.
@@ -1110,6 +1118,7 @@ pub const Run = struct {
             if (d.program == null or d.stopping or e.unsure) continue;
             if (e.left_at) |left_at| if (left_at >= self.calm_since and w.now > left_at + grace) {
                 e.left_at = null;
+                if (self.odd_trackers[d.index]) continue;
                 w.count(.swarms_left);
                 for (t.trackers) |k| for (t.swarms()) |hash| {
                     const member = self.trackers[k].memberAt(hash, d.host.ip) orelse continue;
@@ -1173,6 +1182,7 @@ pub const Run = struct {
             } else {
                 if (settled and e.unsure) {
                     e.unsure = false;
+                    e.left_at = null;
                     e.present = false;
                 }
                 // An answer can be older than the change.
@@ -1189,6 +1199,7 @@ pub const Run = struct {
                 e.shown = null;
                 e.category = gpa.dupe(u8, row.get("category").?.string) catch @panic("OOM");
                 e.unsure = false;
+                e.left_at = null;
                 e.present = true;
                 e.paused = stopped_now;
                 e.path = gpa.dupe(u8, save_path) catch @panic("OOM");
@@ -1492,6 +1503,7 @@ fn report() void {
     for (self.daemons) |d| std.debug.print("{s}: encryption {s}, PEX {}, listens {}, queueing {}\n", .{ d.host.name, @tagName(d.settings.encryption), d.settings.pex, d.settings.listen_for_peers, d.settings.queueing });
     for (self.liars, 0..) |s, i| {
         std.debug.print("{s}: {s}", .{ s.host.name, @tagName(s.lie) });
+        if (s.wrong_metadata) std.debug.print(", wrong metadata", .{});
         if (s.lie == .wrong_data) std.debug.print(" in {d}% of the blocks", .{s.wrong});
         for (self.wrong_blocks) |list| std.debug.print(", {d} wrong", .{list[i]});
         std.debug.print("\n", .{});
