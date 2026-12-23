@@ -2828,6 +2828,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             );
             fetch.bind_device = self.bind_device;
             fetch.bind_address = self.bind_address;
+            fetch.encryption_mode = self.encryption_mode;
+            fetch.random = &self.random;
             self.metadata_fetches.appendAssumeCapacity(fetch);
             fetch.start();
         }

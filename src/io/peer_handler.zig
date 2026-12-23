@@ -559,16 +559,11 @@ fn startMseInitiator(self: anytype, slot: u16) !void {
 
 /// Determine whether to initiate MSE on an outbound connection.
 fn shouldInitiateMse(self: anytype, peer: *const Peer) bool {
-    // Never MSE if mode is disabled
-    if (self.encryption_mode == .disabled) return false;
+    if (!self.encryption_mode.initiates()) return false;
     // Don't retry MSE if this peer previously rejected it
     if (peer.mse_rejected) return false;
     // Don't MSE if we're in fallback mode (reconnecting without MSE)
-    if (peer.mse_fallback) return false;
-    // In "enabled" mode, don't initiate MSE -- only accept it
-    if (self.encryption_mode == .enabled) return false;
-    // "forced" and "preferred" modes: initiate MSE
-    return true;
+    return !peer.mse_fallback;
 }
 
 /// Send a standard BitTorrent protocol handshake (no MSE).

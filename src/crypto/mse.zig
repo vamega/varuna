@@ -76,6 +76,11 @@ pub const EncryptionMode = enum {
     enabled,
     /// Disable MSE entirely, use plaintext only.
     disabled,
+
+    /// Whether our own connections start with an MSE handshake.
+    pub fn initiates(self: EncryptionMode) bool {
+        return self == .forced or self == .preferred;
+    }
 };
 
 // ── MSE Handshake State ────────────────────────────────────

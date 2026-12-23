@@ -729,4 +729,16 @@
         .old = "const served_size = if (sess.layout.version == .v2)",
         .new = "const served_size = if (sess.layout.version == .hybrid)",
     },
+    .{
+        .name = "metadata-asked-in-plaintext",
+        .file = "src/io/event_loop.zig",
+        .old = "fetch.encryption_mode = self.encryption_mode;",
+        .new = "fetch.encryption_mode = .disabled;",
+    },
+    .{
+        .name = "metadata-plaintext-though-forced",
+        .file = "src/io/metadata_handler.zig",
+        .old = "self.encryption_mode == .preferred and !slot.closing",
+        .new = "self.encryption_mode.initiates() and !slot.closing",
+    },
 }
