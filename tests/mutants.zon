@@ -339,4 +339,16 @@
         .old = "(7 * @as(u64, self.srtt) + rtt_us)",
         .new = "(7 * self.srtt + rtt_us)",
     },
+    .{
+        .name = "bencode-skip-unbounded-length",
+        .file = "src/net/bencode_scanner.zig",
+        .old = "if (len > self.data.len - self.pos) return sentinel;",
+        .new = "if (self.pos + len > self.data.len) return sentinel;",
+    },
+    .{
+        .name = "torrent-size-unlimited",
+        .file = "src/torrent/metainfo.zig",
+        .old = "if (total > std.math.maxInt(i64)) return error.TorrentTooLarge;",
+        .new = "",
+    },
 }
