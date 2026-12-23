@@ -249,6 +249,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Monotonic timestamp (seconds) when the drain timeout expires and
         /// shutdown is forced regardless of pending work.
         drain_deadline: i64 = 0,
+        /// Requests under way that tell a tracker that we leave a swarm. A drain
+        /// waits for them until the deadline, which is short: a tracker that
+        /// does not answer must not hold up the exit.
+        goodbyes_in_flight: u32 = 0,
+        goodbye_deadline: i64 = 0,
         /// Configurable drain timeout in seconds (0 = immediate shutdown).
         shutdown_timeout: u32 = 10,
 
@@ -556,6 +561,15 @@ pub fn EventLoopOf(comptime IO: type) type {
             );
         }
 
+        /// End the loop when what is under way is done, or after `timeout_s`.
+        pub fn startDraining(self: *Self, timeout_s: u32) void {
+            const goodbye_patience_s = 3;
+            const now = self.clock.now();
+            self.draining = true;
+            self.drain_deadline = now + timeout_s;
+            self.goodbye_deadline = now + goodbye_patience_s;
+        }
+
         /// Callback for `signal_completion`. Fires when the kernel posts a
         /// readable signalfd. First fire enters graceful drain (or immediate
         /// shutdown if `shutdown_timeout == 0`); a second fire while draining
@@ -584,8 +598,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return .disarm;
             }
             log.info("shutting down gracefully, draining in-flight transfers (timeout={d}s)...", .{self.shutdown_timeout});
-            self.draining = true;
-            self.drain_deadline = self.clock.now() + @as(i64, @intCast(self.shutdown_timeout));
+            self.startDraining(self.shutdown_timeout);
             // Re-arm so a second signal during drain forces immediate exit.
             self.signal_pending = true;
             return .rearm;
@@ -2211,6 +2224,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn tick(self: *Self) !void {
+            const was_draining = self.draining;
+
             // Check if ban list was updated by API handlers
             if (self.ban_list_dirty.swap(false, .acquire)) {
                 self.enforceBans();
@@ -2255,13 +2270,15 @@ pub fn EventLoopOf(comptime IO: type) type {
                 log.warn("io tick (post-flush): {s}", .{@errorName(err)});
             };
 
-            // Graceful shutdown drain check
-            if (self.draining) {
+            // Graceful shutdown drain check. Not in the pass in which it began:
+            // the main loop has yet to say goodbye to the trackers.
+            if (was_draining) {
                 // What just arrived must reach the disk too. A torrent whose
                 // sync fails has nothing in flight and does not hold up the exit.
                 const transfers_done = !self.hasPendingTransferWork();
                 if (transfers_done) _ = self.submitShutdownSync();
-                if (transfers_done and !self.anySyncInFlight()) {
+                const goodbyes_done = self.goodbyes_in_flight == 0 or self.clock.now() >= self.goodbye_deadline;
+                if (transfers_done and goodbyes_done and !self.anySyncInFlight()) {
                     log.info("drain complete, all in-flight transfers finished", .{});
                     const signal = @import("signal.zig");
                     signal.requestShutdown();

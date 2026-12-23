@@ -2255,8 +2255,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Does not block on responses — just submits the jobs and returns.
         pub fn scheduleStoppedAnnounce(self: *Self) void {
             const request = self.makeAnnounceRequest(.stopped) orelse return;
-            // Fire-and-forget: the callbacks ignore their context, so these
-            // requests may outlive the session.
+            // These requests may outlive the session, so their callbacks get the
+            // event loop.
             self.scheduleStoppedAnnounceJobs(request) catch |err| {
                 std.log.warn("failed to schedule stopped announce: {s}", .{@errorName(err)});
             };
@@ -2265,14 +2265,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn scheduleStoppedAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
             const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
+            const sel = self.shared_event_loop orelse return error.NoEventLoop;
 
             var submitted: u32 = 0;
+            defer sel.goodbyes_in_flight += submitted;
             for (tracker_urls) |tracker_url| for (self.swarmHashes()) |swarm_hash| {
                 var request = base_request;
                 request.announce_url = tracker_url;
                 request.info_hash = swarm_hash orelse continue;
 
-                if (self.udpAnnounceJob(request, udpStoppedAnnounceComplete)) |job| {
+                if (self.udpAnnounceJob(request, udpStoppedAnnounceComplete)) |announce_job| {
+                    var job = announce_job;
+                    job.context = @ptrCast(sel);
                     _ = self.udp_tracker_executor.?.submit(job) catch continue;
                     submitted += 1;
                     continue;
@@ -2281,7 +2285,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
                 const executor = self.tracker_executor orelse continue;
-                const job = HttpExecutor.Job.init(@ptrCast(self), stoppedAnnounceComplete, Url.parse(url) catch continue) catch continue;
+                const job = HttpExecutor.Job.init(@ptrCast(sel), stoppedAnnounceComplete, Url.parse(url) catch continue) catch continue;
                 _ = executor.submit(job) catch continue;
                 submitted += 1;
             };
@@ -2405,7 +2409,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.pending_peers = all;
         }
 
-        fn udpStoppedAnnounceComplete(_: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {}
+        fn udpStoppedAnnounceComplete(context: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {
+            const sel: *EventLoop = @ptrCast(@alignCast(context));
+            sel.goodbyes_in_flight -= 1;
+        }
 
         fn announceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
@@ -2424,7 +2431,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.announceAnswered(swarm_hash, resp.interval, resp.peers);
         }
 
-        fn stoppedAnnounceComplete(_: *anyopaque, _: HttpExecutor.RequestResult) void {}
+        fn stoppedAnnounceComplete(context: *anyopaque, _: HttpExecutor.RequestResult) void {
+            const sel: *EventLoop = @ptrCast(@alignCast(context));
+            sel.goodbyes_in_flight -= 1;
+        }
 
         /// Trigger a periodic event-less announce when the active torrent's
         /// announce interval has elapsed. Safe to call from the daemon's

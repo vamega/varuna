@@ -194,6 +194,36 @@ test "removing a torrent whose tracker does not answer returns at once" {
     }
 }
 
+test "an idle daemon that stops says goodbye to its tracker, but not for long" {
+    const signal = varuna.io.signal;
+    for ([_]bool{ true, false }) |tracker_answers| {
+        errdefer std.debug.print("tracker answers: {}\n", .{tracker_answers});
+        const w = try World.create(.{});
+        defer w.destroy();
+        try w.add();
+        try w.waitFor(&w.tracker.announces, 1);
+        for (0..5) |_| try w.tick();
+        if (!tracker_answers) w.tracker.status = null;
+
+        try w.el.installSignalFd();
+        defer signal.uninstallForTest();
+        try posix.raise(posix.SIG.TERM);
+        for (0..patience) |_| {
+            if (signal.isShutdownRequested()) break;
+            _ = w.loop.beginDrain();
+            try w.tick();
+            if (tracker_answers or w.tracker.announces < 2 or w.el.goodbye_deadline == 0) continue;
+            // It waits for the answer.
+            for (0..5) |_| try w.tick();
+            try testing.expect(w.el.running);
+            try testing.expect(w.el.goodbye_deadline < w.el.drain_deadline);
+            w.el.goodbye_deadline = 0;
+        } else return error.TestTimedOut;
+        try testing.expectEqual(2, w.tracker.announces);
+        try testing.expect(std.mem.indexOf(u8, w.tracker.request(), "event=stopped") != null);
+    }
+}
+
 test "a magnet link becomes a download" {
     const w = try World.create(.{});
     defer w.destroy();

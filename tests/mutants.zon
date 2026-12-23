@@ -903,4 +903,22 @@
         .old = ".plaintext => if (self.encryption_mode == .forced) {",
         .new = ".plaintext => if (false) {",
     },
+    .{
+        .name = "stop-before-the-goodbye",
+        .file = "src/io/event_loop.zig",
+        .old = "if (was_draining) {",
+        .new = "if (self.draining) {",
+    },
+    .{
+        .name = "stop-without-waiting-for-the-goodbye",
+        .file = "src/io/event_loop.zig",
+        .old = "const goodbyes_done = self.goodbyes_in_flight == 0 or",
+        .new = "const goodbyes_done = true or",
+    },
+    .{
+        .name = "dead-tracker-holds-up-the-stop",
+        .file = "src/io/event_loop.zig",
+        .old = "self.goodbyes_in_flight == 0 or self.clock.now() >= self.goodbye_deadline;",
+        .new = "self.goodbyes_in_flight == 0;",
+    },
 }

@@ -1710,8 +1710,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 el.running = false;
                 signal.requestShutdown();
             } else {
-                el.draining = true;
-                el.drain_deadline = Clock.realClock().now() + @as(i64, @intCast(timeout));
+                el.startDraining(timeout);
                 // The event loop requests the shutdown when the drain ends.
             }
 
