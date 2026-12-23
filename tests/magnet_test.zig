@@ -270,6 +270,190 @@ test "a tracker does not hear of a torrent that goes before it was announced" {
     try testing.expectEqual(1, w.tracker.announces);
 }
 
+/// A torrent with a tracker of its own, and a second one that the user added.
+const TwoTrackers = struct {
+    w: *World,
+    second: Tracker,
+    hash: [40]u8,
+    url_buf: [2][64]u8 = undefined,
+    first_url: []const u8 = undefined,
+    second_url: []const u8 = undefined,
+
+    fn init(self: *TwoTrackers) !void {
+        const w = try World.create(.{});
+        errdefer w.destroy();
+        self.* = .{ .w = w, .second = .{ .server = .{ .listener = try .init() } }, .hash = undefined };
+        self.first_url = try std.fmt.bufPrint(&self.url_buf[0], "http://127.0.0.1:{d}/announce", .{w.tracker.server.listener.port});
+        self.second_url = try std.fmt.bufPrint(&self.url_buf[1], "http://127.0.0.1:{d}/announce", .{self.second.server.listener.port});
+    }
+
+    fn deinit(self: *TwoTrackers) void {
+        self.w.destroy();
+        self.second.server.deinit();
+    }
+
+    fn tick(self: *TwoTrackers, count: u32) !void {
+        for (0..count) |_| {
+            try self.w.tick();
+            try self.second.poll();
+        }
+    }
+
+    fn addBoth(self: *TwoTrackers) !void {
+        self.hash = try self.w.addTorrentWith(self.w.info);
+        try self.waitForAnnounces(1, 0);
+        try self.w.manager.addTrackers(&self.hash, &.{self.second_url});
+        try self.waitForAnnounces(1, 1);
+        try expectLast(&self.second, "started");
+    }
+
+    /// Wait for exactly this many, and see that there are no more.
+    fn waitForAnnounces(self: *TwoTrackers, first: u32, second: u32) !void {
+        errdefer std.debug.print("announces: {d} and {d}, expected {d} and {d}\n", .{ self.w.tracker.announces, self.second.announces, first, second });
+        for (0..patience) |_| {
+            if (self.w.tracker.announces >= first and self.second.announces >= second) break;
+            try self.tick(1);
+        } else return error.TestTimedOut;
+        try self.tick(10);
+        try testing.expectEqual(first, self.w.tracker.announces);
+        try testing.expectEqual(second, self.second.announces);
+    }
+
+    fn expectLast(tracker: *const Tracker, comptime event: []const u8) !void {
+        errdefer std.debug.print("the last of {d} announces: {s}\n", .{ tracker.announces, tracker.request() });
+        try testing.expect(std.mem.indexOf(u8, tracker.request(), "event=" ++ event) != null);
+    }
+};
+
+test "a tracker that is removed hears that the torrent leaves, and the others hear nothing" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.addBoth();
+
+    try t.w.manager.removeTrackers(&t.hash, &.{t.second_url});
+    try t.waitForAnnounces(1, 2);
+    try TwoTrackers.expectLast(&t.second, "stopped");
+    // It is no longer one of them.
+    try t.w.manager.pauseTorrent(&t.hash);
+    try t.waitForAnnounces(2, 2);
+    try TwoTrackers.expectLast(&t.w.tracker, "stopped");
+}
+
+test "a tracker from the metainfo that is removed hears that the torrent leaves" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.addBoth();
+
+    try t.w.manager.removeTrackers(&t.hash, &.{t.first_url});
+    try t.waitForAnnounces(2, 1);
+    try TwoTrackers.expectLast(&t.w.tracker, "stopped");
+}
+
+test "an edited tracker hears stopped, the new one started, and the others nothing" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.addBoth();
+    var third: Tracker = .{ .server = .{ .listener = try .init() } };
+    defer third.server.deinit();
+    var buf: [64]u8 = undefined;
+    const third_url = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/announce", .{third.server.listener.port});
+
+    try t.w.manager.editTracker(&t.hash, t.second_url, third_url);
+    for (0..patience) |_| {
+        if (third.announces > 0) break;
+        try t.tick(1);
+        try third.poll();
+    } else return error.TestTimedOut;
+    try TwoTrackers.expectLast(&third, "started");
+    try t.waitForAnnounces(1, 2);
+    try TwoTrackers.expectLast(&t.second, "stopped");
+}
+
+test "a removed tracker with an announce on its way hears stopped after it" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    t.second.status = null;
+    try t.addBoth();
+
+    try t.w.manager.removeTrackers(&t.hash, &.{t.second_url});
+    try t.waitForAnnounces(1, 1);
+    t.second.status = 200;
+    try t.waitForAnnounces(1, 2);
+    try TwoTrackers.expectLast(&t.second, "stopped");
+}
+
+test "removing a tracker leaves the announce to another one alone" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.addBoth();
+    t.w.tracker.status = null;
+    try t.w.manager.forceReannounce(&t.hash);
+    try t.waitForAnnounces(2, 2);
+    const session = t.w.manager.sessions.get(&t.hash).?;
+
+    try t.w.manager.removeTrackers(&t.hash, &.{t.second_url});
+    session.announce_answered = false;
+    t.w.tracker.status = 200;
+    try t.waitForAnnounces(2, 3);
+    try testing.expect(session.announce_answered);
+}
+
+test "a tracker that never got an announce does not hear that it is removed" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.addBoth();
+    try t.w.manager.pauseTorrent(&t.hash);
+    try t.waitForAnnounces(2, 2);
+
+    // A torrent that is paused has left all of them.
+    try t.w.manager.removeTrackers(&t.hash, &.{t.second_url});
+    try t.waitForAnnounces(2, 2);
+}
+
+test "when the last tracker to answer is removed, the others are asked again soon" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.addBoth();
+    t.w.tracker.status = 503;
+    t.second.status = null;
+    try t.w.manager.forceReannounce(&t.hash);
+    try t.waitForAnnounces(2, 2);
+    const session = t.w.manager.sessions.get(&t.hash).?;
+    const now = Clock.realClock().now();
+    try testing.expect(session.next_announce_time.load(.acquire) > now + 1000);
+
+    try t.w.manager.removeTrackers(&t.hash, &.{t.second_url});
+    try testing.expect(session.next_announce_time.load(.acquire) <= now + 60);
+}
+
+test "a new tracker that fails does not change when the others are asked" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    t.second.status = 503;
+    t.hash = try t.w.addTorrentWith(t.w.info);
+    try t.waitForAnnounces(1, 0);
+    const session = t.w.manager.sessions.get(&t.hash).?;
+    const next = session.next_announce_time.load(.acquire) - 100;
+    session.next_announce_time.store(next, .release);
+    for ([_]u16{ 503, 200 }) |status| {
+        t.second.status = status;
+        const before = t.second.announces;
+        try t.w.manager.addTrackers(&t.hash, &.{t.second_url});
+        try t.waitForAnnounces(1, before + 1);
+        try testing.expectEqual(next, session.next_announce_time.load(.acquire));
+        try t.w.manager.removeTrackers(&t.hash, &.{t.second_url});
+        try t.waitForAnnounces(1, before + 2);
+    }
+}
+
 test "an idle daemon that stops says goodbye to its tracker, but not for long" {
     const signal = varuna.io.signal;
     for ([_]bool{ true, false }) |tracker_answers| {
