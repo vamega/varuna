@@ -22,6 +22,7 @@ const DaemonPorts = harness.DaemonPorts;
 const deleteAllTorrents = harness.deleteAllTorrents;
 const findExecutable = harness.findExecutable;
 const freeSnapshots = harness.freeSnapshots;
+const tiny_tracker = @import("tiny_tracker.zig");
 const opentrackerArgv = harness.opentrackerArgv;
 const parseInfoHash = harness.parseInfoHash;
 const parseQbtTemporaryPassword = harness.parseQbtTemporaryPassword;
@@ -295,6 +296,9 @@ pub fn main(init: std.process.Init) !void {
         try runRealTorrentParity(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "tracker")) {
         try runTrackerCommand(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "tiny-tracker")) {
+        if (args.len != 3) return error.InvalidArgument;
+        try tiny_tracker.run(allocator, try std.fmt.parseInt(u16, args[2], 10));
     } else if (std.mem.eql(u8, args[1], "setup-worktree")) {
         try runSetupWorktree(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "validate-strace")) {
@@ -2279,6 +2283,7 @@ test {
     _ = harness;
     _ = swarm_scenarios;
     _ = @import("checks.zig");
+    _ = tiny_tracker;
     _ = @import("syscall_policy.zig");
     _ = @import("perf_history.zig");
     _ = @import("verify.zig");
