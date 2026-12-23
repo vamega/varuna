@@ -336,15 +336,29 @@ test "varuna/torrents/move with PATCH returns 405" {
 
 // ── Unauthorized request tests ──────────────────────────────────
 
-test "new endpoints require authentication" {
+test "only the session cookie we issued is accepted" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
-    // No cookie_sid -> should get 403 Forbidden
-    const resp = ctx.handler.handle(std.testing.allocator, .{
-        .method = "GET",
-        .path = "/api/v2/app/defaultSavePath",
-        .body = "",
-        .cookie_sid = null,
-    });
-    try std.testing.expectEqual(@as(u16, 403), resp.status);
+    var near_miss = ctx.sid;
+    near_miss[31] ^= 1;
+    const cases = [_]struct { cookie: ?[]const u8, status: u16 }{
+        .{ .cookie = &ctx.sid, .status = 200 },
+        .{ .cookie = null, .status = 403 },
+        .{ .cookie = "", .status = 403 },
+        .{ .cookie = "x", .status = 403 },
+        .{ .cookie = &near_miss, .status = 403 },
+        .{ .cookie = ctx.sid[0..31], .status = 403 },
+    };
+    for (cases) |case| {
+        const resp = ctx.handler.handle(std.testing.allocator, .{
+            .method = "GET",
+            .path = "/api/v2/app/defaultSavePath",
+            .body = "",
+            .cookie_sid = case.cookie,
+        });
+        try std.testing.expectEqual(case.status, resp.status);
+    }
+    // Logging out ends the session.
+    _ = ctx.handle("POST", "/api/v2/auth/logout", "");
+    try std.testing.expectEqual(@as(u16, 403), ctx.handle("GET", "/api/v2/app/defaultSavePath", "").status);
 }

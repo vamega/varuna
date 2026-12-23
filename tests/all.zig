@@ -24,6 +24,7 @@ test {
     _ = @import("metadata_fetch_shared_test.zig");
     _ = @import("metadata_fetch_test.zig");
     _ = @import("peer_mode_regression_test.zig");
+    _ = @import("peer_rules_test.zig");
     _ = @import("piece_hash_lifecycle_test.zig");
     _ = @import("mse_vectors_test.zig");
     _ = @import("private_torrent_dht_test.zig");
