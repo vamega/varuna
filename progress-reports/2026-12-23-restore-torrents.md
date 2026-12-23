@@ -46,4 +46,3 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 - One row for each finished piece makes the database large: 672 MiB for the 5,000 torrents.
 - `queue_positions` and `info_hash_v2` are no longer used by the daemon.
 - AGENTS.md still describes the shared `ResumeDb` connection, which is gone.
-- A qBittorrent that is downloading often shows no interest in a restarted seed that connects to it (`test-qbittorrent -- seed-restart`). It happens on `integration` as well (5 of 6 runs there). The cause is unknown.

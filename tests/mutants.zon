@@ -420,8 +420,20 @@
     .{
         .name = "mse-forced-rejects-inbound",
         .file = "src/io/peer_handler.zig",
-        .old = "if (peer.handshake_offset == 0 and n > 0 and !peer.crypto.isEncrypted()) {",
-        .new = "if (peer.handshake_offset == 0 and n > 0) {",
+        .old = "if (!peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {",
+        .new = "if (self.encryption_mode != .disabled) {",
+    },
+    .{
+        .name = "mse-key-taken-for-plaintext",
+        .file = "src/crypto/mse.zig",
+        .old = "    const n = @min(bytes.len, plaintext.len);\n",
+        .new = "    if (bytes.len > 0 and bytes[0] == plaintext[0]) return .plaintext;\n    const n = @min(bytes.len, plaintext.len);\n",
+    },
+    .{
+        .name = "closed-peer-dialed-late",
+        .file = "src/io/peer_candidates.zig",
+        .old = "const retry_base_secs: i64 = 30;",
+        .new = "const retry_base_secs: i64 = 60;",
     },
     .{
         .name = "utp-late-ack-overflow",

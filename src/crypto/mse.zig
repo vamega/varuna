@@ -22,6 +22,7 @@ const backend = @import("backend.zig");
 const Sha1 = backend.Sha1;
 const Rc4 = backend.Rc4;
 const Random = @import("../runtime/random.zig").Random;
+const peer_wire = @import("../net/peer_wire.zig");
 
 const log = std.log.scoped(.mse);
 
@@ -1338,14 +1339,14 @@ pub fn matchKnownHashLookup(lookup: *const std.AutoHashMap([20]u8, [20]u8), targ
     return lookup.get(target_req2);
 }
 
-/// Detect whether incoming bytes look like an MSE handshake.
-/// MSE starts with a 96-byte DH public key which looks like random data.
-/// A standard BT handshake starts with 0x13 'BitTorrent protocol'.
-/// Returns true if the first byte does NOT look like a BT protocol byte.
-pub fn looksLikeMse(first_bytes: []const u8) bool {
-    if (first_bytes.len == 0) return false;
-    // BT protocol handshake: first byte is 19 (0x13) = protocol string length
-    return first_bytes[0] != 19;
+/// Tells how an inbound connection begins. An encrypted one begins with a random
+/// key, and one key in 256 has the same first byte as a plaintext handshake, so
+/// only all of the protocol name is proof of plaintext.
+pub fn classifyFirstBytes(bytes: []const u8) enum { encrypted, plaintext, undecided } {
+    const plaintext = [_]u8{peer_wire.protocol_length} ++ peer_wire.protocol_string;
+    const n = @min(bytes.len, plaintext.len);
+    if (!std.mem.eql(u8, bytes[0..n], plaintext[0..n])) return .encrypted;
+    return if (n == plaintext.len) .plaintext else .undecided;
 }
 
 // ── Tests ──────────────────────────────────────────────────
@@ -1981,17 +1982,14 @@ test "MseResponderHandshake send_dh_key transitions to recv_req1_scan" {
     try std.testing.expectEqual(ResponderPhase.recv_req1_scan, hs.phase);
 }
 
-test "looksLikeMse detects BT vs MSE first byte" {
-    // BT handshake starts with 0x13 (19 = protocol string length)
-    try std.testing.expect(!looksLikeMse(&[_]u8{19}));
-
-    // MSE starts with random DH key -- not 0x13
-    try std.testing.expect(looksLikeMse(&[_]u8{0}));
-    try std.testing.expect(looksLikeMse(&[_]u8{0xFF}));
-    try std.testing.expect(looksLikeMse(&[_]u8{0x42}));
-
-    // Empty
-    try std.testing.expect(!looksLikeMse(&[_]u8{}));
+test "only the whole protocol name is proof of a plaintext handshake" {
+    try std.testing.expectEqual(.undecided, classifyFirstBytes(""));
+    try std.testing.expectEqual(.undecided, classifyFirstBytes("\x13"));
+    try std.testing.expectEqual(.undecided, classifyFirstBytes("\x13BitTorrent protoco"));
+    try std.testing.expectEqual(.plaintext, classifyFirstBytes("\x13BitTorrent protocol"));
+    try std.testing.expectEqual(.plaintext, classifyFirstBytes("\x13BitTorrent protocol\x00"));
+    try std.testing.expectEqual(.encrypted, classifyFirstBytes("\x12"));
+    try std.testing.expectEqual(.encrypted, classifyFirstBytes("\x13b"));
 }
 
 test "MseInitiatorHandshake result returns plaintext for disabled mode" {
