@@ -9,6 +9,8 @@ const thread = @import("thread_compat");
 const RealIO = backend.RealIO;
 const scratch = @import("scratch.zig");
 
+const log = std.log.scoped(.rpc_server);
+
 const max_api_clients = 64;
 const recv_buf_size = 8192;
 const header_buf_size = 512;
@@ -65,6 +67,9 @@ pub fn ApiServerOf(comptime IO: type) type {
         handler: *const fn (std.mem.Allocator, Request) Response = defaultHandler,
         running: bool = true,
         accept_completion: io_interface.Completion = .{},
+        /// Operations whose last callback has not run yet. They use the memory
+        /// of the server and its clients.
+        ops_in_flight: u32 = 0,
 
         pub fn init(allocator: std.mem.Allocator, io: *IO, bind_addr: []const u8, port: u16) !Self {
             return initWithDevice(allocator, io, bind_addr, port, null);
@@ -201,12 +206,28 @@ pub fn ApiServerOf(comptime IO: type) type {
             return server;
         }
 
+        /// Close all connections, and tick the backend until it no longer uses
+        /// the memory of the server.
         pub fn deinit(self: *Self) void {
             for (&self.clients) |*client| {
-                if (client.fd >= 0) {
-                    self.closeFd(client.fd);
-                    client.fd = -1;
-                }
+                // Forgotten first, because callbacks may run in `closeFd`.
+                const fd = client.fd;
+                client.fd = -1;
+                if (fd >= 0) self.closeFd(fd);
+            }
+            const listen_fd = self.listen_fd;
+            self.listen_fd = -1;
+            if (listen_fd >= 0) self.closeFd(listen_fd);
+
+            while (self.ops_in_flight > 0) {
+                self.io.tick(1) catch |err| {
+                    // A leak is better than memory that the kernel writes to.
+                    log.err("{d} operations did not end, so their memory is not freed: {t}", .{ self.ops_in_flight, err });
+                    return;
+                };
+            }
+
+            for (&self.clients) |*client| {
                 if (client.recv_buf) |buf| {
                     self.allocator.free(buf);
                     client.recv_buf = null;
@@ -217,7 +238,6 @@ pub fn ApiServerOf(comptime IO: type) type {
                     client.request_arena = null;
                 }
             }
-            if (self.listen_fd >= 0) self.closeFd(self.listen_fd);
             // io is shared, not owned — don't deinit it
         }
 
@@ -257,6 +277,8 @@ pub fn ApiServerOf(comptime IO: type) type {
         // ── Accept ────────────────────────────────────────────
 
         pub fn submitAccept(self: *Self) !void {
+            self.ops_in_flight += 1;
+            errdefer self.ops_in_flight -= 1;
             try self.io.accept(
                 .{ .fd = self.listen_fd, .multishot = true },
                 &self.accept_completion,
@@ -272,10 +294,19 @@ pub fn ApiServerOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const new_fd = switch (result) {
-                .accept => |r| r catch return .rearm,
-                else => return .rearm,
+                .accept => |r| r catch |err| {
+                    if (err != error.OperationCanceled) return .rearm;
+                    self.ops_in_flight -= 1;
+                    return .disarm;
+                },
+                else => unreachable,
             };
             const accepted_fd = new_fd.fd;
+            // This one came before the end of the accept.
+            if (self.listen_fd < 0) {
+                self.closeFd(accepted_fd);
+                return .rearm;
+            }
 
             const slot = self.allocClientSlot() orelse {
                 self.closeFd(accepted_fd);
@@ -298,13 +329,14 @@ pub fn ApiServerOf(comptime IO: type) type {
             const client = &self.clients[slot];
             if (client.fd < 0) return error.InvalidClientSlot;
             const op = &client.recv_op;
-            op.* = .{
-                .completion = .{},
-                .server = self,
-                .slot = slot,
-                .gen = self.client_generations[slot],
-            };
+            // The completion stays as it is. The backend refuses it if the last
+            // recv has not ended.
+            op.server = self;
+            op.slot = slot;
+            op.gen = self.client_generations[slot];
             const storage = recvStorage(client);
+            self.ops_in_flight += 1;
+            errdefer self.ops_in_flight -= 1;
             try self.io.recv(
                 .{ .fd = client.fd, .buf = storage[client.recv_offset..] },
                 &op.completion,
@@ -322,6 +354,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(op.server));
             const slot = op.slot;
             const gen = op.gen;
+            self.ops_in_flight -= 1;
 
             if (!self.isLiveClient(slot, gen)) return .disarm;
 
@@ -375,12 +408,11 @@ pub fn ApiServerOf(comptime IO: type) type {
                 .flags = 0,
             };
             const op = &client.send_op;
-            op.* = .{
-                .completion = .{},
-                .server = self,
-                .slot = slot,
-                .gen = self.client_generations[slot],
-            };
+            op.server = self;
+            op.slot = slot;
+            op.gen = self.client_generations[slot];
+            self.ops_in_flight += 1;
+            errdefer self.ops_in_flight -= 1;
             try self.io.sendmsg(
                 .{ .fd = client.fd, .msg = &client.send_msg },
                 &op.completion,
@@ -398,6 +430,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(op.server));
             const slot = op.slot;
             const gen = op.gen;
+            self.ops_in_flight -= 1;
 
             if (!self.isLiveClient(slot, gen)) return .disarm;
             const sent = switch (result) {

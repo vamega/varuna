@@ -1479,6 +1479,17 @@ pub fn build(b: *std.Build) void {
     const test_rpc_server_stress_step = b.step("test-rpc-server-stress", "Stress-test ApiServer lifecycle under random close-mid-flight strategies");
     test_rpc_server_stress_step.dependOn(&run_rpc_server_stress_tests.step);
 
+    const rpc_server_sim_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/rpc_server_sim_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &varuna_import,
+        }),
+    });
+    const test_rpc_server_sim_step = b.step("test-rpc-server-sim", "Check on SimIO that ApiServer keeps to the IO contract");
+    test_rpc_server_sim_step.dependOn(&b.addRunArtifact(rpc_server_sim_tests).step);
+
     // ── Soak test (long-running resource leak detection) ──
     const soak_exe = b.addExecutable(.{
         .name = "varuna-soak-test",
