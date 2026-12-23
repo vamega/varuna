@@ -330,8 +330,6 @@ pub const DhtEngine = struct {
     /// Packets that searches may still send. See `search_packets_per_second`.
     packets_left: i64 = 0,
     packets_left_time: i64 = 0,
-    /// The lookup that sends first, so that each gets its share of the packets.
-    first_lookup: usize = 0,
     /// Timing.
     last_refresh_check: i64 = 0,
     last_save_time: i64 = 0,
@@ -483,7 +481,6 @@ pub const DhtEngine = struct {
         self.last_turn_was_new = false;
         self.packets_left = 0;
         self.packets_left_time = 0;
-        self.first_lookup = 0;
         self.last_refresh_check = 0;
         self.last_save_time = 0;
         self.enabled = true;
@@ -658,8 +655,9 @@ pub const DhtEngine = struct {
         if (info_hash_v2_truncated) |v2| self.registerSearch(v2);
     }
 
-    /// Search for a torrent again as soon as for a new one. Used when a torrent is integrated into the event loop after the
-    /// initial get_peers results were dropped (torrent wasn't registered yet).
+    /// Search for a torrent again as soon as for a new one. Used when a torrent
+    /// is integrated into the event loop after the initial get_peers results
+    /// were dropped (torrent wasn't registered yet).
     ///
     /// BEP 52: pass the truncated v2 hash for hybrid torrents so both
     /// hashes are requeried. See `requestPeers` for the v2 truncation rule.
@@ -1102,18 +1100,15 @@ pub const DhtEngine = struct {
     // ── Lookup driving ──────────────────────────────────
 
     fn driveLookups(self: *DhtEngine, now: i64) void {
-        const first = self.first_lookup;
-        for (0..max_lookups) |n| {
-            const i = (first + n) % max_lookups;
+        for (0..max_lookups) |i| {
             const lk = self.active_lookups[i] orelse continue;
             if (lk.isDone() or self.isGoodEnough(lk, now)) {
                 self.completeLookup(i, now);
                 continue;
             }
-            if (lk.kind == .get_peers and self.packets_left < lookup.alpha) {
-                if (self.first_lookup == first) self.first_lookup = i;
-                continue;
-            }
+            // Nobody is passed over for long: a new search begins only when
+            // packets are left after all that run have sent theirs.
+            if (lk.kind == .get_peers and self.packets_left < lookup.alpha) continue;
             self.sendLookupQueries(i);
         }
     }
