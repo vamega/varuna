@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     try memory(p, "after the deltas");
     var keys: [80]u8 = undefined;
     try p.run(try std.fmt.bufPrint(&keys, "G / \"number {d}\" enter wait:\"number {d}\" q", .{ count - 1, count - 1 }));
-    _ = try p.waitEnd(5000);
+    _ = try p.waitEnd(patience_ms);
     std.process.exit(0);
 }
 
