@@ -456,6 +456,13 @@ pub const PieceTracker = struct {
         }
     }
 
+    /// Whether the piece is wanted and not complete.
+    pub fn needsPiece(self: *PieceTracker, piece_index: u32) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return piece_index < self.piece_count and self.isEligible(piece_index);
+    }
+
     pub fn isPieceComplete(self: *PieceTracker, piece_index: u32) bool {
         self.mutex.lock();
         defer self.mutex.unlock();

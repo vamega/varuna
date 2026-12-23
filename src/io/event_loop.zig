@@ -449,6 +449,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         // Multi-source piece assembly: shared per-piece download state.
         // Key = (torrent_id, piece_index), Value = heap-allocated DownloadingPiece.
         downloading_pieces: DownloadingPieceMap = .empty,
+        /// Peers may wait for work although their piece has some, see
+        /// `peer_policy.refillWaitingPeers`.
+        refill_needed: bool = false,
 
         // ── Periodic durability sync ──────────────────────────
         // Interval (ms) between periodic `submitTorrentSync` sweeps for
@@ -3050,6 +3053,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.getTorrentContext(peer.torrent_id)) |tc| {
                 if (!tc.upload_only and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
                     if (tc.piece_tracker) |pt| {
+                        if (policy.resumeAbandonedPiece(self, slot, pt)) return;
                         const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;
                         if (pt.claimPiece(peer_bf)) |piece_index| {
                             if (policy.startPieceDownload(self, slot, piece_index)) {
