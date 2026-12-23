@@ -14,6 +14,7 @@ Keep implementation under `src/`. The current major subsystems are:
 - `src/runtime/` - runtime/kernel probing and startup gating
 - `src/sim/` - simulator, virtual peers, deterministic I/O backend for simulation-first tests
 - `src/ctl/` - `varuna-ctl` daemon control CLI
+- `src/tui/` - `varuna-tui` terminal client: state (`model.zig`), drawing (`render.zig`), network (`net.zig`), and the harness that shows and tests its screens (`harness/`)
 - `src/tools/` - `varuna-tools` (torrent create / inspect)
 - `src/bench/` - CPU microbenchmarks (parser, bencode, SHA-1, metainfo) wired through `zig build bench`
 - `src/perf/` - benchmarks and profiling helpers exposed through `build.zig`
@@ -51,6 +52,7 @@ Required local setup:
 - c-ares dev package (`libc-ares-dev`) when using `-Ddns=c_ares -Dcares=system`
 - BoringSSL package when using `-Dtls=system_boringssl`; otherwise initialize `vendor/boringssl`
 - Nix default dev shell (`nix develop`) includes the normal build/test harness tools: SQLite, c-ares, BoringSSL, liburing, opentracker, Python, curl, diffutils (`cmp`), pkg-config, and git
+- Nix terminal client dev shell (`nix develop .#tui`) adds `rsvg-convert` and fonts for pictures of `varuna-tui`
 - Nix performance dev shell (`nix develop .#performance-tools`) adds `strace`, Linux `perf`, and `qbittorrent-nox` for profiling and public-swarm parity checks
 - local Linux/io_uring docs for substantial kernel work: `man-db`, `manpages`, `manpages-dev`, `manpages-posix`, `manpages-posix-dev`, `liburing-dev`
 - git submodules initialized with `git submodule update --init`
@@ -119,6 +121,21 @@ Core commands:
 
 Run `zig build --help` for the full list — there are 40+ focused test/sim/buggify/parity targets beyond the ones above (e.g. `test-sim-*`, `test-api`, `test-recheck`, `test-event-loop`, `test-bind-device`, `test-swarm`, `soak-test`).
 
+### Terminal client: see it and test it
+
+An agent can look at `varuna-tui` without a terminal:
+
+- `zig build tui-screen -- --keys 'j j d' --size 80x24` prints the screen after these keys. The daemon is an imitation in memory with fixed torrents.
+- `--format snapshot` also shows colours and attributes, one letter per cell. `--format png --out FILE` draws a picture; run it in `nix develop .#tui`, then open the file and look at it.
+- `--keys` takes keys (`j`, `enter`, `ctrl-r`), `"typed text"`, `paste:"text"`, `resize:80x24`, `wait:"text"`, `gone:"text"` and `shot:NAME`. `zig build tui-screen -- --help` lists everything.
+- `--daemon empty|many|offline|silent|login` shows other situations.
+- `--real 127.0.0.1:8080` starts the real program in a pseudo-terminal and reads its output with Ghostty's emulator. Set `VARUNA_PASSWORD` to sign in, and begin the keys with `wait:"online"`.
+- `zig build test-tui` checks the logic and compares whole screens with `tests/tui/snapshots/`. A failure shows the changed rows, columns and styles. After an intended change: `TUI_ACCEPT=1 zig build test-tui`, then read the diff of the snapshots before you commit.
+- `zig build test-tui-pty` runs the real program against two daemons and a tracker on the loopback interface.
+- `zig build build-tui` installs `zig-out/bin/varuna-tui`; `zig build run-tui -- 127.0.0.1:8080` runs it.
+
+These steps start a second build with `-Dtui=client` or `-Dtui=harness`, so other builds never fetch or compile the terminal packages. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
+
 Rules:
 - add practical new commands to `build.zig` instead of one-off shell scripts
 - avoid adding new shell scripts for repeatable repo automation; add Zig code under `src/automation/` or a focused tool binary instead
@@ -145,7 +162,7 @@ Daemon paths that must use `io_uring`:
 - fsync/fdatasync and fallocate
 - timers and delays (use timerfd on the ring, not `Thread.sleep`)
 
-`varuna-ctl` and `varuna-tools` are different: standard library I/O is acceptable there.
+`varuna-ctl`, `varuna-tui` and `varuna-tools` are different: standard library I/O is acceptable there.
 
 Allowed daemon exceptions (background threads only):
 - SQLite operations -- the resume database (`src/storage/state_db.zig`) is opened with `SQLITE_OPEN_FULLMUTEX`, so SQLite's own internal mutex serialises concurrent access. The shared `ResumeDb` connection (held in `SessionManager.resume_db`) is intentionally accessed concurrently from worker threads (`TorrentSession.startWorker` background init), RPC handlers (settings / tracker-overrides loads), and the `QueueManager` (queue position persistence). The single hard invariant: never call SQLite from the event-loop thread, since SQLite syscalls block.
