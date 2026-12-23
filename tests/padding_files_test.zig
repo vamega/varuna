@@ -158,6 +158,12 @@ test "a check finds the pieces of a torrent with padding" {
 }
 
 test "a web seed is asked for the files, not for the padding" {
+    // One piece at a time, so that the piece of padding is alone once, and then
+    // all of them at once.
+    for ([_]u32{ piece_length, piece_count * piece_length }) |run_length| try downloadFromWebSeed(run_length);
+}
+
+fn downloadFromWebSeed(run_length: u32) !void {
     const world = try World.create();
     defer world.destroy();
     var server = @import("fake_swarm.zig").Connections{ .listener = try .init() };
@@ -169,8 +175,7 @@ test "a web seed is asked for the files, not for the padding" {
     defer executor.destroy();
     world.el.http_executor = executor;
     defer world.el.http_executor = null;
-    // One piece at a time, so that the piece of padding is alone once.
-    world.el.web_seed_max_request_bytes = piece_length;
+    world.el.web_seed_max_request_bytes = run_length;
     const id = try world.el.addTorrent(&world.session, &world.pieces, world.fds, "-VR0001-test00000001".*);
     const seeds = try testing.allocator.create(WebSeedManager); // owned by the event loop
     const meta = &world.session.metainfo;

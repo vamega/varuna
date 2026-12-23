@@ -1177,7 +1177,7 @@
         .name = "tracker-order-ignored",
         .file = "src/io/request_queue.zig",
         .old = "if (other.server == server and other.order == entry.job.order) break;",
-        .new = "if (false) break;",
+        .new = "if (other.server == server and other.order == 0) break;",
     },
     .{
         .name = "piece-layer-checked-per-file",
@@ -1198,7 +1198,7 @@
         .new = "if (false and isPadding(entry)) {",
     },
     .{
-        .name = "padding-asked-from-web-seed",
+        .name = "web-seed-range-ignores-padding",
         .file = "src/net/web_seed.zig",
         .old = ".buf_offset = @intCast(overlap_start - run_start),",
         .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",

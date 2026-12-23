@@ -859,3 +859,24 @@ test "compute multi-piece ranges partial run" {
     try std.testing.expectEqual(@as(u64, 1535), r[0].range_end);
     try std.testing.expectEqual(@as(u32, 1024), r[0].length);
 }
+
+test "ranges leave out the padding between files" {
+    const path = [_][]const u8{"x"};
+    const files = [_]metainfo_mod.Metainfo.File{
+        .{ .length = 6, .path = &path },
+        .{ .length = 3, .path = &path, .padding_before = 6 },
+    };
+    var mgr = try WebSeedManager.init(std.testing.allocator, &.{"http://a/"}, "x", true, &files, 4, 16);
+    defer mgr.deinit();
+    var multi: [4]MultiPieceRange = undefined;
+    // All of the pieces but the first.
+    try std.testing.expectEqualSlices(MultiPieceRange, &.{
+        .{ .file_index = 0, .range_start = 4, .range_end = 5, .buf_offset = 0, .length = 2 },
+        .{ .file_index = 1, .range_start = 0, .range_end = 2, .buf_offset = 8, .length = 3 },
+    }, try mgr.computeMultiPieceRanges(1, 3, 4, &multi));
+    try std.testing.expectEqual(0, (try mgr.computeMultiPieceRanges(2, 1, 4, &multi)).len);
+    var single: [4]FileRange = undefined;
+    try std.testing.expectEqualSlices(FileRange, &.{
+        .{ .file_index = 1, .range_start = 0, .range_end = 2, .piece_offset = 0, .length = 3 },
+    }, try mgr.computePieceRanges(3, 4, &single));
+}
