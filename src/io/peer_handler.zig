@@ -950,7 +950,8 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
         .inbound_handshake_recv => {
             // MSE detection: on the very first bytes of an inbound connection,
             // check if this looks like an MSE handshake (not BT protocol).
-            if (peer.handshake_offset == 0 and n > 0) {
+            // After an MSE handshake those bytes are the decrypted BT handshake.
+            if (peer.handshake_offset == 0 and n > 0 and !peer.crypto.isEncrypted()) {
                 if (detectAndHandleInboundMse(self, slot, peer.handshake_buf[0], n)) {
                     // MSE responder started -- it took ownership of n bytes
                     return;
@@ -964,59 +965,7 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
             }
             // Seed mode: we received the peer's handshake
             peer.handshake_offset += n;
-            if (peer.handshake_offset < 68) {
-                protocol.submitHandshakeRecv(self, slot) catch {
-                    self.removePeer(slot);
-                };
-                return;
-            }
-            pw.validateHandshakePrefix(peer.handshake_buf[0..68]) catch {
-                self.removePeer(slot);
-                return;
-            };
-            // Match info_hash against all registered torrents.
-            // BEP 52: for hybrid torrents, also match on the truncated v2 info-hash
-            // since v2-capable peers may use the SHA-256 info-hash in the handshake.
-            const inbound_hash = peer.handshake_buf[28..48];
-            var response_hash: [20]u8 = undefined;
-            @memcpy(&response_hash, inbound_hash);
-            const resp_tid = self.findTorrentIdByInfoHash(inbound_hash) orelse {
-                self.removePeer(slot);
-                return;
-            };
-            const resp_tc = self.getTorrentContext(resp_tid) orelse {
-                self.removePeer(slot);
-                return;
-            };
-            peer.torrent_id = resp_tid;
-            self.attachPeerToTorrent(resp_tid, slot);
-            // Store remote peer ID for client identification
-            @memcpy(&peer.remote_peer_id, peer.handshake_buf[48..68]);
-            peer.has_peer_id = true;
-            // BEP 10: check if inbound peer supports extensions
-            const inbound_reserved = peer.handshake_buf[20..28];
-            peer.extensions_supported = ext.supportsExtensions(inbound_reserved[0..8].*);
-            // Send our handshake back
-            peer.state = .inbound_handshake_send;
-            var buf: [68]u8 = undefined;
-            buf[0] = pw.protocol_length;
-            @memcpy(buf[1 .. 1 + pw.protocol_string.len], pw.protocol_string);
-            @memset(buf[20..28], 0);
-            // BEP 10: advertise extension protocol support
-            buf[20 + ext.reserved_byte] |= ext.reserved_mask;
-            // BEP 52: advertise v2 protocol support for v2/hybrid torrents
-            if (resp_tc.info_hash_v2 != null) {
-                buf[20 + pw.v2_reserved_byte] |= pw.v2_reserved_mask;
-            }
-            @memcpy(buf[28..48], &response_hash);
-            @memcpy(buf[48..68], &resp_tc.peer_id);
-            @memcpy(peer.handshake_buf[0..68], &buf);
-            // MSE/PE: encrypt handshake before sending
-            peer.crypto.encryptBuf(peer.handshake_buf[0..68]);
-            submitUntrackedSend(self, slot, peer.handshake_buf[0..68]) catch {
-                self.removePeer(slot);
-                return;
-            };
+            continueInboundHandshake(self, slot);
         },
         .active_recv_header => {
             peer.header_offset += n;
@@ -1088,6 +1037,62 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
 
 // ── MSE async handshake helpers ──────────────────────────
 
+/// Answers the BitTorrent handshake of an inbound peer once all of it is in
+/// `handshake_buf`, decrypted.
+fn continueInboundHandshake(self: anytype, slot: u16) void {
+    const peer = &self.peers[slot];
+    if (peer.handshake_offset < 68) {
+        protocol.submitHandshakeRecv(self, slot) catch {
+            self.removePeer(slot);
+        };
+        return;
+    }
+    pw.validateHandshakePrefix(peer.handshake_buf[0..68]) catch {
+        self.removePeer(slot);
+        return;
+    };
+    // Match info_hash against all registered torrents.
+    // BEP 52: for hybrid torrents, also match on the truncated v2 info-hash
+    // since v2-capable peers may use the SHA-256 info-hash in the handshake.
+    const inbound_hash = peer.handshake_buf[28..48];
+    var response_hash: [20]u8 = undefined;
+    @memcpy(&response_hash, inbound_hash);
+    const resp_tid = self.findTorrentIdByInfoHash(inbound_hash) orelse {
+        self.removePeer(slot);
+        return;
+    };
+    const resp_tc = self.getTorrentContext(resp_tid) orelse {
+        self.removePeer(slot);
+        return;
+    };
+    peer.torrent_id = resp_tid;
+    self.attachPeerToTorrent(resp_tid, slot);
+    // Store remote peer ID for client identification
+    @memcpy(&peer.remote_peer_id, peer.handshake_buf[48..68]);
+    peer.has_peer_id = true;
+    // BEP 10: check if inbound peer supports extensions
+    const inbound_reserved = peer.handshake_buf[20..28];
+    peer.extensions_supported = ext.supportsExtensions(inbound_reserved[0..8].*);
+    // Send our handshake back
+    peer.state = .inbound_handshake_send;
+    var buf: [68]u8 = undefined;
+    buf[0] = pw.protocol_length;
+    @memcpy(buf[1 .. 1 + pw.protocol_string.len], pw.protocol_string);
+    @memset(buf[20..28], 0);
+    // BEP 10: advertise extension protocol support
+    buf[20 + ext.reserved_byte] |= ext.reserved_mask;
+    // BEP 52: advertise v2 protocol support for v2/hybrid torrents
+    if (resp_tc.info_hash_v2 != null) {
+        buf[20 + pw.v2_reserved_byte] |= pw.v2_reserved_mask;
+    }
+    @memcpy(buf[28..48], &response_hash);
+    @memcpy(buf[48..68], &resp_tc.peer_id);
+    @memcpy(peer.handshake_buf[0..68], &buf);
+    // MSE/PE: encrypt handshake before sending
+    peer.crypto.encryptBuf(peer.handshake_buf[0..68]);
+    submitUntrackedSend(self, slot, peer.handshake_buf[0..68]) catch self.removePeer(slot);
+}
+
 /// Execute an MseAction returned by the async state machine.
 /// `is_initiator` controls which state (mse_handshake_* vs mse_resp_*) to use.
 fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiator: bool) void {
@@ -1135,6 +1140,10 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
                             self.attachPeerToTorrent(tid, slot);
                         }
                     }
+                    // The peer may have put its BT handshake inside the MSE handshake.
+                    const payload = mr.initialPayload();
+                    @memcpy(peer.handshake_buf[0..payload.len], payload);
+                    peer.handshake_offset = payload.len;
                     self.allocator.destroy(mr);
                     peer.mse_responder = null;
                     log.info("slot {d}: MSE handshake complete (responder, method={s})", .{
@@ -1143,10 +1152,7 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
                     });
                     // Now receive the BT handshake (which follows MSE)
                     peer.state = .inbound_handshake_recv;
-                    peer.handshake_offset = 0;
-                    protocol.submitHandshakeRecv(self, slot) catch {
-                        self.removePeer(slot);
-                    };
+                    continueInboundHandshake(self, slot);
                 } else {
                     self.removePeer(slot);
                 }

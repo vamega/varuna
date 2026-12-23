@@ -13,8 +13,7 @@
 //!
 //! These are algorithm-level tests against `SimIO.read` / `write` /
 //! `truncate` / `fallocate` / `fsync` / `crash` — they don't drive an
-//! EventLoop. The end-to-end resume gate harness lives in
-//! `tests/resume_durability_buggify_test.zig`.
+//! EventLoop. `tests/torrent_sync_test.zig` tests the resume gate.
 
 const std = @import("std");
 const testing = std.testing;

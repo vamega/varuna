@@ -283,10 +283,13 @@ const Test = struct {
         try p.run("a");
         try p.send(torrent);
         try p.run("enter wait:\"album\" / \"album\" wait:\"1 of 2\" enter ] wait:\"one.flac\" wait:\"two.flac\"");
-        try p.run("3 j space wait:\"skip\" space wait:\"normal\" + wait:\"high\"");
+        // Each key depends on the priority that the client knows, so wait until
+        // the list shows it. The other file stays "normal".
+        try p.run("3 j space wait:\"File priority: skip\" wait:\"skip  \" space wait:\"File priority: normal\" gone:\"skip  \" + wait:\"high\"");
         try p.run("] wait:\"/announce\" wait:\"working\"");
         try self.picture("trackers");
-        try p.run("] wait:\"peers\"");
+        // The seeder may still be connected, so there is a list or none.
+        try p.run("] gone:\"/announce\" gone:\"Loading\"");
         try p.run("[ [ [ 2 esc wait:\"Torrents · 2\"");
     }
 

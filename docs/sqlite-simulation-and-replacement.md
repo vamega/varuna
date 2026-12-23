@@ -296,7 +296,6 @@ Tests that already exist and would gain BUGGIFY coverage:
 | Test | What it tests today | Path A unlock |
 | ---  | ---                 | ---           |
 | `tests/recheck_buggify_test.zig` | `replaceCompletePieces` + `applyRecheckResult` over 32 seeds | adds commit-failure / silent-drop knobs to verify the recheck callback's *recovery* under fault, not just correctness on success |
-| `tests/recheck_live_buggify_test.zig` | `AsyncRecheckOf(SimIO)` with read EIO + per-tick BUGGIFY | adds resume-DB faults so a successful recheck followed by a failed `replaceCompletePieces` is exercised — currently invisible |
 | `tests/recheck_test.zig` | foundation `EventLoopOf(SimIO)` recheck pipeline | inherit `SimResumeBackend`; gain commit-failure paths |
 | Future `tests/queue_persistence_buggify_test.zig` | (does not exist) | becomes feasible — fail `clearQueuePositions` mid-rewrite, verify queue manager rebuilds |
 | Future `tests/banlist_persistence_buggify_test.zig` | (does not exist) | persist-ban-list-mid-flush fault → assert in-memory state is consistent with DB on next load |
@@ -648,7 +647,7 @@ to the resume DB), reopen the question.
 | Path | Effort | Risk | Testability win |
 | --- | --- | --- | --- |
 | **Path A** (simulate only) | **4-5 days** | low — pure refactor + new in-memory backend, comptime parity check guards drift | **~80%** of the BUGGIFY coverage Path B would deliver |
-| Path A + retrofit 5 existing tests | +1.5 days | low | unlock fault-injection paths in `recheck_buggify`, `recheck_live_buggify`, `recheck_test`, plus net-new harnesses for queue + ban list persistence |
+| Path A + retrofit 5 existing tests | +1.5 days | low | unlock fault-injection paths in `recheck_buggify`, `recheck_test`, plus net-new harnesses for queue + ban list persistence |
 | Path B (append-log MVP) | 2-3 months | medium-high — first 6 months of operational surprises | **+15-20%** over Path A: covers SQLite VFS-layer faults that Path A's `SimResumeBackend` skips |
 | Path B (LSM) | 6-12 months | high — wrong shape for workload | same +15-20% as the append-log shape |
 | Path B (LMDB-shape B-tree) | 4-8 months | high — fiddly page allocator | same +15-20% |
@@ -683,8 +682,6 @@ If/when Path A is greenlit:
   - `src/rpc/handlers.zig:1303,1357`
 - Test reuse targets:
   - `tests/recheck_buggify_test.zig` (32-seed cross-product)
-  - `tests/recheck_live_buggify_test.zig` (live `EventLoopOf(SimIO)`
-    pipeline)
   - `tests/recheck_test.zig` (foundation integration tests)
 - Existing fault model to mirror: `src/io/sim_io.zig:88-130`
   (`FaultConfig` shape) and `src/io/sim_io.zig:946`

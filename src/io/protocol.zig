@@ -88,15 +88,21 @@ pub fn processMessage(self: anytype, slot: u16) void {
                         }
                     }
                 }
+                // A peer may repeat a HAVE. Count each piece once per peer:
+                // removePeer also subtracts it once.
+                var is_new = false;
                 if (peer.availability) |*bf| {
-                    bf.set(piece_index) catch {};
+                    is_new = piece_index < bf.piece_count and !bf.has(piece_index);
+                    if (is_new) bf.set(piece_index) catch unreachable;
                 }
                 peer.availability_known = true;
                 if (self.getTorrentContext(peer.torrent_id)) |tc| {
-                    if (tc.piece_tracker) |pt| pt.addAvailability(piece_index);
+                    if (is_new) {
+                        if (tc.piece_tracker) |pt| pt.addAvailability(piece_index);
+                    }
                     // BEP 16: track piece distribution for super-seeding
                     if (tc.super_seed) |ss| {
-                        ss.recordPeerHave(piece_index);
+                        if (is_new) ss.recordPeerHave(piece_index);
                         // After a peer reports having a piece, send them
                         // the next piece they should download.
                         if (ss.pickPieceForPeer(slot, peer.availability)) |next_piece| {
@@ -133,12 +139,12 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 peer.availability = Bitfield.init(self.allocator, piece_count) catch return;
             }
             if (peer.availability) |*bf| {
+                // This replaces what the peer said before.
+                if (tc_bf.piece_tracker) |pt| pt.removeBitfieldAvailability(bf);
                 bf.importBitfield(payload);
-            }
-            peer.availability_known = true;
-            if (peer.availability) |*bf| {
                 if (tc_bf.piece_tracker) |pt| pt.addBitfieldAvailability(bf);
             }
+            peer.availability_known = true;
             maybeSendInterested(self, slot, tc_bf);
             self.markIdle(slot);
         },
