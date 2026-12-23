@@ -662,6 +662,25 @@ test "in the endgame a block is asked of two peers at most, and once of each" {
     try testing.expect(s.tracker.isPieceComplete(0));
 }
 
+test "a quick peer gets the free blocks of a piece before one that is owed" {
+    const blocks = 240;
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = blocks * block_size });
+    defer s.destroy();
+    // Each of them takes a part of the piece. The first two never answer.
+    const a = try seederOfAll(s);
+    const b = try seederOfAll(s);
+    const quick = try seederOfAll(s);
+    const owed = a.requestsFor(0) + b.requestsFor(0);
+    try testing.expect(quick.requestsFor(0) < blocks - owed);
+    var next: usize = 0;
+    try answerRequests(s, quick, &next);
+    for (0..blocks - owed) |i| {
+        const block = std.mem.readInt(u32, quick.heard(.request, i).?[4..8], .big) / block_size;
+        try testing.expectEqual(0, countBlock(a, .request, block) + countBlock(b, .request, block));
+    }
+    try testing.expect(s.tracker.isPieceComplete(0));
+}
+
 test "a choke makes a block askable again, and leaves it with the other peer" {
     const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
     defer s.destroy();

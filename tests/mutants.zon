@@ -666,8 +666,14 @@
     .{
         .name = "endgame-asks-again-and-again",
         .file = "src/io/peer_policy.zig",
-        .old = "            dp.markBlockStolen(block, slot);\n",
-        .new = "",
+        .old = "if (endgame) dp.markBlockStolen(block, slot) else",
+        .new = "if (endgame) {} else",
+    },
+    .{
+        .name = "endgame-before-free-blocks",
+        .file = "src/io/peer_policy.zig",
+        .old = "for ([_]bool{ false, true }) |endgame|",
+        .new = "for ([_]bool{true}) |endgame|",
     },
     .{
         .name = "endgame-block-not-cancelled",

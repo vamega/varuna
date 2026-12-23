@@ -725,35 +725,40 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
         }
     }
 
-    // --- Phase 3: endgame, one block that another peer owes us ---
+    // --- Phase 3: a peer that owes us nothing and has nothing to do ---
     //
-    // The endgame begins for a peer when there is nothing else to ask it for
-    // and it owes us nothing. Then it gets one block of a piece that it
-    // already helps with, which another peer was asked for before. libtorrent
-    // does the same (`request_blocks.cpp`): one such block at a time, and only
-    // for a peer without outstanding requests. Here a block is also asked of
-    // two peers at most. `DownloadingPiece` remembers both, so that no peer is
+    // First it gets free blocks of the pieces that it helps with, also beyond
+    // its fair share: the peers they were meant for are slower.
+    //
+    // Without free blocks the endgame begins for this peer. It gets one block
+    // of such a piece that another peer was asked for before. libtorrent does
+    // the same (`request_blocks.cpp`): one such block at a time, and only for a
+    // peer without outstanding requests. Here a block is also asked of two
+    // peers at most. `DownloadingPiece` remembers both, so that no peer is
     // asked again for a block that it still owes us; a choke or a disconnect
     // makes it forget. The block that arrives first is used, and the other peer
-    // gets a CANCEL (`settleRequests`). So the last blocks are not
-    // stuck behind a slow peer, and little is downloaded twice.
+    // gets a CANCEL (`settleRequests`). So the last blocks are not stuck behind
+    // a slow peer, and little is downloaded twice.
     //
     // The peer has the piece: both `claimPiece` and `tryJoinExistingPiece`
     // look at its bitfield. An honest peer must never be asked for a piece it
     // did not announce, or smart ban could blame it.
-    if (peer.inflight_requests + p1 + prefetch_total == 0) {
-        for (0..prefetch_piece_count + 1) |i| {
+    if (peer.inflight_requests == 0) {
+        for ([_]bool{ false, true }) |endgame| for (0..prefetch_piece_count + 1) |i| {
+            if (p1 + prefetch_total > 0) break;
             const dp = (if (i == 0) peer.downloading_piece else prefetchDownloadingPiece(peer, i - 1)) orelse continue;
-            const block = dp.nextStealableBlock(slot) orelse continue;
-            const req = geometry.requestForBlock(dp.piece_index, block) catch continue;
-            dp.markBlockStolen(block, slot);
-            writeRequestMsg(&send_buf, req);
-            if (i == 0) p1 = 1 else {
-                prefetch_counts[i - 1] = 1;
-                prefetch_total = 1;
+            var count: u32 = 0;
+            while (count < if (endgame) 1 else pipeline_depth / max_peers_per_piece) : (count += 1) {
+                const block = (if (endgame) dp.nextStealableBlock(slot) else dp.nextUnrequestedBlock()) orelse break;
+                const req = geometry.requestForBlock(dp.piece_index, block) catch break;
+                if (endgame) dp.markBlockStolen(block, slot) else if (!dp.markBlockRequested(block, slot)) break;
+                writeRequestMsg(send_buf[count * request_size ..], req);
             }
-            break;
-        }
+            if (i == 0) p1 = count else {
+                prefetch_counts[i - 1] = count;
+                prefetch_total = count;
+            }
+        };
     }
 
     return try submitPipelineRequests(self, slot, send_buf[0 .. (p1 + prefetch_total) * request_size], p1, prefetch_counts);
