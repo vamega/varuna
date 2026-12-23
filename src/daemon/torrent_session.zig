@@ -264,6 +264,8 @@ fn qbtPopularity(ratio: f64, active_seconds: i64) f64 {
     return ratio / active_months;
 }
 
+const SettingName = std.meta.FieldEnum(torrent_store.Patch);
+
 pub fn TorrentSessionOf(comptime IO: type) type {
     return struct {
         const Self = @This();
@@ -327,6 +329,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// The torrent became complete and no tracker has confirmed that. Another
         /// announce can be in flight at that moment, or come first after a pause.
         completion_unconfirmed: bool = false,
+        /// What was changed in this process. The start of a new torrent must not
+        /// replace it by what the resume DB had before.
+        changed_settings: std.EnumSet(SettingName) = .empty,
         /// Whether a tracker answered the current announce round.
         announce_answered: bool = false,
         /// Announce rounds since a tracker answered.
@@ -1864,21 +1869,23 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.baseline_downloaded = started.transfer_stats.total_downloaded;
             self.baseline_wasted = started.transfer_stats.total_wasted;
 
-            // A setting that has a value by now is newer than the resume DB.
-            if (self.dl_limit == 0) self.dl_limit = started.rate_limits.dl_limit;
-            if (self.ul_limit == 0) self.ul_limit = started.rate_limits.ul_limit;
-            if (self.ratio_limit == -2) self.ratio_limit = started.share_limits.ratio_limit;
-            if (self.seeding_time_limit == -2) self.seeding_time_limit = started.share_limits.seeding_time_limit;
+            // A setting that has a value by now is newer than the resume DB, and so
+            // is one that the user has cleared.
+            const changed = self.changed_settings;
+            if (self.dl_limit == 0 and !changed.contains(.dl_limit)) self.dl_limit = started.rate_limits.dl_limit;
+            if (self.ul_limit == 0 and !changed.contains(.ul_limit)) self.ul_limit = started.rate_limits.ul_limit;
+            if (self.ratio_limit == -2 and !changed.contains(.ratio_limit)) self.ratio_limit = started.share_limits.ratio_limit;
+            if (self.seeding_time_limit == -2 and !changed.contains(.seeding_time_limit)) self.seeding_time_limit = started.share_limits.seeding_time_limit;
             if (self.completion_on == 0) self.completion_on = started.share_limits.completion_on;
-            if (self.category == null) std.mem.swap(?[]const u8, &self.category, &started.category);
-            if (self.tags.items.len == 0) {
+            if (self.category == null and !changed.contains(.category)) std.mem.swap(?[]const u8, &self.category, &started.category);
+            if (self.tags.items.len == 0 and !changed.contains(.tags)) {
                 try self.tags.appendSlice(self.allocator, started.tags);
                 self.allocator.free(started.tags);
                 started.tags = &.{};
                 self.rebuildTagsString();
             }
             const overrides = &self.tracker_overrides;
-            if (overrides.added.items.len + overrides.removed.items.len + overrides.edits.items.len == 0) {
+            if (overrides.added.items.len + overrides.removed.items.len + overrides.edits.items.len == 0 and !changed.contains(.trackers)) {
                 std.mem.swap(TrackerOverrides, overrides, &started.tracker_overrides);
             }
         }
@@ -2907,6 +2914,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn savePatch(self: *Self, patch: torrent_store.Patch) void {
+            inline for (@typeInfo(torrent_store.Patch).@"struct".field_names) |name| {
+                if (@field(patch, name) != null) self.changed_settings.insert(@field(SettingName, name));
+            }
             _ = self.save(.{ .update = .{ .info_hash = self.info_hash, .patch = patch } });
         }
 

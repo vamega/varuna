@@ -867,4 +867,22 @@
         .old = "if (event == .completed) self.completion_unconfirmed = true;",
         .new = "",
     },
+    .{
+        .name = "early-call-forgotten",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (self.session_manager.isRestoring(selection)) return .{ .again = true };",
+        .new = "_ = selection;",
+    },
+    .{
+        .name = "cleared-setting-comes-back",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (@field(patch, name) != null) self.changed_settings.insert(@field(SettingName, name));",
+        .new = "if (false) self.changed_settings.insert(@field(SettingName, name));",
+    },
+    .{
+        .name = "waiting-candidate-forgotten",
+        .file = "src/io/event_loop.zig",
+        .old = "            return true;\n        }\n\n        /// The torrent owns `manager`",
+        .new = "            return false;\n        }\n\n        /// The torrent owns `manager`",
+    },
 }

@@ -1332,6 +1332,77 @@ test "everything that an old database knows about a torrent holds when it is add
     }
 }
 
+test "a setting that is cleared while a new torrent starts stays cleared" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "cleared");
+    try makeOldDatabase(&world, content);
+    try content.write(world.tmp.dir, "data");
+    for (0..2) |run| {
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        if (run == 0) {
+            const session = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+            // The worker has read the old values now, and the main loop has not.
+            while (!session.background_init_done.load(.acquire)) std.Thread.yield() catch {};
+            try daemon.sm.setTorrentCategory(&content.hex, "");
+            try daemon.sm.removeTorrentTags(&content.hex, "a");
+            try daemon.sm.setTorrentDlLimit(&content.hex, 0);
+            try daemon.sm.setShareLimits(&content.hex, -2, -2);
+        }
+        try daemon.settle();
+        const stats = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqualStrings("", stats.category);
+        try testing.expectEqualStrings("", stats.tags);
+        try testing.expectEqual(0, stats.dl_limit);
+        try testing.expectEqual(-2, stats.ratio_limit);
+        try testing.expectEqual(-2, stats.seeding_time_limit);
+        // These were not touched.
+        try testing.expectEqual(2000, stats.ul_limit);
+        try testing.expectEqualStrings("http://127.0.0.1:1/added", stats.trackers[0]);
+    }
+}
+
+test "a change of a torrent that is not restored yet waits for it" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const kept = try Content.init(arena, "kept");
+    const removed = try Content.init(arena, "gone");
+    var daemon = try Daemon.start(&world);
+    for ([_]*Content{ kept, removed }) |content| try daemon.addSeed(&world, content, "data", .{});
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    var handler: varuna.rpc.handlers.ApiHandler = .{
+        .session_manager = &daemon.sm,
+        .sync_state = .{ .allocator = testing.allocator },
+        .peer_sync_state = .{ .allocator = testing.allocator },
+    };
+    var random = varuna.runtime.Random.simRandom(1);
+    const sid = handler.session_store.createSession(&random);
+    const calls = [_][2][]const u8{
+        .{ "delete", try std.fmt.allocPrint(arena, "hashes={s}&deleteFiles=false", .{removed.hex}) },
+        .{ "stop", "hashes=all" },
+    };
+    for ([_]bool{ true, false }) |again| {
+        for (calls) |call| {
+            const response = handler.handle(arena, .{
+                .method = "POST",
+                .path = try std.fmt.allocPrint(arena, "/api/v2/torrents/{s}", .{call[0]}),
+                .body = call[1],
+                .cookie_sid = &sid,
+            });
+            try testing.expectEqual(again, response.again);
+            try testing.expectEqual(200, response.status);
+        }
+        try daemon.settle();
+    }
+    try testing.expectEqual(.paused, (try daemon.sm.getStats(&kept.hex)).state);
+    try testing.expectError(error.TorrentNotFound, daemon.sm.getStats(&removed.hex));
+}
+
 const Return = enum { torrent, stopped_torrent, magnet };
 
 /// Add a torrent whose files are gone, but whose pieces an old database has,

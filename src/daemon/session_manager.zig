@@ -919,7 +919,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// The torrent is saved after this, with all options at once.
         fn applyAddOptions(self: *Self, hash: []const u8, options: AddOptions) !void {
             try self.applyTorrentAddCategory(hash, options.category);
-            try self.addTorrentTags(hash, options.tags);
+            if (options.tags.len > 0) try self.addTorrentTags(hash, options.tags);
             if (options.name.len > 0) try self.renameTorrent(hash, options.name);
             if (options.dl_limit > 0) try self.setTorrentDlLimit(hash, options.dl_limit);
             if (options.ul_limit > 0) try self.setTorrentUlLimit(hash, options.ul_limit);
@@ -2165,7 +2165,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
 
-            session.savePatch(.{ .dl_limit = session.dl_limit, .ul_limit = session.ul_limit });
+            session.savePatch(.{ .dl_limit = limit });
         }
 
         /// Set per-torrent upload speed limit (bytes/sec). 0 = unlimited.
@@ -2184,7 +2184,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
 
-            session.savePatch(.{ .dl_limit = session.dl_limit, .ul_limit = session.ul_limit });
+            session.savePatch(.{ .ul_limit = limit });
         }
 
         // ── Share limit management ─────────────────────────────
