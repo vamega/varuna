@@ -145,6 +145,10 @@ fn runDaemonWithBackend(
     const EventLoop = varuna.io.event_loop.EventLoopOf(IO);
     const ApiHandler = varuna.rpc.handlers.ApiHandlerOf(IO);
 
+    // The event loop starts threads, which must not take the signals that
+    // `installSignalFd` waits for.
+    varuna.io.signal.blockSignals();
+
     // Shared event loop for all torrents (single-threaded I/O).
     // Heap-allocated because EventLoop is very large (peers array, torrent
     // contexts, etc.) and would overflow the stack alongside the GPA state.
@@ -170,6 +174,7 @@ fn runDaemonWithBackend(
     shared_el.installSignalFd() catch |err| {
         try stdout.print("warning: signalfd setup failed ({s}), falling back to signal handler\n", .{@errorName(err)});
         try stdout.flush();
+        varuna.io.signal.unblockSignals();
     };
 
     // Resolve resume DB path (config override or default XDG location)

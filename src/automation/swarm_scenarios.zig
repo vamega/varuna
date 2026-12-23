@@ -10,6 +10,7 @@ const Fixture = @import("fixture.zig");
 const Node = @import("Node.zig");
 const wire_probe = @import("wire_probe.zig");
 const thread = @import("thread_compat");
+const fs = @import("fs_compat");
 
 const Scenario = struct {
     name: []const u8,
@@ -22,6 +23,11 @@ const Scenario = struct {
 
 const scenarios = [_]Scenario{
     .{ .name = "churn", .run = runChurn },
+    .{
+        .name = "goodbye",
+        .run = runGoodbye,
+        .known_bug = .{ .err = error.StillListed, .reason = "an idle daemon stops without telling its trackers: tick sees no transfers and ends the loop before main can announce (src/io/event_loop.zig)" },
+    },
     .{ .name = "halves", .run = runHalves },
     .{
         .name = "chain",
@@ -158,6 +164,53 @@ fn runChurn(shell: *Shell, dir: []const u8) !void {
 
     for (&leechers) |*node| try node.waitForProgress(1, 120);
     for (&leechers) |*node| try fixture.expectIn(shell, node.data_dir);
+}
+
+/// A daemon that gets SIGTERM drains, and tells its tracker that it leaves.
+fn runGoodbye(shell: *Shell, dir: []const u8) !void {
+    const tracker_port = try shell.portOrFree(null);
+    const fixture = try Fixture.create(shell, dir, try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port}), 8);
+    var tracker = try harness.startTracker(shell, dir, tracker_port, fixture.info_hash);
+    defer tracker.stop();
+    var node: Node = try .create(shell, dir, "node", fixture, .{ .has = .everything });
+    defer node.stop();
+    // Several times, because the signal may go to any thread.
+    for (0..5) |_| {
+        try node.start();
+        node.stop();
+        const log = try fs.cwd().readFileAlloc(shell.arena.allocator(), node.process.?.stderr_log, 1024 * 1024);
+        if (std.mem.indexOf(u8, log, "shutting down gracefully") == null) return error.StoppedWithoutDrain;
+    }
+    try node.start();
+    try node.addAndCheck(fixture, 1);
+    if (try peersAtTracker(shell, tracker_port, fixture, 1) != 1) return error.NotAnnounced;
+    node.stop();
+    if (try peersAtTracker(shell, tracker_port, fixture, 0) != 0) return error.StillListed;
+}
+
+/// Waits a while for the tracker to know so many peers, and returns how many it
+/// knows.
+fn peersAtTracker(shell: *Shell, tracker_port: u16, fixture: Fixture, wanted: u64) !u64 {
+    var query: std.ArrayList(u8) = .empty;
+    const arena = shell.arena.allocator();
+    var i: usize = 0;
+    while (i < fixture.info_hash.len) : (i += 2) try query.appendSlice(arena, try shell.fmt("%{s}", .{fixture.info_hash[i..][0..2]}));
+    const url = try shell.fmt("http://127.0.0.1:{d}/scrape?info_hash={s}", .{ tracker_port, query.items });
+    const deadline = Shell.nowSeconds() + 10;
+    while (true) {
+        const answer = try shell.execCapture(&.{ "curl", "-s", url }, .{});
+        defer answer.deinit(shell.allocator);
+        // A torrent without peers may be missing in the answer.
+        const count = numberAfter(answer.stdout, "8:completei") + numberAfter(answer.stdout, "10:incompletei");
+        if (count == wanted or Shell.nowSeconds() > deadline) return count;
+        thread.sleep(100 * std.time.ns_per_ms);
+    }
+}
+
+fn numberAfter(text: []const u8, mark: []const u8) u64 {
+    const begin = (std.mem.indexOf(u8, text, mark) orelse return 0) + mark.len;
+    const end = std.mem.indexOfScalarPos(u8, text, begin, 'e') orelse return 0;
+    return std.fmt.parseInt(u64, text[begin..end], 10) catch 0;
 }
 
 /// Two leechers hold every second piece each and a third has nothing. There is
