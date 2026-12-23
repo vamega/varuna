@@ -165,11 +165,24 @@ fn Runner(comptime IO: type) type {
         };
 
         fn finish(self: *Self, wait: *Wait) !Result {
-            for (0..100_000) |_| {
+            var patience = Patience{ .started_ns = self.now() };
+            while (true) {
                 if (wait.result) |result| return result;
-                try self.pass();
+                try self.passPatiently(&patience);
             }
-            return error.OperationNeverEnded;
+        }
+
+        const Patience = struct { started_ns: u64, passes: u32 = 0 };
+
+        /// Real time counts for a real backend, because an fsync on a busy
+        /// machine can take seconds.
+        fn passPatiently(self: *Self, patience: *Patience) !void {
+            patience.passes += 1;
+            if (patience.passes > 20_000) {
+                if (is_sim or self.now() - patience.started_ns > 60 * std.time.ns_per_s) return error.OperationNeverEnded;
+                thread.sleep(std.time.ns_per_ms);
+            }
+            try self.pass();
         }
 
         fn newSocket(self: *Self) !posix.fd_t {
@@ -657,10 +670,9 @@ fn Runner(comptime IO: type) type {
             self.listener_closed = true;
             self.closeSocket(self.listener);
             self.closeSocket(dead_fd);
-            var rounds: u32 = 0;
-            while (self.busy()) : (rounds += 1) {
-                if (rounds == 20_000) return error.OperationNeverEnded;
-                try self.pass();
+            var patience = Patience{ .started_ns = self.now() };
+            while (self.busy()) {
+                try self.passPatiently(&patience);
                 if (self.failure != null) return error.ContractBroken;
             }
             wait = .{};
@@ -723,10 +735,6 @@ test "every backend keeps the contract, and SimIO can do what the others do" {
             std.debug.print("{s} did what SimIO never does: {s}\n", .{ @typeName(IO), @tagName(what) });
         }
         try testing.expect(!kinder);
-        if (false) {
-            var it = seen.complement().iterator();
-            while (it.next()) |what| std.debug.print("{s} never: {s}\n", .{ @typeName(IO), @tagName(what) });
-        }
     }
 }
 

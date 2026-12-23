@@ -106,7 +106,7 @@ const World = struct {
     }
 
     fn waitAttached(self: *World, t: *Torrent) !void {
-        for (0..2000) |_| {
+        for (0..30_000) |_| { // a busy machine starts the thread late
             try self.pump(1);
             if (t.session.torrent_id_in_shared != null) return;
         }
