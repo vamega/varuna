@@ -857,14 +857,8 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
 
     // Multi-source race guard / piece-hash lifecycle interaction: if the
     // piece is already verified-and-persisted (another peer's contribution
-    // got there first), skip re-verification. This is what previously was
-    // gated by the endgame-pending-write check in `processHashResults`,
-    // but we need it here too because Phase 1 of the piece-hash lifecycle
-    // (`docs/piece-hash-lifecycle.md`) zeros the hash bytes once
-    // `pt.completePiece` returns true. Re-reading the (now-zero) hash in
-    // a duplicate completion would falsely fail the hash check and
-    // penalise an honest peer that contributed real blocks. Discard the
-    // duplicate here without going through the hasher.
+    // got there first), skip re-verification: the hashes may be freed by
+    // now. Discard the duplicate here without going through the hasher.
     if (pt.isPieceComplete(piece_index)) {
         cleanupDuplicateCompletion(self, peer, dp, piece_index);
         return;
@@ -976,9 +970,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
 /// Clean up after a duplicate completion: another peer's contribution
 /// already verified-and-persisted this piece. Free our piece buffer and
 /// detach without re-verifying or releasing the (already-complete) piece.
-/// This is the multi-source endgame race the piece-hash lifecycle
-/// surfaces in concert with the per-piece zeroing — see the comment at
-/// the call site in `completePieceDownload`.
+/// See the comment at the call site in `completePieceDownload`.
 fn cleanupDuplicateCompletion(
     self: anytype,
     peer: *Peer,
@@ -1707,21 +1699,11 @@ fn snapshotAttributionForSmartBan(
     };
 }
 
-/// Phase 1 of the piece-hash lifecycle (`docs/piece-hash-lifecycle.md`):
-/// after a piece is verified-and-persisted (`pt.completePiece` returned true),
-/// the 20-byte SHA-1 hash for that piece is no longer needed for normal
-/// seeding operation. Zero it; if every piece has now been verified, free
-/// the entire pieces slice.
+/// Free what only the download needed: called once for every piece, after it
+/// was verified and written to disk. See `docs/piece-hash-lifecycle.md`.
 ///
-/// Safety: smart-ban already consumed its per-piece records in
-/// `processHashResults` (which fires before any disk-write submission). So
-/// by the time this hook runs, the hash storage has no remaining live
-/// readers.
-///
-/// The daemon holds the session storage as a heap field
-/// (`TorrentSession.session`); `tc.session` exposes a `*const` view as the
-/// EL contract for read-only consumers. The `@constCast` here is scoped to
-/// piece-hash lifecycle mutation, called only post-completePiece.
+/// `TorrentSession` owns the session; `tc.session` is a read-only view of it,
+/// and this is the one place in the event loop that changes it.
 pub fn onPieceVerifiedAndPersisted(
     self: anytype,
     torrent_id: u32,
@@ -1732,9 +1714,7 @@ pub fn onPieceVerifiedAndPersisted(
     const sess: *session_mod.Session = @constCast(sess_const);
     const pt = tc.piece_tracker orelse return;
 
-    sess.zeroPieceHash(piece_index);
-
-    // v2/hybrid analog: drop any cached Merkle tree for the file containing
+    // v2/hybrid: drop any cached Merkle tree for the file containing
     // this piece if all of that file's pieces are now complete. Per-file
     // `pieces_root` (32 bytes) stays in metainfo; only the derived
     // per-piece SHA-256 tree is evicted.
@@ -1745,25 +1725,14 @@ pub fn onPieceVerifiedAndPersisted(
         }
     }
 
-    // Endgame: free the entire pieces slice once every piece is verified.
-    // Use the PieceTracker's complete bitfield as the truth — it covers
-    // exactly the pieces that have been disk-persisted (this hook fires
-    // post-disk-write completion). `sess.allHashesVerified()` mirrors the
-    // tracker's full-completion state via its own bookkeeping; we additionally
-    // gate on `pt.isComplete()` so do_not_download (selective) torrents
-    // also trigger the free when the *wanted* set is exhausted.
-    if (pt.isComplete() and sess.hasPieceHashes()) {
-        sess.freePieces();
-        log.info("piece-hash lifecycle: freed pieces table for torrent {d} (Phase 1 endgame)", .{torrent_id});
+    // Skipped files may be wanted later, so the hashes go only when every
+    // piece is there. A running recheck still reads them, and may yet find
+    // pieces missing; it frees them itself.
+    if (pt.isFullComplete() and !self.isRechecking(sess)) sess.freePieces();
 
-        // Torrent completion sync: flush every dirty piece to disk so a
-        // post-completion crash doesn't leave the torrent half-on-disk.
-        // Force the sweep regardless of dirty count — the periodic timer
-        // may have already flushed the bulk of the pieces, but we want
-        // the completion event itself to be a stable on-disk milestone.
-        // See `EventLoop.submitTorrentSync` for the per-fsync mechanics.
-        self.submitTorrentSync(torrent_id, true);
-    }
+    // The wanted files are done: put them on disk now, not at the next
+    // periodic sync.
+    if (pt.isComplete()) self.submitTorrentSync(torrent_id, true);
 }
 
 /// Helper: locate the file containing `piece_index` for v2/hybrid layouts.
@@ -2613,10 +2582,9 @@ const v2_test_torrent = blk: {
 };
 
 /// Helper for the v2 completion tests: spin up a minimal EL + v2 session +
-/// piece tracker + torrent context with shared_fds = [-1] (no real files,
-/// so the SHA-256-passes-and-we-try-to-write path skips every span and
-/// hits the "all spans skipped → cleanup as failure" branch). The test
-/// then asserts on the post-conditions.
+/// piece tracker + torrent context with shared_fds = [-1] (no real files),
+/// so a piece that passes SHA-256 cannot be stored and is released. The
+/// test then asserts on the post-conditions.
 const V2Fixture = struct {
     el: *EventLoop,
     sess: *@import("../torrent/session.zig").Session,
@@ -2749,11 +2717,8 @@ test "completeV2PieceDownload: stored leaf with mismatched data → fails closed
 
 test "completeV2PieceDownload: stored leaf matching data → SHA-256 passes" {
     // Happy path for the verify decision: the stored leaf is SHA-256 of the
-    // piece data, so the check passes. The shared_fds in the fixture are
-    // all -1 so every span is skipped during the disk-write fan-out, which
-    // routes us through the "no spans submitted → cleanup" branch — but
-    // the SHA-256 verify itself succeeded, which is the load-bearing
-    // assertion. Pending-write tracking is exercised as a side effect.
+    // piece data, so the check passes and the piece goes to the disk. The
+    // fixture has no open file, which stops the torrent.
     const allocator = std.testing.allocator;
     var fx = try V2Fixture.init(allocator);
     defer fx.deinit(allocator);
@@ -2781,11 +2746,7 @@ test "completeV2PieceDownload: stored leaf matching data → SHA-256 passes" {
 
     completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, tc, 0, peer.piece_buf.?);
 
-    // Post-conditions: verify passed but every span had fd = -1, so we
-    // route through the "no spans submitted" cleanup branch — same shape
-    // as the "verify failed" path's bookkeeping but reached via a
-    // verify-passed-then-no-writeable-fds outcome. The piece is released
-    // for retry in either case.
+    try std.testing.expectEqual(error.FileNotOpen, tc.disk.failure.?.err);
     try std.testing.expectEqual(@as(?u32, null), peer.current_piece);
     try std.testing.expectEqual(@as(?[]u8, null), peer.piece_buf);
     try std.testing.expect(!fx.pt.in_progress.has(0));

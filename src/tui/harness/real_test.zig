@@ -297,13 +297,11 @@ const Test = struct {
         try p.run("a");
         try p.send(torrent);
         try p.run("enter wait:\"album\" / \"album\" wait:\"1 of 2\" enter ] wait:\"one.flac\" wait:\"two.flac\"");
-        // A file that is skipped before it is complete stays broken (see STATUS.md).
-        try self.arrived(d, content, "album/one.flac");
-        try self.arrived(d, content, "album/two.flac");
-        self.step("change the priority of a file");
         // Each key depends on the priority that the client knows, so wait until
         // the list shows it. The other file stays "normal".
         try p.run("3 j space wait:\"File priority: skip\" wait:\"skip  \" space wait:\"File priority: normal\" gone:\"skip  \" + wait:\"high\"");
+        try self.arrived(d, content, "album/one.flac");
+        try self.arrived(d, content, "album/two.flac");
         try p.run("] wait:\"/announce\" wait:\"working\"");
         try self.picture("trackers");
         // The seeder may still be connected, so there is a list or none.

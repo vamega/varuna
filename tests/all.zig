@@ -53,6 +53,7 @@ test {
     _ = @import("sim_smart_ban_eventloop_test.zig");
     _ = @import("sim_socketpair_test.zig");
     _ = @import("sim_swarm_test.zig");
+    _ = @import("skipped_files_test.zig");
     _ = @import("storage_writer_live_buggify_test.zig");
     _ = @import("storage_writer_test.zig");
     _ = @import("torrent_session_test.zig");

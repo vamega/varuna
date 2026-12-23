@@ -1,7 +1,7 @@
 //! Piece hash lifecycle tests (Track A — `docs/piece-hash-lifecycle.md`).
 //!
 //! Three-phase memory savings for v1/hybrid SHA-1 piece hash tables:
-//! * Phase 1: per-piece zeroing on verification + endgame slice free.
+//! * Phase 1: free the table once every piece is on disk.
 //! * Phase 2: skip parsing entirely for seeding-only loads.
 //! * Phase 3: re-materialise on-demand from `torrent_bytes` for recheck.
 //!
@@ -128,81 +128,6 @@ test "loadPiecesForRecheck → freePieces → loadPiecesForRecheck cycles cleanl
 
     sess.freePieces();
     try std.testing.expect(!sess.hasPieceHashes());
-}
-
-test "zeroPieceHash clobbers a single piece in place (Phase 1 piece-by-piece)" {
-    var sess = try Session.loadForDownload(std.testing.allocator, v1_input, "/srv/torrents");
-    defer sess.deinit(std.testing.allocator);
-
-    sess.zeroPieceHash(1);
-
-    const expect_zero: [20]u8 = @as([20]u8, @splat(0));
-    try std.testing.expectEqualSlices(u8, &expect_zero, try sess.layout.pieceHash(1));
-
-    // Other pieces are untouched.
-    try std.testing.expectEqualStrings("abcdefghijklmnopqrst", try sess.layout.pieceHash(0));
-    try std.testing.expectEqualStrings("OPQRSTUVWXYZ12345678", try sess.layout.pieceHash(2));
-}
-
-test "zeroPieceHash + allHashesVerified drives the Phase 1 endgame trigger" {
-    var sess = try Session.loadForDownload(std.testing.allocator, v1_input, "/srv/torrents");
-    defer sess.deinit(std.testing.allocator);
-
-    try std.testing.expect(!sess.allHashesVerified());
-
-    sess.zeroPieceHash(0);
-    try std.testing.expect(!sess.allHashesVerified());
-    sess.zeroPieceHash(1);
-    try std.testing.expect(!sess.allHashesVerified());
-    sess.zeroPieceHash(2);
-    try std.testing.expect(sess.allHashesVerified());
-
-    // Idempotent: zeroing the same piece twice doesn't break the count.
-    sess.zeroPieceHash(2);
-    try std.testing.expect(sess.allHashesVerified());
-
-    // After freePieces, allHashesVerified treats the absent table as "yes".
-    sess.freePieces();
-    try std.testing.expect(sess.allHashesVerified());
-}
-
-test "zeroPieceHash on a v2 torrent is a safe no-op (no flat hash table)" {
-    const pr = @as([32]u8, @splat(0xAA));
-    const v2_input = "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee4:name4:test12:piece lengthi16384eee";
-    var sess = try Session.loadForDownload(std.testing.allocator, v2_input, "/srv/torrents");
-    defer sess.deinit(std.testing.allocator);
-
-    try std.testing.expect(sess.layout.version == .v2);
-    try std.testing.expect(sess.pieces == null);
-
-    // None of these should panic / leak.
-    sess.zeroPieceHash(0);
-    sess.freePieces();
-    try std.testing.expectError(error.UnsupportedForV2, sess.loadPiecesForRecheck());
-}
-
-test "smart-ban interaction: hash stays live across failed-piece re-download" {
-    // Phase 1's invariant: zeroPieceHash is only called after pt.completePiece
-    // returns true (i.e. piece is verified AND on disk). A failed piece does
-    // NOT trigger zeroing — the hash must remain readable for the next
-    // completePieceDownload attempt. This test exercises the read-multiple-
-    // times shape that smart-ban-corrupted pieces hit.
-    var sess = try Session.loadForDownload(std.testing.allocator, v1_input, "/srv/torrents");
-    defer sess.deinit(std.testing.allocator);
-
-    // Read the hash multiple times — simulating a piece that fails, gets
-    // re-downloaded, and is verified on the second attempt.
-    const h0_first = try std.testing.allocator.dupe(u8, try sess.layout.pieceHash(0));
-    defer std.testing.allocator.free(h0_first);
-    try std.testing.expectEqualStrings("abcdefghijklmnopqrst", h0_first);
-
-    // Now the piece passes; the EL would call zeroPieceHash AFTER pt.completePiece.
-    sess.zeroPieceHash(0);
-    const h0_after = try sess.layout.pieceHash(0);
-    try std.testing.expectEqualSlices(u8, &(@as([20]u8, @splat(0))), h0_after);
-
-    // And piece 1 is still live for its own subsequent verification.
-    try std.testing.expectEqualStrings("uvwxyzABCDEFGHIJKLMN", try sess.layout.pieceHash(1));
 }
 
 // ── Layout-level guard rail ────────────────────────────────────

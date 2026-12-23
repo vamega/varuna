@@ -830,7 +830,6 @@ const FakeEventLoop = struct {
         buf: []u8,
         spans_remaining: u32,
         write_failed: bool = false,
-        on_disk: bool = false,
     };
 
     allocator: std.mem.Allocator,
@@ -886,7 +885,9 @@ const FakeEventLoop = struct {
         _ = piece_index;
     }
 
-    pub fn markPieceDurableForResume(_: *FakeEventLoop, _: TorrentId, _: u32) !void {}
+    pub fn isRechecking(_: *const FakeEventLoop, _: anytype) bool {
+        return false;
+    }
 
     pub fn submitTorrentSync(self: *FakeEventLoop, torrent_id: TorrentId, force_even_if_clean: bool) void {
         _ = self;
@@ -1104,6 +1105,7 @@ test "a corrupt piece from a web seed is not written" {
     defer wsm.deinit();
     var tc = initFakeTorrentContext(&wsm, &pt);
     tc.session = &session;
+    tc.shared_fds = &.{50};
     var el = FakeEventLoop{ .allocator = a, .torrent_id = 7, .tc = &tc, .written = none };
     const slot = &el.web_seed_slots[0];
     slot.* = .{ .state = .downloading, .torrent_id = 7, .piece_count = 2, .total_bytes = 16, .buf = try a.dupe(u8, data) };

@@ -117,8 +117,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             buf: []u8,
             spans_remaining: u32,
             write_failed: bool = false,
-            /// False when every file the piece touches is skipped.
-            on_disk: bool = false,
         };
 
         // ── Re-exported buffer pool types (moved to buffer_pools.zig) ──
@@ -2538,15 +2536,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             try tc.pending_resume_durability.append(self.allocator, piece_index);
         }
 
-        pub fn markPieceDurableForResume(
-            self: *Self,
-            torrent_id: TorrentId,
-            piece_index: u32,
-        ) !void {
-            const tc = self.getTorrentContext(torrent_id) orelse return error.TorrentNotFound;
-            try tc.durable_resume_pieces.append(self.allocator, piece_index);
-        }
-
         pub fn drainDurableResumePieces(
             self: *Self,
             torrent_id: TorrentId,
@@ -2691,6 +2680,12 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return err;
             };
             rc.start();
+        }
+
+        /// Whether a recheck of the torrent of `session` still runs.
+        pub fn isRechecking(self: *const Self, session: *const @import("../torrent/session.zig").Session) bool {
+            for (self.rechecks.items) |rc| if (rc.session == session) return true;
+            return false;
         }
 
         /// Cancel the rechecks started with `caller_ctx`. Returns whether
