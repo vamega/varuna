@@ -375,6 +375,23 @@ test "pausing records only pieces that were synced, and loses none" {
     try testing.expectEqual(2, try w.piecesInResumeDb(t));
 }
 
+test "a finished torrent counts as finished while it is loaded again" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    for ([_]bool{ true, false }) |finished| {
+        const t = try w.add(if (finished) "finished.bin" else "partial.bin");
+        _ = if (finished) try w.connectSeeder(t) else try w.connectPeerWith(t, &.{0xc0});
+        try w.pump(20);
+        t.session.pause();
+        t.session.unpause();
+        try testing.expectEqual(.checking, t.session.state);
+        try testing.expectEqual(finished, t.session.isFinished());
+        try w.waitAttached(t);
+        try testing.expectEqual(finished, t.session.isFinished());
+    }
+}
+
 test "a write that outlives its torrent does not count for the next one" {
     var w: World = undefined;
     try w.init();

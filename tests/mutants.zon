@@ -484,6 +484,12 @@
         .new = "return if (session.state == .seeding and session.isFinished()) &self.uploads",
     },
     .{
+        .name = "restored-torrent-queued-twice",
+        .file = "src/daemon/queue_manager.zig",
+        .old = "        if (self.getPosition(info_hash_hex)) |position| return position;\n",
+        .new = "",
+    },
+    .{
         .name = "stopped-seed-counts-as-download",
         .file = "src/daemon/torrent_session.zig",
         .old = "return self.was_finished orelse (self.completion_on > 0);",
