@@ -65,6 +65,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         // Completion
         done: bool = false,
         destroy_requested: bool = false,
+        /// Decremented once this is gone, which can be long after `destroy`.
+        ending_count: ?*usize = null,
         lifecycle_depth: u32 = 0,
         on_complete: ?*const fn (*Self) void = null,
         /// Opaque context pointer passed to the caller (e.g. TorrentSession).
@@ -423,6 +425,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 self.v2_files = null;
             }
             self.complete_pieces.deinit(self.allocator);
+            if (self.ending_count) |count| count.* -= 1;
             self.allocator.destroy(self);
         }
 

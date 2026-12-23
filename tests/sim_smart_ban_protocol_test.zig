@@ -76,6 +76,7 @@ const PeerLink = struct {
     recv_len: u32 = 0,
     send_buf: [256]u8 = undefined,
     send_in_flight: bool = false,
+    unsent: []const u8 = &.{},
 
     recv_completion: Completion = .{},
     send_completion: Completion = .{},
@@ -138,6 +139,7 @@ const Downloader = struct {
     fn submitSend(self: *Downloader, link: *PeerLink, buf: []const u8) !void {
         std.debug.assert(!link.send_in_flight);
         link.send_in_flight = true;
+        link.unsent = buf;
         try self.io.send(
             .{ .fd = link.fd, .buf = buf },
             &link.send_completion,
@@ -255,9 +257,13 @@ const Downloader = struct {
         const link: *PeerLink = @ptrCast(@alignCast(ud.?));
         const downloader = downloader_singleton.?;
         link.send_in_flight = false;
-        switch (result) {
-            .send => |r| _ = r catch return .disarm,
+        const n = switch (result) {
+            .send => |r| r catch return .disarm,
             else => return .disarm,
+        };
+        if (n < link.unsent.len) {
+            downloader.submitSend(link, link.unsent[n..]) catch {};
+            return .disarm;
         }
         // Drain any deferred interested send first, then drive more
         // request work now that the send slot freed.
@@ -368,7 +374,9 @@ fn runOneSeed(seed: u64) !void {
     var sim = try Simulator.init(testing.allocator, .{
         .swarm_capacity = num_peers,
         .seed = seed,
-        .sim_io = .{ .socket_capacity = num_peers * 2 },
+        // The downloader below only bans the corrupt peer if it gets to serve
+        // enough pieces, which depends on the order of the completions.
+        .sim_io = .{ .socket_capacity = num_peers * 2, .hostility = .none },
     }, StubDriver{});
     defer sim.deinit();
 
@@ -438,6 +446,7 @@ fn runOneSeed(seed: u64) !void {
 
     downloader_singleton = &downloader;
     defer downloader_singleton = null;
+    defer sim.io.endAll() catch unreachable;
     try downloader.init();
 
     const ok = try sim.runUntilFine(allDone, 4096, 1_000_000);

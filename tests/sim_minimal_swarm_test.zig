@@ -48,6 +48,7 @@ const Downloader = struct {
     /// Reusable single-message scratch for outgoing messages.
     send_buf: [128]u8 = undefined,
     send_in_flight: bool = false,
+    unsent: []const u8 = &.{},
 
     /// Current request index. We pull blocks `block_size` at a time
     /// starting from piece 0 / offset 0.
@@ -98,6 +99,7 @@ const Downloader = struct {
     fn submitSend(self: *Downloader, buf: []const u8) !void {
         if (self.send_in_flight) return error.SendBusy;
         self.send_in_flight = true;
+        self.unsent = buf;
         try self.io.send(.{ .fd = self.fd, .buf = buf }, &self.send_completion, self, sendCallback);
     }
 
@@ -118,9 +120,13 @@ const Downloader = struct {
     fn sendCallback(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
         const self: *Downloader = @ptrCast(@alignCast(ud.?));
         self.send_in_flight = false;
-        switch (result) {
-            .send => |r| _ = r catch return .disarm,
+        const n = switch (result) {
+            .send => |r| r catch return .disarm,
             else => return .disarm,
+        };
+        if (n < self.unsent.len) {
+            self.submitSend(self.unsent[n..]) catch {};
+            return .disarm;
         }
         // Only push a request if one was queued by `maybeRequestNext`
         // hitting send_in_flight. Otherwise we'd over-pipeline and
@@ -294,6 +300,8 @@ test "Simulator + honest SimPeer seeder + hand-rolled downloader transfers a 4-p
         .rng = &rng,
     });
     try sim.addPeer(&seeder);
+
+    defer sim.io.endAll() catch unreachable;
 
     var downloader_buf: [piece_count * piece_size]u8 = undefined;
     var downloader = Downloader{

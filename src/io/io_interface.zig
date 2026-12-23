@@ -49,8 +49,48 @@
 //!    `closeSocket`. The `close` *operation* gives no such promise: on Linux
 //!    a recv armed on the fd survives it, and can still fill its buffer.
 //!    Only use it on descriptors that have nothing in flight.
-//!    The kqueue backends do not do this yet: their `closeSocket` drops the
-//!    waiting operations without a callback, so a holder is never freed.
+//!
+//! 9. **All operations end before the backend's `deinit`.** Cancel what is
+//!    left, and tick until the last callback. `deinit` calls no callbacks,
+//!    and afterwards nobody can tell when the memory is free again.
+//!
+//! 10. **When callbacks run.** Normally in `tick`. But a callback may also run
+//!    inside `closeSocket`, `cancel`, `connect` and the operations on a copy
+//!    session, before the call returns. So the caller sets its own state
+//!    before each of these calls. Completions have no order among each other,
+//!    not even two that were submitted together.
+//!
+//! 11. **Submitting a completion that is in flight is a bug in the caller**,
+//!    although the real backends answer with `error.AlreadyInFlight`. So is
+//!    `.rearm` from a callback that submitted the completion again, that got
+//!    `error.OperationCanceled`, or that closed the descriptor.
+//!
+//! 12. **Transfers may be short.** `recv`, `send`, `read` and `write` may move
+//!    fewer bytes than asked, at any time. A `send` or `write` of something
+//!    never returns 0. `error.WouldBlock` is never a result: a backend waits.
+//!    From the submit until the callback, the content of a receive buffer is
+//!    undefined, and after an error it still is.
+//!
+//! 13. **One recv and one stream send per socket.** A second recv may fail.
+//!    Two sends on one stream may mix, because the first may stop half way.
+//!
+//! 14. **A cancel that succeeds means that the target ends without effect**,
+//!    with `error.OperationCanceled`: nothing was received or sent. (A connect
+//!    may end with its own `error.ConnectionTimedOut` instead.) With
+//!    `error.OperationNotFound` or `error.AlreadyCompleted` the target ends in
+//!    its own way. The two callbacks have no order. The target must not be
+//!    submitted again before the cancel has ended, or the cancel may hit the
+//!    new operation.
+//!
+//! 15. **A descriptor is closed once, and only when nothing uses it.** A
+//!    submitted operation may look up its descriptor much later, on another
+//!    thread or at the next `tick`. By then the number may belong to a file
+//!    that was opened in between. Only `closeSocket` ends operations itself.
+//!    The `close` operation gives the descriptor up even if it fails.
+//!
+//! 16. **A failed `fsync` may have lost the data.** The kernel can drop the
+//!    pages it could not write, and the next `fsync` then succeeds. Write the
+//!    data again.
 //!
 //! See `docs/io-abstraction-plan.md` for the full design rationale.
 
@@ -333,18 +373,15 @@ pub const SocketOp = struct {
 pub const ConnectOp = struct {
     fd: posix.fd_t,
     addr: net.Address,
-    /// Optional deadline. If set, the backend chains a `link_timeout` so the
-    /// connect completes with `error.ConnectionTimedOut` if the deadline
-    /// passes first. SimIO models the same behaviour by checking the
-    /// deadline before delivering.
+    /// Give up after this time with `error.ConnectionTimedOut`. The socket
+    /// may go on connecting, so the caller has to close it.
     deadline_ns: ?u64 = null,
 };
 
 pub const AcceptOp = struct {
     fd: posix.fd_t,
-    /// When true, the backend submits multishot accept (RealIO) or
-    /// re-arms automatically (SimIO). The callback's `.rearm` return is
-    /// honoured for non-multishot accepts.
+    /// Deliver every connection on this one completion. The callback must
+    /// return `.rearm`; only `cancel` or `closeSocket` ends the accept.
     multishot: bool = false,
     /// Optional caller-owned storage for the accepted peer address. RealIO
     /// uses single-shot accept when this is supplied because native
@@ -674,9 +711,8 @@ comptime {
 //   pub fn timeout  (self: *@This(), op: TimeoutOp,  c: *Completion, ud: ?*anyopaque, cb: Callback) !void;
 //   pub fn poll     (self: *@This(), op: PollOp,     c: *Completion, ud: ?*anyopaque, cb: Callback) !void;
 //
-// Cancellation. `cancel` does not deliver via `c` itself — it tells the
-// backend to abort the operation referenced by `op.target`. The cancelled
-// op's callback fires with the appropriate cancel error.
+// Cancellation. `c` gets the result of the cancel itself, and the operation
+// referenced by `op.target` ends through its own callback. See item 14.
 //
 //   pub fn cancel(self: *@This(), op: CancelOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void;
 

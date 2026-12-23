@@ -639,7 +639,7 @@ fn expectSimEventLoopEventuallyState(job: *DeleteJob, io: *SimIO, want: State, m
     while (ticks < max_ticks) : (ticks += 1) {
         job.tickOnEventLoop(io);
         if (job.progress().state == want) return;
-        try io.tick(0);
+        try io.tick(1);
     }
     return error.TimedOutWaitingForJobState;
 }
@@ -660,7 +660,7 @@ fn simMkdir(io: *SimIO, path: [:0]const u8) !void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.mkdirat(.{ .dir_fd = DeleteJob.at_fdcwd, .path = path, .mode = 0o755 }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try std.testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .mkdirat => |r| try r,
@@ -678,7 +678,7 @@ fn simOpen(io: *SimIO, path: [:0]const u8, flags: posix.O, mode: posix.mode_t) !
     var c = Completion{};
     var ctx = SimCtx{};
     try io.openat(.{ .dir_fd = DeleteJob.at_fdcwd, .path = path, .flags = flags, .mode = mode }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try std.testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .openat => |r| try r,
@@ -690,7 +690,7 @@ fn simClose(io: *SimIO, fd: posix.fd_t) !void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.close(.{ .fd = fd }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try std.testing.expectEqual(@as(u32, 1), ctx.calls);
     return switch (ctx.result.?) {
         .close => |r| try r,
@@ -709,7 +709,7 @@ fn simExpectExists(io: *SimIO, path: [:0]const u8) !void {
         .mask = linux.STATX.BASIC_STATS,
         .buf = &stat_buf,
     }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try std.testing.expectEqual(@as(u32, 1), ctx.calls);
     switch (ctx.result.?) {
         .statx => |r| try r,
@@ -728,7 +728,7 @@ fn simExpectMissing(io: *SimIO, path: [:0]const u8) !void {
         .mask = linux.STATX.BASIC_STATS,
         .buf = &stat_buf,
     }, &c, &ctx, simCallback);
-    try io.tick(0);
+    try io.tick(1);
     try std.testing.expectEqual(@as(u32, 1), ctx.calls);
     switch (ctx.result.?) {
         .statx => |r| try std.testing.expectError(error.FileNotFound, r),

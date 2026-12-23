@@ -74,6 +74,7 @@ test "Simulator.nextPendingDeadlineNs returns null when heap is empty" {
 test "BUGGIFY at probability 1.0 fires at least one injection" {
     var sim = try Simulator.init(testing.allocator, .{
         .buggify = .{ .probability = 1.0 },
+        .sim_io = .{ .hostility = .none },
     }, StubDriver{});
     defer sim.deinit();
 
@@ -133,6 +134,7 @@ test "BUGGIFY at probability 0.0 never injects" {
 test "BUGGIFY across many steps with probability 0.5 hits a fraction" {
     var sim = try Simulator.init(testing.allocator, .{
         .buggify = .{ .probability = 0.5 },
+        .sim_io = .{ .hostility = .none },
         .seed = 0xDEADBEEF,
     }, StubDriver{});
     defer sim.deinit();
@@ -143,12 +145,12 @@ test "BUGGIFY across many steps with probability 0.5 hits a fraction" {
         }
     }.cb;
 
-    // Submit one timeout per iteration and step. The timeout fires on
+    // Submit one operation per iteration and step. It completes on
     // the next step, so injections should land on roughly half of them.
     var i: u32 = 0;
     var completions: [128]Completion = @splat(Completion{});
     while (i < completions.len) : (i += 1) {
-        try sim.io.timeout(.{ .ns = 0 }, &completions[i], null, cb);
+        try sim.io.fsync(.{ .fd = 7 }, &completions[i], null, cb);
         try sim.step(0);
     }
 

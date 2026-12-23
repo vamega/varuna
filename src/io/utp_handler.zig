@@ -483,12 +483,12 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
     switch (action) {
         .send => |data| {
             peer.state = if (is_initiator) .mse_handshake_send else .mse_resp_send;
-            peer.mse_send_remaining = data;
+            peer.untracked_unsent = data;
             utpSendData(self, peer_slot, data) catch {
                 handleUtpMseFailure(self, peer_slot, is_initiator);
                 return;
             };
-            peer.mse_send_remaining = &.{};
+            peer.untracked_unsent = &.{};
             const next = if (is_initiator)
                 (peer.mse_initiator orelse {
                     self.removePeer(peer_slot);
@@ -546,7 +546,7 @@ fn handleUtpMseFailure(self: anytype, peer_slot: u16, is_initiator: bool) void {
         }
     }
     peer.mse_recv_remaining = &.{};
-    peer.mse_send_remaining = &.{};
+    peer.untracked_unsent = &.{};
     self.removePeer(peer_slot);
 }
 

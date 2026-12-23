@@ -330,15 +330,14 @@ pub const PendingSend = struct {
             small_slot: ?u16 = null,
         },
         vectored: *VectoredSendState,
-        /// Peer was removed mid-send. The buffer has been freed; the
-        /// pool slot stays claimed until the CQE fires (so the kernel /
-        /// SimIO heap reference to `completion` resolves cleanly before
-        /// the slot can be re-handed-out to another caller). On CQE,
-        /// `handleSendResult`'s peer-freed branch calls
-        /// `freeOnePendingSend` which routes through `releasePendingSend`,
-        /// which sees `.ghost` and only does the pool release.
-        ghost: void,
     } = .{ .free = 0 },
+    /// The kernel has `completion` and reads the buffer. Otherwise this send
+    /// waits for an earlier one on the same connection.
+    in_flight: bool = false,
+    /// The peer was removed while this was in flight. `slot` may belong to
+    /// another peer by now. The callback frees the send, because the kernel
+    /// may read the buffer until then.
+    abandoned: bool = false,
     /// Caller-owned completion driving the in-flight send for this
     /// PendingSend. The PendingSend's address is the kernel's user_data,
     /// so it must be stable for the lifetime of the send. Achieved via

@@ -23,13 +23,26 @@ The rule: `on_complete` runs as soon as the result is known, because the kernel 
 - The epoll backends already ended waiting operations in `closeSocket`.
 - Submission needs room for a linked pair or a cancel: with a ring smaller than the number of operations, `closeSocket` and arming used to fail with `SubmissionQueueFull`.
 
+## kqueue
+
+kqueue keeps one event per descriptor and filter. The backends stored a pointer to the operation in it, so an event outlived its operation after `cancel` or a connect deadline, and a second operation on the same descriptor replaced the first.
+
+- `src/io/kqueue_waiters.zig` now lists who waits for each descriptor and filter. The kernel gets no pointer. An event wakes every operation in the list, and one that has left the list cannot be reached.
+- `closeSocket`, `cancel`, an expired connect deadline and a finished connect all remove the operation from both the list and the timer heap.
+- Multishot accept waits again only when its callback returns `.rearm`, as on epoll. If the listener closes while an accepted connection is still to be delivered, the operation ends with a cancellation and is not submitted again on the closed descriptor.
+- `cancel` of an operation that was never submitted crashed, because its all-zero state looked like timer 0.
+- A submit that fails because a queue is full now leaves its `Completion` free.
+- `varuna-ctl` ticks its backend once after it destroys its HTTP executor. On kqueue the executor leaked without that.
+
+The parity and executor tests run on macOS too.
+
 ## Model
 
 The `ol_http_fixed` and `ol_udp_fixed` configurations of the `OpLifecycle` TLA+ model match this design (wake on close, reuse after drain) and pass. A copy with a `socket` operation, which close cannot wake but which always finishes, also passes: 55 states for HTTP, 163 for UDP. The configurations for the old code still fail.
 
 ## Remaining Issues
 
-- `kqueue_posix_io.zig` and `kqueue_mmap_io.zig` do not keep contract item 8. They need to remove the parked kevents and timers of an fd in `closeSocket`, `cancel` and the connect deadline, and complete those operations as canceled.
+- The epoll backends ignore the connect deadline, and io_uring reports it as `error.OperationCanceled`.
 - `EventLoop.deinit` drains peer operations for at most 32 non-blocking ticks and then frees the peers. It does not count what is still in flight.
 - Requests still queued when an executor is destroyed do not get `on_complete`.
 
@@ -38,8 +51,9 @@ The `ol_http_fixed` and `ol_udp_fixed` configurations of the `OpLifecycle` TLA+ 
 - `src/io/io_interface.zig:38` - contract items 7 and 8
 - `src/io/real_io.zig:205` - `closeSocket`, `cancelAllOn`
 - `src/io/sim_io.zig:1402` - `closeSocket`
+- `src/io/kqueue_waiters.zig` - waiting operations on kqueue
 - `src/io/http_executor.zig:417`, `:1312` - `destroy`, `completeSlot` to `releaseSlot`
 - `src/tracker/udp_executor.zig:248`, `:912` - the same for UDP
 - `src/io/dns_custom/query.zig:186` - deferred `destroy`
 - `tests/executor_lifetime_test.zig` - behaviour tests, including the web seed
-- `tests/io_backend_parity_test.zig` - `closeSocket` on every Linux backend
+- `tests/io_backend_parity_test.zig` - `closeSocket`, `cancel`, connect deadlines and multishot accept on every backend
