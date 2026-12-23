@@ -44,6 +44,7 @@ const testing = std.testing;
 const posix = @import("posix_compat");
 
 const varuna = @import("varuna");
+const side_by_side = @import("side_by_side.zig");
 const ifc = varuna.io.io_interface;
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
@@ -268,7 +269,7 @@ const FaultKnobs = struct {
     encryption_mode: mse.EncryptionMode = .preferred,
 };
 
-fn runSimultaneous(seed: u64) !RunResult {
+fn runSimultaneous(seed: u64) anyerror!RunResult {
     return runSimultaneousFaults(seed, .{});
 }
 
@@ -722,8 +723,10 @@ test "MSE simultaneous inbound+outbound handshake — 32 seed sweep" {
     var req1_not_found_count: u32 = 0;
     var first_failed_seed: ?u64 = null;
 
-    for (seeds) |seed| {
-        const result = try runSimultaneous(seed);
+    var results: [seeds.len]RunResult = undefined;
+    try side_by_side.collect(u64, RunResult, &seeds, &results, .computes, runSimultaneous);
+
+    for (seeds, results) |seed, result| {
         const ok = result.out_outcome == .complete and
             result.in_outcome == .complete and
             result.el_outbound_completed and

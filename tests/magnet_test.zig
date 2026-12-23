@@ -8,6 +8,7 @@ const net = @import("net_compat");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const fake_swarm = @import("fake_swarm.zig");
+const side_by_side = @import("side_by_side.zig");
 const Tracker = fake_swarm.Tracker;
 const Peer = fake_swarm.Peer;
 
@@ -188,33 +189,35 @@ const World = struct {
 
 test "removing a torrent whose tracker does not answer returns at once" {
     const Request = enum { announce, scrape };
-    for (std.enums.values(Request)) |waiting_for| {
-        errdefer std.debug.print("waiting for: {t}\n", .{waiting_for});
-        const w = try World.create(.{});
-        defer w.destroy();
-        if (waiting_for == .announce) w.tracker.status = null;
-        _ = try w.addTorrentWith(w.info);
-        try w.waitFor(switch (waiting_for) {
-            .announce => &w.tracker.announces,
-            .scrape => &w.tracker.scrapes,
-        }, 1);
-        try testing.expect(w.tracker.server.open() > 0);
-        try w.manager.removeTorrent(&w.hash);
-        if (waiting_for == .announce) {
-            // The tracker may have seen the announce, so that goes on. Nothing
-            // of the torrent is left when the answer comes.
-            for (0..5) |_| try w.tick();
-            try testing.expectEqual(1, w.tracker.announces);
-            w.tracker.status = 200;
+    const Check = struct {
+        fn one(waiting_for: Request) !void {
+            const w = try World.create(.{});
+            defer w.destroy();
+            if (waiting_for == .announce) w.tracker.status = null;
+            _ = try w.addTorrentWith(w.info);
+            try w.waitFor(switch (waiting_for) {
+                .announce => &w.tracker.announces,
+                .scrape => &w.tracker.scrapes,
+            }, 1);
+            try testing.expect(w.tracker.server.open() > 0);
+            try w.manager.removeTorrent(&w.hash);
+            if (waiting_for == .announce) {
+                // The tracker may have seen the announce, so that goes on. Nothing
+                // of the torrent is left when the answer comes.
+                for (0..5) |_| try w.tick();
+                try testing.expectEqual(1, w.tracker.announces);
+                w.tracker.status = 200;
+            }
+            try w.waitFor(&w.tracker.announces, 2);
+            try w.expectEvent("stopped");
+            // The slot of the request is free again, and the tracker sees the end.
+            for (0..patience) |_| {
+                if (w.tracker.server.open() == 0) break;
+                try w.tick();
+            } else return error.TestTimedOut;
         }
-        try w.waitFor(&w.tracker.announces, 2);
-        try w.expectEvent("stopped");
-        // The slot of the request is free again, and the tracker sees the end.
-        for (0..patience) |_| {
-            if (w.tracker.server.open() == 0) break;
-            try w.tick();
-        } else return error.TestTimedOut;
-    }
+    };
+    try side_by_side.run(Request, std.enums.values(Request), .waits, Check.one);
 }
 
 test "a tracker hears that a torrent was paused, before it hears that it runs again" {
@@ -315,31 +318,34 @@ test "a magnet link becomes a download" {
 
 test "metadata is asked for with the encryption that is set" {
     const Case = struct { mode: mse.EncryptionMode, peer_needs_encryption: bool, connections: u32, gets_metadata: bool = true };
-    for ([_]Case{
+    const cases = [_]Case{
         .{ .mode = .forced, .peer_needs_encryption = true, .connections = 1 },
         .{ .mode = .preferred, .peer_needs_encryption = true, .connections = 1 },
         .{ .mode = .preferred, .peer_needs_encryption = false, .connections = 2 },
         .{ .mode = .forced, .peer_needs_encryption = false, .connections = 1, .gets_metadata = false },
-    }) |case| {
-        errdefer std.debug.print("case: {any}\n", .{case});
-        const w = try World.create(.{});
-        defer w.destroy();
-        w.el.encryption_mode = case.mode;
-        w.peers[0].needs_encryption = case.peer_needs_encryption;
-        w.tracker.peers = w.ports[0..1];
-        try w.add();
-        if (case.gets_metadata) {
-            try w.waitFor(&w.peers[0].pieces_sent, 1);
-            try testing.expectEqual(case.connections, w.peers[0].server.accepted);
-            try w.waitForState(.downloading);
-            try w.expectMetadata();
-        } else {
-            try w.waitFor(&w.peers[0].server.accepted, 1);
-            for (0..10) |_| try w.tick();
-            try testing.expectEqual(case.connections, w.peers[0].server.accepted);
-            try testing.expectEqual(0, w.peers[0].pieces_sent);
+    };
+    const Check = struct {
+        fn one(case: Case) !void {
+            const w = try World.create(.{});
+            defer w.destroy();
+            w.el.encryption_mode = case.mode;
+            w.peers[0].needs_encryption = case.peer_needs_encryption;
+            w.tracker.peers = w.ports[0..1];
+            try w.add();
+            if (case.gets_metadata) {
+                try w.waitFor(&w.peers[0].pieces_sent, 1);
+                try testing.expectEqual(case.connections, w.peers[0].server.accepted);
+                try w.waitForState(.downloading);
+                try w.expectMetadata();
+            } else {
+                try w.waitFor(&w.peers[0].server.accepted, 1);
+                for (0..10) |_| try w.tick();
+                try testing.expectEqual(case.connections, w.peers[0].server.accepted);
+                try testing.expectEqual(0, w.peers[0].pieces_sent);
+            }
         }
-    }
+    };
+    try side_by_side.run(Case, &cases, .waits, Check.one);
 }
 
 test "a magnet link whose tracker knows no peers waits before it asks again" {
@@ -354,45 +360,47 @@ test "a magnet link whose tracker knows no peers waits before it asks again" {
 
 test "removing a magnet link in any phase leaves nothing behind that uses it" {
     const Phase = enum { added, announcing, connecting, handshake, waiting_for_a_piece, waiting_to_retry };
-    for (std.enums.values(Phase)) |phase| {
-        errdefer std.debug.print("phase: {t}\n", .{phase});
-        const w = try World.create(.{});
-        defer w.destroy();
-        w.tracker.peers = w.ports[0..1];
-        switch (phase) {
-            .added, .connecting, .waiting_to_retry => {},
-            .announcing => w.tracker.status = null,
-            .handshake => w.peers[0].stops_at = .handshake,
-            .waiting_for_a_piece => w.peers[0].stops_at = .piece,
-        }
-        if (phase == .waiting_to_retry) w.tracker.peers = &.{};
-        try w.add();
-        if (phase != .added) try w.waitFor(&w.tracker.announces, 1);
-        switch (phase) {
-            .added, .announcing => {},
-            .connecting => for (0..patience) |_| {
-                if (w.el.metadata_fetches.items.len > 0) break;
-                try w.tick();
-            } else return error.TestTimedOut,
-            .handshake, .waiting_for_a_piece => {
-                try w.waitFor(&w.peers[0].server.accepted, 1);
+    const Check = struct {
+        fn one(phase: Phase) !void {
+            const w = try World.create(.{});
+            defer w.destroy();
+            w.tracker.peers = w.ports[0..1];
+            switch (phase) {
+                .added, .connecting, .waiting_to_retry => {},
+                .announcing => w.tracker.status = null,
+                .handshake => w.peers[0].stops_at = .handshake,
+                .waiting_for_a_piece => w.peers[0].stops_at = .piece,
+            }
+            if (phase == .waiting_to_retry) w.tracker.peers = &.{};
+            try w.add();
+            if (phase != .added) try w.waitFor(&w.tracker.announces, 1);
+            switch (phase) {
+                .added, .announcing => {},
+                .connecting => for (0..patience) |_| {
+                    if (w.el.metadata_fetches.items.len > 0) break;
+                    try w.tick();
+                } else return error.TestTimedOut,
+                .handshake, .waiting_for_a_piece => {
+                    try w.waitFor(&w.peers[0].server.accepted, 1);
+                    for (0..5) |_| try w.tick();
+                },
+                .waiting_to_retry => for (0..5) |_| try w.tick(),
+            }
+            try w.manager.removeTorrent(&w.hash);
+            w.tracker.status = 200;
+            try testing.expectEqual(0, w.el.metadata_fetches.items.len);
+            if (phase == .added) {
                 for (0..5) |_| try w.tick();
-            },
-            .waiting_to_retry => for (0..5) |_| try w.tick(),
+                try testing.expectEqual(0, w.tracker.announces);
+            } else {
+                try w.waitFor(&w.tracker.announces, 2);
+                try w.expectEvent("stopped");
+                for (0..5) |_| try w.tick();
+            }
+            try testing.expectEqual(0, w.tracker.server.open() + w.peers[0].server.open());
         }
-        try w.manager.removeTorrent(&w.hash);
-        w.tracker.status = 200;
-        try testing.expectEqual(0, w.el.metadata_fetches.items.len);
-        if (phase == .added) {
-            for (0..5) |_| try w.tick();
-            try testing.expectEqual(0, w.tracker.announces);
-        } else {
-            try w.waitFor(&w.tracker.announces, 2);
-            try w.expectEvent("stopped");
-            for (0..5) |_| try w.tick();
-        }
-        try testing.expectEqual(0, w.tracker.server.open() + w.peers[0].server.open());
-    }
+    };
+    try side_by_side.run(Phase, std.enums.values(Phase), .waits, Check.one);
 }
 
 test "a magnet link pauses and resumes in any phase" {
@@ -493,28 +501,32 @@ test "a magnet link asks again when all peers have failed" {
 }
 
 test "a magnet link without trackers waits for peers from the user or the DHT" {
-    for ([_]enum { user, dht }{ .user, .dht }) |source| {
-        const w = try World.create(.{});
-        defer w.destroy();
-        var buf: [128]u8 = undefined;
-        _ = try w.manager.addMagnet(try std.fmt.bufPrint(&buf, "magnet:?xt=urn:btih:{s}", .{&w.hash}), w.path, .{});
-        for (0..10) |_| try w.tick();
-        try testing.expectEqual(State.metadata_fetching, (try w.stats()).state);
+    const Source = enum { user, dht };
+    const Check = struct {
+        fn one(source: Source) !void {
+            const w = try World.create(.{});
+            defer w.destroy();
+            var buf: [128]u8 = undefined;
+            _ = try w.manager.addMagnet(try std.fmt.bufPrint(&buf, "magnet:?xt=urn:btih:{s}", .{&w.hash}), w.path, .{});
+            for (0..10) |_| try w.tick();
+            try testing.expectEqual(State.metadata_fetching, (try w.stats()).state);
 
-        const peer = try net.Address.parseIp4("127.0.0.1", w.ports[0]);
-        switch (source) {
-            .user => _ = try w.manager.addManualPeers(&w.hash, &.{peer}),
-            .dht => {
-                const finder = w.el.magnet_peers.?;
-                finder.found(finder.context, @splat(9), &.{peer}); // nobody's
-                var hash: [20]u8 = undefined;
-                _ = try std.fmt.hexToBytes(&hash, &w.hash);
-                finder.found(finder.context, hash, &.{peer});
-            },
+            const peer = try net.Address.parseIp4("127.0.0.1", w.ports[0]);
+            switch (source) {
+                .user => _ = try w.manager.addManualPeers(&w.hash, &.{peer}),
+                .dht => {
+                    const finder = w.el.magnet_peers.?;
+                    finder.found(finder.context, @splat(9), &.{peer}); // nobody's
+                    var hash: [20]u8 = undefined;
+                    _ = try std.fmt.hexToBytes(&hash, &w.hash);
+                    finder.found(finder.context, hash, &.{peer});
+                },
+            }
+            try w.waitForState(.downloading);
+            try w.expectMetadata();
         }
-        try w.waitForState(.downloading);
-        try w.expectMetadata();
-    }
+    };
+    try side_by_side.run(Source, std.enums.values(Source), .waits, Check.one);
 }
 
 test "a tracker that the user adds to a magnet link is asked at once" {
