@@ -858,6 +858,9 @@ pub const SimIO = struct {
             const ready_idx = self.findReadyPendingIndex() orelse break;
             const entry = self.removeAt(ready_idx);
             const c = entry.completion;
+            // Trips when the owner reset or reused a completion that was
+            // still in flight. The kernel would write through it regardless.
+            assert(simState(c).in_flight);
             const callback = c.callback orelse continue; // disarmed mid-flight
 
             // Mark the completion no-longer-in-flight before the callback
@@ -1390,10 +1393,12 @@ pub const SimIO = struct {
         return true;
     }
 
-    /// Mark a socket as closed. Any parked recv on that slot is failed
-    /// with `error.ConnectionResetByPeer`. The partner's parked recv (if
-    /// any) is also failed — modelling the peer-reset semantics that the
-    /// EventLoop cares about. Slots are not returned to the free pool.
+    /// Mark a socket as closed. Any parked recv on that slot completes
+    /// with `error.OperationCanceled` on a later tick, as `closeSocket`
+    /// promises in `io_interface.zig` and as `RealIO` does by cancelling
+    /// before it closes. (The `close` op does not; see there.) The partner's
+    /// parked recv (if any) fails with `error.ConnectionResetByPeer`. Slots
+    /// are not returned to the free pool.
     pub fn closeSocket(self: *SimIO, fd: posix.fd_t) void {
         if (self.fd_paths.fetchRemove(fd)) |kv| {
             self.allocator.free(kv.value);
@@ -1409,7 +1414,7 @@ pub const SimIO = struct {
         if (sock.closed) return;
         sock.closed = true;
 
-        // Fail this side's parked recv first.
+        // Cancel this side's parked recv first.
         if (sock.parked_recv) |waiter| {
             sock.parked_recv = null;
             const wst = simState(waiter);
@@ -1417,7 +1422,7 @@ pub const SimIO = struct {
             wst.parked_socket_index = sentinel_index;
             // Pre-condition for schedule: in_flight stays true. heap_index
             // is already sentinel because waiter was parked, not queued.
-            self.scheduleCloseReset(waiter, .{ .recv = error.ConnectionResetByPeer }) catch unreachable;
+            self.scheduleCloseReset(waiter, .{ .recv = error.OperationCanceled }) catch unreachable;
         }
 
         // Fail partner's parked recv.
@@ -1457,8 +1462,10 @@ pub const SimIO = struct {
             return self.schedule(c, .{ .close = {} }, 0);
         }
 
-        if (self.slotForFd(op.fd)) |_| {
-            self.closeSocket(op.fd);
+        if (self.slotForFd(op.fd)) |slot| {
+            // Like IORING_OP_CLOSE, this does not end a recv parked on the
+            // socket: it keeps the socket open and can still fill its buffer.
+            if (self.sockets[slot].parked_recv == null) self.closeSocket(op.fd);
             try self.closed_fds.put(op.fd, {});
             return self.schedule(c, .{ .close = {} }, 0);
         }
