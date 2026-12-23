@@ -137,25 +137,44 @@ pub const SqliteBackend = struct {
         _ = sqlite.sqlite3_close(self.db);
     }
 
+    // Cached statements. One that is not reset keeps its transaction open, and
+    // this connection then cannot write once another one has written. So use
+    // them only through these three.
+
+    fn begin(stmt: *sqlite.Stmt, info_hash: *const [20]u8) *sqlite.Stmt {
+        end(stmt);
+        _ = sqlite.sqlite3_bind_blob(stmt, 1, info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        return stmt;
+    }
+
+    fn end(stmt: *sqlite.Stmt) void {
+        _ = sqlite.sqlite3_reset(stmt);
+    }
+
+    /// Runs a statement that returns no rows. Returns whether it worked.
+    fn finish(stmt: *sqlite.Stmt) bool {
+        defer end(stmt);
+        return sqlite.sqlite3_step(stmt) == sqlite.SQLITE_DONE;
+    }
+
     /// Record a completed piece.
     pub fn markComplete(self: *SqliteBackend, info_hash: [20]u8, piece_index: u32) !void {
-        _ = sqlite.sqlite3_reset(self.insert_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.insert_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        _ = begin(self.insert_stmt, &info_hash);
         _ = sqlite.sqlite3_bind_int(self.insert_stmt, 2, @intCast(piece_index));
 
-        if (sqlite.sqlite3_step(self.insert_stmt) != sqlite.SQLITE_DONE) {
+        if (!finish(self.insert_stmt)) {
             return error.SqliteInsertFailed;
         }
     }
 
     /// Batch-record multiple completed pieces in a single transaction.
     pub fn markCompleteBatch(self: *SqliteBackend, info_hash: [20]u8, piece_indices: []const u32) !void {
-        _ = sqlite.sqlite3_exec(self.db, "BEGIN", null, null, null);
+        if (sqlite.sqlite3_exec(self.db, "BEGIN IMMEDIATE", null, null, null) != sqlite.SQLITE_OK) {
+            return error.SqliteTransactionFailed;
+        }
+        errdefer _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
         for (piece_indices) |piece_index| {
-            self.markComplete(info_hash, piece_index) catch {
-                _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
-                return error.SqliteBatchFailed;
-            };
+            self.markComplete(info_hash, piece_index) catch return error.SqliteBatchFailed;
         }
         if (sqlite.sqlite3_exec(self.db, "COMMIT", null, null, null) != sqlite.SQLITE_OK) {
             return error.SqliteCommitFailed;
@@ -194,9 +213,8 @@ pub const SqliteBackend = struct {
         // delete and insert share a transaction so a concurrent reader
         // never observes a partial state where stale entries are gone but
         // the new set hasn't landed yet.
-        _ = sqlite.sqlite3_reset(self.delete_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.delete_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
-        if (sqlite.sqlite3_step(self.delete_stmt) != sqlite.SQLITE_DONE) {
+        _ = begin(self.delete_stmt, &info_hash);
+        if (!finish(self.delete_stmt)) {
             return error.SqliteDeleteFailed;
         }
 
@@ -214,12 +232,12 @@ pub const SqliteBackend = struct {
     /// Load completed pieces into a Bitfield.
     /// Returns the count of pieces loaded.
     pub fn loadCompletePieces(self: *SqliteBackend, info_hash: [20]u8, bitfield: *Bitfield) !u32 {
-        _ = sqlite.sqlite3_reset(self.query_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.query_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        const stmt = begin(self.query_stmt, &info_hash);
+        defer end(stmt);
 
         var count: u32 = 0;
-        while (sqlite.sqlite3_step(self.query_stmt) == sqlite.SQLITE_ROW) {
-            const piece_index: u32 = @intCast(sqlite.sqlite3_column_int(self.query_stmt, 0));
+        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+            const piece_index: u32 = @intCast(sqlite.sqlite3_column_int(stmt, 0));
             bitfield.set(piece_index) catch continue;
             count += 1;
         }
@@ -235,10 +253,9 @@ pub const SqliteBackend = struct {
         }
         errdefer _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
 
-        _ = sqlite.sqlite3_reset(self.delete_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.delete_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        _ = begin(self.delete_stmt, &info_hash);
 
-        if (sqlite.sqlite3_step(self.delete_stmt) != sqlite.SQLITE_DONE) {
+        if (!finish(self.delete_stmt)) {
             return error.SqliteDeleteFailed;
         }
 
@@ -269,27 +286,26 @@ pub const SqliteBackend = struct {
 
     /// Persist lifetime upload/download byte totals for a torrent.
     pub fn saveTransferStats(self: *SqliteBackend, info_hash: [20]u8, stats: TransferStats) !void {
-        _ = sqlite.sqlite3_reset(self.save_stats_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.save_stats_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        _ = begin(self.save_stats_stmt, &info_hash);
         _ = sqlite.sqlite3_bind_int64(self.save_stats_stmt, 2, @intCast(stats.total_uploaded));
         _ = sqlite.sqlite3_bind_int64(self.save_stats_stmt, 3, @intCast(stats.total_downloaded));
         _ = sqlite.sqlite3_bind_int64(self.save_stats_stmt, 4, @intCast(stats.total_wasted));
 
-        if (sqlite.sqlite3_step(self.save_stats_stmt) != sqlite.SQLITE_DONE) {
+        if (!finish(self.save_stats_stmt)) {
             return error.SqliteInsertFailed;
         }
     }
 
     /// Load lifetime upload/download byte totals for a torrent.
     pub fn loadTransferStats(self: *SqliteBackend, info_hash: [20]u8) TransferStats {
-        _ = sqlite.sqlite3_reset(self.load_stats_stmt);
-        _ = sqlite.sqlite3_bind_blob(self.load_stats_stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
+        const stmt = begin(self.load_stats_stmt, &info_hash);
+        defer end(stmt);
 
-        if (sqlite.sqlite3_step(self.load_stats_stmt) == sqlite.SQLITE_ROW) {
+        if (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
             return .{
-                .total_uploaded = @intCast(sqlite.sqlite3_column_int64(self.load_stats_stmt, 0)),
-                .total_downloaded = @intCast(sqlite.sqlite3_column_int64(self.load_stats_stmt, 1)),
-                .total_wasted = @intCast(sqlite.sqlite3_column_int64(self.load_stats_stmt, 2)),
+                .total_uploaded = @intCast(sqlite.sqlite3_column_int64(stmt, 0)),
+                .total_downloaded = @intCast(sqlite.sqlite3_column_int64(stmt, 1)),
+                .total_wasted = @intCast(sqlite.sqlite3_column_int64(stmt, 2)),
             };
         }
         return .{};

@@ -190,6 +190,8 @@ pub const TorrentStore = struct {
     statements: std.EnumArray(Query, *sqlite.Stmt),
     /// After `error.TorrentDamaged`: the field that was wrong.
     damaged_field: []const u8 = "",
+    /// See `failureText`.
+    failure: struct { buffer: [160]u8 = undefined, len: usize = 0 } = .{},
 
     /// Creates or upgrades the database if necessary.
     pub fn open(path: [*:0]const u8) !TorrentStore {
@@ -412,9 +414,25 @@ pub const TorrentStore = struct {
     /// is written. After `error.SqliteUnavailable` the same call may succeed
     /// later.
     pub fn apply(self: *TorrentStore, changes: []const Change) sqlite.Error!void {
+        self.failure.len = 0;
+        self.applyAll(changes) catch |err| {
+            // The rollback replaces the message, so keep it.
+            const message = std.mem.span(sqlite.sqlite3_errmsg(self.db));
+            self.failure.len = @min(message.len, self.failure.buffer.len);
+            @memcpy(self.failure.buffer[0..self.failure.len], message[0..self.failure.len]);
+            // SQLite may have rolled back already; then this fails harmlessly.
+            sqlite.exec(self.db, "ROLLBACK") catch {};
+            return err;
+        };
+    }
+
+    /// Why the last `apply` failed, in the words of SQLite.
+    pub fn failureText(self: *const TorrentStore) []const u8 {
+        return self.failure.buffer[0..self.failure.len];
+    }
+
+    fn applyAll(self: *TorrentStore, changes: []const Change) sqlite.Error!void {
         try sqlite.exec(self.db, "BEGIN IMMEDIATE");
-        // SQLite may have rolled back already; then this fails harmlessly.
-        errdefer sqlite.exec(self.db, "ROLLBACK") catch {};
         for (changes) |change| try self.applyOne(change);
         try sqlite.exec(self.db, "COMMIT");
     }

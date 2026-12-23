@@ -873,3 +873,28 @@ test "resume db tracker overrides isolated per torrent" {
     try std.testing.expectEqual(@as(usize, 1), overrides_b.len);
     try std.testing.expectEqualStrings("http://b.example.com/announce", overrides_b[0].url);
 }
+
+test "reading does not keep a transaction open that blocks later writes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/resume.db", .{tmp.sub_path}, 0);
+    var db = try ResumeDb.open(path);
+    defer db.close();
+    var other = try ResumeDb.open(path);
+    defer other.close();
+    const hash: [20]u8 = @splat(7);
+    var pieces = try Bitfield.init(std.testing.allocator, 8);
+    defer pieces.deinit(std.testing.allocator);
+
+    try db.saveTransferStats(hash, .{ .total_uploaded = 1 });
+    try db.markComplete(hash, 1);
+    _ = db.loadTransferStats(hash);
+    _ = try db.loadCompletePieces(hash, &pieces);
+    // The first connection cannot write from a transaction that began before
+    // this. SQLite answers SQLITE_BUSY then, however often one tries.
+    try other.markComplete(hash, 2);
+    try db.markComplete(hash, 3);
+    try db.markCompleteBatch(hash, &.{ 4, 5 });
+    try std.testing.expectEqual(5, try other.loadCompletePieces(hash, &pieces));
+}

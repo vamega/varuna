@@ -14,6 +14,10 @@ const Change = store_mod.Change;
 
 const log = std.log.scoped(.torrent_store);
 
+/// Say again that saving fails, so that it is not missed in a long log. This is
+/// about once a minute with the default delay.
+const failures_per_warning = 60;
+
 /// The number of a submitted change. They rise by one.
 pub const Ticket = u64;
 
@@ -159,7 +163,7 @@ pub const TorrentStoreWriter = struct {
                     self.applyWithRetries(&.{change}) catch |single_err| switch (single_err) {
                         error.GivenUp => return false,
                         error.SqliteRejected => {
-                            log.warn("the database refused to save: {t}", .{change});
+                            log.warn("the database refused to save {t}: {s}", .{ change, self.store.failureText() });
                             self.settle(1, .rejected);
                             continue;
                         },
@@ -175,22 +179,32 @@ pub const TorrentStoreWriter = struct {
 
     fn applyWithRetries(self: *TorrentStoreWriter, changes: []const Change) error{ GivenUp, SqliteRejected }!void {
         var attempts_after_stop: u32 = 0;
-        var reported = false;
+        var failures: u32 = 0;
         while (true) {
             self.store.apply(changes) catch |err| switch (err) {
                 error.SqliteRejected => return error.SqliteRejected,
                 error.SqliteUnavailable => {
-                    if (!reported) log.warn("cannot save torrents to the database now; trying again", .{});
-                    reported = true;
+                    if (failures % failures_per_warning == 0) {
+                        log.warn("cannot save torrents to the database: {s}. {d} changes wait, and are lost if the daemon ends now", .{
+                            self.store.failureText(), self.countWaiting(),
+                        });
+                    }
+                    failures += 1;
                     if (self.pauseBeforeRetry()) attempts_after_stop += 1;
                     if (attempts_after_stop < self.options.stop_attempts_max) continue;
                     log.warn("gave up saving torrents to the database", .{});
                     return error.GivenUp;
                 },
             };
-            if (reported) log.info("torrents are saved again", .{});
+            if (failures > 0) log.info("torrents are saved again", .{});
             return;
         }
+    }
+
+    fn countWaiting(self: *TorrentStoreWriter) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.submitted - self.settled;
     }
 
     /// Returns whether the writer is stopping.
