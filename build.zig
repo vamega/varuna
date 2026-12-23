@@ -540,6 +540,18 @@ pub fn build(b: *std.Build) void {
     test_dns_custom_integration_step.dependOn(&run_dns_custom_integration_tests.step);
     test_step.dependOn(&run_dns_custom_integration_tests.step);
 
+    // ── c-ares DNS backend tests ─────────────────────────────
+    // Also part of `test`, which runs every test of the active backend.
+    if (dns_backend == .c_ares) {
+        const dns_cares_tests = b.addTest(.{
+            .root_module = varuna_mod,
+            .filters = &.{"c-ares"},
+        });
+        const run_dns_cares_tests = b.addRunArtifact(dns_cares_tests);
+        const test_dns_cares_step = b.step("test-dns-cares", "Run focused c-ares DNS backend tests (needs -Ddns=c_ares)");
+        test_dns_cares_step.dependOn(&run_dns_cares_tests.step);
+    }
+
     // ── SO_BINDTODEVICE tests ────────────────────────────────
     const bind_device_tests = b.addTest(.{
         .root_module = b.createModule(.{

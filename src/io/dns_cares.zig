@@ -103,6 +103,9 @@ const c = struct {
     pub extern "c" fn ares_freeaddrinfo(ai: *ares_addrinfo) void;
     pub extern "c" fn ares_getsock(channel: *const ares_channel_t, socks: [*]ares_socket_t, numsocks: c_int) c_int;
     pub extern "c" fn ares_process_fd(channel: *ares_channel_t, read_fd: ares_socket_t, write_fd: ares_socket_t) void;
+    // Used only by tests.
+    pub extern "c" fn ares_set_servers_ports_csv(channel: *ares_channel_t, servers: [*:0]const u8) c_int;
+    pub extern "c" fn ares_queue_active_queries(channel: *const ares_channel_t) usize;
 };
 
 /// Async DNS resolver backed by c-ares, integrated with io_uring via POLL_ADD.
@@ -145,6 +148,8 @@ pub const DnsResolver = struct {
     /// caller-owned. Allocated only when `bind_device` is non-null;
     /// freed in `deinit`.
     bind_device_cell: ?*BindDeviceCell = null,
+    /// How long one lookup waits. Tests shorten it.
+    query_timeout_ms: i32 = default_query_timeout_ms,
 
     /// Maximum number of cached entries.
     const max_entries = dns_cache.Cache.default_capacity;
@@ -153,7 +158,7 @@ pub const DnsResolver = struct {
     const max_ares_fds = 16;
 
     /// c-ares query timeout in milliseconds.
-    const query_timeout_ms: c_int = 5000;
+    const default_query_timeout_ms: c_int = 5000;
 
     /// Result passed between the c-ares callback and the waiting caller.
     const QueryResult = struct {
@@ -173,7 +178,7 @@ pub const DnsResolver = struct {
         if (lib_rc != c.ARES_SUCCESS) return error.CaresLibraryInitFailed;
 
         var opts: c.ares_options = std.mem.zeroes(c.ares_options);
-        opts.timeout = query_timeout_ms;
+        opts.timeout = default_query_timeout_ms;
         opts.tries = 2;
 
         var channel: ?*c.ares_channel_t = null;
@@ -408,7 +413,7 @@ pub const DnsResolver = struct {
         // time and there's no way to drive it deterministically without
         // also virtualising c-ares' internal IO. Sim-time DNS is
         // tracked as follow-up work.
-        var deadline_ms: i32 = query_timeout_ms;
+        var deadline_ms: i32 = self.query_timeout_ms;
         const start_ts = Clock.realClock().nowMs();
 
         while (!result.done) {
@@ -460,7 +465,7 @@ pub const DnsResolver = struct {
 
             // Calculate remaining timeout
             const elapsed = Clock.realClock().nowMs() - start_ts;
-            deadline_ms = @intCast(@max(0, @as(i64, query_timeout_ms) - elapsed));
+            deadline_ms = @intCast(@max(0, @as(i64, self.query_timeout_ms) - elapsed));
             if (deadline_ms <= 0) return error.DnsTimeout;
 
             // Wait for events
@@ -837,4 +842,184 @@ test "c-ares socket callback with null user_data is a no-op" {
     // with null user_data must be a clean no-op.
     const rc = DnsResolver.caresSocketCreateCallback(@intCast(@as(c_int, -1)), 0, null);
     try std.testing.expectEqual(@as(c_int, 0), rc);
+}
+
+// ── Callback lifetime tests ──────────────────────────────
+//
+// c-ares keeps the callback argument until the query ends, which can be after
+// the lookup has timed out. These tests run each lookup on a stack they own.
+// After the lookup's thread has exited they fill that stack with a pattern, so
+// any later write through a pointer into it shows up as a changed byte.
+
+/// UDP DNS server on a kernel-assigned loopback port. It answers only when
+/// the test asks it to.
+const TestDnsServer = struct {
+    fd: posix.fd_t,
+    port: u16,
+
+    const answer_ip = [4]u8{ 192, 0, 2, 1 };
+
+    fn init() !TestDnsServer {
+        const fd = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+        errdefer posix.close(fd);
+
+        var addr = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+        try posix.bind(fd, &addr.any, addr.getOsSockLen());
+        var len: posix.socklen_t = addr.getOsSockLen();
+        try posix.getsockname(fd, &addr.any, &len);
+        return .{ .fd = fd, .port = addr.getPort() };
+    }
+
+    fn deinit(self: *TestDnsServer) void {
+        posix.close(self.fd);
+    }
+
+    fn useFrom(self: *const TestDnsServer, resolver: *DnsResolver) !void {
+        var buf: [32]u8 = undefined;
+        const csv = try std.fmt.bufPrintSentinel(&buf, "127.0.0.1:{d}", .{self.port}, 0);
+        try std.testing.expectEqual(c.ARES_SUCCESS, c.ares_set_servers_ports_csv(resolver.channel.?, csv));
+    }
+
+    /// Answer one query, or return false if none arrives in time. A queries
+    /// get `answer_ip`; other types get an empty answer.
+    fn answerOne(self: *TestDnsServer, timeout_ms: i32) !bool {
+        var pfd = [_]std.posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&pfd, timeout_ms) == 0) return false;
+
+        var buf: [512]u8 = undefined;
+        var from: posix.sockaddr.storage = undefined;
+        var from_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+        const received = linux.recvfrom(self.fd, &buf, buf.len, 0, @ptrCast(&from), &from_len);
+        try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(received));
+
+        // Keep the header and the question, and drop the EDNS record.
+        var end: usize = 12;
+        while (buf[end] != 0) end += 1 + @as(usize, buf[end]);
+        end += 5;
+        const is_a = std.mem.readInt(u16, buf[end - 4 ..][0..2], .big) == 1;
+        std.mem.writeInt(u16, buf[2..4], 0x8180, .big);
+        std.mem.writeInt(u16, buf[6..8], @intFromBool(is_a), .big);
+        @memset(buf[8..12], 0);
+        if (is_a) {
+            const record = [_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 } ++ answer_ip;
+            @memcpy(buf[end..][0..record.len], &record);
+            end += record.len;
+        }
+
+        const sent = linux.sendto(self.fd, &buf, end, 0, @ptrCast(&from), from_len);
+        try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(sent));
+        return true;
+    }
+};
+
+/// One lookup on a thread whose stack belongs to the test.
+const TestLookup = struct {
+    resolver: *DnsResolver,
+    host: []const u8,
+    stack: []align(std.heap.page_size_min) u8,
+    thread: std.c.pthread_t = undefined,
+    result: anyerror!net.Address = error.NotRun,
+    finished: std.atomic.Value(bool) = .init(false),
+
+    const stack_size = 1024 * 1024;
+    const pattern = 0xa5;
+
+    fn init(resolver: *DnsResolver, host: []const u8) !TestLookup {
+        const stack = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), stack_size);
+        return .{ .resolver = resolver, .host = host, .stack = stack };
+    }
+
+    fn deinit(self: *TestLookup) void {
+        std.testing.allocator.free(self.stack);
+    }
+
+    fn start(self: *TestLookup) !void {
+        var attr: std.c.pthread_attr_t = undefined;
+        try std.testing.expectEqual(posix.E.SUCCESS, std.c.pthread_attr_init(&attr));
+        defer _ = std.c.pthread_attr_destroy(&attr);
+        try std.testing.expectEqual(posix.E.SUCCESS, std.c.pthread_attr_setstack(&attr, self.stack.ptr, self.stack.len));
+        try std.testing.expectEqual(posix.E.SUCCESS, std.c.pthread_create(&self.thread, &attr, run, self));
+    }
+
+    fn run(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const self: *TestLookup = @ptrCast(@alignCast(arg.?));
+        self.result = self.resolver.resolve(std.testing.allocator, self.host, 80);
+        self.finished.store(true, .release);
+        return null;
+    }
+
+    /// Wait for the thread to exit. Nothing may use its stack after this.
+    fn join(self: *TestLookup) void {
+        _ = std.c.pthread_join(self.thread, null);
+        @memset(self.stack, pattern);
+    }
+
+    fn expectStackUntouched(self: *const TestLookup) !void {
+        for (self.stack, 0..) |byte, offset| {
+            if (byte == pattern) continue;
+            std.debug.print(
+                "lookup of '{s}' had returned, but its dead stack was written at offset {d}\n",
+                .{ self.host, offset },
+            );
+            return error.CallbackWroteToDeadStack;
+        }
+    }
+};
+
+test "c-ares deinit after a timed-out lookup does not write to its stack" {
+    var server = try TestDnsServer.init();
+    defer server.deinit();
+    var resolver = try DnsResolver.init(std.testing.allocator, .{});
+    try server.useFrom(&resolver);
+    resolver.query_timeout_ms = 50;
+
+    var lookup = try TestLookup.init(&resolver, "silent.test");
+    defer lookup.deinit();
+    try lookup.start();
+    lookup.join();
+    try std.testing.expectError(error.DnsTimeout, lookup.result);
+    try std.testing.expect(c.ares_queue_active_queries(resolver.channel.?) > 0);
+
+    resolver.deinit(std.testing.allocator);
+    try lookup.expectStackUntouched();
+}
+
+test "c-ares late reply handled by a later lookup does not write to the first one's stack" {
+    var server = try TestDnsServer.init();
+    defer server.deinit();
+    var resolver = try DnsResolver.init(std.testing.allocator, .{});
+    defer resolver.deinit(std.testing.allocator);
+    try server.useFrom(&resolver);
+
+    var late = try TestLookup.init(&resolver, "late.test");
+    defer late.deinit();
+    const full_timeout_ms = resolver.query_timeout_ms;
+    resolver.query_timeout_ms = 50;
+    try late.start();
+    late.join();
+    try std.testing.expectError(error.DnsTimeout, late.result);
+    try std.testing.expect(c.ares_queue_active_queries(resolver.channel.?) > 0);
+
+    // Reply to the A and AAAA queries that the first lookup gave up on. The
+    // replies wait in the channel's socket until another lookup reads them.
+    try std.testing.expect(try server.answerOne(1000));
+    try std.testing.expect(try server.answerOne(1000));
+    try late.expectStackUntouched();
+
+    var next = try TestLookup.init(&resolver, "next.test");
+    defer next.deinit();
+    resolver.query_timeout_ms = full_timeout_ms;
+    try next.start();
+    while (!next.finished.load(.acquire)) {
+        _ = server.answerOne(10) catch {};
+    }
+    next.join();
+
+    // The second lookup works, and no query is left, so the first lookup's
+    // callback has run.
+    const addr = try next.result;
+    const expected = net.Address.initIp4(TestDnsServer.answer_ip, 80);
+    try std.testing.expect(addr.eql(expected));
+    try std.testing.expectEqual(@as(usize, 0), c.ares_queue_active_queries(resolver.channel.?));
+    try late.expectStackUntouched();
 }
