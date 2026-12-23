@@ -179,6 +179,16 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return withCors(self.handleImportBanList(allocator, params));
             }
 
+            // After a start the torrents of the last run come back one by one. A
+            // change of one that is not here yet would be lost.
+            const names_torrents = std.mem.startsWith(u8, route_path, "/api/v2/torrents/") or
+                std.mem.startsWith(u8, route_path, "/api/v2/varuna/torrents/");
+            if (names_torrents and std.mem.eql(u8, request.method, "POST")) {
+                if (requireHashes(params)) |selection| {
+                    if (self.session_manager.isRestoring(selection)) return .{ .again = true };
+                }
+            }
+
             if (std.mem.startsWith(u8, route_path, "/api/v2/varuna/torrents/move")) {
                 return withCors(self.handleVarunaMove(allocator, request.method, route_path, params));
             }

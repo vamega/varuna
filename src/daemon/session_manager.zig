@@ -288,6 +288,22 @@ pub fn SessionManagerOf(comptime IO: type) type {
             });
         }
 
+        /// Whether one of these torrents of the last run is not here yet. `selection`
+        /// has hashes separated by `|`, or is `all`.
+        pub fn isRestoring(self: *Self, selection: []const u8) bool {
+            if (self.restorer == null) return false;
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, " \t\r\n"), "all")) return self.restoring.count() > 0;
+            var iter = std.mem.splitScalar(u8, selection, '|');
+            while (iter.next()) |item| {
+                var info_hash: [20]u8 = undefined;
+                const bytes = std.fmt.hexToBytes(&info_hash, std.mem.trim(u8, item, " \t\r\n")) catch continue;
+                if (bytes.len == info_hash.len and self.restoring.contains(info_hash)) return true;
+            }
+            return false;
+        }
+
         /// Add the torrents that the restorer has ready. The main loop calls
         /// this on each pass.
         pub fn tickRestore(self: *Self) void {

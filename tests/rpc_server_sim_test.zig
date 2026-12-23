@@ -163,11 +163,19 @@ const FakeWalk = struct {
     var lengths: []const usize = &.{};
     var fails: bool = false;
     var alive: u32 = 0;
+    /// How often the handler puts a request off before it answers it.
+    var put_off: u32 = 0;
+    var put_off_left: u32 = 0;
     /// The last character of each path that was asked for.
     var paths: std.ArrayList(u8) = .empty;
 
     fn respond(allocator: std.mem.Allocator, request: rpc.Request) rpc.Response {
         paths.append(testing.allocator, request.path[request.path.len - 1]) catch unreachable;
+        if (put_off_left > 0) {
+            put_off_left -= 1;
+            return .{ .again = true };
+        }
+        put_off_left = put_off;
         const walk = testing.allocator.create(FakeWalk) catch unreachable;
         walk.* = .{};
         alive += 1;
@@ -225,6 +233,7 @@ fn receiveParts(seed: u64, request: []const u8, leave_after: usize) !std.ArrayLi
         for (0..100_000) |_| {
             if (client.done or client.received >= leave_after) break;
             try io.tick(1);
+            try io.advance(std.time.ns_per_ms);
         } else return error.AnswerNotFinished;
     }
     try testing.expectEqual(0, FakeWalk.alive);
@@ -275,6 +284,30 @@ test "a reply in parts arrives whole, and the connection takes the next request"
             for (0..2) |_| try testing.expectEqualStrings(expected.items, try takeChunked(a, &rest));
             try testing.expectEqual(0, rest.len);
         }
+    }
+}
+
+test "a request that is put off is answered later, before the next one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    FakeWalk.fails = false;
+    FakeWalk.lengths = &.{ 7, 0, 3 };
+    FakeWalk.put_off = 2;
+    FakeWalk.put_off_left = 2;
+    defer {
+        FakeWalk.put_off = 0;
+        FakeWalk.put_off_left = 0;
+        FakeWalk.paths.clearAndFree(testing.allocator);
+    }
+    for (0..8) |seed| {
+        const request = "GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        var text = try receiveParts(seed, request, std.math.maxInt(usize));
+        defer text.deinit(testing.allocator);
+        try testing.expectEqualStrings("111222", FakeWalk.paths.items);
+        var rest: []const u8 = text.items;
+        for (0..2) |_| try testing.expectEqual(10, (try takeChunked(a, &rest)).len);
+        try testing.expectEqual(0, rest.len);
     }
 }
 

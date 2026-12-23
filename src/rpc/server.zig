@@ -17,6 +17,8 @@ const recv_buf_size = 8192;
 const header_buf_size = 512;
 const retained_recv_buf_limit = 256 * 1024;
 const max_request_size = 4 * 1024 * 1024; // 4 MiB max for torrent uploads
+/// See `Response.again`.
+const again_delay_ns = 20 * std.time.ns_per_ms;
 pub const response_header_inline_size = header_buf_size;
 
 /// Per-slot bump-arena slab size (Stage 2 zero-alloc plan, see
@@ -494,7 +496,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 return;
             };
             if (stream.out.written().len == 0 and !stream.done) {
-                self.submitPause(slot) catch self.closeClient(slot);
+                self.submitPause(slot, 0) catch self.closeClient(slot);
                 return;
             }
             self.sendPart(slot) catch self.closeClient(slot);
@@ -523,7 +525,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             try self.submitSend(slot);
         }
 
-        fn submitPause(self: *Self, slot: u8) !void {
+        fn submitPause(self: *Self, slot: u8, delay_ns: u64) !void {
             const client = &self.clients[slot];
             const op = &client.pause_op;
             op.server = self;
@@ -531,7 +533,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             op.gen = self.client_generations[slot];
             self.ops_in_flight += 1;
             errdefer self.ops_in_flight -= 1;
-            try self.io.timeout(.{ .ns = 0 }, &op.completion, op, apiPauseComplete);
+            try self.io.timeout(.{ .ns = delay_ns }, &op.completion, op, apiPauseComplete);
         }
 
         fn apiPauseComplete(
@@ -542,7 +544,9 @@ pub fn ApiServerOf(comptime IO: type) type {
             const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
             const self: *Self = @ptrCast(@alignCast(op.server));
             self.ops_in_flight -= 1;
-            if (self.isLiveClient(op.slot, op.gen)) self.stepStream(op.slot);
+            if (self.isLiveClient(op.slot, op.gen)) {
+                if (self.clients[op.slot].stream != null) self.stepStream(op.slot) else self.processBufferedRequest(op.slot);
+            }
             return .disarm;
         }
 
@@ -661,6 +665,10 @@ pub fn ApiServerOf(comptime IO: type) type {
             const handler_allocator = ensureRequestArena(self, client) catch self.allocator;
 
             const response = self.handler(handler_allocator, parsed.request);
+            if (response.again) {
+                self.submitPause(slot, again_delay_ns) catch self.closeClient(slot);
+                return;
+            }
 
             // The next request goes over this one, so not before the handler ends.
             const remaining = client.recv_offset - parsed.consumed_len;
@@ -772,6 +780,9 @@ pub const Response = struct {
     owned_body: ?[]u8 = null, // if set, freed after send
     extra_headers: ?[]const u8 = null, // optional extra headers (e.g. Set-Cookie)
     owned_extra_headers: ?[]u8 = null, // if set, freed after send
+    /// The request must wait for something. The server sends nothing, and gives
+    /// it to the handler again in a moment. The other fields are not used.
+    again: bool = false,
     /// If set, it makes the body, and the server frees it.
     stream: ?*BodyStream = null,
 };
