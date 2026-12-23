@@ -57,6 +57,14 @@ const Client = struct {
         self.received += n;
         return .rearm;
     }
+
+    /// Like `onRecv`, but what comes next does not overwrite what came.
+    fn onRecvKeep(ud: ?*anyopaque, c: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Client = @ptrCast(@alignCast(ud.?));
+        const action = onRecv(ud, c, result);
+        if (action == .rearm) c.op.recv.buf = self.buf[self.received..];
+        return action;
+    }
 };
 
 const Socket = struct {
@@ -122,6 +130,39 @@ test "nothing uses the server after deinit" {
                 return err;
             };
         }
+    }
+}
+
+/// The answer is made of the bytes of the request.
+fn echo(_: std.mem.Allocator, request: rpc.Request) rpc.Response {
+    return .{ .body = request.path };
+}
+
+test "a request stays whole when the next one has already come" {
+    const a = testing.allocator;
+    var io = try SimIO.init(a, .{});
+    defer io.deinit();
+    const server = try a.create(Server);
+    defer a.destroy(server);
+    server.* = try Server.init(a, &io, "127.0.0.1", 0);
+    defer server.deinit();
+    server.setHandler(echo);
+    const port = io.localAddress(server.listen_fd).?.getPort();
+    try server.submitAccept();
+
+    const client = try a.create(Client);
+    defer a.destroy(client);
+    client.* = .{ .fd = try Socket.open(&io) };
+    try client.connect(&io, port);
+    const requests = "GET /first HTTP/1.1\r\n\r\n" ++ "POST /second HTTP/1.1\r\n\r\n" ++ "PUT /3 HTTP/1.1\r\nConnection: close\r\n\r\n";
+    try io.send(.{ .fd = client.fd, .buf = requests }, &client.c, null, Client.ignore);
+    try io.recv(.{ .fd = client.fd, .buf = &client.buf }, &client.recv, client, Client.onRecvKeep);
+    for (0..100) |_| try io.tick(0);
+    io.closeSocket(client.fd);
+
+    const text = client.buf[0..client.received];
+    for ([_][]const u8{ "/first", "/second", "/3" }) |path| {
+        try testing.expectEqual(1, std.mem.count(u8, text, path));
     }
 }
 
