@@ -2601,12 +2601,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             try tc.pending_resume_durability.append(self.allocator, piece_index);
         }
 
-        /// A torrent has got a piece that it did not have.
-        pub fn pieceArrived(self: *Self, torrent_id: TorrentId, piece_index: u32) void {
-            if (self.getTorrentContext(torrent_id)) |tc| have.note(self, tc, piece_index);
-            for (self.rechecks.items) |rc| if (rc.torrent_id == torrent_id) rc.pieceArrived(piece_index);
-        }
-
         pub fn drainDurableResumePieces(
             self: *Self,
             torrent_id: TorrentId,

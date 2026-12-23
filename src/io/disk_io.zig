@@ -269,7 +269,6 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     // Duplicate completions (endgame) wrote the same bytes: no new dirty
     // state, and the first one already ran the lifecycle hook.
     if (!pt.completePiece(done.piece_index, piece_length)) return;
-    el.pieceArrived(done.torrent_id, done.piece_index);
 
     // The page cache holds the piece until the next `submitTorrentSync`;
     // only then may the resume DB say that we have it.

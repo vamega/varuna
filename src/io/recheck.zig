@@ -438,12 +438,6 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             }
         }
 
-        /// The torrent has downloaded, verified and stored this piece while the
-        /// recheck runs, which may have found it missing before.
-        pub fn pieceArrived(self: *Self, piece_index: u32) void {
-            self.markPieceComplete(piece_index);
-        }
-
         /// Request recheck teardown. Reads that still have CQEs pending are
         /// cancelled and drained before their buffers, ReadOps, and parent
         /// recheck storage are freed.
@@ -775,7 +769,6 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         /// Mark a piece complete (valid hash) and count its bytes.
         fn markPieceComplete(self: *Self, piece_index: u32) void {
-            if (self.complete_pieces.has(piece_index)) return;
             self.complete_pieces.set(piece_index) catch return;
             const piece_size = self.session.layout.pieceSize(piece_index) catch return;
             self.bytes_complete += piece_size;

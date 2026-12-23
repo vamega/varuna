@@ -858,6 +858,7 @@ const FakeEventLoop = struct {
     tc: *TorrentContext,
     hasher: ?*FakeHasher = null,
     accounted_download_bytes: u64 = 0,
+    has_new_pieces: bool = false,
     draining: bool = false,
     rechecks: std.ArrayList(*@import("recheck.zig").AsyncRecheck) = .empty,
     /// The pieces that the handler wanted to write to disk.
@@ -897,8 +898,6 @@ const FakeEventLoop = struct {
         if (torrent_id != self.torrent_id) return;
         self.accounted_download_bytes += dl_bytes;
     }
-
-    pub fn pieceArrived(_: *FakeEventLoop, _: TorrentId, _: u32) void {}
 
     pub fn markPieceAwaitingDurability(self: *FakeEventLoop, torrent_id: TorrentId, piece_index: u32) !void {
         _ = self;
