@@ -256,6 +256,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.cancelAndDrainMoveJobsForDeinit();
             self.cancelAndDrainDeleteJobsForDeinit();
 
+            if (self.shared_event_loop) |el| el.magnet_peers = null;
             // Sessions first: they cancel their requests with the executors.
             var iter = self.sessions.iterator();
             while (iter.next()) |entry| {
@@ -422,11 +423,22 @@ pub fn SessionManagerOf(comptime IO: type) type {
             errdefer self.allocator.destroy(session);
 
             const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
+            // Not in `init`, which returns the manager by value.
+            el.magnet_peers = .{ .context = self, .found = foundMagnetPeers };
             session.* = try TorrentSession.createFromMagnet(self.allocator, &el.random, magnet_uri, save_path, self.masquerade_as);
             errdefer session.deinit();
 
             try self.configureManagedSession(session);
             return try self.registerSession(session, options);
+        }
+
+        /// The DHT found peers for a hash that the event loop does not know.
+        fn foundMagnetPeers(context: *anyopaque, info_hash: [20]u8, peers: []const net.Address) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const session = self.sessions.get(&std.fmt.bytesToHex(info_hash, .lower)) orelse return;
+            if (session.state == .metadata_fetching) _ = session.addMagnetPeers(peers, false);
         }
 
         /// Add one or more qBittorrent-compatible `urls` entries.
@@ -1143,10 +1155,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             // A stopped torrent does not announce.
-            if (session.state != .downloading and session.state != .seeding) return;
+            switch (session.state) {
+                .downloading, .seeding, .metadata_fetching => {},
+                .checking, .paused, .stopped, .queued, .@"error" => return,
+            }
             session.scheduleReannounce() catch |err| switch (err) {
                 error.NoTrackers => {},
-                else => return err,
             };
         }
 
@@ -2340,6 +2354,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const owned_name = try self.allocator.dupe(u8, new_name);
             self.allocator.free(session.name);
             session.name = owned_name;
+            session.keep_name = true;
         }
 
         /// Toggle sequential download mode for a torrent (flip current value).
@@ -2461,6 +2476,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             const el = self.shared_event_loop orelse return 0;
+            if (session.state == .metadata_fetching) return session.addMagnetPeers(peers, false);
             const tid = session.torrent_id_in_shared orelse return 0;
 
             var added: usize = 0;

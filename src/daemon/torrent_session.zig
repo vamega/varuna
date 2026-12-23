@@ -17,8 +17,6 @@ const file_priority = @import("../torrent/file_priority.zig");
 const FilePriority = file_priority.FilePriority;
 const peer_id_mod = @import("../torrent/peer_id.zig");
 const magnet_mod = @import("../torrent/magnet.zig");
-const ut_metadata = @import("../net/ut_metadata.zig");
-const metadata_progress = @import("../net/metadata_progress.zig");
 const ResumeWriter = storage.resume_state.ResumeWriter;
 const ResumeDb = storage.resume_state.ResumeDb;
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
@@ -276,6 +274,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         tracker_requests: std.ArrayList(TrackerRequest) = .empty,
         announce_interval: std.atomic.Value(u32) = std.atomic.Value(u32).init(default_announce_interval_seconds),
         next_announce_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+        /// The event that no tracker has confirmed yet. The next announce
+        /// repeats it.
+        unconfirmed_event: ?tracker.announce.Request.Event = null,
+        /// Whether a tracker answered the current announce round.
+        announce_answered: bool = false,
+        /// Announce rounds since a tracker answered.
+        failed_announces: u5 = 0,
         /// One-shot request set only by explicit force-recheck fallback paths.
         /// Normal add/start/restart must not infer recheck from files on disk.
         startup_recheck_requested: bool = false,
@@ -388,9 +393,32 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // Magnet link state (BEP 9)
         is_magnet: bool = false,
         magnet_trackers: ?[]const []const u8 = null,
-        metadata_assembler: ?ut_metadata.MetadataAssembler = null,
-        /// Latest metadata fetch progress snapshot (updated during fetch).
-        metadata_fetch_progress: ?metadata_progress.FetchProgress = null,
+        /// Everyone who may have the metadata. They stay after a failed try,
+        /// because the seeder may be back later.
+        magnet_peers: std.ArrayList(MagnetPeer) = .empty,
+        /// The name is from the user or the link. As in qBittorrent, the metadata
+        /// does not change it.
+        keep_name: bool = false,
+
+        const MagnetPeer = struct {
+            address: net.Address,
+            /// The only peers that a private torrent may have (BEP 27).
+            from_tracker: bool,
+            /// The running fetch has it.
+            asked: bool = false,
+            failures: u5 = 0,
+            retry_time: i64 = 0,
+        };
+        const max_magnet_peers = 512;
+
+        /// Seconds until the first retry of an announce without an answer. It
+        /// doubles from there up to the announce interval.
+        const announce_retry_s: i64 = 30;
+        /// The same for each peer that did not give the metadata. The first retry
+        /// is soon: a client that connects to us at the same moment refuses our
+        /// connection, and would accept the next one.
+        const metadata_retry_s: i64 = 5;
+        const max_metadata_retry_s: i64 = 15 * 60;
 
         const TrackerRequest = struct {
             kind: Kind,
@@ -413,8 +441,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const owned_save_path = try allocator.dupe(u8, save_path);
             errdefer allocator.free(owned_save_path);
 
-            const owned_name = if (parsed.display_name) |dn|
-                try allocator.dupe(u8, dn)
+            const link_name = parsed.display_name orelse "";
+            const has_name = link_name.len > 0;
+            const owned_name = if (has_name)
+                try allocator.dupe(u8, link_name)
             else
                 try allocator.dupe(u8, &std.fmt.bytesToHex(parsed.info_hash, .lower));
             errdefer allocator.free(owned_name);
@@ -440,6 +470,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .peer_id = try peer_id_mod.generate(random, masquerade_as),
                 .tracker_key = tracker.announce.Request.generateKey(random),
                 .is_magnet = true,
+                .keep_name = has_name,
                 .magnet_trackers = if (trackers.len > 0) trackers else null,
             };
         }
@@ -502,7 +533,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 for (trackers) |tr| self.allocator.free(tr);
                 self.allocator.free(trackers);
             }
-            if (self.metadata_assembler) |*ma| ma.deinit();
+            self.magnet_peers.deinit(self.allocator);
             if (self.session) |loaded| loaded.deinit(self.allocator);
         }
 
@@ -524,19 +555,59 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 return;
             }
 
-            // A magnet link has nothing to load.
+            // A magnet link has nothing to load. See `advanceMagnet`.
             if (self.is_magnet and self.torrent_bytes.len == 0) {
                 self.state = .metadata_fetching;
-                self.background_init_done.store(true, .release);
+                self.unconfirmed_event = .started;
+                self.next_announce_time.store(0, .release);
+                for (self.magnet_peers.items) |*peer| {
+                    peer.asked = false;
+                    peer.failures = 0;
+                    peer.retry_time = 0;
+                }
                 return;
             }
+            self.startLoading();
+        }
 
+        /// Load the metainfo, the files and the resume state on a worker.
+        fn startLoading(self: *Self) void {
             self.state = .checking;
             self.start_failure = null;
             self.thread = std.Thread.spawn(.{}, startWorker, .{self}) catch {
                 self.state = .@"error";
                 return;
             };
+        }
+
+        /// Do what is due. The main loop calls this on every pass.
+        pub fn advance(self: *Self) void {
+            if (self.checkDiskFailure()) return;
+            switch (self.state) {
+                .checking => _ = self.integrateIntoEventLoop(),
+                .metadata_fetching => self.advanceMagnet(),
+                .downloading, .seeding, .paused, .stopped, .queued, .@"error" => {},
+            }
+            // A stop that came during the check: apply it before the torrent
+            // gets peers or announces.
+            self.applyPauseRequest();
+
+            const sel = self.shared_event_loop orelse return;
+            switch (self.state) {
+                .downloading, .seeding => if (self.pending_peers != null and sel.peer_count < sel.max_connections) {
+                    _ = self.addPeersToEventLoop();
+                },
+                .checking, .metadata_fetching => {},
+                .paused, .stopped, .queued, .@"error" => return,
+            }
+            // Do not wait for the tracker, which may take minutes to answer.
+            // Private torrents (BEP 27) are refused in `dhtRegisterPeers`.
+            if (self.dht_registered) return;
+            if (sel.dht_engine) |engine| {
+                if (!self.dhtRegisterPeers(engine)) return;
+                self.dht_registered = true;
+                std.log.info("DHT: registered {x} for peer search", .{self.info_hash[0..4].*});
+            }
         }
 
         pub fn pause(self: *Self) void {
@@ -718,10 +789,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn integrateIntoEventLoop(self: *Self) bool {
             // Snapshot state under lock, then release before starting async
             // operations whose completion callbacks will re-acquire the mutex.
-            const Action = enum { none, magnet_announce, metadata_fetch, recheck, skip_recheck };
+            const Action = enum { none, recheck, skip_recheck };
             var action: Action = .none;
             var sel_ptr: ?*EventLoop = null;
-            var peers_snapshot: ?[]const net.Address = null;
             var candidates: ?*const Bitfield = null;
 
             {
@@ -741,17 +811,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     return false;
                 };
 
-                if (self.state == .metadata_fetching) {
-                    if (self.pending_peers != null) {
-                        // Peers already collected (from async announces) — start metadata fetch
-                        action = .metadata_fetch;
-                        peers_snapshot = self.pending_peers orelse &[_]net.Address{};
-                    } else {
-                        // No peers yet — submit async tracker announces
-                        action = .magnet_announce;
-                    }
-                    self.background_init_done.store(false, .release);
-                } else if (self.state == .checking and self.session != null and self.shared_fds != null) {
+                if (self.state == .checking and self.session != null and self.shared_fds != null) {
                     if (self.startup_recheck_requested) {
                         self.startup_recheck_requested = false;
                         action = .recheck;
@@ -773,28 +833,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const sel = sel_ptr orelse return false;
 
             switch (action) {
-                .magnet_announce => {
-                    self.submitMagnetAnnounces();
-                    return true;
-                },
-                .metadata_fetch => {
-                    sel.startMetadataFetch(
-                        self.info_hash,
-                        self.peer_id,
-                        self.port,
-                        self.is_private,
-                        peers_snapshot.?,
-                        onMetadataFetchComplete,
-                        @ptrCast(self),
-                    ) catch {
-                        self.mutex.lock();
-                        defer self.mutex.unlock();
-                        self.state = .@"error";
-                        self.error_message = std.fmt.allocPrint(self.allocator, "failed to start async metadata fetch", .{}) catch null;
-                        return false;
-                    };
-                    return true;
-                },
                 .recheck => {
                     // A full recheck trusts nothing. Otherwise only the
                     // pieces in doubt are read, and the resume DB covers
@@ -1520,6 +1558,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (self.torrent_id_in_shared) |tid| sel.getSpeedStats(tid) else @import("../io/event_loop.zig").SpeedStats{}
             else
                 @import("../io/event_loop.zig").SpeedStats{};
+            const metadata = if (self.shared_event_loop) |sel|
+                if (sel.metadataFetchOf(self)) |fetch| fetch.progress() else null
+            else
+                null;
 
             // Transfer counters are fed by peer and web-seed bytes, but user-
             // visible completion must come from the verified piece tracker.
@@ -1596,11 +1638,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .scrape_downloaded = if (self.scrape_result) |sr| sr.downloaded else 0,
                 .category = self.category orelse "",
                 .tags = self.getTagsString(),
-                .metadata_size = if (self.metadata_fetch_progress) |p| p.metadata_size else 0,
-                .metadata_pieces_received = if (self.metadata_fetch_progress) |p| p.pieces_received else 0,
-                .metadata_pieces_total = if (self.metadata_fetch_progress) |p| p.pieces_total else 0,
-                .metadata_peers_attempted = if (self.metadata_fetch_progress) |p| p.peers_attempted else 0,
-                .metadata_peers_with_metadata = if (self.metadata_fetch_progress) |p| p.peers_with_metadata else 0,
+                .metadata_size = if (metadata) |p| p.metadata_size else 0,
+                .metadata_pieces_received = if (metadata) |p| p.pieces_received else 0,
+                .metadata_pieces_total = if (metadata) |p| p.pieces_total else 0,
+                .metadata_peers_attempted = if (metadata) |p| p.peers_attempted else 0,
+                .metadata_peers_with_metadata = if (metadata) |p| p.peers_with_metadata else 0,
                 .ratio_limit = self.ratio_limit,
                 .seeding_time_limit = self.seeding_time_limit,
                 .completion_on = self.completion_on,
@@ -1622,7 +1664,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     now
                 else
                     @max(self.last_activity, self.added_on),
-                .reannounce_in = if (stats_state == .downloading or stats_state == .seeding) @max(0, next_announce - now) else 0,
+                .reannounce_in = if (stats_state == .downloading or stats_state == .seeding or stats_state == .metadata_fetching) @max(0, next_announce - now) else 0,
                 .connections_limit = if (self.shared_event_loop) |sel| sel.max_peers_per_torrent else self.max_peers,
             };
         }
@@ -1924,11 +1966,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.next_announce_time.store(now + @as(i64, @intCast(interval)), .release);
         }
 
-        fn recordAnnounceResponseInterval(self: *Self, tracker_interval: u32) void {
-            if (tracker_interval == 0) return;
-            self.recordAnnounceSchedule(Clock.realClock().now(), tracker_interval);
-        }
-
         fn periodicAnnounceDue(self: *const Self, now: i64) bool {
             const next = self.next_announce_time.load(.acquire);
             return next == 0 or now >= next;
@@ -1950,19 +1987,20 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn trackerBytesLeft(self: *Self) u64 {
             if (self.piece_tracker) |*pt| return pt.bytesRemaining();
             if (self.session) |*session| return session.totalSize();
+            // The size is unknown, but 0 would mean that we are a seed.
+            if (self.torrent_bytes.len == 0 and self.is_magnet) return 16 * 1024;
             return self.total_size;
         }
 
         fn makeAnnounceRequest(self: *Self, event: ?tracker.announce.Request.Event) ?tracker.announce.Request {
             if (self.disable_trackers and !self.is_private) return null;
-            const session = &(self.session orelse return null);
             const speed_stats = if (self.shared_event_loop) |sel|
                 if (self.torrent_id_in_shared) |tid| sel.getSpeedStats(tid) else @import("../io/event_loop.zig").SpeedStats{}
             else
                 @import("../io/event_loop.zig").SpeedStats{};
             return .{
                 .announce_url = "",
-                .info_hash = session.metainfo.info_hash,
+                .info_hash = self.info_hash,
                 .peer_id = self.peer_id,
                 .port = self.port,
                 .uploaded = self.baseline_uploaded + speed_stats.ul_total,
@@ -2020,7 +2058,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleWantedCompletionAnnounce(self: *Self) !void {
-            const request = self.makeAnnounceRequest(self.trackerEventForWantedCompletion()) orelse return;
+            const request = self.makeAnnounceRequest(self.trackerEventForWantedCompletion() orelse self.unconfirmed_event) orelse return;
             if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
@@ -2032,7 +2070,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn scheduleReannounce(self: *Self) !void {
-            const request = self.makeAnnounceRequest(null) orelse return;
+            const request = self.makeAnnounceRequest(self.unconfirmed_event) orelse return;
             if (self.hasTrackerRequest(.announce)) return;
             try self.scheduleAnnounceJobs(request);
         }
@@ -2049,7 +2087,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleStoppedAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
-            if (self.session == null) return error.MissingSession;
             const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
@@ -2076,7 +2113,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn scheduleAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
-            if (self.session == null) return error.MissingSession;
             const tracker_urls = self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
@@ -2099,6 +2135,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             if (submitted == 0) return error.NoTrackers;
+            self.unconfirmed_event = base_request.event;
+            self.announce_answered = false;
             self.recordAnnounceSchedule(Clock.realClock().now(), self.announce_interval.load(.acquire));
         }
 
@@ -2135,32 +2173,58 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(context));
             self.trackerRequestEnded(.{ .udp = result.handle });
 
-            if (result.err) |_| return;
-            const body = result.body orelse return;
-            if (body.len < 20) return;
-
             const udp_mod = @import("../tracker/udp.zig");
-            const ann_resp = udp_mod.AnnounceResponse.decode(body) catch return;
-            const peers = ann_resp.parsePeers(self.allocator) catch return;
+            const body = if (result.err == null) result.body orelse "" else "";
+            const ann_resp = udp_mod.AnnounceResponse.decode(body) catch return self.announceFailed();
+            const peers = ann_resp.parsePeers(self.allocator) catch return self.announceFailed();
             defer self.allocator.free(peers);
+            self.announceAnswered(ann_resp.interval, peers);
+        }
 
+        /// A tracker answered an announce of this session.
+        fn announceAnswered(self: *Self, interval: u32, peers: []const tracker.announce.Peer) void {
             const el = self.shared_event_loop orelse return;
-
-            self.recordAnnounceResponseInterval(ann_resp.interval);
-
+            self.announce_answered = true;
+            self.failed_announces = 0;
+            self.unconfirmed_event = null;
+            self.recordAnnounceSchedule(Clock.realClock().now(), if (interval > 0) interval else self.announce_interval.load(.acquire));
             if (peers.len == 0) return;
+
             const addrs = self.allocator.alloc(net.Address, peers.len) catch return;
-            for (peers, 0..) |peer, i| {
-                addrs[i] = peer.address;
-            }
+            for (addrs, peers) |*addr, peer| addr.* = peer.address;
 
             self.mutex.lock();
             defer self.mutex.unlock();
-            const tid = self.torrent_id_in_shared orelse {
-                self.allocator.free(addrs);
+            if (self.torrent_id_in_shared) |tid| {
+                el.enqueueAnnounceResult(tid, addrs) catch self.allocator.free(addrs);
                 return;
-            };
-            el.enqueueAnnounceResult(tid, addrs) catch self.allocator.free(addrs);
+            }
+            defer self.allocator.free(addrs);
+            switch (self.state) {
+                .metadata_fetching => _ = self.addMagnetPeers(addrs, true),
+                // The metadata came first. The download starts with these.
+                .checking => self.addPendingPeers(addrs) catch {},
+                .downloading, .seeding, .paused, .stopped, .queued, .@"error" => {},
+            }
+        }
+
+        /// A tracker did not answer, or said no. If none of them did better, do
+        /// not wait for a whole interval.
+        fn announceFailed(self: *Self) void {
+            if (self.hasTrackerRequest(.announce)) return;
+            // Otherwise `announceAnswered` has set the time for the next round.
+            if (self.announce_answered) return;
+            const interval: i64 = self.announce_interval.load(.acquire);
+            const delay = @min(announce_retry_s << @min(self.failed_announces, 10), interval);
+            self.failed_announces +|= 1;
+            self.next_announce_time.store(Clock.realClock().now() + delay, .release);
+        }
+
+        fn addPendingPeers(self: *Self, addrs: []const net.Address) !void {
+            const old = self.pending_peers orelse &.{};
+            const all = try std.mem.concat(self.allocator, net.Address, &.{ old, addrs });
+            if (self.pending_peers) |peers| self.allocator.free(peers);
+            self.pending_peers = all;
         }
 
         fn udpStoppedAnnounceComplete(_: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {}
@@ -2168,7 +2232,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn announceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
             self.trackerRequestEnded(.{ .http = result.handle });
-            const body = result.body orelse return;
 
             // Stage 2 zero-alloc: parse the bencoded response into a stack-
             // allocated bump arena.  Typical announces are small (compact peer
@@ -2178,29 +2241,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // announce and the tracker is retried later — safe and bounded.
             var arena_buf: [tracker_announce_arena_bytes]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
-            const arena_alloc = fba.allocator();
 
-            const resp = tracker.announce.parseResponse(arena_alloc, body) catch return;
-            // No freeResponse needed — `fba` is stack-scoped.
-
-            const el = self.shared_event_loop orelse return;
-
-            self.recordAnnounceResponseInterval(resp.interval);
-
-            // Collect peer addresses for the event loop to pick up.
-            if (resp.peers.len == 0) return;
-            const addrs = self.allocator.alloc(net.Address, resp.peers.len) catch return;
-            for (resp.peers, 0..) |peer, i| {
-                addrs[i] = peer.address;
-            }
-
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            const tid = self.torrent_id_in_shared orelse {
-                self.allocator.free(addrs);
-                return;
-            };
-            el.enqueueAnnounceResult(tid, addrs) catch self.allocator.free(addrs);
+            const resp = tracker.announce.parseResponse(fba.allocator(), result.body orelse "") catch return self.announceFailed();
+            self.announceAnswered(resp.interval, resp.peers);
         }
 
         fn stoppedAnnounceComplete(_: *anyopaque, _: HttpExecutor.RequestResult) void {}
@@ -2308,291 +2351,130 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         // ── Magnet metadata fetching (BEP 9) ────────────────────
 
-        /// Submit async tracker announces for a magnet link via the ring-based
-        /// executors. Called from integrateIntoEventLoop on the main thread.
-        /// Callbacks accumulate peers; the last callback to finish triggers
-        /// metadata fetch.
-        fn submitMagnetAnnounces(self: *Self) void {
-            const tlog = std.log.scoped(.metadata_fetch);
-
-            self.metadata_fetch_progress = .{ .state = .announcing };
-
-            const tracker_urls = self.magnet_trackers orelse {
-                tlog.warn("magnet: no tracker URLs", .{});
-                self.mutex.lock();
-                defer self.mutex.unlock();
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "no tracker URLs in magnet link", .{}) catch null;
-                return;
-            };
-
-            var submitted: u32 = 0;
-
-            for (tracker_urls) |url| {
-                const request = tracker.announce.Request{
-                    .announce_url = url,
-                    .info_hash = self.info_hash,
-                    .peer_id = self.peer_id,
-                    .port = self.port,
-                    .left = 1, // we need metadata
-                    .key = self.tracker_key,
+        /// Look for peers, and ask them for the metadata. This has no end of
+        /// its own: a magnet link that nobody can serve stays in this state,
+        /// and the user may add trackers and peers at any time.
+        fn advanceMagnet(self: *Self) void {
+            const sel = self.shared_event_loop orelse return;
+            const now = Clock.realClock().now();
+            if (self.periodicAnnounceDue(now)) {
+                // Also if there is nobody to ask, or this would run on every pass.
+                self.recordAnnounceSchedule(now, 0);
+                self.scheduleReannounce() catch |err| switch (err) {
+                    error.NoTrackers => {},
                 };
+            }
 
-                // Try UDP first
-                if (self.udpAnnounceJob(request, magnetUdpAnnounceComplete)) |job| {
-                    self.submitUdpTrackerJob(job, .announce) catch continue;
-                    submitted += 1;
-                    continue;
+            self.askForMetadata(sel, now) catch |err| switch (err) {
+                error.TooManyMetadataFetches => {}, // wait for a turn
+                else => std.log.warn("magnet {s}: metadata fetch failed to start: {s}", .{ self.info_hash_hex, @errorName(err) }),
+            };
+        }
+
+        /// Hands every peer whose turn it is to the fetch.
+        fn askForMetadata(self: *Self, sel: *EventLoop, now: i64) !void {
+            var addrs: std.ArrayList(net.Address) = .empty;
+            defer addrs.deinit(self.allocator);
+            for (self.magnet_peers.items) |peer| {
+                if (!peer.asked and now >= peer.retry_time) try addrs.append(self.allocator, peer.address);
+            }
+            if (addrs.items.len == 0) return;
+            // First, because the calls below may already report the end.
+            self.markAsked(now, true);
+            // If this fails, their turn comes again after the fetch.
+            if (sel.metadataFetchOf(self)) |fetch| return fetch.addPeers(addrs.items);
+            errdefer self.markAsked(now, false);
+            try sel.startMetadataFetch(self.info_hash, self.peer_id, self.port, self.is_private, addrs.items, onMetadataFetchComplete, self);
+        }
+
+        fn markAsked(self: *Self, now: i64, asked: bool) void {
+            for (self.magnet_peers.items) |*peer| {
+                if (now >= peer.retry_time) peer.asked = asked;
+            }
+        }
+
+        /// Remember peers that may have the metadata. Returns how many are new.
+        pub fn addMagnetPeers(self: *Self, addrs: []const net.Address, from_tracker: bool) usize {
+            const before = self.magnet_peers.items.len;
+            next: for (addrs) |addr| {
+                if (addr.getPort() == 0) continue;
+                if (self.shared_event_loop) |sel| {
+                    if (sel.ban_list) |bans| if (bans.isBanned(addr)) continue;
                 }
-
-                // Fall back to HTTP
-                const built_url = tracker.announce.buildUrl(self.allocator, request) catch continue;
-                defer self.allocator.free(built_url);
-                self.submitTrackerJob(built_url, .announce, magnetHttpAnnounceComplete) catch continue;
-                submitted += 1;
+                for (self.magnet_peers.items) |*known| {
+                    if (!known.address.eql(addr)) continue;
+                    if (from_tracker) known.from_tracker = true;
+                    continue :next;
+                }
+                if (self.magnet_peers.items.len == max_magnet_peers) break;
+                self.magnet_peers.append(self.allocator, .{ .address = addr, .from_tracker = from_tracker }) catch break;
             }
-
-            if (submitted == 0) {
-                tlog.warn("magnet: failed to submit any tracker announces", .{});
-                self.mutex.lock();
-                defer self.mutex.unlock();
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "failed to submit magnet tracker announces", .{}) catch null;
-                return;
-            }
-
-            tlog.info("magnet: submitted {d} async tracker announces", .{submitted});
+            return self.magnet_peers.items.len - before;
         }
 
-        /// HTTP tracker announce callback for magnet links.
-        /// Accumulates peers and triggers metadata fetch when all jobs complete.
-        fn magnetHttpAnnounceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
-            const self: *Self = @ptrCast(@alignCast(context));
-            self.trackerRequestEnded(.{ .http = result.handle });
-            const body = result.body orelse {
-                self.finishMagnetAnnounceJob();
-                return;
-            };
-
-            // Per-announce stack arena — see `announceComplete`.
-            var arena_buf: [tracker_announce_arena_bytes]u8 = undefined;
-            var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
-            const arena_alloc = fba.allocator();
-
-            const resp = tracker.announce.parseResponse(arena_alloc, body) catch {
-                self.finishMagnetAnnounceJob();
-                return;
-            };
-
-            self.accumulateMagnetPeers(resp.peers);
-            self.finishMagnetAnnounceJob();
-        }
-
-        /// UDP tracker announce callback for magnet links.
-        fn magnetUdpAnnounceComplete(context: *anyopaque, result: UdpTrackerExecutor.RequestResult) void {
-            const self: *Self = @ptrCast(@alignCast(context));
-            self.trackerRequestEnded(.{ .udp = result.handle });
-            const body = result.body orelse {
-                self.finishMagnetAnnounceJob();
-                return;
-            };
-            if (body.len < 20) {
-                self.finishMagnetAnnounceJob();
-                return;
-            }
-
-            const udp_mod = @import("../tracker/udp.zig");
-            const ann_resp = udp_mod.AnnounceResponse.decode(body) catch {
-                self.finishMagnetAnnounceJob();
-                return;
-            };
-            const peers = ann_resp.parsePeers(self.allocator) catch {
-                self.finishMagnetAnnounceJob();
-                return;
-            };
-            defer self.allocator.free(peers);
-
-            self.accumulateMagnetPeers(peers);
-            self.finishMagnetAnnounceJob();
-        }
-
-        /// Accumulate peer addresses from a tracker response into pending_peers.
-        fn accumulateMagnetPeers(self: *Self, peers: []const tracker.announce.Peer) void {
-            if (peers.len == 0) return;
-
+        /// Runs on the event loop thread, when a peer has sent the metadata or
+        /// all of them have failed.
+        fn onMetadataFetchComplete(fetch: *AsyncMetadataFetch) void {
+            const self: *Self = @ptrCast(@alignCast(fetch.caller_ctx.?));
             self.mutex.lock();
             defer self.mutex.unlock();
+            defer self.shared_event_loop.?.endMetadataFetch(fetch);
 
-            // Append to existing pending_peers or create a new allocation
-            if (self.pending_peers) |existing| {
-                const new_len = existing.len + peers.len;
-                const expanded = self.allocator.realloc(existing, new_len) catch return;
-                for (peers, 0..) |peer, i| {
-                    expanded[existing.len + i] = peer.address;
+            const info_bytes = fetch.result_bytes orelse {
+                const now = Clock.realClock().now();
+                var asked: usize = 0;
+                for (self.magnet_peers.items) |*peer| {
+                    if (!peer.asked) continue;
+                    asked += 1;
+                    peer.asked = false;
+                    peer.retry_time = now + @min(metadata_retry_s << @min(peer.failures, 10), max_metadata_retry_s);
+                    peer.failures +|= 1;
                 }
-                self.pending_peers = expanded;
-            } else {
-                const addrs = self.allocator.alloc(net.Address, peers.len) catch return;
-                for (peers, 0..) |peer, i| {
-                    addrs[i] = peer.address;
-                }
-                self.pending_peers = addrs;
-            }
+                std.log.debug("magnet {s}: none of the {d} peers asked gave the metadata", .{ self.info_hash_hex, asked });
+                return;
+            };
+            self.useMetadata(info_bytes) catch |err| {
+                // The hash is right, so every other peer has the same bytes.
+                self.setErrorLocked("the metadata of this magnet link cannot be used: {s}", .{@errorName(err)});
+                self.cancelTrackerRequests();
+                self.stopDhtSearch();
+            };
         }
 
-        /// When all announces are done, signal the main loop to start the async metadata fetch.
-        fn finishMagnetAnnounceJob(self: *Self) void {
-            if (!self.hasTrackerRequest(.announce)) {
-                const tlog = std.log.scoped(.metadata_fetch);
-                const peer_count = if (self.pending_peers) |pp| pp.len else 0;
-                tlog.info("magnet: collected {d} peers from async announces", .{peer_count});
-                self.metadata_fetch_progress = .{ .state = .connecting };
-                // Signal the main loop to pick up peers and start metadata fetch
-                self.background_init_done.store(true, .release);
-            }
-        }
-
-        /// Callback from async metadata fetch completion. Runs on the event loop thread.
-        /// If metadata was successfully downloaded, continues with Session.load + recheck.
-        fn onMetadataFetchComplete(mf: *AsyncMetadataFetch) void {
-            const self: *Self = if (mf.caller_ctx) |ctx|
-                @ptrCast(@alignCast(ctx))
-            else
-                return;
-
-            const mlog = std.log.scoped(.metadata_fetch);
-            self.mutex.lock();
-            defer self.mutex.unlock();
-
-            const sel = self.shared_event_loop orelse {
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "event loop gone during metadata fetch", .{}) catch null;
-                return;
+        /// From here on this is an ordinary torrent. Caller must hold the mutex.
+        fn useMetadata(self: *Self, info_bytes: []const u8) !void {
+            const torrent_bytes = try self.buildTorrentBytes(info_bytes);
+            const loaded = session_mod.Session.load(self.allocator, torrent_bytes, self.save_path) catch |err| {
+                self.allocator.free(torrent_bytes);
+                return err;
             };
-
-            // Clean up the pending_peers (already consumed by AsyncMetadataFetch)
-            if (self.pending_peers) |pp| {
-                self.allocator.free(pp);
-                self.pending_peers = null;
-            }
-
-            const info_bytes = mf.result_bytes orelse {
-                mlog.warn("metadata fetch failed: no result", .{});
-                self.state = .@"error";
-                self.metadata_fetch_progress = .{ .state = .failed };
-                self.error_message = std.fmt.allocPrint(self.allocator, "metadata fetch failed: all peers exhausted", .{}) catch null;
-                // Clean up the fetch state
-                sel.metadata_fetch = null;
-                mf.destroy();
-                return;
-            };
-
-            self.metadata_fetch_progress = .{
-                .state = .completed,
-                .pieces_received = mf.assembler.piece_count,
-                .pieces_total = mf.assembler.piece_count,
-                .metadata_size = mf.assembler.total_size,
-                .peers_attempted = mf.peers_attempted,
-            };
-
-            // Build a minimal .torrent file wrapping the raw info dictionary
-            const torrent_bytes = self.buildTorrentBytes(info_bytes) catch |err| {
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "failed to build torrent: {s}", .{@errorName(err)}) catch null;
-                sel.metadata_fetch = null;
-                mf.destroy();
-                return;
-            };
-
-            // Clean up metadata fetch before continuing (frees assembler and info_bytes)
-            sel.metadata_fetch = null;
-            mf.destroy();
-
             self.torrent_bytes = torrent_bytes;
-
-            // Parse the torrent to update metadata fields
-            const metainfo = @import("../torrent/metainfo.zig");
-            const meta = metainfo.parse(self.allocator, torrent_bytes) catch |err| {
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "metadata parse failed: {s}", .{@errorName(err)}) catch null;
-                return;
-            };
-            defer metainfo.freeMetainfo(self.allocator, meta);
-
-            self.total_size = meta.totalSize();
-            self.piece_count = meta.pieceCount() catch 0;
-
-            if (self.is_magnet) {
-                const new_name = self.allocator.dupe(u8, meta.name) catch null;
-                if (new_name) |nn| {
-                    self.allocator.free(self.name);
-                    self.name = nn;
-                }
+            self.session = loaded;
+            const meta = &self.session.?.metainfo;
+            if (!self.keep_name) {
+                const name = try self.allocator.dupe(u8, meta.name);
+                self.allocator.free(self.name);
+                self.name = name;
             }
+            self.total_size = loaded.totalSize();
+            self.piece_count = loaded.pieceCount();
+            self.is_private = meta.private;
+            // The DHT has to search for the other hash of a hybrid torrent
+            // too, and for nothing if the torrent is private.
+            self.stopDhtSearch();
+            self.info_hash_v2 = meta.info_hash_v2;
+            std.log.info("magnet {s}: got the metadata of {s} ({d} bytes)", .{ self.info_hash_hex, self.name, self.total_size });
 
-            mlog.info("metadata downloaded: {s} ({d} bytes)", .{ self.name, self.total_size });
-
-            // Now do the normal Session.load + PieceStore.init path.
-            // This is similar to doStartBackground but runs on the event loop thread.
-            // The one-time file creation in PieceStore.init is an acceptable exception
-            // per the io_uring policy.
-            const session = session_mod.Session.load(self.allocator, torrent_bytes, self.save_path) catch |err| {
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "session load failed: {s}", .{@errorName(err)}) catch null;
-                return;
-            };
-            self.session = session;
-
-            // Same one-shot backend pattern as doStartBackground above —
-            // PieceStore.init now routes fallocate through the contract.
-            var init_io_meta = backend.initOneshotFor(IO, self.allocator) catch |err| {
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "init_io setup failed: {s}", .{@errorName(err)}) catch null;
-                return;
-            };
-            defer init_io_meta.deinit();
-            const store_result = PieceStore.init(self.allocator, &self.session.?, &init_io_meta);
-            if (store_result) |pstore| {
-                self.store = pstore;
-            } else |err| {
-                self.state = .@"error";
-                self.enterDiskError(.{ .operation = .open, .err = err });
-                return;
+            // Whoever had the metadata has the data too.
+            var addrs: std.ArrayList(net.Address) = .empty;
+            defer addrs.deinit(self.allocator);
+            for (self.magnet_peers.items) |peer| {
+                if (self.is_private and !peer.from_tracker) continue;
+                try addrs.append(self.allocator, peer.address);
             }
-
-            // Get shared file handles
-            const shared_fds = self.store.?.fileHandles(self.allocator) catch |err| {
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "file handles failed: {s}", .{@errorName(err)}) catch null;
-                return;
-            };
-            self.shared_fds = shared_fds;
-
-            if (!self.startup_recheck_requested) {
-                if (!self.finishStartupWithoutRecheckLocked()) {
-                    self.state = .@"error";
-                    self.error_message = std.fmt.allocPrint(self.allocator, "failed to initialize fresh metadata download", .{}) catch null;
-                }
-                return;
-            }
-
-            self.startup_recheck_requested = false;
-
-            // Explicit force-recheck fallback after metadata fetch verifies
-            // bytes before trusting any pieces.
-            self.state = .checking;
-            sel.startRecheck(
-                &self.session.?,
-                shared_fds,
-                0,
-                null,
-                onRecheckComplete,
-                @ptrCast(self),
-            ) catch {
-                self.state = .@"error";
-                self.error_message = std.fmt.allocPrint(self.allocator, "failed to start recheck after metadata fetch", .{}) catch null;
-                return;
-            };
+            self.magnet_peers.clearAndFree(self.allocator);
+            try self.addPendingPeers(addrs.items);
+            self.startLoading();
         }
 
         /// Build a minimal .torrent file wrapping the raw info dictionary.
@@ -2906,21 +2788,21 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
+        fn stopDhtSearch(self: *Self) void {
+            if (!self.dht_registered) return;
+            self.dht_registered = false;
+            const engine = self.shared_event_loop.?.dht_engine orelse return;
+            engine.cancelPeers(self.info_hash, self.dhtV2HashTruncated());
+        }
+
         /// Leave the event loop. Nothing on it calls this session afterwards.
         fn detachFromSharedEventLoop(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
             self.cancelTrackerRequests();
             const sel = self.shared_event_loop orelse return;
-            // Cancel any active metadata fetch for this session
-            if (sel.metadata_fetch) |mf| {
-                if (mf.caller_ctx) |ctx| {
-                    const mf_session: *Self = @ptrCast(@alignCast(ctx));
-                    if (mf_session == self) {
-                        sel.cancelMetadataFetch();
-                    }
-                }
-            }
+            if (sel.metadataFetchOf(self)) |fetch| sel.endMetadataFetch(fetch);
+            self.stopDhtSearch();
             // They read from fds and a session that the caller may free.
             _ = sel.cancelRechecksOf(self);
             if (self.torrent_id_in_shared) |tid| {
