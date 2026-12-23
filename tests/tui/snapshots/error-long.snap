@@ -1,0 +1,93 @@
+size 120x36
+--- text
+ ◆ varuna  ● online  127.0.0.1:8080   DHT 384   free 812 GiB                   ↓ 15.3 MiB/s of 20.0 MiB/s  ↑ 3.4 MiB/s
+╭ 1 Filters ─────────╮╭ 2 Torrents · 1 of 12 ──────────────────────────────────────────────────────────────────────────╮
+│ STATUS             ┃│   Name ▲                                    Progress     Done        Down          Up     Left │
+│  All            12 ┃│ ! blender-open-movies-collection            ━━━━━━━━━━  40.0%                                  │
+│  Downloading     6 ┃│                                                                                                │
+│  Seeding         3 ┃│                                                                                                │
+│  Completed       4 ┃│                                                                                                │
+│  Active          4 ┃│                                                                                                │
+│  Stalled         2 ┃│                                                                                                │
+│  Paused          2 ┃│                                                                                                │
+│  Checking        1 ┃│                                                                                                │
+│  Errored         1 ┃│                                                                                                │
+│                    ┃│                                                                                                │
+│ CATEGORIES         ┃│                                                                                                │
+│  no category     1 ┃│                                                                                                │
+│  archive         2 ┃│                                                                                                │
+│  audio           1 ┃│                                                                                                │
+│  linux           5 ┃│                                                                                                │
+│  video           3 ┃│                                                                                                │
+│                    ┃│                                                                                                │
+│ TAGS               ││                                                                                                │
+│  untagged        5 │╰─ / blender ────────────────────────────────────────────────────────────────────────────────────╯
+│  books           1 │╭ 3 General ─ Files ─ Trackers ─ Peers ──────────────────────────────────────────────────────────╮
+│  cc              2 ││ blender-open-movies-collection                                                                 │
+│  iso             4 ││ Error  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  40.0%  12.8 GiB of 32.0 GiB │
+│  lts             1 ││ storage unavailable: could not write /srv/torrents/blender-open-movies-collection/extras/�[2J  │
+╰────────────────────╯│ 日本語の長い名前のフォルダ/second folder with a long n…r name/scenes/making-of/Elephants Dream │
+╭ Speed ─────────────╮│ - Interviews with the Team (Director's Cut).mkv (piece 12345): StaleFileHandle after 3 retries │
+│ ↓ 15.3 MiB/s       ││                                                                                                │
+│                  █ ││ Down       0 B/s   12.8 GiB, no limit           Added      2026-11-30 10:53 UTC                │
+│                  █ ││ Up         0 B/s   0 B, no limit                Finished   never                               │
+│ ↑ 3.4 MiB/s        ││ Ratio      0.00                                 Pieces     2598 of 6144, 1.0 MiB each          │
+│                  █ ││ Time left  ∞                                    Tracker    https://torrent.ubuntu.com/announce │
+│                  █ ││ Swarm      12 connected, 81 seeds, 93 peers     Info hash  0000000000000000000000000000000000… │
+╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+ space pause/resume  a add  d remove  / search  s sort  m mark  c category  t tags  b limits  [ ] details       ? help
+--- styles
+.aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
+ffcccccccccfffffffffffggaaaaaaaaaaaaaaaaaaaagggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f.cccccc.............fg...aaaa.g....................................cccccccc.....cccc........cccc..........cc.....cccc.g
+fhhhhhhhhhhhhhhhhhiihfgjkjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjjjjjjjjjjjjkkkklllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..mmmmmmm.........c.fg................................................................................................g
+f....................fg................................................................................................g
+f.cccccccccc.........fg................................................................................................g
+f..ccccccccccc.....c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f....................fg................................................................................................g
+f.cccc...............fg................................................................................................g
+f..cccccccc........c.fggaaa.......gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f..................c.fffcnnnnnnnnnfcccccccfccccccccccfcccccccfffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f..................c.ff.nnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.................................................................f
+f..................c.ff.ooooo..mmmmmmmmmmmmmmmmmmmmmmmppppppppppppppppppppppppppppppppppp..............................f
+f..................c.ff.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..f
+fffffffffffffffffffffff.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm.f
+ffcccccffffffffffffffff.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm.f
+f.d.dddddddddd.......ff................................................................................................f
+f..................q.ff.cccc.......qqqqqqqqqqqqqqqqqqqqqqqqqq...........ccccc..........................................f
+f..................q.ff.cc.........bbbbbbbbbbbbbbbbbbbbb................cccccccc.......................................f
+f.e.eeeeeeeee........ff.ccccc...........................................cccccc.........................................f
+f..................b.ff.ccccccccc.......................................ccccccc........................................f
+f..................b.ff.ccccc...........................................ccccccccc......................................f
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccc..a.cccc..a.cccccccc..a.cccc..a.cccccc..aaa.ccccccc.......a.cccc
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#414868
+g fg=#7aa2f7
+h fg=#e4e9ff bg=#24283b
+i fg=#7982a9 bg=#24283b
+j fg=#e4e9ff bg=#2f3f6b bold
+k fg=#f7768e bg=#2f3f6b bold
+l fg=#3b4261 bg=#2f3f6b bold
+m fg=#f7768e
+n bold
+o fg=#f7768e bold
+p fg=#3b4261
+q fg=#7dcfff
