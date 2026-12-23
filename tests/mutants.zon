@@ -535,7 +535,7 @@
         .name = "space-of-wanted-file-not-taken",
         .file = "src/io/file_space.zig",
         .old = "if (!file.wanted or file.state != .sparse) continue;",
-        .new = "continue;",
+        .new = "if (file.wanted or file.state != .sparse) continue;",
     },
     .{
         .name = "space-taken-twice",
