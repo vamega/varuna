@@ -383,6 +383,23 @@ test "a removed tracker with an announce on its way hears stopped after it" {
     try TwoTrackers.expectLast(&t.second, "stopped");
 }
 
+test "removing a tracker leaves the announce to another one alone" {
+    var t: TwoTrackers = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.addBoth();
+    t.w.tracker.status = null;
+    try t.w.manager.forceReannounce(&t.hash);
+    try t.waitForAnnounces(2, 2);
+    const session = t.w.manager.sessions.get(&t.hash).?;
+
+    try t.w.manager.removeTrackers(&t.hash, &.{t.second_url});
+    session.announce_answered = false;
+    t.w.tracker.status = 200;
+    try t.waitForAnnounces(2, 3);
+    try testing.expect(session.announce_answered);
+}
+
 test "a tracker that never got an announce does not hear that it is removed" {
     var t: TwoTrackers = undefined;
     try t.init();
