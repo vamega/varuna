@@ -14,6 +14,42 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-23: Build The Terminal Client On libvaxis, Outside The Normal Build
+
+Context:
+`varuna-tui` needs a terminal library, and its screens must be testable without a person looking at them.
+
+Decision:
+- Use libvaxis for the client and Ghostty's terminal emulator for the test harness. Both are pinned by commit and hash, without a fork.
+- Build them only in a nested build with `-Dtui=client` or `-Dtui=harness`. `zig build` and `zig build test` neither fetch nor compile them.
+
+Reasoning:
+- Five libraries were tried with Zig 0.17.1. With zigzag, the runner-up, a torrent name with escape sequences erased the screen. libvaxis dropped them. Torrent names come from strangers.
+- The emulator shares no code with libvaxis except the Unicode tables, so the two do not hide each other's mistakes.
+- A lazy package is fetched as soon as `build.zig` asks for it, whatever step runs. Only a nested build keeps the daemon's build small.
+
+Follow-up triggers:
+- `zig build test` does not cover the client. A change to the WebAPI needs `zig build test-tui-pty` as well.
+
+### 2026-12-23: Stop One Torrent On A Disk Error
+
+Context:
+Disk errors were logged and dropped. A failed write was downloaded and written again without limit, a failed fsync was retried at the next interval, and a recheck counted unreadable pieces as missing.
+
+Decision:
+- One classification function (`disk_failure.classify`) and one failure path (`disk_io.failTorrent`, then `TorrentSession.checkDiskFailure`) serve every read, write, sync, and recheck.
+- Retries belong to the single operation: 250 ms, 1 s, 4 s, then the torrent stops. While any operation is waiting to retry, the torrent claims no new pieces, so the operations in flight bound the total.
+- A failed fsync is never retried. Linux may drop the dirty pages and report success the next time.
+- A torrent id is not reused while any write, read, sync, hash, or web-seed transfer that could carry it is in flight. This replaces a generation number in every key.
+- Only an fsync makes a piece eligible for the resume DB. A pause keeps the list of unsynced pieces, and resume verifies them.
+
+Reasoning:
+- Counting retries for each operation needs no reset rule: an operation that succeeds is gone. A torrent-wide counter must decide which success clears it.
+- A generation would have to pass through the pending-write map, the read list, the hasher queue, and the sync context. Checking for in-flight work is one function, and the only cost is an extra slot in the torrent list.
+
+Follow-up triggers:
+- Hung I/O or many torrents on one disk in practice: add per-operation deadlines, then group torrents by `st_dev`.
+
 ### 2026-04-02: Simplify TorrentSession To The Daemon Runtime Path
 
 Context:
@@ -737,3 +773,34 @@ Reasoning:
 Follow-up triggers:
 - If plaintext seeding is still hot under real swarm traffic, consider pooling the packed vectored send blocks or trying `sendmsg_zc`.
 - Keep the encrypted copy path unless MSE gains a separate framing/encryption strategy.
+
+### 2026-12-23: Refactoring Review Outcomes
+
+Context:
+An adversarial review of the architecture made twelve recommendations (R1 to R12) and found bugs that shared a few causes: the same text parsed in several places, and requests whose owner could disappear. The owner wants modular code that is hard to misuse, without a cost on hot paths.
+
+Decision:
+
+| Recommendation | Judgement | State |
+|---|---|---|
+| R1 one state machine for piece assignment | Accept | After the disk-error merge. The stall bug is fixed first |
+| R2 cancellable requests with a handle | Accept | After the disk-error merge |
+| R3 parse a request body once, by content type | Accept | In progress with API compatibility |
+| R4 one checked `Url` type, executor builds the Host header | Accept | Done, `src/net/url.zig` |
+| R5 pure response decoder | Accept | Next in the HTTP code |
+| R6 one module for HTTP text | Accept | Done, `src/net/http_text.zig`. `src/rpc/` moves after its branch merges |
+| R7 one path that applies preferences | Accept | In progress with API compatibility |
+| R8 table-driven `varuna-ctl` with exit codes | Accept | Done |
+| R9 JSON text type for names that are not UTF-8 | Accept | In progress with API compatibility |
+| R10 session lifecycle out of `main.zig` | Accept | After R2, together with the magnet fixes |
+| R11 merge the epoll pair and the kqueue pair | Accept, low priority | Later. `src/io/kqueue_waiters.zig` is already shared |
+| R12 guard rails and dead code | Accept in part | Done, except for the double close in `createListenSocket`: nothing called that function, so it was deleted |
+
+Reasoning:
+- `http_parse.appendRequest` is the only writer of HTTP requests, so the check against injected headers is there, and not in each caller.
+- Raw spaces in web seed URLs and redirects are sent as `%20`. The review suggested rejecting them, but such URLs are published and worked before. Control bytes are always rejected.
+- `ban --reason` was removed from `varuna-ctl`, because the API has no such field and the value was dropped without a message.
+- A login in a URL is accepted but not sent, as before.
+
+Follow-up triggers:
+- If a tracker or web seed needs a login from the URL, add an `Authorization` header in the executor.

@@ -123,6 +123,8 @@ const TorrentJsonBody = struct {
         try writeField(writer, "infohash_v1", stat.info_hash_hex[0..]);
         try writeField(writer, "infohash_v2", self.infohash_v2);
         try writeField(writer, "state", self.qbt_state);
+        // Varuna extension: why the torrent is in the "error" state.
+        try writeField(writer, "error_msg", stat.error_msg orelse "");
         try writeField(writer, "size", self.wanted_size);
         try writeField(writer, "total_size", stat.total_size);
         try writeField(writer, "progress", json_body.Fixed4{ .value = stat.progress });

@@ -1,4 +1,5 @@
 const std = @import("std");
+const http_text = @import("../net/http_text.zig");
 
 /// Parsed magnet link per BEP 9.
 ///
@@ -65,9 +66,11 @@ pub fn parse(allocator: std.mem.Allocator, uri: []const u8) ParseError!MagnetUri
             }
         } else if (std.mem.eql(u8, key, "dn")) {
             if (display_name) |old| allocator.free(old);
-            display_name = try percentDecode(allocator, value);
+            display_name = null;
+            display_name = try http_text.percentDecode(allocator, value, .space);
         } else if (std.mem.eql(u8, key, "tr")) {
-            const decoded = try percentDecode(allocator, value);
+            const decoded = try http_text.percentDecode(allocator, value, .space);
+            errdefer allocator.free(decoded);
             try trackers.append(allocator, decoded);
         }
     }
@@ -146,38 +149,6 @@ fn base32Val(c: u8) ?u5 {
     };
 }
 
-/// Percent-decode a URI component. Replaces '+' with space.
-fn percentDecode(allocator: std.mem.Allocator, input: []const u8) ParseError![]u8 {
-    var result = std.ArrayList(u8).empty;
-    errdefer result.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < input.len) {
-        if (input[i] == '%' and i + 2 < input.len) {
-            const hi = hexVal(input[i + 1]) orelse {
-                try result.append(allocator, input[i]);
-                i += 1;
-                continue;
-            };
-            const lo = hexVal(input[i + 2]) orelse {
-                try result.append(allocator, input[i]);
-                i += 1;
-                continue;
-            };
-            try result.append(allocator, (hi << 4) | lo);
-            i += 3;
-        } else if (input[i] == '+') {
-            try result.append(allocator, ' ');
-            i += 1;
-        } else {
-            try result.append(allocator, input[i]);
-            i += 1;
-        }
-    }
-
-    return result.toOwnedSlice(allocator);
-}
-
 /// Build a hex string from a 20-byte info hash.
 pub fn infoHashToHex(hash: [20]u8) [40]u8 {
     return std.fmt.bytesToHex(hash, .lower);
@@ -250,19 +221,6 @@ test "reject invalid hex characters" {
 
 test "reject wrong length info hash" {
     try std.testing.expectError(error.InvalidInfoHashLength, parse(std.testing.allocator, "magnet:?xt=urn:btih:aabb"));
-}
-
-test "percent decode handles edge cases" {
-    const decoded = try percentDecode(std.testing.allocator, "hello%20world%21");
-    defer std.testing.allocator.free(decoded);
-    try std.testing.expectEqualStrings("hello world!", decoded);
-}
-
-test "percent decode handles malformed sequences" {
-    // Incomplete percent sequence: treat '%' as literal
-    const decoded = try percentDecode(std.testing.allocator, "hello%2");
-    defer std.testing.allocator.free(decoded);
-    try std.testing.expectEqualStrings("hello%2", decoded);
 }
 
 test "infoHashToHex round trips" {

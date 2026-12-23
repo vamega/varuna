@@ -1,0 +1,185 @@
+//! An imitation of the daemon that lives in memory: a fixed set of torrents for
+//! snapshots and demonstrations, and a record of the actions that it was asked
+//! to do.
+const std = @import("std");
+const api = @import("api.zig");
+
+const Allocator = std.mem.Allocator;
+
+const T = struct {
+    name: []const u8,
+    state: []const u8,
+    size: i64,
+    progress: f64 = 1,
+    down: i64 = 0,
+    up: i64 = 0,
+    seeds: i64 = 0,
+    peers: i64 = 0,
+    eta: i64 = 8640000,
+    ratio: f64 = 0,
+    category: []const u8 = "",
+    tags: []const u8 = "",
+    tracker: []const u8 = "https://torrent.ubuntu.com/announce",
+    dl_limit: i64 = 0,
+};
+
+const mib = 1 << 20;
+const gib = 1 << 30;
+
+const torrents = [_]T{
+    .{ .name = "ubuntu-26.10-desktop-amd64.iso", .state = "downloading", .size = 6 * gib, .progress = 0.423, .down = 12 * mib + 300000, .up = 400 * 1024, .seeds = 81, .peers = 12, .eta = 312, .ratio = 0.05, .category = "linux", .tags = "iso, lts" },
+    .{ .name = "debian-13.2.0-amd64-netinst.iso", .state = "uploading", .size = 780 * mib, .up = 2 * mib, .seeds = 402, .peers = 7, .ratio = 3.41, .category = "linux", .tags = "iso", .tracker = "http://bttracker.debian.org:6969/announce" },
+    .{ .name = "archlinux-2026.12.01-x86_64.iso", .state = "stalledUP", .size = 1200 * mib, .seeds = 230, .ratio = 12.8, .category = "linux", .tags = "iso" },
+    .{ .name = "fedora-workstation-43-x86_64", .state = "pausedDL", .size = 2300 * mib, .progress = 0.12, .seeds = 40, .peers = 3, .category = "linux" },
+    .{ .name = "日本語のとても長い名前のファイル第一巻から第十二巻まで完全収録版.mkv", .state = "stalledDL", .size = 4 * gib + 300 * mib, .progress = 0.07, .seeds = 1, .eta = 8640000, .category = "video", .tracker = "udp://tracker.example.jp:1337/announce" },
+    .{ .name = "Big Buck Bunny (2008) [1080p] 🐰 Director's cut", .state = "uploading", .size = 928 * mib, .up = 31 * 1024, .seeds = 65, .peers = 4, .ratio = 1.02, .category = "video", .tags = "cc" },
+    // A stranger chose this name.
+    .{ .name = "evil\x1b[2J\x1b]0;owned\x07\u{9b}31m name \u{202e}gpj.exe", .state = "metaDL", .size = 0, .progress = 0, .tracker = "http://bad.example\x1b[31m/announce" },
+    .{ .name = "librivox-war-and-peace-complete-audiobook-64kbps-mp3-all-chapters-with-cover-and-notes", .state = "pausedUP", .size = 1700 * mib, .ratio = 0.98, .seeds = 12, .category = "audio", .tags = "books" },
+    .{ .name = "wikipedia_en_all_maxi_2026-11.zim", .state = "checkingDL", .size = 118 * gib, .progress = 0.66, .category = "archive" },
+    .{ .name = "openstreetmap-planet-261201.osm.pbf", .state = "downloading", .size = 84 * gib, .progress = 0.913, .down = 3 * mib, .up = 1 * mib, .seeds = 22, .peers = 31, .eta = 2 * 3600 + 420, .ratio = 0.44, .category = "archive", .dl_limit = 4 * mib, .tracker = "https://planet.openstreetmap.org/announce" },
+    .{ .name = "blender-open-movies-collection", .state = "missingFiles", .size = 32 * gib, .progress = 0.4, .category = "video", .tags = "cc" },
+    .{ .name = "nixos-26.11-x86_64-linux.iso", .state = "queuedDL", .size = 3 * gib, .progress = 0, .category = "linux", .tags = "iso" },
+};
+
+pub const properties =
+    \\{"save_path":"/srv/torrents/linux","creation_date":1790000000,"piece_size":1048576,"comment":"Ubuntu CD releases.ubuntu.com","created_by":"mktorrent 1.1","pieces_have":2598,"pieces_num":6144,"nb_connections":12,"peers_total":93,"seeds_total":81,"addition_date":1796000000,"completion_date":-1,"total_wasted":65536,"share_ratio":0.05}
+;
+pub const files =
+    \\[{"index":0,"name":"collection/Elephants Dream.mkv","size":815000000,"progress":1,"priority":1},
+    \\{"index":1,"name":"collection/Sintel 4K.mkv","size":5130000000,"progress":0.52,"priority":7},
+    \\{"index":2,"name":"collection/extras/日本語字幕.srt","size":91000,"progress":0,"priority":1},
+    \\{"index":3,"name":"collection/extras/\u001b[31mtrailer.mov","size":64000000,"progress":0,"priority":0},
+    \\{"index":4,"name":"collection/README.txt","size":2100,"progress":1,"priority":6}]
+;
+pub const trackers =
+    \\[{"url":"** [DHT] **","status":2,"num_seeds":4,"num_peers":9,"msg":""},
+    \\{"url":"https://torrent.ubuntu.com/announce","status":2,"num_seeds":81,"num_peers":12,"msg":""},
+    \\{"url":"udp://tracker.example.org:1337/announce","status":4,"num_seeds":-1,"num_peers":-1,"msg":"Connection timed out"}]
+;
+pub const peers =
+    \\{"rid":1,"full_update":true,"peers":{
+    \\"203.0.113.9:51413":{"ip":"203.0.113.9","port":51413,"client":"qBittorrent/5.1.2","flags":"D E","progress":1,"dl_speed":4300000,"up_speed":0},
+    \\"198.51.100.23:6881":{"ip":"198.51.100.23","port":6881,"client":"Transmission 4.0.6","flags":"D U X","progress":0.83,"dl_speed":910000,"up_speed":120000},
+    \\"[2001:db8::7]:6881":{"ip":"2001:db8::7","port":6881,"client":"bad\u001b[5mclient","flags":"u","progress":0.02,"dl_speed":0,"up_speed":31000}}}
+;
+
+pub const Daemon = struct {
+    mode: Mode = .normal,
+    password: []const u8 = "",
+    signed_in: bool = false,
+    /// Accepts the login and then refuses every request.
+    forgetful: bool = false,
+    /// More torrents than the fixed ones, for tests with long lists.
+    extra: usize = 0,
+    empty: bool = false,
+    /// "path body" of every action, one per line.
+    log: std.ArrayList(u8) = .empty,
+
+    pub const Mode = enum {
+        normal,
+        /// Nothing listens.
+        down,
+        /// Requests stay without an answer.
+        silent,
+    };
+
+    /// Returns null when there is no answer yet.
+    pub fn answer(self: *Daemon, gpa: Allocator, request: api.Request) Allocator.Error!?api.Response {
+        if (self.mode == .silent) return null;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const result: api.Result = blk: {
+            if (self.mode == .down) break :blk .{ .offline = "connection refused" };
+            if (request.kind == .login) {
+                const wanted = try api.form(a, &.{.{ .name = "password", .value = self.password }});
+                self.signed_in = std.mem.endsWith(u8, request.body, wanted);
+                break :blk try api.decode(a, .login, 200, if (self.signed_in) "Ok." else "Fails.");
+            }
+            if (self.password.len > 0 and (!self.signed_in or self.forgetful)) break :blk try api.decode(a, request.kind, 403, "Forbidden");
+            const body: []const u8 = switch (request.kind) {
+                .login => unreachable,
+                .sync => try self.maindata(a),
+                .general => properties,
+                .files => files,
+                .trackers => trackers,
+                .peers => peers,
+                .action => action: {
+                    try self.log.print(gpa, "{s} {s}", .{ request.path["/api/v2/".len..], request.body });
+                    if (request.file) |f| {
+                        try self.log.print(gpa, "file={s}", .{f});
+                        for (request.fields) |x| try self.log.print(gpa, " {s}={s}", .{ x.name, x.value });
+                    }
+                    try self.log.append(gpa, '\n');
+                    break :action "Ok.";
+                },
+            };
+            break :blk try api.decode(a, request.kind, 200, body);
+        };
+        return .{ .request = request, .arena = arena.state, .result = result };
+    }
+
+    fn maindata(self: *const Daemon, a: Allocator) Allocator.Error![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        self.writeMaindata(&out.writer) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn writeMaindata(self: *const Daemon, w: *std.Io.Writer) !void {
+        var j: std.json.Stringify = .{ .writer = w };
+        try j.beginObject();
+        try j.objectField("rid");
+        try j.write(1);
+        try j.objectField("full_update");
+        try j.write(true);
+        try j.objectField("torrents");
+        try j.beginObject();
+        if (!self.empty) for (0..torrents.len + self.extra) |i| {
+            const t = torrents[i % torrents.len];
+            var hash: [40]u8 = undefined;
+            _ = std.fmt.bufPrint(&hash, "{x:0>40}", .{i + 1}) catch unreachable;
+            try j.objectField(&hash);
+            var name_buf: [300]u8 = undefined;
+            const name = if (i < torrents.len) t.name else std.fmt.bufPrint(&name_buf, "{s} #{d}", .{ t.name, i }) catch t.name;
+            try j.write(.{
+                .name = name,
+                .state = t.state,
+                .size = t.size,
+                .progress = t.progress,
+                .dlspeed = t.down,
+                .upspeed = t.up,
+                .num_seeds = t.seeds,
+                .num_leechs = t.peers,
+                .eta = t.eta,
+                .ratio = t.ratio,
+                .priority = @as(i64, @intCast(i)),
+                .added_on = 1796000000 + @as(i64, @intCast(i)) * 3600,
+                .amount_left = @as(i64, @trunc(@as(f64, @floatFromInt(t.size)) * (1 - t.progress))),
+                .downloaded = @as(i64, @trunc(@as(f64, @floatFromInt(t.size)) * t.progress)),
+                .uploaded = @as(i64, @trunc(@as(f64, @floatFromInt(t.size)) * t.ratio)),
+                .dl_limit = t.dl_limit,
+                .up_limit = 0,
+                .category = t.category,
+                .tags = t.tags,
+                .tracker = t.tracker,
+                .save_path = "/srv/torrents",
+            });
+        };
+        try j.endObject();
+        try j.objectField("categories");
+        try j.write(.{ .linux = .{ .name = "linux" }, .video = .{ .name = "video" }, .audio = .{ .name = "audio" }, .archive = .{ .name = "archive" } });
+        try j.objectField("tags");
+        try j.write([_][]const u8{ "iso", "lts", "cc", "books" });
+        try j.objectField("server_state");
+        try j.write(.{
+            .dl_info_speed = 15 * mib + 300000,
+            .up_info_speed = 3 * mib + 440000,
+            .dl_rate_limit = 20 * mib,
+            .up_rate_limit = 0,
+            .dht_nodes = 384,
+            .free_space_on_disk = 812 * gib,
+        });
+        try j.endObject();
+    }
+};

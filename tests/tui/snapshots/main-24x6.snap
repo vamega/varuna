@@ -1,0 +1,22 @@
+size 24x6
+--- text
+ ◆ varuna  ↑ 3.4 MiB/s
+╭ 2 Torrents · 12 ─────╮
+│ ↑ archlinux-2026.12… ┃
+│ ↑ Big Buck Bunny (2… │
+╰──────────────────────╯
+ space pause/resume
+--- styles
+.aaaaaaaa..b.bbbbbbbbb
+ccaaaaaaaaaaaaaaaccccccc
+cdeddddddddddddddddddddc
+c.b....................c
+cccccccccccccccccccccccc
+.aaaaa.ffffffffffff
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a bold
+c fg=#7aa2f7
+d fg=#e4e9ff bg=#2f3f6b bold
+e fg=#7982a9 bg=#2f3f6b bold
+f fg=#7982a9

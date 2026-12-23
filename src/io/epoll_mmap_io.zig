@@ -28,6 +28,14 @@
 //!      to `BlockingOpPool`; the worker unmaps before resizing or closing.
 //!      The next read/write remaps at the new size.
 //!
+//! ## Disk errors can kill the process
+//!
+//! A page fault that the disk cannot serve (EIO, or a full disk behind a
+//! sparse file) or that lies past the end of a file truncated by another
+//! program raises SIGBUS in the `memcpy`. There is no handler, so every
+//! torrent stops, not just the affected one. The non-mmap backends return
+//! an error instead; see `disk_io.zig`.
+//!
 //! ## Page-fault discussion (deliberate MVP limitation)
 //!
 //! Page faults can block the EL thread. That is an explicit limitation of
@@ -120,6 +128,7 @@ pub const Config = struct {
     /// Worker pool used by blocking syscall-shaped ops. The mmap strategy
     /// keeps normal read/write on mappings, but explicit file, metadata,
     /// copy, and socket setup syscalls must not run on the event-loop thread.
+    /// `init` rejects 0: file operations would never complete.
     file_pool_workers: u32 = 4,
     file_pool_pending_capacity: u32 = 256,
 };
@@ -272,6 +281,7 @@ pub const EpollMmapIO = struct {
     requeue_write_front: ?*Completion = null,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !EpollMmapIO {
+        if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
         const epoll_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
         switch (linux.errno(epoll_rc)) {
             .SUCCESS => {},
@@ -1502,6 +1512,10 @@ fn testCallback(
     ctx.calls += 1;
     ctx.last_result = result;
     return .disarm;
+}
+
+test "EpollMmapIO rejects a file pool without workers" {
+    try std.testing.expectError(error.NoFilePoolWorkers, EpollMmapIO.init(std.testing.allocator, .{ .file_pool_workers = 0 }));
 }
 
 test "EpollMmapIO init / deinit succeeds" {

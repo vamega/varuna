@@ -1,0 +1,68 @@
+size 80x24
+--- text
+ ◆ varuna  ● online  127.0.0.1:8080                  ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
+╭ 1 Filters ─────────╮╭ 2 Torrents · 3 of 12 · Seeding ────────────────────────╮
+│ STATUS             ┃│   Name ▲                  Done        Down          Up │
+│  All            12 ┃│ ↑ archlinux-2026.12.01…   100%                         │
+│  Downloading     6 ┃│ ↑ Big Buck Bunny (2008…   100%              31.0 KiB/s │
+│  Seeding         3 ┃│ ↑ debian-13.2.0-amd64-…   100%               2.0 MiB/s │
+│  Completed       4 ┃│                                                        │
+│  Active          4 ┃│                                                        │
+│  Stalled         2 ┃│                                                        │
+│  Paused          2 ┃│                                                        │
+│  Checking        1 ┃│                                                        │
+│  Errored         1 ┃│                                                        │
+│                    ┃│                                                        │
+│ CATEGORIES         ┃│                                                        │
+│  no category     1 │╰────────────────────────────────────────────────────────╯
+│  archive         2 │╭ 3 General ─ Files ─ Trackers ─ Peers ──────────────────╮
+│  audio           1 ││ archlinux-2026.12.01-x86_64.iso                        │
+│  linux           5 ││ Seeding  ━━━━━━━━━━━━━━━━━━━  100%  1.2 GiB of 1.2 GiB │
+│  video           3 ││ Down       0 B/s   1.2 GiB, no limit                   │
+│                    ││ Up         0 B/s   15.0 GiB, no limit                  │
+│ TAGS               ││ Ratio      12.80                                       │
+│  untagged        5 ││ Time left  done                                        │
+╰────────────────────╯╰────────────────────────────────────────────────────────╯
+ j/k choose  enter to list  / search  tab pane                          ? help
+--- styles
+.aaaaaaaa..bbcccccc..cccccccccccccc..................d.dddddddddd..e.eeeeeeeee
+ffaaaaaaaaafffffffffffggccccccccccccccccccccccccccccccgggggggggggggggggggggggggg
+f.cccccc.............fg...aaaa.f..................cccc........cccc..........cc.g
+f.................cc.fghihhhhhhhhhhhhhhhhhhhhhhhhhjjjjhhhhhhhhhhhhhhhhhhhhhhhhhg
+f..................c.fg.e.........................cccc..............bbbbbbbbbb.g
+fkkkkkkkkkkkkkkkkkklkfg.e.........................cccc...............bbbbbbbbb.g
+f..................c.fg........................................................g
+f..................c.fg........................................................g
+f..................c.fg........................................................g
+f..................c.fg........................................................g
+f..................c.fg........................................................g
+f..mmmmmmm.........c.fg........................................................g
+f....................fg........................................................g
+f.cccccccccc.........fg........................................................g
+f..ccccccccccc.....c.fgggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f..................c.fggcnnnnnnnnngcccccccgccccccccccgcccccccggggggggggggggggggg
+f..................c.fg.nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn........................g
+f..................c.fg.ooooooo..ccccccccccccccccccc...........................g
+f..................c.fg.cccc.......ppppppppppppppppppppppppp...................g
+f....................fg.cc.........bbbbbbbbbbbbbbbbbbbbbbbbbb..................g
+f.cccc...............fg.ccccc..................................................g
+f..cccccccc........c.fg.ccccccccc..............................................g
+ffffffffffffffffffffffgggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+.aaa.cccccc..aaaaa.ccccccc..a.cccccc..aaa.cccc..........................a.cccc
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#7aa2f7
+g fg=#414868
+h fg=#e4e9ff bg=#24283b
+i fg=#7982a9 bg=#24283b bold
+j fg=#7982a9 bg=#24283b
+k fg=#e4e9ff bg=#2f3f6b bold
+l fg=#7982a9 bg=#2f3f6b bold
+m fg=#f7768e
+n bold
+o fg=#7982a9 bold
+p fg=#7dcfff

@@ -175,11 +175,11 @@ test "memory safety validation: seed span read tracks more than eight spans safe
         .hostility = .none,
         .seed = 0x5eed_9009,
         .max_ops_per_tick = 16,
-        .faults = .{ .read_error_probability = 1.0 },
     });
     var el = try EventLoop.initBareWithIO(std.testing.allocator, sim, 0);
     defer el.deinit();
 
+    // SimIO reads nothing from fds it does not know, so every span fails.
     const fds = [_]posix.fd_t{ 100, 101, 102, 103, 104, 105, 106, 107, 108 };
     const torrent_id = try el.addTorrentContext(.{
         .session = &session,
@@ -205,8 +205,7 @@ test "memory safety validation: seed span read tracks more than eight spans safe
     varuna.io.seed_handler.servePieceRequest(&el, slot, &request);
 
     try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
-    try std.testing.expectEqual(@as(usize, 9), el.pending_reads.items[0].expected_read_lengths.len);
-    try std.testing.expectEqual(@as(usize, 9), el.pending_reads.items[0].reads_remaining);
+    try std.testing.expectEqual(@as(u32, 9), el.pending_reads.items[0].spans_remaining);
     try std.testing.expectEqual(@as(u32, 9), el.io.pending_len);
 
     try el.io.tick(1);
@@ -256,11 +255,11 @@ test "memory safety validation: seed span failed read keeps buffer until sibling
         .hostility = .none,
         .seed = 0x5eed_717e,
         .max_ops_per_tick = 1,
-        .faults = .{ .read_error_probability = 1.0 },
     });
     var el = try EventLoop.initBareWithIO(std.testing.allocator, sim, 0);
     defer el.deinit();
 
+    // SimIO reads nothing from fds it does not know, so every span fails.
     const fds = [_]posix.fd_t{ 100, 101 };
     const torrent_id = try el.addTorrentContext(.{
         .session = &session,
@@ -286,7 +285,7 @@ test "memory safety validation: seed span failed read keeps buffer until sibling
     varuna.io.seed_handler.servePieceRequest(&el, slot, &request);
 
     try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
-    try std.testing.expectEqual(@as(usize, 2), el.pending_reads.items[0].reads_remaining);
+    try std.testing.expectEqual(@as(u32, 2), el.pending_reads.items[0].spans_remaining);
     try std.testing.expectEqual(@as(u32, 2), el.io.pending_len);
 
     const original_piece_buffer = el.pending_reads.items[0].piece_buffer;
@@ -296,7 +295,7 @@ test "memory safety validation: seed span failed read keeps buffer until sibling
 
     try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
     try std.testing.expectEqual(original_piece_buffer, el.pending_reads.items[0].piece_buffer);
-    try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items[0].reads_remaining);
+    try std.testing.expectEqual(@as(u32, 1), el.pending_reads.items[0].spans_remaining);
     try std.testing.expectEqual(@as(u32, 1), el.io.pending_len);
     try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.retained_heap_bytes);
 
@@ -362,25 +361,16 @@ test "memory safety validation: metainfo allocation failure can clean up uniniti
 }
 
 test "memory safety validation: UDP tracker rejects host longer than fixed job buffer" {
-    const udp = varuna.tracker.udp;
     const UdpExecutor = varuna.tracker.udp_executor.UdpTrackerExecutorOf(SimIO);
 
-    const host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    comptime std.debug.assert(host.len == 300);
+    const text: [312]u8 = "udp://".* ++ @as([300]u8, @splat('a')) ++ ":6969/".*;
+    try std.testing.expectError(error.InvalidUrl, varuna.net.Url.parse(&text));
 
-    const parsed = udp.parseUdpUrl("udp://" ++ host ++ ":6969/announce").?;
     var job = UdpExecutor.Job{
         .context = undefined,
         .on_complete = undefined,
     };
-
-    try std.testing.expectEqual(@as(u16, 6969), parsed.port);
-    try std.testing.expectEqual(@as(usize, 300), parsed.host.len);
-    try std.testing.expectError(error.HostTooLong, job.setHost(parsed.host));
+    try std.testing.expectError(error.HostTooLong, job.setHost(text[6..306]));
 }
 
 test "memory safety validation: RPC Content-Length overflow returns request too large" {

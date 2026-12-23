@@ -385,35 +385,6 @@ pub fn responseTransactionId(buf: []const u8) ?u32 {
     return std.mem.readInt(u32, buf[4..8], .big);
 }
 
-// ── URL parsing ─────────────────────────────────────────
-
-pub const ParsedUdpUrl = struct {
-    host: []const u8,
-    port: u16,
-};
-
-pub fn parseUdpUrl(url: []const u8) ?ParsedUdpUrl {
-    const after_scheme = if (std.mem.startsWith(u8, url, "udp://"))
-        url[6..]
-    else
-        return null;
-
-    // Strip trailing path (e.g., /announce)
-    const host_port = if (std.mem.indexOfScalar(u8, after_scheme, '/')) |slash|
-        after_scheme[0..slash]
-    else
-        after_scheme;
-
-    // Split host:port
-    if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |colon| {
-        const host = host_port[0..colon];
-        const port = std.fmt.parseUnsigned(u16, host_port[colon + 1 ..], 10) catch return null;
-        return .{ .host = host, .port = port };
-    }
-
-    return null; // No port
-}
-
 // ── Tests ───────────────────────────────────────────────
 
 test "encode and decode connect request" {
@@ -724,30 +695,6 @@ test "parse compact IPv6 peers" {
 
     try std.testing.expectEqual(@as(usize, 1), peers.len);
     try std.testing.expectEqual(@as(u16, 6881), peers[0].address.getPort());
-}
-
-test "parse udp tracker url" {
-    const parsed = parseUdpUrl("udp://tracker.example.com:6969/announce").?;
-    try std.testing.expectEqualStrings("tracker.example.com", parsed.host);
-    try std.testing.expectEqual(@as(u16, 6969), parsed.port);
-}
-
-test "parse udp url without path" {
-    const parsed = parseUdpUrl("udp://tracker.example.com:1337").?;
-    try std.testing.expectEqualStrings("tracker.example.com", parsed.host);
-    try std.testing.expectEqual(@as(u16, 1337), parsed.port);
-}
-
-test "parse non-udp url returns null" {
-    try std.testing.expect(parseUdpUrl("http://tracker.example.com:6969") == null);
-}
-
-test "url scheme detection" {
-    try std.testing.expect(parseUdpUrl("udp://tracker:6969") != null);
-    try std.testing.expect(parseUdpUrl("http://tracker:6969") == null);
-    try std.testing.expect(parseUdpUrl("https://tracker:6969") == null);
-    try std.testing.expect(parseUdpUrl("wss://tracker:6969") == null);
-    try std.testing.expect(parseUdpUrl("") == null);
 }
 
 test "response action extraction" {

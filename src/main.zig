@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const varuna = @import("varuna");
 
 const fs = @import("fs_compat");
-const net = @import("net_compat");
 const posix = @import("posix_compat");
 const thread = @import("thread_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -370,6 +369,7 @@ fn runDaemonWithBackend(
                 var iter = session_manager.sessions.iterator();
                 while (iter.next()) |entry| {
                     const sess = entry.value_ptr.*;
+                    if (sess.checkDiskFailure()) continue;
                     // Phase 1: background init done, start async recheck on event loop
                     if (sess.background_init_done.load(.acquire) and sess.state == .checking) {
                         _ = sess.integrateIntoEventLoop();
@@ -466,7 +466,7 @@ fn runDaemonWithBackend(
         // Also tick when the DHT/uTP UDP socket is open so DHT bootstrap
         // messages and incoming datagrams are processed even without TCP peers.
         // Always tick during drain so the drain timeout and completion checks run.
-        const has_io = is_draining or session_manager.hasActiveMoveJobs() or session_manager.hasActiveDeleteJobs() or shared_el.peer_count > 0 or shared_el.listen_fd >= 0 or shared_el.udp_fd >= 0 or shared_el.rechecks.items.len > 0 or shared_el.metadata_fetch != null or shared_el.timer_pending;
+        const has_io = is_draining or session_manager.hasActiveMoveJobs() or session_manager.hasActiveDeleteJobs() or shared_el.peer_count > 0 or shared_el.listen_fd >= 0 or shared_el.udp_fd >= 0 or shared_el.rechecks.items.len > 0 or shared_el.retired_stores.items.len > 0 or shared_el.metadata_fetch != null or shared_el.timer_pending;
         if (has_io) {
             session_manager.tickMoveJobs();
             session_manager.tickDeleteJobs();
@@ -719,57 +719,6 @@ fn initApiServer(
             return err;
         };
     }
-}
-
-/// Create a non-blocking listen socket for accepting inbound peer connections.
-/// Tries each port in [port_min, port_max] until one succeeds.
-/// Returns the fd and the actual bound port.
-/// Uses standard socket creation (one-time setup, not on the hot path --
-/// io_uring handles the accept calls).
-fn createListenSocket(
-    net_cfg: varuna.config.Config.Network,
-) !struct { fd: posix.fd_t, port: u16 } {
-    const socket_util = varuna.net.socket;
-
-    if (net_cfg.port_min > net_cfg.port_max) return error.InvalidPortRange;
-
-    var port = net_cfg.port_min;
-    while (port <= net_cfg.port_max) : (port += 1) {
-        const bind_addr_str = net_cfg.bind_address orelse "0.0.0.0";
-        const addr = net.Address.parseIp4(bind_addr_str, port) catch
-            net.Address.parseIp6(bind_addr_str, port) catch
-            return error.InvalidBindAddress;
-
-        const fd = posix.socket(
-            addr.any.family,
-            posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-            posix.IPPROTO.TCP,
-        ) catch continue;
-        errdefer posix.close(fd);
-
-        // Allow address reuse
-        const one: u32 = 1;
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
-
-        // Apply SO_BINDTODEVICE if configured
-        if (net_cfg.bind_device) |device| {
-            socket_util.applyBindDevice(fd, device) catch |err| {
-                posix.close(fd);
-                return err;
-            };
-        }
-
-        posix.bind(fd, &addr.any, addr.getOsSockLen()) catch {
-            posix.close(fd);
-            continue;
-        };
-        posix.listen(fd, 128) catch {
-            posix.close(fd);
-            continue;
-        };
-        return .{ .fd = fd, .port = port };
-    }
-    return error.AddressInUse;
 }
 
 // Global state for handler dispatch (Zig fn pointers can't capture state)

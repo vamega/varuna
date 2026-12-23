@@ -402,9 +402,9 @@ change rarely.
 
 ### CLI Commands (`varuna-ctl`)
 
-#### `varuna-ctl ban <ip> [--reason <text>]`
+#### `varuna-ctl ban <ip>`
 
-Calls `POST /api/v2/transfer/banPeers` with `peers=<ip>:0`.
+Calls `POST /api/v2/transfer/banPeers` with `peers=<ip>`.
 
 #### `varuna-ctl unban <ip>`
 

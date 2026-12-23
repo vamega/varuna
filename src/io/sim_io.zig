@@ -156,6 +156,8 @@ pub const FaultConfig = struct {
     recv_latency_ns: u64 = 0,
     /// Added to every send delivery time.
     send_latency_ns: u64 = 0,
+    /// Added to every disk read delivery time.
+    read_latency_ns: u64 = 0,
     /// Added to every disk write delivery time (simulates slow disk).
     write_latency_ns: u64 = 0,
     /// Random jitter added to each completion's deadline. 0 disables.
@@ -203,6 +205,9 @@ pub const Hostility = struct {
     /// the kernel does. Otherwise it gets a number that was never used, and
     /// then `SimIO` notices when somebody still uses the old one.
     fd_reuse: f32 = 0,
+    /// After a failed fsync, reads still return the lost bytes from the page
+    /// cache, as on ext4 and XFS. Otherwise the bytes are gone at once.
+    stale_cache: f32 = 0,
 
     /// A tidy kernel, for tests that check the exact behaviour of `SimIO`.
     pub const none: Hostility = .{};
@@ -217,6 +222,7 @@ pub const Hostility = struct {
         .cancel_loses = 0.5,
         .inline_callback = 0.2,
         .fd_reuse = 0.5,
+        .stale_cache = 1,
     };
 
     /// Also fails operations. Only for simulations that check safety, or
@@ -231,6 +237,20 @@ pub const Hostility = struct {
         h.fd_reuse = 1;
         break :blk h;
     };
+};
+
+/// Scripted fault for one fd, so a test can break one torrent's disk while
+/// the others stay healthy. `FaultConfig` probabilities apply to every fd.
+pub const FdFault = struct {
+    read: ?anyerror = null,
+    write: ?anyerror = null,
+    fsync: ?anyerror = null,
+    /// A write transfers at most this many bytes.
+    max_write: usize = std.math.maxInt(usize),
+    /// The fault heals after this many failed ops.
+    remaining: u32 = std.math.maxInt(u32),
+    /// Number of ops that have failed so far.
+    hits: u32 = 0,
 };
 
 pub const Config = struct {
@@ -767,6 +787,7 @@ pub const SimIO = struct {
     /// public API. Bytes are owned by SimIO (`setFileBytes` copies); the
     /// caller may free its source slice immediately after the call.
     file_state: std.AutoHashMap(posix.fd_t, SimFile),
+    fd_faults: std.AutoHashMapUnmanaged(posix.fd_t, FdFault) = .empty,
 
     /// Minimal virtual namespace for fd-relative directory ops. Keys are
     /// normalized path strings owned by SimIO; fd handles opened through
@@ -886,6 +907,7 @@ pub const SimIO = struct {
         var it = self.file_state.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.file_state.deinit();
+        self.fd_faults.deinit(self.allocator);
         var path_file_it = self.path_file_state.iterator();
         while (path_file_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -971,6 +993,25 @@ pub const SimIO = struct {
         _ = self.closed_fds.remove(fd);
         const sf = try self.getOrPutFileStateForFd(fd);
         try self.resetFileBytes(sf, bytes);
+    }
+
+    /// Make ops on `fd` fail with the errors named in `fault`. Replaces any
+    /// earlier fault for the fd; pass `.{}` to heal it.
+    pub fn setFdFault(self: *SimIO, fd: posix.fd_t, fault: FdFault) !void {
+        try self.fd_faults.put(self.allocator, fd, fault);
+    }
+
+    pub fn fdFaultHits(self: *const SimIO, fd: posix.fd_t) u32 {
+        return if (self.fd_faults.get(fd)) |fault| fault.hits else 0;
+    }
+
+    fn takeFdFault(self: *SimIO, fd: posix.fd_t, comptime op: []const u8) ?anyerror {
+        const fault = self.fd_faults.getPtr(fd) orelse return null;
+        const err = @field(fault, op) orelse return null;
+        if (fault.remaining == 0) return null;
+        fault.remaining -= 1;
+        fault.hits += 1;
+        return err;
     }
 
     /// Drop every fd's pending (un-fsynced) bytes; durable bytes stay.
@@ -1489,6 +1530,7 @@ pub const SimIO = struct {
                     var file = kv.value;
                     file.deinit(self.allocator);
                 }
+                _ = self.fd_faults.remove(fd);
                 if (self.fd_slots.fetchRemove(fd)) |kv| self.sockets[kv.value].fd = -1;
                 return fd;
             }
@@ -2147,7 +2189,7 @@ pub const SimIO = struct {
 
     pub fn read(self: *SimIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .read = op }, ud, cb);
-        self.startEffect(c, 0);
+        self.startEffect(c, self.config.faults.read_latency_ns);
     }
 
     pub fn write(self: *SimIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -2228,6 +2270,7 @@ pub const SimIO = struct {
     }
 
     fn doRead(self: *SimIO, op: ifc.ReadOp) anyerror!usize {
+        if (self.takeFdFault(op.fd, "read")) |err| return err;
         const r = self.rng.random();
         // Fault injection is the higher-priority signal: when both a
         // registered content map and a fault probability fire, the fault
@@ -2255,6 +2298,7 @@ pub const SimIO = struct {
     }
 
     fn doWrite(self: *SimIO, op: ifc.WriteOp) anyerror!usize {
+        if (self.takeFdFault(op.fd, "write")) |err| return err;
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.write_error_probability) {
             return error.NoSpaceLeft;
@@ -2268,8 +2312,10 @@ pub const SimIO = struct {
         // We populate the SimFile even when the caller has not previously
         // called `setFileBytes` so that a fully-write-driven test still
         // exercises the durability model end-to-end.
+        const max_write = if (self.fd_faults.get(op.fd)) |fault| fault.max_write else op.buf.len;
+        const buf = op.buf[0..@min(op.buf.len, max_write)];
         const off: usize = @intCast(op.offset);
-        const bytes = op.buf[0..self.shorten(op.buf.len, self.config.hostility.short_file)];
+        const bytes = buf[0..self.shorten(buf.len, self.config.hostility.short_file)];
         const end: usize = off + bytes.len;
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             // Out of memory while creating the entry — surface as EIO
@@ -2290,10 +2336,14 @@ pub const SimIO = struct {
 
     fn doFsync(self: *SimIO, op: ifc.FsyncOp) anyerror!void {
         const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.fsync_error_probability) {
-            const failed = self.fileStatePtrForFd(op.fd) catch null;
-            if (failed) |sf| sf.losePending();
-            return error.InputOutput;
+        var fault: ?anyerror = null;
+        if (r.float(f32) < self.config.faults.fsync_error_probability) fault = error.InputOutput;
+        if (self.takeFdFault(op.fd, "fsync")) |err| fault = err;
+        if (fault) |err| {
+            if (self.fileStatePtrForFd(op.fd) catch null) |sf| {
+                if (self.rng.random().float(f32) < self.config.hostility.stale_cache) sf.losePending() else sf.dropPending();
+            }
+            return err;
         }
         // Success: promote dirty pending bytes into durable. This is
         // the kernel-pagecache barrier the daemon is supposed to wait
