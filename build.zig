@@ -335,6 +335,32 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_combined_tests.step);
     test_step.dependOn(&run_daemon_tests.step);
 
+    // The SHA-1 assembly and its CPU detection depend on the optimize mode, on
+    // whether libc is linked, and on the CPU features the compiler may assume.
+    // Twelve builds, so not part of `test`, which covers the default combination.
+    if (target.result.cpu.arch == .aarch64) {
+        const test_sha1_step = b.step("test-sha1-aarch64", "Run SHA-1 tests across optimize modes, libc linkage and CPU baselines");
+        var baseline_query = target.query;
+        baseline_query.cpu_model = .baseline;
+        baseline_query.cpu_features_add = .empty;
+        const sha1_targets = [_]std.Build.ResolvedTarget{ target, b.resolveTargetQuery(baseline_query) };
+        for (sha1_targets) |sha1_target| {
+            for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe, .ReleaseFast }) |mode| {
+                for ([_]bool{ true, false }) |link_libc| {
+                    const sha1_tests = b.addTest(.{
+                        .root_module = b.createModule(.{
+                            .root_source_file = b.path("src/crypto/sha1.zig"),
+                            .target = sha1_target,
+                            .optimize = mode,
+                            .link_libc = link_libc,
+                        }),
+                    });
+                    test_sha1_step.dependOn(&b.addRunArtifact(sha1_tests).step);
+                }
+            }
+        }
+    }
+
     const move_job_tests = b.addTest(.{
         .root_module = varuna_mod,
         .filters = &.{"MoveJob:"},

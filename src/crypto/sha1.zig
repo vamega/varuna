@@ -188,13 +188,11 @@ fn detectX86ShaNi() bool {
 fn detectAarch64Sha1() bool {
     if (builtin.cpu.arch != .aarch64) return false;
 
-    // Use getauxval(AT_HWCAP) on Linux to check for SHA1 support.
-    // AT_HWCAP = 16, HWCAP_SHA1 = (1 << 5)
     if (builtin.os.tag == .linux) {
-        const AT_HWCAP = 16;
-        const HWCAP_SHA1 = 1 << 5;
-        const hwcap = std.os.linux.getauxval(AT_HWCAP);
-        return (hwcap & HWCAP_SHA1) != 0;
+        // std.os.linux.getauxval reads a pointer that only Zig's own startup
+        // code sets. When libc provides the startup code it always returns 0.
+        const getauxval = if (builtin.link_libc) std.c.getauxval else std.os.linux.getauxval;
+        return getauxval(std.elf.AT.HWCAP) & std.os.linux.HWCAP.SHA1 != 0;
     }
 
     // On non-Linux AArch64 (e.g. macOS), all Apple Silicon has SHA1.
@@ -694,6 +692,10 @@ inline fn loadBigEndian32x4(b: *const [16]u8) @Vector(4, u32) {
 
 // ARM SHA1 intrinsics via inline assembly.
 // These map to the ARMv8 Crypto Extension instructions.
+//
+// `.arch_extension sha2` (which covers SHA-1 in LLVM) lets them assemble for
+// CPU targets without the extension, such as `-Dcpu=baseline`. Only the runtime
+// check in `round` decides whether they execute.
 
 /// SHA1C: SHA1 hash update (choose function, rounds 0-19).
 inline fn arm_sha1c(abcd: @Vector(4, u32), e: u32, wk: @Vector(4, u32)) @Vector(4, u32) {
@@ -702,6 +704,7 @@ inline fn arm_sha1c(abcd: @Vector(4, u32), e: u32, wk: @Vector(4, u32)) @Vector(
     // Qd = hash_abcd (input/output), Sn = hash_e (scalar in low 32 of Sn),
     // Vm = wk (scheduled words + constant)
     return asm (
+        \\.arch_extension sha2
         \\dup v3.4s, %[e:w]
         \\sha1c %[abcd:q], s3, %[wk].4s
         : [abcd] "=w" (-> @Vector(4, u32)),
@@ -715,6 +718,7 @@ inline fn arm_sha1c(abcd: @Vector(4, u32), e: u32, wk: @Vector(4, u32)) @Vector(
 inline fn arm_sha1p(abcd: @Vector(4, u32), e: u32, wk: @Vector(4, u32)) @Vector(4, u32) {
     if (builtin.cpu.arch != .aarch64) @compileError("arm_sha1p requires aarch64");
     return asm (
+        \\.arch_extension sha2
         \\dup v3.4s, %[e:w]
         \\sha1p %[abcd:q], s3, %[wk].4s
         : [abcd] "=w" (-> @Vector(4, u32)),
@@ -728,6 +732,7 @@ inline fn arm_sha1p(abcd: @Vector(4, u32), e: u32, wk: @Vector(4, u32)) @Vector(
 inline fn arm_sha1m(abcd: @Vector(4, u32), e: u32, wk: @Vector(4, u32)) @Vector(4, u32) {
     if (builtin.cpu.arch != .aarch64) @compileError("arm_sha1m requires aarch64");
     return asm (
+        \\.arch_extension sha2
         \\dup v3.4s, %[e:w]
         \\sha1m %[abcd:q], s3, %[wk].4s
         : [abcd] "=w" (-> @Vector(4, u32)),
@@ -741,6 +746,7 @@ inline fn arm_sha1m(abcd: @Vector(4, u32), e: u32, wk: @Vector(4, u32)) @Vector(
 inline fn arm_sha1h(val: u32) u32 {
     if (builtin.cpu.arch != .aarch64) @compileError("arm_sha1h requires aarch64");
     return asm (
+        \\.arch_extension sha2
         \\fmov s4, %[val:w]
         \\sha1h s4, s4
         \\fmov %[out:w], s4
@@ -752,7 +758,9 @@ inline fn arm_sha1h(val: u32) u32 {
 /// SHA1SU0: SHA1 schedule update 0.
 inline fn arm_sha1su0(w0: @Vector(4, u32), w1: @Vector(4, u32), w2: @Vector(4, u32)) @Vector(4, u32) {
     if (builtin.cpu.arch != .aarch64) @compileError("arm_sha1su0 requires aarch64");
-    return asm ("sha1su0 %[w0].4s, %[w1].4s, %[w2].4s"
+    return asm (
+        \\.arch_extension sha2
+        \\sha1su0 %[w0].4s, %[w1].4s, %[w2].4s
         : [w0] "=w" (-> @Vector(4, u32)),
         : [_] "0" (w0),
           [w1] "w" (w1),
@@ -763,7 +771,9 @@ inline fn arm_sha1su0(w0: @Vector(4, u32), w1: @Vector(4, u32), w2: @Vector(4, u
 /// SHA1SU1: SHA1 schedule update 1.
 inline fn arm_sha1su1(w0: @Vector(4, u32), w3: @Vector(4, u32)) @Vector(4, u32) {
     if (builtin.cpu.arch != .aarch64) @compileError("arm_sha1su1 requires aarch64");
-    return asm ("sha1su1 %[w0].4s, %[w3].4s"
+    return asm (
+        \\.arch_extension sha2
+        \\sha1su1 %[w0].4s, %[w3].4s
         : [w0] "=w" (-> @Vector(4, u32)),
         : [_] "0" (w0),
           [w3] "w" (w3),
@@ -991,6 +1001,115 @@ test "sha1 software fallback produces correct results" {
 
     // Verify against known hash of "abc"
     try std.testing.expectEqualSlices(u8, &hexToBytes("a9993e364706816aba3e25717850c26c9cd0d89d"), &out);
+}
+
+// ── AArch64 hardware tests ──────────────────────────────────────────
+
+/// Asks /proc/cpuinfo, not the auxiliary vector, whether the CPU has SHA-1, so
+/// that a broken `detectAarch64Sha1` cannot make these tests skip themselves.
+fn cpuinfoHasAarch64Sha1() !bool {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .linux) return false;
+
+    var buf: [16 * 1024]u8 = undefined;
+    const cpuinfo = try std.Io.Dir.cwd().readFile(std.testing.io, "/proc/cpuinfo", &buf);
+    var lines = mem.tokenizeScalar(u8, cpuinfo, '\n');
+    while (lines.next()) |line| {
+        if (!mem.startsWith(u8, line, "Features")) continue;
+        var features = mem.tokenizeAny(u8, line, " \t:");
+        while (features.next()) |feature| {
+            if (mem.eql(u8, feature, "sha1")) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn expectMatchesStd(input: []const u8) !void {
+    var expected: [digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(input, &expected, .{});
+    var actual: [digest_length]u8 = undefined;
+    Sha1.hash(input, &actual, .{});
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "sha1 aarch64 detection agrees with cpuinfo" {
+    if (!try cpuinfoHasAarch64Sha1()) return error.SkipZigTest;
+    try std.testing.expectEqual(Accel.aarch64_sha1, Sha1.accel());
+}
+
+test "sha1 aarch64 round matches software round for chained random states" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (!try cpuinfoHasAarch64Sha1()) return error.SkipZigTest;
+
+    var prng = std.Random.DefaultPrng.init(0x5a827999);
+    const random = prng.random();
+    for (0..500) |_| {
+        var hw = Sha1.init(.{});
+        for (&hw.s) |*word| word.* = random.int(u32);
+        var sw = hw;
+        for (0..8) |_| {
+            // One spare byte lets the block start at an odd address.
+            var storage: [block_length + 1]u8 align(16) = undefined;
+            random.bytes(&storage);
+            const block = storage[random.uintLessThan(usize, 2)..][0..block_length];
+            hw.roundAarch64(block);
+            sw.roundSoftware(block);
+            try std.testing.expectEqualSlices(u32, &sw.s, &hw.s);
+        }
+    }
+}
+
+test "sha1 aarch64 hashes one million a's" {
+    if (!try cpuinfoHasAarch64Sha1()) return error.SkipZigTest;
+    try std.testing.expectEqual(Accel.aarch64_sha1, Sha1.accel());
+
+    var h = Sha1.init(.{});
+    const chunk = @as([1000]u8, @splat('a'));
+    for (0..1000) |_| h.update(&chunk);
+    try std.testing.expectEqualSlices(
+        u8,
+        &hexToBytes("34aa973cd4c4daa4f61eeb2bdbad27316534016f"),
+        &h.finalResult(),
+    );
+}
+
+test "sha1 aarch64 matches std for every short length and alignment" {
+    if (!try cpuinfoHasAarch64Sha1()) return error.SkipZigTest;
+    try std.testing.expectEqual(Accel.aarch64_sha1, Sha1.accel());
+
+    var prng = std.Random.DefaultPrng.init(0x6ed9eba1);
+    var data: [16 + 4 * block_length + 1]u8 align(16) = undefined;
+    prng.random().bytes(&data);
+    for (0..16) |offset| {
+        for (0..4 * block_length + 2) |len| try expectMatchesStd(data[offset..][0..len]);
+    }
+}
+
+test "sha1 aarch64 matches std for random lengths and split updates" {
+    if (!try cpuinfoHasAarch64Sha1()) return error.SkipZigTest;
+    try std.testing.expectEqual(Accel.aarch64_sha1, Sha1.accel());
+
+    var prng = std.Random.DefaultPrng.init(0x8f1bbcdc);
+    const random = prng.random();
+    var data: [16 * 1024]u8 = undefined;
+    random.bytes(&data);
+    for (0..1000) |_| {
+        const start = random.uintLessThan(usize, 64);
+        const input = data[start..][0..random.uintAtMost(usize, data.len - start)];
+        try expectMatchesStd(input);
+
+        var expected: [digest_length]u8 = undefined;
+        std.crypto.hash.Sha1.hash(input, &expected, .{});
+        var h = Sha1.init(.{});
+        var rest = input;
+        while (rest.len > 0) {
+            const n = @min(rest.len, random.uintAtMost(usize, 3 * block_length));
+            h.update(rest[0..n]);
+            rest = rest[n..];
+        }
+        try std.testing.expectEqualSlices(u8, &expected, &h.peek());
+        try std.testing.expectEqualSlices(u8, &expected, &h.finalResult());
+    }
 }
 
 fn hexToBytes(comptime hex: *const [40]u8) [20]u8 {

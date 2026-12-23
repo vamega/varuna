@@ -113,7 +113,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - Share ratio limits: automatic pause or remove when torrents reach a target upload/download ratio or seeding time. Global limits configurable via TOML config and preferences API. Per-torrent overrides via `setShareLimits` endpoint. Limits and completion timestamps persisted to SQLite. Enforcement runs every ~30 seconds in the main loop.
 
 ### Performance & Hardening
-- **SHA-1 hardware acceleration**: runtime CPU detection for x86_64 SHA-NI (~2x to ~2.2 GB/s) and AArch64 SHA1 crypto extensions. Atomic-cached dispatch, automatic fallback to software.
+- **SHA-1 hardware acceleration**: runtime CPU detection for x86_64 SHA-NI (~2x to ~2.2 GB/s) and AArch64 SHA1 crypto extensions (~1.8x, 510 to 935 MB/s on the aarch64 dev machine). Atomic-cached dispatch, automatic fallback to software. AArch64 detection always failed in libc-linked builds until 2026-12-23; `zig build test-sha1-aarch64` covers it.
 - popcount bitfield counting, inline message buffers (16-byte for small messages).
 - Idle peers list (O(k) not O(4096)), HashMap pending_writes (O(1) not O(n)).
 - Shared torrent routing no longer scans the full torrent table on inbound TCP/uTP/DHT paths; info-hash lookup is O(1), and disk-write CQEs use dedicated write IDs instead of packing torrent IDs into `user_data.context`.

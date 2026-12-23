@@ -18,7 +18,7 @@ These builds were already broken on Zig 0.16 and now work:
 
 - Only aarch64 Linux was tested. On x86_64, Debug builds reject the SHA-NI assembly.
 - The macOS `kqueue` targets did not compile at this point. Fixed in `2026-12-23-macos-kqueue.md`.
-- Hardware SHA-1 is never used on aarch64. `detectAarch64Sha1` calls `std.os.linux.getauxval`, which returns 0 when libc is linked; libc's `getauxval` returns the right flags. This predates the migration.
+- Fixed since: hardware SHA-1 was never used on aarch64. See [2026-12-23-aarch64-sha1-detection.md](2026-12-23-aarch64-sha1-detection.md).
 - `dns_cares.zig` returns `DnsTimeout` while c-ares may still hold a pointer to the caller's stack.
 
 ## Key References
@@ -26,4 +26,4 @@ These builds were already broken on Zig 0.16 and now work:
 - `build.zig`, `build/boringssl.zig`, `build/cares.zig`
 - `src/crypto/boringssl.zig`, `src/io/dns_cares.zig` - manual C bindings
 - `src/runtime/posix_compat.zig:208` - epoll wrappers
-- `src/crypto/sha1.zig:188` - aarch64 detection
+- `src/crypto/sha1.zig:188` - aarch64 detection (since fixed)
