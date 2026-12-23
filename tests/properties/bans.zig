@@ -101,8 +101,9 @@ test "any filter file and any list of bans is survived" {
         pub const Value = []const u8;
         pub fn generate(_: @This(), tc: *TestCase) hegel.DrawError![]const u8 {
             const parts = [_][]const u8{
-                "\n", "1.2.3.4", "001.002.003.004", "255.255.255.255", "0.0.0.0", "::1", "ffff::ffff", " - ", "-", ",", " , 000 , ",
-                "/",  "/0",      "/32",             "/128",            "/129",    "#",   "//",         ":",   "x", "+", "::ffff:1.2.3.4",
+                "\n",             "1.2.3.4",     "001.002.003.004", "255.255.255.255", "0.0.0.0", "::1", "ffff::ffff", " - ", "-", ",", " , 000 , ",
+                "/",              "/0",          "/32",             "/128",            "/129",    "#",   "//",         ":",   "x", "+", "::ffff:1.2.3.4",
+                "\n1.2.3.4/33\n", "\n::1/129\n",
             };
             const words = try tc.draw(gen.lists(gen.sampledFrom([]const u8, &parts), .{ .max_size = 30 }));
             return inputs.concat(tc, words);
