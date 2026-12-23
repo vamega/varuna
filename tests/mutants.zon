@@ -422,6 +422,8 @@
         .file = "src/daemon/torrent_session.zig",
         .old = "if (self.is_private and !peer.from_tracker) continue;",
         .new = "",
+    },
+    .{
         .name = "removed-torrent-blocks-joined",
         .file = "src/io/event_loop.zig",
         .old = "            self.discardDownloadingPieces(torrent_id);\n",
