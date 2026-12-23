@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 8 short seeds, each twice, 2 to 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 7 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
 | `zig build sim-daemon -- --shrink 42` | Leaves out operations while the same check fails, then prints the short command |
@@ -27,6 +27,11 @@ at the same times, so note the commit with the seed.
 **When `test-sim-daemon` says that something never happened**, and the change is
 right, the fixed seeds lost an event because the timing moved. Use `--pick` and
 put the new list into `build.zig`.
+
+**After a kill in the middle of a change** the daemon may have saved it or not.
+The torrent is then "unsure": what the first list after the restart shows
+counts, and the pieces are not checked. The same holds for a call that got no
+answer before the daemon stopped.
 
 **Unfixed bugs.** `known.zig` has one switch for each known bug that is not
 fixed. While it is off, runs avoid the bug or do not check for it. `--with NAME`
@@ -44,7 +49,8 @@ Simulated by `World` and `WorldIO`:
 - **Time** jumps to the next event. One run covers about 10 minutes and costs
   about 2 CPU seconds in a Debug build.
 - **Threads** are real, but only one runs at a time, and the simulator chooses
-  when it changes. This finds deadlocks, not data races.
+  when it changes. This includes the threads that write to and read from the
+  resume database. This finds deadlocks, not data races.
 - **Network:** segments are delayed and cut, connects fail or get no answer,
   hosts go silent, datagrams are lost, repeated and reordered.
 - **Disk:** written pages reach the durable layer only by a sync. A power cut
@@ -73,14 +79,16 @@ or a real bug, that makes the check fail.
 
 | Operation | Must happen | Must never happen | Check | Proof |
 |---|---|---|---|---|
-| Add | The torrent is listed within 20 s | A valid torrent is refused | `torrent-lost`, `add-rejected` | see below |
+| Add | The torrent is listed within 20 s | A valid torrent is refused, except while the files of the same torrent are deleted, at most 60 s | `torrent-lost`, `add-rejected` | see below |
 | Download | Complete at most 300 s after the last change without faults, 2400 s after faults stop. Every torrent has a seed and a tracker | Wrong bytes; a complete torrent without its files | `not-completed`, `wrong-content`, `file-missing` | B3, B4, B6, B9; write at a wrong offset; the bug with one-entry folders |
 | Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | `repeated_requests`: 91 times the size |
 | Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | `repeated_requests`; request twice the block length |
 | Verify | | A peer is banned although no peer sends wrong data | `honest-peer-banned` | stale pieces, recheck during a download |
 | Pause | Quiet after 60 s, or 300 s while UDP requests are repeated | Any request or announce later | `paused-but-active` | pause that only changes the answer |
 | Delete | Not listed after 20 s; sessions, peers, request slots and descriptors are given back | Any traffic later | `torrent-not-deleted`, `deleted-but-active`, `not-given-back` | delete that keeps the session; peers not freed |
-| Restart, kill, power cut | Pieces verified 60 s before (40 s for a clean stop) are kept | Such a piece is downloaded again | `downloaded-again` | pieces never saved; `unsaved_pieces` |
+| Restart, kill, power cut: torrents | Within 20 s each torrent is listed as before: path, upload limit, tags, stopped or running. This holds for a change that was answered before a clean stop, or 10 s before a kill | A deleted torrent comes back | `torrent-lost`, `torrent-not-deleted`, `wrong-run-state`, `wrong-path`, `setting-lost` | see below |
+| Restart, kill, power cut: pieces | Every piece that the API reported before a clean stop is kept, and those reported 60 s before a kill | Such a piece is downloaded again | `downloaded-again` | pieces never saved |
+| Settings, path and run state at any time | They are as the user set them, 20 s after the call (120 s for a move) | | the same | see below |
 | Announce | Often enough to complete | More than 20 times in a minute; a wrong or missing field | `announce-flood`, `bad-announce`, `bad-scrape`, `bad-http-request` | announce at every pass; see below |
 | Queue | | A torrent goes in or out more than twice while nothing happens | `queue-flaps` | the bug with flapping queues |
 | API call | A correct answer within 10 s while the daemon runs | Status 500, broken JSON, names that are not text, progress outside 0 to 1, the state "error" | `api-no-answer`, `api-bad-http`, `api-login-failed`, `api-internal-error`, `api-bad-json`, `api-name-not-text`, `api-bad-value`, `torrent-error` | B8; see below |
@@ -88,7 +96,7 @@ or a real bug, that makes the check fail.
 | Exit | Within 40 s | Memory or descriptors left; leaks are not counted if a tracker request is open, because nothing runs after the loop | `exit-late`, `memory-leaked`, `descriptors-leaked` | B4 at exit; executors that stay |
 | IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
 
-**Runs in which nothing happens do not pass.** Each run counts 33 kinds of events
+**Runs in which nothing happens do not pass.** Each run counts 36 kinds of events
 (`World.Counter`): completed downloads, restarts, kills, each fault, each API
 operation, checked files. `--require` fails a batch in which one of them never
 happened.
@@ -129,10 +137,11 @@ happened.
 | Pause is ignored during a check | fixed | 111 |
 | Torrents flap in the queue and announce each time | fixed | 15, 285, 307 |
 | A `files` list with one entry loses its folder | fixed | 9, 12, 15 with its switch |
-| One block is requested again and again: 91 times the size of a torrent downloaded | open, `repeated_requests` | 280, 2, 5 |
-| The transfer totals keep a statement open, so pieces are not saved | open, `unsaved_pieces` | 40, 56, 66 |
-| Pieces of the last 30 s are lost at a pause or exit | open, `unsynced_pieces` | 154 |
-| Adding a known torrent with another path counts as complete | open, `trusted_path` | 754 before the last merges |
+| One block is requested again and again: 91 times the size of a torrent downloaded | open, `repeated_requests` | 2, 4, 5 with its switch |
+| A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | open, `early_calls` | 73, 354 with its switch |
+| The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
+| Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
+| Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |
 
 ## What It Cannot Find
 
@@ -154,7 +163,9 @@ Wanted for a second round, roughly by value:
 3. Peers that send wrong data, and private torrents.
 4. v2 and hybrid torrents; this reaches part (a) of B3.
 5. uTP and DHT. Both are off.
-6. Web seeds.
+6. Web seeds, and seeds with encryption.
+7. SQLite after a power cut. A kill keeps all that SQLite wrote; its pages are
+   not lost as those of the torrent files are.
 
 ## Ideas That Were Rejected
 

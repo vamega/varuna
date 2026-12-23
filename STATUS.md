@@ -342,7 +342,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
-- **Found by the whole-daemon simulation, still open** (switch `repeated_requests` in `src/sim/daemon/known.zig`): the same block is requested again and again at the end of a piece.
+- **Found by the whole-daemon simulation, still open** (switches in `src/sim/daemon/known.zig`): the same block is requested again and again at the end of a piece (`repeated_requests`). A pause or delete through the API for a torrent that is still being restored after a start is answered with 200 and forgotten (`early_calls`).
 - **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. For a new torrent it logs both paths and downloads again. A torrent of the last run stops with an error that names both. To keep the data, move the file into the folder, and recheck.
 - **Queued torrents after queueing is turned off** stay queued until they are resumed.
 - **Magnet links, what is missing**: links with only a v2 hash (`btmh`), the parameters `x.pe` and `ws`, and metadata over an encrypted or a uTP connection. Before the metadata is there, varuna cannot know that a torrent is private, so the DHT may be asked for it, as libtorrent does. The search stops when the metadata says so.
