@@ -17,9 +17,9 @@ These builds were already broken on Zig 0.16 and now work:
 ## Remaining Issues
 
 - Only aarch64 Linux was tested. On x86_64, Debug builds reject the SHA-NI assembly.
+- Fixed on 2026-12-23: `dns_cares.zig` returned `DnsTimeout` while c-ares still held a pointer to the caller's stack. See [the report](2026-12-23-cares-callback-lifetime.md).
 - The macOS `kqueue` targets do not compile on Zig 0.16 or 0.17. `fs_compat` lacks `iterateAssumeFirstIteration`, `posix_compat` uses Linux errno values, and one call in `kqueue_mmap_io.zig` has the wrong argument count.
 - Hardware SHA-1 is never used on aarch64. `detectAarch64Sha1` calls `std.os.linux.getauxval`, which returns 0 when libc is linked; libc's `getauxval` returns the right flags. This predates the migration.
-- `dns_cares.zig` returns `DnsTimeout` while c-ares may still hold a pointer to the caller's stack.
 
 ## Key References
 

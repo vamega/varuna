@@ -199,6 +199,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - 4 TLS tests: TlsStream init/deinit, ClientHello generation, garbage ciphertext handling, stub error returns. 3 HTTPS URL parsing tests.
 - 10 queue manager tests: position management, remove/compact, move to top/bottom, increase/decrease priority, boundary no-ops, disabled queue, enforcement with limits. 1 compat test for queued state mapping.
 - Compile-time safety tests (`zig build test-safety`): parameter size checks (by-value vs by-pointer thresholds), struct init safety, size regression tests for key data structures.
+- c-ares DNS tests (`zig build test-dns-cares -Ddns=c_ares`): cache behavior, plus callback lifetime after a timed-out lookup, using a local UDP DNS server on a kernel-assigned port.
 - SO_BINDTODEVICE tests (`zig build test-bind-device`): `applyBindDevice` validation for the c-ares/startup-probe helper in `src/net/socket.zig`; daemon peer sockets use the IO contract for setup.
 - strace policy validator (`zig build validate-strace -- <summary>`): automated verification that daemon network I/O routes through `io_uring_enter` with no direct `connect`/`send`/`recv`/`sendto`/`recvfrom`/`sendmsg`/`recvmsg` syscalls.
 - `zig build test-swarm`: automated end-to-end swarm transfer test — creates a torrent, starts a seeder and downloader daemon, verifies piece transfer completes.
