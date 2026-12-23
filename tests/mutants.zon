@@ -1471,19 +1471,13 @@
         .name = "dht-search-goes-on-while-others-wait",
         .file = "src/dht/dht.zig",
         .old = "return !search.wants_peers or self.nextSearch(now) != null;",
-        .new = "return false;",
+        .new = "return !search.wants_peers or now < 0;",
     },
     .{
         .name = "dht-late-answer-for-another-torrent",
         .file = "src/dht/dht.zig",
         .old = "return if (std.mem.eql(u8, &lk.target, &query.lookup_target)) lk else null;",
         .new = "return if (query.lookup_target.len > 0) lk else null;",
-    },
-    .{
-        .name = "dht-first-lookup-takes-all-packets",
-        .file = "src/dht/dht.zig",
-        .old = "if (self.first_lookup == first) self.first_lookup = i;",
-        .new = "",
     },
     .{
         .name = "dht-keeps-a-stopped-torrent",

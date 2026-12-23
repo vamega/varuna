@@ -265,6 +265,26 @@ test "more torrents than fit in one round take turns, and send no more packets" 
     try testing.expect(per_other >= 3);
 }
 
+test "many downloads without peers do not keep the others from their turn" {
+    const network = try Network.create();
+    defer network.destroy();
+    const count = 320;
+    const wanting = 300;
+    for (0..count) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+    for (0..wanting) |i| network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
+    try network.run(90 * 60);
+    var turns: u32 = 0;
+    for (0..count) |i| {
+        const search = network.searches.get(Network.hashOf(@intCast(i))).?;
+        if (i < wanting) turns += search.count;
+        try testing.expect(search.count >= 2);
+        // No search stops halfway for a minute. The last one may still run.
+        try testing.expect(search.announced + 1 >= search.count);
+    }
+    // They ask only the closest nodes while others wait.
+    try testing.expect(turns >= 5 * wanting);
+}
+
 test "new torrents do not keep the others from their turn" {
     const network = try Network.create();
     defer network.destroy();
@@ -299,6 +319,8 @@ test "a late answer to a search that ended gives no peers to the next one" {
     try testing.expect(network.on_their_way.len > 0);
     network.engine.cancelPeers(old, null);
     network.engine.requestPeers(new, null);
+    network.engine.tick(network.engine.clock.now());
+    try testing.expectEqual(1, network.engine.diagnostics(new).active_lookups);
     network.everyone_has_peers = old;
     try network.run(60);
     try testing.expect(network.searches.get(new).?.announced > 0);
