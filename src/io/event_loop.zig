@@ -1203,6 +1203,11 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
+        /// See `peer_policy.dropDownloadingPiece`.
+        pub fn dropDownloadingPiece(self: *Self, torrent_id: TorrentId, piece_index: u32) void {
+            peer_policy.dropDownloadingPiece(self, torrent_id, piece_index);
+        }
+
         pub fn attachPeerToTorrent(self: *Self, torrent_id: TorrentId, slot: u16) void {
             const tc = self.getTorrentContext(torrent_id) orelse return;
             const peer = &self.peers[slot];

@@ -10,6 +10,7 @@ const Hasher = @import("hasher.zig").Hasher;
 const http_text = @import("../net/http_text.zig");
 const Url = @import("../net/url.zig").Url;
 const disk_io = @import("disk_io.zig");
+const peer_policy = @import("peer_policy.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 
@@ -38,8 +39,8 @@ pub const WebSeedSlot = struct {
     ranges_completed: u8 = 0,
     ranges_failed: bool = false,
     ranges: [max_ranges]Range = @splat(.{}),
-    /// Number of individual pieces submitted to the hasher.
-    pieces_hashed: u32 = 0,
+    /// Second at which the download began.
+    started_at: i64 = 0,
 
     pub const State = enum { free, downloading, hashing };
 
@@ -68,11 +69,7 @@ pub fn cancelTorrent(el: anytype, torrent_id: TorrentId) void {
         if (el.http_executor) |he| for (&slot.ranges) |*range| {
             if (range.running) he.cancel(@fromBackingInt(range.handle));
         };
-        if (el.getTorrentContext(torrent_id)) |tc| {
-            if (tc.piece_tracker) |pt| releaseRunPieces(pt, slot.first_piece, slot.piece_count);
-        }
-        if (slot.buf) |buf| el.allocator.free(buf);
-        slot.reset();
+        freeSlot(el, slot);
     }
 }
 
@@ -108,16 +105,17 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             if (slot.state != .free) continue;
 
             // Claim a contiguous run of pieces up to max_bytes
-            const first_piece = pt.claimPiece(null) orelse break;
+            const claimed = pt.claimPiece(null);
+            const first_piece = claimed orelse slowPeerPiece(el, torrent_id, pt, now) orelse break;
 
             // Extend the run: claim adjacent pieces
             var run_count: u32 = 1;
             var run_bytes: u64 = sess.layout.pieceSize(first_piece) catch {
-                pt.releasePiece(first_piece);
+                releaseRun(el, torrent_id, first_piece, 1);
                 continue;
             };
 
-            while (run_bytes < max_bytes) {
+            while (claimed != null and run_bytes < max_bytes) {
                 const next_piece = first_piece + run_count;
                 if (next_piece >= piece_count_total) break;
 
@@ -138,12 +136,12 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
 
             const seed_index = wsm.assignPiece(first_piece, now) orelse {
                 // No available seed -- release all claimed pieces
-                releaseRunPieces(pt, first_piece, run_count);
+                releaseRun(el, torrent_id, first_piece, run_count);
                 break; // no more available seeds
             };
 
             const run_buf = el.allocator.alloc(u8, total_bytes) catch {
-                releaseRunPieces(pt, first_piece, run_count);
+                releaseRun(el, torrent_id, first_piece, run_count);
                 wsm.markFailure(seed_index, now);
                 continue;
             };
@@ -157,14 +155,14 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 &ranges_buf,
             ) catch {
                 el.allocator.free(run_buf);
-                releaseRunPieces(pt, first_piece, run_count);
+                releaseRun(el, torrent_id, first_piece, run_count);
                 wsm.markFailure(seed_index, now);
                 continue;
             };
 
             if (ranges.len == 0) {
                 el.allocator.free(run_buf);
-                releaseRunPieces(pt, first_piece, run_count);
+                releaseRun(el, torrent_id, first_piece, run_count);
                 wsm.markFailure(seed_index, now);
                 continue;
             }
@@ -181,7 +179,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             slot.ranges_total = @intCast(ranges.len);
             slot.ranges_completed = 0;
             slot.ranges_failed = false;
-            slot.pieces_hashed = 0;
+            slot.started_at = now;
 
             // Submit one HTTP request per file range
             var submitted: u8 = 0;
@@ -196,10 +194,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
 
             if (submitted == 0) {
                 // All range submissions failed
-                el.allocator.free(run_buf);
-                releaseRunPieces(pt, first_piece, run_count);
-                wsm.markFailure(seed_index, now);
-                slot.reset();
+                failSlot(el, slot);
                 continue;
             }
 
@@ -212,14 +207,6 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 ranges.len,
             });
         }
-    }
-}
-
-/// Release a contiguous run of claimed pieces back to the piece tracker.
-fn releaseRunPieces(pt: anytype, first_piece: u32, count: u32) void {
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        pt.releasePiece(first_piece + i);
     }
 }
 
@@ -400,193 +387,96 @@ fn webSeedRangeCompleteFor(
                 }
             }
 
-            // Submit each piece in the run to the hasher individually
-            submitPiecesToHasher(el, slot, slotIndex(el, slot));
+            submitPieces(el, slot, slotIndex(el, slot));
         }
     }.callback;
 }
 
-/// Split the completed multi-piece buffer at piece boundaries and submit
-/// each piece to the background hasher for SHA verification.
-fn submitPiecesToHasher(el: anytype, slot: *WebSeedSlot, slot_idx: u8) void {
-    const tc = el.getTorrentContext(slot.torrent_id) orelse {
-        failSlot(el, slot);
-        return;
-    };
-    const sess = tc.session orelse {
-        failSlot(el, slot);
-        return;
-    };
-    const h = el.hasher orelse {
-        // No hasher available -- try inline verification for each piece
-        inlineVerifyMultiPiece(el, slot);
-        return;
-    };
-
-    const run_buf = slot.buf orelse {
-        failSlot(el, slot);
-        return;
-    };
-
-    var buf_offset: u32 = 0;
-    var submitted: u32 = 0;
-
-    var i: u32 = 0;
-    while (i < slot.piece_count) : (i += 1) {
-        const piece_index = slot.first_piece + i;
-        const piece_size = sess.layout.pieceSize(piece_index) catch {
-            // Should not happen -- we validated during claim
-            continue;
-        };
-        defer buf_offset += piece_size;
-        var queued = false;
-        defer if (!queued) if (tc.piece_tracker) |pt| pt.releasePiece(piece_index);
-
-        const expected_hash = sess.layout.pieceHash(piece_index) catch {
-            continue;
-        };
-        var hash: [20]u8 = undefined;
-        @memcpy(&hash, expected_hash);
-
-        // Allocate a per-piece buffer and copy from the run buffer
-        const piece_buf = el.allocator.alloc(u8, piece_size) catch {
-            continue;
-        };
-        @memcpy(piece_buf, run_buf[buf_offset .. buf_offset + piece_size]);
-
-        const sentinel_slot: u16 = @as(u16, 0xFFFF) - @as(u16, slot_idx);
-
-        h.submitVerify(
-            sentinel_slot,
-            piece_index,
-            piece_buf,
-            hash,
-            slot.torrent_id,
-        ) catch {
-            el.allocator.free(piece_buf);
-            continue;
-        };
-
-        queued = true;
-        submitted += 1;
-    }
-
-    slot.pieces_hashed = submitted;
-
-    if (submitted == 0) {
-        failSlot(el, slot);
-        return;
-    }
-
-    log.debug("web seed: pieces {d}..{d} ({d} pieces) submitted to hasher", .{
-        slot.first_piece,
-        slot.first_piece + slot.piece_count - 1,
-        submitted,
-    });
-
-    // Free the run buffer -- each piece was copied to its own buffer.
-    // The hasher owns each per-piece buffer from here.
-    el.allocator.free(run_buf);
-    slot.buf = null;
+/// The bytes of a run are here. Pass each piece on, to be hashed and written.
+fn submitPieces(el: anytype, slot: *WebSeedSlot, slot_idx: u8) void {
+    // Whoever gives up one of these pieces from now on need not leave it to us.
     slot.state = .hashing;
+    defer freeSlot(el, slot);
+    const tc = el.getTorrentContext(slot.torrent_id) orelse return;
+    const sess = tc.session orelse return;
+    const pt = tc.piece_tracker orelse return;
+    const run_buf = slot.buf orelse return;
 
-    // Free the slot -- the hasher/processHashResults owns the rest of the
-    // lifecycle (hash verify -> disk write -> completePiece).
-    slot.reset();
+    var offset: usize = 0;
+    for (slot.first_piece..slot.first_piece + slot.piece_count) |i| {
+        const piece_index: u32 = @intCast(i);
+        const size = sess.layout.pieceSize(piece_index) catch return;
+        const data = run_buf[offset..][0..size];
+        offset += size;
+        if (!pt.markArrived(piece_index)) {
+            tc.wasted_bytes += size;
+            continue;
+        }
+        el.dropDownloadingPiece(slot.torrent_id, piece_index);
+        submitPiece(el, slot.torrent_id, piece_index, data, sess.layout.pieceHash(piece_index), slot_idx) catch |err| {
+            log.debug("web seed: piece {d} is dropped: {s}", .{ piece_index, @errorName(err) });
+            peer_policy.releaseArrived(el, slot.torrent_id, piece_index);
+        };
+    }
 }
 
-/// Inline SHA-1 verification and disk write for multi-piece runs
-/// (fallback when hasher is unavailable).
-fn inlineVerifyMultiPiece(el: anytype, slot: *WebSeedSlot) void {
-    const Sha1 = @import("../crypto/root.zig").Sha1;
-
-    const tc = el.getTorrentContext(slot.torrent_id) orelse {
-        failSlot(el, slot);
-        return;
-    };
-    const sess = tc.session orelse {
-        failSlot(el, slot);
-        return;
-    };
-    const pt = tc.piece_tracker orelse {
-        failSlot(el, slot);
-        return;
-    };
-    const run_buf = slot.buf orelse {
-        failSlot(el, slot);
-        return;
-    };
-
-    var buf_offset: u32 = 0;
-    var any_success = false;
-
-    var i: u32 = 0;
-    while (i < slot.piece_count) : (i += 1) {
-        const piece_index = slot.first_piece + i;
-        const piece_size = sess.layout.pieceSize(piece_index) catch continue;
-
-        const expected_hash = sess.layout.pieceHash(piece_index) catch {
-            buf_offset += piece_size;
-            continue;
-        };
-
-        const piece_data = run_buf[buf_offset .. buf_offset + piece_size];
-
-        var actual: [20]u8 = undefined;
-        Sha1.hash(piece_data, &actual, .{});
-
-        if (!std.mem.eql(u8, &actual, expected_hash)) {
-            log.warn("web seed: piece {d} hash mismatch", .{piece_index});
-            pt.releasePiece(piece_index);
-            buf_offset += piece_size;
-            continue;
-        }
-
-        const piece_buf = el.allocator.dupe(u8, piece_data) catch {
-            pt.releasePiece(piece_index);
-            buf_offset += piece_size;
-            continue;
-        };
-        disk_io.startPieceWrite(el, slot.torrent_id, piece_index, 0, piece_buf);
-
-        any_success = true;
-        buf_offset += piece_size;
+fn submitPiece(el: anytype, torrent_id: TorrentId, piece_index: u32, data: []const u8, expected: anytype, slot_idx: u8) !void {
+    const hash = (try expected)[0..20].*;
+    const buf = try el.allocator.dupe(u8, data);
+    if (el.hasher) |h| {
+        errdefer el.allocator.free(buf);
+        const sentinel_slot = @as(u16, 0xFFFF) - slot_idx;
+        return h.submitVerify(sentinel_slot, piece_index, buf, hash, torrent_id);
     }
-
-    // Free the run buffer
-    el.allocator.free(run_buf);
-    slot.buf = null;
-
-    if (any_success) {
-        if (tc.web_seed_manager) |wsm| {
-            wsm.markSuccess(slot.seed_index, slot.total_bytes);
-        }
-    }
-
-    slot.reset();
-}
-
-/// Release all pieces in a multi-piece slot on failure and free the slot.
-fn failSlot(el: anytype, slot: *WebSeedSlot) void {
-    const now = el.clock.now();
-
-    if (el.getTorrentContext(slot.torrent_id)) |tc| {
-        if (tc.piece_tracker) |pt| {
-            var i: u32 = 0;
-            while (i < slot.piece_count) : (i += 1) {
-                pt.releasePiece(slot.first_piece + i);
-            }
-        }
-        if (tc.web_seed_manager) |wsm| {
-            wsm.markFailure(slot.seed_index, now);
-        }
-    }
-
-    if (slot.buf) |buf| {
+    // Without hasher threads.
+    var actual: [20]u8 = undefined;
+    @import("../crypto/root.zig").Sha1.hash(buf, &actual, .{});
+    if (!std.mem.eql(u8, &actual, &hash)) {
         el.allocator.free(buf);
+        return error.WrongHash;
     }
+    disk_io.startPieceWrite(el, torrent_id, piece_index, 0, buf);
+}
 
+/// The web seed did not deliver.
+fn failSlot(el: anytype, slot: *WebSeedSlot) void {
+    if (el.getTorrentContext(slot.torrent_id)) |tc| {
+        if (tc.web_seed_manager) |wsm| wsm.markFailure(slot.seed_index, el.clock.now());
+    }
+    freeSlot(el, slot);
+}
+
+/// Give up the pieces that have not arrived.
+fn freeSlot(el: anytype, slot: *WebSeedSlot) void {
+    const run = slot.*;
     slot.reset();
+    if (run.buf) |buf| el.allocator.free(buf);
+    releaseRun(el, run.torrent_id, run.first_piece, run.piece_count);
+}
+
+fn releaseRun(el: anytype, torrent_id: TorrentId, first_piece: u32, count: u32) void {
+    for (first_piece..first_piece + count) |i| peer_policy.releaseDownload(el, torrent_id, @intCast(i));
+}
+
+/// A piece for the endgame, when each piece has an owner: one that peers have
+/// left, or one that they need long for. No other web seed may work on it.
+fn slowPeerPiece(el: anytype, torrent_id: TorrentId, pt: *PieceTracker, now: i64) ?u32 {
+    var it = el.downloading_pieces.valueIterator();
+    next: while (it.next()) |dp_ptr| {
+        const dp = dp_ptr.*;
+        if (dp.torrent_id != torrent_id or !pt.needsPiece(dp.piece_index)) continue;
+        for (&el.web_seed_slots) |*slot| {
+            if (slot.state == .downloading and slot.torrent_id == torrent_id and
+                dp.piece_index >= slot.first_piece and dp.piece_index - slot.first_piece < slot.piece_count) continue :next;
+        }
+        if (dp.peer_count == 0) return dp.piece_index;
+        const age = now - dp.started_at;
+        if (age < peer_policy.endgame_patience) continue;
+        const left: i64 = dp.blocks_total - dp.blocks_received;
+        // The time that the rest takes at the speed so far.
+        if (dp.blocks_received == 0 or @divTrunc(left * age, dp.blocks_received) > peer_policy.endgame_patience) return dp.piece_index;
+    }
+    return null;
 }
 
 // ── Tests ────────────────────────────────────────────────
@@ -602,7 +492,7 @@ test "WebSeedSlot reset" {
         .ranges_total = 2,
         .ranges_completed = 1,
         .ranges_failed = true,
-        .pieces_hashed = 2,
+        .started_at = 2,
     };
     slot.reset();
     try std.testing.expectEqual(WebSeedSlot.State.free, slot.state);
@@ -610,7 +500,7 @@ test "WebSeedSlot reset" {
     try std.testing.expectEqual(@as(u32, 0), slot.piece_count);
     try std.testing.expectEqual(@as(u32, 0), slot.total_bytes);
     try std.testing.expectEqual(@as(?[]u8, null), slot.buf);
-    try std.testing.expectEqual(@as(u32, 0), slot.pieces_hashed);
+    try std.testing.expectEqual(@as(u32, 0), slot.started_at);
 }
 
 const FakeWebSeedResponseMode = enum {
@@ -866,9 +756,13 @@ const FakeEventLoop = struct {
     accounted_download_bytes: u64 = 0,
     has_new_pieces: bool = false,
     draining: bool = false,
+    refill_needed: bool = false,
+    downloading_pieces: @import("downloading_piece.zig").DownloadingPieceMap = .empty,
     rechecks: std.ArrayList(*@import("recheck.zig").AsyncRecheck) = .empty,
     /// The pieces that the handler wanted to write to disk.
     written: Bitfield = undefined,
+
+    pub fn dropDownloadingPiece(_: *FakeEventLoop, _: TorrentId, _: u32) void {}
 
     pub fn getTorrentContext(self: *FakeEventLoop, torrent_id: TorrentId) ?*TorrentContext {
         if (torrent_id != self.torrent_id) return null;
@@ -1135,7 +1029,7 @@ test "a corrupt piece from a web seed is not written" {
     var el = FakeEventLoop{ .allocator = a, .torrent_id = 7, .tc = &tc, .written = none };
     const slot = &el.web_seed_slots[0];
     slot.* = .{ .state = .downloading, .torrent_id = 7, .piece_count = 2, .total_bytes = 16, .buf = try a.dupe(u8, data) };
-    submitPiecesToHasher(&el, slot, 0);
+    submitPieces(&el, slot, 0);
     try std.testing.expect(el.written.has(0));
     try std.testing.expect(!el.written.has(1));
     // The corrupt piece can be downloaded again.
@@ -1162,7 +1056,7 @@ test "a web seed piece that the hasher refuses is released, and the next one kee
     var el = FakeEventLoop{ .allocator = a, .torrent_id = 7, .tc = &tc, .hasher = &hasher };
     const slot = &el.web_seed_slots[0];
     slot.* = .{ .state = .downloading, .torrent_id = 7, .piece_count = 2, .total_bytes = 14, .buf = try a.dupe(u8, "first...second") };
-    submitPiecesToHasher(&el, slot, 0);
+    submitPieces(&el, slot, 0);
 
     try std.testing.expectEqual(1, hasher.pieces.items.len);
     const piece = hasher.pieces.items[0];
