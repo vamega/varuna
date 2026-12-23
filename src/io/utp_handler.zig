@@ -878,15 +878,9 @@ pub fn utpSendData(self: anytype, peer_slot: u16, data: []const u8) !void {
     const mgr = self.utp_manager orelse return error.NoUtpManager;
     const sock = mgr.getSocket(utp_slot) orelse return error.NoSocket;
 
-    if (peer.crypto.isEncrypted()) {
-        const encrypted = try self.allocator.alloc(u8, data.len);
-        defer self.allocator.free(encrypted);
-        @memcpy(encrypted, data);
-        peer.crypto.encryptBuf(encrypted);
-        try sock.queueSendBytes(encrypted);
-    } else {
-        try sock.queueSendBytes(data);
-    }
+    // Encrypted last, because a message that is encrypted must also be sent.
+    const queued = try sock.queueSendBytes(data);
+    peer.crypto.encryptBuf(queued);
     try flushUtpPendingData(self, utp_slot);
 }
 

@@ -133,16 +133,11 @@ fn submitPlaintextPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
     const send_id = self.nextSendId();
     const ps = self.trackPendingSendVectored(slot, send_id, state) catch return false;
 
-    self.submitPendingSend(ps) catch {
-        self.freeOnePendingSend(slot, send_id);
-        return false;
-    };
+    self.submitPendingSend(ps);
     return true;
 }
 
 fn submitCopiedPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
-    const peer = &self.peers[slot];
-
     var total_len: usize = 0;
     for (batch) |resp| {
         total_len += 4 + 1 + 8 + @as(usize, resp.block_length);
@@ -163,18 +158,13 @@ fn submitCopiedPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
         offset += 13 + len;
     }
 
-    peer.crypto.encryptBuf(send_buf);
-
     const send_id = self.nextSendId();
     const ps = self.trackPendingSendOwned(slot, send_id, send_buf) catch {
         self.allocator.free(send_buf);
         return false;
     };
 
-    self.submitPendingSend(ps) catch {
-        self.freeOnePendingSend(slot, send_id);
-        return false;
-    };
+    self.submitPendingSend(ps);
     return true;
 }
 

@@ -377,40 +377,106 @@ test "an encrypted connection from libtorrent is answered" {
     try testing.expectEqual(.active_recv_header, s.el.peers[r.slot].state);
 }
 
+/// A remote that dialed us with encryption, and has sent its handshake.
+const EncryptedRemote = struct {
+    r: *Remote,
+    crypto: varuna.crypto.mse.PeerCrypto,
+    read: usize,
+
+    fn connect(s: *Swarm) !EncryptedRemote {
+        const r = try s.open(.they_dialed);
+        var rng = varuna.runtime.Random.simRandom(1);
+        const info_hash = s.session.metainfo.info_hash;
+        // Unlike libtorrent, some clients leave the initial payload empty.
+        var remote = varuna.crypto.mse.MseInitiatorHandshake.init(&rng, info_hash, .forced);
+        var read: usize = 0;
+        var action = remote.start();
+        while (true) switch (action) {
+            .send => |bytes| {
+                try s.el.io.pushSocketRecvBytes(r.local, bytes);
+                try s.run();
+                action = remote.feedSend();
+            },
+            .recv => |buf| {
+                const n = @min(buf.len, r.inbox.items.len - read);
+                if (n == 0) return error.NoAnswer;
+                @memcpy(buf[0..n], r.inbox.items[read..][0..n]);
+                read += n;
+                action = remote.feedRecv(n);
+            },
+            .complete => break,
+            .failed => return error.EncryptionHandshakeFailed,
+        };
+        var self: EncryptedRemote = .{ .r = r, .crypto = remote.result(), .read = read };
+        var hs = handshakeFor(info_hash);
+        self.crypto.encryptBuf(&hs);
+        try s.el.io.pushSocketRecvBytes(r.local, &hs);
+        try s.run();
+        return self;
+    }
+
+    /// Decrypts everything that has arrived since the last call.
+    fn hear(self: *EncryptedRemote) []const u8 {
+        const news = self.r.inbox.items[self.read..];
+        self.read += news.len;
+        self.crypto.decryptBuf(news);
+        return news;
+    }
+};
+
 test "a handshake that follows the encryption handshake is answered" {
-    // Unlike libtorrent, some clients leave the initial payload empty.
     const s = try Swarm.create(.{ .pieces = 1 });
     defer s.destroy();
     s.el.encryption_mode = .forced;
-    const r = try s.open(.they_dialed);
-    var rng = varuna.runtime.Random.simRandom(1);
-    const info_hash = s.session.metainfo.info_hash;
-    var remote = varuna.crypto.mse.MseInitiatorHandshake.init(&rng, info_hash, .forced);
-    var read: usize = 0;
-    var action = remote.start();
-    while (true) switch (action) {
-        .send => |bytes| {
-            try s.el.io.pushSocketRecvBytes(r.local, bytes);
-            try s.run();
-            action = remote.feedSend();
-        },
-        .recv => |buf| {
-            const n = @min(buf.len, r.inbox.items.len - read);
-            if (n == 0) return error.NoAnswer;
-            @memcpy(buf[0..n], r.inbox.items[read..][0..n]);
-            read += n;
-            action = remote.feedRecv(n);
-        },
-        .complete => break,
-        .failed => return error.EncryptionHandshakeFailed,
-    };
-    var crypto = remote.result();
-    var hs = handshakeFor(info_hash);
-    crypto.encryptBuf(&hs);
-    try s.el.io.pushSocketRecvBytes(r.local, &hs);
+    const remote = try EncryptedRemote.connect(s);
+    try testing.expect(s.isConnected(remote.r));
+    try testing.expectEqual(.active_recv_header, s.el.peers[remote.r.slot].state);
+}
+
+test "an encrypted stream stays intact when a message cannot be sent at once" {
+    const submitMessage = varuna.io.protocol.submitMessage;
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    s.el.encryption_mode = .forced;
+    var remote = try EncryptedRemote.connect(s);
+    const slot = remote.r.slot;
+    for (0..3) |_| try s.run();
+    try testing.expect(std.mem.startsWith(u8, remote.hear()[1..], "BitTorrent protocol"));
+
+    // No room for the bookkeeping of the message. It is lost as a whole.
+    var claimed: std.ArrayList(@typeInfo(@TypeOf(s.el.pending_send_pool.claim())).optional.child) = .empty;
+    defer claimed.deinit(testing.allocator);
+    while (s.el.pending_send_pool.claim()) |send| try claimed.append(testing.allocator, send);
+    try testing.expectError(error.OutOfMemory, submitMessage(&s.el, slot, 4, &be(1)));
+    for (claimed.items) |send| s.el.pending_send_pool.release(send);
+
+    // No room in the queue of the kernel. These go out later, in order.
+    s.el.io.config.hostility.submit_failure = 1;
+    submitMessage(&s.el, slot, 4, &be(2)) catch {};
+    s.el.io.config.hostility.submit_failure = 0;
+    submitMessage(&s.el, slot, 4, &be(3)) catch {};
+    // Large messages have a buffer of their own.
+    const large: [2000]u8 = @splat(7);
+    s.el.io.config.hostility.submit_failure = 1;
+    submitMessage(&s.el, slot, 20, &large) catch {};
+    s.el.io.config.hostility.submit_failure = 0;
+    for (0..5) |_| try s.run();
+
+    const have = be(5) ++ [_]u8{4};
+    try testing.expectEqualSlices(u8, &(have ++ be(2) ++ have ++ be(3) ++ be(2001) ++ [_]u8{20} ++ large), remote.hear());
+    try testing.expect(s.isConnected(remote.r));
+}
+
+test "a peer whose message cannot be sent for long is dropped" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
     try s.run();
-    try testing.expect(s.isConnected(r));
-    try testing.expectEqual(.active_recv_header, s.el.peers[r.slot].state);
+    s.el.io.config.hostility.submit_failure = 1;
+    varuna.io.protocol.submitMessage(&s.el, r.slot, 4, &be(0)) catch {};
+    try s.el.tick();
+    s.el.io.config.hostility.submit_failure = 0;
+    try testing.expect(!s.isConnected(r));
 }
 
 // ── Listening ────────────────────────────────────────────────

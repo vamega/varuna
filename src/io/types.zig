@@ -102,6 +102,8 @@ pub const Peer = struct {
 
     // Peer wire state
     send_pending: bool = false,
+    /// The backend refused the next send. `retryStalledSends` tries once more.
+    send_stalled: bool = false,
     recv_pending: bool = false,
     connect_pending: bool = false,
     /// `half_open_count` counts this peer.

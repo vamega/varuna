@@ -557,12 +557,14 @@ pub const UtpSocket = struct {
         self.last_send_time_us = now_us;
     }
 
-    /// Append bytes to the ordered application send queue.
-    pub fn queueSendBytes(self: *UtpSocket, data: []const u8) !void {
-        if (data.len == 0) return;
+    /// Append bytes to the ordered application send queue. Returns the copy in
+    /// the queue, which the caller may change before it sends anything.
+    pub fn queueSendBytes(self: *UtpSocket, data: []const u8) ![]u8 {
+        if (data.len == 0) return &.{};
         const alloc = self.allocator orelse return error.NoAllocator;
         self.compactPendingSend();
         try self.pending_send.appendSlice(alloc, data);
+        return self.pending_send.items[self.pending_send.items.len - data.len ..];
     }
 
     /// Return the not-yet-packetized application bytes.

@@ -770,16 +770,10 @@ fn submitPipelineRequests(
         return;
     }
 
-    // MSE/PE: encrypt in-place before copying into tracked buffer
-    peer.crypto.encryptBuf(buf);
-
     const send_id = self.nextSendId();
     const ps = self.trackPendingSendCopy(slot, send_id, buf) catch return;
 
-    self.submitPendingSend(ps) catch {
-        self.freeOnePendingSend(slot, send_id);
-        return;
-    };
+    self.submitPendingSend(ps);
     markRequestQueueStarted(self, peer);
     peer.pipeline_sent += p1;
     for (prefetch_counts, 0..) |count, idx| {
@@ -1380,13 +1374,9 @@ pub fn sendKeepAlives(self: anytype) void {
                 utp_handler.utpSendData(self, slot, &keepalive) catch continue;
             } else {
                 var keepalive = [_]u8{ 0, 0, 0, 0 };
-                peer.crypto.encryptBuf(&keepalive);
                 const send_id = self.nextSendId();
                 const ps = self.trackPendingSendCopy(slot, send_id, &keepalive) catch continue;
-                self.submitPendingSend(ps) catch {
-                    self.freeOnePendingSend(slot, send_id);
-                    continue;
-                };
+                self.submitPendingSend(ps);
             }
             peer.last_activity = now;
         }
@@ -1982,9 +1972,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
             return 0;
         }
 
-        fn submitPendingSend(_: *@This(), _: usize) !void {}
-
-        fn freeOnePendingSend(_: *@This(), _: u16, _: u64) void {}
+        fn submitPendingSend(_: *@This(), _: usize) void {}
     };
 
     var peer_storage = @as([1]Peer, @splat(.{}));
