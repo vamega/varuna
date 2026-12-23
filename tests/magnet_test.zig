@@ -79,6 +79,7 @@ const Connections = struct {
 const Tracker = struct {
     server: Connections,
     announces: u32 = 0,
+    scrapes: u32 = 0,
     last: [1024]u8 = undefined,
     last_len: usize = 0,
     /// null leaves requests without an answer.
@@ -95,6 +96,11 @@ const Tracker = struct {
                 self.announces += 1;
                 self.last_len = @min(end, self.last.len);
                 @memcpy(self.last[0..self.last_len], conn.buf[0..self.last_len]);
+            }
+            // A scrape never gets an answer.
+            if (std.mem.startsWith(u8, &conn.buf, "GET /scrape?")) {
+                self.scrapes += 1;
+                continue;
             }
             const status = self.status orelse continue;
             var body: [512]u8 = undefined;
@@ -337,23 +343,31 @@ const World = struct {
 };
 
 test "removing a torrent whose tracker does not answer returns at once" {
-    const w = try World.create(.{});
-    defer w.destroy();
-    w.tracker.status = null;
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(testing.allocator);
-    var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/announce", .{w.tracker.server.listener.port});
-    try buf.print(testing.allocator, "d8:announce{d}:{s}4:info{s}e", .{ url.len, url, w.info });
+    const Request = enum { announce, scrape };
+    for (std.enums.values(Request)) |waiting_for| {
+        errdefer std.debug.print("waiting for: {t}\n", .{waiting_for});
+        const w = try World.create(.{});
+        defer w.destroy();
+        if (waiting_for == .announce) w.tracker.status = null;
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(testing.allocator);
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/announce", .{w.tracker.server.listener.port});
+        try buf.print(testing.allocator, "d8:announce{d}:{s}4:info{s}e", .{ url.len, url, w.info });
 
-    _ = try w.manager.addTorrent(buf.items, w.path, .{});
-    try w.waitFor(&w.tracker.announces, 1);
-    try w.manager.removeTorrent(&w.hash);
-    // The slot of the request is free again, and the tracker sees the end.
-    for (0..patience) |_| {
-        if (w.tracker.server.open() == 0) break;
-        try w.tick();
-    } else return error.TestTimedOut;
+        _ = try w.manager.addTorrent(buf.items, w.path, .{});
+        try w.waitFor(switch (waiting_for) {
+            .announce => &w.tracker.announces,
+            .scrape => &w.tracker.scrapes,
+        }, 1);
+        try testing.expect(w.tracker.server.open() > 0);
+        try w.manager.removeTorrent(&w.hash);
+        // The slot of the request is free again, and the tracker sees the end.
+        for (0..patience) |_| {
+            if (w.tracker.server.open() == 0) break;
+            try w.tick();
+        } else return error.TestTimedOut;
+    }
 }
 
 test "a magnet link becomes a download" {
