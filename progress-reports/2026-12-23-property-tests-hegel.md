@@ -1,0 +1,41 @@
+# Property Tests With Hegel
+
+`zig build test-properties` checks 32 properties of the parsers, the stores and the connection code with generated input. A failing input is shortened, and the message says how to repeat it. Why Hegel: `DECISIONS.md`.
+
+## How It Works
+
+- **`build/properties.zig`**: its own test binary, the only one that links `libhegel`. `nix develop` provides the library through `VARUNA_LIBHEGEL`; without it the step prints `SKIPPED the property tests` and passes. A cross build skips them too, unless `-Dlibhegel=PATH` is given.
+- **Inputs per property**: 100 in `zig build test`, 2,000 in `verify`, 20,000 in `verify -- --full`; `-Dproperty-cases=N` for any other number.
+- **`tests/properties/harness.zig`**: `check(@src(), property)` runs the cases in a child process. `call(tc, max_bytes, f, args)` runs the code under test with a memory limit. A panic, an endless loop, a leak or too much memory is then an ordinary failure.
+- **Generators** (`inputs.zig`, `torrents.zig`): rude on purpose. Names with quotes, control bytes and bytes that are not UTF-8, numbers at the edges of their type, repeated keys, lengths that lie.
+
+## Properties
+
+- `bencode.zig`, `text.zig`: round trips, JSON and URL escaping, agreement between the bencode parsers.
+- `torrents.zig`: a torrent (v1, v2, hybrid) parses to what was written; the info-hash is that of the parsed dictionary; each byte of each file has one place; no file leaves its folder.
+- `links.zig`: magnets, URLs, redirects, announce and scrape URLs.
+- `parsers.zig`: no parser of foreign bytes crashes, hangs or takes unbounded memory.
+- `bans.zig`, `store.zig`: compared with a simple model, across a reopen.
+- `fragments.zig`: HTTP client and server, MSE and the peer wire mean the same in pieces of any size.
+
+## Bugs Found And Fixed
+
+- **An address in a banned range was not banned** if a shorter range started later inside the longer one (`src/net/ban_list.zig`). This is normal in filter files.
+- **Manual IPv6 bans and ranges were lost** when the preferences were saved.
+- **P2P filter lines with IPv6** were read wrong (`src/net/ipfilter_parser.zig`).
+- **A second request that comes at once garbled the first** in the WebAPI server (`src/rpc/server.zig`, `dropRequest`).
+- **A passkey with a slash in the query** gave no scrape URL, or a wrong one (`src/tracker/scrape.zig`).
+- **An upload with a parameter after the multipart boundary** was refused (`src/rpc/multipart.zig`).
+- **`+5`, `1_000` and `--1` counted as bencode integers** in three parsers.
+- **A peer that asked for zero bytes was disconnected**, unless another answer went out with it (`src/io/buffer_pools.zig`, `advance`).
+
+## Open
+
+- `buildUrl` in `src/tracker/announce.zig` takes a `?` in the fragment of a URL for the start of a query. The property skips such URLs.
+- A pure v2 torrent has the first 20 bytes of its v2 hash as `info_hash` on `daemon/interop-bugs`. After that merge `torrents.zig` must expect it.
+- There is no comparison with qBittorrent.
+
+## What Was Learned
+
+- Shortening repeats the property thousands of times. A property that takes 5 ms is fast when it passes and takes minutes when it fails.
+- Memory that a completion uses must outlive the event loop in tests too: the loop still delivers while it ends.
