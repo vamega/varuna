@@ -215,10 +215,11 @@ fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
         const now: [2]u64 = .{ theirs_moved, ours_moved };
         const stands = std.mem.eql(u64, &now, &before);
         before = now;
-        if (stands and isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or cell.restart)) return;
+        const good = stands and isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or cell.restart);
         const is_late = Shell.nowSeconds() > deadline;
-        if (is_late or (stands and theirs_moved > size)) {
+        if (good or is_late or (stands and theirs_moved > size)) {
             std.debug.print("bytes moved: payload {d}, qBittorrent counted {d}, varuna counted {d}\n", .{ size, theirs_moved, ours_moved });
+            if (good) return;
             return error.WrongByteCount;
         }
         thread.sleep(2 * std.time.ns_per_s);
