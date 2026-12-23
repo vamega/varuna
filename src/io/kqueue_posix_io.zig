@@ -199,8 +199,8 @@ pub const Config = struct {
     change_batch: u32 = 256,
 
     /// Number of worker threads in the blocking-op pool. Default 4 mirrors
-    /// `hasher.zig`. Set to 0 only in tests that want inline-mode op
-    /// execution.
+    /// `hasher.zig`. `init` rejects 0: file operations
+    /// would never complete.
     file_pool_workers: u32 = 4,
     /// Bound on outstanding blocking ops awaiting worker pickup. `submit`
     /// returns `error.PendingQueueFull` past this.
@@ -280,6 +280,7 @@ pub const KqueuePosixIO = struct {
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !KqueuePosixIO {
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
+        if (cfg.file_pool_workers == 0) return error.NoFilePoolWorkers;
 
         const kq = try posix.kqueue();
         errdefer posix.close(kq);
@@ -1284,6 +1285,11 @@ fn opFilterIsWrite(op: ifc.PollOp) bool {
 // ── Tests (mock-based; comptime-skip platform-specific ones) ─
 
 const testing = std.testing;
+
+test "KqueuePosixIO rejects a file pool without workers" {
+    if (comptime !is_kqueue_platform) return error.SkipZigTest;
+    try std.testing.expectError(error.NoFilePoolWorkers, KqueuePosixIO.init(std.testing.allocator, .{ .file_pool_workers = 0 }));
+}
 
 test "KqueuePosixIO: state size and alignment fit the contract budget" {
     try testing.expect(@sizeOf(KqueueState) <= ifc.backend_state_size);

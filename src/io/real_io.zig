@@ -120,6 +120,7 @@ pub const Config = struct {
     /// production backend normally passes the event-loop allocator; tests
     /// that instantiate RealIO directly can rely on this default.
     allocator: std.mem.Allocator = std.heap.page_allocator,
+    /// `init` rejects 0: file operations would never complete.
     file_pool_workers: u32 = 4,
     file_pool_pending_capacity: u32 = 256,
     file_pool_copy_scratch_bytes: usize = 1024 * 1024,
@@ -146,6 +147,7 @@ pub const RealIO = struct {
     pool_wakeup_armed: bool = false,
 
     pub fn init(config: Config) !RealIO {
+        if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
         // Fall back to plain init if the kernel doesn't accept the requested
         // flags (e.g. COOP_TASKRUN / SINGLE_ISSUER on older kernels). Mirrors
         // the policy in `ring.zig:initIoUring`.
@@ -1172,6 +1174,10 @@ fn errnoToError(e: linux.E) anyerror {
 // ── Tests ─────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "RealIO rejects a file pool without workers" {
+    try std.testing.expectError(error.NoFilePoolWorkers, RealIO.init(.{ .allocator = std.testing.allocator, .file_pool_workers = 0 }));
+}
 
 test "RealIO maps ENOTCONN completions to SocketNotConnected" {
     try testing.expect(errnoToError(.NOTCONN) == error.SocketNotConnected);

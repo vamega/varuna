@@ -170,6 +170,7 @@ pub const Config = struct {
     /// Worker pool used by blocking syscall-shaped ops. The mmap strategy
     /// keeps normal read/write on mappings, but explicit file, metadata,
     /// copy, and socket setup syscalls must not run on the event-loop thread.
+    /// `init` rejects 0: file operations would never complete.
     file_pool_workers: u32 = 4,
     file_pool_pending_capacity: u32 = 256,
 };
@@ -250,6 +251,7 @@ pub const KqueueMmapIO = struct {
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !KqueueMmapIO {
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
+        if (cfg.file_pool_workers == 0) return error.NoFilePoolWorkers;
 
         const kq = try posix.kqueue();
         errdefer posix.close(kq);
@@ -1309,6 +1311,11 @@ fn opFilterIsWrite(op: ifc.PollOp) bool {
 // ── Tests (mock-based; comptime-skip platform-specific ones) ─
 
 const testing = std.testing;
+
+test "KqueueMmapIO rejects a file pool without workers" {
+    if (comptime !is_kqueue_platform) return error.SkipZigTest;
+    try std.testing.expectError(error.NoFilePoolWorkers, KqueueMmapIO.init(std.testing.allocator, .{ .file_pool_workers = 0 }));
+}
 
 test "KqueueMmapIO: state size and alignment fit the contract budget" {
     try testing.expect(@sizeOf(KqueueState) <= ifc.backend_state_size);
