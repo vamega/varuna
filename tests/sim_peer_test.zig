@@ -74,11 +74,17 @@ fn rxCallback(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
 }
 
 const TxCtx = struct {
+    io: ?*SimIO = null,
     sent: usize = 0,
     err: ?anyerror = null,
 };
 
-fn txCallback(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
+fn sendAll(io: *SimIO, fd: posix.fd_t, bytes: []const u8, c: *Completion, ctx: *TxCtx) !void {
+    ctx.io = io;
+    try io.send(.{ .fd = fd, .buf = bytes }, c, ctx, txCallback);
+}
+
+fn txCallback(ud: ?*anyopaque, c: *Completion, result: Result) CallbackAction {
     const ctx: *TxCtx = @ptrCast(@alignCast(ud.?));
     switch (result) {
         .send => |r| {
@@ -86,7 +92,11 @@ fn txCallback(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
                 ctx.err = e;
                 return .disarm;
             };
-            ctx.sent = n;
+            ctx.sent += n;
+            const op = c.op.send;
+            if (n < op.buf.len) sendAll(ctx.io.?, op.fd, op.buf[n..], c, ctx) catch |e| {
+                ctx.err = e;
+            };
         },
         else => {},
     }
@@ -167,23 +177,19 @@ test "SimPeer seeder responds to handshake with handshake + bitfield" {
     const my_handshake = peer_wire.serializeHandshake(info_hash, downloader_peer_id);
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &my_handshake }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &my_handshake, &tx_c, &tx_ctx);
 
     // Test side: arm a recv to pick up the seeder's reply.
+    defer io.endAll() catch unreachable;
+
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     // Drain — should see seeder.handshake (68 bytes) + bitfield message
     // (4 + 1 + 1 = 6 bytes) = 74 bytes back.
-    try io.advance(0);
-    try io.advance(0);
-    try io.advance(0);
+    for (0..300) |_| try io.advance(0);
     try testing.expectEqual(@as(u32, 1), seeder.handshakes_received);
-    // Allow a couple more ticks for the chained sends (handshake then
-    // bitfield) to complete. 1 tick per send so 3 should be plenty.
-    try io.advance(0);
-    try io.advance(0);
 
     // Test side received seeder's handshake + bitfield.
     try testing.expect(rx_ctx.received >= 68);
@@ -255,7 +261,9 @@ test "SimPeer seeder unchokes on interested" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
@@ -263,7 +271,7 @@ test "SimPeer seeder unchokes on interested" {
 
     // Drain — should see handshake + bitfield + unchoke.
     var i: u32 = 0;
-    while (i < 10) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     try testing.expectEqual(@as(u32, 1), seeder.handshakes_received);
     try testing.expectEqual(@as(u32, 1), seeder.interesteds_received);
@@ -328,14 +336,16 @@ test "SimPeer seeder responds to request with piece data (honest)" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     try testing.expectEqual(@as(u32, 1), seeder.requests_received);
     try testing.expectEqual(@as(u32, 1), seeder.blocks_sent);
@@ -406,14 +416,16 @@ test "SimPeer wrong_data behaviour replaces block bytes with 0xaa" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     try testing.expectEqual(@as(u32, 1), seeder.blocks_sent);
 
@@ -481,14 +493,16 @@ test "SimPeer corrupt behaviour with probability 1.0 flips at least one bit" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     try testing.expectEqual(@as(u32, 1), seeder.blocks_sent);
 
@@ -556,21 +570,24 @@ test "SimPeer disconnect_after closes after N blocks" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     // Only one block should have been sent before close.
     try testing.expectEqual(@as(u32, 1), seeder.blocks_sent);
 
-    // The auto-rearming primeRecv should have observed the connection
-    // reset on the parked recv that was active when the seeder closed.
-    try testing.expectEqual(@as(?anyerror, error.ConnectionResetByPeer), rx_ctx.err);
+    // The auto-rearming primeRecv sees the end of the connection, either as
+    // a reset or in order.
+    try testing.expect(rx_ctx.finished);
+    if (rx_ctx.err) |err| try testing.expectEqual(error.ConnectionResetByPeer, err);
 }
 
 test "SimPeer lie_bitfield advertises all-pieces-present regardless of stored bitfield" {
@@ -622,14 +639,16 @@ test "SimPeer lie_bitfield advertises all-pieces-present regardless of stored bi
     const my_handshake = peer_wire.serializeHandshake(info_hash, @splat(0x44));
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &my_handshake }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &my_handshake, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 5) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     // Bitfield message starts at byte 68. Layout: [0,0,0,2][5][bf_byte].
     try testing.expect(rx_ctx.received >= 68 + 6);
@@ -703,14 +722,16 @@ test "SimPeer silent_after stops responding after N blocks" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 30) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     // Three requests received but only two block sends fired.
     try testing.expectEqual(@as(u32, 3), seeder.requests_received);
@@ -778,14 +799,16 @@ test "SimPeer greedy accepts requests but never sends pieces" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 30) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     // The greedy peer accepted all 3 requests but never sent any blocks.
     try testing.expectEqual(@as(u32, 3), seeder.requests_received);
@@ -852,7 +875,9 @@ test "SimPeer slow throttles piece dispatch with delay_per_block_ns" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
@@ -861,7 +886,7 @@ test "SimPeer slow throttles piece dispatch with delay_per_block_ns" {
     // Drain at t=0. The first piece response should fire; the second
     // should be held by the throttle window (5ms not yet elapsed).
     var i: u32 = 0;
-    while (i < 5) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
     try testing.expectEqual(@as(u32, 1), seeder.blocks_sent);
 
     // Cross the throttle window. seeder.step is invoked by the simulator
@@ -870,7 +895,7 @@ test "SimPeer slow throttles piece dispatch with delay_per_block_ns" {
     // this for us.)
     io.now_ns = delay_ns + 1;
     try seeder.step(io.now_ns);
-    try io.advance(0);
+    for (0..300) |_| try io.advance(0);
 
     try testing.expectEqual(@as(u32, 2), seeder.blocks_sent);
 }
@@ -943,14 +968,16 @@ test "SimPeer block_mask drops requests outside the served range" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     // Both requests are received by SimPeer (wire-level), but only
     // block 0 is served. Block 1 is dropped silently.
@@ -1026,14 +1053,16 @@ test "SimPeer corrupt_blocks garbles only the listed block index" {
 
     var tx_c = Completion{};
     var tx_ctx = TxCtx{};
-    try io.send(.{ .fd = test_fd, .buf = &combined }, &tx_c, &tx_ctx, txCallback);
+    try sendAll(&io, test_fd, &combined, &tx_c, &tx_ctx);
+
+    defer io.endAll() catch unreachable;
 
     var rx_c = Completion{};
     var rx_ctx = RxCtx{};
     try primeRecv(&io, test_fd, &rx_c, &rx_ctx);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try io.advance(0);
+    while (i < 300) : (i += 1) try io.advance(0);
 
     // Both blocks were sent.
     try testing.expectEqual(@as(u32, 2), seeder.blocks_sent);
@@ -1101,6 +1130,8 @@ test "SimPeer disconnect closes the socketpair fd cleanly" {
         .piece_data = &piece_data,
         .rng = &rng,
     });
+
+    defer io.endAll() catch unreachable;
 
     try testing.expect(seeder.fd >= 0);
     seeder.disconnect();

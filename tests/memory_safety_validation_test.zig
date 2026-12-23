@@ -172,6 +172,7 @@ test "memory safety validation: seed span read tracks more than eight spans safe
     try complete.set(0);
 
     const sim = try SimIO.init(std.testing.allocator, .{
+        .hostility = .none,
         .seed = 0x5eed_9009,
         .max_ops_per_tick = 16,
         .faults = .{ .read_error_probability = 1.0 },
@@ -252,6 +253,7 @@ test "memory safety validation: seed span failed read keeps buffer until sibling
     try complete.set(0);
 
     const sim = try SimIO.init(std.testing.allocator, .{
+        .hostility = .none,
         .seed = 0x5eed_717e,
         .max_ops_per_tick = 1,
         .faults = .{ .read_error_probability = 1.0 },

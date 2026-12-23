@@ -475,9 +475,19 @@ fn drainDbBatch(
 }
 
 /// Synchronous SimIO read helper. Matches the shape used in
-/// `tests/sim_io_durability_test.zig` — submit the read, tick once,
+/// `tests/sim_io_durability_test.zig` — submit the read, wait for it,
 /// extract the byte count from the result.
 fn simReadSync(io: *SimIO, fd: posix.fd_t, offset: u64, buf: []u8) !usize {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try simReadOnce(io, fd, offset + total, buf[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+    return total;
+}
+
+fn simReadOnce(io: *SimIO, fd: posix.fd_t, offset: u64, buf: []u8) !usize {
     const Ctx = struct {
         n: usize = 0,
         err: ?anyerror = null,
@@ -503,7 +513,7 @@ fn simReadSync(io: *SimIO, fd: posix.fd_t, offset: u64, buf: []u8) !usize {
         }
     };
     try io.read(.{ .fd = fd, .buf = buf, .offset = offset }, &c, &ctx, Cb.cb);
-    try io.tick(0);
+    while (ctx.calls == 0) try io.tick(1);
     if (ctx.err) |e| return e;
     return ctx.n;
 }

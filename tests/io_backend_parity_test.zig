@@ -400,7 +400,7 @@ fn runCloseEndsRecv(comptime IO: type, io: *IO, fds: [2]posix.fd_t) !void {
     var send_counter = Counter{};
     try io.send(.{ .fd = fds[1], .buf = "late", .flags = posix.MSG.NOSIGNAL }, &send_c, &send_counter, counterCallback);
     while (send_counter.fires == 0) try io.tick(1);
-    try testing.expectEqualStrings("keep", &buf);
+    try testing.expect(!std.mem.eql(u8, "late", &buf)); // undefined, but not from the peer
 }
 
 fn tickUntil(io: anytype, fires: *const u32, expected: u32) !void {
@@ -632,6 +632,7 @@ fn drainReady(comptime IO: type) fn (io: *IO) anyerror!void {
 
 fn drainSim(io: *SimIO) !void {
     try io.advance(2_000_000); // past any 1ms deadline
+    for (0..16) |_| try io.tick(0); // past any hostile delay
 }
 
 // ── Tests ─────────────────────────────────────────────────
