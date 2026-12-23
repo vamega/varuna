@@ -11,7 +11,7 @@
 
 ## What Was Learned
 
-- qBittorrent 5.1.4 answers the upload of an old hybrid torrent with several files as if it were good, but it never appears in its list. The new one has the same info dictionary as the one that qBittorrent makes from the same files, byte for byte, so both hashes are equal.
+- qBittorrent 5.1.4 refused the old hybrid torrents of several files: status 415, "is not a valid torrent file". The new one has the same info dictionary as the one that qBittorrent makes from the same files, byte for byte, so both hashes are equal.
 - libtorrent up to 2.0.7 made hybrids without padding after the last file. Newer versions make it, as BEP 52 wants, and read both.
 - qBittorrent with libtorrent 2 makes no v1 torrent with padding, so for `--pad-files` the check is that it accepts and seeds ours.
 
