@@ -17,6 +17,7 @@ The four copies of the piece-write code are now one, `disk_io.startPieceWrite`. 
 Related bugs fixed on the way:
 
 - **Torrent id reuse.** A late write, sync, or hash result of a removed torrent was charged to the next torrent with the same id. Ids now wait until that work has drained.
+- **Fd reuse.** The files of a stopped torrent were closed while its reads and writes could still be waiting in the ring or in a blocking pool. Another file could get the same fd and receive the data. `EventLoop.closeStore` now keeps the files open until no op of a removed torrent is left. A short write is also no longer continued once its torrent is gone.
 - **Pause recorded unsynced pieces.** Detaching came before persisting, so the fallback scan recorded every complete piece. The scan is gone. Unsynced pieces are noted and verified on resume.
 - **Startup rechecks shared torrent id 0.** Hash results could go to the wrong recheck, and cancelling one could cancel another. Each recheck now has its own id.
 - **The seed cache was keyed by piece only.** Two torrents could serve each other's data.
@@ -49,8 +50,8 @@ A real daemon also ran two torrents, one on a 20 MiB tmpfs that was filled. That
 ## Key References
 
 - `src/io/disk_failure.zig:20` - classification; `:63` - retry delays
-- `src/io/disk_io.zig:96` - retry or stop; `:152` - `failTorrent`; `:160` - `startPieceWrite`
-- `src/io/event_loop.zig:952` - id reuse; `:2472` - sync result
-- `src/io/recheck.zig:239` - recheck reads
+- `src/io/disk_io.zig:104` - retry or stop; `:160` - `failTorrent`; `:168` - `startPieceWrite`
+- `src/io/event_loop.zig:960` - id reuse; `:975` - closing files; `:2506` - sync result
+- `src/io/recheck.zig:241` - recheck reads
 - `src/daemon/torrent_session.zig:507` - `checkDiskFailure`; `:1623` - page cache drop
-- `src/io/sim_io.zig:762` - per-fd faults
+- `src/io/sim_io.zig:764` - per-fd faults
