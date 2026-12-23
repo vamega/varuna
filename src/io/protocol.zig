@@ -182,9 +182,6 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 if (block_index_u32 > std.math.maxInt(u16)) return;
                 const block_index: u16 = @intCast(block_index_u32);
 
-                // Consume download tokens for rate limiting accounting
-                _ = self.consumeDownloadTokens(peer.torrent_id, block_data.len);
-
                 const piece_dp = if (peer.current_piece == piece_index)
                     peer.downloading_piece
                 else if (policy.prefetchSlotForPiece(peer, piece_index)) |i|

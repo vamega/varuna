@@ -441,3 +441,18 @@ test "a web seed gives the files of a v2 torrent, each from its first piece on" 
         }
     }
 }
+
+test "a web seed keeps to the download limit" {
+    var d: Download = undefined;
+    try d.init(.{ .pieces = 16, .piece_size = 4 * block_size, .web_seed = true });
+    defer d.deinit();
+    // Four pieces a second, and as many at the start. One more may begin with
+    // the first bytes that the limit allows.
+    d.el.setGlobalDlLimit(4 * 4 * block_size);
+    try d.passes(100);
+    try testing.expectEqual(5, d.tracker.completedCount());
+    try d.passes(1_900);
+    const count = d.tracker.completedCount();
+    try testing.expect(count >= 11 and count <= 13);
+    try d.finish();
+}
