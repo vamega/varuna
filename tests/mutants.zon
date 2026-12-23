@@ -430,6 +430,12 @@
         .new = "    if (bytes.len > 0 and bytes[0] == plaintext[0]) return .plaintext;\n    const n = @min(bytes.len, plaintext.len);\n",
     },
     .{
+        .name = "closed-peer-dialed-late",
+        .file = "src/io/peer_candidates.zig",
+        .old = "const retry_base_secs: i64 = 30;",
+        .new = "const retry_base_secs: i64 = 60;",
+    },
+    .{
         .name = "utp-late-ack-overflow",
         .file = "src/net/utp.zig",
         .old = "(7 * @as(u64, self.srtt) + rtt_us)",
