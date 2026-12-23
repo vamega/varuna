@@ -1765,8 +1765,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const manifest_files = try self.allocator.alloc(MoveJob.File, manifest_files_src.len);
             defer self.allocator.free(manifest_files);
             const extents = if (session.session) |*loaded| loaded.layout.files else &.{};
+            for (manifest_files) |*file| file.ranges = null;
+            defer for (manifest_files) |file| if (file.ranges) |ranges| self.allocator.free(ranges);
             for (manifest_files_src, 0..) |file, index| {
                 manifest_files[index] = .{
+                    .ranges = try session.rangesInUse(self.allocator, index),
                     .relative_path = file.relative_path,
                     .length = file.length,
                     .needed = session.files_created and index < extents.len and session.hasFinishedPieceIn(extents[index]),

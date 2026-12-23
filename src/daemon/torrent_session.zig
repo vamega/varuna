@@ -13,6 +13,9 @@ const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
 const disk_failure = @import("../io/disk_failure.zig");
 const disk_io = @import("../io/disk_io.zig");
+const file_space = @import("../io/file_space.zig");
+const FileSpace = file_space.FileSpace;
+const MoveJob = storage.move_job.MoveJob;
 const have = @import("../io/have.zig");
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 const file_priority = @import("../torrent/file_priority.zig");
@@ -300,6 +303,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         piece_tracker: ?PieceTracker = null,
         store: ?PieceStore = null,
         shared_fds: ?[]posix.fd_t = null,
+        /// By file index. Empty if no file was skipped at the start.
+        file_space: []FileSpace = &.{},
         shared_event_loop: ?*EventLoop = null,
         tracker_executor: ?*HttpExecutor = null,
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
@@ -440,6 +445,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // Per-file priorities: 0=skip, 1=normal, 6=high, 7=max (stored, actual selective
         // download depends on workstream B). null means all files are normal priority.
         file_priorities: ?[]u8 = null,
+        /// For the start worker, because the user may change the others meanwhile.
+        start_priorities: ?[]FilePriority = null,
 
         error_message: ?[]const u8 = null,
 
@@ -605,6 +612,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.allocator.free(self.save_path);
             self.allocator.free(self.name);
             if (self.file_priorities) |fp| self.allocator.free(fp);
+            if (self.start_priorities) |fp| self.allocator.free(fp);
             if (self.error_message) |msg| self.allocator.free(msg);
             if (self.category) |cat| self.allocator.free(cat);
             for (self.tags.items) |tag| self.allocator.free(tag);
@@ -660,10 +668,23 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn startLoading(self: *Self) void {
             self.state = .checking;
             self.start_failure = null;
+            self.copyPriorities() catch {
+                self.state = .@"error";
+                return;
+            };
             self.thread = thread.spawnWorker(startWorker, self) catch {
                 self.state = .@"error";
                 return;
             };
+        }
+
+        fn copyPriorities(self: *Self) !void {
+            if (self.start_priorities) |old| self.allocator.free(old);
+            self.start_priorities = null;
+            const raw = self.file_priorities orelse return;
+            const copy = try self.allocator.alloc(FilePriority, raw.len);
+            for (raw, copy) |from, *to| to.* = apiPriorityToEnum(from);
+            self.start_priorities = copy;
         }
 
         /// Do what is due. The main loop calls this on every pass.
@@ -1453,6 +1474,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
         }
 
+        /// Take the space of the files that were skipped before.
+        fn reserveWantedFiles(self: *Self) void {
+            for (self.file_space, 0..) |*file, index| {
+                const priorities = self.file_priorities orelse {
+                    file.wanted = true;
+                    continue;
+                };
+                file.wanted = index >= priorities.len or apiPriorityToEnum(priorities[index]) != .do_not_download;
+            }
+            const sel = self.shared_event_loop orelse return;
+            file_space.allocateWanted(sel, self.torrent_id_in_shared orelse return, self.file_space);
+        }
+
         /// Build a wanted-piece mask from the current file_priorities and apply it
         /// to the piece_tracker via setWanted(). If no files are marked
         /// do_not_download the mask is cleared (want everything).
@@ -1494,6 +1528,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn applyFilePriorities(self: *Self) bool {
+            self.reserveWantedFiles();
             const pt = &(self.piece_tracker orelse return false);
             const sess = &(self.session orelse return false);
             const fp_raw = self.file_priorities orelse {
@@ -1787,6 +1822,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             session: session_mod.Session,
             store: ?PieceStore = null,
             shared_fds: ?[]posix.fd_t = null,
+            file_space: []FileSpace = &.{},
             /// Files were there before this torrent created any.
             found_files: bool = false,
             /// Whether the fields below come from the resume DB.
@@ -1800,6 +1836,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             fn deinit(self: *Started, allocator: std.mem.Allocator) void {
                 if (self.shared_fds) |fds| allocator.free(fds);
+                allocator.free(self.file_space);
                 if (self.store) |*store| store.deinit();
                 self.session.deinit(allocator);
                 self.deinitSettings(allocator);
@@ -1849,6 +1886,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.store = started.store;
             self.store.?.session = &self.session.?;
             self.shared_fds = started.shared_fds;
+            self.file_space = started.file_space;
             self.recreate_files = false;
             if (!self.files_created) {
                 self.files_created = true;
@@ -1945,17 +1983,32 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // contract-routed and BUGGIFY-injectable from sim tests.
             var init_io = try backend.initOneshotFor(IO, self.allocator);
             defer init_io.deinit();
-            started.store = PieceStore.init(self.allocator, session, &init_io) catch |err| {
+            const priorities = if (self.start_priorities) |fp| if (fp.len == session.manifest.files.len) fp else null else null;
+            started.store = PieceStore.initWithPriorities(self.allocator, session, &init_io, priorities) catch |err| {
                 failure.* = .{ .operation = .open, .err = err };
                 return err;
             };
             // Needed for both recheck and serving pieces.
             started.shared_fds = try started.store.?.fileHandles(self.allocator);
+            if (priorities) |fp| started.file_space = try fileSpaceOf(self.allocator, session, started.shared_fds.?, fp);
             if (self.bypass_page_cache) started.dropPageCache(&init_io) catch |err| {
                 failure.* = .{ .operation = .sync, .err = err };
                 return err;
             };
             return started;
+        }
+
+        /// A skipped file counts as sparse even where it seems to have its space:
+        /// some file systems do not tell where the holes are.
+        fn fileSpaceOf(allocator: std.mem.Allocator, session: *const session_mod.Session, fds: []const posix.fd_t, priorities: []const FilePriority) ![]FileSpace {
+            const space = try allocator.alloc(FileSpace, fds.len);
+            for (space, fds, session.manifest.files, priorities) |*one, fd, file, priority| {
+                one.* = .{};
+                if (priority != .do_not_download or file.length == 0) continue;
+                const missing = if (storage.disk_space.missing(fd, file.length)) |m| m.bytes else file.length;
+                one.* = .{ .state = .sparse, .wanted = false, .missing = missing };
+            }
+            return space;
         }
 
         /// For a torrent that is new in this process. An older varuna kept these
@@ -2019,6 +2072,40 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return false;
         }
 
+        /// Where a skipped file may hold something of worth, for a move. Null for
+        /// any other file, and wherever that is not certain.
+        pub fn rangesInUse(self: *Self, allocator: std.mem.Allocator, file_index: usize) !?[]MoveJob.Range {
+            const priorities = self.file_priorities orelse return null;
+            if (file_index >= priorities.len or apiPriorityToEnum(priorities[file_index]) != .do_not_download) return null;
+            // A check may find any piece in the files.
+            if (self.startup_recheck_requested or !self.files_created) return null;
+            if (self.piece_tracker == null and self.resume_pieces == null) return null;
+            const layout = if (self.session) |*loaded| &loaded.layout else return null;
+
+            const file = layout.files[file_index];
+            var ranges: std.ArrayList(MoveJob.Range) = .empty;
+            errdefer ranges.deinit(allocator);
+            for (file.first_piece..file.end_piece_exclusive) |index| {
+                const piece: u32 = @intCast(index);
+                if (!self.mayHavePiece(piece)) continue;
+                const part = layout.pieceInFile(file, piece);
+                const last = if (ranges.items.len > 0) &ranges.items[ranges.items.len - 1] else null;
+                if (last != null and last.?.end == part.start) last.?.end = part.end else try ranges.append(allocator, .{ .start = part.start, .end = part.end });
+            }
+            return try ranges.toOwnedSlice(allocator);
+        }
+
+        fn mayHavePiece(self: *Self, piece: u32) bool {
+            if (self.piece_tracker) |*pt| {
+                // One that arrived may be written at this moment.
+                if (pt.isPieceComplete(piece) or pt.hasArrived(piece)) return true;
+            }
+            for ([_]*const ?Bitfield{ &self.resume_pieces, &self.unverified_pieces }) |some| {
+                if (some.*) |*pieces| if (pieces.has(piece)) return true;
+            }
+            return false;
+        }
+
         fn countPieces(pieces: ?*const Bitfield, first: u32, end: u32) u32 {
             const bitfield = pieces orelse return 0;
             var count: u32 = 0;
@@ -2034,6 +2121,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.allocator.free(fds);
                 self.shared_fds = null;
             }
+            self.allocator.free(self.file_space);
+            self.file_space = &.{};
             if (self.store) |*s| {
                 if (self.shared_event_loop) |sel| sel.closeStore(s.*) else s.deinit();
                 self.store = null;
