@@ -66,7 +66,13 @@
           };
 
           performance-tools = pkgs.mkShell {
-            packages = defaultPackages ++ [
+            packages = [
+              # First, to take the place of the plain Python below.
+              (pkgs.python3.withPackages (python: [
+                python.qbittorrent-api
+                python.requests
+              ]))
+            ] ++ defaultPackages ++ [
               pkgs.strace
               pkgs.perf
               pkgs.qbittorrent-nox

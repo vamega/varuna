@@ -1,5 +1,6 @@
 const std = @import("std");
 const Shell = @import("shell.zig");
+const api_compat = @import("api_compat.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
@@ -289,6 +290,8 @@ pub fn main(init: std.process.Init) !void {
         try runE2eDownloads(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "docker-conformance")) {
         try runDockerConformance(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "api-compat")) {
+        try api_compat.run(&shell, args[2..]);
     } else {
         std.debug.print("unknown automation command: {s}\n", .{args[1]});
         printUsage();
@@ -324,6 +327,7 @@ fn printUsage() void {
         \\  selective-download run selective file priority integration scenario
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
+        \\  api-compat     compare the WebAPI with qBittorrent's
         \\
         \\real-torrents useful options:
         \\  --duration <seconds>      default 600
@@ -2425,6 +2429,7 @@ fn urlEncode(shell: *Shell, input: []const u8) ![]const u8 {
 test {
     _ = @import("PortAllocator.zig");
     _ = Shell;
+    _ = api_compat;
 }
 
 test "swarm ports follow the port base only when one is set" {
