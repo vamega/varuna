@@ -374,13 +374,10 @@ pub const EpollMmapIO = struct {
             self.cancelWriteQueue(entry.value.write_head);
             self.cancelRegisteredCompletion(entry.value.poll);
         }
-        self.pool.submitDetached(.{ .mmap_close = .{
+        self.pool.closeFd(.{ .mmap_close = .{
             .fd = fd,
             .mapping = mapping,
-        } }) catch {
-            if (mapping) |m| posix.munmap(m.base[0..m.len]);
-            posix.close(fd);
-        };
+        } });
     }
 
     // ── Main loop ─────────────────────────────────────────

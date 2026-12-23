@@ -55,6 +55,12 @@
 //!     blocking syscall; the op's "real" result is delivered when the
 //!     worker finishes.
 //!
+//! ## Closing a descriptor
+//!
+//! `closeFd` ends the queued operations on the descriptor and closes it after
+//! the ones that a worker is running. Otherwise a queued operation would look
+//! up a number that belongs to another file by then.
+//!
 //! ## Static-allocation invariant
 //!
 //! All bounded buffers are allocated once at `create`. Workers do not
@@ -189,7 +195,38 @@ pub const PoolError = error{
 const PendingEntry = struct {
     completion: ?*Completion,
     op: BlockingOp,
+    fds: Fds,
+
+    fn init(op: BlockingOp, completion: ?*Completion) PendingEntry {
+        return .{ .completion = completion, .op = op, .fds = Fds.of(op, completion) };
+    }
 };
+
+/// The descriptors that an operation looks up when a worker runs it.
+const Fds = struct {
+    a: posix.fd_t = -1,
+    b: posix.fd_t = -1,
+
+    fn of(op: BlockingOp, completion: ?*Completion) Fds {
+        return switch (op) {
+            .socket, .openat, .mkdirat, .renameat, .unlinkat, .statx => .{},
+            .copy_file_chunk => |o| .{ .a = o.src_fd, .b = o.dst_fd },
+            // Works on the mapping, which goes away with the descriptor.
+            .msync => switch ((completion orelse return .{}).op) {
+                .fsync => |o| .{ .a = o.fd },
+                else => .{},
+            },
+            inline else => |o| .{ .a = o.fd },
+        };
+    }
+
+    fn has(self: Fds, fd: posix.fd_t) bool {
+        return fd >= 0 and (self.a == fd or self.b == fd);
+    }
+};
+
+/// Value of `BlockingOpPool.held_op` when no operation is held back.
+const nothing_held: u8 = std.math.maxInt(u8);
 
 // ── BlockingOpPool ─────────────────────────────────────────
 
@@ -204,6 +241,16 @@ pub const BlockingOpPool = struct {
     pending_cond: sync.Condition = .{},
     pending: std.ArrayListUnmanaged(PendingEntry) = .empty,
     pending_capacity: u32,
+    /// What each worker runs now. Guarded by `pending_mutex`.
+    running_fds: []Fds,
+    /// Signaled when a worker has finished an operation.
+    finished_cond: sync.Condition = .{},
+    /// Operations with a completion that the backend has not collected yet.
+    /// Only used on the thread of the backend.
+    outstanding: usize = 0,
+    /// Tests set this to keep the workers from running one kind of operation.
+    held_op: if (builtin.is_test) std.atomic.Value(u8) else void =
+        if (builtin.is_test) .init(nothing_held) else {},
 
     // Result queue: workers push, backend drains in `tick`.
     completed_mutex: sync.Mutex = .{},
@@ -230,6 +277,10 @@ pub const BlockingOpPool = struct {
         const workers = try allocator.alloc(std.Thread, cfg.worker_count);
         errdefer allocator.free(workers);
 
+        const running_fds = try allocator.alloc(Fds, cfg.worker_count);
+        errdefer allocator.free(running_fds);
+        @memset(running_fds, .{});
+
         const worker_scratch = try allocator.alloc([]u8, cfg.worker_count);
         errdefer allocator.free(worker_scratch);
         for (worker_scratch) |*buf| buf.* = &.{};
@@ -247,6 +298,7 @@ pub const BlockingOpPool = struct {
             .allocator = allocator,
             .workers = workers,
             .worker_scratch = worker_scratch,
+            .running_fds = running_fds,
             .pending_capacity = cfg.pending_capacity,
         };
         errdefer self.pending.deinit(allocator);
@@ -281,6 +333,7 @@ pub const BlockingOpPool = struct {
         self.pending_cond.broadcast();
         for (self.workers) |t| t.join();
         self.allocator.free(self.workers);
+        self.allocator.free(self.running_fds);
 
         // Cancel anything still in the pending queue so the contract
         // ("every submitted op fires its callback") is preserved if a
@@ -320,27 +373,73 @@ pub const BlockingOpPool = struct {
     /// `c.callback` and `c.userdata` (typically via the backend's
     /// `armCompletion`) before calling submit.
     pub fn submit(self: *BlockingOpPool, op: BlockingOp, c: *Completion) PoolError!void {
+        {
+            // Workers cannot allocate, so there must be room for every result.
+            self.completed_mutex.lock();
+            defer self.completed_mutex.unlock();
+            self.completed.ensureTotalCapacity(self.allocator, self.outstanding + 1) catch return error.PendingQueueFull;
+        }
         self.pending_mutex.lock();
         defer self.pending_mutex.unlock();
         if (self.pending.items.len >= self.pending_capacity) {
             return error.PendingQueueFull;
         }
-        self.pending.appendAssumeCapacity(.{ .completion = c, .op = op });
+        self.pending.appendAssumeCapacity(.init(op, c));
+        self.outstanding += 1;
         // Wake one worker — only one can take the new entry.
         self.pending_cond.signal();
     }
 
-    /// Submit worker-only cleanup work with no public completion callback.
-    /// Used for legacy `closeSocket` teardown paths whose API is intentionally
-    /// fire-and-forget.
-    pub fn submitDetached(self: *BlockingOpPool, op: BlockingOp) PoolError!void {
+    /// End every queued operation on a descriptor with
+    /// `error.OperationCanceled`, and close it once no worker uses it. Has no
+    /// callback, and cannot fail. `op` is a `.close` or a `.mmap_close`.
+    pub fn closeFd(self: *BlockingOpPool, op: BlockingOp) void {
+        const entry = PendingEntry.init(op, null);
+        self.pending_mutex.lock();
+        var i: usize = 0;
+        while (i < self.pending.items.len) {
+            const queued = self.pending.items[i];
+            if (queued.completion == null or !queued.fds.has(entry.fds.a)) {
+                i += 1;
+                continue;
+            }
+            self.cancelPendingAt(i);
+        }
+        // Not bounded by `pending_capacity`: the caller could not wait.
+        const queued = if (self.pending.append(self.allocator, entry)) true else |_| false;
+        if (!queued) self.waitUntilUnused(entry.fds.a);
+        self.pending_mutex.unlock();
+        if (queued) self.pending_cond.signal() else _ = executeOp(op, &.{});
+    }
+
+    /// True if a queued or running operation will look up `fd`.
+    pub fn uses(self: *BlockingOpPool, fd: posix.fd_t) bool {
         self.pending_mutex.lock();
         defer self.pending_mutex.unlock();
-        if (self.pending.items.len >= self.pending_capacity) {
-            return error.PendingQueueFull;
-        }
-        self.pending.appendAssumeCapacity(.{ .completion = null, .op = op });
-        self.pending_cond.signal();
+        for (self.pending.items) |entry| if (entry.fds.has(fd)) return true;
+        return self.isRunningOn(fd);
+    }
+
+    fn isRunningOn(self: *BlockingOpPool, fd: posix.fd_t) bool {
+        for (self.running_fds) |fds| if (fds.has(fd)) return true;
+        return false;
+    }
+
+    /// Wait for the workers that use `fd`. Needs `pending_mutex`.
+    fn waitUntilUnused(self: *BlockingOpPool, fd: posix.fd_t) void {
+        while (self.isRunningOn(fd)) self.finished_cond.wait(&self.pending_mutex);
+    }
+
+    /// Needs `pending_mutex`. Keeps the order of the others.
+    fn cancelPendingAt(self: *BlockingOpPool, index: usize) void {
+        const entry = self.pending.orderedRemove(index);
+        self.completed_mutex.lock();
+        self.completed.appendAssumeCapacity(.{
+            .completion = entry.completion.?,
+            .result = makeCancelledResult(entry.op),
+        });
+        self.completed_mutex.unlock();
+        self.signalWake();
     }
 
     /// Drain the completed queue into the caller's buffer. Backend
@@ -358,6 +457,7 @@ pub const BlockingOpPool = struct {
         self.completed_mutex.lock();
         defer self.completed_mutex.unlock();
         try out.appendSlice(self.allocator, self.completed.items);
+        self.outstanding -= self.completed.items.len;
         self.completed.clearRetainingCapacity();
     }
 
@@ -386,16 +486,8 @@ pub const BlockingOpPool = struct {
         self.pending_mutex.lock();
         defer self.pending_mutex.unlock();
         for (self.pending.items, 0..) |entry, idx| {
-            const completion = entry.completion orelse continue;
-            if (completion == c) {
-                _ = self.pending.swapRemove(idx);
-                self.completed_mutex.lock();
-                defer self.completed_mutex.unlock();
-                self.completed.appendAssumeCapacity(.{
-                    .completion = completion,
-                    .result = makeCancelledResult(entry.op),
-                });
-                self.signalWake();
+            if (entry.completion == c) {
+                self.cancelPendingAt(idx);
                 return true;
             }
         }
@@ -426,9 +518,23 @@ pub const BlockingOpPool = struct {
             }
             const entry = self.pending.orderedRemove(0);
             _ = self.in_flight.fetchAdd(1, .acq_rel);
+            switch (entry.op) {
+                // What was queued before the close has been taken before it.
+                .close, .mmap_close => self.waitUntilUnused(entry.fds.a),
+                else => self.running_fds[worker_index] = entry.fds,
+            }
             self.pending_mutex.unlock();
 
+            if (builtin.is_test) {
+                while (self.held_op.load(.acquire) == @backingInt(entry.op)) thread.sleep(std.time.ns_per_ms);
+            }
+
             const result = executeOp(entry.op, scratch);
+
+            self.pending_mutex.lock();
+            self.running_fds[worker_index] = .{};
+            self.pending_mutex.unlock();
+            self.finished_cond.broadcast();
 
             if (entry.completion) |completion| {
                 self.completed_mutex.lock();
@@ -1108,6 +1214,92 @@ test "BlockingOpPool: deinit cancels still-pending submissions" {
     pool.deinit();
     // The pool memory is gone — the test's purpose is to confirm `deinit`
     // does not leak (the testing allocator catches that).
+}
+
+test "BlockingOpPool: closeFd ends what is queued and waits for what runs" {
+    const pool = try BlockingOpPool.create(testing.allocator, .{ .worker_count = 2, .pending_capacity = 8 });
+    defer pool.deinit();
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+
+    var value: c_int = 1;
+    const op: BlockingOp = .{ .setsockopt = .{
+        .fd = fd,
+        .level = posix.SOL.SOCKET,
+        .optname = posix.SO.REUSEADDR,
+        .optval = std.mem.asBytes(&value),
+    } };
+    pool.held_op.store(@backingInt(@as(std.meta.Tag(BlockingOp), .setsockopt)), .release);
+    var completions: [3]Completion = @splat(.{});
+    for (&completions) |*c| try pool.submit(op, c);
+    while (pool.in_flight.load(.acquire) < 2) thread.sleep(std.time.ns_per_ms);
+
+    pool.closeFd(.{ .close = .{ .fd = fd } });
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
+    defer swap.deinit(testing.allocator);
+    try pool.drainCompletedInto(&swap);
+    try testing.expectEqual(1, swap.items.len);
+    try testing.expectEqual(&completions[2], swap.items[0].completion);
+    try testing.expectError(error.OperationCanceled, swap.items[0].result.setsockopt);
+
+    pool.held_op.store(nothing_held, .release);
+    while (swap.items.len < 3) {
+        thread.sleep(std.time.ns_per_ms);
+        try pool.drainCompletedInto(&swap);
+    }
+    // With the descriptor closed too early these would have failed.
+    for (swap.items[1..]) |entry| try entry.result.setsockopt;
+    while (pool.hasPendingWork()) thread.sleep(std.time.ns_per_ms);
+}
+
+test "BlockingOpPool: a close overtakes no operation that runs" {
+    const pool = try BlockingOpPool.create(testing.allocator, .{ .worker_count = 2, .pending_capacity = 8 });
+    defer pool.deinit();
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+
+    var value: c_int = 1;
+    pool.held_op.store(@backingInt(@as(std.meta.Tag(BlockingOp), .setsockopt)), .release);
+    var c = Completion{};
+    try pool.submit(.{ .setsockopt = .{
+        .fd = fd,
+        .level = posix.SOL.SOCKET,
+        .optname = posix.SO.REUSEADDR,
+        .optval = std.mem.asBytes(&value),
+    } }, &c);
+    while (pool.in_flight.load(.acquire) < 1) thread.sleep(std.time.ns_per_ms);
+
+    // The other worker is free to run the close.
+    pool.closeFd(.{ .close = .{ .fd = fd } });
+    thread.sleep(20 * std.time.ns_per_ms);
+    pool.held_op.store(nothing_held, .release);
+
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
+    defer swap.deinit(testing.allocator);
+    while (swap.items.len == 0) {
+        thread.sleep(std.time.ns_per_ms);
+        try pool.drainCompletedInto(&swap);
+    }
+    try swap.items[0].result.setsockopt;
+}
+
+test "BlockingOpPool: results that nobody collected do not limit new work" {
+    const pool = try BlockingOpPool.create(testing.allocator, .{ .worker_count = 1, .pending_capacity = 2 });
+    defer pool.deinit();
+    var completions: [40]Completion = @splat(.{});
+    for (&completions) |*c| {
+        while (true) {
+            pool.submit(.{ .fsync = .{ .fd = -1 } }, c) catch {
+                thread.sleep(std.time.ns_per_ms);
+                continue;
+            };
+            break;
+        }
+    }
+    var swap: std.ArrayListUnmanaged(Completed) = .empty;
+    defer swap.deinit(testing.allocator);
+    while (swap.items.len < completions.len) {
+        thread.sleep(std.time.ns_per_ms);
+        try pool.drainCompletedInto(&swap);
+    }
 }
 
 test "BlockingOpPool: wakeup callback fires after each completion" {

@@ -412,9 +412,7 @@ pub const EpollPosixIO = struct {
             self.cancelWriteQueue(entry.value.write_head);
             self.cancelRegisteredCompletion(entry.value.poll);
         }
-        self.pool.submitDetached(.{ .close = .{ .fd = fd } }) catch {
-            posix.close(fd);
-        };
+        self.pool.closeFd(.{ .close = .{ .fd = fd } });
     }
 
     // ── Main loop ─────────────────────────────────────────

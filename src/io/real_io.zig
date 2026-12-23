@@ -209,15 +209,14 @@ pub const RealIO = struct {
             // No room to ask the ring. Shutdown wakes everything but polls.
             _ = linux.shutdown(fd, linux.SHUT.RDWR);
         };
-        if (self.feature_support.supports_close) {
+        // The pool has the operations that this kernel's ring does not know.
+        if (self.feature_support.supports_close and !self.pool.uses(fd)) {
             if (self.ring.close(detached_close_sentinel, fd)) |_| return else |_| {}
         }
         // The close below runs outside the ring, so the cancel must reach the
         // kernel first: afterwards the fd number may belong to another file.
         _ = self.ring.submit() catch 0;
-        self.pool.submitDetached(.{ .close = .{ .fd = fd } }) catch {
-            posix.close(fd);
-        };
+        self.pool.closeFd(.{ .close = .{ .fd = fd } });
     }
 
     fn cancelAllOn(self: *RealIO, fd: posix.fd_t) !void {
