@@ -4,7 +4,6 @@ const log = std.log.scoped(.web_seed);
 
 const TorrentContext = @import("types.zig").TorrentContext;
 const TorrentId = @import("types.zig").TorrentId;
-const encodeUserData = @import("types.zig").encodeUserData;
 const WebSeedManager = @import("../net/web_seed.zig").WebSeedManager;
 const MultiPieceRange = @import("../net/web_seed.zig").MultiPieceRange;
 const Hasher = @import("hasher.zig").Hasher;

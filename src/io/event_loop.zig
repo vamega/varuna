@@ -67,8 +67,6 @@ pub const Clock = clock_mod.Clock;
 const random_mod = @import("../runtime/random.zig");
 pub const Random = random_mod.Random;
 
-const cqe_batch_size = 64;
-
 // ── Event loop ────────────────────────────────────────────
 //
 // `EventLoop` is generic over its IO backend at compile time. Daemon

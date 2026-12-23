@@ -11,7 +11,6 @@ const EventLoop = @import("event_loop.zig").EventLoop;
 const Peer = @import("event_loop.zig").Peer;
 const PeerState = @import("event_loop.zig").PeerState;
 const TorrentContext = @import("event_loop.zig").TorrentContext;
-const encodeUserData = @import("event_loop.zig").encodeUserData;
 const max_peers = @import("event_loop.zig").max_peers;
 const protocol = @import("protocol.zig");
 const MerkleCache = @import("../torrent/merkle_cache.zig").MerkleCache;
