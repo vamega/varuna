@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
 const tui = @import("build/tui.zig");
+const compile_all = @import("build/compile_all.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -1740,6 +1741,20 @@ pub fn build(b: *std.Build) void {
     perf_record_cmd.step.dependOn(b.getInstallStep());
     perf_record_cmd.addPassthruArgs();
     perf_record_step.dependOn(&perf_record_cmd.step);
+
+    const verify_step = b.step("verify", "Run the checks for a change and print a summary (-- --full for all of them)");
+    const verify_cmd = b.addRunArtifact(automation_exe);
+    verify_cmd.addArgs(&.{ "verify", "--zig-exe", b.graph.zig_exe });
+    verify_cmd.step.dependOn(b.getInstallStep());
+    verify_cmd.addPassthruArgs();
+    verify_step.dependOn(&verify_cmd.step);
+
+    compile_all.add(b, if (target.result.os.tag != .linux)
+        &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
+    else if (!build_companion_tools)
+        &.{perf_workload_exe}
+    else
+        &.{});
 }
 
 fn resolvePerfExecutable(b: *std.Build) []const u8 {

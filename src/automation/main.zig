@@ -3,6 +3,7 @@ const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const swarm_scenarios = @import("swarm_scenarios.zig");
 const qbittorrent = @import("qbittorrent.zig");
+const verify = @import("verify.zig");
 
 const apiLogin = harness.apiLogin;
 const apiLoginHost = harness.apiLoginHost;
@@ -269,6 +270,8 @@ pub fn main(init: std.process.Init) !void {
             result.seed_log,
             result.download_log,
         });
+    } else if (std.mem.eql(u8, args[1], "verify")) {
+        try verify.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "scenarios")) {
         try swarm_scenarios.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "qbittorrent")) {
@@ -324,6 +327,7 @@ fn printUsage() void {
         \\
         \\commands:
         \\  swarm          run one local tracker/seeder/downloader transfer
+        \\  verify         run the checks for a change (--full for all of them)
         \\  scenarios      run harder transfers: churn, halves, chain, poison (default all)
         \\  qbittorrent    run transfers with a real qBittorrent (default every cell)
         \\  backend-swarm  run the local swarm transfer across IO backends
@@ -2057,6 +2061,7 @@ test {
     _ = harness;
     _ = swarm_scenarios;
     _ = @import("checks.zig");
+    _ = @import("verify.zig");
     _ = @import("harness.zig");
 }
 

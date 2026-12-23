@@ -8,6 +8,8 @@ const fs = @import("fs_compat");
 pub const Check = struct {
     name: []const u8,
     argv: []const []const u8,
+    /// Runs before the others. They are skipped if it fails.
+    needed: bool = false,
 };
 
 pub const Options = struct {
@@ -20,7 +22,7 @@ pub const Options = struct {
 pub const known_bug_mark = "KNOWN BUG";
 
 const Outcome = struct {
-    status: enum { passed, known_bug, failed, timed_out } = .failed,
+    status: enum { passed, known_bug, failed, timed_out, skipped } = .failed,
     seconds: f64 = 0,
 };
 
@@ -33,28 +35,41 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
     for (checks, logs) |check, *log| log.* = try shell.fmt("{s}/{s}.log", .{ options.log_dir, check.name });
 
     const begin = Shell.nowSeconds();
+    // A build uses every core by itself.
+    var may_go_on = true;
+    for (checks, logs, outcomes) |check, log, *outcome| {
+        if (!check.needed) continue;
+        outcome.* = tryOne(shell, check, log, options.timeout_seconds);
+        if (outcome.status != .passed) may_go_on = false;
+    }
     var next: std.atomic.Value(usize) = .init(0);
     var threads: [64]std.Thread = undefined;
     const jobs = @min(options.jobs, checks.len, threads.len);
-    for (threads[0..jobs]) |*slot| {
-        slot.* = try std.Thread.spawn(.{}, work, .{ shell, checks, logs, outcomes, &next, options.timeout_seconds });
+    if (may_go_on) {
+        for (threads[0..jobs]) |*slot| {
+            slot.* = try std.Thread.spawn(.{}, work, .{ shell, checks, logs, outcomes, &next, options.timeout_seconds });
+        }
+        for (threads[0..jobs]) |slot| slot.join();
+    } else for (checks, outcomes) |check, *outcome| {
+        if (!check.needed) outcome.status = .skipped;
     }
-    for (threads[0..jobs]) |slot| slot.join();
 
     var failed: usize = 0;
     var known: usize = 0;
+    var skipped: usize = 0;
     std.debug.print("\n{s}\n", .{title});
     for (checks, outcomes, logs) |check, outcome, log| {
         switch (outcome.status) {
             .passed => {},
             .known_bug => known += 1,
             .failed, .timed_out => failed += 1,
+            .skipped => skipped += 1,
         }
         std.debug.print("  {s:<9} {s:<34} {d:>6.1} s  {s}\n", .{ statusName(outcome.status), check.name, outcome.seconds, log });
         printReasons(log, outcome.status);
     }
-    std.debug.print("{s}: {d} passed, {d} failed, {d} with a known bug, in {d:.0} s\n", .{
-        if (failed == 0) "OK" else "FAILED", checks.len - failed - known, failed, known, Shell.nowSeconds() - begin,
+    std.debug.print("{s}: {d} passed, {d} failed, {d} with a known bug, {d} not run, in {d:.0} s\n", .{
+        if (failed == 0) "OK" else "FAILED", checks.len - failed - known - skipped, failed, known, skipped, Shell.nowSeconds() - begin,
     });
     if (failed > 0) return error.ChecksFailed;
 }
@@ -65,6 +80,7 @@ fn statusName(status: @FieldType(Outcome, "status")) []const u8 {
         .known_bug => "known bug",
         .failed => "FAIL",
         .timed_out => "TIMEOUT",
+        .skipped => "not run",
     };
 }
 
@@ -79,11 +95,15 @@ fn work(
     while (true) {
         const i = next.fetchAdd(1, .monotonic);
         if (i >= checks.len) return;
-        outcomes[i] = runOne(shell, checks[i], logs[i], timeout_seconds) catch |err| blk: {
-            std.debug.print("{s} could not run: {t}\n", .{ checks[i].name, err });
-            break :blk .{};
-        };
+        if (!checks[i].needed) outcomes[i] = tryOne(shell, checks[i], logs[i], timeout_seconds);
     }
+}
+
+fn tryOne(shell: *Shell, check: Check, log: []const u8, timeout_seconds: u32) Outcome {
+    return runOne(shell, check, log, timeout_seconds) catch |err| {
+        std.debug.print("{s} could not run: {t}\n", .{ check.name, err });
+        return .{};
+    };
 }
 
 fn runOne(shell: *Shell, check: Check, log_path: []const u8, timeout_seconds: u32) !Outcome {
@@ -142,9 +162,10 @@ fn hasLine(path: []const u8, matches: *const fn ([]const u8) bool) bool {
 
 fn printReasons(path: []const u8, status: @FieldType(Outcome, "status")) void {
     const matches: *const fn ([]const u8) bool = switch (status) {
-        .passed, .timed_out => return,
+        .passed, .timed_out, .skipped => return,
         .known_bug => isKnownBug,
-        .failed => isReason,
+        // Some programs only print what is wrong, such as `zig fmt --check`.
+        .failed => if (hasLine(path, isReason)) isReason else isText,
     };
     const text = fs.cwd().readFileAlloc(std.heap.page_allocator, path, 256 * 1024 * 1024) catch return;
     defer std.heap.page_allocator.free(text);
@@ -156,6 +177,10 @@ fn printReasons(path: []const u8, status: @FieldType(Outcome, "status")) void {
         left -= 1;
         if (left == 0) return;
     }
+}
+
+fn isText(line: []const u8) bool {
+    return line.len > 0;
 }
 
 /// The program itself, for checks that are other commands of it.
@@ -186,4 +211,18 @@ test "a failing check fails the run, a known bug does not" {
     brief.timeout_seconds = 1;
     const slow: Check = .{ .name = "slow", .argv = &.{ "/bin/sh", "-c", "while :; do :; done" } };
     try testing.expectError(error.ChecksFailed, run(&shell, "test", &.{slow}, brief));
+}
+
+test "a needed check that fails stops the others" {
+    var shell = try Shell.initForTest(testing.allocator, testing.io);
+    defer shell.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try shell.fmt(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const marker = try shell.fmt("{s}/marker", .{dir});
+    try testing.expectError(error.ChecksFailed, run(&shell, "test", &.{
+        .{ .name = "after", .argv = &.{ "touch", marker } },
+        .{ .name = "build", .argv = &.{ "/bin/sh", "-c", "exit 1" }, .needed = true },
+    }, .{ .log_dir = dir, .jobs = 2 }));
+    try testing.expectError(error.FileNotFound, fs.cwd().access(marker, .{}));
 }

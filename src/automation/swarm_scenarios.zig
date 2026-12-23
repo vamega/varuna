@@ -55,15 +55,21 @@ const scenarios = [_]Scenario{
 
 const mib = 1024 * 1024;
 
+/// One check for each scenario.
+pub fn checkList(shell: *Shell) ![]checks.Check {
+    const list = try shell.arena.allocator().alloc(checks.Check, scenarios.len);
+    for (list, scenarios) |*check, scenario| {
+        const argv = try shell.arena.allocator().dupe([]const u8, &.{ try checks.selfPath(shell), "scenarios", scenario.name });
+        check.* = .{ .name = scenario.name, .argv = argv };
+    }
+    return list;
+}
+
 /// Runs the named scenarios in this process, or all of them as parallel checks.
 pub fn run(shell: *Shell, args: []const []const u8) !void {
     if (args.len == 0) {
-        var list: [scenarios.len]checks.Check = undefined;
-        for (&list, scenarios) |*check, scenario| {
-            const argv = try shell.arena.allocator().dupe([]const u8, &.{ try checks.selfPath(shell), "scenarios", scenario.name });
-            check.* = .{ .name = scenario.name, .argv = argv };
-        }
-        return try checks.run(shell, "transfers between daemons", &list, .{
+        const list = try checkList(shell);
+        return try checks.run(shell, "transfers between daemons", list, .{
             .log_dir = try checks.newLogDir(shell, "scenarios"),
             .jobs = try shell.envInt(usize, "JOBS", 6),
         });

@@ -102,7 +102,13 @@ Reference repos under `reference-codebases/`:
 - `libxev` - mitchellh/libxev
 - `zio` - lalinsky/zio
 
+Before you hand over a change, run `zig build verify` (about 1 to 3 minutes; `-- --full` runs every check). It prints one line for each check with its result, time and log, and exits non-zero if one fails. It also compiles what `zig build` and `zig build test` leave out: the terminal client, the soak test, and the epoll and macOS code. A new build step must be added to `src/automation/verify.zig`, either to run or to leave out with a reason. A `known bug` is a check that a daemon bug fails today; it turns into a failure when the bug is fixed, and then its `known_bug` mark must go.
+
 Core commands:
+- `zig build verify`
+- `zig build compile-all` / `zig build check-all` - compile or only type-check every program and test
+- `zig build test-scenarios` - harder transfers between daemons (`-- <name>` runs one)
+- `zig build test-qbittorrent` - transfers with a real qBittorrent (`-- <cell>` runs one)
 - `zig build`
 - `zig build test`
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
