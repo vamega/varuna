@@ -1887,12 +1887,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return true;
         }
 
-        /// Check if this session just completed downloading and needs seed setup.
+        /// Check if this session just completed downloading and needs seed setup,
+        /// or has to download again because a skipped file is wanted now.
         /// Called from the main thread during periodic checks.
         pub fn checkSeedTransition(self: *Self) bool {
-            if (self.state != .downloading) return false;
             const pt = &(self.piece_tracker orelse return false);
-            if (!pt.isComplete()) return false;
+            if (self.state == .seeding and !pt.isComplete()) {
+                self.state = .downloading;
+                // Seeds may have left us when we needed nothing.
+                self.scheduleReannounce() catch {};
+                return false;
+            }
+            if (self.state != .downloading or !pt.isComplete()) return false;
 
             // Transition to seeding
             self.state = .seeding;
