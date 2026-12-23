@@ -15,6 +15,7 @@ const assert = std.debug.assert;
 const sqlite = @import("sqlite3.zig");
 const schema = @import("schema.zig");
 const state_db = @import("state_db.zig");
+const Bitfield = @import("../bitfield.zig").Bitfield;
 
 pub const InfoHash = [20]u8;
 pub const TrackerOverride = state_db.TrackerOverride;
@@ -34,7 +35,7 @@ pub const Source = union(enum) {
 };
 
 /// All that is kept of a torrent, except its finished pieces and transfer
-/// totals, which the resume DB returns by info-hash.
+/// totals; see `loadPieces` and `loadTransferStats`.
 ///
 /// Strings may hold any bytes: file names on Linux need not be UTF-8. Empty
 /// means none.
@@ -141,9 +142,9 @@ pub const Change = union(enum) {
     add: Add,
     update: Update,
     remove: Remove,
-    /// The files of a removed torrent are gone. The id is from
-    /// `PendingDeletion`.
-    deletion_done: i64,
+    /// The files of a removed torrent are gone. Must not come while a second
+    /// deletion of the same torrent waits.
+    deletion_done: InfoHash,
     move_in_queue: MoveInQueue,
     swap_in_queue: [2]InfoHash,
     /// These pieces are finished and on the disk.
@@ -153,17 +154,30 @@ pub const Change = union(enum) {
     pieces_checked: Pieces,
     transfer_stats: Stats,
 
+    /// The lists below are not about one torrent.
+    category_saved: state_db.SavedCategory,
+    /// Also takes it from all torrents.
+    category_removed: []const u8,
+    tag_saved: []const u8,
+    /// Also takes it from all torrents.
+    tag_removed: []const u8,
+    /// Replaces all bans.
+    bans: Bans,
+
     pub const Add = struct { torrent: Torrent, top_of_queue: bool = false };
     pub const Update = struct { info_hash: InfoHash, patch: Patch };
     pub const Remove = struct { info_hash: InfoHash, delete_files: bool = false };
     pub const MoveInQueue = struct { info_hash: InfoHash, to: enum { top, bottom } };
     pub const Pieces = struct { info_hash: InfoHash, pieces: []const u32 };
     pub const Stats = struct { info_hash: InfoHash, totals: TransferStats };
+    pub const Bans = struct {
+        addresses: []const state_db.SavedBannedIp,
+        ranges: []const state_db.SavedBannedRange,
+    };
 };
 
 /// The files of a removed torrent that are still to be deleted.
 pub const PendingDeletion = struct {
-    id: i64,
     info_hash: InfoHash,
     save_path: []const u8,
     metainfo: []const u8,
@@ -316,6 +330,29 @@ pub const TorrentStore = struct {
         }
     }
 
+    /// Set the finished pieces of a torrent in `pieces`. Returns their number.
+    pub fn loadPieces(self: *TorrentStore, info_hash: InfoHash, pieces: *Bitfield) sqlite.Error!u32 {
+        const rows = self.begin(.load_pieces, .{info_hash});
+        defer rows.end();
+        while (try rows.next()) {
+            const piece = std.math.cast(u32, rows.int(0)) orelse continue;
+            // One beyond the end is damage. A piece less is only downloaded again.
+            pieces.set(piece) catch {};
+        }
+        return pieces.count;
+    }
+
+    pub fn loadTransferStats(self: *TorrentStore, info_hash: InfoHash) sqlite.Error!TransferStats {
+        const rows = self.begin(.load_stats, .{info_hash});
+        defer rows.end();
+        if (!try rows.next()) return .{};
+        return .{
+            .total_uploaded = std.math.cast(u64, rows.int(0)) orelse 0,
+            .total_downloaded = std.math.cast(u64, rows.int(1)) orelse 0,
+            .total_wasted = std.math.cast(u64, rows.int(2)) orelse 0,
+        };
+    }
+
     /// Removed torrents whose files were to be deleted when the daemon ended.
     /// The caller deletes them and then applies `deletion_done`.
     pub fn pendingDeletions(self: *TorrentStore, arena: std.mem.Allocator) ![]PendingDeletion {
@@ -330,7 +367,6 @@ pub const TorrentStore = struct {
                 continue;
             }
             try result.append(arena, .{
-                .id = rows.int(0),
                 .info_hash = key[0..20].*,
                 .save_path = try arena.dupe(u8, save_path),
                 .metainfo = try arena.dupe(u8, rows.blob(3)),
@@ -388,7 +424,7 @@ pub const TorrentStore = struct {
             .add => |a| try self.addTorrent(a.torrent, a.top_of_queue),
             .update => |u| if (try self.exists(u.info_hash)) try self.patchTorrent(u.info_hash, u.patch),
             .remove => |r| try self.removeTorrent(r.info_hash, r.delete_files),
-            .deletion_done => |id| try self.run(.finish_deletion, .{id}),
+            .deletion_done => |info_hash| try self.run(.delete_deletion, .{info_hash}),
             .move_in_queue => |m| try self.run(switch (m.to) {
                 .top => .queue_top,
                 .bottom => .queue_bottom,
@@ -403,6 +439,17 @@ pub const TorrentStore = struct {
             .transfer_stats => |s| if (try self.exists(s.info_hash)) try self.run(.set_stats, .{
                 s.info_hash, s.totals.total_uploaded, s.totals.total_downloaded, s.totals.total_wasted,
             }),
+            .category_saved => |c| try self.run(.save_category, .{ Text{ .bytes = c.name }, Text{ .bytes = c.save_path } }),
+            .category_removed => |name| {
+                try self.run(.remove_category, .{Text{ .bytes = name }});
+                try self.run(.clear_category, .{Text{ .bytes = name }});
+            },
+            .tag_saved => |tag| try self.run(.save_tag, .{Text{ .bytes = tag }}),
+            .tag_removed => |tag| {
+                try self.run(.remove_tag, .{Text{ .bytes = tag }});
+                try self.run(.clear_tag, .{Text{ .bytes = tag }});
+            },
+            .bans => |bans| try self.replaceBans(bans),
         }
     }
 
@@ -411,7 +458,7 @@ pub const TorrentStore = struct {
         try self.run(.delete_torrent, .{torrent.info_hash});
         try self.run(.delete_metainfo, .{torrent.info_hash});
         // The files belong to this torrent now.
-        try self.run(.cancel_deletion, .{torrent.info_hash});
+        try self.run(.delete_deletion, .{torrent.info_hash});
 
         const magnet: []const u8 = switch (torrent.source) {
             .magnet => |uri| uri,
@@ -493,6 +540,20 @@ pub const TorrentStore = struct {
         }) |query| try self.run(query, .{info_hash});
         const hex = std.fmt.bytesToHex(info_hash, .lower);
         try self.run(.delete_queue_position, .{Text{ .bytes = &hex }});
+    }
+
+    fn replaceBans(self: *TorrentStore, bans: Change.Bans) sqlite.Error!void {
+        try self.run(.clear_banned_addresses, .{});
+        try self.run(.clear_banned_ranges, .{});
+        for (bans.addresses) |ban| try self.run(.ban_address, .{
+            Text{ .bytes = ban.address },
+            @as(i64, ban.source),
+            if (ban.reason) |reason| Text{ .bytes = reason } else null,
+            ban.created_at,
+        });
+        for (bans.ranges) |ban| try self.run(.ban_range, .{
+            Text{ .bytes = ban.start_addr }, Text{ .bytes = ban.end_addr }, @as(i64, ban.source), ban.created_at,
+        });
     }
 
     fn swapInQueue(self: *TorrentStore, a: InfoHash, b: InfoHash) sqlite.Error!void {
@@ -621,6 +682,8 @@ const Query = enum {
     load_rate_limits,
     load_share_limits,
     load_trackers,
+    load_pieces,
+    load_stats,
     pending_deletions,
     rank,
     insert_top,
@@ -639,8 +702,7 @@ const Query = enum {
     add_piece,
     set_stats,
     add_deletion,
-    finish_deletion,
-    cancel_deletion,
+    delete_deletion,
     delete_torrent,
     delete_metainfo,
     delete_stats,
@@ -652,6 +714,16 @@ const Query = enum {
     delete_trackers,
     delete_queue_position,
     clear_pieces,
+    save_category,
+    remove_category,
+    clear_category,
+    save_tag,
+    remove_tag,
+    clear_tag,
+    clear_banned_addresses,
+    clear_banned_ranges,
+    ban_address,
+    ban_range,
 
     fn sql(query: Query) [*:0]const u8 {
         return switch (query) {
@@ -663,6 +735,8 @@ const Query = enum {
             .load_rate_limits => "SELECT dl_limit, ul_limit FROM rate_limits WHERE info_hash = ?1",
             .load_share_limits => "SELECT ratio_limit, seeding_time_limit, completion_on FROM share_limits WHERE info_hash = ?1",
             .load_trackers => "SELECT url, tier, action, orig_url FROM tracker_overrides WHERE info_hash = ?1 ORDER BY tier, url",
+            .load_pieces => "SELECT piece_index FROM pieces WHERE info_hash = ?1",
+            .load_stats => "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1",
             .pending_deletions => "SELECT id, info_hash, save_path, metainfo FROM pending_deletions ORDER BY id",
             .rank => "SELECT queue_rank FROM torrents WHERE info_hash = ?1",
 
@@ -688,12 +762,21 @@ const Query = enum {
                 "completion_on = COALESCE(?4, completion_on)",
             .add_tracker => "INSERT OR REPLACE INTO tracker_overrides (info_hash, url, tier, action, orig_url) VALUES (?1, ?2, ?3, ?4, ?5)",
             .add_piece => "INSERT OR IGNORE INTO pieces (info_hash, piece_index) VALUES (?1, ?2)",
+            .save_category => "INSERT OR REPLACE INTO categories (name, save_path) VALUES (?1, ?2)",
+            .remove_category => "DELETE FROM categories WHERE name = ?1",
+            .clear_category => "DELETE FROM torrent_categories WHERE category = ?1",
+            .save_tag => "INSERT OR IGNORE INTO global_tags (name) VALUES (?1)",
+            .remove_tag => "DELETE FROM global_tags WHERE name = ?1",
+            .clear_tag => "DELETE FROM torrent_tags WHERE tag = ?1",
+            .clear_banned_addresses => "DELETE FROM banned_ips",
+            .clear_banned_ranges => "DELETE FROM banned_ranges",
+            .ban_address => "INSERT OR REPLACE INTO banned_ips (address, source, reason, created_at) VALUES (?1, ?2, ?3, ?4)",
+            .ban_range => "INSERT INTO banned_ranges (start_addr, end_addr, source, created_at) VALUES (?1, ?2, ?3, ?4)",
             .set_stats => "INSERT OR REPLACE INTO transfer_stats (info_hash, total_uploaded, total_downloaded, total_wasted) VALUES (?1, ?2, ?3, ?4)",
 
             .add_deletion => "INSERT INTO pending_deletions (info_hash, save_path, metainfo) SELECT info_hash, save_path, bytes " ++
                 "FROM torrents JOIN torrent_metainfo USING (info_hash) WHERE info_hash = ?1",
-            .finish_deletion => "DELETE FROM pending_deletions WHERE id = ?1",
-            .cancel_deletion => "DELETE FROM pending_deletions WHERE info_hash = ?1",
+            .delete_deletion => "DELETE FROM pending_deletions WHERE info_hash = ?1",
             .delete_torrent => "DELETE FROM torrents WHERE info_hash = ?1",
             .delete_metainfo => "DELETE FROM torrent_metainfo WHERE info_hash = ?1",
             .delete_stats => "DELETE FROM transfer_stats WHERE info_hash = ?1",

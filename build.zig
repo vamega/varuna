@@ -1163,9 +1163,9 @@ pub fn build(b: *std.Build) void {
     // ── Torrent store: torrents that survive a restart ────
     const test_torrent_store_step = b.step(
         "test-torrent-store",
-        "Run the tests of the torrent store, with a crash at every database write",
+        "Test that torrents survive a restart, with a crash at every database write",
     );
-    for ([_][]const u8{ "tests/torrent_store_test.zig", "tests/torrent_store_crash_test.zig" }) |path| {
+    for ([_][]const u8{ "tests/torrent_store_test.zig", "tests/torrent_store_crash_test.zig", "tests/restore_test.zig" }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(path),

@@ -12,6 +12,7 @@
 const std = @import("std");
 const fs = @import("fs_compat");
 
+const sync = @import("sync_compat");
 const ok = 0;
 const io_error = 10;
 const disk_full = 13;
@@ -27,6 +28,8 @@ const Mode = union(enum) {
     full,
 };
 
+/// Guards `mode`: a daemon has several connections.
+var mutex: sync.Mutex = .{};
 var mode: Mode = .off;
 /// Whether to keep synced contents, by path.
 var recording = false;
@@ -40,6 +43,13 @@ pub fn arm(after: u32) void {
     mode = .{ .counting = after };
     recording = true;
     changes_seen = 0;
+}
+
+/// Crash before the next change.
+pub fn crashNow() void {
+    mutex.lock();
+    defer mutex.unlock();
+    mode = .crashed;
 }
 
 pub fn setFull(is_full: bool) void {
@@ -94,6 +104,8 @@ fn forget() void {
 const Verdict = enum { proceed, stop_here, refuse_io, refuse_full };
 
 fn judge() Verdict {
+    mutex.lock();
+    defer mutex.unlock();
     switch (mode) {
         .off => return .proceed,
         .crashed => return .refuse_io,

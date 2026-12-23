@@ -1,7 +1,6 @@
 const std = @import("std");
 const TorrentSession = @import("torrent_session.zig").TorrentSession;
 const TorrentState = @import("torrent_session.zig").State;
-const ResumeDb = @import("../storage/state_db.zig").ResumeDb;
 
 /// Queue configuration (from TOML config or API preferences).
 pub const QueueConfig = struct {
@@ -153,17 +152,10 @@ pub const QueueManager = struct {
         // this one, count it if it is active.
         for (self.queue.items) |hash| {
             const session = sessions.get(&hash) orelse continue;
-            const state = session.state;
 
             // A forced torrent does not use a slot.
             if (session.force_start) continue;
-
-            // Skip paused/stopped/error/checking/queued -- they don't consume slots
-            if (state == .paused or state == .stopped or state == .@"error" or
-                state == .checking or state == .metadata_fetching or state == .queued)
-            {
-                continue;
-            }
+            if (!holdsSlot(session)) continue;
 
             // This torrent is active (downloading or seeding)
             if (isDownloading(session)) {
@@ -220,9 +212,9 @@ pub const QueueManager = struct {
             const session = sessions.get(&hash) orelse continue;
             if (session.force_start) continue;
             const state = session.state;
-            if (!(state == .downloading or state == .seeding or state == .queued)) continue;
+            if (state != .queued and !holdsSlot(session)) continue;
 
-            const is_download = state != .seeding;
+            const is_download = isDownloading(session);
             const within_total = self.config.max_active_torrents < 0 or
                 active_total < @as(u32, @intCast(self.config.max_active_torrents));
             const within_type = if (is_download)
@@ -264,38 +256,20 @@ pub const QueueManager = struct {
         queue_count: usize = 0,
     };
 
-    /// Persist queue positions to SQLite.
-    pub fn saveToDb(self: *const QueueManager, db: *ResumeDb) void {
-        db.clearQueuePositions() catch return;
-        for (self.queue.items, 0..) |hash, i| {
-            db.saveQueuePosition(hash, @intCast(i + 1)) catch {};
-        }
-    }
-
-    /// Load queue positions from SQLite and rebuild the ordered list.
-    pub fn loadFromDb(self: *QueueManager, db: *ResumeDb) void {
-        const QueuePosition = @import("../storage/state_db.zig").QueuePosition;
-        const entries = db.loadQueuePositions(self.allocator) catch return;
-        defer {
-            self.allocator.free(entries);
-        }
-
-        // Sort by position
-        std.mem.sort(QueuePosition, entries, {}, struct {
-            fn lessThan(_: void, a: QueuePosition, b: QueuePosition) bool {
-                return a.position < b.position;
-            }
-        }.lessThan);
-
-        // Rebuild queue
-        self.queue.clearRetainingCapacity();
-        for (entries) |entry| {
-            self.queue.append(self.allocator, entry.info_hash_hex) catch {};
-        }
-    }
-
+    /// Whether the torrent uses, or would use, a download slot. One that waits
+    /// with all its pieces will seed.
     fn isDownloading(session: anytype) bool {
-        return session.state != .seeding;
+        return session.state != .seeding and !session.hasAllPieces();
+    }
+
+    /// A starting torrent holds its slot already. Otherwise too many would
+    /// start before the first is ready.
+    fn holdsSlot(session: anytype) bool {
+        return switch (session.state) {
+            .downloading, .seeding => true,
+            .checking => !session.pause_requested,
+            .paused, .stopped, .@"error", .metadata_fetching, .queued => false,
+        };
     }
 };
 

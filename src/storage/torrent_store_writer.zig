@@ -112,6 +112,22 @@ pub const TorrentStoreWriter = struct {
         return if (std.mem.findScalar(Ticket, self.rejected.items, ticket) == null) .saved else .rejected;
     }
 
+    /// Whether every change is saved or rejected.
+    pub fn isIdle(self: *TorrentStoreWriter) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.settled == self.submitted;
+    }
+
+    /// Wait until all changes so far are saved or rejected. Not for the
+    /// event-loop thread: it waits as long as the database is unusable.
+    pub fn flush(self: *TorrentStoreWriter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const last = self.submitted;
+        while (self.settled < last) self.changed.wait(&self.mutex);
+    }
+
     fn work(self: *TorrentStoreWriter) void {
         while (self.take()) |taken| {
             var batch = taken;
@@ -195,6 +211,7 @@ pub const TorrentStoreWriter = struct {
             if (result == .rejected) self.rejected.append(self.allocator, self.settled) catch {};
         }
         assert(self.settled <= self.submitted);
+        self.changed.broadcast();
     }
 };
 

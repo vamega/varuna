@@ -11,7 +11,16 @@ pub const CategoryStore = categories_mod.CategoryStore;
 pub const TagStore = categories_mod.TagStore;
 pub const QueueManager = @import("queue_manager.zig").QueueManager;
 pub const QueueConfig = @import("queue_manager.zig").QueueConfig;
-const ResumeDb = @import("../storage/state_db.zig").ResumeDb;
+const state_db = @import("../storage/state_db.zig");
+const ResumeDb = state_db.ResumeDb;
+const SavedBannedIp = state_db.SavedBannedIp;
+const SavedBannedRange = state_db.SavedBannedRange;
+const Clock = @import("../runtime/clock.zig").Clock;
+const torrent_store = @import("../storage/torrent_store.zig");
+const TorrentStore = torrent_store.TorrentStore;
+const writer_mod = @import("../storage/torrent_store_writer.zig");
+const TorrentStoreWriter = writer_mod.TorrentStoreWriter;
+const TorrentRestorerOf = @import("torrent_restorer.zig").TorrentRestorerOf;
 const BanList = @import("../net/ban_list.zig").BanList;
 const SmartBan = @import("../net/smart_ban.zig").SmartBan;
 const http_executor_mod = @import("../io/http_executor.zig");
@@ -36,6 +45,12 @@ const event_loop_mod = @import("../io/event_loop.zig");
 const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
 const log = std.log.scoped(.session_manager);
+
+/// Each start opens the files on a thread of its own. After a restart
+/// thousands of torrents start at once.
+const start_workers_max = 16;
+/// Main-loop time for torrents that come back, per pass.
+const restore_budget_ns = 5 * std.time.ns_per_ms;
 
 /// Settings of a new torrent. The strings are borrowed.
 pub const AddOptions = struct {
@@ -78,6 +93,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
         const EventLoop = event_loop_mod.EventLoopOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
         const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
+        const Restorer = TorrentRestorerOf(IO);
+
+        /// A file job of this process, and the change that must be on the disk
+        /// before it touches a file. null for none.
+        const SavedFirst = ?writer_mod.Ticket;
+        const Deletion = struct { job: *DeleteJob, info_hash: [20]u8, saved_first: SavedFirst };
 
         pub const TorrentAddUrlKind = enum {
             magnet,
@@ -164,12 +185,26 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// Fire-and-forget `deleteFiles=true` jobs. These own manifest
         /// path copies and are destroyed once their event-loop state
         /// machines reach a terminal state.
-        delete_jobs: std.AutoHashMap(DeleteJobId, *DeleteJob) = undefined,
+        delete_jobs: std.AutoHashMap(DeleteJobId, Deletion) = undefined,
         next_delete_job_id: DeleteJobId = 1,
 
-        /// Shared resume DB for category/tag persistence. Opened once, shared
-        /// with all sessions. null if no resume_db_path is configured.
-        resume_db: ?ResumeDb = null,
+        /// Move jobs that wait for the resume DB to know about them.
+        moves_saved_first: std.AutoHashMap(MoveJobId, writer_mod.Ticket),
+        /// Torrents whose files are being deleted. Adding one again must wait.
+        deleting: std.AutoHashMap([20]u8, void),
+
+        /// The only writer of the resume DB. null without a `resume_db_path`.
+        store_writer: ?*TorrentStoreWriter = null,
+        store_options: writer_mod.Options = .{},
+        /// Loads the torrents of the last run. null when all are here.
+        restorer: ?*Restorer = null,
+        /// Torrents of the last run that are not in `sessions` yet.
+        restoring: std.AutoHashMap([20]u8, void),
+        /// Torrents removed since the start. The resume DB may not have
+        /// forgotten them yet, so nothing there counts when one comes back.
+        removed: std.AutoHashMap([20]u8, void),
+        /// Some queued torrents may start as soon as a start worker is free.
+        starts_waiting: bool = false,
 
         /// Shared ban list for peer IP filtering. Owned by SessionManager,
         /// shared with EventLoop (read-only ban checks) and API handlers (mutations).
@@ -193,9 +228,155 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .relocating_torrents = std.AutoHashMap([40]u8, void).init(allocator),
                 .move_jobs = std.AutoHashMap(MoveJobId, *MoveJob).init(allocator),
                 .torrent_move_jobs = std.AutoHashMap([40]u8, MoveJobId).init(allocator),
-                .delete_jobs = std.AutoHashMap(DeleteJobId, *DeleteJob).init(allocator),
+                .delete_jobs = .init(allocator),
+                .moves_saved_first = .init(allocator),
+                .deleting = .init(allocator),
+                .restoring = .init(allocator),
+                .removed = .init(allocator),
                 .remote_torrent_fetches = std.AutoHashMap(*TorrentUrlFetchContext, void).init(allocator),
             };
+        }
+
+        /// Take over the torrents of the last run. This call only reads their
+        /// list, so that the API can start; the torrents follow in
+        /// `tickRestore`. Call it before the event loop runs.
+        pub fn restoreTorrents(self: *Self) !void {
+            const db_path = self.resume_db_path orelse return;
+            const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
+            std.debug.assert(self.store_writer == null);
+
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            var store = try TorrentStore.open(db_path);
+            const hashes, const deletions = blk: {
+                errdefer store.close();
+                break :blk .{ try store.list(arena), try store.pendingDeletions(arena) };
+            };
+            {
+                errdefer store.close();
+                for (hashes) |info_hash| {
+                    try self.restoring.put(info_hash, {});
+                    _ = try self.queue_manager.addTorrent(std.fmt.bytesToHex(info_hash, .lower));
+                }
+                for (deletions) |deletion| try self.deleting.put(deletion.info_hash, {});
+                self.store_writer = try .create(self.allocator, store, self.store_options);
+            }
+            if (hashes.len + deletions.len == 0) return;
+            if (hashes.len > 0) log.info("restoring {d} torrents", .{hashes.len});
+            self.restorer = try .create(self.allocator, .{
+                .db_path = db_path,
+                .hashes = hashes,
+                .deletions = deletions,
+                .random = el.random.fork(),
+                .masquerade_as = self.masquerade_as,
+            });
+        }
+
+        /// Add the torrents that the restorer has ready. The main loop calls
+        /// this on each pass.
+        pub fn tickRestore(self: *Self) void {
+            const restorer = self.restorer orelse return;
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const begin_ns = Clock.realClock().nowNs();
+            while (Clock.realClock().nowNs() -| begin_ns < restore_budget_ns) {
+                const item = restorer.take() orelse {
+                    if (!restorer.isFinished()) return;
+                    restorer.destroy();
+                    self.restorer = null;
+                    log.info("{d} torrents are here", .{self.sessions.count()});
+                    return;
+                };
+                self.adopt(item);
+            }
+        }
+
+        fn adopt(self: *Self, item: Restorer.Item) void {
+            switch (item) {
+                .torrent => |restored| {
+                    const session = restored.session;
+                    const info_hash = session.info_hash;
+                    defer _ = self.restoring.remove(info_hash);
+                    defer self.allocator.free(restored.move_target);
+                    self.adoptTorrent(restored) catch |err| {
+                        log.warn("torrent {s} is not restored: {t}. It is still in the resume DB", .{ session.info_hash_hex, err });
+                        self.queue_manager.removeTorrent(session.info_hash_hex);
+                        _ = self.sessions.remove(&session.info_hash_hex);
+                        session.deinit();
+                        self.allocator.destroy(session);
+                    };
+                },
+                // The restorer has logged why.
+                .unusable => |info_hash| {
+                    _ = self.restoring.remove(info_hash);
+                    self.queue_manager.removeTorrent(std.fmt.bytesToHex(info_hash, .lower));
+                },
+                .deletion => |deletion| self.addDeletion(.{
+                    .job = deletion.job,
+                    .info_hash = deletion.info_hash,
+                    .saved_first = null,
+                }) catch {
+                    deletion.job.destroy();
+                    _ = self.deleting.remove(deletion.info_hash);
+                },
+                .deletion_postponed => |info_hash| _ = self.deleting.remove(info_hash),
+            }
+        }
+
+        fn adoptTorrent(self: *Self, restored: Restorer.Restored) !void {
+            const session = restored.session;
+            try self.configureManagedSession(session);
+            session.stored = true;
+            try self.dropRemovedLabels(session);
+            session.force_start = restored.run_state == .forced;
+            try self.sessions.put(&session.info_hash_hex, session);
+
+            // The user must look at the error first.
+            if (session.state == .@"error") return;
+            const run = restored.run_state != .stopped;
+            if (restored.move_target.len > 0) {
+                _ = try self.startMoveJobLocked(session, restored.move_target);
+                session.commit_move = true;
+                session.resume_after_move = run;
+            } else if (run) {
+                session.state = .queued;
+                self.starts_waiting = true;
+            }
+        }
+
+        /// A category or tag may have been removed since the restorer read this
+        /// torrent.
+        fn dropRemovedLabels(self: *Self, session: *TorrentSession) !void {
+            if (session.category) |category| {
+                if (self.category_store.get(category) == null) {
+                    self.allocator.free(category);
+                    session.category = null;
+                    session.savePatch(.{ .category = "" });
+                }
+            }
+            var i: usize = session.tags.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (self.tag_store.contains(session.tags.items[i])) continue;
+                self.allocator.free(session.tags.orderedRemove(i));
+                session.savePatch(.{ .tags = session.tags.items });
+            }
+            session.rebuildTagsString();
+        }
+
+        /// Save something that is not about one torrent.
+        pub fn saveShared(self: *Self, change: torrent_store.Change) void {
+            const writer = self.store_writer orelse return;
+            _ = writer.submit(change) catch |err| {
+                log.err("a change is not saved ({t}): {t}", .{ change, err });
+            };
+        }
+
+        /// Whether the main loop should not sleep for long.
+        pub fn isBusyStarting(self: *Self) bool {
+            return self.restorer != null or self.starts_waiting;
         }
 
         /// Open the resume DB and load persisted categories and tags into
@@ -204,6 +385,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn loadCategoriesAndTags(self: *Self) void {
             const db_path = self.resume_db_path orelse return;
             var db = ResumeDb.open(db_path) catch return;
+            defer db.close();
 
             // Load categories
             if (db.loadCategories(self.allocator)) |cats| {
@@ -225,13 +407,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.allocator.free(tags);
             } else |_| {}
 
-            self.resume_db = db;
-
-            // Load queue positions from SQLite
-            self.queue_manager.loadFromDb(&db);
-
             // Load ban list from SQLite
-            self.loadBanList();
+            self.loadBanList(&db);
 
             // Initialize smart ban (per-block peer attribution for hash failures)
             self.initSmartBan();
@@ -253,6 +430,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         pub fn deinit(self: *Self) void {
+            if (self.restorer) |restorer| restorer.destroy();
+            // What these leave unfinished is in the resume DB, and the next run
+            // continues it.
             self.cancelAndDrainMoveJobsForDeinit();
             self.cancelAndDrainDeleteJobsForDeinit();
 
@@ -278,6 +458,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.tag_store.deinit();
             self.queue_manager.deinit();
             self.relocating_torrents.deinit();
+            self.moves_saved_first.deinit();
+            self.deleting.deinit();
+            self.restoring.deinit();
+            self.removed.deinit();
+            if (self.store_writer) |writer| {
+                const lost = writer.destroy();
+                if (lost > 0) log.warn("{d} changes could not be saved to the resume DB", .{lost});
+            }
 
             // Move jobs: cancel any still-running jobs and join their
             // worker threads before destroying them. Event-loop jobs are
@@ -301,17 +489,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.torrent_move_jobs.deinit();
             var delete_jobs_it = self.delete_jobs.iterator();
             while (delete_jobs_it.next()) |entry| {
-                entry.value_ptr.*.requestCancel();
-                if (entry.value_ptr.*.isEventLoopRunning() or
-                    entry.value_ptr.*.hasPendingEventLoopIo())
-                {
+                const job = entry.value_ptr.job;
+                job.requestCancel();
+                if (job.isEventLoopRunning() or job.hasPendingEventLoopIo()) {
                     std.log.err(
                         "leaking event-loop delete job {d} during teardown to avoid pending-IO use-after-free",
                         .{entry.key_ptr.*},
                     );
                     continue;
                 }
-                entry.value_ptr.*.destroy();
+                job.destroy();
             }
             self.delete_jobs.deinit();
             if (self.ban_list) |bl| {
@@ -347,7 +534,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     self.udp_tracker_executor = null;
                 }
             }
-            if (self.resume_db) |*db| db.close();
         }
 
         fn cancelAndDrainMoveJobsForDeinit(self: *Self) void {
@@ -386,7 +572,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             var cancel_it = self.delete_jobs.iterator();
             while (cancel_it.next()) |entry| {
-                entry.value_ptr.*.requestCancel();
+                entry.value_ptr.job.requestCancel();
             }
 
             const el = self.shared_event_loop orelse return;
@@ -398,7 +584,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
                 var tick_it = self.delete_jobs.iterator();
                 while (tick_it.next()) |entry| {
-                    const job = entry.value_ptr.*;
+                    const job = entry.value_ptr.job;
                     if (!job.isEventLoopRunning()) continue;
                     any_running = true;
                     job.tickOnEventLoop(&el.io);
@@ -675,7 +861,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.port = self.port;
             session.max_peers = self.max_peers;
             session.hasher_threads = self.hasher_threads;
-            session.resume_db_path = self.resume_db_path;
+            session.store_writer = self.store_writer;
             session.shared_event_loop = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
             session.tracker_executor = try self.ensureTrackerExecutor();
             session.udp_tracker_executor = try self.ensureUdpTrackerExecutor();
@@ -683,39 +869,58 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.configureAnnounceIntervals(self.default_announce_interval, self.min_announce_interval);
         }
 
-        /// Take over the session, apply the options, and start it unless it was
-        /// added stopped. On error the caller still owns the session.
+        /// Take over the session, apply the options, save it, and start it unless
+        /// it was added stopped. On error the caller still owns the session.
         fn registerSession(self: *Self, session: *TorrentSession, options: AddOptions) !*TorrentSession {
+            const hash = &session.info_hash_hex;
             {
                 self.mutex.lock();
                 defer self.mutex.unlock();
 
-                if (self.sessions.contains(&session.info_hash_hex)) return error.TorrentAlreadyExists;
+                if (self.sessions.contains(hash)) return error.TorrentAlreadyExists;
+                if (self.restoring.contains(session.info_hash)) return error.TorrentAlreadyExists;
+                if (self.deleting.contains(session.info_hash)) return error.TorrentBusy;
                 try session.loadMetainfo();
+                if (self.removed.contains(session.info_hash))
+                    session.resume_loaded = true
+                else
+                    session.resume_db_path = self.resume_db_path;
                 session.state = .paused;
                 session.sequential_download = options.sequential_download;
                 session.first_last_piece_prio = options.first_last_piece_prio;
-                try self.sessions.put(&session.info_hash_hex, session);
-                _ = self.queue_manager.addTorrent(session.info_hash_hex) catch 0;
+                try self.sessions.put(hash, session);
+                errdefer _ = self.sessions.remove(hash);
+                _ = try self.queue_manager.addTorrent(session.info_hash_hex);
                 if (options.top_of_queue) self.queue_manager.moveToTop(session.info_hash_hex);
-                self.persistQueuePositionsLocked();
             }
 
-            const hash = &session.info_hash_hex;
             self.applyAddOptions(hash, options) catch |err| {
                 log.warn("torrent {s} was added without all of its options: {s}", .{ hash, @errorName(err) });
             };
 
-            if (!options.stopped) {
-                self.mutex.lock();
-                defer self.mutex.unlock();
-                self.startSessionLocked(session, false);
-            }
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.saveNewTorrentLocked(session, options) catch |err| {
+                self.queue_manager.removeTorrent(session.info_hash_hex);
+                _ = self.sessions.remove(hash);
+                return err;
+            };
+            if (!options.stopped) self.startSessionLocked(session, false);
             return session;
         }
 
-        /// The setters also save the values, because a starting session reads
-        /// its limits from the resume DB.
+        fn saveNewTorrentLocked(self: *Self, session: *TorrentSession, options: AddOptions) !void {
+            const writer = self.store_writer orelse return;
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            _ = try writer.submit(.{ .add = .{
+                .torrent = try session.toStored(arena.allocator(), if (options.stopped) .stopped else .running),
+                .top_of_queue = options.top_of_queue,
+            } });
+            session.stored = true;
+        }
+
+        /// The torrent is saved after this, with all options at once.
         fn applyAddOptions(self: *Self, hash: []const u8, options: AddOptions) !void {
             try self.applyTorrentAddCategory(hash, options.category);
             try self.addTorrentTags(hash, options.tags);
@@ -739,12 +944,41 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .queued, .paused, .stopped => {
                     session.state = .queued;
                     if (forced or self.queue_manager.shouldBeActive(session.info_hash_hex, &self.sessions)) {
+                        if (self.countStartWorkers() >= start_workers_max) {
+                            self.starts_waiting = true;
+                            return;
+                        }
                         session.state = .paused; // so unpause sees .paused
                         session.unpause();
                     }
                 },
                 else => session.unpause(),
             }
+        }
+
+        fn countStartWorkers(self: *Self) u32 {
+            var running: u32 = 0;
+            var iter = self.sessions.valueIterator();
+            while (iter.next()) |session| running += @intFromBool(session.*.thread != null);
+            return running;
+        }
+
+        /// Start torrents that waited for a start worker, first in the queue
+        /// first. The main loop calls this on each pass.
+        pub fn tickStarts(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (!self.starts_waiting) return;
+            self.starts_waiting = false;
+            const queueing = self.queue_manager.config.enabled;
+            for (self.queue_manager.queue.items) |*hash| {
+                const session = self.sessions.get(hash) orelse continue;
+                if (session.state != .queued) continue;
+                if (queueing and !session.force_start) continue;
+                self.startSessionLocked(session, session.force_start);
+                if (self.starts_waiting) return;
+            }
+            if (queueing) self.runQueueEnforcementLocked();
         }
 
         /// Remove a torrent by info hash hex string.
@@ -772,28 +1006,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.mutex.unlock();
                 return error.TorrentNotFound;
             };
-            const delete_job_id: ?DeleteJobId = if (delete_files)
-                self.prepareDeleteFilesJobLocked(session_for_delete) catch |err| {
-                    self.mutex.unlock();
-                    return err;
-                }
-            else
-                null;
-
-            const kv = self.sessions.fetchRemove(hash) orelse {
-                if (delete_job_id) |id| {
-                    if (self.delete_jobs.fetchRemove(id)) |job| job.value.destroy();
-                }
+            const delete_job_id = self.saveRemovalLocked(session_for_delete, delete_files) catch |err| {
                 self.mutex.unlock();
-                return error.TorrentNotFound;
+                return err;
             };
+
+            const kv = self.sessions.fetchRemove(hash).?;
             var session = kv.value;
 
             // Remove from queue
             self.queue_manager.removeTorrent(session.info_hash_hex);
-
-            // Grab info we need before deinit.
-            const info_hash = session.info_hash;
 
             self.mutex.unlock();
 
@@ -803,18 +1025,24 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.allocator.destroy(session);
             if (delete_job_id) |id| self.startPreparedDeleteJob(id);
 
-            // Clean up resume DB entries for this torrent
-            if (self.resume_db) |*db| {
-                db.clearTorrent(info_hash) catch {};
-                db.clearRateLimits(info_hash) catch {};
-                db.clearShareLimits(info_hash) catch {};
-                db.clearTorrentTags(info_hash) catch {};
-                db.saveTorrentCategory(info_hash, "") catch {};
-            }
-
             // A slot may have opened up -- start queued torrents if applicable
             self.runQueueEnforcement();
-            self.persistQueuePositions();
+        }
+
+        /// The point of no return of a removal. Returns the job that deletes the
+        /// files, if there are any; it starts when the removal is on the disk, so
+        /// that no torrent without its files comes back after a crash.
+        fn saveRemovalLocked(self: *Self, session: *TorrentSession, delete_files: bool) !?DeleteJobId {
+            const job_id = if (delete_files) try self.prepareDeleteFilesJobLocked(session) else null;
+            errdefer if (job_id) |id| self.dropDeletionLocked(id);
+            try self.removed.put(session.info_hash, {});
+            const writer = self.store_writer orelse return job_id;
+            const ticket = try writer.submit(.{ .remove = .{
+                .info_hash = session.info_hash,
+                .delete_files = job_id != null,
+            } });
+            if (job_id) |id| self.delete_jobs.getPtr(id).?.saved_first = ticket;
+            return job_id;
         }
 
         fn prepareDeleteFilesJobLocked(self: *Self, session: *TorrentSession) !?DeleteJobId {
@@ -843,19 +1071,47 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const job = try DeleteJob.createForFiles(self.allocator, id, session.save_path, manifest_files);
             errdefer job.destroy();
-            try self.delete_jobs.put(id, job);
-            errdefer _ = self.delete_jobs.remove(id);
+            try self.deleting.put(session.info_hash, {});
+            errdefer _ = self.deleting.remove(session.info_hash);
+            try self.delete_jobs.put(id, .{ .job = job, .info_hash = session.info_hash, .saved_first = null });
             return id;
+        }
+
+        /// Take over a deletion that the last run did not finish.
+        fn addDeletion(self: *Self, deletion: Deletion) !void {
+            const id = self.next_delete_job_id;
+            self.next_delete_job_id += 1;
+            deletion.job.id = id;
+            try self.delete_jobs.put(id, deletion);
+            self.startDeletionLocked(id);
+        }
+
+        fn dropDeletionLocked(self: *Self, id: DeleteJobId) void {
+            const kv = self.delete_jobs.fetchRemove(id) orelse return;
+            _ = self.deleting.remove(kv.value.info_hash);
+            kv.value.job.destroy();
         }
 
         fn startPreparedDeleteJob(self: *Self, id: DeleteJobId) void {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const job = self.delete_jobs.get(id) orelse return;
-            job.startOnEventLoop(null, null) catch |err| {
-                _ = self.delete_jobs.remove(id);
-                job.destroy();
+            self.startDeletionLocked(id);
+        }
+
+        fn startDeletionLocked(self: *Self, id: DeleteJobId) void {
+            const deletion = self.delete_jobs.get(id) orelse return;
+            if (deletion.saved_first) |ticket| switch (self.store_writer.?.status(ticket)) {
+                .waiting => return, // `tickDeleteJobs` tries again.
+                .saved => {},
+                .rejected => {
+                    log.err("the resume DB still has torrent {x}, so its files stay", .{deletion.info_hash});
+                    self.dropDeletionLocked(id);
+                    return;
+                },
+            };
+            deletion.job.startOnEventLoop(null, null) catch |err| {
+                self.dropDeletionLocked(id);
                 std.log.err("failed to start delete job {d}: {s}", .{ id, @errorName(err) });
             };
         }
@@ -863,48 +1119,46 @@ pub fn SessionManagerOf(comptime IO: type) type {
         // ── Ban list management ──────────────────────────────
 
         /// Initialize the ban list and load persisted bans from SQLite.
-        fn loadBanList(self: *Self) void {
+        fn loadBanList(self: *Self, db: *ResumeDb) void {
             const bl = self.allocator.create(BanList) catch return;
             bl.* = BanList.init(self.allocator);
 
             // Load individual bans
-            if (self.resume_db) |*db| {
-                if (db.loadBannedIps(self.allocator)) |bans| {
-                    defer {
-                        for (bans) |item| {
-                            self.allocator.free(item.address);
-                            if (item.reason) |r| self.allocator.free(r);
-                        }
-                        self.allocator.free(bans);
-                    }
+            if (db.loadBannedIps(self.allocator)) |bans| {
+                defer {
                     for (bans) |item| {
-                        const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
-                        _ = bl.banIpStr(item.address, item.reason, source, item.created_at) catch continue;
+                        self.allocator.free(item.address);
+                        if (item.reason) |r| self.allocator.free(r);
                     }
-                } else |_| {}
+                    self.allocator.free(bans);
+                }
+                for (bans) |item| {
+                    const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
+                    _ = bl.banIpStr(item.address, item.reason, source, item.created_at) catch continue;
+                }
+            } else |_| {}
 
-                // Load ranges
-                if (db.loadBannedRanges(self.allocator)) |ranges| {
-                    defer {
-                        for (ranges) |item| {
-                            self.allocator.free(item.start_addr);
-                            self.allocator.free(item.end_addr);
-                        }
-                        self.allocator.free(ranges);
-                    }
+            // Load ranges
+            if (db.loadBannedRanges(self.allocator)) |ranges| {
+                defer {
                     for (ranges) |item| {
-                        const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
-                        const range_str_buf = std.fmt.allocPrint(self.allocator, "{s}-{s}", .{ item.start_addr, item.end_addr }) catch continue;
-                        defer self.allocator.free(range_str_buf);
-                        if (BanList.parseRange(range_str_buf)) |range| {
-                            switch (range) {
-                                .v4 => |r| bl.banRangeV4(r.start, r.end, source) catch {},
-                                .v6 => |r| bl.banRangeV6(r.start, r.end, source) catch {},
-                            }
+                        self.allocator.free(item.start_addr);
+                        self.allocator.free(item.end_addr);
+                    }
+                    self.allocator.free(ranges);
+                }
+                for (ranges) |item| {
+                    const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
+                    const range_str_buf = std.fmt.allocPrint(self.allocator, "{s}-{s}", .{ item.start_addr, item.end_addr }) catch continue;
+                    defer self.allocator.free(range_str_buf);
+                    if (BanList.parseRange(range_str_buf)) |range| {
+                        switch (range) {
+                            .v4 => |r| bl.banRangeV4(r.start, r.end, source) catch {},
+                            .v6 => |r| bl.banRangeV6(r.start, r.end, source) catch {},
                         }
                     }
-                } else |_| {}
-            }
+                }
+            } else |_| {}
 
             self.ban_list = bl;
 
@@ -914,43 +1168,32 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
-        /// Persist the current ban list to SQLite (called from API handlers).
-        /// Runs the SQLite operations on the calling thread; since ban changes are
-        /// infrequent (user-driven), this is acceptable. For frequent changes, the
-        /// ResumeWriter batching pattern could be used.
+        /// Save the current ban list. Called from API handlers.
         pub fn persistBanList(self: *Self) void {
-            var db = self.resume_db orelse return;
             const bl = self.ban_list orelse return;
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            self.saveBans(arena_state.allocator(), bl) catch |err| log.err("the bans are not saved: {t}", .{err});
+        }
 
-            // Clear existing DB entries and re-write all
-            db.clearBannedBySource(0) catch {}; // manual
-            db.clearBannedBySource(1) catch {}; // ipfilter
-
-            // Save individual bans
-            const bans = bl.listBans(self.allocator) catch return;
-            defer {
-                for (bans) |info| {
-                    self.allocator.free(info.ip_str);
-                    if (info.reason) |r| self.allocator.free(r);
-                }
-                self.allocator.free(bans);
-            }
-            for (bans) |info| {
-                db.saveBannedIp(info.ip_str, @backingInt(info.source), info.reason, info.created_at) catch {};
-            }
-
-            // Save ranges
-            const ranges = bl.listRanges(self.allocator) catch return;
-            defer {
-                for (ranges) |info| {
-                    self.allocator.free(info.start_str);
-                    self.allocator.free(info.end_str);
-                }
-                self.allocator.free(ranges);
-            }
-            for (ranges) |info| {
-                db.saveBannedRange(info.start_str, info.end_str, @backingInt(info.source)) catch {};
-            }
+        fn saveBans(self: *Self, arena: std.mem.Allocator, bl: *BanList) !void {
+            const bans = try bl.listBans(arena);
+            const addresses = try arena.alloc(SavedBannedIp, bans.len);
+            for (addresses, bans) |*saved, info| saved.* = .{
+                .address = info.ip_str,
+                .source = @backingInt(info.source),
+                .reason = info.reason,
+                .created_at = info.created_at,
+            };
+            const listed = try bl.listRanges(arena);
+            const ranges = try arena.alloc(SavedBannedRange, listed.len);
+            for (ranges, listed) |*saved, info| saved.* = .{
+                .start_addr = info.start_str,
+                .end_addr = info.end_str,
+                .source = @backingInt(info.source),
+                .created_at = Clock.realClock().now(),
+            };
+            self.saveShared(.{ .bans = .{ .addresses = addresses, .ranges = ranges } });
         }
 
         /// Pause a torrent.
@@ -961,6 +1204,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.resume_after_move = false;
             session.pause();
+            session.savePatch(.{ .run_state = .stopped });
 
             // A slot opened up -- start queued torrents if applicable
             self.runQueueEnforcementLocked();
@@ -973,6 +1217,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            session.savePatch(.{ .run_state = .running });
             self.startSessionLocked(session, false);
         }
 
@@ -1056,6 +1301,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.sequential_download = enabled;
             // Propagate to the piece tracker so claimPiece() uses the right strategy.
             session.applySequentialMode();
+            session.savePatch(.{ .sequential_download = session.sequential_download });
         }
 
         /// Set file priority for specific file indices.
@@ -1085,6 +1331,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // Rebuild the wanted-piece mask and apply it to the piece tracker
             // so claimPiece() immediately respects the new priorities.
             _ = session.applyFilePriorities();
+            session.savePatch(.{ .file_priorities = fp });
         }
 
         /// Enable or disable BEP 16 super-seeding for a torrent.
@@ -1094,6 +1341,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.setSuperSeeding(enabled);
+            session.savePatch(.{ .super_seeding = enabled });
         }
 
         /// Add tracker URLs to a torrent (user override). Triggers re-announce.
@@ -1222,9 +1470,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
             };
             if (took_live) return;
 
-            // Heavyweight fallback: full session teardown + re-init.
+            // Heavyweight fallback: full session teardown + re-init. The user
+            // asks for a fresh look, so missing files are created again, and a
+            // move that was cut short is given up.
             session.stop();
             session.startup_recheck_requested = true;
+            session.recreate_files = true;
+            session.savePatch(.{
+                .needs_recheck = true,
+                .move_target = "",
+                .run_state = if (stopped) .stopped else if (session.force_start) .forced else .running,
+            });
             session.start();
             session.pause_requested = stopped;
         }
@@ -1238,8 +1494,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             self.queue_manager.moveToTop(session.info_hash_hex);
+            self.saveShared(.{ .move_in_queue = .{ .info_hash = session.info_hash, .to = .top } });
             self.runQueueEnforcementLocked();
-            self.persistQueuePositionsLocked();
         }
 
         /// Move torrent to bottom of queue (lowest priority).
@@ -1249,8 +1505,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             self.queue_manager.moveToBottom(session.info_hash_hex);
+            self.saveShared(.{ .move_in_queue = .{ .info_hash = session.info_hash, .to = .bottom } });
             self.runQueueEnforcementLocked();
-            self.persistQueuePositionsLocked();
         }
 
         /// Increase torrent priority (move up in queue).
@@ -1259,9 +1515,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            self.queue_manager.increasePriority(session.info_hash_hex);
-            self.runQueueEnforcementLocked();
-            self.persistQueuePositionsLocked();
+            self.swapInQueueLocked(session, .up);
         }
 
         /// Decrease torrent priority (move down in queue).
@@ -1270,9 +1524,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            self.queue_manager.decreasePriority(session.info_hash_hex);
-            self.runQueueEnforcementLocked();
-            self.persistQueuePositionsLocked();
+            self.swapInQueueLocked(session, .down);
         }
 
         /// Run queue enforcement: start queued torrents if slots are available.
@@ -1296,6 +1548,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
 
+            // More of them may fit than one batch holds.
+            if (result.start_count == result.to_start.len) self.starts_waiting = true;
             for (result.to_start[0..result.start_count]) |hash| {
                 if (self.sessions.get(&hash)) |session| {
                     if (session.state == .queued) self.startSessionLocked(session, false);
@@ -1303,26 +1557,21 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
-        /// Persist queue positions to SQLite. Acquires mutex.
-        fn persistQueuePositions(self: *Self) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.persistQueuePositionsLocked();
-        }
-
-        /// Persist queue positions to SQLite. Caller must hold mutex.
-        fn persistQueuePositionsLocked(self: *Self) void {
-            if (self.resume_db) |*db| {
-                self.queue_manager.saveToDb(db);
+        fn swapInQueueLocked(self: *Self, session: *TorrentSession, direction: enum { up, down }) void {
+            const queue = &self.queue_manager;
+            const position = queue.getPosition(session.info_hash_hex) orelse return;
+            const neighbour = switch (direction) {
+                .up => if (position == 1) return else position - 1,
+                .down => if (position == queue.queue.items.len) return else position + 1,
+            };
+            var other: [20]u8 = undefined;
+            _ = std.fmt.hexToBytes(&other, &queue.queue.items[neighbour - 1]) catch unreachable;
+            switch (direction) {
+                .up => queue.increasePriority(session.info_hash_hex),
+                .down => queue.decreasePriority(session.info_hash_hex),
             }
-        }
-
-        /// Load queue positions from the resume DB and apply config.
-        /// Call after setting resume_db_path and before accepting API requests.
-        pub fn loadQueueState(self: *Self) void {
-            if (self.resume_db) |*db| {
-                self.queue_manager.loadFromDb(db);
-            }
+            self.saveShared(.{ .swap_in_queue = .{ session.info_hash, other } });
+            self.runQueueEnforcementLocked();
         }
 
         // ── Category / Tag operations ─────────────────────────
@@ -1341,7 +1590,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (self.sessions.get(hash) == null) return error.TorrentNotFound;
                 if (self.category_store.get(name) == null) {
                     try self.category_store.create(name, "");
-                    if (self.resume_db) |*db| db.saveCategory(name, "") catch {};
+                    self.saveShared(.{ .category_saved = .{ .name = name, .save_path = "" } });
                 }
             }
 
@@ -1369,10 +1618,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.category = null;
             }
 
-            // Persist to DB
-            if (self.resume_db) |*db| {
-                db.saveTorrentCategory(session.info_hash, category_name) catch {};
-            }
+            session.savePatch(.{ .category = category_name });
         }
 
         /// Add tags to a torrent. Tags are also registered in the global tag store.
@@ -1389,7 +1635,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
                 // Register globally
                 try self.tag_store.create(tag);
-                if (self.resume_db) |*db| db.saveGlobalTag(tag) catch {};
+                self.saveShared(.{ .tag_saved = tag });
 
                 // Check if torrent already has this tag
                 var found = false;
@@ -1402,10 +1648,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (!found) {
                     const owned = try self.allocator.dupe(u8, tag);
                     try session.tags.append(self.allocator, owned);
-                    if (self.resume_db) |*db| db.saveTorrentTag(session.info_hash, tag) catch {};
                 }
             }
             session.rebuildTagsString();
+            session.savePatch(.{ .tags = session.tags.items });
         }
 
         /// Give a torrent exactly these tags.
@@ -1415,7 +1661,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
                 for (session.tags.items) |tag| {
-                    if (self.resume_db) |*db| db.removeTorrentTag(session.info_hash, tag) catch {};
                     self.allocator.free(tag);
                 }
                 session.tags.clearRetainingCapacity();
@@ -1442,13 +1687,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     if (std.mem.eql(u8, session.tags.items[i], tag)) {
                         self.allocator.free(session.tags.items[i]);
                         _ = session.tags.swapRemove(i);
-                        if (self.resume_db) |*db| db.removeTorrentTag(session.info_hash, tag) catch {};
                         break;
                     }
                     i += 1;
                 }
             }
             session.rebuildTagsString();
+            session.savePatch(.{ .tags = session.tags.items });
         }
 
         /// Start an async file-move job. Returns the assigned job id
@@ -1467,6 +1712,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            return self.startMoveJobLocked(session, new_path);
+        }
+
+        fn startMoveJobLocked(self: *Self, session: *TorrentSession, new_path: []const u8) !MoveJobId {
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) {
                 return error.TorrentBusy;
             }
@@ -1518,6 +1767,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
             try self.torrent_move_jobs.put(session.info_hash_hex, id);
             errdefer _ = self.torrent_move_jobs.remove(session.info_hash_hex);
 
+            // Files that are at the new place already when the daemon dies would
+            // be lost to the torrent, so the plan must be on the disk first.
+            const ticket: ?writer_mod.Ticket = if (self.store_writer) |writer| blk: {
+                try self.moves_saved_first.ensureUnusedCapacity(1);
+                break :blk try writer.submit(.{ .update = .{
+                    .info_hash = session.info_hash,
+                    .patch = .{ .move_target = new_path },
+                } });
+            } else null;
+
             // Pause the torrent so the move doesn't race ongoing writes.
             const was_active = session.state == .downloading or session.state == .seeding;
             if (was_active) session.pause();
@@ -1528,7 +1787,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // clients poll for the terminal state and then call commitMoveJob
             // to apply the save-path update synchronously under the
             // SessionManager mutex.
-            try job.startOnEventLoop(null, null);
+            if (ticket) |saved_first|
+                self.moves_saved_first.putAssumeCapacity(id, saved_first)
+            else
+                try job.startOnEventLoop(null, null);
 
             // The temporary `old_path` was duped into the job; free our copy.
             self.allocator.free(old_path);
@@ -1550,6 +1812,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     const path = try self.allocator.dupe(u8, new_path);
                     self.allocator.free(session.save_path);
                     session.save_path = path;
+                    session.savePatch(.{ .save_path = path });
                     return;
                 }
             }
@@ -1582,7 +1845,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// Apply the destination path to the torrent's `save_path` and
         /// unpause the session if it was active before the move. Caller must
         /// only invoke this after the job reaches `.succeeded`. Returns
-        /// `error.JobNotFound`, `error.JobNotFinished`, or
+        /// `error.JobNotFound`, `error.JobNotFinished`, `error.FilesMissing`, or
         /// `error.TorrentNotFound`.
         pub fn commitMoveJob(self: *Self, id: MoveJobId) !void {
             self.mutex.lock();
@@ -1600,12 +1863,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (entry.value_ptr.* == id) {
                     const hash = entry.key_ptr.*;
                     const session = self.sessions.get(hash[0..]) orelse return error.TorrentNotFound;
+                    if (countMissingFiles(session, job) > 0) return error.FilesMissing;
                     const owned_new_path = try self.allocator.dupe(u8, job.dst_root);
                     self.allocator.free(session.save_path);
                     session.save_path = owned_new_path;
                     // The error was about the old place. The torrent stays
                     // stopped, and a recheck that it needs is still noted.
                     session.clearError();
+                    session.savePatch(.{
+                        .save_path = owned_new_path,
+                        .move_target = "",
+                        .error_message = "",
+                    });
 
                     _ = self.torrent_move_jobs.remove(hash);
                     session.commit_move = false;
@@ -1615,6 +1884,22 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
             return error.TorrentNotFound;
+        }
+
+        /// Files that the torrent needs, and that are neither at the old place
+        /// nor at the new one. A move skips a missing file, because a torrent
+        /// need not have all of them.
+        fn countMissingFiles(session: *TorrentSession, job: *MoveJob) usize {
+            if (!session.files_created) return 0;
+            const loaded = &(session.session orelse return 0);
+            var missing: usize = 0;
+            var needed: usize = 0;
+            for (job.files, 0..) |file, index| {
+                if (!file.missing) continue;
+                missing += 1;
+                if (index < loaded.layout.files.len and session.hasFinishedPieceIn(loaded.layout.files[index])) needed += 1;
+            }
+            return if (missing == job.files.len) missing else needed;
         }
 
         /// Free a finished job's bookkeeping. Returns `error.JobNotFound`
@@ -1635,6 +1920,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
             _ = self.move_jobs.remove(id);
+            _ = self.moves_saved_first.remove(id);
             job.destroy();
         }
 
@@ -1645,7 +1931,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (iter.next()) |entry| {
                 if (entry.value_ptr.*.isEventLoopRunning()) return true;
             }
-            return false;
+            return self.moves_saved_first.count() > 0;
         }
 
         pub fn tickMoveJobs(self: *Self) void {
@@ -1654,7 +1940,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (self.takeFinishedMove()) |id| {
                 self.commitMoveJob(id) catch |err| {
                     const p = self.getMoveJobProgress(id) catch continue;
-                    log.err("move job {d} ended as {s} after {d} of {d} files: {s}", .{
+                    log.warn("move job {d} ended as {s} after {d} of {d} files: {s}", .{
                         id, @tagName(p.state), p.files_done, p.total_files, p.error_message orelse @errorName(err),
                     });
                     self.endMoveJob(id);
@@ -1679,12 +1965,23 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const session = self.sessions.get(&hash) orelse return;
                 const job = self.move_jobs.get(id) orelse return;
                 const p = job.progress();
+                if (p.state == .succeeded) {
+                    // Nothing is saved: the next run repeats the move, and the
+                    // disk may be there by then.
+                    session.resume_after_move = false;
+                    session.setError("{d} files are neither in {s} nor in {s}. If a disk is missing, connect it and move the torrent again", .{
+                        countMissingFiles(session, job), job.src_root, job.dst_root,
+                    });
+                    return;
+                }
+                session.savePatch(.{ .move_target = "" });
                 if (p.files_done > 0) {
                     session.resume_after_move = false;
                     session.startup_recheck_requested = true;
                     session.setError("only {d} of {d} files were moved to {s}, the others are still in {s}: {s}", .{
                         p.files_done, p.total_files, job.dst_root, job.src_root, p.error_message orelse @tagName(p.state),
                     });
+                    session.savePatch(.{ .error_message = session.error_message orelse "a move failed", .needs_recheck = true });
                     return;
                 }
                 if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
@@ -1724,8 +2021,21 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // global relocation queue.
             var iter = self.move_jobs.iterator();
             while (iter.next()) |entry| {
+                self.startSavedMove(entry.key_ptr.*, entry.value_ptr.*);
                 entry.value_ptr.*.tickOnEventLoop(&el.io);
             }
+        }
+
+        fn startSavedMove(self: *Self, id: MoveJobId, job: *MoveJob) void {
+            const ticket = self.moves_saved_first.get(id) orelse return;
+            switch (self.store_writer.?.status(ticket)) {
+                .waiting => return,
+                .saved => {},
+                // A cancelled job moves nothing, and the torrent goes on.
+                .rejected => job.requestCancel(),
+            }
+            _ = self.moves_saved_first.remove(id);
+            job.startOnEventLoop(null, null) catch unreachable;
         }
 
         pub fn hasActiveDeleteJobs(self: *Self) bool {
@@ -1733,7 +2043,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
             var iter = self.delete_jobs.iterator();
             while (iter.next()) |entry| {
-                if (entry.value_ptr.*.isEventLoopRunning()) return true;
+                if (entry.value_ptr.job.progress().state == .created) return true;
+                if (entry.value_ptr.job.isEventLoopRunning()) return true;
             }
             return false;
         }
@@ -1746,9 +2057,15 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var terminal_ids = std.ArrayList(DeleteJobId).empty;
             defer terminal_ids.deinit(self.allocator);
 
+            var waiting = std.ArrayList(DeleteJobId).empty;
+            defer waiting.deinit(self.allocator);
             var iter = self.delete_jobs.iterator();
             while (iter.next()) |entry| {
-                const job = entry.value_ptr.*;
+                const job = entry.value_ptr.job;
+                if (job.progress().state == .created) {
+                    waiting.append(self.allocator, entry.key_ptr.*) catch {};
+                    continue;
+                }
                 job.tickOnEventLoop(&el.io);
                 const p = job.progress();
                 if (isTerminalDeleteJobState(p.state) and !job.hasPendingEventLoopIo()) {
@@ -1756,9 +2073,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
 
+            for (waiting.items) |id| self.startDeletionLocked(id);
             for (terminal_ids.items) |id| {
-                const job = self.delete_jobs.fetchRemove(id) orelse continue;
-                const p = job.value.progress();
+                const p = self.delete_jobs.get(id).?.job.progress();
                 if (p.errors_seen > 0) {
                     std.log.warn(
                         "delete job {d} completed with {d} non-fatal cleanup error(s): {s}",
@@ -1767,7 +2084,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 } else if (p.state != .succeeded) {
                     std.log.warn("delete job {d} completed with state {s}", .{ id, @tagName(p.state) });
                 }
-                job.value.destroy();
+                // A file that could not be deleted now would not be later either.
+                self.saveShared(.{ .deletion_done = self.delete_jobs.get(id).?.info_hash });
+                self.dropDeletionLocked(id);
             }
         }
 
@@ -1800,10 +2119,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
 
-            // Persist to DB
-            if (self.resume_db) |*db| {
-                db.saveRateLimits(session.info_hash, session.dl_limit, session.ul_limit) catch {};
-            }
+            session.savePatch(.{ .dl_limit = session.dl_limit, .ul_limit = session.ul_limit });
         }
 
         /// Set per-torrent upload speed limit (bytes/sec). 0 = unlimited.
@@ -1822,10 +2138,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
 
-            // Persist to DB
-            if (self.resume_db) |*db| {
-                db.saveRateLimits(session.info_hash, session.dl_limit, session.ul_limit) catch {};
-            }
+            session.savePatch(.{ .dl_limit = session.dl_limit, .ul_limit = session.ul_limit });
         }
 
         // ── Share limit management ─────────────────────────────
@@ -1841,10 +2154,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.ratio_limit = ratio_limit;
             session.seeding_time_limit = seeding_time_limit;
 
-            // Persist to DB
-            if (self.resume_db) |*db| {
-                db.saveShareLimits(session.info_hash, ratio_limit, seeding_time_limit, session.completion_on) catch {};
-            }
+            session.savePatch(.{ .ratio_limit = ratio_limit, .seeding_time_limit = seeding_time_limit });
         }
 
         /// Check all seeding torrents against share ratio and seeding time limits.
@@ -1939,10 +2249,80 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return .none;
         }
 
-        /// Persist completion_on timestamp for a torrent (called when transitioning to seeding).
-        pub fn persistCompletionOn(self: *Self, info_hash: [20]u8, ratio_limit: f64, seeding_time_limit: i64, completion_on: i64) void {
-            if (self.resume_db) |*db| {
-                db.saveShareLimits(info_hash, ratio_limit, seeding_time_limit, completion_on) catch {};
+        /// Take each torrent one step on: a start that is ready, a check that
+        /// ended, a disk error, a finished download. The main loop calls this on
+        /// each pass. Returns whether a torrent began to seed.
+        pub fn tickSessions(self: *Self) bool {
+            const el = self.shared_event_loop orelse return false;
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var new_seed = false;
+            var iter = self.sessions.valueIterator();
+            while (iter.next()) |entry| {
+                const session = entry.*;
+                if (session.checkDiskFailure()) continue;
+                // The start worker is done: check the pieces, or trust them.
+                if (session.background_init_done.load(.acquire) and session.state == .checking) {
+                    _ = session.integrateIntoEventLoop();
+                }
+                // A stop that came during the check: apply it before
+                // the torrent gets peers or announces.
+                session.applyPauseRequest();
+                // The check is done: register the torrent and add its peers.
+                if (session.pending_peers != null and el.peer_count < el.max_connections) {
+                    _ = session.addPeersToEventLoop();
+                }
+                // Start DHT search immediately -- don't wait for tracker to finish.
+                // The tracker may take minutes (UDP timeouts), but DHT can find
+                // peers in parallel once bootstrapped. The is_private gate
+                // (BEP 27) is enforced inside `TorrentSession.dhtRegisterPeers`.
+                // Torrents that came back stopped or queued stay silent.
+                const runs = switch (session.state) {
+                    .checking, .metadata_fetching, .downloading, .seeding => true,
+                    .paused, .stopped, .queued, .@"error" => false,
+                };
+                if (runs and !session.dht_registered) {
+                    if (el.dht_engine) |engine| {
+                        if (session.dhtRegisterPeers(engine)) {
+                            session.dht_registered = true;
+                            std.log.info("DHT: registered {x} for peer search", .{session.info_hash[0..4].*});
+                        }
+                    }
+                }
+                _ = session.checkSeedTransition();
+                if (session.pending_seed_setup and session.integrateSeedIntoEventLoop()) new_seed = true;
+            }
+            return new_seed;
+        }
+
+        /// Save progress, refresh announces that are due, and scrape. The main
+        /// loop calls this every few seconds.
+        pub fn tickActiveSessions(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var iter = self.sessions.valueIterator();
+            while (iter.next()) |entry| {
+                const session = entry.*;
+                if (session.state != .downloading and session.state != .seeding) continue;
+                session.noteActivity();
+                session.persistNewCompletions();
+                session.flushResume();
+                session.maybeAnnounce();
+                session.maybeScrape();
+            }
+        }
+
+        /// Save the progress of all active torrents, for a daemon that is about to
+        /// end.
+        pub fn saveProgress(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var iter = self.sessions.valueIterator();
+            while (iter.next()) |entry| {
+                const session = entry.*;
+                if (session.state != .downloading and session.state != .seeding) continue;
+                session.persistNewCompletions();
+                session.flushResume();
             }
         }
 
@@ -2360,6 +2740,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const owned_name = try self.allocator.dupe(u8, new_name);
             self.allocator.free(session.name);
             session.name = owned_name;
+            session.savePatch(.{ .name = owned_name });
         }
 
         /// Toggle sequential download mode for a torrent (flip current value).
@@ -2370,6 +2751,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.sequential_download = !session.sequential_download;
             session.applySequentialMode();
+            session.savePatch(.{ .sequential_download = session.sequential_download });
         }
 
         /// Flip whether the first and last pieces of each file come first.
@@ -2380,6 +2762,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.first_last_piece_prio = !session.first_last_piece_prio;
             session.applyFirstLastPiecePrio();
+            session.savePatch(.{ .first_last_piece_prio = session.first_last_piece_prio });
         }
 
         /// Start a torrent. With `enabled` it ignores the queue limits.
@@ -2388,6 +2771,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            session.savePatch(.{ .run_state = if (enabled) .forced else .running });
             self.startSessionLocked(session, enabled);
         }
 

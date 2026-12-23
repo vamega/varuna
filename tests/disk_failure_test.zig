@@ -17,6 +17,8 @@ const Hasher = varuna.io.hasher.Hasher;
 const SimPeer = varuna.sim.SimPeer;
 const Bitfield = varuna.bitfield.Bitfield;
 const ResumeDb = varuna.storage.resume_state.ResumeDb;
+const TorrentStore = varuna.storage.torrent_store.TorrentStore;
+const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
 const Sha1 = varuna.crypto.Sha1;
 
 const piece_count = 4;
@@ -40,6 +42,7 @@ const World = struct {
     random: varuna.runtime.random.Random,
     rng: std.Random.DefaultPrng,
     db_path: [:0]const u8,
+    writer: *TorrentStoreWriter,
     el: EventLoop,
     torrents: std.ArrayList(*Torrent) = .empty,
     seeders: std.ArrayList(*SimPeer) = .empty,
@@ -51,6 +54,7 @@ const World = struct {
             .random = varuna.runtime.random.Random.simRandom(1),
             .rng = std.Random.DefaultPrng.init(1),
             .db_path = undefined,
+            .writer = undefined,
             .el = undefined,
         };
         self.db_path = try std.fmt.allocPrintSentinel(
@@ -59,6 +63,7 @@ const World = struct {
             .{self.tmp.sub_path},
             0,
         );
+        self.writer = try .create(testing.allocator, try TorrentStore.open(self.db_path), .{});
         self.el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{
             .socket_capacity = 32,
             // In endgame a peer downloads pieces again while they are being
@@ -72,6 +77,7 @@ const World = struct {
 
     fn deinit(self: *World) void {
         for (self.torrents.items) |t| t.session.deinit();
+        std.debug.assert(self.writer.destroy() == 0);
         self.el.deinit();
         self.tmp.cleanup();
         self.arena.deinit();
@@ -99,6 +105,9 @@ const World = struct {
         t.session = try TorrentSession.create(testing.allocator, &self.random, bytes.items, root, null);
         t.session.shared_event_loop = &self.el;
         t.session.resume_db_path = self.db_path;
+        t.session.store_writer = self.writer;
+        _ = try self.writer.submit(.{ .add = .{ .torrent = try t.session.toStored(arena, .running) } });
+        t.session.stored = true;
         try self.torrents.append(arena, t);
         t.session.start();
         try self.waitAttached(t);
@@ -175,6 +184,8 @@ const World = struct {
     fn keepDiskContents(self: *World, t: *Torrent) !void {
         const started = t.session.started.? catch return; // The files did not open.
         const fd = started.shared_fds.?[0];
+        // SimIO did not make the real file longer, but the next start looks at it.
+        try started.store.?.files[0].?.setEndPos(t.data.len);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
         if (self.el.io.file_state.fetchRemove(t.fd)) |kv| try self.el.io.file_state.put(fd, kv.value);
@@ -182,6 +193,7 @@ const World = struct {
     }
 
     fn piecesInResumeDb(self: *World, t: *Torrent) !u32 {
+        self.writer.flush();
         var db = try ResumeDb.open(self.db_path);
         defer db.close();
         var pieces = try Bitfield.init(testing.allocator, piece_count);

@@ -259,7 +259,7 @@ test "the files of a removed torrent are remembered until they are deleted" {
     try testing.expectEqualStrings(full.source.metainfo, pending[0].metainfo);
 
     // The third torrent is added again. Its files are wanted now.
-    try store.apply(&.{ .{ .deletion_done = pending[0].id }, add(simple(3)) });
+    try store.apply(&.{ .{ .deletion_done = full.info_hash }, add(simple(3)) });
     try testing.expectEqual(0, (try store.pendingDeletions(arena)).len);
 }
 
@@ -490,4 +490,37 @@ test "the writer refuses more changes than its memory limit" {
     try testing.expect(accepted > 10);
     crash_vfs.setFull(false);
     try testing.expectEqual(0, writer.destroy());
+}
+
+test "categories, tags and bans are saved, and removing one takes it from the torrents" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    const category = full.category;
+    try store.apply(&.{
+        add(full),
+        .{ .category_saved = .{ .name = category, .save_path = "/films" } },
+        .{ .category_saved = .{ .name = "other", .save_path = "" } },
+        .{ .tag_saved = full.tags[0] },
+        .{ .tag_saved = "other" },
+        .{ .bans = .{
+            .addresses = &.{.{ .address = "10.0.0.1", .source = 0, .reason = null, .created_at = 5 }},
+            .ranges = &.{.{ .start_addr = "10.1.0.0", .end_addr = "10.1.0.9", .source = 1, .created_at = 6 }},
+        } },
+    });
+    try store.apply(&.{ .{ .category_removed = category }, .{ .tag_removed = full.tags[0] } });
+
+    const torrent = try store.load(arena, full.info_hash);
+    try testing.expectEqualStrings("", torrent.category);
+    try testing.expectEqual(full.tags.len - 1, torrent.tags.len);
+    var db = try ResumeDb.open(fixture.path);
+    defer db.close();
+    const categories = try db.loadCategories(arena);
+    try testing.expectEqual(1, categories.len);
+    try testing.expectEqualStrings("other", categories[0].name);
+    try testing.expectEqual(1, (try db.loadGlobalTags(arena)).len);
+    try testing.expectEqualStrings("10.0.0.1", (try db.loadBannedIps(arena))[0].address);
+    try testing.expectEqualStrings("10.1.0.9", (try db.loadBannedRanges(arena))[0].end_addr);
 }

@@ -123,6 +123,7 @@ pub const MoveJob = struct {
         idle,
         mkdir_next,
         rename_file,
+        stat_missing_file,
         stat_src_file,
         open_copy_session,
         open_src,
@@ -165,6 +166,8 @@ pub const MoveJob = struct {
     const OwnedFile = struct {
         relative_path: []u8,
         length: u64,
+        /// The file is neither at the old place nor at the new one.
+        missing: bool = false,
     };
 
     const DirMetadataEntry = struct {
@@ -369,7 +372,8 @@ pub const MoveJob = struct {
             .idle => {},
             .mkdir_next => try self.submitMkdir(io),
             .rename_file => try self.submitRename(io),
-            .stat_src_file => try self.submitStatSourceFile(io),
+            .stat_missing_file => try self.submitStatFile(io, self.dst_path_z.?),
+            .stat_src_file => try self.submitStatFile(io, self.src_path_z.?),
             .open_copy_session => try self.submitOpenCopySession(io),
             .open_src => try self.submitOpenSource(io),
             .open_dst => try self.submitOpenDestination(io),
@@ -472,9 +476,10 @@ pub const MoveJob = struct {
                             return;
                         },
                         // A torrent that never started has no files, and a
-                        // skipped file may be missing. The rest still move.
+                        // skipped file may be missing. The rest still move. An
+                        // earlier job may also have moved it already.
                         error.FileNotFound => {
-                            self.event_stage = .finish_file;
+                            self.event_stage = .stat_missing_file;
                             return;
                         },
                         else => return err,
@@ -486,6 +491,16 @@ pub const MoveJob = struct {
                 self.used_rename.store(true, .release);
                 self.pending_dir_sync = .dst_parent;
                 self.event_stage = .open_fsync_dir;
+            },
+            .stat_missing_file => {
+                switch (result) {
+                    .statx => |r| r catch |err| switch (err) {
+                        error.FileNotFound => self.files[self.current_file_index].missing = true,
+                        else => return err,
+                    },
+                    else => return error.UnexpectedMoveJobCompletion,
+                }
+                self.event_stage = .finish_file;
             },
             .stat_src_file => {
                 switch (result) {
@@ -769,11 +784,11 @@ pub const MoveJob = struct {
         };
     }
 
-    fn submitStatSourceFile(self: *MoveJob, io: anytype) !void {
+    fn submitStatFile(self: *MoveJob, io: anytype, path: [:0]const u8) !void {
         self.io_pending = true;
         io.statx(.{
             .dir_fd = at_fdcwd,
-            .path = self.src_path_z.?,
+            .path = path,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
             .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true },
             .buf = &self.src_file_stat,

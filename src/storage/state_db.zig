@@ -1,7 +1,6 @@
 const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const sqlite = @import("sqlite3.zig");
-const sync = @import("sync_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 
 /// Persistent resume state. The daemon uses `ResumeDb`, which is
@@ -101,76 +100,6 @@ pub const QueuePosition = struct {
 /// Re-exported here so daemon callers (`ResumeDb = ResumeDbOf(SqliteBackend)`)
 /// can reach it through the resume DB module without a separate import.
 pub const SqliteBackend = @import("sqlite_backend.zig").SqliteBackend;
-
-/// Background resume writer that batches piece completions.
-/// Run on a dedicated thread -- call flush() periodically or on shutdown.
-pub const ResumeWriter = struct {
-    allocator: std.mem.Allocator,
-    db: ResumeDb,
-    info_hash: [20]u8,
-    pending: std.ArrayList(u32),
-    mutex: sync.Mutex = .{},
-
-    pub fn init(allocator: std.mem.Allocator, db_path: [*:0]const u8, info_hash: [20]u8) !ResumeWriter {
-        return .{
-            .allocator = allocator,
-            .db = try ResumeDb.open(db_path),
-            .info_hash = info_hash,
-            .pending = std.ArrayList(u32).empty,
-        };
-    }
-
-    pub fn deinit(self: *ResumeWriter) void {
-        self.flush() catch {};
-        self.pending.deinit(self.allocator);
-        self.db.close();
-    }
-
-    /// Queue a piece for persistence. Thread-safe.
-    pub fn recordPiece(self: *ResumeWriter, piece_index: u32) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        try self.pending.append(self.allocator, piece_index);
-    }
-
-    /// Flush all pending pieces to SQLite. Thread-safe.
-    pub fn flush(self: *ResumeWriter) !void {
-        var to_flush = std.ArrayList(u32).empty;
-        self.mutex.lock();
-        if (self.pending.items.len == 0) {
-            self.mutex.unlock();
-            return;
-        }
-        std.mem.swap(std.ArrayList(u32), &to_flush, &self.pending);
-        self.mutex.unlock();
-        defer to_flush.deinit(self.allocator);
-
-        // Write batch to SQLite (this blocks, which is fine on the background thread)
-        self.db.markCompleteBatch(self.info_hash, to_flush.items) catch |err| {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            try self.pending.ensureUnusedCapacity(self.allocator, to_flush.items.len);
-            for (to_flush.items) |piece_index| {
-                self.pending.appendAssumeCapacity(piece_index);
-            }
-            return err;
-        };
-    }
-
-    /// Persist lifetime transfer stats. Thread-safe.
-    pub fn saveTransferStats(self: *ResumeWriter, stats: ResumeDb.TransferStats) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.db.saveTransferStats(self.info_hash, stats) catch {};
-    }
-
-    /// Load lifetime transfer stats. Thread-safe.
-    pub fn loadTransferStats(self: *ResumeWriter) ResumeDb.TransferStats {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.db.loadTransferStats(self.info_hash);
-    }
-};
 
 // ── Tests ─────────────────────────────────────────────────
 // Tests require libsqlite3 to be linked. They'll fail at link time

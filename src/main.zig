@@ -256,6 +256,15 @@ fn runDaemonWithBackend(
     // Session manager
     var session_manager = initSessionManager(IO, allocator, shared_el, cfg, resume_db_path);
     defer session_manager.deinit();
+    session_manager.restoreTorrents() catch |err| {
+        // Without the database the torrents would seem to be gone, and adding
+        // them again would download them again.
+        std.log.err("cannot use the resume DB {s}: {s}", .{
+            if (resume_db_path) |path| std.mem.span(path) else "",
+            if (err == error.SqliteSchemaTooNew) "a newer varuna has written it" else @errorName(err),
+        });
+        return err;
+    };
 
     // API handler
     var api_handler = ApiHandler{
@@ -351,78 +360,24 @@ fn runDaemonWithBackend(
                 const sess = entry.value_ptr.*;
                 if (sess.state == .downloading or sess.state == .seeding) {
                     sess.scheduleStoppedAnnounce();
-                    sess.persistNewCompletions();
-                    sess.flushResume();
                 }
             }
             session_manager.mutex.unlock();
+            session_manager.saveProgress();
         }
 
         // Skip new work when draining — only keep ticking the event loop
         // to let in-flight transfers complete.
         if (!is_draining) {
-            // Check if any sessions need event loop integration:
-            // 1. Sessions in .checking with background_init_done -> start async recheck
-            // 2. Sessions with pending_peers -> register torrent and add peers
-            {
-                session_manager.mutex.lock();
-                var iter = session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-                    if (sess.checkDiskFailure()) continue;
-                    // Phase 1: background init done, start async recheck on event loop
-                    if (sess.background_init_done.load(.acquire) and sess.state == .checking) {
-                        _ = sess.integrateIntoEventLoop();
-                    }
-                    // A stop that came during the check: apply it before
-                    // the torrent gets peers or announces.
-                    sess.applyPauseRequest();
-                    // Phase 2: recheck done, register torrent and add peers
-                    if (sess.pending_peers != null) {
-                        if (shared_el.peer_count < shared_el.max_connections) {
-                            _ = sess.addPeersToEventLoop();
-                        }
-                    }
-                    // Start DHT search immediately -- don't wait for tracker to finish.
-                    // The tracker may take minutes (UDP timeouts), but DHT can find
-                    // peers in parallel once bootstrapped. The is_private gate
-                    // (BEP 27) is enforced inside `TorrentSession.dhtRegisterPeers`.
-                    if (!sess.dht_registered) {
-                        if (shared_el.dht_engine) |engine| {
-                            if (sess.dhtRegisterPeers(engine)) {
-                                sess.dht_registered = true;
-                                std.log.info("DHT: registered {x} for peer search", .{sess.info_hash[0..4].*});
-                            }
-                        }
-                    }
+            session_manager.tickRestore();
+            session_manager.tickStarts();
+            const new_seed = session_manager.tickSessions();
+            // Create the listen socket once for the first seeding torrent.
+            if (new_seed and listen_fd < 0 and shared_el.transport_disposition.incoming_tcp) {
+                shared_el.startTcpListener() catch {};
+                if (shared_el.listen_fd >= 0) {
+                    listen_fd = shared_el.listen_fd;
                 }
-                session_manager.mutex.unlock();
-            }
-
-            // Check if any sessions need seed mode setup (completed download or 100% recheck)
-            {
-                session_manager.mutex.lock();
-                var iter = session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-
-                    // Check for download-to-seed transition
-                    _ = sess.checkSeedTransition();
-
-                    // Set up seed mode if flagged by background thread or transition
-                    if (sess.pending_seed_setup) {
-                        if (sess.integrateSeedIntoEventLoop()) {
-                            // Create listen socket once for the first seeding torrent
-                            if (listen_fd < 0 and shared_el.transport_disposition.incoming_tcp) {
-                                shared_el.startTcpListener() catch {};
-                                if (shared_el.listen_fd >= 0) {
-                                    listen_fd = shared_el.listen_fd;
-                                }
-                            }
-                        }
-                    }
-                }
-                session_manager.mutex.unlock();
             }
 
             // Periodically run queue enforcement (~every 5s at 100ms tick).
@@ -436,28 +391,7 @@ fn runDaemonWithBackend(
             // refresh tracker announces when due, and trigger tracker scrapes for swarm
             // health stats.
             if (resume_tick_counter % 50 == 0) {
-                session_manager.mutex.lock();
-                var iter = session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-                    if (sess.state == .downloading or sess.state == .seeding) {
-                        sess.persistNewCompletions();
-                        sess.flushResume();
-                        sess.maybeAnnounce();
-                        sess.maybeScrape();
-                        sess.noteActivity();
-                        // Persist completion_on if it was set but not yet saved
-                        if (sess.completion_on > 0) {
-                            session_manager.persistCompletionOn(
-                                sess.info_hash,
-                                sess.ratio_limit,
-                                sess.seeding_time_limit,
-                                sess.completion_on,
-                            );
-                        }
-                    }
-                }
-                session_manager.mutex.unlock();
+                session_manager.tickActiveSessions();
             }
 
             // Check share ratio / seeding time limits (~every 30s at 100ms tick)
@@ -474,7 +408,9 @@ fn runDaemonWithBackend(
         if (has_io) {
             session_manager.tickMoveJobs();
             session_manager.tickDeleteJobs();
-            shared_el.submitTimeout(100 * std.time.ns_per_ms) catch {};
+            // Torrents that come back wait for this loop, not for I/O.
+            const timeout_ms: u64 = if (session_manager.isBusyStarting()) 5 else 100;
+            shared_el.submitTimeout(timeout_ms * std.time.ns_per_ms) catch {};
             shared_el.tick() catch {};
         } else {
             thread.sleep(10 * std.time.ns_per_ms);
@@ -482,18 +418,7 @@ fn runDaemonWithBackend(
     }
 
     // Final state persistence before exit
-    {
-        session_manager.mutex.lock();
-        var final_iter = session_manager.sessions.iterator();
-        while (final_iter.next()) |entry| {
-            const sess = entry.value_ptr.*;
-            if (sess.state == .downloading or sess.state == .seeding) {
-                sess.persistNewCompletions();
-                sess.flushResume();
-            }
-        }
-        session_manager.mutex.unlock();
-    }
+    session_manager.saveProgress();
 
     if (!drain_announced) {
         varuna.daemon.systemd.notifyStopping();
