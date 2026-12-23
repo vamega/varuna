@@ -612,8 +612,8 @@
     .{
         .name = "given-up-move-repeated",
         .file = "src/daemon/torrent_session.zig",
-        .old = "            if (!self.move_saved) return;\n",
-        .new = "            if (self.move_saved) return;\n",
+        .old = "            if (self.move_target.len == 0) return;\n",
+        .new = "            if (self.move_target.len != 0) return;\n",
     },
     .{
         .name = "deletion-takes-shared-files",
@@ -1272,8 +1272,62 @@
     .{
         .name = "web-seed-ignores-limit",
         .file = "src/io/web_seed_handler.zig",
-        .old = "            el.spend(torrent_id, .download, total_bytes);\n",
+        .old = "                el.spend(torrent_id, .download, range.length);\n",
         .new = "",
+    },
+    .{
+        .name = "failed-web-seed-keeps-limit",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "                el.giveBack(slot.torrent_id, .download, asked -| result.target_bytes_written);\n",
+        .new = "                _ = asked;\n",
+    },
+    .{
+        .name = "resume-forgets-a-move",
+        .file = "src/daemon/session_manager.zig",
+        .old = "return session.move_target.len > 0 and",
+        .new = "return session.move_target.len > 100_000 and",
+    },
+    .{
+        .name = "failed-move-forgets-moved-files",
+        .file = "src/daemon/session_manager.zig",
+        .old = "            if (job.split.load(.acquire)) {\n",
+        .new = "            if (job.split.load(.acquire) and job.files.len == 0) {\n",
+    },
+    .{
+        .name = "undone-move-overwrites-files",
+        .file = "src/storage/move_job.zig",
+        .old = "self.event_stage = if (self.back) .stat_kept_file else .rename_file;",
+        .new = "self.event_stage = .rename_file;",
+    },
+    .{
+        .name = "source-goes-before-copy-is-safe",
+        .file = "src/storage/move_job.zig",
+        .old = "                self.unfinished_copy = .at_dst_path;\n                self.startDirectorySync();",
+        .new = "                self.unfinished_copy = .at_dst_path;\n                self.event_stage = .unlink_src_file;",
+    },
+    .{
+        .name = "failed-unlink-deletes-the-copy",
+        .file = "src/storage/move_job.zig",
+        .old = "        self.unfinished_copy = .none;\n        self.split.store(true, .release);\n",
+        .new = "        self.split.store(true, .release);\n",
+    },
+    .{
+        .name = "rename-in-doubt-forgotten",
+        .file = "src/storage/move_job.zig",
+        .old = "if (err == error.InputOutput) self.split.store(true, .release);",
+        .new = "",
+    },
+    .{
+        .name = "repeated-copy-needs-every-source",
+        .file = "src/storage/move_job.zig",
+        .old = "                        // `renameat` looks at the file systems before the file.\n                        error.FileNotFound => {",
+        .new = "                        error.FileTooBig => {",
+    },
+    .{
+        .name = "directory-mode-stops-move",
+        .file = "src/storage/move_job.zig",
+        .old = ".close_dir_metadata => self.skipDirMetadata(err),",
+        .new = ".close_dir_metadata => if (self.id == 0) self.skipDirMetadata(err) else self.failEventLoop(io, err),",
     },
     .{
         .name = "any-spelling-of-all",

@@ -429,9 +429,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Apply the running move without waiting for a commit request.
         commit_move: bool = false,
-        /// The resume DB has a target for a move, and the next start would do
-        /// the move.
-        move_saved: bool = false,
+        /// Where the files belong once a move is over, or "". Owned, and also in
+        /// the resume DB. Without a job this is a move that did not end well: a
+        /// resume or the next start of the daemon repeats it.
+        move_target: []const u8 = "",
+        /// Some files may be only at `move_target`, and the others at `save_path`.
+        move_split: bool = false,
+        /// The user wants a recheck, but the move has to end first.
+        recheck_after_move: bool = false,
 
         /// Last time that any data moved. 0 until then.
         last_activity: i64 = 0,
@@ -610,6 +615,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.pending_peers) |pp| self.allocator.free(pp);
             if (self.torrent_bytes.len > 0) self.allocator.free(self.torrent_bytes);
             self.allocator.free(self.save_path);
+            if (self.move_target.len > 0) self.allocator.free(self.move_target);
             self.allocator.free(self.name);
             if (self.file_priorities) |fp| self.allocator.free(fp);
             if (self.error_message) |msg| self.allocator.free(msg);
@@ -2991,8 +2997,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// The files stay where they are, also after a restart.
         pub fn forgetMove(self: *Self) void {
-            if (!self.move_saved) return;
-            self.move_saved = false;
+            self.move_split = false;
+            if (self.move_target.len == 0) return;
+            self.allocator.free(self.move_target);
+            self.move_target = "";
             self.savePatch(.{ .move_target = "" });
         }
 

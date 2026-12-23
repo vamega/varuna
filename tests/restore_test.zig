@@ -142,7 +142,7 @@ const Content = struct {
             var buf: [256]u8 = undefined;
             const sub_path = try std.fmt.bufPrint(&buf, "{s}/{s}/{d}", .{ place, self.name, i });
             const bytes = dir.readFileAlloc(testing.allocator, sub_path, file_size + 1) catch |err| switch (err) {
-                error.FileNotFound => continue,
+                error.FileNotFound, error.IsDir => continue,
                 else => return err,
             };
             defer testing.allocator.free(bytes);
@@ -1551,9 +1551,108 @@ test "the next start does not repeat a move that was given up" {
         try daemon.settle();
         const saved = try world.saved(content.info_hash);
         try testing.expectEqualStrings("", saved.move_target);
-        try testing.expectEqualStrings(old, saved.save_path);
+        // A resume does what the user asked for before the disk went missing.
+        try testing.expectEqualStrings(if (end == .resumed) new else old, saved.save_path);
         if (end != .picked) try testing.expectEqual(State.seeding, (try daemon.sm.getStats(hash)).state);
+        if (end == .resumed) {
+            try daemon.sm.setLocation(hash, old);
+            try daemon.settle();
+        }
     }
+}
+
+test "a move that stops halfway can be finished or undone" {
+    var world = try World.init();
+    defer world.deinit();
+    const old = world.path("old");
+    const new = world.path("new");
+    const Repair = enum { resumed, forced, restarted, moved_again, moved_back, rechecked, rechecked_while_stopped };
+    for (std.enums.values(Repair)) |repair| for ([_]bool{ false, true }) |cancelled| {
+        errdefer std.debug.print("{t}, cancelled: {}\n", .{ repair, cancelled });
+        const content = try Content.init(world.arena.allocator(), try std.fmt.allocPrint(world.arena.allocator(), "{t}{}", .{ repair, cancelled }));
+        const hash = &content.hex;
+        var daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.addSeed(&world, content, "old", .{});
+
+        // A folder has the place of the second file.
+        const blocker = try std.fmt.allocPrint(world.arena.allocator(), "new/{s}/1", .{content.name});
+        if (cancelled) {
+            const id = try daemon.sm.startMoveJob(hash, new);
+            while ((try daemon.sm.getMoveJobProgress(id)).files_done == 0) try daemon.pass();
+            try daemon.sm.cancelMoveJob(id);
+            try daemon.settle();
+            try testing.expectEqual(.canceled, (try daemon.sm.getMoveJobProgress(id)).state);
+            try testing.expectEqual(State.paused, (try daemon.sm.getStats(hash)).state);
+            if (repair == .resumed) try daemon.sm.forgetMoveJob(id);
+        } else {
+            try world.tmp.dir.makePath(blocker);
+            try daemon.sm.setLocation(hash, new);
+            try daemon.settle();
+            try testing.expectEqual(State.@"error", (try daemon.sm.getStats(hash)).state);
+            // As long as the reason is there, nothing changes.
+            try daemon.sm.resumeTorrent(hash);
+            try daemon.settle();
+            try testing.expectEqual(State.@"error", (try daemon.sm.getStats(hash)).state);
+        }
+        try testing.expectEqual(1, try content.countFiles(world.tmp.dir, "new"));
+        try testing.expectEqual(files_per_torrent - 1, try content.countFiles(world.tmp.dir, "old"));
+        try testing.expectError(error.MoveUnfinished, daemon.sm.setLocation(hash, world.path("third")));
+
+        if (repair != .moved_back) world.tmp.dir.deleteTree(blocker) catch {};
+        daemon.checks_seen = false;
+        switch (repair) {
+            .resumed => try daemon.sm.resumeTorrent(hash),
+            .forced => try daemon.sm.setForceStart(hash, true),
+            .restarted => {
+                daemon.stop();
+                daemon = try Daemon.start(&world);
+                try daemon.settle();
+                if (!cancelled) try daemon.sm.resumeTorrent(hash);
+            },
+            .moved_again => try daemon.sm.setLocation(hash, new),
+            .moved_back => try daemon.sm.setLocation(hash, old),
+            .rechecked => try daemon.sm.forceRecheck(hash),
+            .rechecked_while_stopped => {
+                try daemon.sm.pauseTorrent(hash);
+                try daemon.sm.forceRecheck(hash);
+            },
+        }
+        try daemon.settle();
+        const stats = try daemon.sm.getStats(hash);
+        try testing.expectEqual(if (repair == .rechecked_while_stopped) State.paused else State.seeding, stats.state);
+        try testing.expectEqual(1, stats.progress);
+        try testing.expectEqualStrings(if (repair == .moved_back) old else new, stats.save_path);
+        try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, if (repair == .moved_back) "old" else "new"));
+        const rechecked = repair == .rechecked or repair == .rechecked_while_stopped;
+        try testing.expectEqual(rechecked, daemon.checks_seen);
+        const saved = try world.saved(content.info_hash);
+        try testing.expectEqualStrings("", saved.move_target);
+        try testing.expectEqualStrings("", saved.error_message);
+        try daemon.sm.removeTorrent(hash);
+        try daemon.settle();
+    };
+}
+
+test "a recheck starts over if files stay missing after a move" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "gone");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "old", .{});
+    try world.tmp.dir.deleteTree("old/gone");
+    try daemon.sm.setLocation(&content.hex, world.path("new"));
+    try daemon.settle();
+    try testing.expectEqual(State.@"error", (try daemon.sm.getStats(&content.hex)).state);
+
+    try daemon.sm.forceRecheck(&content.hex);
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(State.downloading, stats.state);
+    try testing.expectEqual(0, stats.progress);
+    try testing.expectEqualStrings(world.path("old"), stats.save_path);
+    try testing.expectEqualStrings("", (try world.saved(content.info_hash)).move_target);
 }
 
 // ── Deletions ─────────────────────────────────────────────
