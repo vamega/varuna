@@ -947,7 +947,9 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
         }
 
         // Submit to background hasher thread (non-blocking)
-        h.submitVerify(slot, piece_index, piece_buf, hash, peer.torrent_id) catch {
+        h.submitVerifyEx(slot, piece_index, piece_buf, hash, peer.torrent_id, .{
+            .slot_generation = self.slot_generations[slot],
+        }) catch {
             cleanupCompletionFailure(self, peer, dp, pt, piece_index);
             return;
         };
@@ -1201,7 +1203,7 @@ pub fn processHashResults(self: anytype) void {
             // Skip web seed sentinel slots -- those use WebSeedManager.
             if (!isWebSeedSentinelSlot(result.slot)) {
                 const contributor = &self.peers[result.slot];
-                if (contributor.state != .free and contributor.torrent_id == torrent_id) {
+                if (contributor.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
                     rewardPeerTrust(contributor);
                 }
             }
@@ -1240,7 +1242,7 @@ pub fn processHashResults(self: anytype) void {
             // WebSeedManager.markFailure with its own backoff.
             if (!isWebSeedSentinelSlot(result.slot)) {
                 const contributor = &self.peers[result.slot];
-                if (contributor.state != .free and contributor.torrent_id == torrent_id) {
+                if (contributor.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
                     const should_ban = penalizePeerTrust(contributor);
                     if (should_ban) {
                         log.warn("banning peer {f} (slot {d}): trust_points={d}, hashfails={d}", .{
