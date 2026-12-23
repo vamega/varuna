@@ -153,6 +153,7 @@ An agent can look at `varuna-tui` without a terminal:
 These steps start a second build with `-Dtui=client` or `-Dtui=harness`, so other builds never fetch or compile the terminal packages. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
 
 Rules:
+- do not declare C structs by hand; include their header in `src/c_headers/` and import the translated module (`system_c`, `cares_c`, `boringssl_c`)
 - add practical new commands to `build.zig` instead of one-off shell scripts
 - avoid adding new shell scripts for repeatable repo automation; add Zig code under `src/automation/` or a focused tool binary instead
 - when touching existing shell-driven workflows, prefer migrating them to `src/automation/` and calling them from `build.zig`

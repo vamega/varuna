@@ -7,8 +7,7 @@
 const std = @import("std");
 
 pub const Known = struct {
-    /// At the end of a piece, a peer is asked for the same block again and
-    /// again, because block stealing does not remember what it asked for.
+    /// A piece is fetched again while it is hashed or written.
     repeated_requests: bool = false,
     /// A call for a torrent that the daemon still restores after its start is
     /// answered with 200 and forgotten.
