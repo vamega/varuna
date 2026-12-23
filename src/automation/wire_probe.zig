@@ -4,6 +4,7 @@
 const std = @import("std");
 const Shell = @import("shell.zig");
 const Fixture = @import("fixture.zig");
+const thread = @import("thread_compat");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 
@@ -138,5 +139,43 @@ pub fn expectNoLeftoverBlocks(shell: *Shell, address: []const u8, port: u16, inf
         // The first block shows that the others are on their way.
         for (0..8) |i| try probe.request(@intCast(round % Fixture.piece_count), @intCast(i * 1024), 1024);
         while ((try probe.receive(deadline)).id != 7) {}
+    }
+}
+
+/// Asks for many blocks at once and reads slowly, so that the node can send only
+/// a part of what it wants to. Every block must still arrive whole.
+pub fn expectBlocksForSlowReader(shell: *Shell, address: []const u8, port: u16, fixture: Fixture) !void {
+    const payload = try fixture.readAll(shell);
+    var probe = try Probe.connect(shell, address, port, fixture.info_hash);
+    defer probe.stream.close();
+    const small: c_int = 16 * 1024;
+    try posix.setsockopt(probe.stream.handle, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&small));
+    try probe.send(&.{ 0, 0, 0, 1, 2 }); // interested
+    const deadline = Shell.nowSeconds() + 60;
+    while ((try probe.receive(deadline)).id != 1) {}
+
+    const block_length = 16 * 1024;
+    const block_count = 1200;
+    var asked: u32 = 0;
+    var received: u32 = 0;
+    while (received < block_count) {
+        while (asked < block_count and asked < received + 200) : (asked += 1) {
+            try probe.request(asked / 4, asked % 4 * block_length, block_length);
+        }
+        const message = probe.receive(deadline) catch |err| {
+            std.debug.print("slow reader: {t} after {d} blocks\n", .{ err, received });
+            return error.StreamBroken;
+        };
+        if (message.id != 7) continue;
+        const piece = std.mem.readInt(u32, message.payload[0..4], .big);
+        const offset = std.mem.readInt(u32, message.payload[4..8], .big);
+        const start = @as(usize, piece) * Fixture.piece_length + offset;
+        const block = message.payload[8..];
+        if (block.len != block_length or start + block.len > payload.len or !std.mem.eql(u8, block, payload[start..][0..block.len])) {
+            std.debug.print("slow reader: wrong bytes in block {d} (piece {d}, offset {d})\n", .{ received, piece, offset });
+            return error.StreamBroken;
+        }
+        received += 1;
+        if (received % 20 == 0) thread.sleep(10 * std.time.ns_per_ms);
     }
 }

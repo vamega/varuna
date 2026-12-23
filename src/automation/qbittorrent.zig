@@ -264,6 +264,7 @@ const Client = struct {
             \\Session\Interface=lo
             \\Session\InterfaceName=lo
             \\Session\InterfaceAddress=127.0.0.1
+            \\Session\MultiConnectionsPerIp=true
             \\Session\Port={d}
             \\Session\DefaultSavePath={s}
             \\Session\Encryption={d}

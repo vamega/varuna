@@ -37,6 +37,11 @@ const scenarios = [_]Scenario{
         .known_bug = .{ .err = error.BadHandshake, .reason = "a block read for a peer that left goes to the next peer in its slot: PendingPieceRead has only the slot number (src/io/seed_handler.zig)" },
     },
     .{
+        .name = "slow-reader",
+        .run = runSlowReader,
+        .known_bug = .{ .err = error.StreamBroken, .reason = "blocks for a slow peer mix: the rest of a partial send goes out after the next message (fixed on sim/whole-daemon)" },
+    },
+    .{
         .name = "torrent-list",
         .run = runTorrentList,
         .known_bug = .{ .err = error.UnexpectedTorrentCount, .reason = "a restarted daemon has no torrents: the resume database does not store them" },
@@ -312,6 +317,15 @@ fn runReusedSlot(shell: *Shell, dir: []const u8) !void {
     try node.start();
     try node.addAndCheck(fixture, 1);
     try wire_probe.expectNoLeftoverBlocks(shell, node.config.bind_address.?, node.config.ports.peer, fixture.info_hash);
+}
+
+fn runSlowReader(shell: *Shell, dir: []const u8) !void {
+    const fixture = try Fixture.create(shell, dir, unused_tracker, 7);
+    var node: Node = try .create(shell, dir, "node", fixture, .{ .has = .everything, .bind_address = "127.0.0.15", .disable_trackers = true });
+    defer node.stop();
+    try node.start();
+    try node.addAndCheck(fixture, 1);
+    try wire_probe.expectBlocksForSlowReader(shell, node.config.bind_address.?, node.config.ports.peer, fixture);
 }
 
 /// Goes into torrents of scenarios that connect their peers by hand.

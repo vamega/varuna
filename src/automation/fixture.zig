@@ -75,6 +75,21 @@ pub fn writePayload(shell: *Shell, dir: []const u8, seed: u64) ![]const u8 {
     return root;
 }
 
+/// The payload as one stream, in the order of the torrent.
+pub fn readAll(self: Fixture, shell: *Shell) ![]const u8 {
+    const arena = shell.arena.allocator();
+    const all = try arena.alloc(u8, total_size);
+    var start: usize = 0;
+    for (files) |file| {
+        var in = try fs.cwd().openFile(try shell.path(&.{ self.root, name, file.path }), .{});
+        defer in.close();
+        const size: usize = @intCast(file.size);
+        if (try in.readAll(all[start..][0..size]) != size) return error.EndOfStream;
+        start += size;
+    }
+    return all;
+}
+
 /// Copies the complete payload into a data directory.
 pub fn copyTo(self: Fixture, shell: *Shell, data_dir: []const u8) !void {
     try shell.exec(&.{ "cp", "-r", try shell.path(&.{ self.root, name }), data_dir }, .{});
