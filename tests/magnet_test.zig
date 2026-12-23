@@ -103,6 +103,22 @@ const World = struct {
         _ = try self.manager.addMagnet(try self.link(&buf), self.path, .{});
     }
 
+    /// Add a torrent that has these metadata, and return its hash.
+    fn addTorrentWith(self: *World, info: []const u8) ![40]u8 {
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/announce", .{self.tracker.server.listener.port});
+        const bytes = try std.fmt.allocPrint(testing.allocator, "d8:announce{d}:{s}4:info{s}e", .{ url.len, url, info });
+        defer testing.allocator.free(bytes);
+        return (try self.manager.addTorrent(bytes, self.path, .{})).info_hash_hex;
+    }
+
+    /// The last announce has this event.
+    fn expectEvent(self: *const World, comptime event: []const u8) !void {
+        const request = self.tracker.request();
+        errdefer std.debug.print("the last of {d} announces: {s}\n", .{ self.tracker.announces, request });
+        try testing.expect(std.mem.indexOf(u8, request, "event=" ++ event) != null);
+    }
+
     fn session(self: *World) *varuna.daemon.torrent_session.TorrentSession {
         return self.manager.sessions.get(&self.hash).?;
     }
@@ -110,7 +126,11 @@ const World = struct {
     fn pauseAndExpectSilence(self: *World) !void {
         try self.manager.pauseTorrent(&self.hash);
         try testing.expectEqual(State.paused, (try self.stats()).state);
-        for (0..5) |_| try self.tick();
+        self.tracker.status = 200;
+        for (0..patience) |_| {
+            if (std.mem.indexOf(u8, self.tracker.request(), "event=stopped") != null and self.tracker.server.open() == 0) break;
+            try self.tick();
+        } else return error.TestTimedOut;
         const announces = self.tracker.announces;
         const connections = self.peers[0].server.accepted;
         for (0..5) |_| try self.tick();
@@ -173,25 +193,78 @@ test "removing a torrent whose tracker does not answer returns at once" {
         const w = try World.create(.{});
         defer w.destroy();
         if (waiting_for == .announce) w.tracker.status = null;
-        var buf = std.ArrayList(u8).empty;
-        defer buf.deinit(testing.allocator);
-        var url_buf: [64]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/announce", .{w.tracker.server.listener.port});
-        try buf.print(testing.allocator, "d8:announce{d}:{s}4:info{s}e", .{ url.len, url, w.info });
-
-        _ = try w.manager.addTorrent(buf.items, w.path, .{});
+        _ = try w.addTorrentWith(w.info);
         try w.waitFor(switch (waiting_for) {
             .announce => &w.tracker.announces,
             .scrape => &w.tracker.scrapes,
         }, 1);
         try testing.expect(w.tracker.server.open() > 0);
         try w.manager.removeTorrent(&w.hash);
+        if (waiting_for == .announce) {
+            // The tracker may have seen the announce, so that goes on. Nothing
+            // of the torrent is left when the answer comes.
+            for (0..5) |_| try w.tick();
+            try testing.expectEqual(1, w.tracker.announces);
+            w.tracker.status = 200;
+        }
+        try w.waitFor(&w.tracker.announces, 2);
+        try w.expectEvent("stopped");
         // The slot of the request is free again, and the tracker sees the end.
         for (0..patience) |_| {
             if (w.tracker.server.open() == 0) break;
             try w.tick();
         } else return error.TestTimedOut;
     }
+}
+
+test "a tracker hears that a torrent was paused, before it hears that it runs again" {
+    const w = try World.create(.{});
+    defer w.destroy();
+    const hash = try w.addTorrentWith(w.info);
+    try w.waitFor(&w.tracker.announces, 1);
+    for (0..5) |_| try w.tick();
+    w.tracker.status = null;
+
+    try w.manager.pauseTorrent(&hash);
+    try testing.expectEqual(State.paused, (try w.stats()).state);
+    try w.waitFor(&w.tracker.announces, 2);
+    try w.expectEvent("stopped");
+
+    // The tracker has not answered yet, so it might still have to read this.
+    try w.manager.resumeTorrent(&hash);
+    try w.waitForState(.downloading);
+    for (0..10) |_| try w.tick();
+    try testing.expectEqual(2, w.tracker.announces);
+    w.tracker.status = 200;
+    try w.waitFor(&w.tracker.announces, 3);
+    try w.expectEvent("started");
+
+    // A torrent that is paused already has left.
+    try w.manager.pauseTorrent(&hash);
+    try w.waitFor(&w.tracker.announces, 4);
+    try w.expectEvent("stopped");
+    try w.manager.removeTorrent(&hash);
+    for (0..10) |_| try w.tick();
+    try testing.expectEqual(4, w.tracker.announces);
+}
+
+test "a tracker does not hear of a torrent that goes before it was announced" {
+    const w = try World.create(.{});
+    defer w.destroy();
+    // A tracker that has not answered yet gets one request at a time.
+    w.tracker.status = null;
+    _ = try w.addTorrentWith(w.info);
+    try w.waitFor(&w.tracker.announces, 1);
+    const other = try w.addTorrentWith("d6:lengthi4e4:name5:other12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe");
+    for (0..patience) |_| {
+        if (w.manager.sessions.get(&other).?.hasTrackerRequest(.announce)) break;
+        try w.tick();
+    } else return error.TestTimedOut;
+
+    try w.manager.removeTorrent(&other);
+    w.tracker.status = 200;
+    for (0..20) |_| try w.tick();
+    try testing.expectEqual(1, w.tracker.announces);
 }
 
 test "an idle daemon that stops says goodbye to its tracker, but not for long" {
@@ -309,8 +382,15 @@ test "removing a magnet link in any phase leaves nothing behind that uses it" {
         }
         try w.manager.removeTorrent(&w.hash);
         w.tracker.status = 200;
-        for (0..5) |_| try w.tick();
         try testing.expectEqual(0, w.el.metadata_fetches.items.len);
+        if (phase == .added) {
+            for (0..5) |_| try w.tick();
+            try testing.expectEqual(0, w.tracker.announces);
+        } else {
+            try w.waitFor(&w.tracker.announces, 2);
+            try w.expectEvent("stopped");
+            for (0..5) |_| try w.tick();
+        }
         try testing.expectEqual(0, w.tracker.server.open() + w.peers[0].server.open());
     }
 }
@@ -324,7 +404,6 @@ test "a magnet link pauses and resumes in any phase" {
     try w.waitFor(&w.tracker.announces, 1);
     try w.pauseAndExpectSilence();
 
-    w.tracker.status = 200;
     w.peers[0].stops_at = .piece;
     try w.manager.resumeTorrent(&w.hash);
     try w.waitFor(&w.peers[0].server.accepted, 1);

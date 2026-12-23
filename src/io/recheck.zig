@@ -334,7 +334,11 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 return;
             }
 
-            // Submit to hasher
+            self.hashSlot(slot_idx);
+        }
+
+        fn hashSlot(self: *Self, slot_idx: u16) void {
+            const slot = &self.slots[slot_idx];
             const plan = slot.plan orelse {
                 self.finishSlot(slot_idx, false);
                 return;
@@ -679,6 +683,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .reads_remaining = 0,
                 .read_failed = false,
             };
+            Layout.zeroPadding(plan.spans, buf);
 
             // Submit io_uring reads for each span via the io_interface backend.
             // Each ReadOp carries its own Completion so that multiple spans
@@ -728,8 +733,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             }
 
             if (submitted == 0) {
-                // No reads submitted -- mark piece as failed immediately
-                self.finishSlot(slot_idx, false);
+                // A piece of nothing but padding needs no reads.
+                if (slot.read_failed) self.finishSlot(slot_idx, false) else self.hashSlot(slot_idx);
                 return true;
             }
 

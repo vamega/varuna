@@ -326,6 +326,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// callbacks use the session, so all of them are cancelled before it
         /// leaves the event loop. Belongs to the event-loop thread.
         tracker_requests: std.ArrayList(TrackerRequest) = .empty,
+        /// The swarms that this torrent has announced itself to, as
+        /// `membershipKey`. `leaveTrackers` says goodbye to these.
+        memberships: std.ArrayList(u64) = .empty,
         announce_interval: std.atomic.Value(u32) = std.atomic.Value(u32).init(default_announce_interval_seconds),
         next_announce_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
         /// The event that no tracker has confirmed yet. The next announce
@@ -511,6 +514,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             kind: Kind,
             swarm_hash: [20]u8,
             handle: Handle,
+            /// The membership that this announce begins, if it is the first one.
+            membership: ?u64 = null,
 
             const Kind = enum { announce, scrape };
             const Handle = union(enum) { http: HttpExecutor.Handle, udp: UdpTrackerExecutor.Handle };
@@ -623,6 +628,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.tracker_overrides.deinit(self.allocator);
             self.effective_trackers.deinit(self.allocator);
             self.tracker_requests.deinit(self.allocator);
+            self.memberships.deinit(self.allocator);
             // Magnet-specific cleanup
             if (self.magnet_trackers) |trackers| {
                 for (trackers) |tr| self.allocator.free(tr);
@@ -737,6 +743,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.savePatch(.{ .seeding_time = self.stopped_seeding_time });
             }
             self.state = .paused;
+            self.leaveTrackers();
             self.detachFromSharedEventLoop(.sync_pieces);
             // Wait for background thread to exit
             if (self.thread) |t| {
@@ -825,6 +832,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.clearErrorMessage();
             self.error_message = std.fmt.allocPrint(self.allocator, format, args) catch null;
             self.state = .@"error";
+            self.leaveTrackers();
         }
 
         /// Stop this torrent if the event loop reported a disk failure for
@@ -903,6 +911,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             std.log.warn("torrent {s} stopped: {s}", .{
                 self.info_hash_hex, self.error_message orelse @errorName(failure.err),
             });
+
+            self.leaveTrackers();
 
             self.bypass_page_cache = true;
             // A failed open says nothing about files that were fine before.
@@ -2292,7 +2302,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn submitTrackerJob(self: *Self, url: []const u8, kind: TrackerRequest.Kind, swarm_hash: [20]u8, on_complete: HttpExecutor.CompletionFn) !void {
             const executor = self.tracker_executor orelse return error.MissingTrackerExecutor;
             try self.tracker_requests.ensureUnusedCapacity(self.allocator, 1);
-            const handle = try executor.submit(try .init(@ptrCast(self), on_complete, try Url.parse(url)));
+            var job: HttpExecutor.Job = try .init(@ptrCast(self), on_complete, try Url.parse(url));
+            if (kind == .announce) job.order = announceOrder(swarm_hash);
+            const handle = try executor.submit(job);
             self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .swarm_hash = swarm_hash, .handle = .{ .http = handle } });
         }
 
@@ -2350,46 +2362,81 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             try self.scheduleAnnounceJobs(request);
         }
 
-        /// Send event=stopped to all trackers (fire-and-forget for graceful shutdown).
-        /// Does not block on responses — just submits the jobs and returns.
-        pub fn scheduleStoppedAnnounce(self: *Self) void {
-            const request = self.makeAnnounceRequest(.stopped) orelse return;
-            // These requests may outlive the session, so their callbacks get the
-            // event loop.
-            self.scheduleStoppedAnnounceJobs(request) catch |err| {
-                std.log.warn("failed to schedule stopped announce: {s}", .{@errorName(err)});
-            };
-        }
+        /// Tell the trackers that this torrent is gone, each tracker and swarm that
+        /// it has announced itself to. Does not wait for them, and the session may
+        /// go away after this. A later announce of the same swarm, also from a new
+        /// session, arrives after it: see `order` in `RequestQueueOf`.
+        pub fn leaveTrackers(self: *Self) void {
+            self.letGoOfAnnounces();
+            defer self.memberships.clearRetainingCapacity();
+            if (self.memberships.items.len == 0) return;
+            const sel = self.shared_event_loop orelse return;
+            const base_request = self.makeAnnounceRequest(.stopped) orelse return;
 
-        fn scheduleStoppedAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
-            const tracker_urls = self.effectiveTrackers();
-            if (tracker_urls.len == 0) return error.NoTrackers;
-            const sel = self.shared_event_loop orelse return error.NoEventLoop;
-
-            var submitted: u32 = 0;
-            defer sel.goodbyes_in_flight += submitted;
-            for (tracker_urls) |tracker_url| for (self.swarmHashes()) |swarm_hash| {
+            for (self.effectiveTrackers()) |tracker_url| for (self.swarmHashes()) |swarm_hash| {
                 var request = base_request;
                 request.announce_url = tracker_url;
                 request.info_hash = swarm_hash orelse continue;
-
-                if (self.udpAnnounceJob(request, udpStoppedAnnounceComplete)) |announce_job| {
-                    var job = announce_job;
-                    job.context = @ptrCast(sel);
-                    _ = self.udp_tracker_executor.?.submit(job) catch continue;
-                    submitted += 1;
+                const key = membershipKey(tracker_url, request.info_hash);
+                if (std.mem.findScalar(u64, self.memberships.items, key) == null) continue;
+                self.sendGoodbye(sel, request) catch |err| {
+                    std.log.warn("torrent {s} does not tell {s} that it stops: {s}", .{ self.info_hash_hex, tracker_url, @errorName(err) });
                     continue;
-                }
-
-                const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
-                defer self.allocator.free(url);
-                const executor = self.tracker_executor orelse continue;
-                const job = HttpExecutor.Job.init(@ptrCast(sel), stoppedAnnounceComplete, Url.parse(url) catch continue) catch continue;
-                _ = executor.submit(job) catch continue;
-                submitted += 1;
+                };
+                sel.goodbyes_in_flight += 1;
             };
+        }
 
-            if (submitted == 0) return error.NoTrackers;
+        /// An announce on its way may reach the tracker, so it goes on without us,
+        /// and `stopped` follows it. The others are never sent.
+        fn letGoOfAnnounces(self: *Self) void {
+            var i = self.tracker_requests.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (self.tracker_requests.items[i].kind != .announce) continue;
+                const request = self.tracker_requests.swapRemove(i);
+                const has_started = switch (request.handle) {
+                    .http => |handle| self.tracker_executor.?.letGo(handle),
+                    .udp => |handle| self.udp_tracker_executor.?.letGo(handle),
+                };
+                if (has_started) continue;
+                const key = request.membership orelse continue;
+                _ = self.memberships.swapRemove(std.mem.findScalar(u64, self.memberships.items, key).?);
+            }
+        }
+
+        fn sendGoodbye(self: *Self, sel: *EventLoop, request: tracker.announce.Request) !void {
+            if (self.udpAnnounceJob(request, udpGoodbyeEnded)) |announce_job| {
+                var job = announce_job;
+                job.context = @ptrCast(sel);
+                _ = try self.udp_tracker_executor.?.submit(job);
+                return;
+            }
+            const url = try tracker.announce.buildUrl(self.allocator, request);
+            defer self.allocator.free(url);
+            const executor = self.tracker_executor orelse return error.MissingTrackerExecutor;
+            var job: HttpExecutor.Job = try .init(@ptrCast(sel), httpGoodbyeEnded, try Url.parse(url));
+            job.order = announceOrder(request.info_hash);
+            _ = try executor.submit(job);
+        }
+
+        fn membershipKey(tracker_url: []const u8, swarm_hash: [20]u8) u64 {
+            return std.hash.Wyhash.hash(announceOrder(swarm_hash), tracker_url);
+        }
+
+        /// A tracker gets the announces of a swarm in the order in which they
+        /// were made. Otherwise the `stopped` of a pause could arrive after the
+        /// `started` of the resume that follows it.
+        fn announceOrder(swarm_hash: [20]u8) u64 {
+            return @max(1, std.mem.readInt(u64, swarm_hash[0..8], .big));
+        }
+
+        /// The announce that was submitted last goes to this tracker.
+        fn noteMembership(self: *Self, tracker_url: []const u8, swarm_hash: [20]u8) void {
+            const key = membershipKey(tracker_url, swarm_hash);
+            if (std.mem.findScalar(u64, self.memberships.items, key) != null) return;
+            self.memberships.append(self.allocator, key) catch return;
+            self.tracker_requests.items[self.tracker_requests.items.len - 1].membership = key;
         }
 
         fn scheduleAnnounceJobs(self: *Self, base_request: tracker.announce.Request) !void {
@@ -2405,6 +2452,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
                 if (self.udpAnnounceJob(request, udpAnnounceComplete)) |job| {
                     self.submitUdpTrackerJob(job, .announce) catch continue;
+                    self.noteMembership(tracker_url, request.info_hash);
                     submitted += 1;
                     continue;
                 }
@@ -2412,6 +2460,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
                 self.submitTrackerJob(url, .announce, request.info_hash, announceComplete) catch continue;
+                self.noteMembership(tracker_url, request.info_hash);
                 submitted += 1;
             };
 
@@ -2435,6 +2484,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .context = @ptrCast(self),
                 .on_complete = on_complete,
                 .kind = .announce,
+                .order = announceOrder(request.info_hash),
                 .port = parsed.port,
                 .info_hash = request.info_hash,
                 .peer_id = request.peer_id,
@@ -2509,7 +2559,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.pending_peers = all;
         }
 
-        fn udpStoppedAnnounceComplete(context: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {
+        fn udpGoodbyeEnded(context: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {
             const sel: *EventLoop = @ptrCast(@alignCast(context));
             sel.goodbyes_in_flight -= 1;
         }
@@ -2531,7 +2581,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.announceAnswered(swarm_hash, resp.interval, resp.peers);
         }
 
-        fn stoppedAnnounceComplete(context: *anyopaque, _: HttpExecutor.RequestResult) void {
+        fn httpGoodbyeEnded(context: *anyopaque, _: HttpExecutor.RequestResult) void {
             const sel: *EventLoop = @ptrCast(@alignCast(context));
             sel.goodbyes_in_flight -= 1;
         }

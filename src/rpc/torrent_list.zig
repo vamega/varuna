@@ -69,7 +69,7 @@ pub fn ListWalk(comptime Manager: type) type {
             errdefer arena.deinit();
             const a = arena.allocator();
             const copy = try query.clone(a);
-            const all = copy.hashes == null or std.ascii.eqlIgnoreCase(std.mem.trim(u8, copy.hashes.?, " \t\r\n"), "all");
+            const all = copy.hashes == null or std.mem.eql(u8, copy.hashes.?, "all");
             const torrents = if (all) try manager.listTorrents(a) else try namedTorrents(a, copy.hashes.?);
             self.* = .{
                 .gpa = gpa,

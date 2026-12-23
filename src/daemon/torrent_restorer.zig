@@ -16,6 +16,7 @@ const TorrentStore = store_mod.TorrentStore;
 const InfoHash = store_mod.InfoHash;
 const DeleteJob = @import("../storage/delete_job.zig").DeleteJob;
 const Session = @import("../torrent/session.zig").Session;
+const Metainfo = @import("../torrent/metainfo.zig").Metainfo;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const Random = @import("../runtime/random.zig").Random;
 const torrent_session = @import("torrent_session.zig");
@@ -351,14 +352,31 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             }
         }
 
+        /// Versions before 2026-12-23 took padding files for files, and saved a
+        /// priority for each.
+        fn prioritiesOf(allocator: std.mem.Allocator, meta: *const Metainfo, saved: []const u8) ![]u8 {
+            const files = meta.files;
+            if (saved.len == files.len) return allocator.dupe(u8, saved);
+            var with_padding = files.len + @intFromBool(meta.padding_at_end > 0);
+            for (files) |file| with_padding += @intFromBool(file.padding_before > 0);
+            if (saved.len != with_padding) return error.TorrentDamaged;
+            const priorities = try allocator.alloc(u8, files.len);
+            var at: usize = 0;
+            for (files, priorities) |file, *priority| {
+                at += @intFromBool(file.padding_before > 0);
+                priority.* = saved[at];
+                at += 1;
+            }
+            return priorities;
+        }
+
         fn applyPieces(self: *Self, session: *TorrentSession, saved: store_mod.Torrent) !void {
             const loaded = &session.session.?;
             if (saved.file_priorities.len > 0) {
-                if (saved.file_priorities.len != loaded.metainfo.files.len) {
-                    self.store.damaged_field = "file_priorities";
-                    return error.TorrentDamaged;
-                }
-                session.file_priorities = try self.allocator.dupe(u8, saved.file_priorities);
+                session.file_priorities = prioritiesOf(self.allocator, &loaded.metainfo, saved.file_priorities) catch |err| {
+                    if (err == error.TorrentDamaged) self.store.damaged_field = "file_priorities";
+                    return err;
+                };
             }
             if (saved.unverified_pieces.len > 0) {
                 // A list of the wrong length says nothing about single pieces.
@@ -386,4 +404,31 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             try session.setFinishedPieces(pieces);
         }
     };
+}
+
+test "saved priorities of padding files are dropped" {
+    const path = [_][]const u8{"x"};
+    const files = [_]Metainfo.File{
+        .{ .length = 5, .path = &path },
+        .{ .length = 5, .path = &path, .padding_before = 3 },
+        .{ .length = 8, .path = &path },
+    };
+    const meta = Metainfo{
+        .info_hash = @splat(0),
+        .announce = null,
+        .comment = null,
+        .created_by = null,
+        .name = "x",
+        .piece_length = 8,
+        .files = &files,
+        .padding_at_end = 1,
+    };
+    const allocator = std.testing.allocator;
+    const Restorer = TorrentRestorerOf(@import("../io/backend.zig").RealIO);
+    for ([_][]const u8{ &.{ 0, 6, 7 }, &.{ 0, 1, 6, 7, 1 } }) |saved| {
+        const priorities = try Restorer.prioritiesOf(allocator, &meta, saved);
+        defer allocator.free(priorities);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 6, 7 }, priorities);
+    }
+    try std.testing.expectError(error.TorrentDamaged, Restorer.prioritiesOf(allocator, &meta, &.{ 0, 1, 6, 7 }));
 }

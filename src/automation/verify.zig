@@ -86,6 +86,7 @@ const left_out = [_]LeftOut{
         "test-torrent-store",
         "test-torrent-sync",
         "test-transfer",
+        "test-padding",
         "test-transport",
         "test-ut-metadata-buggify",
         "test-utp",

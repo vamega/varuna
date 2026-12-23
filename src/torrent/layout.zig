@@ -43,6 +43,17 @@ pub const Layout = struct {
         length: u32,
     };
 
+    /// The parts of a piece without a span are padding (BEP 47): zeros that are
+    /// not on the disk. A piece may have no span at all.
+    pub fn zeroPadding(spans: []const Span, piece: []u8) void {
+        var end: usize = 0;
+        for (spans) |span| {
+            @memset(piece[end..span.piece_offset], 0);
+            end = span.piece_offset + span.length;
+        }
+        @memset(piece[end..], 0);
+    }
+
     pub fn pieceSize(self: Layout, piece_index: u32) !u32 {
         if (piece_index >= self.piece_count) {
             return error.InvalidPieceIndex;
@@ -159,7 +170,7 @@ pub const Layout = struct {
         return self.mapPieceV1(piece_index, buffer);
     }
 
-    /// v1 piece mapping: pieces may span multiple files.
+    /// v1 piece mapping: pieces may span multiple files. See `zeroPadding`.
     fn mapPieceV1(self: Layout, piece_index: u32, buffer: []Span) ![]Span {
         const piece_size = try self.pieceSize(piece_index);
         const required = try self.pieceSpanCount(piece_index);
@@ -282,7 +293,7 @@ pub fn build(allocator: std.mem.Allocator, source: *const metainfo.Metainfo) !La
 
     var running_offset: u64 = 0;
     for (source.files, 0..) |file, index| {
-        const file_start = running_offset;
+        const file_start = running_offset + file.padding_before;
         const file_end = file_start + file.length;
 
         files[index] = .{
