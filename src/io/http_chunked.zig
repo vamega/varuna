@@ -162,10 +162,10 @@ test "every chunked body round-trips" {
 test "malformed chunked bodies are errors" {
     var buf: [64]u8 = undefined;
     for ([_][]const u8{
-        "\r\n",           "g\r\n",        "-1\r\n",            "+4\r\nWiki\r\n",  "0x4\r\nWiki\r\n",
-        "4_0\r\n",        ";a=b\r\n",     " 4\r\nWiki\r\n",    "4 4\r\nWiki\r\n", "4\nWiki\r\n",
-        "4\rWiki",        "4;a\nWiki",    "4\r\nWiki0\r\n",    "4\r\nWiki\n0",    "4\r\nWiki\rx",
-        "0\r\nTrailer\n", "0\r\nA: b\rc", "0\r\n\rx",          "0\r\n\n",         "10000000000000000\r\n",
+        "\r\n",                  "g\r\n",        "-1\r\n",         "+4\r\nWiki\r\n",  "0x4\r\nWiki\r\n",
+        "4_0\r\n",               ";a=b\r\n",     " 4\r\nWiki\r\n", "4 4\r\nWiki\r\n", "4\nWiki\r\n",
+        "4\rWiki",               "4;a\nWiki",    "4\r\nWiki0\r\n", "4\r\nWiki\n0",    "4\r\nWiki\rx",
+        "0\r\nTrailer\n",        "0\r\nA: b\rc", "0\r\n\rx",       "0\r\n\n",         "10000000000000000\r\n",
         "fffffffffffffffff\r\n",
     }) |bad| {
         for (1..bad.len + 1) |step| {
