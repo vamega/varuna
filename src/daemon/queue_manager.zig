@@ -128,81 +128,34 @@ pub const QueueManager = struct {
         }
     }
 
-    /// Determine whether a torrent should be active or queued based on current limits.
-    /// Takes the sessions map to inspect torrent states.
-    ///
-    /// Returns true if the torrent should be started (has a slot), false if it
-    /// should be queued.
+    /// Whether this torrent may start now.
     pub fn shouldBeActive(
         self: *const QueueManager,
         info_hash_hex: [40]u8,
         sessions: anytype,
     ) bool {
         if (!self.config.enabled) return true;
+        const target = sessions.get(&info_hash_hex) orelse return true;
 
-        // Count currently active downloads and uploads ahead of this torrent in the queue.
-        // Also determine this torrent's type (download vs upload).
-        const target_session = sessions.get(&info_hash_hex) orelse return true;
-        const is_download = isDownloading(target_session);
-
-        var active_downloads: u32 = 0;
-        var active_uploads: u32 = 0;
-        var active_total: u32 = 0;
-
-        // Walk the queue in priority order. For each torrent ahead of (or equal to)
-        // this one, count it if it is active.
+        var slots = Slots.init(self.config);
+        var room = Slots.init(self.config);
+        var has_slot = true;
         for (self.queue.items) |hash| {
             const session = sessions.get(&hash) orelse continue;
-            const state = session.state;
-
-            // A forced torrent does not use a slot.
-            if (session.force_start) continue;
-
-            // Skip paused/stopped/error/checking/queued -- they don't consume slots
-            if (state == .paused or state == .stopped or state == .@"error" or
-                state == .checking or state == .metadata_fetching or state == .queued)
-            {
-                continue;
-            }
-
-            // This torrent is active (downloading or seeding)
-            if (isDownloading(session)) {
-                active_downloads += 1;
-            } else {
-                active_uploads += 1;
-            }
-            active_total += 1;
+            const given = slots.give(session) orelse continue;
+            if (session == target) has_slot = given else if (session.state != .queued) room.take(session);
         }
-
-        // Now check if adding this torrent (if it is currently queued) would exceed limits
-        if (target_session.state != .queued) {
-            // Already active, let it stay active
-            return true;
-        }
-
-        // Check overall limit
-        if (self.config.max_active_torrents >= 0) {
-            if (active_total >= @as(u32, @intCast(self.config.max_active_torrents))) return false;
-        }
-
-        // Check per-type limits
-        if (is_download) {
-            if (self.config.max_active_downloads >= 0) {
-                if (active_downloads >= @as(u32, @intCast(self.config.max_active_downloads))) return false;
-            }
-        } else {
-            if (self.config.max_active_uploads >= 0) {
-                if (active_uploads >= @as(u32, @intCast(self.config.max_active_uploads))) return false;
-            }
-        }
-
-        return true;
+        return has_slot and (target.force_start or room.has(target));
     }
 
     /// Run queue enforcement: walk the queue in priority order, decide which
     /// torrents fit within active-slot limits, and return two lists:
     ///   - `to_start`: queued torrents that should become active
     ///   - `to_queue`: active torrents that exceed limits and should be demoted
+    ///
+    /// Who has a slot depends only on the order of the queue, on which torrents
+    /// want to run, and on which of them are finished. Starting or queueing a
+    /// torrent changes none of these, so the torrents do not go back and forth.
     ///
     /// The caller must actually start/queue the sessions.
     pub fn enforce(
@@ -212,49 +165,80 @@ pub const QueueManager = struct {
         var result = EnforceResult{};
         if (!self.config.enabled) return result;
 
-        var active_downloads: u32 = 0;
-        var active_uploads: u32 = 0;
-        var active_total: u32 = 0;
-
+        // What the torrents that stay active leave free.
+        var room = Slots.init(self.config);
+        var slots = Slots.init(self.config);
         for (self.queue.items) |hash| {
             const session = sessions.get(&hash) orelse continue;
-            if (session.force_start) continue;
-            const state = session.state;
-            if (!(state == .downloading or state == .seeding or state == .queued)) continue;
-
-            const is_download = state != .seeding;
-            const within_total = self.config.max_active_torrents < 0 or
-                active_total < @as(u32, @intCast(self.config.max_active_torrents));
-            const within_type = if (is_download)
-                (self.config.max_active_downloads < 0 or
-                    active_downloads < @as(u32, @intCast(self.config.max_active_downloads)))
-            else
-                (self.config.max_active_uploads < 0 or
-                    active_uploads < @as(u32, @intCast(self.config.max_active_uploads)));
-
-            if (within_total and within_type) {
-                active_total += 1;
-                if (is_download) {
-                    active_downloads += 1;
-                } else {
-                    active_uploads += 1;
-                }
-
-                if (state == .queued and result.start_count < result.to_start.len) {
-                    result.to_start[result.start_count] = hash;
-                    result.start_count += 1;
-                }
+            const has_slot = slots.give(session) orelse continue;
+            if (session.state == .queued) continue;
+            // A check cannot be stopped, so its end must be waited for.
+            if (has_slot or session.state == .checking or result.queue_count == result.to_queue.len) {
+                room.take(session);
                 continue;
             }
-
-            if ((state == .downloading or state == .seeding) and result.queue_count < result.to_queue.len) {
-                result.to_queue[result.queue_count] = hash;
-                result.queue_count += 1;
-            }
+            result.to_queue[result.queue_count] = hash;
+            result.queue_count += 1;
         }
 
+        slots = .init(self.config);
+        for (self.queue.items) |hash| {
+            const session = sessions.get(&hash) orelse continue;
+            const has_slot = slots.give(session) orelse continue;
+            if (!has_slot or session.state != .queued or !room.has(session)) continue;
+            if (result.start_count == result.to_start.len) break;
+            room.take(session);
+            result.to_start[result.start_count] = hash;
+            result.start_count += 1;
+        }
         return result;
     }
+
+    /// The slots that are free. Every torrent that runs or prepares to run takes
+    /// one. A finished torrent counts as an upload, also before it is checked.
+    const Slots = struct {
+        downloads: i64,
+        uploads: i64,
+        total: i64,
+
+        fn init(config: QueueConfig) Slots {
+            return .{
+                .downloads = limit(config.max_active_downloads),
+                .uploads = limit(config.max_active_uploads),
+                .total = limit(config.max_active_torrents),
+            };
+        }
+
+        fn limit(value: i32) i64 {
+            return if (value < 0) std.math.maxInt(i64) else value;
+        }
+
+        fn has(self: *Slots, session: anytype) bool {
+            return self.total > 0 and self.ofKind(session).* > 0;
+        }
+
+        fn take(self: *Slots, session: anytype) void {
+            self.ofKind(session).* -= 1;
+            self.total -= 1;
+        }
+
+        fn ofKind(self: *Slots, session: anytype) *i64 {
+            return if (session.isFinished()) &self.uploads else &self.downloads;
+        }
+
+        /// Whether the next torrent in the queue gets a slot. Null if it does
+        /// not want one: it is forced, stopped or failed.
+        fn give(self: *Slots, session: anytype) ?bool {
+            if (session.force_start) return null;
+            switch (session.state) {
+                .paused, .stopped, .@"error" => return null,
+                .checking, .metadata_fetching, .downloading, .seeding, .queued => {},
+            }
+            if (!self.has(session)) return false;
+            self.take(session);
+            return true;
+        }
+    };
 
     pub const EnforceResult = struct {
         const MAX_BATCH = 32;
@@ -292,10 +276,6 @@ pub const QueueManager = struct {
         for (entries) |entry| {
             self.queue.append(self.allocator, entry.info_hash_hex) catch {};
         }
-    }
-
-    fn isDownloading(session: anytype) bool {
-        return session.state != .seeding;
     }
 };
 
@@ -489,4 +469,162 @@ test "queue enforcement with limits" {
     const result = qm.enforce(&sessions);
     try std.testing.expectEqual(@as(usize, 0), result.start_count);
     try std.testing.expectEqual(@as(usize, 0), result.queue_count);
+}
+
+/// Stands in for a `TorrentSession`, and does what it would do next.
+const FakeSession = struct {
+    state: TorrentState = .queued,
+    force_start: bool = false,
+    finished: bool = false,
+    is_magnet: bool = false,
+    changes: u32 = 0,
+
+    pub fn isFinished(self: *const FakeSession) bool {
+        return self.finished;
+    }
+
+    fn advance(self: *FakeSession, random: std.Random) void {
+        // Loading and checking take a while.
+        if (random.boolean()) return;
+        switch (self.state) {
+            .metadata_fetching => self.state = .checking,
+            .checking => self.state = if (self.finished) .seeding else .downloading,
+            else => {},
+        }
+    }
+};
+
+const FakeQueue = struct {
+    qm: QueueManager,
+    sessions: std.StringHashMap(*FakeSession),
+    hashes: [8][40]u8 = undefined,
+    all: [8]FakeSession = @splat(.{}),
+
+    fn init(self: *FakeQueue, config: QueueConfig) !void {
+        self.* = .{ .qm = .init(std.testing.allocator), .sessions = .init(std.testing.allocator) };
+        self.qm.config = config;
+        self.qm.config.enabled = true;
+        for (&self.hashes, &self.all, 0..) |*hash, *session, i| {
+            hash.* = @splat(@intCast('a' + i));
+            _ = try self.qm.addTorrent(hash.*);
+            try self.sessions.put(hash, session);
+        }
+    }
+
+    fn deinit(self: *FakeQueue) void {
+        self.sessions.deinit();
+        self.qm.deinit();
+    }
+
+    /// What `SessionManager.runQueueEnforcementLocked` does.
+    fn enforce(self: *FakeQueue) void {
+        const result = self.qm.enforce(&self.sessions);
+        for (result.to_queue[0..result.queue_count]) |hash| {
+            const session = self.sessions.get(&hash).?;
+            session.state = .queued;
+            session.changes += 1;
+        }
+        for (result.to_start[0..result.start_count]) |hash| {
+            const session = self.sessions.get(&hash).?;
+            if (!self.qm.shouldBeActive(hash, &self.sessions)) continue;
+            session.state = if (session.is_magnet) .metadata_fetching else .checking;
+            session.changes += 1;
+        }
+    }
+
+    fn running(self: *const FakeQueue, finished: bool) i32 {
+        var count: i32 = 0;
+        for (&self.all) |*s| {
+            const runs = switch (s.state) {
+                .checking, .metadata_fetching, .downloading, .seeding => true,
+                else => false,
+            };
+            if (runs and !s.force_start and s.finished == finished) count += 1;
+        }
+        return count;
+    }
+};
+
+test "a torrent that is checked or fetches its metadata holds its slot" {
+    for ([_]TorrentState{ .checking, .metadata_fetching, .downloading }) |state| {
+        var q: FakeQueue = undefined;
+        try q.init(.{ .max_active_downloads = 1, .max_active_uploads = 1 });
+        defer q.deinit();
+        q.all[0].state = state;
+        try std.testing.expectEqual(0, q.qm.enforce(&q.sessions).start_count);
+        try std.testing.expect(!q.qm.shouldBeActive(q.hashes[1], &q.sessions));
+        // A finished torrent is an upload, also while it is checked or queued.
+        q.all[3].finished = true;
+        try std.testing.expect(q.qm.shouldBeActive(q.hashes[3], &q.sessions));
+        q.all[2] = .{ .state = .checking, .finished = true };
+        try std.testing.expect(!q.qm.shouldBeActive(q.hashes[3], &q.sessions));
+    }
+}
+
+test "stopped, failed and forced torrents hold no slot" {
+    for ([_]FakeSession{
+        .{ .state = .paused },
+        .{ .state = .stopped },
+        .{ .state = .@"error" },
+        .{ .state = .downloading, .force_start = true },
+    }) |other| {
+        var q: FakeQueue = undefined;
+        try q.init(.{ .max_active_downloads = 1 });
+        defer q.deinit();
+        q.all[0] = other;
+        const result = q.qm.enforce(&q.sessions);
+        try std.testing.expectEqual(1, result.start_count);
+        try std.testing.expectEqual(q.hashes[1], result.to_start[0]);
+        try std.testing.expectEqual(0, result.queue_count);
+    }
+}
+
+test "the queue changes a torrent once per user action or finished download" {
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..500) |_| {
+        const config = QueueConfig{
+            .max_active_downloads = random.intRangeAtMost(i32, -1, 4),
+            .max_active_uploads = random.intRangeAtMost(i32, -1, 4),
+            .max_active_torrents = random.intRangeAtMost(i32, -1, 6),
+        };
+        var q: FakeQueue = undefined;
+        try q.init(config);
+        defer q.deinit();
+        for (&q.all) |*s| {
+            s.finished = random.boolean();
+            s.is_magnet = !s.finished and random.boolean();
+        }
+        for (0..12) |_| {
+            for (0..12) |_| {
+                q.enforce();
+                for (&q.all) |*s| s.advance(random);
+                if (config.max_active_downloads >= 0) try std.testing.expect(q.running(false) <= config.max_active_downloads);
+                if (config.max_active_uploads >= 0) try std.testing.expect(q.running(true) <= config.max_active_uploads);
+            }
+            for (&q.all) |*s| {
+                try std.testing.expect(s.changes <= 1);
+                s.changes = 0;
+            }
+            const i = random.uintLessThan(usize, q.all.len);
+            const s = &q.all[i];
+            switch (random.uintLessThan(u8, 5)) {
+                0 => q.qm.moveToTop(q.hashes[i]),
+                1 => q.qm.decreasePriority(q.hashes[i]),
+                2 => if (s.state != .checking) {
+                    s.state = .paused;
+                },
+                3 => if (s.state == .paused) {
+                    s.state = .queued;
+                },
+                else => if (s.state == .downloading) {
+                    s.finished = true;
+                    s.state = .seeding;
+                },
+            }
+            // A download that finishes may exceed the upload limit until the
+            // next pass.
+            q.enforce();
+        }
+    }
 }

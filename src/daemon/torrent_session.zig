@@ -333,6 +333,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// 0 means not yet completed. Used to compute seeding time accurately.
         completion_on: i64 = 0,
 
+        /// What `isFinished` said when the piece tracker was freed.
+        was_finished: ?bool = null,
         // Sequential download mode (stored, but actual piece picking depends on workstream B)
         sequential_download: bool = false,
 
@@ -638,6 +640,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         /// Apply a stop that came during a check. The main loop calls this after
+        /// Whether nothing is left to download, as far as is known. A torrent that
+        /// is not loaded yet counts as what it was before.
+        pub fn isFinished(self: *Self) bool {
+            if (self.state == .seeding) return true;
+            if (self.piece_tracker) |*pt| return pt.isComplete();
+            return self.was_finished orelse (self.completion_on > 0);
+        }
+
         /// the check and before the torrent gets peers or announces.
         pub fn applyPauseRequest(self: *Self) void {
             if (!self.pause_requested or self.state == .checking) return;
@@ -1889,6 +1899,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     self.is_private,
                 ) catch return false;
                 self.torrent_id_in_shared = tid;
+                self.was_finished = pt.isComplete();
 
                 // Apply per-torrent speed limits to the event loop context
                 if (self.dl_limit > 0) sel.setTorrentDlLimit(tid, self.dl_limit);
