@@ -155,10 +155,8 @@ pub fn resumeAbandonedPiece(self: anytype, slot: u16, pt: *PieceTracker) bool {
 /// `max_peers_per_piece` peers and either:
 ///
 ///   * unrequested blocks remain (preferred, no duplicate work), or
-///   * every block is in `.requested` state but at least one is attributed
-///     to a different peer (block-stealing path — a late peer issues
-///     duplicate REQUESTs for in-flight blocks; whichever delivery
-///     `markBlockReceived` sees first wins, the loser's data is dropped).
+///   * every block was requested, but one of them only from one other peer
+///     (block stealing, see the endgame in `tryFillPipeline`).
 ///
 /// Block-stealing unblocks the "3 peers all hold the full piece, peer A
 /// drains the entire piece in one tick before peers B+C finish handshake"
@@ -568,13 +566,7 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
             // Multi-source fair-share cap: when multiple peers reference
             // the same DP, each peer's claim is bounded so it doesn't
             // monopolise. Computed every call so the cap shrinks as
-            // additional peers join via tryJoinExistingPiece. Endgame
-            // mode (not yet implemented as a flag) would relax this:
-            // when only a few blocks remain, allow duplicate requests
-            // across peers to race for last-block delivery. Today's
-            // dedup invariant (`markBlockRequested` returns false on
-            // already-requested blocks) blocks endgame; a future
-            // `dp.endgame` bool would skip the cap when set.
+            // additional peers join via tryJoinExistingPiece.
             // Multi-source claim caps:
             //
             // Two-part bound to balance single-source throughput against
@@ -595,13 +587,6 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
             // first responder claims everything. Without it, the
             // multi-source picker degenerates to single-source whenever
             // one peer's handshake finishes first (always, modulo seed).
-            //
-            // Endgame mode (not yet implemented as a flag) would relax
-            // both caps: when only a few blocks remain, allow duplicate
-            // requests across peers to race for last-block delivery.
-            // Today's dedup invariant (`markBlockRequested` returns
-            // false on already-requested blocks) blocks endgame; a
-            // future `dp.endgame` bool would skip both caps when set.
             const peer_count = @max(@as(u8, 1), dp.peer_count);
             const fair_share: u16 = @intCast(@max(
                 @as(u32, 1),
@@ -624,57 +609,6 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
                 writeRequestMsg(send_buf[p1 * request_size ..], req);
                 p1 += 1;
                 claimed_this_call += 1;
-            }
-
-            // Block-stealing fallback. Once `nextUnrequestedBlock`
-            // returns null (every block in `peer.downloading_piece` is
-            // either `.requested` by some peer or `.received`), fill
-            // remaining pipeline capacity with **duplicate REQUESTs**
-            // for blocks attributed to other peers. Whoever's response
-            // arrives first wins attribution via `markBlockReceived`;
-            // the loser's response is dropped (state == .received → false).
-            //
-            // Why this is safe:
-            //   * peer.current_piece was set via a bitfield-checked path
-            //     (`pt.claimPiece(peer_bf)` or `tryJoinExistingPiece`'s
-            //     `peer_bf.has(dp.piece_index)` gate), so the peer holds
-            //     this piece. We do not cross piece boundaries here.
-            //   * markBlockReceived is the single attribution authority;
-            //     the duplicate response decrements `peer.inflight_requests`
-            //     unconditionally (protocol.zig:170) and discards data.
-            //   * We do not mutate dp state — peer_slot remains the
-            //     original requester's slot until delivery. If the
-            //     original peer disconnects, `releaseBlocksForPeer`
-            //     resets state to `.none` and our duplicate response
-            //     lands as a fresh delivery (state was `.none` →
-            //     markBlockReceived writes data and sets peer_slot to us).
-            //
-            // Bound: same `per_call_cap` as the unrequested-claim loop,
-            // so a stealing peer can claim at most pipeline_depth/3
-            // duplicate-requests per tryFillPipeline call (the same per-
-            // call cap rationale: don't let one peer monopolise refills).
-            // Defensive bitfield re-check at the top of the steal loop
-            // catches any future picker path that bypassed the entry-
-            // point check.
-            const peer_has_piece = if (peer.availability) |*bf|
-                bf.has(piece_index)
-            else
-                false;
-            if (peer_has_piece) {
-                var steal_idx: u16 = 0;
-                while (peer.inflight_requests + p1 < target_depth and
-                    claimed_this_call < per_call_cap and
-                    steal_idx < dp.blocks_total)
-                {
-                    const bi = dp.block_infos[steal_idx];
-                    if (bi.state == .requested and bi.peer_slot != slot) {
-                        const req = geometry.requestForBlock(piece_index, steal_idx) catch break;
-                        writeRequestMsg(send_buf[p1 * request_size ..], req);
-                        p1 += 1;
-                        claimed_this_call += 1;
-                    }
-                    steal_idx += 1;
-                }
             }
         } else {
             // Legacy path (no DownloadingPiece -- should not happen after migration)
@@ -790,6 +724,37 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
         }
     }
 
+    // --- Phase 3: endgame, one block that another peer owes us ---
+    //
+    // The endgame begins for a peer when there is nothing else to ask it for
+    // and it owes us nothing. Then it gets one block of a piece that it
+    // already helps with, which another peer was asked for before. libtorrent
+    // does the same (`request_blocks.cpp`): one such block at a time, and only
+    // for a peer without outstanding requests. Here a block is also asked of
+    // two peers at most. `DownloadingPiece` remembers both, so that no peer is
+    // asked again for a block that it still owes us; a choke or a disconnect
+    // makes it forget. The block that arrives first is used, and the other peer
+    // gets a CANCEL (`settleRequests`). So the last blocks are not
+    // stuck behind a slow peer, and little is downloaded twice.
+    //
+    // The peer has the piece: both `claimPiece` and `tryJoinExistingPiece`
+    // look at its bitfield. An honest peer must never be asked for a piece it
+    // did not announce, or smart ban could blame it.
+    if (peer.inflight_requests + p1 + prefetch_total == 0) {
+        for (0..prefetch_piece_count + 1) |i| {
+            const dp = (if (i == 0) peer.downloading_piece else prefetchDownloadingPiece(peer, i - 1)) orelse continue;
+            const block = dp.nextStealableBlock(slot) orelse continue;
+            const req = geometry.requestForBlock(dp.piece_index, block) catch continue;
+            dp.markBlockStolen(block, slot);
+            writeRequestMsg(&send_buf, req);
+            if (i == 0) p1 = 1 else {
+                prefetch_counts[i - 1] = 1;
+                prefetch_total = 1;
+            }
+            break;
+        }
+    }
+
     return try submitPipelineRequests(self, slot, send_buf[0 .. (p1 + prefetch_total) * request_size], p1, prefetch_counts);
 }
 
@@ -802,6 +767,29 @@ fn writeRequestMsg(buf: []u8, req: anytype) void {
 }
 
 /// Submit the request batch via io_uring and update peer pipeline state.
+/// `slot` has delivered a block. The peers in `asked` owed it to us, and no
+/// longer do. The other one need not send it. If it does all the same, the
+/// block is not counted against its requests again.
+pub fn settleRequests(self: anytype, dp: *const DownloadingPiece, asked: [2]?u16, block_index: u16, slot: u16) void {
+    for (asked) |maybe| {
+        const debtor = maybe orelse continue;
+        const peer = &self.peers[debtor];
+        peer.inflight_requests -|= 1;
+        if (peer.inflight_requests == 0) peer.request_started_at = 0;
+        if (debtor == slot) continue;
+        // Nothing else may tell it to go on.
+        self.refill_needed = true;
+        const tc = self.getTorrentContext(dp.torrent_id) orelse continue;
+        const sess = tc.session orelse continue;
+        const req = sess.geometry().requestForBlock(dp.piece_index, block_index) catch continue;
+        var message: [17]u8 = undefined;
+        writeRequestMsg(&message, req);
+        protocol.submitMessage(self, debtor, 8, message[5..]) catch |err| {
+            log.debug("cancel for slot {d} failed: {s}", .{ debtor, @errorName(err) });
+        };
+    }
+}
+
 fn submitPipelineRequests(
     self: anytype,
     slot: u16,

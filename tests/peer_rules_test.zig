@@ -22,7 +22,7 @@ const Sha1 = varuna.crypto.Sha1;
 const block_size = 16 * 1024;
 const data_fd: posix.fd_t = 50;
 
-const Id = enum(u8) { choke = 0, unchoke = 1, interested = 2, have = 4, bitfield = 5, request = 6, piece = 7, extended = 20, _ };
+const Id = enum(u8) { choke = 0, unchoke = 1, interested = 2, have = 4, bitfield = 5, request = 6, piece = 7, cancel = 8, extended = 20, _ };
 const Direction = enum { we_dialed, they_dialed };
 
 const Remote = struct {
@@ -593,17 +593,94 @@ fn answerRequests(s: *Swarm, r: *Remote, next: *usize) !void {
     }
 }
 
-test "a peer that did its share gets the blocks of one that leaves or chokes us" {
+/// How often a message about this block of piece 0 was sent to the peer.
+fn countBlock(r: *const Remote, id: Id, block: u32) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (r.heard(id, i)) |msg| : (i += 1) {
+        if (std.mem.eql(u8, msg[0..8], &be(0) ++ &be(block * block_size))) count += 1;
+    }
+    return count;
+}
+
+test "in the endgame a block is asked of two peers at most, and once of each" {
+    const blocks = 12;
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = blocks * block_size });
+    defer s.destroy();
+    const slow = try seederOfAll(s);
+    const quick = try seederOfAll(s);
+    const third = try seederOfAll(s);
+    for (0..blocks) |b| {
+        const asked = countBlock(slow, .request, @intCast(b)) + countBlock(quick, .request, @intCast(b)) + countBlock(third, .request, @intCast(b));
+        try testing.expect(asked == 1 or asked == 2);
+    }
+    // The slow peer owes us everything; the others were asked for one block each.
+    try testing.expectEqual(blocks, slow.requestsFor(0));
+    try testing.expectEqual(1, quick.requestsFor(0));
+    try testing.expectEqual(1, third.requestsFor(0));
+
+    // The one that answers gets the next block, and never the same again.
+    var next: usize = 0;
+    try answerRequests(s, quick, &next);
+    try testing.expectEqual(blocks - 1, next);
+    for (0..blocks) |b| try testing.expect(countBlock(quick, .request, @intCast(b)) <= 1);
+    // The other peers need not send what has come.
+    for (0..blocks) |b| {
+        try testing.expectEqual(countBlock(quick, .request, @intCast(b)), countBlock(slow, .cancel, @intCast(b)));
+        try testing.expectEqual(0, countBlock(quick, .cancel, @intCast(b)));
+    }
+    try testing.expectEqual(1, s.el.peers[slow.slot].inflight_requests);
+
+    // A block that crossed our CANCEL changes nothing.
+    try s.deliver(slow, 0, 0, .good);
+    try testing.expectEqual(1, s.el.peers[slow.slot].inflight_requests);
+    try testing.expectEqual(block_size, s.el.getTorrentContext(s.tid).?.wasted_bytes);
+
+    next = 0;
+    try answerRequests(s, third, &next);
+    try testing.expect(s.tracker.isPieceComplete(0));
+}
+
+test "a choke makes a block askable again, and leaves it with the other peer" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    const a = try seederOfAll(s);
+    const b = try seederOfAll(s);
+    try testing.expectEqual(1, countBlock(b, .request, 1));
+    try s.say(b, .choke, &.{});
+    try s.say(b, .unchoke, &.{});
+    try testing.expectEqual(2, countBlock(b, .request, 1));
+    // Now `b` alone owes it, and `a` is asked for all again.
+    try s.say(a, .choke, &.{});
+    try s.say(a, .unchoke, &.{});
+    try testing.expectEqual(2, countBlock(b, .request, 1));
+    try testing.expectEqual(2, countBlock(a, .request, 0));
+}
+
+test "a block of the wrong size does not cancel the request of another peer" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    const honest = try seederOfAll(s);
+    const bad = try seederOfAll(s);
+    try testing.expectEqual(1, countBlock(bad, .request, 1));
+    try s.say(bad, .piece, &.{ &be(0), &be(block_size), s.data[0 .. block_size + 1] });
+    try testing.expectEqual(null, honest.heard(.cancel, 0));
+    for (0..2) |block| try s.deliver(honest, 0, @intCast(block), .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+}
+
+test "a peer that waits gets the block of one that leaves or chokes us" {
     for ([_]enum { chokes, leaves }{ .chokes, .leaves }) |what| {
-        // So many blocks that the slow peer's queue does not hold its share.
-        const s = try Swarm.create(.{ .pieces = 1, .piece_size = 256 * block_size });
+        const s = try Swarm.create(.{ .pieces = 1, .piece_size = 12 * block_size });
         defer s.destroy();
-        const quick = try seederOfAll(s);
+        _ = try seederOfAll(s);
         const slow = try seederOfAll(s);
+        const quick = try seederOfAll(s);
         var next: usize = 0;
         try answerRequests(s, quick, &next);
+        // Two peers were asked for the block that is left.
         try testing.expect(!s.tracker.isPieceComplete(0));
-        try testing.expectEqual(@as(u32, 0), s.el.peers[quick.slot].inflight_requests);
+        try testing.expectEqual(0, s.el.peers[quick.slot].inflight_requests);
         if (what == .chokes) try s.say(slow, .choke, &.{}) else try s.hangUp(slow);
         try answerRequests(s, quick, &next);
         try testing.expect(s.tracker.isPieceComplete(0));

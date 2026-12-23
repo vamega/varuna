@@ -603,4 +603,22 @@
         .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);",
         .new = "",
     },
+    .{
+        .name = "endgame-asks-again-and-again",
+        .file = "src/io/peer_policy.zig",
+        .old = "            dp.markBlockStolen(block, slot);\n",
+        .new = "",
+    },
+    .{
+        .name = "endgame-block-not-cancelled",
+        .file = "src/io/peer_policy.zig",
+        .old = "        protocol.submitMessage(self, debtor, 8, message[5..])",
+        .new = "        if (debtor == slot) protocol.submitMessage(self, debtor, 8, message[5..])",
+    },
+    .{
+        .name = "endgame-block-lost-with-its-first-peer",
+        .file = "src/io/downloading_piece.zig",
+        .old = "if (bi.peer_slot == peer_slot) bi.peer_slot = second;",
+        .new = "",
+    },
 }
