@@ -78,6 +78,21 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 };
             }
 
+            if (std.mem.eql(u8, route_path, "/api/v2/auth/logout")) {
+                return withCors(self.handleLogout(request.cookie_sid));
+            }
+
+            // Everything but the log-in needs a valid session. Check it before
+            // the parameters are parsed, so that strangers do not reach the parsers.
+            const is_login = std.mem.eql(u8, route_path, "/api/v2/auth/login") and std.mem.eql(u8, request.method, "POST");
+            if (!is_login) {
+                const sid = request.cookie_sid orelse
+                    return withCors(.{ .status = 403, .body = "Forbidden" });
+                if (!self.session_store.validateSession(sid)) {
+                    return withCors(.{ .status = 403, .body = "Forbidden" });
+                }
+            }
+
             var params_storage = Params.parse(allocator, request) catch |err| return withCors(switch (err) {
                 error.OutOfMemory => .{ .status = 500, .body = "{\"error\":\"internal\"}" },
                 error.MalformedMultipart => .{ .status = 400, .body = "{\"error\":\"malformed multipart body\"}" },
@@ -85,20 +100,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             defer params_storage.deinit();
             const params = &params_storage;
 
-            // Auth endpoints are always accessible
-            if (std.mem.eql(u8, route_path, "/api/v2/auth/login") and std.mem.eql(u8, request.method, "POST")) {
-                return self.handleLogin(allocator, params);
-            }
-            if (std.mem.eql(u8, route_path, "/api/v2/auth/logout")) {
-                return withCors(self.handleLogout(request.cookie_sid));
-            }
-
-            // All other endpoints require a valid session
-            const sid = request.cookie_sid orelse
-                return withCors(.{ .status = 403, .body = "Forbidden" });
-            if (!self.session_store.validateSession(sid)) {
-                return withCors(.{ .status = 403, .body = "Forbidden" });
-            }
+            if (is_login) return self.handleLogin(allocator, params);
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/webapiVersion")) {
                 return withCors(.{ .body = webapi_version, .content_type = "text/plain" });

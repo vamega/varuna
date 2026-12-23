@@ -7,6 +7,7 @@ const log = std.log.scoped(.metadata_handler);
 const types = @import("types.zig");
 
 const ut_metadata = @import("../net/ut_metadata.zig");
+const metadata_progress = @import("../net/metadata_progress.zig");
 const ext = @import("../net/extensions.zig");
 const pw = @import("../net/peer_wire.zig");
 
@@ -21,8 +22,10 @@ const SocketSetupStage = @import("types.zig").SocketSetupStage;
 /// Downloads the info dictionary from peers using the ut_metadata extension
 /// (BEP 9). Manages up to `max_slots` concurrent peer connections, each
 /// running through a handshake -> extension handshake -> piece request/recv
-/// state machine. Pieces are collected by a `MetadataAssembler` which
-/// verifies the result against the expected info-hash.
+/// state machine. Every connection collects its own copy, because only the
+/// hash of a whole copy tells whether a peer lied: with a shared one, a single
+/// liar would spoil the pieces of the honest peers. A peer that makes no
+/// progress for `patience_s` makes room for the next one.
 ///
 /// Daemon callers continue to write `AsyncMetadataFetch` (the
 /// `AsyncMetadataFetchOf(RealIO)` alias declared below). Sim tests
@@ -33,9 +36,10 @@ const SocketSetupStage = @import("types.zig").SocketSetupStage;
 /// Lifecycle:
 ///   1. `create()` -- heap-allocates the state machine.
 ///   2. `start()` -- begins connecting to the first batch of peers.
-///   3. Event loop calls `handleCqe()` for each completed io_uring operation.
-///   4. When all pieces are verified, `on_complete` fires with the raw bytes.
-///   5. Caller calls `destroy()` to free resources.
+///   3. Event loop calls `tick()` on every pass. Callers may `addPeers()`.
+///   4. `on_complete` fires once: with the raw bytes when a copy is verified,
+///      or without when no peer is left.
+///   5. Caller calls `destroy()` to free resources, also from `on_complete`.
 pub fn AsyncMetadataFetchOf(comptime IO: type) type {
     return struct {
         const Self = @This();
@@ -47,12 +51,15 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         port: u16,
         is_private: bool,
 
-        assembler: ut_metadata.MetadataAssembler,
+        /// Interface and local address for the connections, as for all other
+        /// peer connections. Borrowed.
+        bind_device: ?[]const u8 = null,
+        bind_address: ?[]const u8 = null,
 
-        peers: []net.Address,
-        peer_count: u32,
+        peers: std.ArrayList(net.Address),
         next_peer_idx: u32 = 0,
         peers_attempted: u32 = 0,
+        peers_with_metadata: u32 = 0,
 
         slots: [max_slots]Slot = @as([max_slots]Slot, @splat(.{})),
         active_slots: u8 = 0,
@@ -67,6 +74,9 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         caller_ctx: ?*anyopaque = null,
 
         pub const max_slots: u8 = 3;
+        /// Seconds that a peer may take to connect, for each handshake, and for
+        /// each metadata piece.
+        pub const patience_s: i64 = 10;
 
         // recv_buf must be large enough for the BT handshake (68 bytes),
         // extension handshake messages (typically < 1 KiB), and ut_metadata
@@ -95,8 +105,11 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             fd: posix.fd_t = -1,
             peer_idx: u32 = 0,
             ut_metadata_id: u8 = 0,
-            pieces_requested: u32 = 0,
             current_piece: ?u32 = null,
+            /// When `tick` first saw the slot without progress.
+            waiting_since: ?i64 = null,
+            /// What this peer has sent of the info dictionary.
+            assembler: ?ut_metadata.MetadataAssembler = null,
 
             // Buffers are heap-allocated to avoid bloating the struct.
             // Allocated on slot activation, freed on slot release.
@@ -128,16 +141,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         };
 
         /// Create a heap-allocated AsyncMetadataFetch.
-        ///
-        /// `shared_assembly_buffer` and `shared_assembly_received`, if
-        /// non-null, are externally-owned worst-case-sized slices used by
-        /// the assembler in place of per-fetch heap allocs. This is the
-        /// daemon's hot path: the EventLoop pre-allocates these once at
-        /// init and reuses them across torrents (BEP 9 + the EventLoop's
-        /// own `metadata_fetch != null` gate guarantee at most one
-        /// in-flight metadata fetch at a time). When both are null, the
-        /// assembler falls back to allocator-owned storage (used by the
-        /// legacy direct tests in this file).
         pub fn create(
             allocator: std.mem.Allocator,
             io: *IO,
@@ -148,22 +151,12 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             peers: []const net.Address,
             on_complete: ?*const fn (*Self) void,
             caller_ctx: ?*anyopaque,
-            shared_assembly_buffer: ?[]u8,
-            shared_assembly_received: ?[]bool,
         ) !*Self {
-            const owned_peers = try allocator.dupe(net.Address, peers);
-            errdefer allocator.free(owned_peers);
+            var owned_peers: std.ArrayList(net.Address) = .empty;
+            errdefer owned_peers.deinit(allocator);
+            try owned_peers.appendSlice(allocator, peers);
 
             const self = try allocator.create(Self);
-            const assembler = if (shared_assembly_buffer != null and shared_assembly_received != null)
-                ut_metadata.MetadataAssembler.initShared(
-                    info_hash,
-                    shared_assembly_buffer.?,
-                    shared_assembly_received.?,
-                )
-            else
-                ut_metadata.MetadataAssembler.init(allocator, info_hash);
-
             self.* = .{
                 .allocator = allocator,
                 .io = io,
@@ -171,9 +164,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .peer_id = peer_id,
                 .port = port,
                 .is_private = is_private,
-                .assembler = assembler,
                 .peers = owned_peers,
-                .peer_count = @intCast(owned_peers.len),
                 .on_complete = on_complete,
                 .caller_ctx = caller_ctx,
             };
@@ -182,22 +173,51 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         /// Begin connecting to the first batch of peers.
         pub fn start(self: *Self) void {
-            if (self.peer_count == 0) {
-                log.warn("metadata fetch: no peers available", .{});
-                self.finish(false);
-                return;
-            }
+            self.enterLifecycle();
+            self.leaveLifecycle();
+        }
 
-            // Fill slots with initial connections
-            var started: u8 = 0;
-            while (started < max_slots and self.next_peer_idx < self.peer_count) {
-                self.connectPeer(started);
-                started += 1;
-            }
+        /// Try these peers too. The caller must not add a peer twice.
+        pub fn addPeers(self: *Self, peers: []const net.Address) !void {
+            if (self.done) return;
+            try self.peers.appendSlice(self.allocator, peers);
+            self.start();
+        }
 
-            if (started == 0) {
-                self.finish(false);
+        /// Give up on peers that keep us waiting. `now` is in seconds.
+        pub fn tick(self: *Self, now: i64) void {
+            if (self.done) return;
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            for (&self.slots, 0..) |*slot, i| {
+                if (slot.state == .free or slot.closing) continue;
+                const since = slot.waiting_since orelse {
+                    slot.waiting_since = now;
+                    continue;
+                };
+                if (now - since < patience_s) continue;
+                log.debug("metadata: peer {f} took too long ({s})", .{ self.peers.items[slot.peer_idx], @tagName(slot.state) });
+                self.releaseSlot(@intCast(i));
             }
+        }
+
+        /// The copy that is most complete, for display.
+        pub fn progress(self: *const Self) metadata_progress.FetchProgress {
+            var best: metadata_progress.FetchProgress = .{
+                .state = .connecting,
+                .peers_attempted = self.peers_attempted,
+                .peers_with_metadata = self.peers_with_metadata,
+                .peers_active = self.active_slots,
+            };
+            for (&self.slots) |*slot| {
+                const assembler = &(slot.assembler orelse continue);
+                if (assembler.piece_count == 0 or assembler.pieces_received < best.pieces_received) continue;
+                best.state = .downloading;
+                best.metadata_size = assembler.total_size;
+                best.pieces_received = assembler.pieces_received;
+                best.pieces_total = assembler.piece_count;
+            }
+            return best;
         }
 
         /// Recover the slot index for a callback firing on `slot.completion`.
@@ -235,12 +255,10 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                         .{slot.peer_idx},
                     );
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                     return .disarm;
                 },
                 else => {
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                     return .disarm;
                 },
             };
@@ -248,7 +266,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             self.submitNextSocketSetup(slot) catch {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
             };
             return .disarm;
         }
@@ -273,7 +290,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             var failed: ?anyerror = null;
             switch (result) {
-                .setsockopt => |r| r catch |err| {
+                inline .setsockopt, .bind => |r| r catch |err| {
                     failed = err;
                 },
                 else => failed = error.UnexpectedSocketSetupCompletion,
@@ -283,11 +300,18 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     @tagName(slot.socket_setup_stage),
                     @errorName(err),
                 });
+                switch (slot.socket_setup_stage) {
+                    .none, .tcp_nodelay, .rcvbuf, .sndbuf => {},
+                    // Never connect around the interface that the user chose.
+                    .bind_device, .bind_address => {
+                        self.releaseSlot(slot_idx);
+                        return .disarm;
+                    },
+                }
             }
 
             self.submitNextSocketSetup(slot) catch {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
             };
             return .disarm;
         }
@@ -393,11 +417,15 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         }
 
         fn submitNextSocketSetup(self: *Self, slot: *Slot) !void {
-            const next = switch (slot.socket_setup_stage) {
-                .none => SocketSetupStage.tcp_nodelay,
+            const next: ?SocketSetupStage = switch (slot.socket_setup_stage) {
+                .none => .tcp_nodelay,
                 .tcp_nodelay => .rcvbuf,
                 .rcvbuf => .sndbuf,
-                .sndbuf, .bind_device, .bind_address => null,
+                .sndbuf => if (self.bind_device != null)
+                    .bind_device
+                else if (self.bind_address != null) .bind_address else null,
+                .bind_device => if (self.bind_address != null) .bind_address else null,
+                .bind_address => null,
             };
             if (next == null) {
                 try self.submitMetadataConnect(slot);
@@ -435,7 +463,24 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                         .optval = bytes,
                     }, &slot.completion, self, metadataSocketSetupComplete);
                 },
-                .bind_device, .bind_address, .none => return error.InvalidSocketSetupStage,
+                .bind_device => {
+                    const device = self.bind_device.?;
+                    if (device.len == 0 or device.len >= slot.socket_setup_optval.len) return error.InvalidInterfaceName;
+                    @memcpy(slot.socket_setup_optval[0..device.len], device);
+                    slot.socket_setup_optval[device.len] = 0;
+                    try self.io.setsockopt(.{
+                        .fd = slot.fd,
+                        .level = posix.SOL.SOCKET,
+                        .optname = posix.bind_to_device,
+                        .optval = slot.socket_setup_optval[0 .. device.len + 1],
+                    }, &slot.completion, self, metadataSocketSetupComplete);
+                },
+                .bind_address => {
+                    const text = self.bind_address.?;
+                    const addr = net.Address.parseIp4(text, 0) catch try net.Address.parseIp6(text, 0);
+                    try self.io.bind(.{ .fd = slot.fd, .addr = addr }, &slot.completion, self, metadataSocketSetupComplete);
+                },
+                .none => return error.InvalidSocketSetupStage,
             }
         }
 
@@ -445,7 +490,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             slot.op_in_flight = true;
             errdefer slot.op_in_flight = false;
             try self.io.connect(
-                .{ .fd = slot.fd, .addr = self.peers[slot.peer_idx] },
+                .{ .fd = slot.fd, .addr = self.peers.items[slot.peer_idx] },
                 &slot.completion,
                 self,
                 metadataConnectComplete,
@@ -461,15 +506,11 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         // ── Connection ─────────────────────────────────────────
 
         fn connectPeer(self: *Self, slot_idx: u8) void {
-            if (self.next_peer_idx >= self.peer_count) {
-                return;
-            }
-
             const peer_idx = self.next_peer_idx;
             self.next_peer_idx += 1;
             self.peers_attempted += 1;
 
-            const addr = self.peers[peer_idx];
+            const addr = self.peers.items[peer_idx];
             const family: u32 = addr.any.family;
 
             const slot = &self.slots[slot_idx];
@@ -477,22 +518,20 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .state = .socket_creating,
                 .fd = -1,
                 .peer_idx = peer_idx,
+                .assembler = .init(self.allocator, self.info_hash),
             };
+            self.active_slots += 1;
 
             // Allocate buffers up front so they're guaranteed available
             // when the protocol state machine starts running.
             slot.send_buf = self.allocator.alloc(u8, send_buf_size) catch {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
             slot.recv_buf = self.allocator.alloc(u8, recv_buf_size) catch {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
-
-            self.active_slots += 1;
 
             // Async socket creation through the IO contract — no direct
             // posix.socket() so SimIO can drive the fetch end-to-end.
@@ -511,7 +550,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             ) catch {
                 slot.op_in_flight = false;
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
         }
@@ -522,14 +560,12 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (res < 0) {
                 log.debug("metadata: connect failed for peer {d} (errno={d})", .{ slot.peer_idx, -res });
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
             // Build BT handshake into send_buf
             const send_buf = slot.send_buf orelse {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -550,7 +586,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (res <= 0) {
                 log.debug("metadata: send failed for peer {d} (res={d})", .{ slot.peer_idx, res });
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
@@ -560,7 +595,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 // Shift remaining data to front of buffer
                 const send_buf = slot.send_buf orelse {
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                     return;
                 };
                 const remaining = slot.send_len - bytes_sent;
@@ -600,16 +634,14 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 },
                 else => {
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                 },
             }
         }
 
         fn onRecvComplete(self: *Self, slot: *Slot, slot_idx: u8, res: i32) void {
             if (res <= 0) {
-                log.debug("metadata: recv failed/eof for peer {d} (res={d})", .{ slot.peer_idx, res });
+                log.debug("metadata: {f} closed the connection in {t} (res={d})", .{ self.peers.items[slot.peer_idx], slot.state, res });
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
@@ -630,7 +662,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .piece_recv => self.processExtMessage(slot, slot_idx, false),
                 else => {
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                 },
             }
         }
@@ -640,7 +671,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         fn processHandshake(self: *Self, slot: *Slot, slot_idx: u8) void {
             const recv_buf = slot.recv_buf orelse {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -650,7 +680,14 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             {
                 log.debug("metadata: invalid handshake from peer {d}", .{slot.peer_idx});
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
+                return;
+            }
+
+            slot.waiting_since = null;
+
+            if (!std.mem.eql(u8, recv_buf[28..48], &self.info_hash) or std.mem.eql(u8, recv_buf[48..68], &self.peer_id)) {
+                log.debug("metadata: peer {d} has another torrent, or is this client", .{slot.peer_idx});
+                self.releaseSlot(slot_idx);
                 return;
             }
 
@@ -660,14 +697,12 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (!ext.supportsExtensions(reserved)) {
                 log.debug("metadata: peer {d} does not support BEP 10", .{slot.peer_idx});
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
             // Send extension handshake
             const ext_payload = ext.encodeExtensionHandshake(self.allocator, self.port, self.is_private) catch {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
             defer self.allocator.free(ext_payload);
@@ -675,7 +710,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             // Frame it: 4-byte length + msg_id(20) + sub_id(0) + payload
             const send_buf = slot.send_buf orelse {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -683,7 +717,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             const frame_len: u32 = 4 + msg_len;
             if (frame_len > send_buf_size) {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
@@ -702,7 +735,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         fn processExtMessage(self: *Self, slot: *Slot, slot_idx: u8, want_ext_hs: bool) void {
             const recv_buf = slot.recv_buf orelse {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -718,7 +750,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     if (slot.msgs_skipped > 50) {
                         log.debug("metadata: too many non-matching messages from peer {d}", .{slot.peer_idx});
                         self.releaseSlot(slot_idx);
-                        self.tryNextPeer(slot_idx);
                         return;
                     }
                     self.submitRecv(slot, slot_idx);
@@ -728,7 +759,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 if (msg_len > pw.max_message_length) {
                     log.debug("metadata: message too large from peer {d}: {d}", .{ slot.peer_idx, msg_len });
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                     return;
                 }
 
@@ -736,7 +766,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 if (msg_len > recv_buf_size - 4) {
                     log.debug("metadata: message too large for buffer from peer {d}: {d}", .{ slot.peer_idx, msg_len });
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                     return;
                 }
 
@@ -765,7 +794,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 if (slot.msgs_skipped > 50) {
                     log.debug("metadata: too many non-extension messages from peer {d}", .{slot.peer_idx});
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                     return;
                 }
                 self.resetForNextMessage(slot, slot_idx);
@@ -781,7 +809,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     slot.msgs_skipped += 1;
                     if (slot.msgs_skipped > 50) {
                         self.releaseSlot(slot_idx);
-                        self.tryNextPeer(slot_idx);
                         return;
                     }
                     self.resetForNextMessage(slot, slot_idx);
@@ -794,7 +821,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     slot.msgs_skipped += 1;
                     if (slot.msgs_skipped > 50) {
                         self.releaseSlot(slot_idx);
-                        self.tryNextPeer(slot_idx);
                         return;
                     }
                     self.resetForNextMessage(slot, slot_idx);
@@ -808,7 +834,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             const result = ext.decodeExtensionHandshake(payload) catch {
                 log.debug("metadata: invalid extension handshake from peer {d}", .{slot.peer_idx});
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -816,22 +841,21 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (slot.ut_metadata_id == 0) {
                 log.debug("metadata: peer {d} does not support ut_metadata", .{slot.peer_idx});
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
             if (result.metadata_size == 0) {
                 log.debug("metadata: peer {d} did not report metadata_size", .{slot.peer_idx});
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
-            // Set metadata size on assembler
-            self.assembler.setSize(result.metadata_size) catch {
+            slot.waiting_since = null;
+            self.peers_with_metadata += 1;
+
+            slot.assembler.?.setSize(result.metadata_size) catch {
                 log.debug("metadata: invalid metadata size from peer {d}: {d}", .{ slot.peer_idx, result.metadata_size });
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -847,7 +871,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             const meta_msg = ut_metadata.decode(self.allocator, payload) catch {
                 log.debug("metadata: invalid ut_metadata message from peer {d}", .{slot.peer_idx});
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -855,7 +878,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .data => {
                     const expected_piece = slot.current_piece orelse {
                         self.releaseSlot(slot_idx);
-                        self.tryNextPeer(slot_idx);
                         return;
                     };
 
@@ -864,7 +886,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                         slot.msgs_skipped += 1;
                         if (slot.msgs_skipped > 50) {
                             self.releaseSlot(slot_idx);
-                            self.tryNextPeer(slot_idx);
                             return;
                         }
                         self.resetForNextMessage(slot, slot_idx);
@@ -872,27 +893,21 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     }
 
                     const piece_data = payload[meta_msg.data_offset..];
-                    _ = self.assembler.addPiece(meta_msg.piece, piece_data) catch |err| {
+                    const assembler = &slot.assembler.?;
+                    _ = assembler.addPiece(meta_msg.piece, piece_data) catch |err| {
                         log.debug("metadata: failed to add piece {d} from peer {d}: {s}", .{
                             meta_msg.piece, slot.peer_idx, @errorName(err),
                         });
                         self.releaseSlot(slot_idx);
-                        self.tryNextPeer(slot_idx);
                         return;
                     };
 
-                    slot.pieces_requested += 1;
+                    slot.waiting_since = null;
                     log.debug("metadata: got piece {d}/{d} from peer {d}", .{
-                        self.assembler.pieces_received,
-                        self.assembler.piece_count,
+                        assembler.pieces_received,
+                        assembler.piece_count,
                         slot.peer_idx,
                     });
-
-                    // Check if metadata is complete
-                    if (self.assembler.isComplete()) {
-                        self.verifyAndComplete(slot_idx);
-                        return;
-                    }
 
                     // Request next piece from this peer
                     self.requestNextPiece(slot, slot_idx);
@@ -900,7 +915,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .reject => {
                     log.debug("metadata: peer {d} rejected piece {d}", .{ slot.peer_idx, meta_msg.piece });
                     self.releaseSlot(slot_idx);
-                    self.tryNextPeer(slot_idx);
                 },
                 .request => {
                     // Peer requesting from us -- reject and continue waiting
@@ -913,15 +927,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         // ── Piece requesting ──────────────────────────────────
 
         fn requestNextPiece(self: *Self, slot: *Slot, slot_idx: u8) void {
-            const piece_idx = self.assembler.nextNeeded() orelse {
-                // All pieces received (or being handled by other slots)
-                if (self.assembler.isComplete()) {
-                    self.verifyAndComplete(slot_idx);
-                } else {
-                    // Other slots are handling the remaining pieces.
-                    // Release this slot and let it try the next peer if needed.
-                    self.releaseSlot(slot_idx);
-                }
+            const piece_idx = slot.assembler.?.nextNeeded() orelse {
+                self.verifyAndComplete(slot, slot_idx);
                 return;
             };
 
@@ -930,7 +937,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             // Encode the ut_metadata request
             const req_payload = ut_metadata.encodeRequest(self.allocator, piece_idx) catch {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
             defer self.allocator.free(req_payload);
@@ -938,7 +944,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             // Frame it: 4-byte length + msg_id(20) + sub_id + payload
             const send_buf = slot.send_buf orelse {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -946,7 +951,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             const frame_len: u32 = 4 + msg_len;
             if (frame_len > send_buf_size) {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             }
 
@@ -967,45 +971,33 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         // ── Verification and completion ───────────────────────
 
-        fn verifyAndComplete(self: *Self, slot_idx: u8) void {
-            const info_bytes = self.assembler.verify() catch {
-                log.warn("metadata: hash verification failed, resetting", .{});
-                self.assembler.reset();
-                // Try to continue with remaining peers
+        fn verifyAndComplete(self: *Self, slot: *Slot, slot_idx: u8) void {
+            const assembler = &slot.assembler.?;
+            const verified = assembler.verify() catch {
+                log.warn("metadata from {f} has the wrong hash", .{self.peers.items[slot.peer_idx]});
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
+                return;
+            };
+            const info_bytes = self.allocator.dupe(u8, verified) catch {
+                self.releaseSlot(slot_idx);
                 return;
             };
 
-            log.info("metadata downloaded: {d} bytes, {d} pieces from {d} peers", .{
-                self.assembler.total_size,
-                self.assembler.piece_count,
+            log.info("metadata downloaded: {d} bytes, {d} pieces, {d} peers tried", .{
+                assembler.total_size,
+                assembler.piece_count,
                 self.peers_attempted,
             });
 
             self.result_bytes = info_bytes;
-
-            // Release all slots
-            for (0..max_slots) |i| {
-                if (self.slots[i].state != .free) {
-                    self.releaseSlot(@intCast(i));
-                }
-            }
-
-            self.finish(true);
+            self.releaseAllSlots();
+            self.finish();
         }
 
-        fn finish(self: *Self, success: bool) void {
+        fn finish(self: *Self) void {
             if (self.done) return;
             self.done = true;
-
-            if (!success) {
-                self.result_bytes = null;
-            }
-
-            if (self.on_complete) |cb| {
-                cb(self);
-            }
+            if (self.on_complete) |cb| cb(self);
         }
 
         // ── Slot management ───────────────────────────────────
@@ -1045,23 +1037,30 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             if (slot.send_buf) |buf| self.allocator.free(buf);
             if (slot.recv_buf) |buf| self.allocator.free(buf);
+            if (slot.assembler) |*assembler| assembler.deinit();
 
             slot.* = Slot{};
 
-            if (self.active_slots > 0) self.active_slots -= 1;
+            self.active_slots -= 1;
         }
 
-        fn tryNextPeer(self: *Self, slot_idx: u8) void {
-            if (self.done) return;
-
-            if (self.next_peer_idx < self.peer_count) {
-                self.connectPeer(slot_idx);
-            } else if (self.active_slots == 0) {
-                // All peers exhausted and no active connections
-                log.warn("metadata: all peers exhausted, metadata incomplete", .{});
-                self.finish(false);
+        fn releaseAllSlots(self: *Self) void {
+            for (&self.slots, 0..) |*slot, i| {
+                if (slot.state != .free) self.releaseSlot(@intCast(i));
             }
-            // else: other slots are still active, wait for them
+        }
+
+        /// Give free slots to the peers that have not been tried yet. Without
+        /// such peers and without connections, the fetch is over.
+        fn fillSlots(self: *Self) void {
+            for (&self.slots, 0..) |*slot, i| {
+                while (slot.state == .free and self.next_peer_idx < self.peers.items.len) {
+                    self.connectPeer(@intCast(i));
+                }
+            }
+            if (self.active_slots > 0) return;
+            log.info("metadata: no peer left to ask, {d} tried", .{self.peers_attempted});
+            self.finish();
         }
 
         fn resetForNextMessage(self: *Self, slot: *Slot, slot_idx: u8) void {
@@ -1076,7 +1075,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         fn submitSend(self: *Self, slot: *Slot, slot_idx: u8) void {
             const send_buf = slot.send_buf orelse {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -1089,7 +1087,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             ) catch {
                 slot.op_in_flight = false;
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
         }
@@ -1097,7 +1094,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         fn submitRecv(self: *Self, slot: *Slot, slot_idx: u8) void {
             const recv_buf = slot.recv_buf orelse {
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
 
@@ -1110,7 +1106,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             ) catch {
                 slot.op_in_flight = false;
                 self.releaseSlot(slot_idx);
-                self.tryNextPeer(slot_idx);
                 return;
             };
         }
@@ -1123,6 +1118,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn leaveLifecycle(self: *Self) void {
             std.debug.assert(self.lifecycle_depth > 0);
+            if (self.lifecycle_depth == 1 and !self.done) self.fillSlots();
             self.lifecycle_depth -= 1;
             if (self.lifecycle_depth == 0) {
                 self.maybeFinalizeDestroy();
@@ -1134,8 +1130,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (self.lifecycle_depth != 0) return;
             if (self.active_slots != 0) return;
 
-            self.assembler.deinit();
-            self.allocator.free(self.peers);
+            if (self.result_bytes) |bytes| self.allocator.free(bytes);
+            self.peers.deinit(self.allocator);
             if (self.ending_count) |count| count.* -= 1;
             self.allocator.destroy(self);
         }
@@ -1149,12 +1145,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             self.done = true;
             self.on_complete = null;
 
-            // Close any open fds and free slot buffers
-            for (0..max_slots) |i| {
-                if (self.slots[i].state != .free) {
-                    self.releaseSlot(@intCast(i));
-                }
-            }
+            self.releaseAllSlots();
         }
     };
 }
@@ -1191,8 +1182,6 @@ test "AsyncMetadataFetch create and destroy with no peers" {
         &peers,
         null,
         null,
-        null,
-        null,
     );
     mf.destroy();
 }
@@ -1215,11 +1204,9 @@ test "AsyncMetadataFetch create and destroy with peers" {
         &peers,
         null,
         null,
-        null,
-        null,
     );
     // Verify peer count
-    try std.testing.expectEqual(@as(u32, 2), mf.peer_count);
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @intCast(mf.peers.items.len)));
     mf.destroy();
 }
 
@@ -1246,8 +1233,6 @@ test "AsyncMetadataFetch start with no peers calls finish" {
         &peers,
         &TestCtx.onComplete,
         null,
-        null,
-        null,
     );
     defer mf.destroy();
 
@@ -1261,8 +1246,3 @@ test "AsyncMetadataFetch start with no peers calls finish" {
 test "AsyncMetadataFetch max_slots is 3" {
     try std.testing.expectEqual(@as(u8, 3), AsyncMetadataFetch.max_slots);
 }
-
-// Stage 4 zero-alloc shared-buffer integration tests live in
-// tests/metadata_fetch_shared_test.zig (the `net` and `io` source-side
-// tests aren't yet wired into mod_tests, but the dedicated test step
-// `test-metadata-fetch-shared` runs them as part of `zig build test`).

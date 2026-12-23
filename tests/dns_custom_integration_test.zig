@@ -745,7 +745,7 @@ test "HttpExecutorOf custom DNS consumes resolver callback path" {
     @memcpy(job.host[0..host.len], host);
     job.host_len = host.len;
 
-    try executor.submit(job);
+    _ = try executor.submit(job);
     executor.tick();
     try io.tick(128);
 
@@ -797,7 +797,7 @@ test "UdpTrackerExecutorOf custom DNS consumes resolver callback path" {
     @memcpy(job.host[0..host.len], host);
     job.host_len = host.len;
 
-    try executor.submit(job);
+    _ = try executor.submit(job);
     executor.tick();
     try io.tick(128);
 
@@ -848,7 +848,7 @@ test "HttpExecutorOf custom DNS destroy while pending DNS is safe" {
     @memcpy(job.host[0..host.len], host);
     job.host_len = host.len;
 
-    try executor.submit(job);
+    _ = try executor.submit(job);
     executor.tick();
     executor.destroy();
 
@@ -895,7 +895,7 @@ test "UdpTrackerExecutorOf custom DNS destroy while pending DNS is safe" {
     @memcpy(job.host[0..host.len], host);
     job.host_len = host.len;
 
-    try executor.submit(job);
+    _ = try executor.submit(job);
     executor.tick();
     executor.destroy();
 

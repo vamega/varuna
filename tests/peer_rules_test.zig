@@ -412,6 +412,63 @@ test "blocks lost to a choke are requested again" {
     try testing.expectEqual(@as(usize, 4), r.requestsFor(0));
 }
 
+/// Connects a peer that has all pieces and lets us download.
+fn seederOfAll(s: *Swarm) !*Remote {
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{@as(u8, 0xff) << @intCast(8 - s.session.pieceCount())}});
+    try s.say(r, .unchoke, &.{});
+    return r;
+}
+
+/// Delivers what the peer was asked for, from its request `next` on.
+fn answerRequests(s: *Swarm, r: *Remote, next: *usize) !void {
+    while (r.heard(.request, next.*)) |msg| : (next.* += 1) {
+        const piece = std.mem.readInt(u32, msg[0..4], .big);
+        try s.deliver(r, piece, std.mem.readInt(u32, msg[4..8], .big) / block_size, .good);
+    }
+}
+
+test "a peer that did its share gets the blocks of one that leaves or chokes us" {
+    for ([_]enum { chokes, leaves }{ .chokes, .leaves }) |what| {
+        // So many blocks that the slow peer's queue does not hold its share.
+        const s = try Swarm.create(.{ .pieces = 1, .piece_size = 256 * block_size });
+        defer s.destroy();
+        const quick = try seederOfAll(s);
+        const slow = try seederOfAll(s);
+        var next: usize = 0;
+        try answerRequests(s, quick, &next);
+        try testing.expect(!s.tracker.isPieceComplete(0));
+        try testing.expectEqual(@as(u32, 0), s.el.peers[quick.slot].inflight_requests);
+        if (what == .chokes) try s.say(slow, .choke, &.{}) else try s.hangUp(slow);
+        try answerRequests(s, quick, &next);
+        try testing.expect(s.tracker.isPieceComplete(0));
+    }
+}
+
+test "peers that choke us do not keep others away from a piece" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 8 * block_size });
+    defer s.destroy();
+    for (0..3) |i| {
+        const r = try seederOfAll(s);
+        if (i == 0) try s.deliver(r, 0, 0, .good);
+    }
+    for (s.remotes.items) |r| try s.say(r, .choke, &.{});
+    const last = try seederOfAll(s);
+    try testing.expectEqual(@as(usize, 7), last.requestsFor(0));
+}
+
+test "a piece left by a peer that chokes us is finished before a new one is started" {
+    const s = try Swarm.create(.{ .pieces = 6, .piece_size = 64 * block_size });
+    defer s.destroy();
+    const r = try seederOfAll(s);
+    const first = s.el.peers[r.slot].current_piece.?;
+    try s.deliver(r, first, 0, .good);
+    try s.say(r, .choke, &.{});
+    try s.say(r, .unchoke, &.{});
+    try testing.expectEqual(first, s.el.peers[r.slot].current_piece.?);
+    try testing.expectEqual(@as(u16, 1), s.el.downloading_pieces.get(.{ .torrent_id = s.tid, .piece_index = first }).?.blocks_received);
+}
+
 test "a peer is only asked for pieces it has" {
     const s = try Swarm.create(.{ .pieces = 3, .piece_size = 2 * block_size });
     defer s.destroy();
@@ -466,6 +523,69 @@ test "a downloaded piece is recorded for resume only after it was synced" {
     try s.run();
     try s.el.drainDurableResumePieces(s.tid, testing.allocator, &recorded);
     try testing.expectEqualSlices(u32, &.{0}, recorded.items);
+}
+
+// ── What outlives its owner ──────────────────────────────────
+
+/// Removes the torrent and adds it again, as a pause and a resume do.
+fn replaceTorrent(s: *Swarm) !void {
+    const a = testing.allocator;
+    s.el.removeTorrent(s.tid);
+    var none = try Bitfield.init(a, s.session.pieceCount());
+    defer none.deinit(a);
+    s.tracker.deinit(a);
+    s.tracker = try PieceTracker.init(a, s.session.pieceCount(), s.piece_size, s.data.len, &none, 0);
+    s.tid = try s.el.addTorrentWithKey(&s.session, &s.tracker, &s.fds, @splat('v'), null, false);
+}
+
+test "blocks downloaded for a removed torrent are not used for the next one" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    const old = try seeder(s);
+    // As if it came from another torrent.
+    try s.deliver(old, 0, 0, .corrupt);
+    const old_tid = s.tid;
+    try replaceTorrent(s);
+    try testing.expectEqual(@as(u32, 0), s.el.downloading_pieces.count());
+    try testing.expect(s.tid != old_tid);
+
+    const honest = try seeder(s);
+    try testing.expectEqual(@as(usize, 2), honest.requestsFor(0));
+    try s.deliver(honest, 0, 0, .good);
+    try s.deliver(honest, 0, 1, .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+    try testing.expectEqual(@as(u8, 0), s.el.peers[honest.slot].hashfails);
+}
+
+test "a hash result does not count against the next peer in the slot" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 40, .verify_result_delay_ticks_max = 40 });
+    const bad = try seeder(s);
+    try s.deliver(bad, 0, 0, .corrupt);
+    try s.hangUp(bad);
+    const heir = try seeder(s);
+    try testing.expectEqual(bad.slot, heir.slot);
+    for (0..5) |_| try s.run();
+    try testing.expect(s.el.getTorrentContext(s.tid).?.wasted_bytes > 0);
+    try testing.expectEqual(@as(u8, 0), s.el.peers[heir.slot].hashfails);
+}
+
+test "a block read for a peer is not sent to the next one in its slot" {
+    const s = try Swarm.create(.{ .pieces = 1, .have = &.{0} });
+    defer s.destroy();
+    const gone = try s.connect(.they_dialed);
+    try s.say(gone, .interested, &.{});
+    s.el.io.config.faults.read_latency_ns = std.time.ns_per_s;
+    try s.request(gone, 0, 0, block_size);
+    try s.hangUp(gone);
+    const heir = try s.connect(.they_dialed);
+    try testing.expectEqual(gone.slot, heir.slot);
+    try testing.expectEqual(@as(usize, 1), s.el.pending_reads.items.len);
+    try s.el.io.advance(2 * std.time.ns_per_s);
+    try s.run();
+    try testing.expectEqual(@as(usize, 0), s.el.pending_reads.items.len);
+    try testing.expectEqual(null, heir.heard(.piece, 0));
 }
 
 // ── Smart ban ────────────────────────────────────────────────
