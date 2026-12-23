@@ -216,9 +216,9 @@ test "requests that fail before any I/O still report and free their slot" {
         defer h.deinit();
         for (0..2) |_| {
             var outcome = Outcome{};
-            try h.executor.submit(httpJob(&outcome, "http://127.0.0.1:port/", null));
-            try outcome.wait(h);
-            try testing.expectEqual(@as(?anyerror, error.InvalidUrl), outcome.err);
+            try testing.expectError(error.InvalidUrl, h.executor.submit(httpJob(&outcome, "http://127.0.0.1:port/", null)));
+            try h.tick();
+            try testing.expectEqual(@as(u32, 0), outcome.calls);
         }
     }
     // Only the default DNS backend offers a way to fail at once.
