@@ -92,14 +92,16 @@ pub const PieceSets = struct {
         row.changed = false;
     }
 
-    /// Set the finished pieces in `pieces`. One beyond its end is damage, and is
-    /// left out: a piece less is only downloaded again.
-    pub fn load(self: *PieceSets, info_hash: *const [20]u8, pieces: *Bitfield) sqlite.Error!void {
+    /// Set the finished pieces in `pieces`, and return how many the database has.
+    /// One beyond the end of `pieces` is damage, and is left out: a piece less is
+    /// only downloaded again.
+    pub fn load(self: *PieceSets, info_hash: *const [20]u8, pieces: *Bitfield) sqlite.Error!u32 {
         const stmt = try self.begin(.all, info_hash);
         defer end(stmt);
+        var count: u32 = 0;
         while (true) {
             const code = sqlite.sqlite3_step(stmt);
-            if (code == sqlite.SQLITE_DONE) return;
+            if (code == sqlite.SQLITE_DONE) return count;
             if (code != sqlite.SQLITE_ROW) return sqlite.errorOf(code);
             const first = std.math.cast(u32, sqlite.sqlite3_column_int64(stmt, 0)) orelse continue;
             for (columnBits(stmt, 1), 0..) |byte, index| {
@@ -108,6 +110,7 @@ pub const PieceSets = struct {
                     const bit = @clz(left);
                     left &= ~(@as(u8, 0x80) >> @intCast(bit));
                     pieces.set(std.math.add(u32, first, @intCast(index * 8 + bit)) catch break) catch break;
+                    count += 1;
                 }
             }
         }
@@ -215,7 +218,7 @@ test "pieces come back from any row, in any order" {
         try sets.add(&one, &pieces);
         var found = try Bitfield.init(testing.allocator, count);
         defer found.deinit(testing.allocator);
-        try sets.load(&one, &found);
+        _ = try sets.load(&one, &found);
         try testing.expectEqualSlices(u8, expected.bits, found.bits);
         try testing.expectEqual(expected.count, found.count);
     }
@@ -223,11 +226,11 @@ test "pieces come back from any row, in any order" {
     var short = try Bitfield.init(testing.allocator, 3);
     defer short.deinit(testing.allocator);
     try sets.add(&other, &.{ std.math.maxInt(u32), 2 });
-    try sets.load(&other, &short);
+    _ = try sets.load(&other, &short);
     try testing.expectEqualSlices(u8, &.{0b1010_0000}, short.bits);
     try sets.clear(&other);
     var none = try Bitfield.init(testing.allocator, count);
     defer none.deinit(testing.allocator);
-    try sets.load(&other, &none);
+    _ = try sets.load(&other, &none);
     try testing.expectEqual(0, none.count);
 }

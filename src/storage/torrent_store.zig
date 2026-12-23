@@ -337,7 +337,7 @@ pub const TorrentStore = struct {
 
     /// Set the finished pieces of a torrent in `pieces`. Returns their number.
     pub fn loadPieces(self: *TorrentStore, info_hash: InfoHash, pieces: *Bitfield) sqlite.Error!u32 {
-        try self.finished.load(&info_hash, pieces);
+        _ = try self.finished.load(&info_hash, pieces);
         return pieces.count;
     }
 

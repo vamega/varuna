@@ -146,9 +146,7 @@ pub const SqliteBackend = struct {
     /// Load completed pieces into a Bitfield.
     /// Returns the count of pieces loaded.
     pub fn loadCompletePieces(self: *SqliteBackend, info_hash: [20]u8, bitfield: *Bitfield) !u32 {
-        const before = bitfield.count;
-        try self.pieces.load(&info_hash, bitfield);
-        return bitfield.count - before;
+        return self.pieces.load(&info_hash, bitfield);
     }
 
     /// Clear all resume state for a torrent.
