@@ -38,6 +38,7 @@ pub const epoll_posix_io = @import("epoll_posix_io.zig");
 pub const epoll_mmap_io = @import("epoll_mmap_io.zig");
 pub const posix_file_pool = @import("posix_file_pool.zig");
 pub const real_io = @import("real_io.zig");
+pub const kernel_loans = @import("kernel_loans.zig");
 pub const kqueue_posix_io = @import("kqueue_posix_io.zig");
 pub const kqueue_mmap_io = @import("kqueue_mmap_io.zig");
 pub const ring = @import("ring.zig");
