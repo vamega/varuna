@@ -552,7 +552,7 @@ pub const Run = struct {
                         limits_seeding = true;
                     };
                 }
-                hostile.undo(client, d.settings.queueing);
+                self.undoHostile(di);
                 // Such a limit may have stopped a torrent before it was undone.
                 if (limits_seeding) for (self.entries[di], self.torrents, 0..) |*x, other, k| if (x.present and !x.paused) {
                     self.change(di, k, false, .@"resume");
@@ -837,6 +837,7 @@ pub const Run = struct {
         self.world.count(.torrents_added);
         if (!with_settings and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
             // Some programs send only the file. No text in it is a parameter.
+            e.down_limit = 0;
             const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
             self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = t.bytes, .ctx = again, .done = addAnswered });
             return;
@@ -889,6 +890,12 @@ pub const Run = struct {
             return;
         }
         if (status >= 300 or refused) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
+    }
+
+    fn undoHostile(self: *Run, di: usize) void {
+        hostile.undo(self.clients[di], self.daemons[di].settings.queueing);
+        // It takes the download limits of all torrents away.
+        for (self.entries[di]) |*e| e.down_limit = 0;
     }
 
     fn keepPieces(self: *Run, di: usize, age: u64) void {
@@ -992,7 +999,7 @@ pub const Run = struct {
             } else false;
             if (settled and e.unsure) {
                 // A strange value may have stayed.
-                if (self.hostile) hostile.undo(client, client.daemon.settings.queueing);
+                if (self.hostile) self.undoHostile(di);
                 e.shown = null;
                 e.category = gpa.dupe(u8, row.get("category").?.string) catch @panic("OOM");
                 e.unsure = false;
@@ -1169,7 +1176,7 @@ pub const Run = struct {
         for (self.crafted.items) |x| self.clients[x.di].post("/api/v2/torrents/delete", "hashes={s}&deleteFiles=true", .{&x.hex});
         for (self.clients, 0..) |c, i| {
             if (self.hostile) {
-                hostile.undo(c, self.daemons[i].settings.queueing);
+                self.undoHostile(i);
                 for (self.torrents) |t| hostile.undoFiles(c, t);
             }
             for (self.entries[i], 0..) |*e, k| {

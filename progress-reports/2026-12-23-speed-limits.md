@@ -26,3 +26,4 @@
 
 - A web seed run that fails does not get its bytes back, so a broken web seed slows a limited download.
 - The simulator does not check upload limits.
+- Not about limits, but found by the simulator on the way (`sim-daemon -- --seed 872`): a move renames a file, and then the sync of the target folder fails because of a bad disk. The move counts as failed and the torrent keeps its old folder, but the file is in the new one. The torrent stops with `FileNotFound`, and a resume does not help (`src/storage/move_job.zig`, stage `fsync_dir`).
