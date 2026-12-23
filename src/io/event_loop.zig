@@ -930,9 +930,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn addTorrentContext(self: *Self, tc: TorrentContext) !TorrentId {
-            const torrent_id = if (self.free_torrent_ids.pop()) |free_id|
-                free_id
-            else blk: {
+            const torrent_id = self.takeFreeTorrentId() orelse blk: {
                 const new_id: TorrentId = @intCast(self.torrents.items.len);
                 try self.torrents.append(self.allocator, null);
                 break :blk new_id;
@@ -947,6 +945,19 @@ pub fn EventLoopOf(comptime IO: type) type {
             try self.active_torrent_ids.append(self.allocator, torrent_id);
             self.torrent_count += 1;
             return torrent_id;
+        }
+
+        /// Reuse a removed torrent's id, but only once no work started for the
+        /// old torrent can still complete: it would be charged to the new one.
+        fn takeFreeTorrentId(self: *Self) ?TorrentId {
+            const id = self.free_torrent_ids.getLastOrNull() orelse return null;
+            if (self.syncs_in_flight > 0) return null;
+            if (self.hasher) |h| if (h.hasPendingWork()) return null;
+            var writes = self.pending_writes.valueIterator();
+            while (writes.next()) |w| if (w.torrent_id == id) return null;
+            for (self.pending_reads.items) |r| if (r.torrent_id == id) return null;
+            for (&self.web_seed_slots) |*s| if (s.state != .free and s.torrent_id == id) return null;
+            return self.free_torrent_ids.pop();
         }
 
         /// Check whether peer discovery (DHT, PEX, LSD) is allowed for a torrent.

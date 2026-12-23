@@ -112,6 +112,10 @@ const World = struct {
 
     /// Connect a peer that has every piece. Returns its slot.
     fn connectSeeder(self: *World, t: *Torrent) !u16 {
+        return self.connectPeerWith(t, &all_pieces);
+    }
+
+    fn connectPeerWith(self: *World, t: *Torrent, pieces: *const [1]u8) !u16 {
         const arena = self.arena.allocator();
         const fds = try self.el.io.createSocketpair();
         const peer = try arena.create(SimPeer);
@@ -124,7 +128,7 @@ const World = struct {
             .peer_id = @splat(7),
             .piece_count = piece_count,
             .piece_size = piece_size,
-            .bitfield = &all_pieces,
+            .bitfield = pieces,
             .piece_data = &t.data,
             .rng = &self.rng,
         });
@@ -322,4 +326,22 @@ test "a recheck that cannot read the disk stops the torrent and forgets no piece
     t.session.unpause();
     try w.waitAttached(t);
     try testing.expectEqual(.seeding, t.stats().state);
+}
+
+test "a write that outlives its torrent does not count for the next one" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    w.el.io.config.faults.write_latency_ns = std.time.ns_per_s;
+    const removed = try w.add("removed.bin");
+    _ = try w.connectSeeder(removed);
+    try w.pump(5);
+    try testing.expect(w.el.pending_writes.count() > 0);
+    removed.session.stop();
+
+    const next = try w.add("next.bin");
+    try testing.expect(w.el.pending_writes.count() > 0);
+    try w.pump(40);
+    try testing.expectEqual(0, w.el.pending_writes.count());
+    try testing.expectEqual(0, next.stats().pieces_have);
 }
