@@ -155,13 +155,16 @@ fn runChurn(shell: *Shell, dir: []const u8) !void {
     std.debug.print("disturbed with the leechers at {d:.2}, {d:.2} and {d:.2}\n", .{
         try leechers[0].progress(), try leechers[1].progress(), try leechers[2].progress(),
     });
-    if (try leechers[0].progress() > 0.95) return error.TooLateToDisturb;
+    const before = try leechers[0].progress();
+    if (before > 0.95) return error.TooLateToDisturb;
     seeders[1].crash();
     leechers[0].stop();
     try leechers[0].start();
     // It has forgotten the torrent (scenario torrent-list), but not its pieces.
     try leechers[0].add(fixture);
-    try leechers[0].waitForProgress(0.2, 20);
+    // The seeder stands still, so this is what the leecher kept. It may have
+    // lost pieces that were not on disk yet.
+    try leechers[0].waitForProgress(before * 0.9, 20);
     try seeders[0].process.?.thaw();
 
     for (&leechers) |*node| try node.waitForProgress(1, 120);
