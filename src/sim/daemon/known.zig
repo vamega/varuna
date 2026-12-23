@@ -21,4 +21,7 @@ pub const Known = struct {
     /// `loadTransferStats` leaves its statement open. From the second time that
     /// a torrent is loaded, SQLite then refuses to save its pieces.
     unsaved_pieces: bool = false,
+    /// At the end of a piece, a peer is asked for the same block again and
+    /// again, because block stealing does not remember what it asked for.
+    repeated_requests: bool = false,
 };

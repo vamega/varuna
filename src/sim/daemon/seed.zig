@@ -81,6 +81,11 @@ const Connection = struct {
     metadata_id: u8 = 0,
     /// Changes when a choke drops the requests that were not answered.
     round: u32 = 0,
+    /// How often this connection was asked for each block (piece and offset).
+    asked: std.AutoHashMapUnmanaged([2]u32, u32) = .empty,
+
+    /// A block may be lost by a choke or a recheck, so once is not enough.
+    const ask_limit = 10;
 
     const Later = struct {
         c: *Connection,
@@ -208,6 +213,15 @@ const Connection = struct {
                 if (index >= t.pieceCount() or want == 0 or want > 128 * 1024 or @as(u64, begin) + want > t.piece(index).len)
                     self.broken("request for piece {d}, offset {d}, length {d}", .{ index, begin, want });
                 if (self.seed.observe) |f| f(self.tcp.remote_ip, t, .{ .request = index });
+                if (!self.choking) {
+                    const times = self.asked.getOrPutValue(gpa, .{ index, begin }, 0) catch @panic("OOM");
+                    times.value_ptr.* += 1;
+                    if (times.value_ptr.* > ask_limit and w.known.repeated_requests) w.fail("asked-again", "{d}.{d}.{d}.{d} asked {s} {d} times on one connection for piece {d}, offset {d}, of torrent {d}", .{
+                        self.tcp.remote_ip[0], self.tcp.remote_ip[1], self.tcp.remote_ip[2], self.tcp.remote_ip[3],
+                        self.seed.host.name,   times.value_ptr.*,     index,                 begin,
+                        t.index,
+                    });
+                }
                 if (!self.choking) self.later(w.between(ms, self.seed.delay), .{ .block = .{ .index = index, .begin = begin, .len = want, .round = self.round } });
             },
             20 => if (body.len > 0) self.extended(t, body[0], body[1..]),
