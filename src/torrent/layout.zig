@@ -632,7 +632,7 @@ test "each file knows where it holds a piece" {
     const files = [_]metainfo.Metainfo.File{
         .{ .length = 3, .path = &.{"a"} },
         .{ .length = 9, .path = &.{"b"} },
-        .{ .length = 1, .path = &.{"c"} },
+        .{ .length = 1, .path = &.{"c"}, .padding_before = 3 },
         .{ .length = 2, .path = &.{"d"} },
     };
     var v2_files: [files.len]metainfo.V2File = undefined;
@@ -645,7 +645,7 @@ test "each file knows where it holds a piece" {
             .comment = null,
             .name = "root",
             .piece_length = 4,
-            .pieces = if (version == .v1) &@as([80]u8, @splat('a')) else "",
+            .pieces = if (version == .v1) &@as([100]u8, @splat('a')) else "",
             .files = @constCast(&files),
             .version = version,
             .file_tree_v2 = if (version == .v2) &v2_files else null,
