@@ -82,7 +82,9 @@ pub const TokenBucket = struct {
 
         const add_clamped: u64 = @intCast(@min(add, self.capacity));
         self.tokens = @min(self.tokens +| add_clamped, self.capacity);
-        self.last_refill_ns = now_ns;
+        // Keep the time that did not make a whole token for the next refill.
+        const spent_ns = std.math.divCeil(u128, add * std.time.ns_per_s, self.rate) catch unreachable;
+        self.last_refill_ns = last + @as(u64, @intCast(spent_ns));
     }
 
     /// Try to consume `amount` tokens at `now_ns`.
@@ -304,4 +306,24 @@ test "refill across the t=0 anchor seeds rather than crediting" {
     // 100 ms later — 100 tokens.
     bucket.refillAt(100 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(u64, 100), bucket.tokens);
+}
+
+test "an idle bucket holds no more than one second of credit" {
+    var bucket = TokenBucket.init(1_000);
+    try std.testing.expectEqual(@as(u64, 1_000), bucket.availableAt(0));
+    try std.testing.expectEqual(@as(u64, 1_000), bucket.availableAt(500 * std.time.ns_per_ms));
+    try std.testing.expectEqual(@as(u64, 1_000), bucket.availableAt(60 * std.time.ns_per_s));
+}
+
+test "frequent refills give the configured rate" {
+    // A refill every 1.9 ms earns 1.9 bytes. The fraction must not be lost.
+    var bucket = TokenBucket.init(1_000);
+    var now: u64 = 1;
+    var used = bucket.consumeAt(1_000, now) - 1_000;
+    while (now < 10 * std.time.ns_per_s) {
+        now += 1_900_000;
+        used += bucket.consumeAt(1_000, now);
+    }
+    const earned = now / std.time.ns_per_ms;
+    try std.testing.expect(used <= earned and used + 1 >= earned);
 }
