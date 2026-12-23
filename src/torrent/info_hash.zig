@@ -22,106 +22,19 @@ pub fn computeV2(torrent_bytes: []const u8) ![32]u8 {
     return digest;
 }
 
+const Scanner = @import("../net/bencode_scanner.zig").BencodeScanner(error{InvalidBencode});
+
+/// The bytes come from anyone, and nothing has checked them yet.
 pub fn findInfoBytes(torrent_bytes: []const u8) ![]const u8 {
-    var index: usize = 0;
-    try expectByte(torrent_bytes, &index, 'd');
-
-    while (true) {
-        const next = peek(torrent_bytes, index) orelse return error.UnexpectedEndOfStream;
-        if (next == 'e') {
-            return error.MissingInfoDictionary;
-        }
-
-        const key = try parseByteString(torrent_bytes, &index);
-        const value_start = index;
-        try skipValue(torrent_bytes, &index);
-
-        if (std.mem.eql(u8, key, "info")) {
-            return torrent_bytes[value_start..index];
-        }
+    var scanner: Scanner = .init(torrent_bytes);
+    scanner.expectByte('d') catch return error.UnexpectedByte;
+    while (scanner.peek() != 'e') {
+        const key = try scanner.parseBytes();
+        const value_start = scanner.pos;
+        try scanner.skipValue();
+        if (std.mem.eql(u8, key, "info")) return torrent_bytes[value_start..scanner.pos];
     }
-}
-
-fn skipValue(input: []const u8, index: *usize) !void {
-    const next = peek(input, index.*) orelse return error.UnexpectedEndOfStream;
-    switch (next) {
-        'i' => {
-            index.* += 1;
-            while (peek(input, index.*)) |byte| {
-                index.* += 1;
-                if (byte == 'e') return;
-            }
-            return error.UnexpectedEndOfStream;
-        },
-        'l' => {
-            index.* += 1;
-            while (true) {
-                const inner = peek(input, index.*) orelse return error.UnexpectedEndOfStream;
-                if (inner == 'e') {
-                    index.* += 1;
-                    return;
-                }
-                try skipValue(input, index);
-            }
-        },
-        'd' => {
-            index.* += 1;
-            while (true) {
-                const inner = peek(input, index.*) orelse return error.UnexpectedEndOfStream;
-                if (inner == 'e') {
-                    index.* += 1;
-                    return;
-                }
-                _ = try parseByteString(input, index);
-                try skipValue(input, index);
-            }
-        },
-        '0'...'9' => {
-            _ = try parseByteString(input, index);
-        },
-        else => return error.InvalidBencodeValue,
-    }
-}
-
-fn parseByteString(input: []const u8, index: *usize) ![]const u8 {
-    const length_start = index.*;
-    while (peek(input, index.*)) |byte| {
-        if (byte == ':') break;
-        if (!std.ascii.isDigit(byte)) return error.InvalidByteStringLength;
-        index.* += 1;
-    }
-
-    if (peek(input, index.*) == null) {
-        return error.UnexpectedEndOfStream;
-    }
-
-    const length_bytes = input[length_start..index.*];
-    if (length_bytes.len == 0) {
-        return error.InvalidByteStringLength;
-    }
-
-    index.* += 1;
-    const length = try std.fmt.parseUnsigned(usize, length_bytes, 10);
-    const start = index.*;
-    const end = start + length;
-    if (end > input.len) {
-        return error.UnexpectedEndOfStream;
-    }
-
-    index.* = end;
-    return input[start..end];
-}
-
-fn expectByte(input: []const u8, index: *usize, expected: u8) !void {
-    if (peek(input, index.*) != expected) {
-        return error.UnexpectedByte;
-    }
-    index.* += 1;
-}
-
-fn peek(input: []const u8, index: usize) ?u8 {
-    if (index >= input.len) return null;
-    return input[index];
+    return error.MissingInfoDictionary;
 }
 
 test "find raw info dictionary bytes" {
@@ -155,4 +68,20 @@ test "compute v2 info hash matches direct sha256 of raw info bytes" {
     Sha256.hash(expected_info, &expected, .{});
 
     try std.testing.expectEqual(expected, try computeV2(input));
+}
+
+test "deep nesting is an error and does not use up the stack" {
+    // An upload can have 4 MiB, metadata from peers 10 MiB.
+    const input = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(input);
+    @memset(input, 'l');
+    @memcpy(input[0..7], "d4:info");
+    try std.testing.expectError(error.InvalidBencode, findInfoBytes(input));
+    for (input[7..], 0..) |*byte, i| byte.* = "d1:a"[i % 4];
+    try std.testing.expectError(error.InvalidBencode, findInfoBytes(input));
+}
+
+test "a string length past the end of the address space is an error" {
+    try std.testing.expectError(error.InvalidBencode, findInfoBytes("d18446744073709551610:"));
+    try std.testing.expectError(error.InvalidBencode, findInfoBytes("d4:infod18446744073709551610:"));
 }
