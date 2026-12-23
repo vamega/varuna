@@ -161,9 +161,8 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             // libtorrent refuses a new connection from an address and port that it
             // still has one with (`peer_list::update_peer_port`). It reads at its
             // speed limit, so it sees the end of the old one late. varuna would
-            // connect again only after 30 s. A uTP connection does not end until
-            // the bug `utp_close` is fixed.
-            if (cell.transport == .tcp) try qbt.waitUntilAlone();
+            // connect again only after 30 s.
+            try qbt.waitUntilAlone();
             try node.startAgain();
             if (cell.varuna == .seeds) try node.waitForProgress(1, 30);
             restarted = true;

@@ -178,7 +178,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         varuna.process.printLogs();
         return error.ApiDiffers;
     }
-    if (!keep) shell.removeTree(work_dir);
+    if (keep) shell.temp_dirs.clearRetainingCapacity();
     std.debug.print("api compatibility check passed: {d} values are equal\n", .{comparison.equal});
 }
 
