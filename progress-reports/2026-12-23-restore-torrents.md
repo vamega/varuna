@@ -45,4 +45,3 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 - The torrent list reaches the 64 MiB limit of a request somewhere between 6,000 and 10,000 torrents.
 - One row for each finished piece makes the database large: 672 MiB for the 5,000 torrents.
 - `queue_positions` and `info_hash_v2` are no longer used by the daemon.
-- AGENTS.md still describes the shared `ResumeDb` connection, which is gone.
