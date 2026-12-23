@@ -96,6 +96,8 @@ const left_out = [_]LeftOut{
         "test-kqueue-posix-io", "test-kqueue-posix-io-bridge", "test-kqueue-mmap-io", "test-kqueue-mmap-io-bridge",
     }, .exist_here = builtin.os.tag == .macos },
     .{ .reason = "exists only on aarch64", .steps = &.{"test-sha1-aarch64"}, .exist_here = builtin.cpu.arch == .aarch64 },
+    .{ .reason = "a part of `zig build test`; `sim-daemon` runs more seeds", .steps = &.{"test-sim-daemon"}, .exist_here = builtin.os.tag == .linux },
+    .{ .reason = "looks for new bugs as long as it may; `sim-daemon` runs fixed seeds", .steps = &.{ "sim-daemon-long", "sim-daemon-build" }, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "uses public swarms, so its result depends on others", .steps = &.{ "perf-real-torrents", "perf-real-torrent-parity", "test-e2e-downloads" } },
     .{ .reason = "needs Docker; the qBittorrent cells cover more", .steps = &.{"test-docker-conformance"} },
     .{ .reason = "a measurement, which other checks would disturb", .steps = &.{ "bench", "perf-workload", "perf-swarm-backends", "perf-stat", "perf-record", "trace-syscalls", "measure-tui", "perf-history" } },
@@ -205,6 +207,8 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.items.appendSlice(shell.arena.allocator(), try swarm_scenarios.checkList(shell));
     if (mode == .quick) return list.items.items;
 
+    // It starts no new seed after a minute.
+    if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "1", "--keep-going", "--require" });
     try list.step("test-swarm-backends");
     try list.step("test-large-transfer");
     try list.step("soak-test");

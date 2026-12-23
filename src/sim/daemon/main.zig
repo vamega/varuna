@@ -276,6 +276,21 @@ fn pick(runs: []Covered) void {
     std.debug.print("\n", .{});
 }
 
+/// The command that repeats one run.
+fn printCommand(args: Args, seed: u64, only: ?[]const u32) void {
+    std.debug.print("  zig build sim-daemon -- --seed {d}", .{seed});
+    var separator: []const u8 = " --with ";
+    inline for (comptime std.meta.fieldNames(Known)) |name| if (@field(args.known, name)) {
+        std.debug.print("{s}{s}", .{ separator, name });
+        separator = ",";
+    };
+    if (only) |list| {
+        std.debug.print(" --only {s}", .{if (list.len == 0) "none" else ""});
+        for (list, 0..) |op, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ",", op });
+    }
+    std.debug.print("\n", .{});
+}
+
 fn runMany(args: Args, dir: []const u8) u8 {
     const started = seconds();
     var children: std.ArrayList(Child) = .empty;
@@ -354,7 +369,10 @@ fn runMany(args: Args, dir: []const u8) u8 {
         for (list.items[0..@min(12, list.items.len)]) |s| std.debug.print(" {d}", .{s});
         std.debug.print("\n", .{});
     }
-    if (failures > 0) std.debug.print("Repeat one with --seed N, or make it shorter with --shrink N.\n", .{});
+    if (signatures.count() > 0) {
+        std.debug.print("To repeat them, or with --shrink instead of --seed to make them shorter:\n", .{});
+        for (signatures.values()) |list| printCommand(args, list.items[0], args.only);
+    }
     if (args.pick) pick(covered.items);
     if (args.require and missing) {
         std.debug.print("FAIL: these never happened, so the run proves nothing about them:", .{});
@@ -397,10 +415,8 @@ fn shrink(args: Args, seed: u64, dir: []const u8) u8 {
             } else at = end;
         }
     }
-    std.debug.print("{s}\n\nThe shortest run found:\n  zig build sim-daemon -- --seed {d} --only ", .{ best.tail(), seed });
-    if (kept.items.len == 0) std.debug.print("none", .{});
-    for (kept.items, 0..) |op, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ",", op });
-    std.debug.print("\n", .{});
+    std.debug.print("{s}\n\nThe shortest run found:\n", .{best.tail()});
+    printCommand(args, seed, kept.items);
     return 1;
 }
 

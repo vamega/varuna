@@ -14,14 +14,15 @@ together, and above all that good things still happen after trouble.
 | Command | What it does |
 |---|---|
 | `zig build test-sim-daemon` | 7 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
+| `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
 | `zig build sim-daemon -- --shrink 42` | Leaves out operations while the same check fails, then prints the short command |
 | `zig build sim-daemon -- --seed 42 --only 3,5 --verbose` | A short run with everything that happens |
 | `zig build sim-daemon -- --seeds 1..400 --pick` | Names few short seeds in which every kind of event happens |
 
-A failure prints the check, the last events, the settings and the list of
-operations. A seed keeps its meaning only while the daemon does the same things
+A failure prints the check, the last events, the settings, the list of
+operations and the command that repeats it. A seed keeps its meaning only while the daemon does the same things
 at the same times, so note the commit with the seed.
 
 **When `test-sim-daemon` says that something never happened**, and the change is
