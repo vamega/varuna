@@ -52,9 +52,9 @@ const left_out = [_]LeftOut{
         "test-memory-seed-spans",
         "test-memory-storage-partial-submit",
         "test-memory-udp-host-overflow",
+        "test-io-random",
         "test-metadata-fetch",
         "test-metadata-fetch-live-buggify",
-        "test-metadata-fetch-shared",
         "test-move-job",
         "test-peer-mode-regression",
         "test-peer-policy",
@@ -69,6 +69,8 @@ const left_out = [_]LeftOut{
         "test-safety",
         "test-seed-serve-after-free",
         "test-sim",
+        "test-sim-executors",
+        "test-sim-hostility",
         "test-sim-io",
         "test-sim-io-durability",
         "test-sim-mse-handshake",
@@ -128,7 +130,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     };
     try checks.run(shell, title, try checksFor(shell, zig_exe, mode), .{
         .log_dir = try checks.newLogDir(shell, "verify"),
-        .jobs = try shell.envInt(usize, "JOBS", if (mode == .small) 1 else @min(6, @max(1, cores / 2))),
+        .jobs = try shell.envInt(usize, "JOBS", if (mode == .small) 1 else @min(3, @max(1, cores / 2))),
         .timeout_seconds = if (mode == .small) 3600 else 900,
     });
 }
@@ -203,6 +205,8 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.step("test-swarm-backends");
     try list.step("test-large-transfer");
     try list.step("soak-test");
+    try list.step("test-magnets");
+    list.last().programs = &.{"qbittorrent-nox"};
     try list.step("test-qbittorrent");
     list.last().programs = &.{"qbittorrent-nox"};
     return list.items.items;
