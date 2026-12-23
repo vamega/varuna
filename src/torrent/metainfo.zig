@@ -310,21 +310,28 @@ pub fn parseWithOptions(
 }
 
 fn addPieceLayers(allocator: std.mem.Allocator, v2_files: []V2File, layers: []const bencode.Value.Entry, piece_length: u32) !void {
-    var by_root: std.StringHashMapUnmanaged([]const u8) = .empty;
+    const Layer = struct { hashes: []const [32]u8, is_checked: bool = false };
+    var by_root: std.StringHashMapUnmanaged(Layer) = .empty;
     defer by_root.deinit(allocator);
-    for (layers) |layer| try by_root.put(allocator, layer.key, try expectBytes(layer.value));
+    for (layers) |entry| {
+        const bytes = try expectBytes(entry.value);
+        if (bytes.len % 32 != 0) return error.InvalidPieceLayer;
+        try by_root.put(allocator, entry.key, .{ .hashes = std.mem.bytesAsSlice([32]u8, bytes) });
+    }
 
     const padding = merkle.emptyPieceHash(piece_length);
     for (v2_files) |*file| {
         if (file.length <= piece_length) continue;
-        const layer = by_root.get(&file.pieces_root) orelse continue;
-        if (layer.len % 32 != 0) return error.InvalidPieceLayer;
-        const hashes = std.mem.bytesAsSlice([32]u8, layer);
-        if (hashes.len != try std.math.divCeil(u64, file.length, piece_length)) return error.InvalidPieceLayer;
-        var tree = try merkle.MerkleTree.fromPieceHashesPadded(allocator, hashes, padding);
-        defer tree.deinit();
-        if (!std.mem.eql(u8, &tree.root(), &file.pieces_root)) return error.InvalidPieceLayer;
-        file.piece_layer = hashes;
+        const layer = by_root.getPtr(&file.pieces_root) orelse continue;
+        if (layer.hashes.len != try std.math.divCeil(u64, file.length, piece_length)) return error.InvalidPieceLayer;
+        // Many files may have the same root, and a layer may be large.
+        if (!layer.is_checked) {
+            var tree = try merkle.MerkleTree.fromPieceHashesPadded(allocator, layer.hashes, padding);
+            defer tree.deinit();
+            if (!std.mem.eql(u8, &tree.root(), &file.pieces_root)) return error.InvalidPieceLayer;
+            layer.is_checked = true;
+        }
+        file.piece_layer = layer.hashes;
     }
 }
 
@@ -726,6 +733,26 @@ test "the piece layer of a v2 file must lead to its root" {
     var wrong = with_layer.*;
     wrong[wrong.len - 3] ^= 1;
     try std.testing.expectError(error.InvalidPieceLayer, parse(std.testing.allocator, &wrong));
+}
+
+test "the piece layer of many files with one root is checked once" {
+    const layer = [_][32]u8{ @splat('a'), @splat('b') };
+    const length = 64 * 1024;
+    const root = merkle.hashPair(layer[0], layer[1]);
+    const layers = [_]bencode.Value.Entry{.{ .key = &root, .value = .{ .bytes = std.mem.asBytes(&layer) } }};
+    var files: [100]V2File = @splat(.{ .path = &.{}, .length = length, .pieces_root = root });
+    var allocations: [2]usize = undefined;
+    for (&allocations, [_]usize{ 1, files.len }) |*count, n| {
+        var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        try addPieceLayers(counting.allocator(), files[0..n], &layers, length / 2);
+        count.* = counting.allocations;
+        for (files[0..n]) |file| try std.testing.expectEqual(&layer, file.piece_layer.?[0..2]);
+    }
+    try std.testing.expectEqual(allocations[0], allocations[1]);
+
+    // The number of pieces is still checked for each file.
+    files[1].length = length + 1;
+    try std.testing.expectError(error.InvalidPieceLayer, addPieceLayers(std.testing.allocator, &files, &layers, length / 2));
 }
 
 test "parse hybrid torrent" {
