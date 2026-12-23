@@ -35,7 +35,36 @@ pub const ParsedResponse = struct {
     }
 };
 
-pub fn appendRequest(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), request: Request) !void {
+/// Rejects a value that could end its line early and so add a header, or
+/// split the request line. Every request that varuna sends is written here.
+fn validateRequest(request: Request) error{InvalidRequest}!void {
+    for ([_][]const u8{ request.method, request.path, request.host }) |token| {
+        if (token.len == 0) return error.InvalidRequest;
+        for (token) |c| if (c <= ' ' or c == 0x7f) return error.InvalidRequest;
+    }
+    try validateHeader("Connection", request.connection);
+    try validateHeader("User-Agent", request.user_agent);
+    if (request.content_type) |value| try validateHeader("Content-Type", value);
+    if (request.cookie) |value| try validateHeader("Cookie", value);
+    for (request.extra_headers) |header| {
+        if (header.name.len == 0) continue;
+        try validateHeader(header.name, header.value);
+    }
+}
+
+fn validateHeader(name: []const u8, value: []const u8) error{InvalidRequest}!void {
+    for (name) |c| if (c <= ' ' or c == 0x7f or c == ':') return error.InvalidRequest;
+    // A value may contain spaces and tabs.
+    for (value) |c| if ((c < ' ' and c != '\t') or c == 0x7f) return error.InvalidRequest;
+}
+
+/// Writes nothing if the request is invalid.
+pub fn appendRequest(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    request: Request,
+) error{ InvalidRequest, OutOfMemory }!void {
+    try validateRequest(request);
     try buf.print(allocator, "{s} {s} HTTP/1.1\r\n", .{ request.method, request.path });
     try buf.print(allocator, "Host: {s}\r\n", .{request.host});
     try buf.print(allocator, "Connection: {s}\r\n", .{request.connection});
@@ -242,6 +271,77 @@ test "appendRequest includes method body content type cookie and custom headers"
             "dht=false",
         buf.items,
     );
+}
+
+test "appendRequest rejects every control byte and space outside header values" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+
+    const good = Request{ .host = "h", .path = "/p" };
+    for (0..256) |byte| {
+        const c: u8 = @intCast(byte);
+        const text = [_]u8{ 'a', c, 'b' };
+        const is_control = c < ' ' or c == 0x7f;
+
+        var in_token = [_]Request{ good, good, good };
+        in_token[0].method = &text;
+        in_token[1].path = &text;
+        in_token[2].host = &text;
+        for (in_token) |request| {
+            buf.clearRetainingCapacity();
+            if (is_control or c == ' ') {
+                try std.testing.expectError(error.InvalidRequest, appendRequest(allocator, &buf, request));
+                try std.testing.expectEqual(0, buf.items.len);
+            } else try appendRequest(allocator, &buf, request);
+        }
+
+        var in_value = [_]Request{ good, good, good, good, good };
+        in_value[0].content_type = &text;
+        in_value[1].cookie = &text;
+        in_value[2].connection = &text;
+        in_value[3].user_agent = &text;
+        in_value[4].extra_headers = &.{.{ .name = "X", .value = &text }};
+        for (in_value) |request| {
+            buf.clearRetainingCapacity();
+            if (is_control and c != '\t') {
+                try std.testing.expectError(error.InvalidRequest, appendRequest(allocator, &buf, request));
+            } else try appendRequest(allocator, &buf, request);
+        }
+    }
+    try std.testing.expectError(error.InvalidRequest, appendRequest(allocator, &buf, .{
+        .host = "h",
+        .path = "/p",
+        .extra_headers = &.{.{ .name = "X: y\r\nZ", .value = "" }},
+    }));
+}
+
+test "a URL from a torrent, magnet or redirect cannot add a header" {
+    const announce = @import("../tracker/announce.zig");
+    const magnet = @import("../torrent/magnet.zig");
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const evil = "http://t:1/x HTTP/1.1\r\nX-Injected: yes\r\nX-Rest: ";
+    const uri = "magnet:?xt=urn:btih:0102030405060708091011121314151617181920" ++
+        "&tr=http://t:1/x%20HTTP/1.1%0D%0AX-Injected:%20yes%0D%0AX-Rest:%20";
+    const from_magnet = (try magnet.parse(arena, uri)).trackers[0];
+    try std.testing.expectEqualStrings(evil, from_magnet);
+    const announce_url = try announce.buildUrl(arena, .{
+        .announce_url = from_magnet,
+        .info_hash = @splat(0),
+        .peer_id = @splat(0),
+        .port = 1,
+        .left = 1,
+    });
+
+    var buf = std.ArrayList(u8).empty;
+    for ([_][]const u8{ announce_url, evil, "http://t:1/redirected\nX-Injected: yes" }) |url| {
+        const parsed = try parseUrl(url);
+        try std.testing.expectError(error.InvalidRequest, appendRequest(arena, &buf, .{ .host = parsed.host, .path = parsed.path }));
+    }
 }
 
 test "parseResponse returns status headers and complete body" {

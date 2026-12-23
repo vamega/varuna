@@ -937,8 +937,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.completeSlot(slot_idx, .{ .err = error.TlsWriteFailed });
                 return;
             });
-            self.buildRequest(slot) catch {
-                self.completeSlot(slot_idx, .{ .err = error.OutOfMemory });
+            self.buildRequest(slot) catch |err| {
+                self.completeSlot(slot_idx, .{ .err = err });
                 return;
             };
             // Encrypt the request.
@@ -1024,8 +1024,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         }
 
         fn buildAndSendRequest(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
-            self.buildRequest(slot) catch {
-                self.completeSlot(slot_idx, .{ .err = error.OutOfMemory });
+            self.buildRequest(slot) catch |err| {
+                self.completeSlot(slot_idx, .{ .err = err });
                 return;
             };
             if (slot.send_buf.items.len == 0) {
