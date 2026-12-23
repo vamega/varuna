@@ -274,5 +274,3 @@ const Manager = struct {
         return info;
     }
 };
-    }
-};
