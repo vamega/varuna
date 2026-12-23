@@ -175,6 +175,8 @@ const World = struct {
     fn keepDiskContents(self: *World, t: *Torrent) !void {
         const started = t.session.started.? catch return; // The files did not open.
         const fd = started.shared_fds.?[0];
+        // The start worker does this to the real file.
+        defer self.el.io.dropPageCache(fd);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
         if (self.el.io.file_state.fetchRemove(t.fd)) |kv| try self.el.io.file_state.put(fd, kv.value);
@@ -259,10 +261,6 @@ test "pieces covered by a failed fsync are not trusted after resume" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
-    // Known bug: when the page cache still holds the lost bytes, the check
-    // after a resume passes, and the pieces are recorded although they are not
-    // on the disk. Remove this line when the check bypasses the cache.
-    w.el.io.config.hostility.stale_cache = 0;
     const t = try w.add("sync.bin");
     // Only the first fsync fails, as on Linux: a second one would succeed
     // although the data is lost.
