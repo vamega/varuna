@@ -2769,7 +2769,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             var durable_pieces = std.ArrayList(u32).empty;
             defer durable_pieces.deinit(self.allocator);
             sel.drainDurableResumePieces(tid, self.allocator, &durable_pieces) catch return;
-            for (durable_pieces.items) |piece_index| rw.recordPiece(piece_index) catch {};
+            const pt = &(self.piece_tracker orelse return);
+            for (durable_pieces.items) |piece_index| {
+                // A recheck may have found it broken since it was written.
+                if (!pt.isPieceComplete(piece_index)) continue;
+                rw.recordPiece(piece_index) catch {};
+            }
         }
 
         /// Flush pending resume writes to SQLite, including lifetime

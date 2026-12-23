@@ -55,6 +55,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         failure: ?disk_failure.Failure = null,
         complete_pieces: Bitfield,
         bytes_complete: u64 = 0,
+        /// Pieces that were downloaded, verified and written during the
+        /// recheck. They count as complete whatever it read: it may have read
+        /// them before they were there.
+        written: Bitfield,
 
         // Resume fast path
         known_complete: ?*const Bitfield,
@@ -132,6 +136,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             const piece_count = session.pieceCount();
             var complete_pieces = try Bitfield.init(allocator, piece_count);
             errdefer complete_pieces.deinit(allocator);
+            var written = try Bitfield.init(allocator, piece_count);
+            errdefer written.deinit(allocator);
 
             const v2_files = try initV2FileRechecks(allocator, session);
             errdefer if (v2_files) |states| deinitV2FileRechecks(allocator, states);
@@ -145,6 +151,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .hasher = hasher,
                 .torrent_id = torrent_id,
                 .complete_pieces = complete_pieces,
+                .written = written,
                 .known_complete = known_complete,
                 .v2_files = v2_files,
                 .piece_count = piece_count,
@@ -375,6 +382,11 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             slot.buf = null;
         }
 
+        /// The torrent finished downloading this piece while it is rechecked.
+        pub fn notePieceWritten(self: *Self, piece_index: u32) void {
+            self.written.set(piece_index) catch {};
+        }
+
         /// Called when a hasher result arrives for a recheck piece.
         /// Updates the complete_pieces bitfield and advances the pipeline.
         pub fn handleHashResult(
@@ -490,6 +502,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 self.v2_files = null;
             }
             self.complete_pieces.deinit(self.allocator);
+            self.written.deinit(self.allocator);
             if (self.open_count) |n| n.* -= 1;
             self.allocator.destroy(self);
         }
@@ -880,6 +893,11 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     self.pieces_done += 1;
                 }
                 self.done = true;
+                for (0..self.piece_count) |i| {
+                    const piece_index: u32 = @intCast(i);
+                    if (self.written.has(piece_index) and !self.complete_pieces.has(piece_index))
+                        self.markPieceComplete(piece_index);
+                }
                 if (self.failure == null) log.info("recheck complete: {d}/{d} pieces valid, {d} bytes", .{
                     self.complete_pieces.count,
                     self.piece_count,

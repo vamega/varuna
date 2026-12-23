@@ -89,9 +89,7 @@ pub fn DiskOpOf(comptime EL: type) type {
             if (self.isWanted()) self.submit() else self.finish(false);
         }
 
-        /// False once the torrent was removed or has failed. The id cannot
-        /// belong to another torrent, because it is not reused before this op
-        /// is done.
+        /// False once the torrent was removed or has failed.
         fn isWanted(self: *Self) bool {
             const tc = self.el.getTorrentContext(self.torrent_id) orelse return false;
             return tc.disk.failure == null;

@@ -841,6 +841,7 @@ const FakeEventLoop = struct {
     hasher: ?*FakeHasher = null,
     accounted_download_bytes: u64 = 0,
     draining: bool = false,
+    rechecks: std.ArrayList(*@import("recheck.zig").AsyncRecheck) = .empty,
     /// The pieces that the handler wanted to write to disk.
     written: Bitfield = undefined,
 

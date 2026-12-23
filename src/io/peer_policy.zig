@@ -50,6 +50,8 @@ pub fn tryAssignPieces(self: anytype) void {
     // During graceful shutdown drain, don't claim new pieces
     if (self.draining) return;
 
+    refillWaitingPeers(self);
+
     var i: usize = 0;
     while (i < self.idle_peers.items.len) {
         const slot = self.idle_peers.items[i];
@@ -83,6 +85,11 @@ pub fn tryAssignPieces(self: anytype) void {
             continue;
         };
 
+        if (resumeAbandonedPiece(self, slot, pt)) {
+            self.unmarkIdle(slot);
+            continue;
+        }
+
         const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;
         const piece_index = pt.claimPiece(peer_bf) orelse {
             // No fresh piece is available for this peer. Fall back to joining
@@ -105,6 +112,41 @@ pub fn tryAssignPieces(self: anytype) void {
         // Successfully assigned -- remove from idle list.
         self.unmarkIdle(slot);
     }
+}
+
+/// A peer that has asked for its share of a piece waits. When another peer
+/// leaves the piece, its blocks and its share are free again, and nothing else
+/// would tell the peers that wait. The same goes for a speed limit that ends.
+fn refillWaitingPeers(self: anytype) void {
+    if (!self.refill_needed) return;
+    self.refill_needed = false;
+    for (self.active_peer_slots.items) |slot| {
+        const peer = &self.peers[slot];
+        if (peer.state != .active_recv_header and peer.state != .active_recv_body) continue;
+        if (peer.current_piece == null or peer.peer_choking or peer.inflight_requests > 0) continue;
+        tryFillPipeline(self, slot) catch |err| {
+            log.debug("refill failed for slot {d}: {s}", .{ slot, @errorName(err) });
+        };
+    }
+}
+
+/// Continue a piece that all its peers have left, before starting a new one.
+/// Otherwise peers that choke us now and then leave many of them behind, each
+/// with a buffer.
+pub fn resumeAbandonedPiece(self: anytype, slot: u16, pt: *PieceTracker) bool {
+    const peer = &self.peers[slot];
+    const peer_bf = if (peer.availability) |*bf| bf else return false;
+    const dp = blk: {
+        var it = self.downloading_pieces.valueIterator();
+        while (it.next()) |dp_ptr| {
+            const dp = dp_ptr.*;
+            if (dp.peer_count == 0 and dp.torrent_id == peer.torrent_id and
+                peer_bf.has(dp.piece_index) and pt.needsPiece(dp.piece_index)) break :blk dp;
+        }
+        return false;
+    };
+    joinPieceDownload(self, slot, dp) catch return false;
+    return true;
 }
 
 /// Try to join an existing DownloadingPiece that the peer can contribute
@@ -254,6 +296,7 @@ pub fn detachPeerFromDownloadingPiece(self: anytype, peer: *Peer) void {
     const slot = peerSlot(self, peer);
     dp.releaseBlocksForPeer(slot);
     if (dp.peer_count > 0) dp.peer_count -= 1;
+    self.refill_needed = true;
     peer.downloading_piece = null;
     peer.piece_buf = null;
 
@@ -266,6 +309,16 @@ pub fn detachPeerFromDownloadingPiece(self: anytype, peer: *Peer) void {
         }
         dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     }
+}
+
+/// Detach a peer that stays connected from its current piece.
+pub fn leaveCurrentPiece(self: anytype, peer: *Peer) void {
+    if (peer.downloading_piece == null) return;
+    detachPeerFromDownloadingPiece(self, peer);
+    peer.current_piece = null;
+    peer.blocks_received = 0;
+    peer.blocks_expected = 0;
+    peer.pipeline_sent = 0;
 }
 
 /// Detach a peer from its next_downloading_piece.
@@ -295,6 +348,7 @@ fn detachPeerFromPrefetchSlot(self: anytype, peer: *Peer, idx: usize) void {
     const slot = peerSlot(self, peer);
     dp.releaseBlocksForPeer(slot);
     if (dp.peer_count > 0) dp.peer_count -= 1;
+    self.refill_needed = true;
     clearPrefetchSlot(peer, idx);
 
     if (dp.peer_count == 0 and dp.blocks_received == 0) {
@@ -491,7 +545,10 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
     // adding up to 40ms latency per CQE batch when combined with Nagle.
 
     // Skip filling pipeline when download is throttled
-    if (self.isDownloadThrottled(peer.torrent_id)) return;
+    if (self.isDownloadThrottled(peer.torrent_id)) {
+        self.refill_needed = true;
+        return;
+    }
 
     const tc = self.getTorrentContext(peer.torrent_id) orelse return;
     const sess = tc.session orelse return;
@@ -941,7 +998,9 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
         }
 
         // Submit to background hasher thread (non-blocking)
-        h.submitVerify(slot, piece_index, piece_buf, hash, peer.torrent_id) catch {
+        h.submitVerifyEx(slot, piece_index, piece_buf, hash, peer.torrent_id, .{
+            .slot_generation = self.slot_generations[slot],
+        }) catch {
             cleanupCompletionFailure(self, peer, dp, pt, piece_index);
             return;
         };
@@ -1193,7 +1252,7 @@ pub fn processHashResults(self: anytype) void {
             // Skip web seed sentinel slots -- those use WebSeedManager.
             if (!isWebSeedSentinelSlot(result.slot)) {
                 const contributor = &self.peers[result.slot];
-                if (contributor.state != .free and contributor.torrent_id == torrent_id) {
+                if (contributor.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
                     rewardPeerTrust(contributor);
                 }
             }
@@ -1232,7 +1291,7 @@ pub fn processHashResults(self: anytype) void {
             // WebSeedManager.markFailure with its own backoff.
             if (!isWebSeedSentinelSlot(result.slot)) {
                 const contributor = &self.peers[result.slot];
-                if (contributor.state != .free and contributor.torrent_id == torrent_id) {
+                if (contributor.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
                     const should_ban = penalizePeerTrust(contributor);
                     if (should_ban) {
                         log.warn("banning peer {f} (slot {d}): trust_points={d}, hashfails={d}", .{
@@ -1747,6 +1806,10 @@ pub fn onPieceVerifiedAndPersisted(
     const sess: *session_mod.Session = @constCast(sess_const);
     const pt = tc.piece_tracker orelse return;
 
+    for (self.rechecks.items) |rc| {
+        if (rc.session == sess_const) rc.notePieceWritten(piece_index);
+    }
+
     // v2/hybrid: drop any cached Merkle tree for the file containing
     // this piece if all of that file's pieces are now complete. Per-file
     // `pieces_root` (32 bytes) stays in metainfo; only the derived
@@ -1933,6 +1996,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         downloading_pieces: dp_mod.DownloadingPieceMap = .{},
         torrent_context: FakeTorrentContext,
         sent_bytes: usize = 0,
+        refill_needed: bool = false,
 
         fn isDownloadThrottled(_: *@This(), _: u32) bool {
             return false;
