@@ -42,8 +42,12 @@ const metrics = [_]Metric{
     .{ .id = "cpu_leech", .title = "CPU time of the leecher", .unit = "s/GB" },
     .{ .id = "memory_seed", .title = "Peak memory of the seeder", .unit = "MiB" },
     .{ .id = "memory_leech", .title = "Peak memory of the leecher", .unit = "MiB" },
-    .{ .id = "syscalls_seed", .title = "System calls of the seeder", .unit = "calls/MB" },
-    .{ .id = "syscalls_leech", .title = "System calls of the leecher", .unit = "calls/MB" },
+    // Kept apart from the counts of perf: strace also sees the start of the daemon,
+    // and slows it. On one build the two differed by 0 to 3 %.
+    .{ .id = "syscalls_seed", .title = "System calls of the seeder, under strace", .unit = "calls/MB" },
+    .{ .id = "syscalls_leech", .title = "System calls of the leecher, under strace", .unit = "calls/MB" },
+    .{ .id = "perf_syscalls_seed", .title = "System calls of the seeder", .unit = "calls/MB" },
+    .{ .id = "perf_syscalls_leech", .title = "System calls of the leecher", .unit = "calls/MB" },
     .{ .id = "idle_cpu", .title = std.fmt.comptimePrint("CPU of an idle daemon with {d} torrents", .{idle_torrents}), .unit = "% of a core" },
     .{ .id = "idle_memory", .title = std.fmt.comptimePrint("Memory of an idle daemon with {d} torrents", .{idle_torrents}), .unit = "MiB" },
     .{ .id = "binary_size", .title = "Size of the daemon", .unit = "MiB" },
@@ -54,6 +58,7 @@ const usage_text =
     \\  --runs N     transfers to measure (default 7)
     \\  --report     only write the page and compare the last measurement
     \\  --discard    measure and compare, but do not add to the history
+    \\  --strace     count system calls with strace too, not only if perf may not
     \\
 ;
 
@@ -61,6 +66,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     var runs: usize = 7;
     var only_report = false;
     var discard = false;
+    var with_strace = false;
     var zig_exe: []const u8 = "zig";
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -75,6 +81,8 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
             only_report = true;
         } else if (std.mem.eql(u8, args[i], "--discard")) {
             discard = true;
+        } else if (std.mem.eql(u8, args[i], "--strace")) {
+            with_strace = true;
         } else {
             std.debug.print("unknown argument: {s}\n{s}", .{ args[i], usage_text });
             return error.InvalidArgument;
@@ -95,7 +103,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     try parseHistory(arena, text, &history);
     if (!only_report) {
         const old = history.items.len;
-        try measure(shell, zig_exe, runs, &history);
+        try measure(shell, zig_exe, runs, with_strace, &history);
         if (!discard) {
             var lines: std.ArrayList(u8) = .empty;
             for (history.items[old..]) |row| try lines.appendSlice(arena, try formatRow(arena, row));
@@ -341,7 +349,7 @@ const MetricId = blk: {
     break :blk @Enum(u8, .exhaustive, &names, &std.simd.iota(u8, metrics.len));
 };
 
-fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, history: *std.ArrayList(Row)) !void {
+fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, history: *std.ArrayList(Row)) !void {
     const arena = shell.arena.allocator();
     const prefix = try shell.path(&.{ shell.root, "perf/output/release" });
     std.debug.print("building the release version\n", .{});
@@ -362,7 +370,7 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, history: *std.ArrayL
 
     // The first run fills the caches of the kernel and is not counted.
     for (0..runs + 1) |i| {
-        const result = try transfer(shell, dir, fixture, null);
+        const result = try transfer(shell, dir, fixture, .none);
         std.debug.print("run {d}: {d:.0} MiB/s\n", .{ i, result.throughput });
         if (i == 0) continue;
         try samples.getPtr(.throughput).append(arena, result.throughput);
@@ -371,13 +379,22 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, history: *std.ArrayL
         try samples.getPtr(.memory_seed).append(arena, result.seeder.peak_mib);
         try samples.getPtr(.memory_leech).append(arena, result.leecher.peak_mib);
     }
-    // Counting makes every call slower, so it gets runs of its own.
-    if (try harness.findExecutable(shell, "strace") == null) {
-        std.debug.print("strace is missing, so system calls are not counted\n", .{});
-    } else for (0..3) |i| {
-        const result = try transfer(shell, dir, fixture, i);
-        try samples.getPtr(.syscalls_seed).append(arena, result.seeder.syscalls / (1000 * payload_gb));
-        try samples.getPtr(.syscalls_leech).append(arena, result.leecher.syscalls / (1000 * payload_gb));
+    // Runs of their own, since strace makes every call slower.
+    const with_perf = try perfCanCount(shell);
+    if (!with_perf) std.debug.print("perf may not count system calls here, see perf/README.md\n", .{});
+    if (with_perf) for (0..3) |_| {
+        const result = try transfer(shell, dir, fixture, .perf);
+        try samples.getPtr(.perf_syscalls_seed).append(arena, result.seeder.syscalls / (1000 * payload_gb));
+        try samples.getPtr(.perf_syscalls_leech).append(arena, result.leecher.syscalls / (1000 * payload_gb));
+    };
+    if (!with_perf or with_strace) {
+        if (try harness.findExecutable(shell, "strace") == null) {
+            std.debug.print("strace is missing, so it does not count system calls\n", .{});
+        } else for (0..3) |_| {
+            const result = try transfer(shell, dir, fixture, .strace);
+            try samples.getPtr(.syscalls_seed).append(arena, result.seeder.syscalls / (1000 * payload_gb));
+            try samples.getPtr(.syscalls_leech).append(arena, result.leecher.syscalls / (1000 * payload_gb));
+        }
     }
     try measureIdle(shell, dir, &samples);
     const size = try fs.cwd().statFile(program);
@@ -414,9 +431,12 @@ fn memoryDir(shell: *Shell) ![]const u8 {
 const Usage = struct { cpu_seconds: f64 = 0, peak_mib: f64 = 0, syscalls: f64 = 0 };
 const Transfer = struct { throughput: f64, seeder: Usage, leecher: Usage };
 
-/// Moves the payload from one fresh daemon to another. With `count_calls`, strace
-/// counts the system calls of both, from start to stop.
-fn transfer(shell: *Shell, parent: []const u8, fixture: Fixture, count_calls: ?usize) !Transfer {
+/// What counts the system calls of both daemons, until they have stopped: strace
+/// from their first call on, perf from when their API answers.
+const Counter = enum { none, strace, perf };
+
+/// Moves the payload from one fresh daemon to another.
+fn transfer(shell: *Shell, parent: []const u8, fixture: Fixture, counter: Counter) !Transfer {
     const dir = try shell.path(&.{ parent, "run" });
     defer shell.removeTree(dir);
     const quiet: Node.Options = .{ .transport = "tcp_only", .encryption = "disabled", .disable_trackers = true };
@@ -425,7 +445,7 @@ fn transfer(shell: *Shell, parent: []const u8, fixture: Fixture, count_calls: ?u
         var options = quiet;
         options.bind_address = address;
         node.* = try .create(shell, dir, name, fixture, options);
-        if (count_calls != null) node.prefix = try shell.arena.allocator().dupe([]const u8, &.{
+        if (counter == .strace) node.prefix = try shell.arena.allocator().dupe([]const u8, &.{
             "strace", "-D", "-f", "-c", "-o", try countPath(shell, node),
         });
     }
@@ -435,9 +455,20 @@ fn transfer(shell: *Shell, parent: []const u8, fixture: Fixture, count_calls: ?u
     // The seeder uses the payload in place.
     seeder.data_dir = fixture.root;
     seeder.config.data_dir = fixture.root;
+    var perfs: [2]Shell.ManagedProcess = undefined;
+    var attached: usize = 0;
+    defer for (perfs[0..attached]) |*perf| perf.stop();
     try seeder.start();
+    if (counter == .perf) {
+        perfs[0] = try attachPerf(shell, seeder);
+        attached = 1;
+    }
     try seeder.addAndCheck(fixture, 1);
     try leecher.start();
+    if (counter == .perf) {
+        perfs[1] = try attachPerf(shell, leecher);
+        attached = 2;
+    }
     try leecher.add(fixture);
     try leecher.waitUntilActive();
 
@@ -455,15 +486,96 @@ fn transfer(shell: *Shell, parent: []const u8, fixture: Fixture, count_calls: ?u
         .peak_mib = try statusMib(shell, node, "VmHWM:"),
     };
     try shell.exec(&.{ "cmp", try shell.path(&.{ fixture.root, "payload.bin" }), try shell.path(&.{ leecher.data_dir, "payload.bin" }) }, .{});
-    for (&nodes, &usage) |*node, *u| {
+    for (&nodes, &usage, &perfs) |*node, *u, *perf| {
         node.stop();
-        if (count_calls != null) u.syscalls = try countedCalls(shell, node);
+        switch (counter) {
+            .none => {},
+            .strace => u.syscalls = try countedCalls(shell, node),
+            .perf => {
+                // perf ends with the daemon, and then writes its count.
+                const term = try perf.wait();
+                if (term != .exited or term.exited != 0) return error.PerfFailed;
+                const text = try fs.cwd().readFileAlloc(shell.arena.allocator(), try countPath(shell, node), mib);
+                u.syscalls = try parsePerfCount(text);
+            },
+        }
     }
     return .{ .throughput = @as(f64, payload_bytes / mib) / seconds, .seeder = usage[0], .leecher = usage[1] };
 }
 
 fn countPath(shell: *Shell, node: *const Node) ![]const u8 {
     return try shell.path(&.{ node.dir, "calls.txt" });
+}
+
+const perf_event = "raw_syscalls:sys_enter";
+
+/// Whether this user may read the trace events of the kernel. Most may not.
+fn perfCanCount(shell: *Shell) !bool {
+    if (try harness.findExecutable(shell, "perf") == null) return false;
+    const result = shell.execCapture(&.{ "perf", "stat", "-x,", "-e", perf_event, "true" }, .{ .quiet = true }) catch |err| switch (err) {
+        error.CommandFailed => return false,
+        else => return err,
+    };
+    result.deinit(shell.allocator);
+    return true;
+}
+
+/// Counts the calls of a running daemon until it ends. perf cannot start the
+/// daemon itself: SIGTERM would then end perf before it writes the count.
+fn attachPerf(shell: *Shell, node: *const Node) !Shell.ManagedProcess {
+    const pid = node.process.?.child.id.?;
+    var perf = try shell.spawnLogged(&.{ "perf", "stat", "-x,", "-e", perf_event, "-o", try countPath(shell, node), "-p", try shell.fmt("{d}", .{pid}) }, .{
+        .stdout_log = try shell.path(&.{ node.dir, "perf.stdout.log" }),
+        .stderr_log = try shell.path(&.{ node.dir, "perf.stderr.log" }),
+    });
+    errdefer perf.stop();
+    // It opens an event for each thread, and the threads of a daemon that has
+    // started stay the same.
+    const deadline = Shell.nowSeconds() + 20;
+    while (Shell.nowSeconds() < deadline) : (thread.sleep(10 * std.time.ns_per_ms)) {
+        if (perf.hasExited()) break;
+        const threads = try countEntries(try shell.fmt("/proc/{d}/task", .{pid}), null);
+        if (try countEntries(try shell.fmt("/proc/{d}/fd", .{perf.child.id.?}), "perf_event") >= threads) return perf;
+    }
+    perf.printLogs();
+    return error.PerfDidNotAttach;
+}
+
+/// Counts the entries of a directory, or only the links to a target with `target`
+/// in its name.
+fn countEntries(path: []const u8, target: ?[]const u8) !usize {
+    var dir = try fs.cwd().openDir(path, .{ .iterate = true });
+    defer dir.close();
+    var entries = dir.iterate();
+    var count: usize = 0;
+    while (try entries.next()) |entry| {
+        if (target) |wanted| {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            // The file may have been closed since.
+            const link = dir.readLink(entry.name, &buffer) catch continue;
+            if (std.mem.indexOf(u8, link, wanted) == null) continue;
+        }
+        count += 1;
+    }
+    return count;
+}
+
+/// Reads the output of `perf stat -x,`: `29258,,raw_syscalls:sys_enter,3012345,100.00,,`.
+fn parsePerfCount(text: []const u8) !f64 {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, perf_event) == null) continue;
+        var fields = std.mem.splitScalar(u8, line, ',');
+        // `<not counted>` is not a number.
+        return std.fmt.parseFloat(f64, fields.first()) catch error.BadPerfCount;
+    }
+    return error.BadPerfCount;
+}
+
+test "a count of perf is read, and a missing one is an error" {
+    try std.testing.expectEqual(29258, try parsePerfCount("# started on Wed\n\n29258,,raw_syscalls:sys_enter,3,100.00,,\n"));
+    try std.testing.expectError(error.BadPerfCount, parsePerfCount("<not counted>,,raw_syscalls:sys_enter,0,100.00,,\n"));
+    try std.testing.expectError(error.BadPerfCount, parsePerfCount("# started on Wed\n"));
 }
 
 /// Reads the last line of `strace -c`: `100.00 1.234567 12 98765 123 total`.

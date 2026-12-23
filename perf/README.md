@@ -54,6 +54,25 @@ These commands build `varuna` first and then run it under the selected tool. Pas
 
 System calls, CPU time and memory are steady enough to compare on a machine that does other work. Throughput is not: between 61 and 148 MiB/s on the same build at a load of 2.5 per core. Set a baseline on a quiet machine.
 
+System calls are counted with `perf stat` where the user may read the trace events of the kernel, else with strace. `-- --strace` counts with both. The two have separate charts.
+
+### Which Tool For System Calls
+
+| Question | Tool |
+|---|---|
+| Does every file and network call go through the ring? | strace, through `zig build test-syscalls`. It misses no call, and shows the file and the stack of each. |
+| How many calls? | `perf stat -e raw_syscalls:sys_enter -p PID`. It is exact and does not slow the daemon. |
+| Which calls, and how long do they take? | `perf trace -s`, which can lose events under load, or `bpftrace` as root. |
+
+200,000 tiny calls of `dd` took 0.05 s alone and under `perf stat`, 0.4 s under `perf trace` (which lost 0.2 % of them), and 2.3 s under strace. Do not start a daemon with `perf stat`: SIGTERM ends perf before it writes the count. Attach with `-p`.
+
+`perf` needs these settings, which last until the next boot. They let the group `wheel` read the trace events, and every user measure the kernel:
+
+```bash
+sudo mount -o remount,mode=750,gid=wheel /sys/kernel/tracing
+sudo sysctl kernel.perf_event_paranoid=1
+```
+
 ## Live Swarm Backend Perf
 
 Use `perf-swarm-backends` when comparing the production Linux daemon backends through the real swarm path instead of synthetic CPU-only workloads.
