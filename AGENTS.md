@@ -121,6 +121,7 @@ Core commands:
 - `zig build perf-real-torrents -- ...`
 - `zig build perf-real-torrent-parity -- ...`
 - `zig build test-web-seed-e2e`
+- `zig build test-properties` (`-Dproperty-cases=N` for more inputs; a failure prints the command that repeats it)
 - `zig build sim-daemon -- --seed N` / `--shrink N` (repeat or shorten a failure of the whole-daemon simulation)
 - `zig build sim-daemon-long` (new seeds for 10 minutes; run it after changes to sessions, peers or trackers)
 - `zig build test-ctl-e2e`
@@ -222,6 +223,8 @@ Keep the suite cheap to build and run:
 - Wait for the event a test needs instead of sleeping. `tests/rpc_poll.zig` does this for `ApiServer` tests.
 - Simulation tests use `Hasher.simInit`, not hasher threads, so that results do not depend on machine speed.
 - Do not pass `-fno-llvm` on aarch64: Zig 0.17.1 then uses memory without limit.
+
+Property tests are in `tests/properties/` and use Hegel, a test-only dependency. Run them in `nix develop`, which sets `VARUNA_LIBHEGEL`; elsewhere they are skipped with a message. For a new parser, round trip or state machine, add a property and a mutant in `tests/mutants.zon` that makes it fail. Keep one input cheap, because shortening repeats it thousands of times.
 
 ## Commits And PRs
 Use short imperative commit subjects, for example `storage: add piece file mapper`. Keep commits scoped to one subsystem. PRs should include intent, design tradeoffs, test coverage, and benchmark deltas for performance-sensitive changes.

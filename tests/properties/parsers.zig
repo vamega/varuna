@@ -1,0 +1,190 @@
+//! Every parser of outside bytes, on rude input. None may crash, hang, leak or
+//! take much more memory than the input has.
+
+const std = @import("std");
+const varuna = @import("varuna");
+const hegel = @import("hegel");
+const harness = @import("harness.zig");
+const inputs = @import("inputs.zig");
+const Allocator = std.mem.Allocator;
+const TestCase = hegel.TestCase;
+const gen = hegel.gen;
+const net = varuna.net;
+const http_text = net.http_text;
+
+/// An input is at most a kilobyte, and an entry of a parsed value is larger than
+/// its shortest text.
+const max_bytes = 64 * 1024;
+
+/// `parse(allocator, input)` may only run out of memory for a good reason.
+fn survives(src: std.builtin.SourceLocation, comptime Input: type, comptime parse: anytype) !void {
+    try harness.check(src, struct {
+        fn property(tc: *TestCase) !void {
+            try harness.call(tc, max_bytes, run, .{try tc.draw(Input{})});
+        }
+        fn run(a: Allocator, input: []const u8) !void {
+            const result: anyerror!void = parse(a, input);
+            result catch |err| if (err == error.OutOfMemory) return err;
+        }
+    }.property);
+}
+
+test "any answer of an HTTP tracker is survived" {
+    try survives(@src(), inputs.BencodeText, struct {
+        fn parse(a: Allocator, input: []const u8) !void {
+            if (varuna.tracker.scrape.parseScrapeResponse(a, input, @splat(0))) |_| {} else |err| if (err == error.OutOfMemory) return err;
+            varuna.tracker.announce.freeResponse(a, try varuna.tracker.announce.parseResponse(a, input));
+        }
+    }.parse);
+}
+
+test "any answer of a UDP tracker is survived" {
+    try survives(@src(), inputs.Text, struct {
+        fn parse(a: Allocator, input: []const u8) !void {
+            const udp = varuna.tracker.udp;
+            // The first four bytes say what it is.
+            for (0..4) |action| {
+                const packet = try std.mem.concat(a, u8, &.{ &.{ 0, 0, 0, @intCast(action) }, input });
+                defer a.free(packet);
+                _ = udp.ConnectResponse.decode(packet) catch {};
+                _ = udp.ErrorResponse.decode(packet) catch {};
+                _ = udp.parseErrorMessage(packet);
+                if (udp.AnnounceResponse.decode(packet)) |response| {
+                    if (response.parsePeers(a)) |peers| a.free(peers) else |err| if (err == error.OutOfMemory) return err;
+                } else |_| {}
+                if (udp.ScrapeResponse.decodeHeader(packet)) |response| {
+                    for (0..30) |i| _ = udp.ScrapeResponse.parseEntry(response.entry_data, i) catch {};
+                } else |_| {}
+            }
+        }
+    }.parse);
+}
+
+test "any DHT message is survived" {
+    const Message = struct {
+        pub const Value = []const u8;
+        pub fn generate(_: @This(), tc: *TestCase) hegel.DrawError![]const u8 {
+            // A key is there, and a text may be longer than the message.
+            const start = try tc.draw(gen.sampledFrom([]const u8, &.{ "", "", "d1:t", "d1:t9:", "d1:y999:" }));
+            return inputs.concat(tc, &.{ start, try tc.draw(inputs.BencodeText{}) });
+        }
+    };
+    try survives(@src(), Message, struct {
+        fn parse(_: Allocator, input: []const u8) !void {
+            _ = try varuna.dht.krpc.parse(input);
+        }
+    }.parse);
+}
+
+test "any extension message of a peer is survived" {
+    try survives(@src(), inputs.BencodeText, struct {
+        fn parse(a: Allocator, input: []const u8) !void {
+            _ = net.extensions.decodeExtensionHandshake(input) catch {};
+            if (net.ut_metadata.decode(a, input)) |message| {
+                std.debug.assert(message.data_offset <= input.len);
+            } else |_| {}
+            var message = try net.pex.parsePexMessage(a, input);
+            message.deinit(a);
+        }
+    }.parse);
+}
+
+test "any uTP packet is survived" {
+    try survives(@src(), inputs.Text, struct {
+        fn parse(_: Allocator, input: []const u8) !void {
+            _ = net.utp.Header.decode(input);
+            const sack = net.utp.SelectiveAck.decode(input) orelse return;
+            for (0..256) |bit| _ = sack.isAcked(@intCast(bit));
+        }
+    }.parse);
+}
+
+test "any magnet link is survived" {
+    const Link = struct {
+        pub const Value = []const u8;
+        pub fn generate(_: @This(), tc: *TestCase) hegel.DrawError![]const u8 {
+            const parts = [_][]const u8{
+                "&",                                                    "xt=urn:btih:", "0123456789abcdef0123456789ABCDEF01234567",
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",                     "dn=",          "tr=",
+                "xt=urn:btih:0123456789abcdef0123456789ABCDEF01234567", "=",            "%4",
+            };
+            const words = try tc.draw(gen.lists(gen.sampledFrom([]const u8, &parts), .{ .max_size = 10 }));
+            return inputs.concat(tc, &.{ "magnet:?", inputs.concat(tc, words), try tc.draw(inputs.Text{}) });
+        }
+    };
+    try survives(@src(), Link, struct {
+        fn parse(a: Allocator, input: []const u8) !void {
+            (try varuna.torrent.magnet.parse(a, input)).deinit(a);
+        }
+    }.parse);
+}
+
+test "any HTTP head is survived" {
+    const Head = struct {
+        pub const Value = []const u8;
+        pub fn generate(_: @This(), tc: *TestCase) hegel.DrawError![]const u8 {
+            const parts = [_][]const u8{
+                "\r\n",               "HTTP/1.1 200 OK\r\n", "HTTP/1.1 ",            "HTTP/",      ":",
+                "Content-Length: ",   "5\r\n",               "+5\r\n",               " ",          "chunked",
+                "Transfer-Encoding:", ",",                   "99999999999999999999", "location: ", "Connection: close\r\n",
+            };
+            // The first space comes after the head, and the text ends there.
+            if (try tc.draw(gen.weightedBooleans(0.1))) {
+                return inputs.concat(tc, &.{ "HTTP/1.1\r\n\r\n", try tc.draw(gen.sampledFrom([]const u8, &.{ "", " ", " 2", " 200" })) });
+            }
+            const words = try tc.draw(gen.lists(gen.sampledFrom([]const u8, &parts), .{ .max_size = 20 }));
+            return inputs.concat(tc, &.{ inputs.concat(tc, words), try tc.draw(inputs.Text{}) });
+        }
+    };
+    try survives(@src(), Head, struct {
+        fn parse(_: Allocator, input: []const u8) !void {
+            _ = http_text.contentLength(input) catch {};
+            _ = http_text.isChunked(input) catch {};
+            _ = varuna.io.http_parse.parseConnectionClose(input);
+            _ = try varuna.io.http_parse.parseResponse(input);
+        }
+    }.parse);
+}
+
+test "a form with files comes back as it was written" {
+    const Part = varuna.rpc.multipart.Part;
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const quoted = try tc.draw(gen.booleans());
+            const boundary = try tc.draw(gen.sampledFrom([]const u8, &.{ "x", "----WebKitFormBoundaryabc", "a'b.c" }));
+            const texts = try tc.draw(gen.lists(inputs.Text{}, .{ .min_size = 1, .max_size = 4 }));
+            const parts = inputs.oom(tc.allocator().alloc(Part, texts.len));
+            for (parts, texts, 0..) |*part, text, i| {
+                const file = try tc.draw(gen.booleans());
+                part.* = .{
+                    .name = ([_][]const u8{ "torrents", "savepath", "name", "" })[i],
+                    .filename = if (file) "name=a;b.torrent" else null,
+                    .content_type = if (file) "application/x-bittorrent" else null,
+                    .data = text,
+                };
+                // A client chooses a boundary that is not in the data.
+                try tc.assume(std.mem.find(u8, text, inputs.concat(tc, &.{ "--", boundary })) == null);
+            }
+            const after = try tc.draw(gen.sampledFrom([]const u8, &.{ "", "; charset=utf-8", " ;charset=utf-8" }));
+            const quote = if (quoted) "\"" else "";
+            const content_type = inputs.concat(tc, &.{ "multipart/form-data; boundary=", quote, boundary, quote, after });
+            try harness.call(tc, max_bytes, same, .{ tc, content_type, boundary, parts });
+        }
+        fn same(a: Allocator, tc: *TestCase, content_type: []const u8, boundary: []const u8, parts: []const Part) !void {
+            var out: std.Io.Writer.Allocating = .init(a);
+            defer out.deinit();
+            const w = &out.writer;
+            for (parts) |part| {
+                try w.print("--{s}\r\nContent-Disposition: form-data; name=\"{s}\"", .{ boundary, part.name });
+                if (part.filename) |name| try w.print("; filename=\"{s}\"", .{name});
+                if (part.content_type) |text| try w.print("\r\nContent-Type: {s}", .{text});
+                try w.print("\r\n\r\n{s}\r\n", .{part.data});
+            }
+            try w.print("--{s}--\r\n", .{boundary});
+            const parsed = try varuna.rpc.multipart.parse(a, content_type, out.written());
+            defer varuna.rpc.multipart.freeParts(a, parsed);
+            try tc.expectEqual(parts.len, parsed.len);
+            try std.testing.expectEqualDeep(parts, parsed);
+        }
+    }.property);
+}

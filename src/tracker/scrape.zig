@@ -13,15 +13,16 @@ pub const ScrapeResult = struct {
 };
 
 /// Derive the scrape URL from an announce URL by replacing the last
-/// occurrence of "announce" in the path with "scrape".
+/// word "announce" of the path with "scrape".
 /// Returns null if the announce URL does not contain "announce" in
-/// the expected position (after the last '/').
+/// the expected position (after the last '/' of the path).
 pub fn deriveScrapeUrl(allocator: std.mem.Allocator, announce_url: []const u8) !?[]u8 {
-    // Find the last occurrence of "/announce" in the URL.
     // Per BEP 48 / convention, only the path component after the last '/'
     // that starts with "announce" is replaced.
     const needle = "announce";
-    const last_slash = std.mem.lastIndexOfScalar(u8, announce_url, '/') orelse return null;
+    // A passkey in the query can have a '/' too.
+    const path_end = std.mem.indexOfAny(u8, announce_url, "?#") orelse announce_url.len;
+    const last_slash = std.mem.lastIndexOfScalar(u8, announce_url[0..path_end], '/') orelse return null;
 
     const after_slash = announce_url[last_slash + 1 ..];
     if (!std.mem.startsWith(u8, after_slash, needle)) return null;
@@ -44,8 +45,9 @@ pub fn buildScrapeUrl(allocator: std.mem.Allocator, announce_url: []const u8, in
     var url = std.Io.Writer.Allocating.init(allocator);
     defer url.deinit();
 
-    try url.writer.writeAll(std.mem.sliceTo(base, '#'));
-    try url.writer.writeByte(if (std.mem.indexOfScalar(u8, base, '?') == null) '?' else '&');
+    const front = std.mem.sliceTo(base, '#');
+    try url.writer.writeAll(front);
+    try url.writer.writeByte(if (std.mem.indexOfScalar(u8, front, '?') == null) '?' else '&');
     var query = http_text.FormWriter{ .w = &url.writer };
     try query.field("info_hash", &info_hash);
 
@@ -106,6 +108,12 @@ fn expectU32(value: bencode.Value) !u32 {
 }
 
 // ── Tests ────────────────────────────────────────────────
+
+test "a slash in the query does not hide the word to replace" {
+    const url = (try deriveScrapeUrl(std.testing.allocator, "http://t.example/announce?key=a/b")).?;
+    defer std.testing.allocator.free(url);
+    try std.testing.expectEqualStrings("http://t.example/scrape?key=a/b", url);
+}
 
 test "derive scrape url from announce url" {
     const alloc = std.testing.allocator;

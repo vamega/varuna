@@ -317,6 +317,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             const client = &self.clients[slot];
             client.fd = accepted_fd;
             client.recv_offset = 0;
+            client.request_len = 0;
 
             self.submitRecv(slot) catch {
                 self.closeClient(slot);
@@ -457,6 +458,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                     return .disarm;
                 }
                 releaseClientResponse(self, client);
+                dropRequest(client);
                 if (client.recv_offset > 0) {
                     self.processBufferedRequest(slot);
                 } else {
@@ -568,12 +570,7 @@ pub fn ApiServerOf(comptime IO: type) type {
 
             client.keep_alive = parsed.request.keep_alive;
 
-            const remaining = client.recv_offset - parsed.consumed_len;
-            if (remaining > 0) {
-                const storage = recvStorage(client);
-                std.mem.copyForwards(u8, storage[0..remaining], storage[parsed.consumed_len .. parsed.consumed_len + remaining]);
-            }
-            client.recv_offset = remaining;
+            client.request_len = parsed.consumed_len;
 
             // Stage 2 zero-alloc: route handler allocations through the per-slot
             // bump arena. Reset before each call — guaranteed safe at this entry
@@ -693,6 +690,10 @@ pub const ApiClient = struct {
     recv_buf: ?[]u8 = null,
     recv_inline: [recv_buf_size]u8 = undefined,
     recv_offset: usize = 0,
+    /// The request that is being answered, at the start of the buffer. It stays
+    /// there until the answer is sent, because the handler and the answer use
+    /// its bytes.
+    request_len: usize = 0,
     header_buf: ?[]u8 = null,
     header_inline: [header_buf_size]u8 = undefined,
     header_is_heap: bool = false,
@@ -730,6 +731,14 @@ fn recvStorage(client: *ApiClient) []u8 {
 
 fn recvData(client: *ApiClient) []u8 {
     return recvStorage(client)[0..client.recv_offset];
+}
+
+/// Moves what came after the answered request to the start of the buffer.
+fn dropRequest(client: *ApiClient) void {
+    const rest = recvData(client)[client.request_len..];
+    std.mem.copyForwards(u8, recvStorage(client)[0..rest.len], rest);
+    client.recv_offset = rest.len;
+    client.request_len = 0;
 }
 
 fn ensureRecvCapacity(self: anytype, client: *ApiClient, min_capacity: usize) !void {
