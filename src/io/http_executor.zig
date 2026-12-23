@@ -1444,6 +1444,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             // `result` may point into `recv_buf`, so report before closing.
             var report = result;
             report.handle = slot.job.handle;
+            report.target_bytes_written = slot.target_written;
             slot.job.on_complete(slot.job.context, report);
             // Before closing: the slot keeps `server`.
             if (server_is_down) while (self.queue.takeFrom(self.allocator, slot.server.?)) |job| {
