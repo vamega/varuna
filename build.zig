@@ -420,6 +420,14 @@ pub fn build(b: *std.Build) void {
     test_automation_step.dependOn(&run_automation_tests.step);
     test_step.dependOn(&run_automation_tests.step);
 
+    // Runs every time. As a unit test it would come from the cache after a change
+    // to one of the files that the mutants edit.
+    const check_mutants = b.addRunArtifact(automation_exe);
+    check_mutants.addArgs(&.{ "mutants", "--check" });
+    check_mutants.setCwd(b.path("."));
+    check_mutants.has_side_effects = true;
+    test_step.dependOn(&check_mutants.step);
+
     const ctl_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/ctl/root.zig"),

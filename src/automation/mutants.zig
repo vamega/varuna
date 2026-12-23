@@ -54,11 +54,10 @@ const Queue = struct {
         for (mutant) |edit| {
             const path = try fs.path.join(arena, &.{ dir, edit.file });
             const text = try fs.cwd().readFileAlloc(arena, path, max_file_bytes);
-            if (std.mem.indexOf(u8, text, edit.old) == null) {
+            try self.shell.writeFile(path, try apply(arena, text, edit) orelse {
                 std.debug.print("STALE     {s}: text not found in {s}\n", .{ name, edit.file });
                 return .stale;
-            }
-            try self.shell.writeFile(path, try std.mem.replaceOwned(u8, arena, text, edit.old, edit.new));
+            });
         }
 
         const out = try self.runTests(arena, dir);
@@ -88,7 +87,92 @@ const Queue = struct {
     }
 };
 
-/// Usage: `mutants [--zig-exe PATH] [--jobs N] [NAME...]`
+/// Reads the list and groups it into mutants: runs of edits with the same name.
+fn parse(arena: std.mem.Allocator, source: []const u8) ![]const []const Edit {
+    // Fields that occur twice, as after a bad merge, are an error too.
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const edits = std.zon.parse.fromSlice([]const Edit, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = try arena.dupeSentinel(u8, source, 0),
+        .diagnostics = &diagnostics,
+    }) catch |err| {
+        if (err == error.ParseZon) std.debug.print("{f}\nerror: tests/mutants.zon is not a list of `Edit`\n", .{diagnostics.fmt("tests/mutants.zon")});
+        return err;
+    };
+    var mutants: std.ArrayList([]const Edit) = .empty;
+    var start: usize = 0;
+    while (start < edits.len) {
+        var end = start + 1;
+        while (end < edits.len and std.mem.eql(u8, edits[end].name, edits[start].name)) end += 1;
+        try mutants.append(arena, edits[start..end]);
+        start = end;
+    }
+    return mutants.items;
+}
+
+/// The text of a file after an edit, or null if the edit is stale.
+fn apply(arena: std.mem.Allocator, text: []const u8, edit: Edit) !?[]const u8 {
+    if (std.mem.indexOf(u8, text, edit.old) == null) return null;
+    return try std.mem.replaceOwned(u8, arena, text, edit.old, edit.new);
+}
+
+/// Fails if an edit cannot be applied. This takes no build, so that a stale entry
+/// shows in `zig build test` and not only in the slow run of the mutants.
+fn check(arena: std.mem.Allocator, dir: fs.Dir, source: []const u8) !void {
+    const mutants = try parse(arena, source);
+    if (mutants.len == 0) return error.NoMutants;
+    var originals: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var stale: usize = 0;
+    for (mutants) |mutant| {
+        // An edit may need the text of an earlier one of the same mutant.
+        var edited: std.StringHashMapUnmanaged([]const u8) = .empty;
+        for (mutant, 1..) |edit, next| {
+            const text = edited.get(edit.file) orelse originals.get(edit.file) orelse blk: {
+                const read = dir.readFileAlloc(arena, edit.file, max_file_bytes) catch |err| {
+                    std.debug.print("error: tests/mutants.zon: {s}: cannot read {s}: {t}\n", .{ edit.name, edit.file, err });
+                    stale += 1;
+                    break;
+                };
+                try originals.put(arena, edit.file, read);
+                break :blk read;
+            };
+            if (std.mem.indexOf(u8, text, edit.old) == null) {
+                std.debug.print("error: tests/mutants.zon: {s}: this text is not in {s} any more:\n{s}\n", .{ edit.name, edit.file, edit.old });
+                stale += 1;
+                break;
+            }
+            // Only a later edit needs the result, and a debug build takes long for it.
+            if (next < mutant.len) try edited.put(arena, edit.file, (try apply(arena, text, edit)).?);
+        }
+    }
+    if (stale > 0) return error.StaleMutants;
+}
+
+test "a broken or stale list of mutants is an error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "one two" });
+    var dir = try fs.cwd().openDir(try fs.path.join(arena, &.{ ".zig-cache/tmp", &tmp.sub_path }), .{});
+    defer dir.close();
+
+    const first = ".{.name=\"m\",.file=\"a.zig\",.old=\"one\",.new=\"three\"}";
+    const second = ".{.name=\"m\",.file=\"a.zig\",.old=\"three\",.new=\"four\"}";
+    const other = ".{.name=\"n\",.file=\"a.zig\",.old=\"three\",.new=\"four\"}";
+    try check(arena, dir, ".{" ++ first ++ "}");
+    try check(arena, dir, ".{" ++ first ++ "," ++ second ++ "}");
+    // Another mutant starts from the original file.
+    try std.testing.expectError(error.StaleMutants, check(arena, dir, ".{" ++ first ++ "," ++ other ++ "}"));
+    try std.testing.expectError(error.StaleMutants, check(arena, dir, ".{" ++ second ++ "," ++ first ++ "}"));
+    try std.testing.expectError(error.StaleMutants, check(arena, dir, ".{.{.name=\"m\",.file=\"b.zig\",.old=\"one\",.new=\"\"}}"));
+    // Two entries that a merge has joined.
+    try std.testing.expectError(error.ParseZon, check(arena, dir, ".{" ++ first[0 .. first.len - 1] ++ "," ++ other[2..] ++ "}"));
+}
+
+/// Usage: `mutants [--check] [--zig-exe PATH] [--jobs N] [NAME...]`
 pub fn run(shell: *Shell, args: []const []const u8) !void {
     const arena = shell.arena.allocator();
     var zig_exe: []const u8 = "zig";
@@ -96,7 +180,9 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     var wanted: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--zig-exe") and i + 1 < args.len) {
+        if (std.mem.eql(u8, args[i], "--check")) {
+            return try check(arena, fs.cwd(), try fs.cwd().readFileAlloc(arena, "tests/mutants.zon", max_file_bytes));
+        } else if (std.mem.eql(u8, args[i], "--zig-exe") and i + 1 < args.len) {
             i += 1;
             zig_exe = args[i];
         } else if (std.mem.eql(u8, args[i], "--jobs") and i + 1 < args.len) {
@@ -108,25 +194,9 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     }
 
     const text = try fs.cwd().readFileAlloc(arena, "tests/mutants.zon", max_file_bytes);
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const edits = std.zon.parse.fromSlice([]const Edit, .{
-        .gpa = shell.allocator,
-        .arena = arena,
-        .source = try arena.dupeSentinel(u8, text, 0),
-        .diagnostics = &diagnostics,
-    }) catch |err| {
-        if (err == error.ParseZon) std.debug.print("tests/mutants.zon does not match the fields of `Edit`\n", .{});
-        return err;
-    };
     var mutants: std.ArrayList([]const Edit) = .empty;
-    var start: usize = 0;
-    while (start < edits.len) {
-        var end = start + 1;
-        while (end < edits.len and std.mem.eql(u8, edits[end].name, edits[start].name)) end += 1;
-        if (wanted.items.len == 0 or contains(wanted.items, edits[start].name)) {
-            try mutants.append(arena, edits[start..end]);
-        }
-        start = end;
+    for (try parse(arena, text)) |mutant| {
+        if (wanted.items.len == 0 or contains(wanted.items, mutant[0].name)) try mutants.append(arena, mutant);
     }
     if (mutants.items.len == 0) return error.NoSuchMutant;
 
