@@ -1307,14 +1307,12 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         /// The server closed the connection before the response was complete.
         fn connectionClosed(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             if (!slot.headers_done) return self.connectionFailed(slot, slot_idx, error.ConnectionClosed);
-            switch (slot.framing) {
-                .chunked => |decoder| if (!decoder.hasWholeBody()) {
-                    self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
-                    return;
-                },
-                .until_close, .length => {},
-            }
-            self.finishResponse(slot, slot_idx);
+            const whole = switch (slot.framing) {
+                .chunked => |decoder| decoder.hasWholeBody(),
+                .length => |left| left == 0,
+                .until_close => true,
+            };
+            if (whole) self.finishResponse(slot, slot_idx) else self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
         }
 
         fn finishResponse(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
