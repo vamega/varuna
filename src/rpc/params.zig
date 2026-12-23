@@ -4,6 +4,7 @@
 //! inside an uploaded file therefore cannot set a parameter.
 
 const std = @import("std");
+const http_text = @import("../net/http_text.zig");
 const multipart = @import("multipart.zig");
 const server = @import("server.zig");
 
@@ -102,105 +103,61 @@ pub fn looksLikeJson(body: []const u8) bool {
     return body.len > 0 and (body[0] == '{' or body[0] == '[');
 }
 
-const FormParamEntry = struct {
-    key: []const u8,
-    value: Value,
-
-    const Value = union(enum) {
-        raw: []const u8,
-        decoded: struct {
-            start: usize,
-            len: usize,
-        },
-    };
-};
-
 const FormParams = struct {
     allocator: std.mem.Allocator,
-    entries: std.ArrayList(FormParamEntry) = .empty,
-    decoded: std.ArrayList(u8) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
 
-    fn parse(allocator: std.mem.Allocator, source: []const u8) !FormParams {
+    /// Both are decoded, and owned by the list.
+    const Entry = struct { name: []const u8, value: []const u8 };
+
+    fn parse(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemory}!FormParams {
         var params = FormParams{ .allocator = allocator };
         errdefer params.deinit();
 
-        var pos: usize = 0;
-        while (pos <= source.len) {
-            const rest = source[pos..];
-            const rel_end = std.mem.indexOfScalar(u8, rest, '&');
-            const end = if (rel_end) |idx| pos + idx else source.len;
-            const pair = source[pos..end];
-
-            if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
-                const raw_value = pair[eq + 1 ..];
-                const value: FormParamEntry.Value = if (std.mem.indexOfAny(u8, raw_value, "%+") == null)
-                    .{ .raw = raw_value }
-                else
-                    try params.decodeValue(raw_value);
-                try params.entries.append(allocator, .{
-                    .key = pair[0..eq],
-                    .value = value,
-                });
-            }
-
-            if (rel_end == null) break;
-            pos = end + 1;
+        var pairs = std.mem.splitScalar(u8, source, '&');
+        while (pairs.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            try params.entries.ensureUnusedCapacity(allocator, 1);
+            const name = try decode(allocator, pair[0..eq]);
+            errdefer allocator.free(name);
+            const value = try decode(allocator, pair[eq + 1 ..]);
+            params.entries.appendAssumeCapacity(.{ .name = name, .value = value });
         }
-
         return params;
     }
 
     fn deinit(self: *FormParams) void {
+        for (self.entries.items) |entry| {
+            self.allocator.free(entry.name);
+            self.allocator.free(entry.value);
+        }
         self.entries.deinit(self.allocator);
-        self.decoded.deinit(self.allocator);
     }
 
-    fn get(self: *const FormParams, key: []const u8) ?[]const u8 {
+    fn get(self: *const FormParams, name: []const u8) ?[]const u8 {
         for (self.entries.items) |entry| {
-            if (std.mem.eql(u8, entry.key, key)) return self.valueSlice(entry);
+            if (std.mem.eql(u8, entry.name, name)) return entry.value;
         }
         return null;
     }
 
-    fn valueSlice(self: *const FormParams, entry: FormParamEntry) []const u8 {
-        return switch (entry.value) {
-            .raw => |raw| raw,
-            .decoded => |decoded| self.decoded.items[decoded.start..][0..decoded.len],
-        };
+    /// As in qBittorrent, one malformed escape means that none of the escapes
+    /// in this name or value is decoded: a category "100%%20" stays as typed.
+    fn decode(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+        if (escapesAreValid(text)) return http_text.percentDecode(allocator, text, .space);
+        const out = try allocator.dupe(u8, text);
+        std.mem.replaceScalar(u8, out, '+', ' ');
+        return out;
     }
 
-    fn decodeValue(self: *FormParams, raw: []const u8) !FormParamEntry.Value {
-        const start = self.decoded.items.len;
-        var read_idx: usize = 0;
-
-        while (read_idx < raw.len) {
-            const ch = raw[read_idx];
-            if (ch == '+') {
-                try self.decoded.append(self.allocator, ' ');
-                read_idx += 1;
-                continue;
-            }
-            if (ch == '%' and read_idx + 2 < raw.len) {
-                const hi = std.fmt.charToDigit(raw[read_idx + 1], 16) catch {
-                    try self.decoded.append(self.allocator, ch);
-                    read_idx += 1;
-                    continue;
-                };
-                const lo = std.fmt.charToDigit(raw[read_idx + 2], 16) catch {
-                    try self.decoded.append(self.allocator, ch);
-                    read_idx += 1;
-                    continue;
-                };
-                try self.decoded.append(self.allocator, @intCast((hi << 4) | lo));
-                read_idx += 3;
-                continue;
-            }
-
-            try self.decoded.append(self.allocator, ch);
-            read_idx += 1;
+    fn escapesAreValid(text: []const u8) bool {
+        var rest = text;
+        while (std.mem.indexOfScalar(u8, rest, '%')) |i| {
+            rest = rest[i + 1 ..];
+            if (rest.len < 2 or !std.ascii.isHex(rest[0]) or !std.ascii.isHex(rest[1])) return false;
+            rest = rest[2..];
         }
-
-        return .{ .decoded = .{ .start = start, .len = self.decoded.items.len - start } };
+        return true;
     }
 };
 
@@ -305,6 +262,35 @@ test "form handles single param without ampersand" {
 
 test "form percent-decodes values" {
     try expectParam("hash=abc%20123%2Fxyz+ok", "hash", "abc 123/xyz ok");
+}
+
+test "form decodes names" {
+    try expectParam("save%70ath=/a&x+y=1", "savepath", "/a");
+    try expectParam("save%70ath=/a&x+y=1", "x y", "1");
+    // The parts are split first, so an escape cannot make a new parameter.
+    try expectParam("a%3Db=1&c%26d=2", "a", null);
+    try expectParam("a%3Db=1&c%26d=2", "a=b", "1");
+    try expectParam("a%3Db=1&c%26d=2", "c&d", "2");
+}
+
+test "form keeps a value with a malformed escape as qBittorrent does" {
+    // Each result was read back from qBittorrent 5.1.4.
+    for ([_][2][]const u8{
+        .{ "a%zz", "a%zz" },
+        .{ "b%4", "b%4" },
+        .{ "c%", "c%" },
+        .{ "a%zz%41", "a%zz%41" },
+        .{ "b%41%", "b%41%" },
+        .{ "d%%41", "d%%41" },
+        .{ "a+%zz", "a %zz" },
+        .{ "k%2541", "k%41" },
+        .{ "f+g%2B", "f g+" },
+    }) |case| {
+        var buf: [32]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "x=%zz&v={s}&y=%41", .{case[0]});
+        try expectParam(body, "v", case[1]);
+        try expectParam(body, "y", "A");
+    }
 }
 
 test "form returns null for empty body" {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const Random = @import("../runtime/random.zig").Random;
+const http_text = @import("../net/http_text.zig");
 
 /// Session-based authentication matching qBittorrent's auth flow.
 /// Sessions are identified by a random 32-character hex string (SID).
@@ -112,28 +113,9 @@ fn generateSessionId(random: *Random, buf: *[SessionStore.sid_len]u8) void {
     }
 }
 
-/// Extract the SID value from a Cookie header line.
-/// Expects the raw header data (all headers), searches for Cookie: ...SID=xxx...
-pub fn extractSidFromHeaders(data: []const u8) ?[]const u8 {
-    // Search through header lines for Cookie header
-    var line_start: usize = 0;
-    while (line_start < data.len) {
-        const line_end = std.mem.indexOfPos(u8, data, line_start, "\r\n") orelse data.len;
-        const line = data[line_start..line_end];
-
-        // Check for "Cookie:" header (case-insensitive on the header name)
-        if (line.len > 7 and std.ascii.eqlIgnoreCase(line[0..7], "Cookie:")) {
-            // Parse cookie value: "Cookie: SID=abc123; other=val"
-            const cookie_value = std.mem.trimStart(u8, line[7..], " ");
-            return extractSidFromCookieValue(cookie_value);
-        }
-
-        if (line_end >= data.len) break;
-        line_start = line_end + 2;
-        // Stop at end of headers
-        if (line.len == 0) break;
-    }
-    return null;
+/// The session id in the first Cookie header of a raw header block.
+pub fn extractSidFromHeaders(headers: []const u8) ?[]const u8 {
+    return extractSidFromCookieValue(http_text.findHeader(headers, "cookie") orelse return null);
 }
 
 fn extractSidFromCookieValue(cookie: []const u8) ?[]const u8 {

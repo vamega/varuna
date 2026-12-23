@@ -7,6 +7,7 @@ const Clock = @import("../runtime/clock.zig").Clock;
 const TorrentState = @import("../daemon/torrent_session.zig").State;
 const TorrentStats = @import("../daemon/torrent_session.zig").Stats;
 const json_body = @import("json_body.zig");
+const http_text = @import("../net/http_text.zig");
 
 pub const seconds_per_month: i64 = 2_629_746;
 
@@ -60,34 +61,22 @@ pub fn buildMagnetUri(
     size: ?u64,
     trackers: []const []const u8,
 ) ![]const u8 {
-    var uri = std.ArrayList(u8).empty;
-    errdefer uri.deinit(allocator);
+    var uri: std.Io.Writer.Allocating = .init(allocator);
+    errdefer uri.deinit();
+    const w = &uri.writer;
 
-    try uri.appendSlice(allocator, "magnet:?xt=urn:btih:");
-    try uri.appendSlice(allocator, info_hash_hex);
-
+    try w.print("magnet:?xt=urn:btih:{s}", .{info_hash_hex});
     if (name.len > 0) {
-        try uri.appendSlice(allocator, "&dn=");
-        try percentEncode(allocator, &uri, name);
+        try w.writeAll("&dn=");
+        try http_text.percentEncode(w, name);
     }
-    if (size) |bytes| try uri.print(allocator, "&xl={d}", .{bytes});
+    if (size) |bytes| try w.print("&xl={d}", .{bytes});
     for (trackers) |tracker| {
-        try uri.appendSlice(allocator, "&tr=");
-        try percentEncode(allocator, &uri, tracker);
+        try w.writeAll("&tr=");
+        try http_text.percentEncode(w, tracker);
     }
 
-    return uri.toOwnedSlice(allocator);
-}
-
-/// Percent-encode a string for use in a magnet URI.
-pub fn percentEncode(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), input: []const u8) !void {
-    for (input) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
-            try buf.append(allocator, c);
-        } else {
-            try buf.print(allocator, "%{X:0>2}", .{c});
-        }
-    }
+    return uri.toOwnedSlice();
 }
 
 /// Format a BEP 52 v2 info-hash (32-byte SHA-256) as a 64-character lowercase
@@ -352,13 +341,4 @@ test "formatInfoHashV2 returns 64-char hex for non-null hash" {
 test "formatInfoHashV2 returns null for null hash" {
     const hex = formatInfoHashV2(null);
     try std.testing.expect(hex == null);
-}
-
-test "percentEncode encodes special characters" {
-    const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-
-    try percentEncode(allocator, &buf, "hello world/foo:bar");
-    try std.testing.expectEqualStrings("hello%20world%2Ffoo%3Abar", buf.items);
 }
