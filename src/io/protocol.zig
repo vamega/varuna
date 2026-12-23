@@ -239,7 +239,11 @@ pub fn processMessage(self: anytype, slot: u16) void {
                             policy.incrementPrefetchBlocksReceived(peer, prefetch_idx);
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
-                            policy.tryFillPipeline(self, slot) catch {};
+                            if (next_dp.isComplete()) {
+                                policy.completePrefetchedPiece(self, slot, prefetch_idx);
+                            } else {
+                                policy.tryFillPipeline(self, slot) catch {};
+                            }
                         }
                     } else if (policy.prefetchBuffer(peer, prefetch_idx)) |nbuf| {
                         const start: usize = @intCast(block_offset);

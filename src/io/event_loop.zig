@@ -2929,6 +2929,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (peer.idle_peer_index != null) return;
 
             const policy = @import("peer_policy.zig");
+            // Another peer may have finished the current piece of this one,
+            // which leaves the prefetched pieces without anyone in charge.
+            if (policy.hasPrefetchedPiece(peer)) return policy.promoteNextPieceOrMarkIdle(self, slot);
+
             // Try to claim a piece and start the download immediately rather than
             // waiting for the next tick's processIdlePeers pass.
             if (self.getTorrentContext(peer.torrent_id)) |tc| {
