@@ -193,6 +193,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - **Disable-trackers mode**: `[network] disable_trackers = true` skips tracker announces for non-private torrents; relies on DHT/PEX. Tracker failure is now a warning (not fatal); DHT fills peers asynchronously.
 
 ### Testing
+- **Whole-daemon simulation** (`src/sim/daemon/`, `docs/whole-daemon-simulation.md`): one to three complete daemons with trackers, seeds, API clients, disks and restarts on virtual time. It checks that downloads complete after faults stop, not only that nothing breaks. `zig build test-sim-daemon` is part of `zig build test`; `zig build sim-daemon-long` runs new seeds.
 - 19 peer wire protocol tests, 16 BEP 10 extension tests (including 6 BEP 21 upload_only tests), 15 PEX tests, 31 uTP/LEDBAT tests, 5 categories tests, 10 resume DB tests, 25 MSE/RC4 tests, 13 magnet URI tests, 13 ut_metadata tests, 12 metadata fetch resilience tests.
 - Focused build-driven subsystem test entrypoints now exist for faster iteration, starting with `zig build test-torrent-session` for `src/daemon/torrent_session.zig`. Direct-file `zig test src/...` remains unsupported for repo modules wired through `build.zig`.
 - 13 async MSE state machine tests (initiator phases, responder phases, VC scan limit, fallback, first-byte detection).
@@ -339,6 +340,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
+- **Found by the whole-daemon simulation, still open** (switches in `src/sim/daemon/known.zig`): the same block is requested again and again at the end of a piece; `loadTransferStats` keeps its statement open, so later pieces are not saved; pieces verified in the last 30 s are lost at a pause or exit; a known torrent that is added with another path counts as complete.
 - **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. It logs both paths and downloads again. To keep the data, stop the torrent, move the file into the folder, and recheck.
 - **Queued torrents after queueing is turned off** stay queued until they are resumed.
 - **Magnet links, what is missing**: links with only a v2 hash (`btmh`), the parameters `x.pe` and `ws`, and metadata over an encrypted or a uTP connection. Before the metadata is there, varuna cannot know that a torrent is private, so the DHT may be asked for it, as libtorrent does. The search stops when the metadata says so.
