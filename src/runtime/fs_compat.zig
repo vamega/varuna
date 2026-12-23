@@ -219,6 +219,10 @@ pub const Dir = struct {
         return buffer[0..n];
     }
 
+    pub fn iterateAssumeFirstIteration(self: Dir) Iterator {
+        return .{ .inner = self.toIo().iterateAssumeFirstIteration() };
+    }
+
     pub fn iterate(self: Dir) Iterator {
         return .{ .inner = self.toIo().iterate() };
     }

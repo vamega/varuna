@@ -61,7 +61,7 @@
 //! ## Scope of this MVP
 //!
 //! Implemented today:
-//!   - Lifecycle: init / deinit / tick / closeSocket / bindWakeup
+//!   - Lifecycle: init / deinit / tick / closeSocket
 //!   - Timers: heap-of-deadlines + `timeout` op
 //!   - Cancellation: best-effort `cancel` op (timer / kevent / pool)
 //!   - Socket lifecycle: `socket` (pool-routed), `connect` (with deadline),
@@ -275,6 +275,8 @@ pub const KqueuePosixIO = struct {
     /// timeout calc so we wait for the EVFILT_USER wake when the
     /// readiness side has nothing else to do.
     pool_in_flight: u32 = 0,
+    /// Callbacks run in this tick. `tick` must not block once it has enough.
+    fired: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !KqueuePosixIO {
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
@@ -287,6 +289,9 @@ pub const KqueuePosixIO = struct {
             .pending_capacity = cfg.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
+        // `init` returns by value, so workers get the kqueue fd, not `self`.
+        // The offset keeps fd 0 from becoming a null pointer.
+        pool.setWakeup(@ptrFromInt(@as(usize, @intCast(kq)) + 1), wakeFromPool);
 
         // Register the cross-thread user event. EV_CLEAR makes it
         // edge-triggered: each NOTE_TRIGGER fires exactly one wake; the
@@ -317,20 +322,13 @@ pub const KqueuePosixIO = struct {
         return self;
     }
 
-    /// Bind the blocking-op pool's wakeup callback to this kqueue. Must be
-    /// called after `init` (which returns by value, so we need a stable
-    /// `*KqueuePosixIO` for the wake closure to address).
-    pub fn bindWakeup(self: *KqueuePosixIO) void {
-        self.pool.setWakeup(self, wakeFromPool);
-    }
-
     /// Wakeup hook handed to the blocking-op pool. Workers invoke this
     /// after pushing a result; a NOTE_TRIGGER on the registered
     /// EVFILT_USER ident makes `kevent()` return so `tick` drains the
     /// pool's completed queue.
     fn wakeFromPool(ctx: ?*anyopaque) void {
         if (comptime !is_kqueue_platform) return;
-        const self: *KqueuePosixIO = @ptrCast(@alignCast(ctx.?));
+        const kq: posix.fd_t = @intCast(@intFromPtr(ctx.?) - 1);
         var change: [1]posix.Kevent = .{.{
             .ident = waker_ident,
             .filter = evfilt_user,
@@ -341,7 +339,7 @@ pub const KqueuePosixIO = struct {
         }};
         // kevent(2) is thread-safe against concurrent EL `kevent()`
         // calls on the same kq; the trigger is delivered atomically.
-        _ = posix.kevent(self.kq, &change, &.{}, null) catch {};
+        _ = posix.kevent(kq, &change, &.{}, null) catch {};
     }
 
     pub fn deinit(self: *KqueuePosixIO) void {
@@ -376,6 +374,7 @@ pub const KqueuePosixIO = struct {
     /// next timer deadline passes. Mirrors RealIO's submit_and_wait
     /// semantics.
     pub fn tick(self: *KqueuePosixIO, wait_at_least: u32) !void {
+        self.fired = 0;
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
 
         const now = monotonicNs();
@@ -404,7 +403,7 @@ pub const KqueuePosixIO = struct {
         // Decide on the kevent timeout.
         var ts_storage: posix.timespec = undefined;
         const timeout_ptr: ?*const posix.timespec = blk: {
-            if (wait_at_least == 0) {
+            if (wait_at_least == 0 or self.fired >= wait_at_least) {
                 ts_storage = .{ .sec = 0, .nsec = 0 };
                 break :blk &ts_storage;
             }
@@ -489,6 +488,7 @@ pub const KqueuePosixIO = struct {
             .copy_file_chunk => |op| op.session.backendStateAs(PosixCopyFileSessionState).copy_in_flight = false,
             else => {},
         }
+        self.fired += 1;
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
@@ -543,6 +543,7 @@ pub const KqueuePosixIO = struct {
         // the rationale (callbacks may submit follow-on ops on the same
         // completion).
         kqueueState(c).in_flight = false;
+        self.fired += 1;
         const action = callback(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
@@ -1165,6 +1166,7 @@ pub const KqueuePosixIO = struct {
     fn completeInline(self: *KqueuePosixIO, c: *Completion, result: Result) void {
         kqueueState(c).in_flight = false;
         const cb = c.callback orelse return;
+        self.fired += 1;
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
@@ -1265,8 +1267,7 @@ fn errnoFromCInt(errno_value: u32) anyerror {
 
 fn setNonblockCloexec(fd: posix.fd_t) !void {
     if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
-    const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
-    _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, posix.SOCK.NONBLOCK));
+    try posix.setNonblocking(fd);
     const fdflags = try posix.fcntl(fd, posix.F.GETFD, 0);
     _ = try posix.fcntl(fd, posix.F.SETFD, fdflags | posix.FD_CLOEXEC);
 }

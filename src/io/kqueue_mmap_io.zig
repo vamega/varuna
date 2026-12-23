@@ -245,6 +245,8 @@ pub const KqueueMmapIO = struct {
     pool: *BlockingOpPool,
     pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .empty,
     pool_in_flight: u32 = 0,
+    /// Callbacks run in this tick. `tick` must not block once it has enough.
+    fired: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !KqueueMmapIO {
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
@@ -257,6 +259,9 @@ pub const KqueueMmapIO = struct {
             .pending_capacity = cfg.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
+        // `init` returns by value, so workers get the kqueue fd, not `self`.
+        // The offset keeps fd 0 from becoming a null pointer.
+        pool.setWakeup(@ptrFromInt(@as(usize, @intCast(kq)) + 1), wakeFromPool);
 
         var change: [1]posix.Kevent = .{.{
             .ident = waker_ident,
@@ -286,13 +291,9 @@ pub const KqueueMmapIO = struct {
         return self;
     }
 
-    pub fn bindWakeup(self: *KqueueMmapIO) void {
-        self.pool.setWakeup(self, wakeFromPool);
-    }
-
     fn wakeFromPool(ctx: ?*anyopaque) void {
         if (comptime !is_kqueue_platform) return;
-        const self: *KqueueMmapIO = @ptrCast(@alignCast(ctx.?));
+        const kq: posix.fd_t = @intCast(@intFromPtr(ctx.?) - 1);
         var change: [1]posix.Kevent = .{.{
             .ident = waker_ident,
             .filter = evfilt_user,
@@ -301,7 +302,7 @@ pub const KqueueMmapIO = struct {
             .data = 0,
             .udata = 0,
         }};
-        _ = posix.kevent(self.kq, &change, &.{}, null) catch {};
+        _ = posix.kevent(kq, &change, &.{}, null) catch {};
     }
 
     pub fn deinit(self: *KqueueMmapIO) void {
@@ -343,6 +344,7 @@ pub const KqueueMmapIO = struct {
     pub fn tick(self: *KqueueMmapIO, wait_at_least: u32) !void {
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
 
+        self.fired = 0;
         const now = monotonicNs();
         try self.expireTimers(now);
         try self.drainPool();
@@ -357,7 +359,7 @@ pub const KqueueMmapIO = struct {
 
         var ts_storage: posix.timespec = undefined;
         const timeout_ptr: ?*const posix.timespec = blk: {
-            if (wait_at_least == 0) {
+            if (wait_at_least == 0 or self.fired >= wait_at_least) {
                 ts_storage = .{ .sec = 0, .nsec = 0 };
                 break :blk &ts_storage;
             }
@@ -430,6 +432,7 @@ pub const KqueueMmapIO = struct {
             else => {},
         }
         const cb = c.callback orelse return;
+        self.fired += 1;
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
@@ -470,6 +473,7 @@ pub const KqueueMmapIO = struct {
         };
 
         const cb = c.callback orelse return;
+        self.fired += 1;
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
@@ -496,6 +500,7 @@ pub const KqueueMmapIO = struct {
         const c = entry.completion;
         const callback = c.callback orelse return;
         kqueueState(c).in_flight = false;
+        self.fired += 1;
         const action = callback(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
@@ -1289,8 +1294,7 @@ fn errnoFromCInt(errno_value: u32) anyerror {
 
 fn setNonblockCloexec(fd: posix.fd_t) !void {
     if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
-    const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
-    _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, posix.SOCK.NONBLOCK));
+    try posix.setNonblocking(fd);
     const fdflags = try posix.fcntl(fd, posix.F.GETFD, 0);
     _ = try posix.fcntl(fd, posix.F.SETFD, fdflags | posix.FD_CLOEXEC);
 }
@@ -1412,7 +1416,7 @@ test "KqueueMmapIO: mmap-backed read/write round-trip (real fs; skipped on non-k
 
     // Create a temp file, size it via fallocate, write a pattern,
     // fsync, read it back. Exercises every file-op method.
-    const tmp_dir = testing.tmpDir(.{});
+    const tmp_dir = fs.tmpDir(.{});
     var tmp = tmp_dir;
     defer tmp.cleanup();
 

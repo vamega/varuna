@@ -797,8 +797,7 @@ fn executeMmapSetup(op: MmapSetupOp) anyerror!MappedRegion {
 }
 
 fn setNonblockCloexec(fd: posix.fd_t) !void {
-    const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
-    _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, posix.SOCK.NONBLOCK));
+    try posix.setNonblocking(fd);
     const fdflags = try posix.fcntl(fd, posix.F.GETFD, 0);
     _ = try posix.fcntl(fd, posix.F.SETFD, fdflags | posix.FD_CLOEXEC);
 }

@@ -47,7 +47,6 @@ test "KqueuePosixIO bridge: fsync round-trips through BlockingOpPool (kqueue pla
     if (comptime !is_kqueue_platform) return error.SkipZigTest;
     var io = try KqueuePosixIO.init(testing.allocator, .{});
     defer io.deinit();
-    io.bindWakeup();
 
     var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
@@ -87,7 +86,6 @@ test "KqueuePosixIO bridge: write-then-read round-trip (kqueue platforms only)" 
     if (comptime !is_kqueue_platform) return error.SkipZigTest;
     var io = try KqueuePosixIO.init(testing.allocator, .{});
     defer io.deinit();
-    io.bindWakeup();
 
     var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();

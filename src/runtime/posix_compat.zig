@@ -4,6 +4,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const is_linux = builtin.os.tag == .linux;
+/// Linux system calls, or libc on other systems.
+const sys = if (is_linux) linux else std.c;
 const mem = std.mem;
 
 pub const system = std.posix.system;
@@ -115,19 +118,23 @@ fn errnoToError(e: E) anyerror {
     };
 }
 
-fn check(rc: usize) anyerror!usize {
-    return switch (linux.errno(rc)) {
-        .SUCCESS => rc,
+fn sysErrno(rc: anytype) E {
+    return if (is_linux) linux.errno(rc) else std.posix.errno(rc);
+}
+
+fn check(rc: anytype) anyerror!usize {
+    return switch (sysErrno(rc)) {
+        .SUCCESS => @intCast(rc),
         else => |err| errnoToError(err),
     };
 }
 
-fn checkVoid(rc: usize) anyerror!void {
+fn checkVoid(rc: anytype) anyerror!void {
     _ = try check(rc);
 }
 
 pub fn close(fd: fd_t) void {
-    switch (linux.errno(linux.close(fd))) {
+    switch (sysErrno(sys.close(fd))) {
         .SUCCESS, .BADF => return,
         else => return,
     }
@@ -136,15 +143,15 @@ pub fn close(fd: fd_t) void {
 pub fn write(fd: fd_t, bytes: []const u8) anyerror!usize {
     if (bytes.len == 0) return 0;
     const max_count = @min(bytes.len, @as(usize, 0x7ffff000));
-    return @intCast(try check(linux.write(fd, bytes.ptr, max_count)));
+    return @intCast(try check(sys.write(fd, bytes.ptr, max_count)));
 }
 
 pub fn pread(fd: fd_t, buf: []u8, offset: u64) anyerror!usize {
     if (buf.len == 0) return 0;
     if (offset > std.math.maxInt(i64)) return error.InvalidArgument;
     const max_count = @min(buf.len, @as(usize, 0x7ffff000));
-    const rc = linux.pread(fd, buf.ptr, max_count, @intCast(offset));
-    return switch (linux.errno(rc)) {
+    const rc = sys.pread(fd, buf.ptr, max_count, @intCast(offset));
+    return switch (sysErrno(rc)) {
         .SUCCESS => @intCast(rc),
         .BADF => error.NotOpenForReading,
         else => |err| errnoToError(err),
@@ -155,8 +162,8 @@ pub fn pwrite(fd: fd_t, bytes: []const u8, offset: u64) anyerror!usize {
     if (bytes.len == 0) return 0;
     if (offset > std.math.maxInt(i64)) return error.InvalidArgument;
     const max_count = @min(bytes.len, @as(usize, 0x7ffff000));
-    const rc = linux.pwrite(fd, bytes.ptr, max_count, @intCast(offset));
-    return switch (linux.errno(rc)) {
+    const rc = sys.pwrite(fd, bytes.ptr, max_count, @intCast(offset));
+    return switch (sysErrno(rc)) {
         .SUCCESS => @intCast(rc),
         .BADF => error.NotOpenForWriting,
         else => |err| errnoToError(err),
@@ -164,41 +171,69 @@ pub fn pwrite(fd: fd_t, bytes: []const u8, offset: u64) anyerror!usize {
 }
 
 pub fn socket(domain: u32, socket_type: u32, protocol: u32) anyerror!fd_t {
-    return @intCast(try check(linux.socket(domain, socket_type, protocol)));
+    if (is_linux) return @intCast(try check(linux.socket(domain, socket_type, protocol)));
+
+    const fd: fd_t = @intCast(try check(sys.socket(domain, socket_type & ~sock_flags, protocol)));
+    errdefer close(fd);
+    try setSockFlags(fd, socket_type);
+    return fd;
+}
+
+/// Zig defines these flags on systems whose `socket` does not accept them.
+const sock_flags: u32 = SOCK.NONBLOCK | SOCK.CLOEXEC;
+
+fn setSockFlags(fd: fd_t, flags: u32) anyerror!void {
+    if (flags & SOCK.CLOEXEC != 0) _ = try fcntl(fd, F.SETFD, FD_CLOEXEC);
+    if (flags & SOCK.NONBLOCK != 0) try setNonblocking(fd);
+}
+
+pub fn setNonblocking(fd: fd_t) anyerror!void {
+    const nonblock: u32 = @bitCast(O{ .NONBLOCK = true });
+    _ = try fcntl(fd, F.SETFL, try fcntl(fd, F.GETFL, 0) | nonblock);
 }
 
 pub fn bind(fd: fd_t, addr: *const sockaddr, len: socklen_t) anyerror!void {
-    return checkVoid(linux.bind(fd, addr, len));
+    return checkVoid(sys.bind(fd, addr, len));
 }
 
 pub fn listen(fd: fd_t, backlog: u32) anyerror!void {
-    return checkVoid(linux.listen(fd, backlog));
+    return checkVoid(sys.listen(fd, backlog));
 }
 
 pub fn connect(fd: fd_t, addr: *const anyopaque, len: socklen_t) anyerror!void {
-    return checkVoid(linux.connect(fd, addr, len));
+    return checkVoid(sys.connect(fd, @ptrCast(@alignCast(addr)), len));
 }
 
 pub fn getsockname(fd: fd_t, addr: *sockaddr, len: *socklen_t) anyerror!void {
-    return checkVoid(linux.getsockname(fd, addr, len));
+    return checkVoid(sys.getsockname(fd, addr, len));
 }
 
 pub fn accept(fd: fd_t, addr: ?*sockaddr, len: ?*socklen_t, flags: u32) anyerror!fd_t {
-    return @intCast(try check(linux.accept4(fd, addr, len, flags)));
+    if (is_linux) return @intCast(try check(linux.accept4(fd, addr, len, flags)));
+
+    const accepted: fd_t = @intCast(try check(sys.accept(fd, addr, len)));
+    errdefer close(accepted);
+    // BSD sockets inherit O_NONBLOCK from the listener; accept4 sockets do not.
+    if (flags & SOCK.NONBLOCK == 0) {
+        const nonblock: u32 = @bitCast(O{ .NONBLOCK = true });
+        _ = try fcntl(accepted, F.SETFL, try fcntl(accepted, F.GETFL, 0) & ~@as(usize, nonblock));
+    }
+    try setSockFlags(accepted, flags);
+    return accepted;
 }
 
 pub fn recv(fd: fd_t, buf: []u8, flags: u32) anyerror!usize {
     if (buf.len == 0) return 0;
-    return @intCast(try check(linux.recvfrom(fd, buf.ptr, buf.len, flags, null, null)));
+    return @intCast(try check(sys.recvfrom(fd, buf.ptr, buf.len, flags, null, null)));
 }
 
 pub fn send(fd: fd_t, bytes: []const u8, flags: u32) anyerror!usize {
     if (bytes.len == 0) return 0;
-    return @intCast(try check(linux.sendto(fd, bytes.ptr, bytes.len, flags, null, 0)));
+    return @intCast(try check(sys.sendto(fd, bytes.ptr, bytes.len, flags, null, 0)));
 }
 
 pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) anyerror!usize {
-    return @intCast(try check(linux.fcntl(fd, cmd, arg)));
+    return @intCast(try check(sys.fcntl(fd, cmd, arg)));
 }
 
 pub fn eventfd(count: u32, flags: u32) anyerror!fd_t {
@@ -232,43 +267,52 @@ pub fn epoll_wait(epfd: fd_t, events: []linux.epoll_event, timeout_ms: i32) anye
 
 pub fn pipe() anyerror![2]fd_t {
     var fds: [2]fd_t = undefined;
-    try checkVoid(linux.pipe(&fds));
+    try checkVoid(sys.pipe(&fds));
     return fds;
 }
 
 pub fn pipe2(flags: O) anyerror![2]fd_t {
     var fds: [2]fd_t = undefined;
-    try checkVoid(linux.pipe2(&fds, flags));
+    if (is_linux) {
+        try checkVoid(linux.pipe2(&fds, flags));
+        return fds;
+    }
+    fds = try pipe();
+    errdefer for (fds) |fd| close(fd);
+    for (fds) |fd| {
+        if (flags.CLOEXEC) _ = try fcntl(fd, F.SETFD, FD_CLOEXEC);
+        if (flags.NONBLOCK) try setNonblocking(fd);
+    }
     return fds;
 }
 
 pub fn fsync(fd: fd_t) anyerror!void {
-    return checkVoid(linux.fsync(fd));
+    return checkVoid(sys.fsync(fd));
 }
 
 pub fn ftruncate(fd: fd_t, length: u64) anyerror!void {
     if (length > std.math.maxInt(i64)) return error.FileTooBig;
-    return checkVoid(linux.ftruncate(fd, @intCast(length)));
+    return checkVoid(sys.ftruncate(fd, @intCast(length)));
 }
 
 pub fn fchmod(fd: fd_t, mode: mode_t) anyerror!void {
-    return checkVoid(linux.fchmod(fd, mode));
+    return checkVoid(sys.fchmod(fd, mode));
 }
 
 pub fn fchown(fd: fd_t, owner: uid_t, group: gid_t) anyerror!void {
-    return checkVoid(linux.fchown(fd, owner, group));
+    return checkVoid(sys.fchown(fd, owner, group));
 }
 
 pub fn mkdirat(dirfd: fd_t, path: [:0]const u8, mode: mode_t) anyerror!void {
-    return checkVoid(linux.mkdirat(dirfd, path.ptr, mode));
+    return checkVoid(sys.mkdirat(dirfd, path.ptr, mode));
 }
 
 pub fn renameat(oldfd: fd_t, oldpath: [:0]const u8, newfd: fd_t, newpath: [:0]const u8) anyerror!void {
-    return checkVoid(linux.renameat(oldfd, oldpath.ptr, newfd, newpath.ptr));
+    return checkVoid(sys.renameat(oldfd, oldpath.ptr, newfd, newpath.ptr));
 }
 
 pub fn unlinkat(dirfd: fd_t, path: [:0]const u8, flags: u32) anyerror!void {
-    return checkVoid(linux.unlinkat(dirfd, path.ptr, flags));
+    return checkVoid(sys.unlinkat(dirfd, path.ptr, flags));
 }
 
 fn statFromStatx(st: linux.Statx) Stat {
@@ -284,13 +328,36 @@ fn statFromStatx(st: linux.Statx) Stat {
     };
 }
 
+fn statFromLibc(st: std.c.Stat) Stat {
+    return .{
+        .size = @intCast(st.size),
+        .blksize = @intCast(st.blksize),
+        .nlink = @intCast(st.nlink),
+        .uid = st.uid,
+        .gid = st.gid,
+        .mode = st.mode,
+        .ino = @intCast(@min(st.ino, @as(u64, std.math.maxInt(i64)))),
+        .blocks = @intCast(st.blocks),
+    };
+}
+
 pub fn fstat(fd: fd_t) anyerror!Stat {
+    if (!is_linux) {
+        var st: std.c.Stat = undefined;
+        try checkVoid(sys.fstat(fd, &st));
+        return statFromLibc(st);
+    }
     var st: linux.Statx = undefined;
     try checkVoid(linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &st));
     return statFromStatx(st);
 }
 
 pub fn fstatatZ(dirfd: fd_t, path: [:0]const u8, flags: u32) anyerror!Stat {
+    if (!is_linux) {
+        var st: std.c.Stat = undefined;
+        try checkVoid(sys.fstatat(dirfd, path.ptr, &st, flags));
+        return statFromLibc(st);
+    }
     var st: linux.Statx = undefined;
     try checkVoid(linux.statx(dirfd, path.ptr, flags, linux.STATX.BASIC_STATS, &st));
     return statFromStatx(st);
@@ -298,12 +365,12 @@ pub fn fstatatZ(dirfd: fd_t, path: [:0]const u8, flags: u32) anyerror!Stat {
 
 pub fn clock_gettime(clk_id: clockid_t) anyerror!timespec {
     var tp: timespec = undefined;
-    try checkVoid(linux.clock_gettime(clk_id, &tp));
+    try checkVoid(sys.clock_gettime(clk_id, &tp));
     return tp;
 }
 
 pub fn sched_yield() void {
-    _ = linux.sched_yield();
+    _ = sys.sched_yield();
 }
 
 pub fn getenv(name: []const u8) ?[]const u8 {
@@ -322,14 +389,15 @@ pub fn getenv(name: []const u8) ?[]const u8 {
 pub fn getsockoptError(fd: fd_t) anyerror!void {
     var raw: i32 = 0;
     var raw_len: socklen_t = @sizeOf(i32);
-    const rc = linux.getsockopt(fd, SOL.SOCKET, SO.ERROR, @ptrCast(&raw), &raw_len);
+    const rc = sys.getsockopt(fd, SOL.SOCKET, SO.ERROR, @ptrCast(&raw), &raw_len);
     try checkVoid(rc);
     if (raw == 0) return;
     return errnoToError(@fromBackingInt(@intCast(raw)));
 }
 
 pub fn kqueue() anyerror!fd_t {
-    return error.UnsupportedPlatform;
+    if (Kevent == void) return error.UnsupportedPlatform;
+    return @intCast(try check(std.c.kqueue()));
 }
 
 pub fn kevent(
@@ -338,9 +406,13 @@ pub fn kevent(
     events: []Kevent,
     timeout: ?*const timespec,
 ) anyerror!usize {
-    _ = kq;
-    _ = changes;
-    _ = events;
-    _ = timeout;
-    return error.UnsupportedPlatform;
+    if (Kevent == void) return error.UnsupportedPlatform;
+    while (true) {
+        const rc = std.c.kevent(kq, changes.ptr, @intCast(changes.len), events.ptr, @intCast(events.len), timeout);
+        return switch (sysErrno(rc)) {
+            .SUCCESS => @intCast(rc),
+            .INTR => continue,
+            else => |err| errnoToError(err),
+        };
+    }
 }
