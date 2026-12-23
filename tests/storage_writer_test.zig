@@ -87,8 +87,6 @@ test "PieceStoreOf(SimIO): init + sync happy path" {
 
     // Both files must be open (no priorities filtered).
     try std.testing.expect(store.files.len == 2);
-    try std.testing.expect(store.files[0] != null);
-    try std.testing.expect(store.files[1] != null);
 
     // Sync drains two fsyncs through SimIO -> contract -> heap. With no
     // fault injection this completes in a single tick.
@@ -152,10 +150,7 @@ test "PieceStoreOf(SimIO): fsync fault propagates from sync" {
 }
 
 test "PieceStoreOf(SimIO): do_not_download priority skips fallocate" {
-    // When file_priorities marks a file `do_not_download`, no file is
-    // opened and no fallocate is submitted. With a single file marked
-    // skip, the open_count is zero -> preallocateAll returns early,
-    // -> init succeeds even with fallocate_error_probability=1.0.
+    // A skipped file gets its length only.
     const allocator = std.testing.allocator;
 
     var tmp = fs.tmpDir(.{});
@@ -171,8 +166,6 @@ test "PieceStoreOf(SimIO): do_not_download priority skips fallocate" {
 
     var sim = try SimIO.init(allocator, .{
         .seed = 0xfacefeed,
-        // Even with 100% fault, no fallocate will fire — proving the
-        // skip path doesn't submit any contract calls.
         .faults = .{ .fallocate_error_probability = 1.0 },
     });
     defer sim.deinit();
@@ -187,7 +180,7 @@ test "PieceStoreOf(SimIO): do_not_download priority skips fallocate" {
     );
     defer store.deinit();
 
-    try std.testing.expect(store.files[0] == null);
+    try std.testing.expectEqual(@as(usize, 1), store.files.len);
 }
 
 // ── writePiece / readPiece against the IO contract ────────
@@ -226,8 +219,8 @@ test "PieceStoreOf(SimIO): writePiece + readPiece across two spans" {
 
     // Register expected post-write content per file. Piece 0 spans
     // alpha[0..3] = "spa" and beta/gamma[0..1] = "m".
-    try sim.setFileBytes(store.files[0].?.handle, "spa");
-    try sim.setFileBytes(store.files[1].?.handle, "m");
+    try sim.setFileBytes(store.files[0].handle, "spa");
+    try sim.setFileBytes(store.files[1].handle, "m");
 
     var piece_buffer: [4]u8 = undefined;
     try store.readPiece(&sim, plan.spans, piece_buffer[0..]);
@@ -339,8 +332,6 @@ test "PieceStoreOf(SimIO): fallocate OperationNotSupported triggers truncate fal
     // Both files should still be open; the fallback path doesn't
     // change file ownership, just the disk-extension primitive used.
     try std.testing.expect(store.files.len == 2);
-    try std.testing.expect(store.files[0] != null);
-    try std.testing.expect(store.files[1] != null);
 }
 
 test "PieceStoreOf(SimIO): truncate fault propagates from fallback path" {
@@ -406,9 +397,9 @@ test "PieceStoreOf(SimIO): writePiece + readPiece across three spans" {
     const piece_data: []const u8 = "ABCdef-XY"; // 9 bytes
     try store.writePiece(&sim, plan.spans, piece_data);
 
-    try sim.setFileBytes(store.files[0].?.handle, "ABC");
-    try sim.setFileBytes(store.files[1].?.handle, "def");
-    try sim.setFileBytes(store.files[2].?.handle, "-XY");
+    try sim.setFileBytes(store.files[0].handle, "ABC");
+    try sim.setFileBytes(store.files[1].handle, "def");
+    try sim.setFileBytes(store.files[2].handle, "-XY");
 
     var piece_buffer: [9]u8 = undefined;
     try store.readPiece(&sim, plan.spans, piece_buffer[0..]);
