@@ -457,14 +457,24 @@ pub const RealIO = struct {
         _ = sqe;
     }
 
+    /// Hand queued SQEs to the kernel when the submission queue is full, so
+    /// a burst of disk ops (a piece spanning many files) is not reported to
+    /// the caller as a disk error.
+    fn reserveSqe(self: *RealIO) !void {
+        if (self.ring.sq_ready() < self.ring.sq.sqes.len) return;
+        _ = try self.ring.submit();
+    }
+
     pub fn read(self: *RealIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .read = op }, ud, cb);
+        try self.reserveSqe();
         const sqe = try self.ring.read(@intFromPtr(c), op.fd, .{ .buffer = op.buf }, op.offset);
         _ = sqe;
     }
 
     pub fn write(self: *RealIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
+        try self.reserveSqe();
         const sqe = try self.ring.write(@intFromPtr(c), op.fd, op.buf, op.offset);
         _ = sqe;
     }
@@ -472,6 +482,7 @@ pub const RealIO = struct {
     pub fn fsync(self: *RealIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .fsync = op }, ud, cb);
         const flags: u32 = if (op.datasync) linux.IORING_FSYNC_DATASYNC else 0;
+        try self.reserveSqe();
         const sqe = try self.ring.fsync(@intFromPtr(c), op.fd, flags);
         _ = sqe;
     }
@@ -978,6 +989,7 @@ pub const RealIO = struct {
             .sec = @intCast(op.ns / std.time.ns_per_s),
             .nsec = @intCast(op.ns % std.time.ns_per_s),
         };
+        try self.reserveSqe();
         const sqe = try self.ring.timeout(@intFromPtr(c), &st.deadline_ts, 0, 0);
         _ = sqe;
     }
@@ -1133,41 +1145,7 @@ fn isBlockingPoolOp(op: Operation) bool {
     };
 }
 
-fn errnoToError(e: linux.E) anyerror {
-    return switch (e) {
-        .SUCCESS => unreachable,
-        .CONNREFUSED => error.ConnectionRefused,
-        .CONNRESET => error.ConnectionResetByPeer,
-        .NOTCONN => error.SocketNotConnected,
-        .NETUNREACH => error.NetworkUnreachable,
-        .HOSTUNREACH => error.HostUnreachable,
-        .TIMEDOUT => error.ConnectionTimedOut,
-        .PIPE => error.BrokenPipe,
-        .CONNABORTED => error.ConnectionAborted,
-        .CANCELED => error.OperationCanceled,
-        .NOENT => error.FileNotFound,
-        .EXIST => error.PathAlreadyExists,
-        .NOTDIR => error.NotDir,
-        .ALREADY => error.AlreadyCompleted,
-        .ADDRINUSE => error.AddressInUse,
-        .ADDRNOTAVAIL => error.AddressNotAvailable,
-        .AFNOSUPPORT => error.AddressFamilyNotSupported,
-        .DESTADDRREQ => error.DestinationAddressRequired,
-        .NOTSOCK => error.NotSocket,
-        .AGAIN => error.WouldBlock,
-        .BADF => error.BadFileDescriptor,
-        .INTR => error.Interrupted,
-        .INVAL => error.InvalidArgument,
-        .IO => error.InputOutput,
-        .NOSPC => error.NoSpaceLeft,
-        .NOSYS => error.OperationNotSupported,
-        .XDEV => error.RenameAcrossMountPoints,
-        .ISDIR => error.IsDir,
-        .MFILE => error.ProcessFdQuotaExceeded,
-        .NFILE => error.SystemFdQuotaExceeded,
-        else => posix.unexpectedErrno(e),
-    };
-}
+const errnoToError = ifc.linuxErrnoToError;
 
 // ── Tests ─────────────────────────────────────────────────
 

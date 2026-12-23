@@ -111,6 +111,10 @@ fn errnoToError(e: E) anyerror {
         .NODEV => error.NoDevice,
         .XDEV => error.RenameAcrossMountPoints,
         .FBIG => error.FileTooBig,
+        .ROFS => error.ReadOnlyFileSystem,
+        .DQUOT => error.DiskQuota,
+        .NXIO => error.NoDevice,
+        .STALE => error.StaleFileHandle,
         else => unexpectedErrno(e),
     };
 }
