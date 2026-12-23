@@ -1035,4 +1035,10 @@
         .old = "            client.request_len = parsed.consumed_len;",
         .new = "            client.request_len = parsed.consumed_len;\n            dropRequest(client);",
     },
+    .{
+        .name = "announce-query-in-the-fragment",
+        .file = "src/tracker/announce.zig",
+        .old = "indexOfScalar(u8, front, '?')",
+        .new = "indexOfScalar(u8, request.announce_url, '?')",
+    },
 }

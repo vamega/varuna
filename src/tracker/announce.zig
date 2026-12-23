@@ -17,8 +17,9 @@ pub fn buildUrl(allocator: std.mem.Allocator, request: Request) ![]u8 {
     defer url.deinit();
     const w = &url.writer;
 
-    try w.writeAll(std.mem.sliceTo(request.announce_url, '#'));
-    try w.writeByte(if (std.mem.indexOfScalar(u8, request.announce_url, '?') == null) '?' else '&');
+    const front = std.mem.sliceTo(request.announce_url, '#');
+    try w.writeAll(front);
+    try w.writeByte(if (std.mem.indexOfScalar(u8, front, '?') == null) '?' else '&');
 
     var query = http_text.FormWriter{ .w = w };
     try query.field("info_hash", &request.info_hash);
@@ -160,6 +161,18 @@ test "build announce url percent encodes binary fields" {
     try std.testing.expect(std.mem.indexOf(u8, url, "compact=1") != null);
     try std.testing.expect(std.mem.indexOf(u8, url, "event=started") != null);
     try std.testing.expect(std.mem.indexOf(u8, url, "numwant=200") != null);
+}
+
+test "a question mark behind the # does not start the query" {
+    const url = try buildUrl(std.testing.allocator, .{
+        .announce_url = "http://tracker.example/announce#a?b",
+        .info_hash = @splat(1),
+        .peer_id = "ABCDEFGHIJKLMNOPQRST".*,
+        .port = 6881,
+        .left = 42,
+    });
+    defer std.testing.allocator.free(url);
+    try std.testing.expect(std.mem.startsWith(u8, url, "http://tracker.example/announce?info_hash="));
 }
 
 test "build url includes key when provided" {

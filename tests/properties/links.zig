@@ -26,7 +26,7 @@ const UrlText = struct {
             try tc.draw(gen.sampledFrom([]const u8, &.{ "", "", "me:secret@", "a@b@" })),
             try tc.draw(gen.sampledFrom([]const u8, &.{ "t.example", "1.2.3.4", "[::1]", "[2001:db8::5]", "x", "[::1", "" })),
             try tc.draw(gen.sampledFrom([]const u8, &.{ "", ":80", ":443", ":6969", ":0", ":65536", ":+1", ":" })),
-            try tc.draw(gen.sampledFrom([]const u8, &.{ "", "/", "/a/announce", "/announce?key=a/b", "?x=1", "#top" })),
+            try tc.draw(gen.sampledFrom([]const u8, &.{ "", "/", "/a/announce", "/announce?key=a/b", "?x=1", "#top", "#a?b" })),
             if (try tc.draw(gen.booleans())) try tc.draw(inputs.Text{ .max = 20 }) else "",
         });
     }
@@ -141,10 +141,6 @@ test "a tracker gets the fields of an announce as they are" {
         }
         fn arrives(a: Allocator, tc: *TestCase, request: tracker.types.Request) !void {
             _ = Url.parse(request.announce_url) catch return;
-            // TODO: `buildUrl` takes a '?' behind a '#' for the start of the query.
-            if (std.mem.findScalar(u8, request.announce_url, '#')) |at| {
-                if (std.mem.findScalarPos(u8, request.announce_url, at, '?') != null) return;
-            }
             const base = std.mem.sliceTo(request.announce_url, '#');
             const url = try tracker.announce.buildUrl(a, request);
             defer a.free(url);
