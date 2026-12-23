@@ -1,0 +1,503 @@
+//! Building blocks for the integration harnesses: the tracker, varuna daemons
+//! and the qBittorrent-compatible API. The scenarios are in the files that import
+//! this one.
+
+const std = @import("std");
+const Shell = @import("shell.zig");
+
+const fs = @import("fs_compat");
+const thread = @import("thread_compat");
+
+pub const DaemonPorts = struct {
+    peer: u16,
+    api: u16,
+};
+
+pub const TorrentSnapshot = struct {
+    hash: []const u8 = "",
+    name: []const u8 = "",
+    progress: f64 = 0,
+    downloaded: u64 = 0,
+    total_size: u64 = 0,
+    dl_speed: u64 = 0,
+};
+
+pub fn createTorrent(
+    shell: *Shell,
+    input_path: []const u8,
+    output_path: []const u8,
+    tracker_url: []const u8,
+    web_seed_url: ?[]const u8,
+    piece_length: ?u64,
+) !void {
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(shell.allocator);
+    try argv.appendSlice(shell.allocator, &.{
+        try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }),
+        "create",
+        "-a",
+        tracker_url,
+    });
+    if (web_seed_url) |url| {
+        try argv.appendSlice(shell.allocator, &.{ "-w", url });
+    }
+    if (piece_length) |len| {
+        try argv.appendSlice(shell.allocator, &.{ "-l", try shell.fmt("{d}", .{len}) });
+    }
+    try argv.appendSlice(shell.allocator, &.{ "-o", output_path, input_path });
+    try shell.exec(argv.items, .{});
+}
+
+pub fn writeTrackerConfig(
+    shell: *Shell,
+    tracker_dir: []const u8,
+    host: []const u8,
+    port: u16,
+    info_hashes: []const []const u8,
+) ![]const u8 {
+    const whitelist_path = try shell.path(&.{ tracker_dir, "whitelist.txt" });
+    const config_path = try shell.path(&.{ tracker_dir, "opentracker.conf" });
+    var whitelist = std.ArrayList(u8).empty;
+    defer whitelist.deinit(shell.allocator);
+    for (info_hashes) |info_hash| {
+        try whitelist.print(shell.allocator, "{s}\n", .{info_hash});
+    }
+    try shell.writeFile(whitelist_path, whitelist.items);
+    const whitelist_line = if (info_hashes.len > 0)
+        try shell.fmt("access.whitelist {s}\n", .{whitelist_path})
+    else
+        "";
+    try shell.writeFile(config_path, try shell.fmt(
+        \\listen.tcp {s}:{d}
+        \\tracker.rootdir {s}
+        \\{s}
+        \\
+    , .{ host, port, tracker_dir, whitelist_line }));
+    return config_path;
+}
+
+pub fn opentrackerArgv(shell: *Shell, config_path: []const u8) ![]const []const u8 {
+    const vendored_bin = try shell.path(&.{ shell.root, ".tools/opentracker/usr/bin/opentracker" });
+    if (shell.fileExists(vendored_bin)) {
+        const lib_path = try shell.path(&.{ shell.root, ".tools/opentracker/usr/lib" });
+        const ld = if (shell.envOpt("LD_LIBRARY_PATH")) |existing|
+            try shell.fmt("LD_LIBRARY_PATH={s}:{s}", .{ lib_path, existing })
+        else
+            try shell.fmt("LD_LIBRARY_PATH={s}", .{lib_path});
+        return try shell.arena.allocator().dupe([]const u8, &.{ "env", ld, vendored_bin, "-f", config_path });
+    }
+
+    if (try findExecutable(shell, "opentracker")) |bin| {
+        return try shell.arena.allocator().dupe([]const u8, &.{ bin, "-f", config_path });
+    }
+
+    try maybeStageDebianPackage(shell, "libowfat0t64");
+    try maybeStageDebianPackage(shell, "opentracker");
+    if (shell.fileExists(vendored_bin)) {
+        const lib_path = try shell.path(&.{ shell.root, ".tools/opentracker/usr/lib" });
+        const ld = if (shell.envOpt("LD_LIBRARY_PATH")) |existing|
+            try shell.fmt("LD_LIBRARY_PATH={s}:{s}", .{ lib_path, existing })
+        else
+            try shell.fmt("LD_LIBRARY_PATH={s}", .{lib_path});
+        return try shell.arena.allocator().dupe([]const u8, &.{ "env", ld, vendored_bin, "-f", config_path });
+    }
+
+    std.debug.print("opentracker not found; install via nix shell nixpkgs#opentracker or apt\n", .{});
+    return error.MissingOpentracker;
+}
+
+pub fn maybeStageDebianPackage(shell: *Shell, package: []const u8) !void {
+    if ((try findExecutable(shell, "apt-get")) == null or (try findExecutable(shell, "dpkg-deb")) == null) return;
+
+    const tools_dir = try shell.path(&.{ shell.root, ".tools/opentracker" });
+    const marker = try shell.path(&.{ tools_dir, try shell.fmt(".{s}.ready", .{package}) });
+    if (shell.fileExists(marker)) return;
+
+    try shell.makePath(tools_dir);
+    const tmp = try shell.createTempDir("varuna-opentracker-deb");
+    defer shell.removeTree(tmp);
+
+    shell.exec(&.{ "apt-get", "download", package }, .{ .cwd = tmp }) catch return;
+
+    var dir = try fs.cwd().openDir(tmp, .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    while (try it.next()) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".deb")) continue;
+        try shell.exec(&.{ "dpkg-deb", "-x", try shell.path(&.{ tmp, entry.name }), tools_dir }, .{});
+    }
+    try shell.writeFile(marker, "ready\n");
+}
+
+pub fn findExecutable(shell: *Shell, name: []const u8) !?[]const u8 {
+    const path_env = shell.envOpt("PATH") orelse return null;
+    var it = std.mem.tokenizeScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        const candidate = try shell.path(&.{ dir, name });
+        fs.cwd().access(candidate, .{}) catch continue;
+        return candidate;
+    }
+    return null;
+}
+
+pub const DaemonConfig = struct {
+    ports: DaemonPorts,
+    /// Where torrents without a save path go.
+    data_dir: []const u8,
+    backend: []const u8 = "io_uring",
+    transport: []const u8 = "tcp_and_utp",
+    encryption: []const u8 = "preferred",
+    /// Local address of the daemon's peer connections. Loopback peers need one
+    /// each, because the daemon and qBittorrent tell and ban peers by address.
+    bind_address: ?[]const u8 = null,
+    /// Bytes per second; zero is unlimited.
+    upload_limit: u64 = 0,
+    disable_trackers: bool = false,
+    /// Turns on DHT and PEX. Without them a daemon on a loopback tracker cannot
+    /// reach anything outside this machine.
+    public: bool = false,
+};
+
+pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonConfig) !void {
+    const bind_line = if (config.bind_address) |address|
+        try shell.fmt("bind_address = \"{s}\"\n", .{address})
+    else
+        "";
+    try shell.writeFile(try shell.path(&.{ daemon_dir, "varuna.toml" }), try shell.fmt(
+        \\[daemon]
+        \\io_backend = "{s}"
+        \\api_port = {d}
+        \\api_bind = "127.0.0.1"
+        \\api_username = "admin"
+        \\api_password = "adminadmin"
+        \\
+        \\[storage]
+        \\data_dir = "{s}"
+        \\resume_db = "{s}/resume.db"
+        \\
+        \\[network]
+        \\port_min = {d}
+        \\port_max = {d}
+        \\dht = {}
+        \\pex = {}
+        \\disable_trackers = {}
+        \\encryption = "{s}"
+        \\transport = "{s}"
+        \\ul_limit = {d}
+        \\{s}
+    , .{
+        config.backend,
+        config.ports.api,
+        config.data_dir,
+        daemon_dir,
+        config.ports.peer,
+        config.ports.peer,
+        config.public,
+        config.public,
+        config.disable_trackers,
+        config.encryption,
+        config.transport,
+        config.upload_limit,
+        bind_line,
+    }));
+}
+
+pub fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, strace_dir: ?[]const u8) !Shell.ManagedProcess {
+    const varuna_path = try shell.path(&.{ shell.root, "zig-out/bin/varuna" });
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(shell.allocator);
+    if (strace_dir) |dir| {
+        try shell.makePath(dir);
+        try argv.appendSlice(shell.allocator, &.{
+            "strace",
+            // Trace from a grandchild. As the parent, strace ignores SIGTERM and
+            // stopping it would hang.
+            "-D",
+            "-f",
+            "-qq",
+            "-yy",
+            "-e",
+            "trace=io_uring_setup,io_uring_enter,io_uring_register,epoll_pwait,read,write,pread64,pwrite64,recvfrom,sendto,recvmsg,sendmsg,connect,accept4,futex",
+            "-o",
+            try shell.path(&.{ dir, try shell.fmt("{s}.trace", .{label}) }),
+            varuna_path,
+        });
+    } else {
+        try argv.append(shell.allocator, varuna_path);
+    }
+
+    return try shell.spawnLogged(argv.items, .{
+        .cwd = daemon_dir,
+        // The daemon keeps its DHT table under HOME. Do not touch the user's.
+        .home = daemon_dir,
+        .stdout_log = try shell.path(&.{ daemon_dir, try shell.fmt("{s}.stdout.log", .{label}) }),
+        .stderr_log = try shell.path(&.{ daemon_dir, try shell.fmt("{s}.stderr.log", .{label}) }),
+        .must_stop_cleanly = true,
+    });
+}
+
+/// Starts opentracker for one torrent and waits until it accepts connections.
+pub fn startTracker(shell: *Shell, tracker_dir: []const u8, port: u16, info_hash: []const u8) !Shell.ManagedProcess {
+    const config_path = try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", port, &.{info_hash});
+    var tracker = try shell.spawnLogged(try opentrackerArgv(shell, config_path), .{
+        .cwd = tracker_dir,
+        .stdout_log = try shell.path(&.{ tracker_dir, "stdout.log" }),
+        .stderr_log = try shell.path(&.{ tracker_dir, "stderr.log" }),
+    });
+    errdefer tracker.stop();
+    try shell.waitForService(&tracker, port, 10_000);
+    return tracker;
+}
+
+pub fn parseInfoHash(shell: *Shell, inspect_output: []const u8) ![]const u8 {
+    var it = std.mem.splitScalar(u8, inspect_output, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "info_hash=")) {
+            return try shell.fmt("{s}", .{line["info_hash=".len..]});
+        }
+    }
+    return error.MissingInfoHash;
+}
+
+pub fn apiLogin(shell: *Shell, port: u16) ![]const u8 {
+    return try apiLoginHostRequired(shell, "127.0.0.1", port, "admin", "adminadmin");
+}
+
+pub fn apiLoginHostRequired(shell: *Shell, host: []const u8, port: u16, username: []const u8, password: []const u8) ![]const u8 {
+    return (try apiLoginHost(shell, host, port, username, password)) orelse error.LoginFailed;
+}
+
+pub fn apiLoginHost(shell: *Shell, host: []const u8, port: u16, username: []const u8, password: []const u8) !?[]const u8 {
+    const url = try shell.fmt("http://{s}:{d}/api/v2/auth/login", .{ host, port });
+    const username_arg = try shell.fmt("username={s}", .{username});
+    const password_arg = try shell.fmt("password={s}", .{password});
+    const result = try shell.execCapture(&.{ "curl", "-s", "-c", "-", url, "--data-urlencode", username_arg, "--data-urlencode", password_arg }, .{});
+    defer result.deinit(shell.allocator);
+    var it = std.mem.splitScalar(u8, result.stdout, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "SID")) |_| {
+            var fields = std.mem.tokenizeAny(u8, line, " \t\r\n");
+            var last: ?[]const u8 = null;
+            while (fields.next()) |field| last = field;
+            if (last) |sid| return try shell.fmt("{s}", .{sid});
+        }
+    }
+    return null;
+}
+
+pub fn apiPostTorrent(shell: *Shell, port: u16, sid: []const u8, torrent_path: []const u8, encoded_save_path: []const u8) !void {
+    const url = try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/add?savepath={s}", .{ port, encoded_save_path });
+    const cookie = try shell.fmt("SID={s}", .{sid});
+    const data_arg = try shell.fmt("@{s}", .{torrent_path});
+    try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "--data-binary", data_arg }, .{});
+}
+
+pub fn apiPostForm(shell: *Shell, port: u16, sid: []const u8, path: []const u8, body: []const u8) !void {
+    const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
+    const cookie = try shell.fmt("SID={s}", .{sid});
+    try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-d", body }, .{});
+}
+
+pub fn apiTorrentSnapshots(shell: *Shell, port: u16, sid: []const u8) ![]TorrentSnapshot {
+    const url = try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/info", .{port});
+    const cookie = try shell.fmt("SID={s}", .{sid});
+    const result = try shell.execCapture(&.{ "curl", "-s", "-b", cookie, url }, .{});
+    defer result.deinit(shell.allocator);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, shell.allocator, result.stdout, .{});
+    defer parsed.deinit();
+    if (parsed.value != .array) return error.UnexpectedJson;
+
+    const items = parsed.value.array.items;
+    const snapshots = try shell.allocator.alloc(TorrentSnapshot, items.len);
+    errdefer shell.allocator.free(snapshots);
+
+    for (items, 0..) |item, idx| {
+        var snapshot = TorrentSnapshot{};
+        if (item == .object) {
+            const object = item.object;
+            snapshot.hash = try dupeJsonString(shell.allocator, object.get("hash"));
+            snapshot.name = try dupeJsonString(shell.allocator, object.get("name"));
+            snapshot.progress = jsonFloat(object.get("progress"));
+            snapshot.downloaded = jsonU64(object.get("downloaded"));
+            snapshot.total_size = jsonU64(object.get("size"));
+            snapshot.dl_speed = jsonU64(object.get("dlspeed"));
+        }
+        snapshots[idx] = snapshot;
+    }
+    return snapshots;
+}
+
+pub fn dupeJsonString(allocator: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
+    if (value) |v| {
+        if (v == .string) return try allocator.dupe(u8, v.string);
+    }
+    return "";
+}
+
+pub fn jsonFloat(value: ?std.json.Value) f64 {
+    const v = value orelse return 0;
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch 0,
+        else => 0,
+    };
+}
+
+pub fn jsonU64(value: ?std.json.Value) u64 {
+    const v = value orelse return 0;
+    return switch (v) {
+        .integer => |i| if (i > 0) @intCast(i) else 0,
+        .float => |f| if (f > 0) @intFromFloat(f) else 0,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch 0,
+        else => 0,
+    };
+}
+
+pub fn freeSnapshots(allocator: std.mem.Allocator, snapshots: []TorrentSnapshot) void {
+    if (snapshots.len == 0) return;
+    for (snapshots) |snapshot| {
+        if (snapshot.hash.len > 0) allocator.free(snapshot.hash);
+        if (snapshot.name.len > 0) allocator.free(snapshot.name);
+    }
+    allocator.free(snapshots);
+}
+
+pub fn apiPostTorrentMultipart(shell: *Shell, host: []const u8, port: u16, sid: []const u8, torrent_path: []const u8, save_path: []const u8) !void {
+    const url = try shell.fmt("http://{s}:{d}/api/v2/torrents/add", .{ host, port });
+    const cookie = try shell.fmt("SID={s}", .{sid});
+    const torrent_form = try shell.fmt("torrents=@{s}", .{torrent_path});
+    const save_form = try shell.fmt("savepath={s}", .{save_path});
+    try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-F", torrent_form, "-F", save_form }, .{});
+}
+
+pub fn waitForFirstTorrentComplete(shell: *Shell, port: u16, sid: []const u8, timeout_seconds: u64) !void {
+    const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
+    var progress: f64 = 0;
+    while (wallTimestamp() < deadline) {
+        const snapshots = try apiTorrentSnapshots(shell, port, sid);
+        defer freeSnapshots(shell.allocator, snapshots);
+        if (snapshots.len > 0) {
+            progress = snapshots[0].progress;
+            if (progress >= 1.0) return;
+        }
+        thread.sleep(std.time.ns_per_s);
+    }
+    std.debug.print("timed out waiting for seeder to become complete (progress={d:.4})\n", .{progress});
+    return error.Timeout;
+}
+
+pub fn torrentInfoHash(shell: *Shell, torrent_path: []const u8) ![]const u8 {
+    const inspect = try shell.execCapture(&.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "inspect", torrent_path }, .{});
+    defer inspect.deinit(shell.allocator);
+    return try parseInfoHash(shell, inspect.stdout);
+}
+
+pub fn torrentName(shell: *Shell, torrent_path: []const u8) ![]const u8 {
+    const inspect = try shell.execCapture(&.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "inspect", torrent_path }, .{});
+    defer inspect.deinit(shell.allocator);
+    var it = std.mem.splitScalar(u8, inspect.stdout, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "name=")) return try shell.fmt("{s}", .{line["name=".len..]});
+    }
+    return error.MissingTorrentName;
+}
+
+pub fn urlEncode(shell: *Shell, input: []const u8) ![]const u8 {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(shell.arena.allocator());
+    for (input) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or c == '/') {
+            try out.append(shell.arena.allocator(), c);
+        } else {
+            try out.print(shell.arena.allocator(), "%{X:0>2}", .{c});
+        }
+    }
+    return try out.toOwnedSlice(shell.arena.allocator());
+}
+
+pub fn splitWords(allocator: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
+    var list = std.ArrayList([]const u8).empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
+    while (it.next()) |word| try list.append(allocator, word);
+    return try list.toOwnedSlice(allocator);
+}
+
+pub fn argsContain(args: []const []const u8, needle: []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, needle)) return true;
+    }
+    return false;
+}
+
+pub fn qbtLoginFromLogs(shell: *Shell, port: u16, stdout_log: []const u8, stderr_log: []const u8) ![]const u8 {
+    if (try apiLoginHost(shell, "127.0.0.1", port, "admin", "adminadmin")) |sid| return sid;
+
+    const deadline = wallMilliTimestamp() + 10_000;
+    while (wallMilliTimestamp() < deadline) {
+        if (try qbtTemporaryPasswordFromLog(shell, stdout_log)) |password| {
+            if (try apiLoginHost(shell, "127.0.0.1", port, "admin", password)) |sid| return sid;
+        }
+        if (try qbtTemporaryPasswordFromLog(shell, stderr_log)) |password| {
+            if (try apiLoginHost(shell, "127.0.0.1", port, "admin", password)) |sid| return sid;
+        }
+        thread.sleep(200 * std.time.ns_per_ms);
+    }
+    return error.LoginFailed;
+}
+
+pub fn qbtTemporaryPasswordFromLog(shell: *Shell, path: []const u8) !?[]const u8 {
+    const bytes = fs.cwd().readFileAlloc(shell.allocator, path, 1024 * 1024) catch return null;
+    defer shell.allocator.free(bytes);
+    return parseQbtTemporaryPassword(shell, bytes);
+}
+
+pub fn parseQbtTemporaryPassword(shell: *Shell, logs: []const u8) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, logs, '\n');
+    while (lines.next()) |line| {
+        const password_pos = std.mem.indexOf(u8, line, "temporary password") orelse continue;
+        const after_phrase = line[password_pos..];
+        const colon_pos = std.mem.indexOfScalar(u8, after_phrase, ':') orelse continue;
+        const tail = std.mem.trim(u8, after_phrase[colon_pos + 1 ..], " \t\r\n");
+        var fields = std.mem.tokenizeAny(u8, tail, " \t\r\n");
+        if (fields.next()) |password| found = password;
+    }
+    if (found) |password| return shell.fmt("{s}", .{password}) catch null;
+    return null;
+}
+
+pub fn processIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+pub fn wallNow() std.Io.Timestamp {
+    return std.Io.Timestamp.now(processIo(), .real);
+}
+
+pub fn wallTimestamp() i64 {
+    return wallNow().toSeconds();
+}
+
+pub fn wallMilliTimestamp() i64 {
+    return wallNow().toMilliseconds();
+}
+
+pub fn deleteAllTorrents(shell: *Shell, port: u16, sid: []const u8) !void {
+    const snapshots = try apiTorrentSnapshots(shell, port, sid);
+    defer freeSnapshots(shell.allocator, snapshots);
+    for (snapshots) |snapshot| {
+        try apiPostForm(shell, port, sid, "/api/v2/torrents/delete", try shell.fmt("hashes={s}&deleteFiles=true", .{snapshot.hash}));
+    }
+}
+
+pub fn clearDir(path: []const u8) !void {
+    var dir = fs.cwd().openDir(path, .{ .iterate = true }) catch return;
+    defer dir.close();
+    var it = dir.iterate();
+    while (try it.next()) |entry| {
+        try dir.deleteTree(entry.name);
+    }
+}
