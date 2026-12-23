@@ -149,9 +149,8 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             // Compute the multi-piece file ranges
             var ranges_buf: [max_ranges]MultiPieceRange = undefined;
             const ranges = wsm.computeMultiPieceRanges(
-                first_piece,
-                run_count,
-                piece_count_total,
+                sess.layout.pieceOffset(first_piece) catch unreachable, // it has a size
+                run_bytes,
                 &ranges_buf,
             ) catch {
                 el.allocator.free(run_buf);

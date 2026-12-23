@@ -1185,4 +1185,10 @@
         .old = "self.goodbyes_in_flight == 0 or self.clock.now() >= self.goodbye_deadline;",
         .new = "self.goodbyes_in_flight == 0;",
     },
+    .{
+        .name = "web-seed-v2-pieces-as-v1",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "sess.layout.pieceOffset(first_piece) catch unreachable, // it has a size",
+        .new = "@as(u64, first_piece) * sess.layout.piece_length,",
+    },
 }

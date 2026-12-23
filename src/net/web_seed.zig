@@ -260,10 +260,11 @@ pub const WebSeedManager = struct {
         return buffer[0..next];
     }
 
-    /// Compute the byte ranges for a contiguous run of pieces starting at
-    /// `first_piece` with `piece_count` pieces. For single-file torrents this
-    /// produces a single range. For multi-file torrents it produces one range
-    /// per file that the run spans.
+    /// Compute the byte ranges for a contiguous run of pieces: `run_length`
+    /// bytes from `run_start` on, which is the `Layout.pieceOffset` of the first
+    /// piece. In a v2 torrent that is not a multiple of the piece length. For
+    /// single-file torrents this produces a single range. For multi-file
+    /// torrents it produces one range per file that the run spans.
     ///
     /// The returned `MultiPieceRange.length` and `buf_offset` are u32 to match
     /// the rest of the web-seed handler pipeline (the `run_buf` allocation is
@@ -277,24 +278,19 @@ pub const WebSeedManager = struct {
     /// surface a config error to the operator.
     pub fn computeMultiPieceRanges(
         self: *const WebSeedManager,
-        first_piece: u32,
-        count: u32,
-        total_pieces: u32,
+        run_start: u64,
+        run_length: u64,
         buffer: []MultiPieceRange,
     ) ![]MultiPieceRange {
-        if (first_piece >= total_pieces) return error.InvalidPieceIndex;
-        const last_piece = @min(first_piece + count, total_pieces) - 1;
-
-        // Byte range of the entire run within the torrent
-        const run_start = @as(u64, first_piece) * self.piece_length;
-        const run_end = @min(@as(u64, last_piece + 1) * self.piece_length, self.total_size);
+        if (run_length == 0 or run_start >= self.total_size or run_length > self.total_size - run_start) return error.InvalidRange;
+        const run_end = run_start + run_length;
 
         // Reject runs whose total byte span exceeds u32 — the rest of the
         // pipeline (run_buf alloc, WebSeedSlot.total_bytes, MultiPieceRange
         // .buf_offset / .length) is u32-bounded. Without this guard, a
         // misconfigured `web_seed_max_request_bytes` (e.g. 8 GB) would
         // panic the `@intCast` below on the first call.
-        if (run_end - run_start > std.math.maxInt(u32)) return error.RunTooLarge;
+        if (run_length > std.math.maxInt(u32)) return error.RunTooLarge;
 
         if (!self.is_multi_file) {
             // Single-file: one range covering all pieces
@@ -304,7 +300,7 @@ pub const WebSeedManager = struct {
                 .range_start = run_start,
                 .range_end = run_end - 1,
                 .buf_offset = 0,
-                .length = @intCast(run_end - run_start),
+                .length = @intCast(run_length),
             };
             return buffer[0..1];
         }
@@ -777,7 +773,7 @@ test "compute multi-piece ranges for single-file torrent" {
     var buf: [16]MultiPieceRange = undefined;
 
     // All 4 pieces (0-3): bytes 0-999
-    const r = try mgr.computeMultiPieceRanges(0, 4, 4, &buf);
+    const r = try mgr.computeMultiPieceRanges(0, 1000, &buf);
     try std.testing.expectEqual(@as(usize, 1), r.len);
     try std.testing.expectEqual(@as(u64, 0), r[0].range_start);
     try std.testing.expectEqual(@as(u64, 999), r[0].range_end);
@@ -785,7 +781,7 @@ test "compute multi-piece ranges for single-file torrent" {
     try std.testing.expectEqual(@as(u32, 1000), r[0].length);
 
     // Pieces 1-2: bytes 256-767
-    const r2 = try mgr.computeMultiPieceRanges(1, 2, 4, &buf);
+    const r2 = try mgr.computeMultiPieceRanges(256, 512, &buf);
     try std.testing.expectEqual(@as(usize, 1), r2.len);
     try std.testing.expectEqual(@as(u64, 256), r2[0].range_start);
     try std.testing.expectEqual(@as(u64, 767), r2[0].range_end);
@@ -817,7 +813,7 @@ test "compute multi-piece ranges for multi-file torrent" {
     // All 4 pieces: bytes 0-1023 in torrent space, but last piece is 1000-256*3=232 bytes
     // File spans: alpha.bin 0-299, beta.bin 0-699
     // Piece run 0..3 = torrent bytes 0-999
-    const r = try mgr.computeMultiPieceRanges(0, 4, 4, &buf);
+    const r = try mgr.computeMultiPieceRanges(0, 1000, &buf);
     try std.testing.expectEqual(@as(usize, 2), r.len);
     // alpha.bin: 0-299
     try std.testing.expectEqual(@as(u32, 0), r[0].file_index);
@@ -854,7 +850,7 @@ test "compute multi-piece ranges partial run" {
     var buf: [16]MultiPieceRange = undefined;
 
     // Pieces 2-5 of 8: bytes 512-1535
-    const r = try mgr.computeMultiPieceRanges(2, 4, 8, &buf);
+    const r = try mgr.computeMultiPieceRanges(512, 1024, &buf);
     try std.testing.expectEqual(@as(usize, 1), r.len);
     try std.testing.expectEqual(@as(u64, 512), r[0].range_start);
     try std.testing.expectEqual(@as(u64, 1535), r[0].range_end);

@@ -18,6 +18,7 @@ const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
 const WebSeedManager = varuna.net.web_seed.WebSeedManager;
 const Bitfield = varuna.bitfield.Bitfield;
 const Sha1 = varuna.crypto.Sha1;
+const merkle = varuna.torrent.merkle;
 
 const block_size = 16 * 1024;
 const file: posix.fd_t = 50;
@@ -35,13 +36,15 @@ const Download = struct {
     arena: std.heap.ArenaAllocator,
     opts: Options,
     data: []u8,
-    /// How often each block was sent to us.
+    /// Of the files of a v2 torrent.
+    sizes: []const u32 = &.{},
+    /// How often each block was sent to us. Not counted for a v2 torrent.
     sent: []u32,
     rng: std.Random.DefaultPrng,
     session: Session,
     tracker: PieceTracker,
     el: EventLoop,
-    fds: [1]posix.fd_t = .{file},
+    fds: [3]posix.fd_t = .{ file, file + 1, file + 2 },
     tid: varuna.io.event_loop.TorrentId,
     server: WebServer,
     executor: ?*HttpExecutor = null,
@@ -52,9 +55,61 @@ const Download = struct {
     bitfield: []const u8 = &.{},
 
     fn init(self: *Download, opts: Options) !void {
-        const a = testing.allocator;
+        const total = opts.pieces * opts.piece_size;
+        const arena = try self.prepare(opts, total);
+        var torrent: std.ArrayList(u8) = .empty;
+        try torrent.print(arena, "d8:announce8:http://t4:infod6:lengthi{d}e4:name1:f12:piece lengthi{d}e6:pieces{d}:", .{ total, opts.piece_size, opts.pieces * 20 });
+        for (0..opts.pieces) |i| {
+            var hash: [20]u8 = undefined;
+            Sha1.hash(self.data[i * opts.piece_size ..][0..opts.piece_size], &hash, .{});
+            try torrent.appendSlice(arena, &hash);
+        }
+        try torrent.appendSlice(arena, "ee");
+        try self.start(torrent.items);
+    }
+
+    /// A v2 torrent with the files `a`, `b` and so on, from a web seed.
+    fn initV2(self: *Download, piece_size: u32, sizes: []const u32) !void {
+        var total: u32 = 0;
+        var pieces: u32 = 0;
+        for (sizes) |size| {
+            total += size;
+            pieces += try std.math.divCeil(u32, size, piece_size);
+        }
+        const arena = try self.prepare(.{ .pieces = pieces, .piece_size = piece_size, .web_seed = true }, total);
+        self.sizes = sizes;
+        var torrent: std.ArrayList(u8) = .empty;
+        var layers: std.ArrayList([2][]const u8) = .empty;
+        try torrent.appendSlice(arena, "d4:infod9:file treed");
+        var rest: []const u8 = self.data;
+        for (sizes, 0..) |size, i| {
+            var hashes: std.ArrayList([32]u8) = .empty;
+            var left = rest[0..size];
+            rest = rest[size..];
+            while (left.len > 0) {
+                const n = @min(left.len, piece_size);
+                try hashes.append(arena, merkle.pieceHash(left[0..n], merkle.leavesPerPiece(piece_size, size)));
+                left = left[n..];
+            }
+            const tree = try merkle.MerkleTree.fromPieceHashesPadded(arena, hashes.items, merkle.emptyPieceHash(piece_size));
+            const root = try arena.dupe(u8, &tree.root());
+            try torrent.print(arena, "1:{c}d0:d6:lengthi{d}e11:pieces root32:{s}ee", .{ 'a' + @as(u8, @intCast(i)), size, root });
+            if (hashes.items.len > 1) try layers.append(arena, .{ root, std.mem.sliceAsBytes(hashes.items) });
+        }
+        try torrent.print(arena, "e12:meta versioni2e4:name1:t12:piece lengthi{d}ee12:piece layersd", .{piece_size});
+        std.mem.sort([2][]const u8, layers.items, {}, struct {
+            fn less(_: void, x: [2][]const u8, y: [2][]const u8) bool {
+                return std.mem.order(u8, x[0], y[0]) == .lt;
+            }
+        }.less);
+        for (layers.items) |layer| try torrent.print(arena, "32:{s}{d}:{s}", .{ layer[0], layer[1].len, layer[1] });
+        try torrent.appendSlice(arena, "ee");
+        try self.start(torrent.items);
+    }
+
+    fn prepare(self: *Download, opts: Options, total: u32) !std.mem.Allocator {
         self.* = .{
-            .arena = .init(a),
+            .arena = .init(testing.allocator),
             .opts = opts,
             .data = undefined,
             .sent = undefined,
@@ -66,24 +121,21 @@ const Download = struct {
             .server = .{ .download = self },
         };
         const arena = self.arena.allocator();
-        const total = opts.pieces * opts.piece_size;
         self.data = try arena.alloc(u8, total);
         self.rng.random().bytes(self.data);
         self.sent = try arena.alloc(u32, try std.math.divCeil(u32, opts.piece_size, block_size) * opts.pieces);
         @memset(self.sent, 0);
+        return arena;
+    }
 
-        var torrent: std.ArrayList(u8) = .empty;
-        try torrent.print(arena, "d8:announce8:http://t4:infod6:lengthi{d}e4:name1:f12:piece lengthi{d}e6:pieces{d}:", .{ total, opts.piece_size, opts.pieces * 20 });
-        for (0..opts.pieces) |i| {
-            var hash: [20]u8 = undefined;
-            Sha1.hash(self.data[i * opts.piece_size ..][0..opts.piece_size], &hash, .{});
-            try torrent.appendSlice(arena, &hash);
-        }
-        try torrent.appendSlice(arena, "ee");
-        self.session = try Session.load(a, torrent.items, "/unused");
+    fn start(self: *Download, torrent: []const u8) !void {
+        const a = testing.allocator;
+        const arena = self.arena.allocator();
+        const opts = self.opts;
+        self.session = try Session.load(a, torrent, "/unused");
         var none = try Bitfield.init(a, opts.pieces);
         defer none.deinit(a);
-        self.tracker = try PieceTracker.init(a, opts.pieces, opts.piece_size, total, &none, 0);
+        self.tracker = try PieceTracker.init(a, opts.pieces, opts.piece_size, self.data.len, &none, 0);
 
         self.el = try EventLoop.initBareWithIO(a, try SimIO.init(a, .{
             .socket_capacity = 64,
@@ -96,7 +148,7 @@ const Download = struct {
         self.el.hasher.?.sim.faults = .{ .verify_result_delay_ticks_min = 5, .verify_result_delay_ticks_max = 5 };
         self.el.encryption_mode = .disabled;
         self.el.clock = varuna.runtime.Clock.simAtSecs(1_000_000);
-        self.tid = try self.el.addTorrent(&self.session, &self.tracker, &self.fds, @splat('v'));
+        self.tid = try self.el.addTorrent(&self.session, &self.tracker, self.fds[0..self.session.metainfo.files.len], @splat('v'));
 
         const every_piece = try arena.alloc(u8, (opts.pieces + 7) / 8);
         @memset(every_piece, 0xff);
@@ -107,9 +159,10 @@ const Download = struct {
             const port = try self.server.start(&self.el.io);
             self.executor = try HttpExecutor.create(a, &self.el.io, .{});
             self.el.http_executor = self.executor;
-            const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/f", .{port});
+            const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}", .{ port, if (self.sizes.len > 0) "" else "f" });
             const seeds = try a.create(WebSeedManager); // owned by the event loop
-            seeds.* = try WebSeedManager.init(a, &.{url}, "f", false, self.session.metainfo.files, opts.piece_size, total);
+            const info = self.session.metainfo;
+            seeds.* = try WebSeedManager.init(a, &.{url}, info.name, info.isMultiFile(), info.files, opts.piece_size, self.data.len);
             self.el.getTorrentContext(self.tid).?.web_seed_manager = seeds;
         }
     }
@@ -188,6 +241,8 @@ const WebServer = struct {
     download: *Download,
     /// Never answer.
     stalls: bool = false,
+    /// Send wrong bytes.
+    corrupts: bool = false,
     fd: posix.fd_t = -1,
     completion: ifc.Completion = .{},
     result: ?ifc.Result = null,
@@ -266,14 +321,26 @@ const WebServer = struct {
             var numbers = std.mem.splitScalar(u8, std.mem.sliceTo(text[range..], '\r'), '-');
             const first = try std.fmt.parseInt(usize, numbers.first(), 10);
             const last = try std.fmt.parseInt(usize, numbers.next().?, 10);
+            // `GET /t/b HTTP/1.1` asks for the second file.
+            var file_start: usize = 0;
+            var file_size = d.data.len;
+            if (d.sizes.len > 0) {
+                const i = text["GET /t/".len] - 'a';
+                for (d.sizes[0..i]) |size| file_start += size;
+                file_size = d.sizes[i];
+                if (last >= file_size) return error.PastTheEnd;
+            }
             var at = first;
-            while (at <= last) : (at += @min(block_size, d.opts.piece_size)) d.sent[at / @min(block_size, d.opts.piece_size)] += 1;
+            while (d.sizes.len == 0 and at <= last) : (at += @min(block_size, d.opts.piece_size)) d.sent[at / @min(block_size, d.opts.piece_size)] += 1;
             self.len = 0;
             self.answer = try std.fmt.allocPrint(
                 d.arena.allocator(),
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\nContent-Range: bytes {d}-{d}/{d}\r\n\r\n{s}",
-                .{ last - first + 1, first, last, d.data.len, d.data[first .. last + 1] },
+                .{ last - first + 1, first, last, file_size, d.data[file_start + first ..][0 .. last - first + 1] },
             );
+            if (d.server.corrupts) for (@constCast(self.answer[self.answer.len - (last - first + 1) ..])) |*b| {
+                b.* ^= 1;
+            };
             self.send();
         }
 
@@ -341,5 +408,36 @@ test "a web seed takes the pieces that peers are slow with or have left" {
         try testing.expect(d.tracker.isComplete());
         // The block that the other one sent before it left came for nothing.
         try testing.expectEqual(@intFromBool(behavior != .greedy), d.repeated());
+    }
+}
+
+test "a web seed gives the files of a v2 torrent, each from its first piece on" {
+    // The last pieces of the files are short, so later pieces do not start at a
+    // multiple of the piece size.
+    const piece_size = 2 * block_size;
+    const sizes = [_]u32{ 2 * piece_size + 100, 1000, piece_size + block_size + 1 };
+    for ([_]u32{ 1, 16 * piece_size }) |max_request| {
+        var d: Download = undefined;
+        try d.initV2(piece_size, &sizes);
+        defer d.deinit();
+        d.el.web_seed_max_request_bytes = max_request;
+        // A piece with a wrong hash is not accepted.
+        d.server.corrupts = true;
+        try d.passes(200);
+        try testing.expectEqual(0, d.tracker.completedCount());
+        d.server.corrupts = false;
+        d.el.clock.advance(10);
+        for (0..2_000) |_| {
+            if (d.tracker.isComplete()) break;
+            try d.pass();
+        } else return error.DownloadStalled;
+        try d.passes(100);
+        var start: usize = 0;
+        for (sizes, 0..) |size, i| {
+            const disk = try d.arena.allocator().alloc(u8, size);
+            _ = d.el.io.file_state.getPtr(file + @as(posix.fd_t, @intCast(i))).?.readUnion(0, disk);
+            try testing.expectEqualSlices(u8, d.data[start..][0..size], disk);
+            start += size;
+        }
     }
 }
