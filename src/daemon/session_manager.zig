@@ -1538,6 +1538,15 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.runQueueEnforcementLocked();
         }
 
+        /// Without the queue, everything that waits in it starts, a few at a time.
+        pub fn setQueueing(self: *Self, enabled: bool) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const config = &self.queue_manager.config;
+            if (config.enabled and !enabled) self.starts_waiting = true;
+            config.enabled = enabled;
+        }
+
         /// Run queue enforcement while the mutex is already held.
         fn runQueueEnforcementLocked(self: *Self) void {
             const result = self.queue_manager.enforce(&self.sessions);

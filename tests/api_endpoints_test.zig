@@ -447,6 +447,23 @@ test "a torrent that goes while a list is made does not spoil the list" {
     }
 }
 
+test "turning the queue off lets go of what waits in it" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    for ([_]bool{ true, false }) |enabled| {
+        const body = if (enabled) "json={\"queueing_enabled\":true}" else "json={\"queueing_enabled\":false}";
+        try std.testing.expectEqual(200, ctx.handle("POST", "/api/v2/app/setPreferences", body).status);
+        try std.testing.expectEqual(enabled, ctx.sm.queue_manager.config.enabled);
+        try std.testing.expectEqual(!enabled, ctx.sm.starts_waiting);
+    }
+}
+
 test "a request without a session is refused before its body is parsed" {
     var ctx = TestCtx.init();
     defer ctx.deinit();

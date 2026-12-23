@@ -698,7 +698,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             if (update.max_seeding_time) |v| sm.max_seeding_time = v;
 
             const queue = &sm.queue_manager.config;
-            if (update.queueing_enabled) |v| queue.enabled = v;
+            if (update.queueing_enabled) |v| sm.setQueueing(v);
             if (update.max_active_downloads) |v| queue.max_active_downloads = v;
             if (update.max_active_uploads) |v| queue.max_active_uploads = v;
             if (update.max_active_torrents) |v| queue.max_active_torrents = v;

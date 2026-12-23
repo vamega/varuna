@@ -915,6 +915,12 @@ test "many torrents come back a few at a time and in the order of the queue" {
     daemon.sm.runQueueEnforcement();
     try daemon.settle();
     for (contents[0..3]) |content| try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+    for (contents[3..]) |content| try testing.expectEqual(.queued, (try daemon.sm.getStats(&content.hex)).state);
+
+    // Without the queue nothing waits in it.
+    daemon.sm.setQueueing(false);
+    try daemon.settle();
+    for (contents) |content| try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
 }
 
 test "a seed that comes back tells its tracker that it started, not that it completed" {
