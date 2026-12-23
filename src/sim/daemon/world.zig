@@ -89,6 +89,9 @@ pub const Counter = enum {
     slow_disk_ops,
     /// Requests with strange values, and torrent files with strange fields.
     hostile_calls,
+    /// Limits of a torrent from strange but valid numbers, and from other text.
+    odd_limits_taken,
+    odd_limits_refused,
     crafted_torrents,
     /// A name, category or path with special characters came back unchanged.
     texts_kept,

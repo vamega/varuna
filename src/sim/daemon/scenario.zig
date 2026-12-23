@@ -561,6 +561,13 @@ pub const Run = struct {
                 const values = [_][]const u8{ "0", "1", "-1", "65536", "1000000", "9223372036854775807", "99999999999999999999", "", "18446744073709551615" };
                 const value = values[r.uintLessThan(usize, values.len)];
                 const which = r.uintLessThan(u8, 3);
+                if (self.hostile and !e.unsure and r.boolean()) {
+                    self.said(i, "{s} gives {s} the upload limit '{s}'", .{ d.host.name, t.name, value });
+                    if (limitIn(value)) |limit| e.up_limit = limit;
+                    e.changed = w.now;
+                    client.call(.{ .method = "POST", .path = "/api/v2/torrents/setUploadLimit", .done = limitAnswered, .body = form("hashes", &t.hex, "limit", value) });
+                    return;
+                }
                 if (r.boolean()) {
                     e.up_limit = r.intRangeAtMost(u64, 100_000, 10_000_000);
                     if (e.tag) |old| client.post("/api/v2/torrents/removeTags", "hashes={s}&tags=t{d}", .{ &t.hex, old });
@@ -710,6 +717,19 @@ pub const Run = struct {
         out.print(gpa, "&{s}=", .{b}) catch @panic("OOM");
         content.percent(&out, b_value);
         return out.items;
+    }
+
+    /// The limit that the daemon has to read in this text. A negative one means
+    /// no limit, as in qBittorrent.
+    fn limitIn(text: []const u8) ?u64 {
+        return @intCast(@max(0, std.fmt.parseInt(i64, text, 10) catch return null));
+    }
+
+    fn limitAnswered(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
+        const value = call.body[std.mem.lastIndexOfScalar(u8, call.body, '=').? + 1 ..];
+        const right = limitIn(value) != null;
+        if (right != (status < 300)) client.world.fail("wrong-answer", "the upload limit '{s}' is answered with {d} {s}", .{ value, status, body });
+        client.world.count(if (right) .odd_limits_taken else .odd_limits_refused);
     }
 
     fn renamed(_: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
