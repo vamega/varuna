@@ -1499,6 +1499,13 @@ pub fn build(b: *std.Build) void {
     docker_conformance_cmd.addPassthruArgs();
     docker_conformance_step.dependOn(&docker_conformance_cmd.step);
 
+    // Slow: one full test run for each seeded bug. Not part of `zig build test`.
+    const mutants_step = b.step("test-mutants", "Seed known bugs into a scratch copy and report the ones the tests miss");
+    const mutants_cmd = b.addRunArtifact(automation_exe);
+    mutants_cmd.addArgs(&.{ "mutants", "--zig-exe", b.graph.zig_exe });
+    mutants_cmd.addPassthruArgs();
+    mutants_step.dependOn(&mutants_cmd.step);
+
     // ── Benchmarks ────────────────────────────────────────
     const bench_exe = b.addExecutable(.{
         .name = "varuna-bench",
