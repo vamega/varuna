@@ -395,6 +395,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
             spans: []const torrent.layout.Layout.Span,
             piece_data: []u8,
         ) !void {
+            torrent.layout.Layout.zeroPadding(spans, piece_data);
             if (spans.len == 0) return;
 
             const states = try self.allocator.alloc(ReadSpanState, spans.len);

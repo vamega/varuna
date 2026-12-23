@@ -1239,4 +1239,58 @@
         .old = "if (std.mem.eql(u8, selection, \"all\")) {",
         .new = "if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, \" \\t\\r\\n\"), \"all\")) {",
     },
+    .{
+        .name = "pause-without-goodbye",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.state = .paused;\n            self.leaveTrackers();",
+        .new = "self.state = .paused;",
+    },
+    .{
+        .name = "remove-without-goodbye",
+        .file = "src/daemon/session_manager.zig",
+        .old = "session.leaveTrackers();\n            session.stop();",
+        .new = "session.stop();",
+    },
+    .{
+        .name = "goodbye-without-announce",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "_ = self.memberships.swapRemove(std.mem.findScalar(u64, self.memberships.items, key).?);",
+        .new = "_ = key;",
+    },
+    .{
+        .name = "goodbye-leaves-the-announce-behind",
+        .file = "src/daemon/torrent_session.zig",
+        .old = ".http => |handle| self.tracker_executor.?.letGo(handle),",
+        .new = ".http => |handle| gone: {\n                        self.tracker_executor.?.cancel(handle);\n                        break :gone true;\n                    },",
+    },
+    .{
+        .name = "tracker-order-ignored",
+        .file = "src/io/request_queue.zig",
+        .old = "if (other.server == server and other.order == entry.job.order) break;",
+        .new = "if (other.server == server and other.order == 0) break;",
+    },
+    .{
+        .name = "piece-layer-checked-per-file",
+        .file = "src/torrent/metainfo.zig",
+        .old = "layer.is_checked = true;",
+        .new = "layer.is_checked = false;",
+    },
+    .{
+        .name = "padding-not-zeroed",
+        .file = "src/torrent/layout.zig",
+        .old = "@memset(piece[end..span.piece_offset], 0);\n            end = span.piece_offset + span.length;\n        }\n        @memset(piece[end..], 0);",
+        .new = "@memset(piece[end..span.piece_offset], 0);\n            end = span.piece_offset + span.length;\n        }",
+    },
+    .{
+        .name = "padding-is-a-file",
+        .file = "src/torrent/metainfo.zig",
+        .old = "if (isPadding(entry)) {",
+        .new = "if (false and isPadding(entry)) {",
+    },
+    .{
+        .name = "web-seed-range-ignores-padding",
+        .file = "src/net/web_seed.zig",
+        .old = ".buf_offset = @intCast(overlap_start - run_start),",
+        .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",
+    },
 }

@@ -160,12 +160,9 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 continue;
             };
 
-            if (ranges.len == 0) {
-                el.allocator.free(run_buf);
-                releaseRun(el, torrent_id, first_piece, run_count);
-                wsm.markFailure(seed_index, now);
-                continue;
-            }
+            var asked: u64 = 0;
+            for (ranges) |range| asked += range.length;
+            if (asked < total_bytes) @memset(run_buf, 0); // the rest is padding
 
             // Populate the slot
             const slot_idx = slotIndex(el, slot);
@@ -180,6 +177,11 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             slot.ranges_completed = 0;
             slot.ranges_failed = false;
             slot.started_at = now;
+
+            if (ranges.len == 0) {
+                submitPieces(el, slot, slot_idx);
+                continue;
+            }
 
             // Submit one HTTP request per file range
             var submitted: u8 = 0;

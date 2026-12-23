@@ -6,12 +6,16 @@
 //!   answers it gets up to `limit`.
 //! - When a request ends without a sign of life from the server, and no other
 //!   request got one meanwhile, all that wait for this server fail with it.
+//! - Requests with the same `order` go to a server one after the other, as they
+//!   came: the next one starts when the one before has ended. Over two
+//!   connections a server could see them the other way round.
 //!
 //! Only the thread of the event loop uses this.
 
 const std = @import("std");
 
-/// `Job` has a `handle`, which is an enum of u64.
+/// `Job` has a `handle`, which is an enum of u64, and an `order`, which is a u64.
+/// 0 is no order.
 pub fn RequestQueueOf(comptime Job: type) type {
     return struct {
         const Self = @This();
@@ -22,6 +26,10 @@ pub fn RequestQueueOf(comptime Job: type) type {
         waiting: std.AutoHashMapUnmanaged(u64, *Entry) = .empty,
         /// Requests at a time for one server.
         limit: u16,
+        /// The requests with an order that servers have got.
+        running: std.ArrayList(Running) = .empty,
+
+        const Running = struct { server: *Server, order: u64 };
 
         pub const Server = struct {
             host: []u8,
@@ -51,6 +59,7 @@ pub fn RequestQueueOf(comptime Job: type) type {
             self.waiting.deinit(allocator);
             for (self.servers.items) |server| destroyServer(allocator, server);
             self.servers.deinit(allocator);
+            self.running.deinit(allocator);
         }
 
         fn destroyServer(allocator: std.mem.Allocator, server: *Server) void {
@@ -86,7 +95,9 @@ pub fn RequestQueueOf(comptime Job: type) type {
                 const at = (self.next + i) % self.servers.items.len;
                 const server = self.servers.items[at];
                 if (server.active >= if (server.answers > 0) self.limit else 1) continue;
-                const job = self.takeFrom(allocator, server) orelse continue;
+                const entry = self.firstReady(server) orelse continue;
+                if (entry.job.order != 0) self.running.append(allocator, .{ .server = server, .order = entry.job.order }) catch return null;
+                const job = self.remove(allocator, entry);
                 server.active += 1;
                 self.next = at + 1;
                 return .{ .job = job, .server = server };
@@ -94,30 +105,48 @@ pub fn RequestQueueOf(comptime Job: type) type {
             return null;
         }
 
-        /// The first request that waits for this server. A server that is down
-        /// gets rid of its line with this.
-        pub fn takeFrom(self: *Self, allocator: std.mem.Allocator, server: *Server) ?Job {
-            const node = server.line.popFirst() orelse return null;
-            const entry: *Entry = @fieldParentPtr("node", node);
+        fn firstReady(self: *const Self, server: *Server) ?*Entry {
+            var next = server.line.first;
+            while (next) |node| : (next = node.next) {
+                const entry: *Entry = @fieldParentPtr("node", node);
+                if (entry.job.order == 0) return entry;
+                for (self.running.items) |other| {
+                    if (other.server == server and other.order == entry.job.order) break;
+                } else return entry;
+            }
+            return null;
+        }
+
+        fn remove(self: *Self, allocator: std.mem.Allocator, entry: *Entry) Job {
             const job = entry.job;
+            entry.server.line.remove(&entry.node);
             _ = self.waiting.remove(key(&job));
             allocator.destroy(entry);
             return job;
         }
 
+        /// The first request that waits for this server. A server that is down
+        /// gets rid of its line with this.
+        pub fn takeFrom(self: *Self, allocator: std.mem.Allocator, server: *Server) ?Job {
+            return self.remove(allocator, @fieldParentPtr("node", server.line.first orelse return null));
+        }
+
         /// The server has one request less. After this it may be gone.
-        pub fn finished(self: *Self, allocator: std.mem.Allocator, server: *Server) void {
+        pub fn finished(self: *Self, allocator: std.mem.Allocator, server: *Server, order: u64) void {
+            if (order != 0) for (self.running.items, 0..) |other, i| {
+                if (other.server != server or other.order != order) continue;
+                _ = self.running.swapRemove(i);
+                break;
+            };
             server.active -= 1;
             self.dropIfUnused(allocator, server);
         }
 
         /// False if no request with this handle waits here.
         pub fn cancel(self: *Self, allocator: std.mem.Allocator, handle: @FieldType(Job, "handle")) bool {
-            const removed = self.waiting.fetchRemove(@backingInt(handle)) orelse return false;
-            const entry = removed.value;
+            const entry = self.waiting.get(@backingInt(handle)) orelse return false;
             const server = entry.server;
-            server.line.remove(&entry.node);
-            allocator.destroy(entry);
+            _ = self.remove(allocator, entry);
             self.dropIfUnused(allocator, server);
             return true;
         }
@@ -136,7 +165,7 @@ pub fn RequestQueueOf(comptime Job: type) type {
 }
 
 const testing = std.testing;
-const TestJob = struct { handle: enum(u64) { _ } };
+const TestJob = struct { handle: enum(u64) { _ }, order: u64 = 0 };
 const TestQueue = RequestQueueOf(TestJob);
 
 fn addTestJob(queue: *TestQueue, host: []const u8, port: u16, handle: u64) !void {
@@ -163,7 +192,7 @@ test "servers take turns, and a silent one gets one request" {
     b.server.answers += 1;
     try testing.expectEqual(5, takeHandle(&queue));
     try testing.expectEqual(null, takeHandle(&queue));
-    queue.finished(testing.allocator, b.server);
+    queue.finished(testing.allocator, b.server, 0);
     try testing.expectEqual(6, takeHandle(&queue));
 }
 
@@ -189,6 +218,27 @@ test "a server leaves the queue with its last request" {
     const turn = queue.take(testing.allocator).?;
     try testing.expectEqual(2, @backingInt(turn.job.handle));
     try testing.expectEqual(1, queue.servers.items.len);
-    queue.finished(testing.allocator, turn.server);
+    queue.finished(testing.allocator, turn.server, 0);
     try testing.expectEqual(0, queue.servers.items.len);
+}
+
+test "requests with the same order go to a server one after the other" {
+    var queue = TestQueue{ .limit = 3 };
+    defer queue.deinit(testing.allocator);
+    for ([_]struct { []const u8, u64, u64 }{
+        .{ "a", 1, 7 }, .{ "a", 2, 7 }, .{ "b", 3, 7 }, .{ "a", 4, 7 }, .{ "a", 5, 8 },
+    }) |job| try queue.add(testing.allocator, job[0], 1, &.{ .handle = @fromBackingInt(job[1]), .order = job[2] });
+
+    const first = queue.take(testing.allocator).?;
+    first.server.answers += 1;
+    try testing.expectEqual(1, @backingInt(first.job.handle));
+    // Another server does not wait for this one, nor does another order.
+    try testing.expectEqual(3, takeHandle(&queue));
+    try testing.expectEqual(5, takeHandle(&queue));
+    try testing.expectEqual(null, takeHandle(&queue));
+    for ([_]u64{ 2, 4 }) |expected| {
+        queue.finished(testing.allocator, first.server, 7);
+        try testing.expectEqual(expected, takeHandle(&queue));
+        try testing.expectEqual(null, takeHandle(&queue));
+    }
 }

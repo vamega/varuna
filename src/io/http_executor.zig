@@ -124,6 +124,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             on_complete: CompletionFn,
             /// Set by `submit`.
             handle: Handle = undefined,
+            /// See `RequestQueueOf`.
+            order: u64 = 0,
             url: [max_url_len]u8 = undefined,
             url_len: u16 = 0,
             /// `submit` takes the host from the URL. Callers do not set it.
@@ -549,6 +551,23 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return;
             }
         }
+
+        /// The owner goes away, but the server must not be left in doubt: a
+        /// request that has started goes on, and nobody hears how it ends. One
+        /// that still waits is cancelled. Returns whether it had started.
+        /// Only the event-loop thread may call this.
+        pub fn letGo(self: *Self, handle: Handle) bool {
+            for (self.slots) |*slot| {
+                if (slot.state == .free or slot.state == .closing or slot.job.handle != handle) continue;
+                std.debug.assert(slot.job.target_buf == null); // it belongs to the owner
+                slot.job.on_complete = ignoreResult;
+                return true;
+            }
+            self.cancel(handle);
+            return false;
+        }
+
+        fn ignoreResult(_: *anyopaque, _: RequestResult) void {}
 
         fn removeJob(jobs: *std.ArrayList(Job), handle: Handle) bool {
             for (jobs.items, 0..) |*job, i| {
@@ -1448,7 +1467,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         /// Free a closing slot, unless the backend still holds it.
         fn releaseSlot(self: *Self, slot: *RequestSlot) void {
             if (slot.state != .closing or slot.op_in_flight) return;
-            if (slot.server) |server| self.queue.finished(self.allocator, server);
+            if (slot.server) |server| self.queue.finished(self.allocator, server, slot.job.order);
             slot.reset(self.allocator);
             self.freeIfUnused();
         }

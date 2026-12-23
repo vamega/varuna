@@ -1022,6 +1022,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.unlock();
 
             // Stop and clean up the session
+            session.leaveTrackers();
             session.stop();
             session.deinit();
             self.allocator.destroy(session);
