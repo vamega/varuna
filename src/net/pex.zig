@@ -684,7 +684,7 @@ test "fuzz PEX message parser" {
             msg.deinit(std.testing.allocator);
         }
     }.run, .{
-        .corpus = &.{
+        .corpus = @import("../fuzz_corpus.zig").slices(&.{
             "de",
             "d5:added0:7:dropped0:e",
             "d5:added6:\xc0\xa8\x01\x01\x1a\xe17:dropped0:e",
@@ -692,6 +692,15 @@ test "fuzz PEX message parser" {
             "",
             "d",
             "d5:added",
-        },
+            // Fewer flags than peers
+            "d5:added12:\xc0\xa8\x01\x01\x1a\xe1\xc0\xa8\x01\x02\x1a\xe17:added.f1:\x01e",
+            "d6:added636:" ++ "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1" ++ "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1" ++ "8:added6.f1:\x01e",
+            // Half a peer at the end
+            "d5:added7:\xc0\xa8\x01\x01\x1a\xe1\xc07:dropped7:\xc0\xa8\x01\x01\x1a\xe1\xc0e",
+            "d6:added619:" ++ "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1\x20" ++
+                "8:dropped619:" ++ "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1\x20" ++ "e",
+            // Wrong types
+            "d5:addedi1e7:added.fle6:added6de8:added6.fi1e7:droppedle8:dropped6dee",
+        }),
     });
 }

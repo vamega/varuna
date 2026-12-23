@@ -11,6 +11,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - Full UDP tracker support (BEP 15): connect/announce/scrape protocol, connection ID caching (2-minute TTL), exponential backoff retries (15 * 2^n seconds), error response handling. io_uring-based async executor (`IORING_OP_SENDMSG`/`IORING_OP_RECVMSG`) owns all live UDP tracker I/O; `src/tracker/udp.zig` is now packet codec/cache logic only. Daemon auto-detects `udp://` URLs and routes to UDP executor.
 - Tracker scrape (HTTP + UDP): seeders/leechers/snatches queried every 30 minutes.
 - Private tracker support: private flag parsing and enforcement (BEP 27). Per-session key, numwant, compact=1. PEX disabled for private torrents.
+- Crafted metainfo cannot crash the daemon through deep nesting, a string length past the end of the address space, or file lengths whose sum does not fit in 63 bits. See `progress-reports/2026-12-23-crafted-torrents.md`.
+- A multipart field without data no longer crashes the API. On `integration`, anyone who could reach the port could do this without a log-in; now only the log-in request reaches the parsers without a session. See the same report.
 - IPv6 peer support (BEP 7): compact peers6, IPv6-aware connect.
 - BEP 10 Extension Protocol: handshake negotiation, extension message dispatch, advertises ut_metadata and ut_pex (ut_pex omitted for private torrents). Extension handshake includes metadata_size (BEP 9).
 - BEP 11 Peer Exchange (PEX): parse incoming ut_pex messages (added/dropped IPv4/IPv6 peers with flags), build and send outbound PEX messages every ~60s with delta encoding, enqueue PEX-discovered peers through the in-memory peer candidate list, private torrent enforcement (PEX completely disabled).
@@ -83,6 +85,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - io_uring op coverage: shutdown, statx, renameat, unlinkat, send_zc, cancel, timeout, link_timeout, fixed buffers (READ_FIXED/WRITE_FIXED with registered buffer pool).
 
 - **Disk failure isolation**: a disk error stops only the torrent it hits. Transient read and write errors get three retries on event-loop timers; a full disk, unusable storage, or a failed fsync stops the torrent at once. The torrent goes to the `error` state with the operation, path, piece, and cause in `error_msg`, and stays there until it is resumed. Pieces that no successful fsync covers are never recorded, and are read back from disk on resume. Code: `src/io/disk_failure.zig`, `src/io/disk_io.zig`. Details: `progress-reports/2026-12-23-disk-error-isolation.md`.
+- **A torrent that does not fit is refused before it takes space**: `PieceStore.init` compares what the files still need with what is free, and fails with "disk full". When `fallocate` fails anyway, the files that this start created are deleted; files that were there before stay. A torrent with an empty file starts. Code: `src/storage/writer.zig`, `src/storage/disk_space.zig`. Details: `progress-reports/2026-12-23-crafted-torrents.md`.
 
 ### Configuration
 - TOML config file with daemon, storage, network, performance sections. XDG config path support. Malformed discovered config now aborts startup instead of silently falling back to defaults.

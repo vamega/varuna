@@ -233,9 +233,7 @@ test "fuzz tracker scrape response parser" {
             _ = result;
         }
     }.run, .{
-        .corpus = &.{
-            // Valid scrape response (info_hash key is raw bytes -- hard to embed,
-            // so use simpler corpus entries that exercise different paths)
+        .corpus = @import("../fuzz_corpus.zig").slices(&.{
             "de",
             "d5:filesdee",
             "d14:failure reason6:deniede",
@@ -251,7 +249,9 @@ test "fuzz tracker scrape response parser" {
             "d5:filesi42ee",
             // Nested dict with wrong types
             "d5:filesd20:ABCDEFGHIJKLMNOPQRSTi42eee",
-        },
+            "d5:filesd20:" ++ @as([20]u8, @splat(0xAB)) ++ "i42eee",
+            "d5:filesd20:" ++ @as([20]u8, @splat(0xAB)) ++ "d8:complete1:x10:downloadedi-1e10:incompletei99999999999eeee",
+        }),
     });
 }
 
