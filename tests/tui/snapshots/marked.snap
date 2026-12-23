@@ -1,0 +1,100 @@
+size 120x36
+--- text
+ ◆ varuna  ● online  127.0.0.1:8080   DHT 384   free 812 GiB                   ↓ 15.3 MiB/s of 20.0 MiB/s  ↑ 3.4 MiB/s
+╭ 1 Filters ─────────╮╭ 2 Torrents · 12 ───────────────────────────────────────────────────────────────────────────────╮
+│ STATUS             ┃│   Name ▲                                    Progress     Done        Down          Up     Left │
+│  All            12 ┃│▌↑ archlinux-2026.12.01-x86_64.iso           ━━━━━━━━━━   100%                                  │
+│  Downloading     6 ┃│▌↑ Big Buck Bunny (2008) [1080p] 🐰 Direct…  ━━━━━━━━━━   100%              31.0 KiB/s          │
+│  Seeding         3 ┃│ ! blender-open-movies-collection            ━━━━━━━━━━  40.0%                                  │
+│  Completed       4 ┃│▌↑ debian-13.2.0-amd64-netinst.iso           ━━━━━━━━━━   100%               2.0 MiB/s          │
+│  Active          4 ┃│ ◇ evil�[2J�]0;owned��31m name �gpj.exe      ━━━━━━━━━━   0.0%                                  │
+│  Stalled         2 ┃│ ‖ fedora-workstation-43-x86_64              ━━━━━━━━━━  12.0%                                  │
+│  Paused          2 ┃│ ✓ librivox-war-and-peace-complete-audiobo…  ━━━━━━━━━━   100%                                  │
+│  Checking        1 ┃│ ◌ nixos-26.11-x86_64-linux.iso              ━━━━━━━━━━   0.0%                                  │
+│  Errored         1 ┃│ ↓ openstreetmap-planet-261201.osm.pbf       ━━━━━━━━━━  91.3%   3.0 MiB/s   1.0 MiB/s    2h 7m │
+│                    ┃│ ↓ ubuntu-26.10-desktop-amd64.iso            ━━━━━━━━━━  42.3%  12.3 MiB/s   400 KiB/s   5m 12s │
+│ CATEGORIES         ┃│ ≡ wikipedia_en_all_maxi_2026-11.zim         ━━━━━━╸━━━  66.0%                                  │
+│  no category     1 ┃│ ↓ 日本語のとても長い名前のファイル第一巻…   ╸━━━━━━━━━   7.0%                                ∞ │
+│  archive         2 ┃│                                                                                                │
+│  audio           1 ┃│                                                                                                │
+│  linux           5 ┃│                                                                                                │
+│  video           3 ┃│                                                                                                │
+│                    ┃│                                                                                                │
+│ TAGS               ││                                                                                                │
+│  untagged        5 │╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+│  books           1 │╭ 3 General ─ Files ─ Trackers ─ Peers ──────────────────────────────────────────────────────────╮
+│  cc              2 ││ evil�[2J�]0;owned��31m name �gpj.exe                                                           │
+│  iso             4 ││ Metadata  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  0.0%  0 B of 0 B       │
+│  lts             1 ││                                                                                                │
+╰────────────────────╯│ Down       0 B/s   0 B, no limit                Added      2026-11-30 06:53 UTC                │
+╭ Speed ─────────────╮│ Up         0 B/s   0 B, no limit                Finished   never                               │
+│ ↓ 15.3 MiB/s       ││ Ratio      0.00                                 Pieces     2598 of 6144, 1.0 MiB each          │
+│                  █ ││ Time left  ∞                                    Tracker    http://bad.example�[31m/announce    │
+│                  █ ││ Swarm      12 connected, 81 seeds, 93 peers     Info hash  0000000000000000000000000000000000… │
+│ ↑ 3.4 MiB/s        ││ Category   –                                    Wasted     64.0 KiB                            │
+│                  █ ││ Tags       –                                    Created by mktorrent 1.1                       │
+│                  █ ││ Save path  /srv/torrents                        Comment    Ubuntu CD releases.ubuntu.com       │
+╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+ 3 marked  space pause/resume  a add  d remove  / search  s sort  m mark  c category  t tags  b limits          ? help
+--- styles
+.aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
+ffcccccccccfffffffffffggaaaaaaaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f.cccccc.............fg...aaaa.g....................................cccccccc.....cccc........cccc..........cc.....cccc.g
+fhhhhhhhhhhhhhhhhhiihfgjk.jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj...........cccccccccc...cccc..................................g
+f..................c.fgje.jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj..bbbbbbbbbb...cccc..............bbbbbbbbbb..........g
+f..................c.fg.l.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmm............mmmmnnnnnn.........................................g
+f..................c.fgje.jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj...........bbbbbbbbbb...cccc...............bbbbbbbbb..........g
+f..................c.fgopoooooooooooooooooooooooooooooooooooooooooooqqqqqqqqqqooooooooooooooooooooooooooooooooooooooooog
+f..................c.fg.r...........................................snnnnnnnnn.........................................g
+f..................c.fg.t...........................................uuuuuuuuuu...cccc..................................g
+f..................c.fg.k...........................................nnnnnnnnnn.........................................g
+f..mmmmmmm.........c.fg.d...........................................vvvvvvvvvn..........vvvvvvvvv...bbbbbbbbb..........g
+f....................fg.d...........................................vvvvnnnnnn.........vvvvvvvvvv...bbbbbbbbb..........g
+f.cccccccccc.........fg.w...........................................jjjjjjjnnn.........................................g
+f..ccccccccccc.....c.fg.k...........................................cnnnnnnnnn.........................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f..................c.fg................................................................................................g
+f....................fg................................................................................................g
+f.cccc...............fg................................................................................................g
+f..cccccccc........c.fgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f..................c.fffcxxxxxxxxxfcccccccfccccccccccfcccccccfffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f..................c.ff.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...........................................................f
+f..................c.ff.wwwwwwww..nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.........................f
+f..................c.ff................................................................................................f
+fffffffffffffffffffffff.cccc.......vvvvvvvvvvvvvvvvvvvvv................ccccc..........................................f
+ffcccccffffffffffffffff.cc.........bbbbbbbbbbbbbbbbbbbbb................cccccccc.......................................f
+f.d.dddddddddd.......ff.ccccc...........................................cccccc.........................................f
+f..................v.ff.ccccccccc.......................................ccccccc........................................f
+f..................v.ff.ccccc...........................................ccccccccc......................................f
+f.e.eeeeeeeee........ff.cccccccc........................................cccccc.........................................f
+f..................b.ff.cccc............................................cccccccccc.....................................f
+f..................b.ff.ccccccccc.......................................ccccccc........................................f
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+.wwwwwwwww.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccc..a.cccc..a.cccccccc..a.cccc..a.cccccc..........a.cccc
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#414868
+g fg=#7aa2f7
+h fg=#e4e9ff bg=#24283b
+i fg=#7982a9 bg=#24283b
+j fg=#bb9af7
+k fg=#7982a9 bold
+l fg=#f7768e bold
+m fg=#f7768e
+n fg=#3b4261
+o fg=#e4e9ff bg=#2f3f6b bold
+p fg=#bb9af7 bg=#2f3f6b bold
+q fg=#3b4261 bg=#2f3f6b bold
+r fg=#e0af68 bold
+s fg=#e0af68
+t fg=#73daca bold
+u fg=#73daca
+v fg=#7dcfff
+w fg=#bb9af7 bold
+x bold
