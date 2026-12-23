@@ -160,8 +160,17 @@ pub const DnsResolver = struct {
     /// c-ares query timeout in milliseconds.
     const default_query_timeout_ms: c_int = 5000;
 
-    /// Result passed between the c-ares callback and the waiting caller.
-    const QueryResult = struct {
+    /// One lookup, shared by the waiting caller and the c-ares callback.
+    ///
+    /// c-ares keeps a pointer to it until it runs the callback, which happens
+    /// exactly once per query and can be long after the caller has timed out.
+    /// So it lives on the heap, and whichever side finishes last frees it. All
+    /// fields are guarded by `DnsResolver.mutex`: c-ares runs callbacks only
+    /// inside calls that we make with the mutex held.
+    const Request = struct {
+        allocator: std.mem.Allocator,
+        /// The caller has returned, so the callback must free the request.
+        abandoned: bool = false,
         address: ?net.Address = null,
         /// Authoritative DNS TTL from `ares_addrinfo_node.ai_ttl`,
         /// pre-clamping. Negative or zero means "fall back to floor."
@@ -374,8 +383,6 @@ pub const DnsResolver = struct {
     fn resolveWithCares(self: *DnsResolver, host: []const u8, port: u16, out_ttl_s: *u32) !net.Address {
         const ch = self.channel orelse return error.CaresNotInitialized;
 
-        var result = QueryResult{};
-
         // c-ares needs a null-terminated hostname
         var host_buf: [256]u8 = undefined;
         if (host.len >= host_buf.len) return error.HostNameTooLong;
@@ -388,7 +395,11 @@ pub const DnsResolver = struct {
         var hints: c.ares_addrinfo_hints = std.mem.zeroes(c.ares_addrinfo_hints);
         hints.ai_family = posix.AF.UNSPEC;
 
-        // Start the async query
+        const request = try self.allocator.create(Request);
+        request.* = .{ .allocator = self.allocator };
+        defer self.releaseRequest(request);
+
+        // Start the async query. c-ares copies the name and the hints.
         self.mutex.lock();
         c.ares_getaddrinfo(
             ch,
@@ -396,7 +407,7 @@ pub const DnsResolver = struct {
             null, // service: not needed; we set the port on the returned address
             &hints,
             caresAddrInfoCallback,
-            @ptrCast(&result),
+            request,
         );
         self.mutex.unlock();
 
@@ -416,7 +427,7 @@ pub const DnsResolver = struct {
         var deadline_ms: i32 = self.query_timeout_ms;
         const start_ts = Clock.realClock().nowMs();
 
-        while (!result.done) {
+        while (!self.isDone(request)) {
             // Get fds c-ares wants us to monitor
             var read_fds: [max_ares_fds]c.ares_socket_t = undefined;
             var write_fds: [max_ares_fds]c.ares_socket_t = undefined;
@@ -430,7 +441,7 @@ pub const DnsResolver = struct {
                 self.mutex.lock();
                 c.ares_process_fd(ch, c.ARES_SOCKET_BAD, c.ARES_SOCKET_BAD);
                 self.mutex.unlock();
-                if (result.done) break;
+                if (self.isDone(request)) break;
                 // If c-ares has no fds and isn't done, something is wrong
                 return error.DnsResolutionFailed;
             }
@@ -477,7 +488,7 @@ pub const DnsResolver = struct {
                 self.mutex.lock();
                 c.ares_process_fd(ch, c.ARES_SOCKET_BAD, c.ARES_SOCKET_BAD);
                 self.mutex.unlock();
-                if (!result.done) return error.DnsTimeout;
+                if (!self.isDone(request)) return error.DnsTimeout;
                 break;
             }
 
@@ -503,19 +514,38 @@ pub const DnsResolver = struct {
             }
         }
 
-        if (result.err) |err| return err;
-        if (result.address) |addr| {
+        // The callback has run, so nothing else writes to the request.
+        if (request.err) |err| return err;
+        if (request.address) |addr| {
             var resolved = addr;
             resolved.setPort(port);
             // Hand the authoritative TTL up to the caller. ai_ttl can be
             // <= 0 if c-ares didn't see a usable record (e.g. a synthetic
             // /etc/hosts answer); fall back to the floor in that case so
             // the cache still does something useful.
-            const raw_ttl = result.answer_ttl_s orelse 0;
+            const raw_ttl = request.answer_ttl_s orelse 0;
             out_ttl_s.* = if (raw_ttl > 0) @intCast(raw_ttl) else self.ttl_bounds.floor_s;
             return resolved;
         }
         return error.DnsResolutionFailed;
+    }
+
+    fn isDone(self: *DnsResolver, request: *const Request) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return request.done;
+    }
+
+    /// Give up the caller's use of `request`. If its query is still pending,
+    /// the callback frees it: at the latest, `ares_destroy` runs the callback.
+    fn releaseRequest(self: *DnsResolver, request: *Request) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (request.done) {
+            request.allocator.destroy(request);
+        } else {
+            request.abandoned = true;
+        }
     }
 
     /// c-ares ares_getaddrinfo callback. Pulls the first address from
@@ -528,11 +558,16 @@ pub const DnsResolver = struct {
         ai: ?*c.ares_addrinfo,
     ) callconv(.c) void {
         _ = _timeouts;
-        const result: *QueryResult = @ptrCast(@alignCast(arg));
+        const request: *Request = @ptrCast(@alignCast(arg));
         defer if (ai) |p| c.ares_freeaddrinfo(p);
 
+        if (request.abandoned) {
+            request.allocator.destroy(request);
+            return;
+        }
+
         if (status != c.ARES_SUCCESS) {
-            result.err = switch (status) {
+            request.err = switch (status) {
                 c.ARES_ETIMEOUT => error.DnsTimeout,
                 c.ARES_ENOTFOUND => error.DnsResolutionFailed,
                 c.ARES_ENOTIMP => error.DnsResolutionFailed,
@@ -540,44 +575,44 @@ pub const DnsResolver = struct {
                 c.ARES_ECONNREFUSED => error.ConnectionRefused,
                 else => error.DnsResolutionFailed,
             };
-            result.done = true;
+            request.done = true;
             return;
         }
 
         const info = ai orelse {
-            result.err = error.DnsResolutionFailed;
-            result.done = true;
+            request.err = error.DnsResolutionFailed;
+            request.done = true;
             return;
         };
         const node = info.nodes orelse {
-            result.err = error.DnsResolutionFailed;
-            result.done = true;
+            request.err = error.DnsResolutionFailed;
+            request.done = true;
             return;
         };
 
-        result.answer_ttl_s = node.*.ai_ttl;
+        request.answer_ttl_s = node.*.ai_ttl;
 
         const sa = node.*.ai_addr orelse {
-            result.err = error.DnsResolutionFailed;
-            result.done = true;
+            request.err = error.DnsResolutionFailed;
+            request.done = true;
             return;
         };
 
         if (node.*.ai_family == posix.AF.INET) {
             const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(sa));
             const bytes: *const [4]u8 = @ptrCast(&sin.addr);
-            result.address = net.Address.initIp4(bytes.*, 0);
+            request.address = net.Address.initIp4(bytes.*, 0);
         } else if (node.*.ai_family == posix.AF.INET6) {
             const sin6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
             const bytes: *const [16]u8 = @ptrCast(&sin6.addr);
-            result.address = net.Address.initIp6(bytes.*, 0, 0, 0);
+            request.address = net.Address.initIp6(bytes.*, 0, 0, 0);
         } else {
-            result.err = error.DnsResolutionFailed;
-            result.done = true;
+            request.err = error.DnsResolutionFailed;
+            request.done = true;
             return;
         }
 
-        result.done = true;
+        request.done = true;
     }
 };
 
