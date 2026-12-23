@@ -733,6 +733,17 @@ pub fn build(b: *std.Build) void {
     const test_io_parity_step = b.step("test-io-parity", "Run IO backend parity tests (RealIO vs SimIO)");
     test_io_parity_step.dependOn(&run_io_parity.step);
 
+    const io_random_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/io_random_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &varuna_import,
+        }),
+    });
+    const test_io_random_step = b.step("test-io-random", "Run the same random operations against every IO backend");
+    test_io_random_step.dependOn(&b.addRunArtifact(io_random_tests).step);
+
     const io_contract_tests = b.addTest(.{
         .root_module = varuna_mod,
         .filters = &.{

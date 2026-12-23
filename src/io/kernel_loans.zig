@@ -76,6 +76,8 @@ pub const Loan = struct {
     heap_index: ?u32 = null,
     /// One of the descriptors was closed after the submit.
     fd_closed: bool = false,
+    /// The work is done, and only the callback is still to come.
+    performed: bool = false,
 
     regions: [max_regions]Region = undefined,
     region_count: u8 = 0,

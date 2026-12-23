@@ -1310,6 +1310,7 @@ pub const SimIO = struct {
     fn perform(self: *SimIO, c: *Completion) Result {
         const loan = self.loanOf(c).?;
         verifyLoan(loan, true);
+        loan.performed = true;
         const result: Result = switch (loan.op) {
             .recv => |op| .{ .recv = self.doReceive(op.fd, .{ .recv = op }) },
             .recvmsg => |op| .{ .recvmsg = self.doReceive(op.fd, .{ .recvmsg = op }) },
@@ -1809,7 +1810,10 @@ pub const SimIO = struct {
     fn wakeReceiver(self: *SimIO, slot: u32) void {
         const sock = &self.sockets[slot];
         const c = sock.receiver orelse return;
-        if (self.loanOf(c).?.heap_index != null or !self.isReadable(slot)) return;
+        const loan = self.loanOf(c).?;
+        // Taking bytes out of the queue lets the other side send more, which
+        // leads back here.
+        if (loan.performed or loan.heap_index != null or !self.isReadable(slot)) return;
         const at_end = !sock.datagram and sock.recv_queue.count == 0;
         const result = if (self.chance(self.config.hostility.late_effect)) null else self.perform(c);
         if (at_end) return self.scheduleCloseReset(c, result);
