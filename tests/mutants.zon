@@ -351,4 +351,34 @@
         .old = "if (total > std.math.maxInt(i64)) return error.TorrentTooLarge;",
         .new = "",
     },
+    .{
+        .name = "storage-free-space-unchecked",
+        .file = "src/storage/writer.zig",
+        .old = "if (needed > free) return error.NoSpaceLeft;",
+        .new = "if (needed > free) {}",
+    },
+    .{
+        .name = "storage-failed-start-keeps-files",
+        .file = "src/storage/writer.zig",
+        .old = "if (ours) fs.cwd().deleteFile(entry.full_path) catch {};",
+        .new = "if (ours and entry.full_path.len == 0) unreachable;",
+    },
+    .{
+        .name = "storage-failed-open-keeps-file",
+        .file = "src/storage/writer.zig",
+        .old = "if (created) fs.cwd().deleteFile(file_entry.full_path) catch {};",
+        .new = "if (created) {}",
+    },
+    .{
+        .name = "storage-failed-start-deletes-old-files",
+        .file = "src/storage/writer.zig",
+        .old = "error.PathAlreadyExists => return fs.cwd().createFile(path, .{ .read = true, .truncate = false }),",
+        .new = "error.PathAlreadyExists => {\n            created.* = true;\n            return fs.cwd().createFile(path, .{ .read = true, .truncate = false });\n        },",
+    },
+    .{
+        .name = "storage-allocates-empty-files",
+        .file = "src/storage/writer.zig",
+        .old = "if (file_entries[file_index].length == 0) continue;",
+        .new = "",
+    },
 }
