@@ -297,6 +297,19 @@ test "setCategory with hashes=all applies to every torrent" {
     }
 }
 
+test "only the exact word all selects every torrent" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const hash = try ctx.insertTorrent("not-all.bin");
+    inline for (.{ "ALL", "All", "+all", "all+", "all%7C" }) |word| {
+        freeBody(ctx.handle("POST", "/api/v2/torrents/delete", "hashes=" ++ word ++ "&deleteFiles=false"));
+        try std.testing.expect(ctx.sm.hasTorrent(&hash));
+        const list = ctx.handle("GET", "/api/v2/torrents/info?hashes=" ++ word, "");
+        defer freeBody(list);
+        try std.testing.expectEqualStrings("[]", list.body);
+    }
+}
+
 // ── Tags: create → add to torrent → list → remove → delete ─────
 
 test "tags happy-path: createTags, addTags, list, removeTags, deleteTags" {

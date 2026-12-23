@@ -234,7 +234,7 @@ pub const WebSeedManager = struct {
         var next: usize = 0;
 
         for (self.files, 0..) |file, file_idx| {
-            const file_start = running_offset;
+            const file_start = running_offset + file.padding_before;
             const file_end = file_start + file.length;
             running_offset = file_end;
 
@@ -265,6 +265,8 @@ pub const WebSeedManager = struct {
     /// piece. In a v2 torrent that is not a multiple of the piece length. For
     /// single-file torrents this produces a single range. For multi-file
     /// torrents it produces one range per file that the run spans.
+    /// The parts of a run without a range are padding (BEP 47), which is zero
+    /// and which no server has.
     ///
     /// The returned `MultiPieceRange.length` and `buf_offset` are u32 to match
     /// the rest of the web-seed handler pipeline (the `run_buf` allocation is
@@ -308,10 +310,9 @@ pub const WebSeedManager = struct {
         // Multi-file: the piece run may span multiple files.
         var running_offset: u64 = 0;
         var next: usize = 0;
-        var buf_offset: u32 = 0;
 
         for (self.files, 0..) |file, file_idx| {
-            const file_start = running_offset;
+            const file_start = running_offset + file.padding_before;
             const file_end = file_start + file.length;
             running_offset = file_end;
 
@@ -331,10 +332,9 @@ pub const WebSeedManager = struct {
                 .file_index = @intCast(file_idx),
                 .range_start = overlap_start - file_start,
                 .range_end = overlap_end - file_start - 1,
-                .buf_offset = buf_offset,
+                .buf_offset = @intCast(overlap_start - run_start),
                 .length = length,
             };
-            buf_offset += length;
             next += 1;
         }
 
@@ -855,4 +855,25 @@ test "compute multi-piece ranges partial run" {
     try std.testing.expectEqual(@as(u64, 512), r[0].range_start);
     try std.testing.expectEqual(@as(u64, 1535), r[0].range_end);
     try std.testing.expectEqual(@as(u32, 1024), r[0].length);
+}
+
+test "ranges leave out the padding between files" {
+    const path = [_][]const u8{"x"};
+    const files = [_]metainfo_mod.Metainfo.File{
+        .{ .length = 6, .path = &path },
+        .{ .length = 3, .path = &path, .padding_before = 6 },
+    };
+    var mgr = try WebSeedManager.init(std.testing.allocator, &.{"http://a/"}, "x", true, &files, 4, 16);
+    defer mgr.deinit();
+    var multi: [4]MultiPieceRange = undefined;
+    // All of the pieces but the first.
+    try std.testing.expectEqualSlices(MultiPieceRange, &.{
+        .{ .file_index = 0, .range_start = 4, .range_end = 5, .buf_offset = 0, .length = 2 },
+        .{ .file_index = 1, .range_start = 0, .range_end = 2, .buf_offset = 8, .length = 3 },
+    }, try mgr.computeMultiPieceRanges(4, 12, &multi));
+    try std.testing.expectEqual(0, (try mgr.computeMultiPieceRanges(8, 4, &multi)).len);
+    var single: [4]FileRange = undefined;
+    try std.testing.expectEqualSlices(FileRange, &.{
+        .{ .file_index = 1, .range_start = 0, .range_end = 2, .piece_offset = 0, .length = 3 },
+    }, try mgr.computePieceRanges(3, 4, &single));
 }

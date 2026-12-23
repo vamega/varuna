@@ -63,6 +63,10 @@ pub const Counter = enum {
     deletes,
     pauses,
     resumes,
+    /// Paused or deleted torrents of which the trackers were asked.
+    swarms_left,
+    /// The same for running torrents.
+    swarms_joined,
     rechecks,
     moves,
     restarts,

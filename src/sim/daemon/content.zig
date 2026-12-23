@@ -18,6 +18,8 @@ pub const Torrent = struct {
     piece_length: u32,
     data: []u8,
     files: []File,
+    /// Indices of its trackers.
+    trackers: []usize = &.{},
 
     pub const File = struct { path: []u8, offset: usize, length: usize };
 

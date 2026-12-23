@@ -36,7 +36,7 @@ const cells = [_]Cell{
     .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp },
     .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
     // The other properties one at a time, in both directions.
-    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = .{ .err = error.CommandFailed, .reason = "varuna writes the padding files of a torrent (BEP 47) into its folder" } },
+    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid },
     .{ .name = "leech-v2", .varuna = .leeches, .version = .v2 },
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },

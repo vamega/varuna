@@ -29,7 +29,7 @@ pub const Listener = struct {
 
 /// Connections that a test server has accepted, with what it has read.
 pub const Connections = struct {
-    const Conn = struct { fd: posix.fd_t = -1, buf: [4096]u8 = undefined, len: usize = 0, greeted: bool = false, responder: ?mse.MseResponderHandshake = null, wanted: []u8 = &.{}, crypto: ?mse.PeerCrypto = null };
+    const Conn = struct { fd: posix.fd_t = -1, buf: [4096]u8 = undefined, len: usize = 0, greeted: bool = false, answered: bool = false, responder: ?mse.MseResponderHandshake = null, wanted: []u8 = &.{}, crypto: ?mse.PeerCrypto = null };
 
     listener: Listener,
     all: [16]Conn = @splat(.{}),
@@ -75,17 +75,18 @@ pub const Tracker = struct {
     scrapes: u32 = 0,
     last: [1024]u8 = undefined,
     last_len: usize = 0,
-    /// null leaves requests without an answer.
+    /// null leaves requests without an answer until it is set.
     status: ?u16 = 200,
     peers: []const u16 = &.{},
 
     pub fn poll(self: *Tracker) !void {
         self.server.poll();
         for (&self.server.all) |*conn| {
-            if (conn.fd < 0 or conn.greeted) continue;
+            if (conn.fd < 0 or conn.answered) continue;
             const end = std.mem.indexOf(u8, conn.buf[0..conn.len], "\r\n") orelse continue;
+            const is_new = !conn.greeted;
             conn.greeted = true;
-            if (std.mem.startsWith(u8, &conn.buf, "GET /announce?")) {
+            if (is_new and std.mem.startsWith(u8, &conn.buf, "GET /announce?")) {
                 self.announces += 1;
                 self.last_len = @min(end, self.last.len);
                 @memcpy(self.last[0..self.last_len], conn.buf[0..self.last_len]);
@@ -93,9 +94,11 @@ pub const Tracker = struct {
             // A scrape never gets an answer.
             if (std.mem.startsWith(u8, &conn.buf, "GET /scrape?")) {
                 self.scrapes += 1;
+                conn.answered = true;
                 continue;
             }
             const status = self.status orelse continue;
+            conn.answered = true;
             var body: [512]u8 = undefined;
             var w = std.Io.Writer.fixed(&body);
             try w.print("d8:intervali1800e5:peers{d}:", .{self.peers.len * 6});

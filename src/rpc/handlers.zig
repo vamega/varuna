@@ -524,13 +524,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        /// The torrents in a list separated by `|`, or every torrent for `all`.
+        /// The torrents in a list separated by `|`, or every torrent for `all`,
+        /// spelled exactly so, as in qBittorrent.
         /// Leaves out text that cannot be a hash.
         fn selectTorrents(self: *const Self, allocator: std.mem.Allocator, selection: []const u8) ![]const [40]u8 {
             var hashes: std.ArrayList([40]u8) = .empty;
             errdefer hashes.deinit(allocator);
 
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, " \t\r\n"), "all")) {
+            if (std.mem.eql(u8, selection, "all")) {
                 return self.session_manager.listTorrents(allocator);
             }
 

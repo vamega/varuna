@@ -34,6 +34,4 @@
 
 ## Left
 
-- `hashes` takes ` ALL ` as all torrents, also for a delete. qBittorrent takes
-  only `all`.
 - See "Not Done Yet" in `docs/whole-daemon-simulation.md`.

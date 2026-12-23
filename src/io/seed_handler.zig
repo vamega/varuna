@@ -7,7 +7,8 @@ const buffer_pools = @import("buffer_pools.zig");
 const PieceBuffer = buffer_pools.PieceBuffer;
 const VectoredSendState = buffer_pools.VectoredSendState;
 const BlockRequest = @import("types.zig").BlockRequest;
-const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
+const Layout = @import("../torrent/layout.zig").Layout;
+const LayoutSpan = Layout.Span;
 const utp_handler = @import("utp_handler.zig");
 const disk_io = @import("disk_io.zig");
 
@@ -295,17 +296,6 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
     };
     defer plan.deinit(self.allocator);
 
-    if (plan.spans.len == 0) {
-        // pieceSpanCount returning 0 for an in-bounds piece is a layout
-        // invariant violation — every piece must touch at least one file.
-        // Surface this and drop the peer.
-        log.warn("seed: planPieceSpans yielded 0 spans piece={d} torrent={d} slot={d}; dropping peer", .{
-            piece_index, peer.torrent_id, slot,
-        });
-        self.removePeer(slot);
-        return;
-    }
-
     const piece_buffer = self.createPieceBuffer(served_size) catch |err| {
         // Buffer pool exhausted / OOM: log so this isn't invisible during
         // a seed-side stall investigation. Still recoverable (peer will
@@ -315,7 +305,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
         });
         return;
     };
-    @memset(piece_buffer.buf[piece_size..served_size], 0);
+    Layout.zeroPadding(plan.spans, piece_buffer.buf[0..served_size]);
     const read_id = nextSeedReadId(self);
 
     // The extra span held here keeps the entry alive until every span has

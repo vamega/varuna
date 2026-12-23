@@ -184,7 +184,6 @@ pub fn startPieceWrite(
     const plan = storage.verify.planPieceSpansWithScratch(el.allocator, sess, piece_index, &span_scratch) catch
         return abandonPiece(el, torrent_id, piece_index, buf);
     defer plan.deinit(el.allocator);
-    if (plan.spans.len == 0) return abandonPiece(el, torrent_id, piece_index, buf);
 
     // Every file is open, also a skipped one, because it may share a piece
     // with a wanted one. A piece that cannot be stored in full must not count
