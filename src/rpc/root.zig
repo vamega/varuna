@@ -1,7 +1,7 @@
 pub const auth = @import("auth.zig");
 pub const compat = @import("compat.zig");
 pub const handlers = @import("handlers.zig");
-pub const json = @import("json.zig");
+pub const json_body = @import("json_body.zig");
 pub const multipart = @import("multipart.zig");
 pub const params = @import("params.zig");
 pub const scratch = @import("scratch.zig");
@@ -15,7 +15,7 @@ test {
     _ = auth;
     _ = compat;
     _ = handlers;
-    _ = json;
+    _ = json_body;
     _ = multipart;
     _ = params;
     _ = scratch;

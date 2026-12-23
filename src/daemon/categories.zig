@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_body = @import("../rpc/json_body.zig");
 
 /// A torrent category with an optional save path override.
 pub const Category = struct {
@@ -73,37 +74,26 @@ pub const CategoryStore = struct {
     pub fn cachedJson(self: *CategoryStore) ![]const u8 {
         if (self.cached_json) |json| return json;
 
-        var json = std.ArrayList(u8).empty;
-        errdefer json.deinit(self.allocator);
-
-        try self.appendJson(self.allocator, &json);
-        self.cached_json = try json.toOwnedSlice(self.allocator);
+        self.cached_json = try self.serializeJson(self.allocator);
         return self.cached_json.?;
     }
 
     /// Serialize all categories as JSON: {"name":{"name":"...","savePath":"..."},...}
     pub fn serializeJson(self: *CategoryStore, allocator: std.mem.Allocator) ![]u8 {
-        var json = std.ArrayList(u8).empty;
-        errdefer json.deinit(allocator);
-
-        try self.appendJson(allocator, &json);
-        return json.toOwnedSlice(allocator);
+        return json_body.alloc(allocator, self);
     }
 
-    fn appendJson(self: *CategoryStore, allocator: std.mem.Allocator, json: *std.ArrayList(u8)) !void {
-        try json.append(allocator, '{');
-        var first = true;
-        var iter = self.categories.iterator();
-        while (iter.next()) |entry| {
-            if (!first) try json.append(allocator, ',');
-            first = false;
-            try json.print(allocator, "\"{s}\":{{\"name\":\"{s}\",\"savePath\":\"{s}\"}}", .{
-                entry.value_ptr.name,
-                entry.value_ptr.name,
-                entry.value_ptr.save_path,
+    pub fn jsonStringify(self: *const CategoryStore, writer: anytype) !void {
+        try writer.beginObject();
+        var iter = self.categories.valueIterator();
+        while (iter.next()) |category| {
+            try json_body.text(category.name).writeField(writer);
+            try writer.write(.{
+                .name = json_body.text(category.name),
+                .savePath = json_body.text(category.save_path),
             });
         }
-        try json.append(allocator, '}');
+        try writer.endObject();
     }
 
     fn invalidateCache(self: *CategoryStore) void {
@@ -161,33 +151,20 @@ pub const TagStore = struct {
     pub fn cachedJson(self: *TagStore) ![]const u8 {
         if (self.cached_json) |json| return json;
 
-        var json = std.ArrayList(u8).empty;
-        errdefer json.deinit(self.allocator);
-
-        try self.appendJson(self.allocator, &json);
-        self.cached_json = try json.toOwnedSlice(self.allocator);
+        self.cached_json = try self.serializeJson(self.allocator);
         return self.cached_json.?;
     }
 
     /// Serialize all tags as JSON array: ["tag1","tag2",...]
     pub fn serializeJson(self: *TagStore, allocator: std.mem.Allocator) ![]u8 {
-        var json = std.ArrayList(u8).empty;
-        errdefer json.deinit(allocator);
-
-        try self.appendJson(allocator, &json);
-        return json.toOwnedSlice(allocator);
+        return json_body.alloc(allocator, self);
     }
 
-    fn appendJson(self: *TagStore, allocator: std.mem.Allocator, json: *std.ArrayList(u8)) !void {
-        try json.append(allocator, '[');
-        var first = true;
-        var iter = self.tags.iterator();
-        while (iter.next()) |entry| {
-            if (!first) try json.append(allocator, ',');
-            first = false;
-            try json.print(allocator, "\"{s}\"", .{entry.key_ptr.*});
-        }
-        try json.append(allocator, ']');
+    pub fn jsonStringify(self: *const TagStore, writer: anytype) !void {
+        try writer.beginArray();
+        var iter = self.tags.keyIterator();
+        while (iter.next()) |tag| try writer.write(json_body.text(tag.*));
+        try writer.endArray();
     }
 
     fn invalidateCache(self: *TagStore) void {
@@ -272,6 +249,25 @@ test "tag store empty serialization" {
     const json = try store.serializeJson(allocator);
     defer allocator.free(json);
     try std.testing.expectEqualStrings("[]", json);
+}
+
+test "names are escaped in JSON" {
+    const allocator = std.testing.allocator;
+    var categories = CategoryStore.init(allocator);
+    defer categories.deinit();
+    try categories.create("a \"b\" \\", "/c\xff");
+    const json = try categories.serializeJson(allocator);
+    defer allocator.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"a \\\"b\\\" \\\\\":{\"name\":\"a \\\"b\\\" \\\\\",\"savePath\":\"/c\u{FFFD}\"}}",
+        json,
+    );
+    var tags = TagStore.init(allocator);
+    defer tags.deinit();
+    try tags.create("\"\n");
+    const tag_json = try tags.serializeJson(allocator);
+    defer allocator.free(tag_json);
+    try std.testing.expectEqualStrings("[\"\\\"\\n\"]", tag_json);
 }
 
 test "category store empty serialization" {

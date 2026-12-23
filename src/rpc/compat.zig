@@ -118,7 +118,7 @@ const TorrentJsonBody = struct {
         const stat = self.stat;
 
         try writer.beginObject();
-        try writeField(writer, "name", stat.name);
+        try writeField(writer, "name", json_body.text(stat.name));
         try writeField(writer, "hash", stat.info_hash_hex[0..]);
         try writeField(writer, "infohash_v1", stat.info_hash_hex[0..]);
         try writeField(writer, "infohash_v2", self.infohash_v2);
@@ -134,8 +134,8 @@ const TorrentJsonBody = struct {
         try writeField(writer, "num_incomplete", stat.scrape_incomplete);
         try writeField(writer, "added_on", stat.added_on);
         try writeField(writer, "completion_on", self.completion_on);
-        try writeField(writer, "save_path", stat.save_path);
-        try writeField(writer, "content_path", self.content_path);
+        try writeField(writer, "save_path", json_body.text(stat.save_path));
+        try writeField(writer, "content_path", json_body.text(self.content_path));
         try writeField(writer, "download_path", "");
         try writeField(writer, "pieces_have", stat.pieces_have);
         try writeField(writer, "pieces_num", stat.pieces_total);
@@ -152,9 +152,9 @@ const TorrentJsonBody = struct {
             try writeField(writer, "partial_seed", stat.partial_seed);
         }
         try writeField(writer, "auto_tmm", false);
-        try writeField(writer, "category", stat.category);
-        try writeField(writer, "tags", stat.tags);
-        try writeField(writer, "tracker", stat.tracker);
+        try writeField(writer, "category", json_body.text(stat.category));
+        try writeField(writer, "tags", json_body.text(stat.tags));
+        try writeField(writer, "tracker", json_body.text(stat.tracker));
         try writeField(writer, "trackers_count", stat.trackers_count);
         try writeField(writer, "amount_left", self.amount_left);
         try writeField(writer, "completed", stat.bytes_downloaded);

@@ -474,7 +474,7 @@ fn peerKeyAlloc(allocator: std.mem.Allocator, peer: anytype) ![]u8 {
 }
 
 const PeerJson = struct {
-    client: []const u8,
+    client: json_body.Text,
     connection: []const u8 = "",
     country: []const u8 = "",
     country_code: []const u8 = "",
@@ -522,7 +522,7 @@ const PeerJson = struct {
 
 fn peerJson(peer: anytype) PeerJson {
     return .{
-        .client = peer.client,
+        .client = json_body.text(peer.client),
         .dl_speed = peer.dl_speed,
         .downloaded = peer.downloaded,
         .flags = peer.flags,

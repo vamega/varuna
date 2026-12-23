@@ -6,7 +6,6 @@ const params_mod = @import("params.zig");
 const Params = params_mod.Params;
 const sync_mod = @import("sync.zig");
 const json_response = @import("json_body.zig");
-const json_mod = @import("json.zig");
 const compat = @import("compat.zig");
 const config_mod = @import("../config.zig");
 const mse = @import("../crypto/mse.zig");
@@ -610,7 +609,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.response(allocator, 200, PreferencesResponse{
                 .dl_limit = dl_limit,
                 .up_limit = ul_limit,
-                .save_path = save_path,
+                .save_path = json_response.text(save_path),
                 .queueing_enabled = qcfg.enabled,
                 .max_active_downloads = qcfg.max_active_downloads,
                 .max_active_torrents = qcfg.max_active_torrents,
@@ -918,7 +917,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             for (files, 0..) |file, i| {
                 response_files[i] = .{
                     .index = i,
-                    .name = file.name,
+                    .name = json_response.text(file.name),
                     .size = file.size,
                     .progress = .{ .value = file.progress },
                     .priority = file.priority,
@@ -947,7 +946,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             for (trackers, 0..) |tracker, i| {
                 response_trackers[i] = .{
-                    .url = tracker.url,
+                    .url = json_response.text(tracker.url),
                     .status = tracker.status,
                     .tier = tracker.tier,
                     .num_peers = tracker.num_peers,
@@ -982,11 +981,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 time_active;
 
             return json_response.response(allocator, 200, TorrentPropertiesResponse{
-                .save_path = info.save_path,
+                .save_path = json_response.text(info.save_path),
                 .creation_date = info.creation_date orelse -1,
                 .piece_size = info.piece_size,
-                .comment = info.comment,
-                .created_by = info.created_by,
+                .comment = json_response.text(info.comment),
+                .created_by = json_response.text(info.created_by),
                 .total_size = info.total_size,
                 .pieces_have = info.pieces_have,
                 .pieces_num = info.pieces_total,
@@ -1000,7 +999,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .hash = info.info_hash_hex[0..],
                 .infohash_v1 = info.info_hash_hex[0..],
                 .infohash_v2 = v2_str,
-                .name = info.name,
+                .name = json_response.text(info.name),
                 .ratio = .{ .value = info.ratio },
                 .share_ratio = .{ .value = info.ratio },
                 .time_elapsed = time_active,
@@ -1345,7 +1344,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .files_done = p.files_done,
                 .total_files = p.total_files,
                 .used_rename = p.used_rename,
-                .@"error" = err_str,
+                .@"error" = json_response.text(err_str),
             });
         }
 
@@ -1466,7 +1465,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             defer allocator.free(response_urls);
 
             for (urls, 0..) |url, i| {
-                response_urls[i] = .{ .url = url };
+                response_urls[i] = .{ .url = json_response.text(url) };
             }
 
             return json_response.response(allocator, 200, response_urls);
@@ -2197,7 +2196,7 @@ const PreferencesResponse = struct {
     up_limit: u64,
     alt_dl_limit: u8 = 0,
     alt_up_limit: u8 = 0,
-    save_path: []const u8,
+    save_path: json_response.Text,
     temp_path: []const u8 = "",
     temp_path_enabled: bool = false,
     queueing_enabled: bool,
@@ -2262,7 +2261,7 @@ const PreferencesResponse = struct {
 
 const TorrentFileResponse = struct {
     index: usize,
-    name: []const u8,
+    name: json_response.Text,
     size: u64,
     progress: json_response.Fixed4,
     priority: u8,
@@ -2272,7 +2271,7 @@ const TorrentFileResponse = struct {
 };
 
 const TorrentTrackerResponse = struct {
-    url: []const u8,
+    url: json_response.Text,
     status: u8,
     tier: u32,
     num_peers: u16,
@@ -2283,12 +2282,12 @@ const TorrentTrackerResponse = struct {
 };
 
 const TorrentPropertiesResponse = struct {
-    save_path: []const u8,
+    save_path: json_response.Text,
     download_path: []const u8 = "",
     creation_date: i64,
     piece_size: u32,
-    comment: []const u8,
-    created_by: []const u8,
+    comment: json_response.Text,
+    created_by: json_response.Text,
     total_size: u64,
     pieces_have: u32,
     pieces_num: u32,
@@ -2302,7 +2301,7 @@ const TorrentPropertiesResponse = struct {
     hash: []const u8,
     infohash_v1: []const u8,
     infohash_v2: []const u8,
-    name: []const u8,
+    name: json_response.Text,
     ratio: json_response.Fixed4,
     share_ratio: json_response.Fixed4,
     time_elapsed: i64,
@@ -2346,7 +2345,7 @@ const MoveStatusResponse = struct {
     files_done: u32,
     total_files: u32,
     used_rename: bool,
-    @"error": []const u8,
+    @"error": json_response.Text,
 };
 
 const ConnDiagnosticsResponse = struct {
@@ -2383,7 +2382,7 @@ const ConnDiagnosticsResponse = struct {
 };
 
 const WebSeedResponse = struct {
-    url: []const u8,
+    url: json_response.Text,
 };
 
 const UnbanPeersResponse = struct {
@@ -2809,7 +2808,7 @@ test "preferences response serializes structured body with qBittorrent field typ
     const body = try json_response.alloc(std.testing.allocator, PreferencesResponse{
         .dl_limit = 100,
         .up_limit = 200,
-        .save_path = "/tmp/varuna \"test\"",
+        .save_path = json_response.text("/tmp/varuna \"test\""),
         .queueing_enabled = true,
         .max_active_downloads = 3,
         .max_active_torrents = -1,
