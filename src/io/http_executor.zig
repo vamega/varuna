@@ -240,7 +240,11 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             tls_handshake_bytes_sent: usize = 0,
             tls_handshake_bytes_received: usize = 0,
             deadline: i64 = 0,
+            /// The connection came from the pool, so the server may have closed
+            /// it already. See `retryOnFreshConnection`.
             pooled: bool = false,
+            /// The server may have some of the request.
+            request_sent: bool = false,
             /// Tracks how many body bytes have been written into target_buf.
             target_written: u32 = 0,
             /// Whether headers have been fully received (body start found).
@@ -282,6 +286,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.pooled = false;
                 self.target_written = 0;
                 self.headers_done = false;
+                self.request_sent = false;
             }
         };
 
@@ -591,7 +596,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         self.closeFd(slot.fd);
                         slot.fd = -1;
                         slot.pooled = false;
-                        self.startConnect(slot, slot_idx);
+                        self.resolveAndConnect(slot, slot_idx);
                         return true;
                     };
                     self.buildAndSendTlsRequest(slot, slot_idx);
@@ -602,28 +607,54 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 }
             }
 
-            // Resolve DNS (async).
-            if (comptime use_custom_dns) {
-                self.startCustomDnsResolve(slot, slot_idx, host);
-            } else {
-                const result = self.dns_resolver.resolveAsync(
-                    host,
-                    slot.parsed.port,
-                    self.dns_event_fd,
-                ) catch {
-                    self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
-                    return true;
-                };
+            self.resolveAndConnect(slot, slot_idx);
+            return true;
+        }
 
-                switch (result) {
-                    .resolved => |addr| {
-                        slot.address = addr;
-                        self.startConnect(slot, slot_idx);
-                    },
-                    .pending => |dns_job| slot.dns_job = dns_job,
-                }
+        fn resolveAndConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
+            const host = slot.job.hostSlice();
+            slot.state = .dns_resolving;
+            if (comptime use_custom_dns) return self.startCustomDnsResolve(slot, slot_idx, host);
+
+            const result = self.dns_resolver.resolveAsync(host, slot.parsed.port, self.dns_event_fd) catch {
+                self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
+                return;
+            };
+            switch (result) {
+                .resolved => |addr| {
+                    slot.address = addr;
+                    self.startConnect(slot, slot_idx);
+                },
+                .pending => |dns_job| slot.dns_job = dns_job,
             }
+        }
 
+        /// Ends a request whose connection failed, or sends it again.
+        fn connectionFailed(self: *Self, slot: *RequestSlot, slot_idx: u16, err: anyerror) void {
+            if (self.retryOnFreshConnection(slot, slot_idx)) return;
+            self.completeSlot(slot_idx, .{ .err = err });
+        }
+
+        /// A server may close an idle connection at any time, and we learn of
+        /// it only when we use it. So a request that fails on a pooled
+        /// connection before any part of the response is sent once more on a
+        /// new one, within the same deadline. The server may have acted on it
+        /// although it did not answer. That does no harm for GET, but another
+        /// method is repeated only if none of it was sent.
+        fn retryOnFreshConnection(self: *Self, slot: *RequestSlot, slot_idx: u16) bool {
+            if (!slot.pooled or slot.recv_buf.items.len > 0) return false;
+            if (slot.request_sent and !std.mem.eql(u8, slot.job.methodSlice(), "GET")) return false;
+            self.closeFd(slot.fd);
+            slot.fd = -1;
+            slot.pooled = false;
+            slot.request_sent = false;
+            if (slot.tls_stream) |*tls| {
+                tls.deinit();
+                slot.tls_stream = null;
+            }
+            slot.tls_send_len = 0;
+            slot.tls_send_offset = 0;
+            self.resolveAndConnect(slot, slot_idx);
             return true;
         }
 
@@ -853,7 +884,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             };
             // Encrypt the request.
             _ = tls.writePlaintext(slot.send_buf.items) catch {
-                self.completeSlot(slot_idx, .{ .err = error.TlsWriteFailed });
+                self.connectionFailed(slot, slot_idx, error.TlsWriteFailed);
                 return;
             };
             slot.state = .sending;
@@ -971,29 +1002,16 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const slot_idx = self.slotIndex(slot);
             const n = switch (result) {
                 .send => |r| r catch |err| {
-                    // If pooled connection was stale, retry with fresh connect.
-                    if (slot.pooled and slot.state == .sending and slot.send_offset == 0) {
-                        self.closeFd(slot.fd);
-                        slot.fd = -1;
-                        slot.pooled = false;
-                        if (slot.tls_stream) |*tls| {
-                            tls.deinit();
-                            slot.tls_stream = null;
-                        }
-                        slot.tls_send_len = 0;
-                        slot.tls_send_offset = 0;
-                        self.startConnect(slot, slot_idx);
-                        return .disarm;
-                    }
-                    self.completeSlot(slot_idx, .{ .err = err });
+                    self.connectionFailed(slot, slot_idx, err);
                     return .disarm;
                 },
                 else => return .disarm,
             };
             if (n == 0) {
-                self.completeSlot(slot_idx, .{ .err = error.ConnectionClosed });
+                self.connectionFailed(slot, slot_idx, error.ConnectionClosed);
                 return .disarm;
             }
+            if (slot.state == .sending) slot.request_sent = true;
 
             if (slot.parsed.is_https and slot.state == .tls_handshaking) {
                 slot.tls_handshake_bytes_sent += n;
@@ -1078,7 +1096,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const slot_idx = self.slotIndex(slot);
             const n = switch (result) {
                 .recv => |r| r catch |err| {
-                    self.completeSlot(slot_idx, .{ .err = err });
+                    self.connectionFailed(slot, slot_idx, err);
                     return .disarm;
                 },
                 else => return .disarm,
@@ -1109,19 +1127,19 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             // HTTPS receiving: decrypt.
             if (slot.parsed.is_https and slot.tls_stream != null) {
                 if (n == 0) {
-                    self.tryCompleteResponse(slot, true);
+                    self.connectionClosed(slot, slot_idx);
                     return;
                 }
                 var tls = &(slot.tls_stream orelse return);
                 tls.feedRecv(slot.recv_tmp[0..n]) catch {
-                    self.completeSlot(slot_idx, .{ .err = error.TlsReadFailed });
+                    self.connectionFailed(slot, slot_idx, error.TlsReadFailed);
                     return;
                 };
                 // Read all available plaintext.
                 var plaintext_buf: [8192]u8 = undefined;
                 while (true) {
                     const pn = tls.readPlaintext(&plaintext_buf) catch {
-                        self.completeSlot(slot_idx, .{ .err = error.TlsReadFailed });
+                        self.connectionFailed(slot, slot_idx, error.TlsReadFailed);
                         return;
                     };
                     if (pn == 0) break;
@@ -1140,7 +1158,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             // Plain HTTP receiving.
             if (n == 0) {
-                self.tryCompleteResponse(slot, true);
+                self.connectionClosed(slot, slot_idx);
                 return;
             }
 
@@ -1230,13 +1248,10 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             return false;
         }
 
-        fn tryCompleteResponse(self: *Self, slot: *RequestSlot, eof: bool) void {
-            const slot_idx = self.slotIndex(slot);
-            if (eof or self.isResponseComplete(slot)) {
-                self.finishResponse(slot, slot_idx);
-            } else {
-                self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
-            }
+        /// The server closed the connection before the response was complete.
+        fn connectionClosed(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
+            if (http.findBodyStart(slot.recv_buf.items) == null) return self.connectionFailed(slot, slot_idx, error.ConnectionClosed);
+            self.finishResponse(slot, slot_idx);
         }
 
         fn finishResponse(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
