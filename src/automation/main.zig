@@ -112,8 +112,8 @@ const SwarmPortChoices = struct {
 };
 
 const SwarmConfig = struct {
-    backend: []const u8 = "io_uring",
-    runtime_backend: []const u8 = "io_uring",
+    backend: []const u8 = harness.default_backend,
+    runtime_backend: []const u8 = harness.default_backend,
     transport: []const u8 = "tcp_and_utp",
     payload_bytes: u64 = 0,
     piece_length: ?u64 = null,
@@ -141,8 +141,8 @@ const SwarmResult = struct {
 
 const RealConfig = struct {
     transport: []const u8 = "tcp_and_utp",
-    backend: []const u8 = "io_uring",
-    runtime_backend: []const u8 = "io_uring",
+    backend: []const u8 = harness.default_backend,
+    runtime_backend: []const u8 = harness.default_backend,
     duration_seconds: u64 = 600,
     out_dir: ?[]const u8 = null,
     data_dir: ?[]const u8 = null,
@@ -382,8 +382,8 @@ fn printUsage() void {
 fn parseSwarmConfig(shell: *Shell, args: []const []const u8) !SwarmConfig {
     const base_ports = SwarmPortChoices.fromBase(try shell.envPort("PORT_BASE"));
     var config = SwarmConfig{
-        .backend = shell.envString("IO_BACKEND", "io_uring"),
-        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", "io_uring")),
+        .backend = shell.envString("IO_BACKEND", harness.default_backend),
+        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", harness.default_backend)),
         .transport = normalizeTransport(shell.envString("TRANSPORT_MODE", "tcp_and_utp")),
         .payload_bytes = try shell.envInt(u64, "PAYLOAD_BYTES", 0),
         .piece_length = if (shell.envOpt("PIECE_LENGTH")) |raw| try std.fmt.parseInt(u64, raw, 10) else null,
@@ -754,8 +754,8 @@ fn printReceived(shell: *Shell, port: u16, sid: []const u8, label: []const u8) !
 fn parseRealConfig(shell: *Shell, args: []const []const u8) !ParsedRealConfig {
     var config = RealConfig{
         .transport = shell.envString("TRANSPORT_MODE", "tcp_and_utp"),
-        .backend = shell.envString("IO_BACKEND", "io_uring"),
-        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", "io_uring")),
+        .backend = shell.envString("IO_BACKEND", harness.default_backend),
+        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", harness.default_backend)),
         .duration_seconds = try shell.envInt(u64, "DURATION", 600),
         .out_dir = shell.envOpt("OUT_DIR"),
         .data_dir = shell.envOpt("DATA_DIR"),
@@ -938,8 +938,8 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
 
 fn parseRealTorrentParityConfig(shell: *Shell, args: []const []const u8) !ParsedParityConfig {
     var base = RealConfig{
-        .backend = shell.envString("IO_BACKEND", "io_uring"),
-        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", "io_uring")),
+        .backend = shell.envString("IO_BACKEND", harness.default_backend),
+        .runtime_backend = shell.envString("RUNTIME_IO_BACKEND", shell.envString("IO_BACKEND", harness.default_backend)),
         .duration_seconds = try shell.envInt(u64, "DURATION", 600),
         .out_dir = shell.envOpt("OUT_DIR"),
         .data_dir = shell.envOpt("DATA_DIR"),
