@@ -2,6 +2,7 @@ const std = @import("std");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const swarm_scenarios = @import("swarm_scenarios.zig");
+const qbittorrent = @import("qbittorrent.zig");
 
 const apiLogin = harness.apiLogin;
 const apiLoginHost = harness.apiLoginHost;
@@ -270,6 +271,8 @@ pub fn main(init: std.process.Init) !void {
         });
     } else if (std.mem.eql(u8, args[1], "scenarios")) {
         try swarm_scenarios.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "qbittorrent")) {
+        try qbittorrent.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "backend-swarm")) {
         try runBackendSwarmMatrix(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "real-torrents")) {
@@ -320,6 +323,7 @@ fn printUsage() void {
         \\commands:
         \\  swarm          run one local tracker/seeder/downloader transfer
         \\  scenarios      run harder transfers: churn, halves, chain, poison (default all)
+        \\  qbittorrent    run transfers with a real qBittorrent (default every cell)
         \\  backend-swarm  run the local swarm transfer across IO backends
         \\  real-torrents  run a real-public-torrent Varuna performance sample
         \\  real-torrent-parity compare Varuna and qBittorrent public-torrent samples

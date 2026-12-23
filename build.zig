@@ -1526,6 +1526,13 @@ pub fn build(b: *std.Build) void {
     scenarios_cmd.addPassthruArgs();
     scenarios_step.dependOn(&scenarios_cmd.step);
 
+    const qbittorrent_step = b.step("test-qbittorrent", "Run transfers between the daemon and a real qBittorrent (requires opentracker and qbittorrent-nox)");
+    const qbittorrent_cmd = b.addRunArtifact(automation_exe);
+    qbittorrent_cmd.addArg("qbittorrent");
+    qbittorrent_cmd.step.dependOn(b.getInstallStep());
+    qbittorrent_cmd.addPassthruArgs();
+    qbittorrent_step.dependOn(&qbittorrent_cmd.step);
+
     const swarm_backends_step = b.step("test-swarm-backends", "Run end-to-end swarm transfer test across Linux IO backends");
     const swarm_backends_cmd = b.addRunArtifact(automation_exe);
     swarm_backends_cmd.addArgs(&.{ "backend-swarm", "--mode", "test", "--zig-exe", b.graph.zig_exe });
