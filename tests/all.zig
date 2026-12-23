@@ -66,6 +66,7 @@ test {
         _ = @import("bind_device_test.zig");
         _ = @import("epoll_mmap_io_test.zig");
         _ = @import("epoll_posix_io_test.zig");
+        _ = @import("executor_lifetime_test.zig");
         _ = @import("io_backend_parity_test.zig");
         _ = @import("kqueue_mmap_io_test.zig");
         _ = @import("kqueue_posix_io_test.zig");

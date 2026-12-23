@@ -35,6 +35,23 @@
 //!    inject any error tag we choose. Callers that care about specific
 //!    errors can switch on them.
 //!
+//! 7. **Buffers and completions stay borrowed until the callback.** From a
+//!    successful submit until the callback for the final result, the kernel
+//!    may write through the operation's pointers. The caller must not free,
+//!    reuse or reset the `Completion`, its buffers, or a slot that contains
+//!    them. A failed submit borrows nothing.
+//!
+//! 8. **`closeSocket(fd)` ends every operation on `fd`.** Each one completes,
+//!    normally with `error.OperationCanceled`, either before `closeSocket`
+//!    returns or on a later `tick`. So teardown is: record that the holder is
+//!    closing, call `closeSocket`, and free the holder from the last
+//!    callback. Set all state first, because the callback may run inside
+//!    `closeSocket`. The `close` *operation* gives no such promise: on Linux
+//!    a recv armed on the fd survives it, and can still fill its buffer.
+//!    Only use it on descriptors that have nothing in flight.
+//!    The kqueue backends do not do this yet: their `closeSocket` drops the
+//!    waiting operations without a callback, so a holder is never freed.
+//!
 //! See `docs/io-abstraction-plan.md` for the full design rationale.
 
 const std = @import("std");

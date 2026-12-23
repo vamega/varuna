@@ -25,6 +25,12 @@ const log = std.log.scoped(.udp_tracker_executor);
 /// Connection IDs are cached per tracker host with a 2-minute TTL.
 /// Retransmissions use BEP 15 exponential backoff (15 * 2^n seconds).
 ///
+/// Ownership: the backend may use a slot's completions, messages and buffers
+/// while the matching `*_in_flight` flag is set. A request that ends early
+/// (timeout, error, `destroy`) reports to its owner at once and moves the slot
+/// to `.closing`; closing the socket ends its operations, and the last of
+/// their callbacks frees the slot.
+///
 /// Runs on the event loop thread. DNS is offloaded to background threads
 /// (via DnsResolver). All network I/O uses IORING_OP_SENDMSG / RECVMSG.
 ///
@@ -39,10 +45,11 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         const CustomDnsResolver = dns_mod.dns_custom.resolver.DnsResolverOf(IO);
         const DnsResolver = if (use_custom_dns) CustomDnsResolver else dns_mod.DnsResolver;
         const DnsJob = if (use_custom_dns) CustomDnsResolver.ResolveJob else ThreadpoolDnsJob;
-        const RetiredDnsJobs = if (use_custom_dns) std.ArrayList(*DnsJob) else void;
 
         allocator: std.mem.Allocator,
         running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+        /// Set once `destroy` has asked for every completion to come back;
+        /// the last one frees the executor.
         destroying: bool = false,
 
         io: *IO,
@@ -52,6 +59,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         random: *Random,
         dns_event_fd: posix.fd_t,
         dns_poll_completion: io_interface.Completion = .{},
+        dns_poll_in_flight: bool = false,
 
         // Thread-safe job queue (producer: any thread, consumer: ring thread).
         queue_mutex: sync.Mutex = .{},
@@ -65,9 +73,6 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         conn_cache: udp.ConnectionCache = .{},
 
         dns_resolver: DnsResolver,
-        retired_dns_jobs: RetiredDnsJobs,
-        custom_dns_pending: usize = 0,
-        custom_destroy_completion: io_interface.Completion = .{},
 
         const max_response_size: usize = udp.max_response_size;
 
@@ -131,21 +136,12 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             dns_test_txid_override: ?u16 = null,
         };
 
-        const CustomDnsContext = struct {
-            allocator: std.mem.Allocator,
-            executor: ?*Self,
-            slot_idx: u16,
-            generation: u32,
-        };
-
         const RequestSlot = struct {
             state: State = .free,
             fd: posix.fd_t = -1,
             job: Job = undefined,
             address: net.Address = undefined,
             dns_job: ?*DnsJob = null,
-            dns_ctx: ?*CustomDnsContext = null,
-            generation: u32 = 0,
 
             // Transaction IDs for connect and announce/scrape phases
             connect_txid: u32 = 0,
@@ -182,30 +178,20 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             connect_in_flight: bool = false,
             send_in_flight: bool = false,
             recv_in_flight: bool = false,
-            closing: bool = false,
-            completed: bool = false,
 
             const State = enum {
                 free,
+                /// The request is over. The slot waits for its completions.
+                closing,
                 dns_resolving,
                 connecting, // BEP 15 connect handshake
                 announcing, // BEP 15 announce
                 scraping, // BEP 15 scrape
             };
 
-            fn reset(self: *RequestSlot) void {
-                if (comptime use_custom_dns) {
-                    self.dns_job = null;
-                    self.dns_ctx = null;
-                } else {
-                    if (self.dns_job) |job| {
-                        job.release();
-                        self.dns_job = null;
-                    }
-                }
-                const next_generation = self.generation +% 1;
-                self.* = .{};
-                self.generation = next_generation;
+            fn inFlight(self: *const RequestSlot) bool {
+                return self.socket_in_flight or self.connect_in_flight or
+                    self.send_in_flight or self.recv_in_flight;
             }
         };
 
@@ -229,7 +215,6 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 .pending_jobs = std.ArrayList(Job).empty,
                 .max_slots = config.max_slots,
                 .dns_resolver = try initDnsResolver(allocator, io, config),
-                .retired_dns_jobs = if (use_custom_dns) std.ArrayList(*DnsJob).empty else {},
                 .slots = undefined,
             };
             errdefer self.dns_resolver.deinit(allocator);
@@ -240,7 +225,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
             // Register DNS eventfd poll for the threadpool-compatible facade.
             // Custom DNS resolves through IO-backed callbacks directly.
-            if (!use_custom_dns) self.submitDnsPoll();
+            if (!use_custom_dns) try self.submitDnsPoll();
 
             return self;
         }
@@ -256,64 +241,37 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             return DnsResolver.init(allocator, .{ .bind_device = config.bind_device });
         }
 
+        /// Stop the executor and give up ownership. Unfinished requests are
+        /// dropped without calling `on_complete`. The backend must be ticked
+        /// until the operations that were still in flight have completed;
+        /// the last one frees the memory.
         pub fn destroy(self: *Self) void {
             self.running.store(false, .release);
-            if (comptime use_custom_dns) {
-                self.destroying = true;
-                if (self.custom_dns_pending > 0) {
-                    return;
-                }
-            }
-
-            self.finishDestroy();
-        }
-
-        fn finishDestroy(self: *Self) void {
-            std.debug.assert(!use_custom_dns or self.custom_dns_pending == 0);
 
             for (self.slots) |*slot| {
-                if (slot.state != .free) {
-                    if (slot.fd >= 0) {
-                        const fd = slot.fd;
-                        slot.fd = -1;
-                        self.io.closeSocket(fd);
-                    }
-                    self.detachDnsJob(slot, true);
-                    slot.reset();
-                }
+                if (slot.state == .free) continue;
+                slot.state = .closing;
+                self.closeSlot(slot);
+            }
+            // Joins the DNS workers, which write to the eventfd when done.
+            self.dns_resolver.deinit(self.allocator);
+            // Closing it also ends the poll on it.
+            if (self.dns_event_fd >= 0) self.io.closeSocket(self.dns_event_fd);
+
+            // Not earlier: the callbacks may run inside the calls above.
+            self.destroying = true;
+            self.freeIfUnused();
+        }
+
+        /// After this call `self` may be gone.
+        fn freeIfUnused(self: *Self) void {
+            if (!self.destroying or self.dns_poll_in_flight) return;
+            for (self.slots) |*slot| {
+                if (slot.state != .free) return;
             }
             self.allocator.free(self.slots);
-
-            if (self.dns_event_fd >= 0) posix.close(self.dns_event_fd);
-            self.dns_resolver.deinit(self.allocator);
-            self.reapRetiredDnsJobs();
-            if (comptime use_custom_dns) self.retired_dns_jobs.deinit(self.allocator);
             self.pending_jobs.deinit(self.allocator);
             self.allocator.destroy(self);
-        }
-
-        fn scheduleCustomDestroyReap(self: *Self) void {
-            if (comptime !use_custom_dns) return;
-            self.io.timeout(
-                .{ .ns = 0 },
-                &self.custom_destroy_completion,
-                self,
-                customDestroyReapComplete,
-            ) catch {
-                self.reapRetiredDnsJobs();
-                self.finishDestroy();
-            };
-        }
-
-        fn customDestroyReapComplete(
-            userdata: ?*anyopaque,
-            _: *io_interface.Completion,
-            _: io_interface.Result,
-        ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(userdata.?));
-            self.reapRetiredDnsJobs();
-            self.finishDestroy();
-            return .disarm;
         }
 
         /// Submit a UDP tracker request. Thread-safe.
@@ -327,19 +285,20 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── Tick (called from event loop) ────────────────────────
 
         pub fn tick(self: *Self) void {
-            self.reapRetiredDnsJobs();
             self.drainJobQueue();
             self.checkTimeoutsAndRetransmit();
         }
 
-        fn submitDnsPoll(self: *Self) void {
+        fn submitDnsPoll(self: *Self) !void {
             if (comptime use_custom_dns) return;
-            self.io.poll(
+            self.dns_poll_in_flight = true;
+            errdefer self.dns_poll_in_flight = false;
+            try self.io.poll(
                 .{ .fd = self.dns_event_fd, .events = linux.POLL.IN },
                 &self.dns_poll_completion,
                 self,
                 udpDnsPollComplete,
-            ) catch {};
+            );
         }
 
         fn udpDnsPollComplete(
@@ -348,6 +307,11 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             _: io_interface.Result,
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
+            if (!self.running.load(.acquire)) {
+                self.dns_poll_in_flight = false;
+                self.freeIfUnused();
+                return .disarm;
+            }
             var buf: [8]u8 = undefined;
             _ = posix.read(self.dns_event_fd, &buf) catch {};
             self.processDnsCompletions();
@@ -359,6 +323,15 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             return @intCast(offset / @sizeOf(RequestSlot));
         }
 
+        /// Every slot callback starts here, after clearing its in-flight flag.
+        /// False means that the request ended while the operation was in
+        /// flight: neither the slot nor the executor may be touched again.
+        fn stillActive(self: *Self, slot: *RequestSlot) bool {
+            if (slot.state != .closing) return true;
+            self.releaseSlot(slot);
+            return false;
+        }
+
         fn udpSocketComplete(
             userdata: ?*anyopaque,
             completion: *io_interface.Completion,
@@ -367,11 +340,15 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("socket_completion", completion);
             slot.socket_in_flight = false;
-            const slot_idx = self.slotIdxFor(slot);
-            if (slot.closing or slot.completed or slot.state == .free) {
-                self.tryResetSlot(slot_idx);
-                return .disarm;
+            if (slot.state == .closing) {
+                // The request ended first. Nobody else knows this socket.
+                switch (result) {
+                    .socket => |r| if (r) |fd| self.io.closeSocket(fd) else |_| {},
+                    else => {},
+                }
             }
+            if (!self.stillActive(slot)) return .disarm;
+            const slot_idx = self.slotIdxFor(slot);
             const fake_cqe = makeFakeCqe(switch (result) {
                 .socket => |r| if (r) |fd| @intCast(fd) else |_| -1,
                 else => -1,
@@ -388,11 +365,8 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("connect_completion", completion);
             slot.connect_in_flight = false;
+            if (!self.stillActive(slot)) return .disarm;
             const slot_idx = self.slotIdxFor(slot);
-            if (slot.closing or slot.completed or slot.state == .free) {
-                self.tryResetSlot(slot_idx);
-                return .disarm;
-            }
             const ok = switch (result) {
                 .connect => |r| if (r) |_| true else |_| false,
                 else => false,
@@ -413,11 +387,8 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("send_completion", completion);
             slot.send_in_flight = false;
+            if (!self.stillActive(slot)) return .disarm;
             const slot_idx = self.slotIdxFor(slot);
-            if (slot.closing or slot.completed or slot.state == .free) {
-                self.tryResetSlot(slot_idx);
-                return .disarm;
-            }
             const send_result: anyerror!usize = switch (result) {
                 .sendmsg => |r| r,
                 else => error.UnexpectedCompletion,
@@ -434,11 +405,8 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const slot: *RequestSlot = @fieldParentPtr("recv_completion", completion);
             slot.recv_in_flight = false;
+            if (!self.stillActive(slot)) return .disarm;
             const slot_idx = self.slotIdxFor(slot);
-            if (slot.closing or slot.completed or slot.state == .free) {
-                self.tryResetSlot(slot_idx);
-                return .disarm;
-            }
             const fake_cqe = makeFakeCqe(switch (result) {
                 .recvmsg => |r| if (r) |n|
                     std.math.cast(i32, n) orelse std.math.maxInt(i32)
@@ -480,6 +448,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
 
             slot.job = job;
+            slot.state = .dns_resolving;
             slot.deadline = Clock.realClock().now() + 120; // 2 minute overall deadline
             slot.attempt = 0;
 
@@ -502,10 +471,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                         slot.address = addr;
                         self.startUdpRequest(slot, slot_idx);
                     },
-                    .pending => |dns_job| {
-                        slot.dns_job = dns_job;
-                        slot.state = .dns_resolving;
-                    },
+                    .pending => |dns_job| slot.dns_job = dns_job,
                 }
             }
         }
@@ -513,48 +479,24 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── DNS completion ───────────────────────────────────────
 
         fn startCustomDnsResolve(self: *Self, slot: *RequestSlot, slot_idx: u16, host: []const u8) void {
-            const ctx = self.allocator.create(CustomDnsContext) catch {
-                self.completeSlot(slot_idx, .{ .err = error.OutOfMemory });
-                return;
-            };
-            ctx.* = .{
-                .allocator = self.allocator,
-                .executor = self,
-                .slot_idx = slot_idx,
-                .generation = slot.generation,
-            };
-
             const result = self.dns_resolver.resolveAsync(
                 host,
                 slot.job.port,
-                ctx,
+                self,
                 customDnsComplete,
             ) catch {
-                self.allocator.destroy(ctx);
                 self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
                 return;
             };
 
             switch (result) {
                 .resolved => |addr| {
-                    self.allocator.destroy(ctx);
                     slot.address = addr;
                     self.startUdpRequest(slot, slot_idx);
                 },
-                .nx_domain => {
-                    self.allocator.destroy(ctx);
-                    self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
-                },
-                .failed => |err| {
-                    self.allocator.destroy(ctx);
-                    self.completeSlot(slot_idx, .{ .err = err });
-                },
-                .pending => |dns_job| {
-                    self.custom_dns_pending += 1;
-                    slot.dns_job = dns_job;
-                    slot.dns_ctx = ctx;
-                    slot.state = .dns_resolving;
-                },
+                .nx_domain => self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed }),
+                .failed => |err| self.completeSlot(slot_idx, .{ .err = err }),
+                .pending => |dns_job| slot.dns_job = dns_job,
             }
         }
 
@@ -563,51 +505,21 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             dns_job: *DnsJob,
             result: dns_mod.dns_custom.resolver.ResolveResult,
         ) void {
-            const ctx: *CustomDnsContext = @ptrCast(@alignCast(userdata.?));
-            const maybe_self = ctx.executor;
-            if (maybe_self == null) {
-                // Executor teardown can abandon in-flight DNS. Full query
-                // cancellation is still a custom-DNS follow-up; leaking the
-                // completed job is safer than freeing query-owned completions
-                // while an IO backend may still deliver cancel CQEs.
-                ctx.allocator.destroy(ctx);
-                return;
-            }
-
-            const self = maybe_self.?;
-            defer self.allocator.destroy(ctx);
-            defer self.retireCompletedDnsJob(dns_job);
-
-            if (ctx.slot_idx >= self.slots.len) return;
-            const slot = &self.slots[ctx.slot_idx];
-            if (self.custom_dns_pending > 0) self.custom_dns_pending -= 1;
-            if (slot.state != .dns_resolving or
-                slot.generation != ctx.generation or
-                slot.dns_job != dns_job)
-            {
-                if (self.destroying and self.custom_dns_pending == 0) {
-                    self.scheduleCustomDestroyReap();
-                }
-                return;
-            }
-
-            slot.dns_job = null;
-            slot.dns_ctx = null;
-
-            if (self.destroying) {
-                if (self.custom_dns_pending == 0) {
-                    self.scheduleCustomDestroyReap();
-                }
-                return;
-            }
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            // A slot that gives up destroys its job, so the job has a slot.
+            const slot = for (self.slots) |*slot| {
+                if (slot.dns_job == dns_job) break slot;
+            } else unreachable;
+            const slot_idx = self.slotIdxFor(slot);
+            releaseDnsJob(slot);
 
             switch (result) {
                 .resolved => |addr| {
                     slot.address = addr;
-                    self.startUdpRequest(slot, ctx.slot_idx);
+                    self.startUdpRequest(slot, slot_idx);
                 },
-                .nx_domain => self.completeSlot(ctx.slot_idx, .{ .err = error.DnsResolutionFailed }),
-                .failed => |err| self.completeSlot(ctx.slot_idx, .{ .err = err }),
+                .nx_domain => self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed }),
+                .failed => |err| self.completeSlot(slot_idx, .{ .err = err }),
             }
         }
 
@@ -630,8 +542,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                         slot.job.hostSlice(),
                         addr,
                     );
-                    dns_job.release();
-                    slot.dns_job = null;
+                    releaseDnsJob(slot);
                     self.startUdpRequest(slot, @intCast(i));
                 } else {
                     self.completeSlot(@intCast(i), .{ .err = error.DnsResolutionFailed });
@@ -639,38 +550,10 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
         }
 
-        fn detachDnsJob(self: *Self, slot: *RequestSlot, destroying_executor: bool) void {
-            if (comptime use_custom_dns) {
-                if (slot.dns_ctx) |ctx| {
-                    if (destroying_executor) ctx.executor = null;
-                    slot.dns_ctx = null;
-                }
-                slot.dns_job = null;
-            } else {
-                if (slot.dns_job) |dns_job| {
-                    dns_job.release();
-                    slot.dns_job = null;
-                }
-            }
-            _ = self;
-        }
-
-        fn retireCompletedDnsJob(self: *Self, dns_job: *DnsJob) void {
-            if (comptime use_custom_dns) {
-                self.retired_dns_jobs.append(self.allocator, dns_job) catch {
-                    std.log.scoped(.udp_tracker_executor).warn(
-                        "custom DNS retired-job queue OOM; leaking completed DNS job",
-                        .{},
-                    );
-                };
-            } else {}
-        }
-
-        fn reapRetiredDnsJobs(self: *Self) void {
-            if (comptime use_custom_dns) {
-                for (self.retired_dns_jobs.items) |dns_job| dns_job.destroy();
-                self.retired_dns_jobs.clearRetainingCapacity();
-            }
+        fn releaseDnsJob(slot: *RequestSlot) void {
+            const dns_job = slot.dns_job orelse return;
+            slot.dns_job = null;
+            if (comptime use_custom_dns) dns_job.destroy() else dns_job.release();
         }
 
         // ── UDP request flow ─────────────────────────────────────
@@ -792,7 +675,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── io_uring sendmsg/recvmsg ─────────────────────────────
 
         fn submitSendmsg(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
-            if (slot.send_in_flight or slot.closing or slot.completed) return;
+            if (slot.send_in_flight or slot.state == .closing or slot.state == .free) return;
             slot.send_iov[0] = .{
                 .base = @ptrCast(&slot.send_buf),
                 .len = slot.send_len,
@@ -820,7 +703,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         }
 
         fn submitRecvmsg(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
-            if (slot.recv_in_flight or slot.closing or slot.completed) return;
+            if (slot.recv_in_flight or slot.state == .closing or slot.state == .free) return;
             slot.recv_addr = std.mem.zeroes(net.Address);
             slot.recv_iov[0] = .{
                 .base = @ptrCast(&slot.recv_buf),
@@ -867,7 +750,8 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             if (cqe.res < 0) {
                 // Recv failed -- could be a timeout or connection error
                 log.debug("UDP tracker recvmsg failed: errno={d}", .{-cqe.res});
-                // Let the timeout handler deal with retransmission
+                // The retransmission arms it again. Doing that here could
+                // spin on an error that does not go away.
                 return;
             }
 
@@ -970,7 +854,10 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn checkTimeoutsAndRetransmit(self: *Self) void {
             const now = Clock.realClock().now();
             for (self.slots, 0..) |*slot, i| {
-                if (slot.state == .free or slot.state == .dns_resolving) continue;
+                switch (slot.state) {
+                    .free, .closing, .dns_resolving => continue,
+                    .connecting, .announcing, .scraping => {},
+                }
 
                 // Check overall deadline
                 if (now >= slot.deadline) {
@@ -983,6 +870,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                     self.completeSlot(@intCast(i), .{ .err = error.TrackerTimeout });
                     continue;
                 }
+
+                // Nothing has been sent before the socket is connected.
+                if (slot.socket_in_flight or slot.connect_in_flight) continue;
 
                 // Check retransmission timeout
                 const timeout_secs: i64 = @intCast(udp.retransmitTimeout(slot.attempt));
@@ -1003,6 +893,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                         slot.attempt, slot.job.hostSlice(), slot.job.port,
                     });
                     self.submitSendmsg(slot, @intCast(i));
+                    self.submitRecvmsg(slot, @intCast(i));
                 }
             }
         }
@@ -1016,44 +907,35 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             return null;
         }
 
+        /// Report the result and end the request. The slot can still be in use
+        /// by the backend afterwards; see `closeSlot`.
         fn completeSlot(self: *Self, slot_idx: u16, result: RequestResult) void {
             const slot = &self.slots[slot_idx];
-            if (slot.state == .free or slot.completed) return;
+            if (slot.state == .free or slot.state == .closing) return;
 
-            const job = slot.job;
-            slot.completed = true;
-            slot.closing = true;
+            slot.state = .closing;
+            // `result` may point into `recv_buf`, so report before closing.
+            slot.job.on_complete(slot.job.context, result);
+            self.closeSlot(slot);
+        }
 
-            if (comptime !use_custom_dns) {
-                if (slot.dns_job) |dns_job| {
-                    dns_job.release();
-                    slot.dns_job = null;
-                }
-            }
-            self.detachDnsJob(slot, false);
+        fn closeSlot(self: *Self, slot: *RequestSlot) void {
+            std.debug.assert(slot.state == .closing);
+            releaseDnsJob(slot);
             if (slot.fd >= 0) {
                 const fd = slot.fd;
                 slot.fd = -1;
+                // Ends the operations in flight. Their callbacks may run in here.
                 self.io.closeSocket(fd);
             }
-
-            // Invoke callback
-            job.on_complete(job.context, result);
-
-            self.tryResetSlot(slot_idx);
+            self.releaseSlot(slot);
         }
 
-        fn tryResetSlot(self: *Self, slot_idx: u16) void {
-            const slot = &self.slots[slot_idx];
-            if (!slot.closing and !slot.completed) return;
-            if (slot.socket_in_flight or
-                slot.connect_in_flight or
-                slot.send_in_flight or
-                slot.recv_in_flight)
-            {
-                return;
-            }
-            slot.reset();
+        /// Free a closing slot, unless the backend still holds it.
+        fn releaseSlot(self: *Self, slot: *RequestSlot) void {
+            if (slot.state != .closing or slot.inFlight()) return;
+            slot.* = .{};
+            self.freeIfUnused();
         }
     };
 }
@@ -1083,13 +965,8 @@ test "UdpTrackerExecutor uses independent send and recv completions" {
         .slots = slots[0..],
         .max_slots = 1,
         .dns_resolver = try Executor.initDnsResolver(allocator, &io, .{}),
-        .retired_dns_jobs = if (Executor.use_custom_dns) std.ArrayList(*Executor.DnsJob).empty else {},
     };
-    defer {
-        executor.dns_resolver.deinit(allocator);
-        executor.reapRetiredDnsJobs();
-        if (Executor.use_custom_dns) executor.retired_dns_jobs.deinit(allocator);
-    }
+    defer executor.dns_resolver.deinit(allocator);
 
     const Ctx = struct {
         completed: bool = false,
@@ -1128,7 +1005,7 @@ test "UdpTrackerExecutor uses independent send and recv completions" {
     try std.testing.expect(slot.send_msg.name == null);
     try std.testing.expectEqual(@as(posix.socklen_t, 0), slot.send_msg.namelen);
 
-    slot.closing = true;
-    slot.completed = true;
+    slot.state = .closing;
     try io.tick(0);
+    try std.testing.expect(slot.state == .free);
 }

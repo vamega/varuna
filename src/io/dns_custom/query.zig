@@ -18,7 +18,11 @@
 //!      match, extract A/AAAA addresses. CNAME chain following is
 //!      handled by the caller (resolver) by re-issuing a fresh query
 //!      against the chain target.
-//!   5. On timeout CQE: cancel the recv, advance to the next server.
+//!   5. On timeout CQE: close the socket, which ends the recv, and
+//!      advance to the next server.
+//!   6. `destroy()` may be called at any time, also from `on_complete`.
+//!      The memory is released once the backend has returned every
+//!      completion embedded in the query.
 //!
 //! Defenses (mirrors KRPC hardening, see message.zig):
 //!   - txid match before accepting the response (drop on mismatch
@@ -93,9 +97,9 @@ pub const Answers = struct {
 
 /// Generic-over-IO single-shot DNS query.
 ///
-/// Heap-allocate via `create()`; the resolver pool keeps the Query
-/// alive across CQE callbacks. `destroy()` releases all resources
-/// (including the UDP socket if still open).
+/// Heap-allocate via `create()`. `destroy()` stops the query; the backend
+/// must be ticked until the operations that were still in flight have
+/// completed before the memory is released.
 pub fn QueryOf(comptime IO: type) type {
     return struct {
         const Self = @This();
@@ -135,19 +139,23 @@ pub fn QueryOf(comptime IO: type) type {
         timeout_completion: io_interface.Completion = .{},
         /// Total-budget timeout, raced against the whole flow.
         total_timeout_completion: io_interface.Completion = .{},
-        /// Three side-channel completions used as the cancel ops'
-        /// own completion (the IO contract requires the cancel
-        /// submission to use a different completion from its
-        /// target). Cancel callbacks are no-ops; no in-flight
-        /// state is tracked here.
-        cancel_op_self: io_interface.Completion = .{},
+        /// Completions of the cancels sent to the two timers. An
+        /// operation on the socket ends when the socket is closed.
         cancel_timeout_self: io_interface.Completion = .{},
         cancel_total_self: io_interface.Completion = .{},
 
         state: State = .idle,
+        // What the backend still holds. The query must not be freed
+        // while any of these is set.
+        op_in_flight: bool = false,
         timeout_in_flight: bool = false,
         total_timeout_in_flight: bool = false,
-        op_in_flight: bool = false,
+        cancel_timeout_in_flight: bool = false,
+        cancel_total_in_flight: bool = false,
+        /// Number of our callbacks on the stack.
+        callback_depth: u8 = 0,
+        /// `destroy()` was called.
+        retired: bool = false,
 
         // ── Caller hookup ────────────────────────────────────────
         on_complete: ?*const fn (?*anyopaque, *Self, QueryResult) void = null,
@@ -173,9 +181,32 @@ pub fn QueryOf(comptime IO: type) type {
             return self;
         }
 
+        /// Stop the query and give up ownership. `on_complete` will not
+        /// be called anymore.
         pub fn destroy(self: *Self) void {
-            self.closeSocket();
+            self.on_complete = null;
+            self.stop();
+            self.retired = true;
+            self.freeIfUnused();
+        }
+
+        fn freeIfUnused(self: *Self) void {
+            if (!self.retired or self.callback_depth > 0) return;
+            if (self.op_in_flight or
+                self.timeout_in_flight or self.cancel_timeout_in_flight or
+                self.total_timeout_in_flight or self.cancel_total_in_flight) return;
             self.allocator.destroy(self);
+        }
+
+        fn enterCallback(ud: ?*anyopaque) *Self {
+            const self: *Self = @ptrCast(@alignCast(ud.?));
+            self.callback_depth += 1;
+            return self;
+        }
+
+        fn leaveCallback(self: *Self) void {
+            self.callback_depth -= 1;
+            self.freeIfUnused();
         }
 
         /// Start a query. The Query takes ownership of the parameters
@@ -187,7 +218,7 @@ pub fn QueryOf(comptime IO: type) type {
             caller_ctx: ?*anyopaque,
             on_complete: *const fn (?*anyopaque, *Self, QueryResult) void,
         ) !void {
-            std.debug.assert(self.state == .idle or self.state == .done);
+            std.debug.assert(self.state == .idle);
             std.debug.assert(params.servers.len > 0);
 
             self.params = params;
@@ -203,20 +234,38 @@ pub fn QueryOf(comptime IO: type) type {
                 params.qtype,
             );
 
-            // Arm the total-budget timeout.
-            try self.io.timeout(
-                .{ .ns = params.total_timeout_ns },
-                &self.total_timeout_completion,
-                self,
-                onTotalTimeout,
-            );
-            self.total_timeout_in_flight = true;
-
-            // Begin: open socket for the first server.
+            // If the second step fails the timer stays armed, which is why
+            // the caller must still use `destroy()`.
+            try self.armTotalTimeout();
             try self.openSocket();
         }
 
         // ── State transitions ────────────────────────────────────
+        //
+        // The in-flight flags are set before submitting, because a backend
+        // may run the callback inside the submission.
+
+        fn armTotalTimeout(self: *Self) !void {
+            self.total_timeout_in_flight = true;
+            errdefer self.total_timeout_in_flight = false;
+            try self.io.timeout(
+                .{ .ns = self.params.total_timeout_ns },
+                &self.total_timeout_completion,
+                self,
+                onTotalTimeout,
+            );
+        }
+
+        fn armPerServerTimeout(self: *Self) !void {
+            self.timeout_in_flight = true;
+            errdefer self.timeout_in_flight = false;
+            try self.io.timeout(
+                .{ .ns = self.params.per_server_timeout_ns },
+                &self.timeout_completion,
+                self,
+                onPerServerTimeout,
+            );
+        }
 
         fn openSocket(self: *Self) !void {
             const server = self.params.servers[self.server_idx];
@@ -224,30 +273,34 @@ pub fn QueryOf(comptime IO: type) type {
             const sock_type: u32 =
                 posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
             self.state = .opening_socket;
+            self.op_in_flight = true;
+            errdefer self.op_in_flight = false;
             try self.io.socket(
                 .{ .domain = family, .sock_type = sock_type, .protocol = posix.IPPROTO.UDP },
                 &self.op_completion,
                 self,
                 onSocket,
             );
-            self.op_in_flight = true;
         }
 
         fn submitConnect(self: *Self) !void {
             const server = self.params.servers[self.server_idx];
             self.state = .connecting;
+            self.op_in_flight = true;
+            errdefer self.op_in_flight = false;
             try self.io.connect(
                 .{ .fd = self.socket_fd, .addr = server },
                 &self.op_completion,
                 self,
                 onConnect,
             );
-            self.op_in_flight = true;
         }
 
         fn submitBindDevice(self: *Self, device: []const u8) !void {
             try self.prepareBindDeviceOpt(device);
             self.state = .binding_device;
+            self.op_in_flight = true;
+            errdefer self.op_in_flight = false;
             try self.io.setsockopt(
                 .{
                     .fd = self.socket_fd,
@@ -259,38 +312,35 @@ pub fn QueryOf(comptime IO: type) type {
                 self,
                 onBindDevice,
             );
-            self.op_in_flight = true;
         }
 
         fn submitSend(self: *Self) !void {
             self.state = .sending;
+            self.op_in_flight = true;
+            errdefer self.op_in_flight = false;
             try self.io.send(
                 .{ .fd = self.socket_fd, .buf = self.send_buf[0..self.send_len] },
                 &self.op_completion,
                 self,
                 onSend,
             );
-            self.op_in_flight = true;
         }
 
         fn submitRecv(self: *Self) !void {
             self.state = .receiving;
+            self.op_in_flight = true;
+            errdefer self.op_in_flight = false;
             try self.io.recv(
                 .{ .fd = self.socket_fd, .buf = &self.recv_buf },
                 &self.op_completion,
                 self,
                 onRecv,
             );
-            self.op_in_flight = true;
+        }
 
-            // Arm per-server timeout.
-            try self.io.timeout(
-                .{ .ns = self.params.per_server_timeout_ns },
-                &self.timeout_completion,
-                self,
-                onPerServerTimeout,
-            );
-            self.timeout_in_flight = true;
+        fn awaitResponse(self: *Self) !void {
+            try self.armPerServerTimeout();
+            try self.submitRecv();
         }
 
         // ── CQE handlers ─────────────────────────────────────────
@@ -300,8 +350,17 @@ pub fn QueryOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(ud.?));
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
             self.op_in_flight = false;
+            if (self.state == .done) {
+                // Nobody will use the new socket, so it is ours to close.
+                switch (result) {
+                    .socket => |r| if (r) |fd| self.io.closeSocket(fd) else |_| {},
+                    else => {},
+                }
+                return .disarm;
+            }
             switch (result) {
                 .socket => |r| {
                     if (r) |fd| {
@@ -338,8 +397,10 @@ pub fn QueryOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(ud.?));
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
             self.op_in_flight = false;
+            if (self.state == .done) return .disarm;
             switch (result) {
                 .setsockopt => |r| {
                     if (r) |_| {} else |err| {
@@ -367,8 +428,10 @@ pub fn QueryOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(ud.?));
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
             self.op_in_flight = false;
+            if (self.state == .done) return .disarm;
             switch (result) {
                 .connect => |r| {
                     if (r) |_| {
@@ -394,8 +457,10 @@ pub fn QueryOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(ud.?));
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
             self.op_in_flight = false;
+            if (self.state == .done) return .disarm;
             switch (result) {
                 .send => |r| {
                     if (r) |n| {
@@ -404,7 +469,7 @@ pub fn QueryOf(comptime IO: type) type {
                             self.advanceServerOrFail();
                             return .disarm;
                         }
-                        self.submitRecv() catch |err| {
+                        self.awaitResponse() catch |err| {
                             self.last_err = err;
                             self.advanceServerOrFail();
                         };
@@ -426,10 +491,10 @@ pub fn QueryOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(ud.?));
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
             self.op_in_flight = false;
-            // Cancel the per-server timeout — the recv beat it.
-            self.cancelPerServerTimeout();
+            if (self.state == .done) return .disarm;
 
             switch (result) {
                 .recv => |r| {
@@ -437,7 +502,8 @@ pub fn QueryOf(comptime IO: type) type {
                         self.recv_len = n;
                         self.processResponse();
                     } else |err| {
-                        self.last_err = err;
+                        // The per-server timeout closes the socket.
+                        self.last_err = if (err == error.OperationCanceled) error.DnsTimeout else err;
                         self.advanceServerOrFail();
                     }
                 },
@@ -454,20 +520,12 @@ pub fn QueryOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(ud.?));
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
             self.timeout_in_flight = false;
-            switch (result) {
-                .timeout => {
-                    if (self.state == .receiving and self.op_in_flight) {
-                        // Cancel the recv to free the socket.
-                        self.cancelOp();
-                        self.last_err = error.DnsTimeout;
-                        // We'll advance after the recv's cancel CQE fires
-                        // (which delivers as recv returning OperationCanceled).
-                    }
-                },
-                else => {},
-            }
+            if (self.state != .receiving or !expired(result)) return .disarm;
+            // This ends the recv, whose callback moves on to the next server.
+            self.closeSocket();
             return .disarm;
         }
 
@@ -476,16 +534,19 @@ pub fn QueryOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(ud.?));
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
             self.total_timeout_in_flight = false;
-            switch (result) {
-                .timeout => {
-                    self.last_err = error.DnsTimeout;
-                    self.fail(error.DnsTimeout);
-                },
-                else => {},
-            }
+            if (expired(result)) self.fail(error.DnsTimeout);
             return .disarm;
+        }
+
+        /// False when the timer was cancelled.
+        fn expired(result: io_interface.Result) bool {
+            return switch (result) {
+                .timeout => |r| if (r) |_| true else |_| false,
+                else => false,
+            };
         }
 
         // ── Response processing ──────────────────────────────────
@@ -564,8 +625,8 @@ pub fn QueryOf(comptime IO: type) type {
         }
 
         fn rearmRecv(self: *Self) void {
-            // We came out of recv normally; the per-server timeout was
-            // already cancelled in onRecv. Re-arm both.
+            // The per-server timeout keeps running: packets we ignore must
+            // not extend it.
             self.submitRecv() catch |err| {
                 self.last_err = err;
                 self.advanceServerOrFail();
@@ -573,6 +634,7 @@ pub fn QueryOf(comptime IO: type) type {
         }
 
         fn advanceServerOrFail(self: *Self) void {
+            self.cancelPerServerTimeout();
             self.closeSocket();
             self.server_idx += 1;
             if (self.server_idx >= self.params.servers.len) {
@@ -591,55 +653,74 @@ pub fn QueryOf(comptime IO: type) type {
 
         fn deliver(self: *Self, result: QueryResult) void {
             if (self.state == .done) return; // already delivered (e.g. total timeout raced).
-            self.state = .done;
-            self.cancelPerServerTimeout();
-            self.cancelTotalTimeout();
-            self.cancelOp();
-            self.closeSocket();
+            self.stop();
             if (self.on_complete) |cb| {
                 cb(self.caller_ctx, self, result);
             }
         }
 
-        // ── Op-cancel helpers ────────────────────────────────────
-
-        fn cancelOp(self: *Self) void {
-            if (!self.op_in_flight) return;
-            // Best-effort cancel; if the op already completed concurrently
-            // the cancel returns OperationNotFound, which is fine.
-            self.io.cancel(
-                .{ .target = &self.op_completion },
-                &self.cancel_op_self,
-                self,
-                noopCancel,
-            ) catch {};
+        /// Ask the backend to give back everything it holds. The callbacks
+        /// may run from in here.
+        fn stop(self: *Self) void {
+            self.state = .done;
+            self.cancelPerServerTimeout();
+            self.cancelTotalTimeout();
+            self.closeSocket();
         }
 
         fn cancelPerServerTimeout(self: *Self) void {
-            if (!self.timeout_in_flight) return;
+            if (!self.timeout_in_flight or self.cancel_timeout_in_flight) return;
+            self.cancel_timeout_in_flight = true;
             self.io.cancel(
                 .{ .target = &self.timeout_completion },
                 &self.cancel_timeout_self,
                 self,
-                noopCancel,
-            ) catch {};
+                onPerServerTimeoutCancelled,
+            ) catch {
+                self.cancel_timeout_in_flight = false; // it will expire by itself
+            };
         }
 
         fn cancelTotalTimeout(self: *Self) void {
-            if (!self.total_timeout_in_flight) return;
+            if (!self.total_timeout_in_flight or self.cancel_total_in_flight) return;
+            self.cancel_total_in_flight = true;
             self.io.cancel(
                 .{ .target = &self.total_timeout_completion },
                 &self.cancel_total_self,
                 self,
-                noopCancel,
-            ) catch {};
+                onTotalTimeoutCancelled,
+            ) catch {
+                self.cancel_total_in_flight = false; // it will expire by itself
+            };
+        }
+
+        fn onPerServerTimeoutCancelled(
+            ud: ?*anyopaque,
+            _: *io_interface.Completion,
+            _: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
+            self.cancel_timeout_in_flight = false;
+            return .disarm;
+        }
+
+        fn onTotalTimeoutCancelled(
+            ud: ?*anyopaque,
+            _: *io_interface.Completion,
+            _: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const self = enterCallback(ud);
+            defer self.leaveCallback();
+            self.cancel_total_in_flight = false;
+            return .disarm;
         }
 
         fn closeSocket(self: *Self) void {
-            if (self.socket_fd >= 0) {
-                self.io.closeSocket(self.socket_fd);
-                self.socket_fd = -1;
-            }
+            const fd = self.socket_fd;
+            if (fd < 0) return;
+            self.socket_fd = -1;
+            self.io.closeSocket(fd);
         }
 
         fn prepareBindDeviceOpt(self: *Self, device: []const u8) !void {
@@ -648,14 +729,6 @@ pub fn QueryOf(comptime IO: type) type {
             @memcpy(self.bind_device_opt[0..device.len], device);
             self.bind_device_opt[device.len] = 0;
             self.bind_device_opt_len = @intCast(device.len + 1);
-        }
-
-        fn noopCancel(
-            _: ?*anyopaque,
-            _: *io_interface.Completion,
-            _: io_interface.Result,
-        ) io_interface.CallbackAction {
-            return .disarm;
         }
     };
 }

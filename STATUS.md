@@ -121,6 +121,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - Hasher TOCTOU fix (atomic drainResultsInto), proper drain loop, endgame duplicate write skip.
 - timeout_pending tracking, write error checking in handleDiskWrite, error logging for silent catches.
 - io_uring send buffer UAF fix: split free-one vs free-all pending sends, stale-CQE guards, SQE-submit-failure fix.
+- **Tracker executor lifetimes**: `HttpExecutor` and `UdpTrackerExecutor` keep a slot until its last operation completes, and `closeSocket` now ends every operation on the socket on all Linux backends and SimIO. A web seed can no longer write into a freed piece buffer by answering after its timeout, and silent UDP trackers no longer use up the 8 UDP slots. See `progress-reports/2026-12-23-executor-lifetimes.md`.
 - EventLoop deinit UAF fix: phased shutdown (close fds, drain CQEs, then free buffers) prevents GPA debug-poison UAF.
 - IORING_OP_CLOSE for hot-path fd cleanup in RPC server.
 - Session use-after-free fix: RPC handlers copy data under mutex instead of holding raw session pointers.
@@ -324,6 +325,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 ## Known Issues
 
 - **`bind_device` is silently bypassed by the threadpool DNS backend (the build default).** `network.bind_device = "wg0"` is correctly applied to peer connections (TCP listen + connect), uTP / DHT UDP listener, RPC server accept, HTTP tracker client, and UDP tracker client — but DNS queries via the default `-Ddns=threadpool` backend leak out the default route. `getaddrinfo` owns its own UDP socket internally and offers no hook for the application to apply `SO_BINDTODEVICE`. Workaround: build with `-Ddns=c_ares`, which registers an `ares_set_socket_callback` on the c-ares channel that calls `applyBindDevice` for every UDP/TCP socket the channel opens, or build with `-Ddns=custom`, where `HttpExecutorOf(IO)` and `UdpTrackerExecutorOf(IO)` now use `DnsResolverOf(IO).resolveAsync()` and apply bind_device through `io.setsockopt` before DNS connect/send. The default threadpool leak remains tracked because it is still the build default. (Updated 2026-05-02)
+- **The kqueue backends do not end waiting operations in `closeSocket`** (contract item 8 in `src/io/io_interface.zig`). On macOS a tracker request that times out while it waits for the network therefore never returns its slot. Their `cancel` and connect-deadline paths also leave a kernel event that points at a finished `Completion`. macOS is a development target only and does not compile at present.
 - The packaged Ubuntu `opentracker` build requires explicit info-hash whitelisting (`--whitelist-hash`).
 - On WSL2, `perf stat`/`perf record` require kernel-matched `linux-tools` package; many hardware counters report `<not supported>`.
 - `zig build test-torrent-session` intermittently hits Zig cache/toolchain failures (`manifest_create Unexpected`).

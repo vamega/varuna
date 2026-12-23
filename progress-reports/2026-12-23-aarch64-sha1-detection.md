@@ -5,7 +5,7 @@
 - `detectAarch64Sha1` asks libc's `getauxval` when libc is linked and `std.os.linux.getauxval` otherwise. The daemon links libc, so it had always used software SHA-1 on aarch64.
 - The inline assembly enables the `sha2` extension itself. Before, `sha1.zig` failed to compile for aarch64 CPU targets without SHA-1, such as `-Dcpu=baseline`.
 - New tests compare the hardware path with `std.crypto.hash.Sha1` and check detection against `/proc/cpuinfo`.
-- `zig build test-sha1-aarch64` runs them for native and baseline CPUs, in Debug, ReleaseSafe and ReleaseFast, with and without libc. It is part of `zig build test` on aarch64.
+- `zig build test-sha1-aarch64` runs them for native and baseline CPUs, in Debug, ReleaseSafe and ReleaseFast, with and without libc. It is a separate step, because twelve builds are too slow for `zig build test`.
 
 ReleaseFast `zig build bench`, ten interleaved runs before and after, `sha1_varuna_256kb`: median 510 MB/s (503-512) before, 935 MB/s (932-939) after.
 
