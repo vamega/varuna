@@ -421,7 +421,7 @@ fn checkOutboundUtpConnect(self: anytype, utp_slot: u16, mgr: *utp_mgr.UtpManage
     if (sock.state != .connected) return;
 
     // uTP handshake complete -- connection is established.
-    if (self.half_open_count > 0) self.half_open_count -= 1;
+    self.endHalfOpen(peer);
     peer.state = .handshake_send;
     peer.last_activity = self.clock.now();
 
@@ -878,17 +878,9 @@ pub fn utpSendData(self: anytype, peer_slot: u16, data: []const u8) !void {
     const mgr = self.utp_manager orelse return error.NoUtpManager;
     const sock = mgr.getSocket(utp_slot) orelse return error.NoSocket;
 
-    if (peer.crypto.isEncrypted()) {
-        const encrypted = try self.allocator.alloc(u8, data.len);
-        defer self.allocator.free(encrypted);
-        @memcpy(encrypted, data);
-        const cipher = peer.crypto.encrypt;
-        errdefer peer.crypto.encrypt = cipher;
-        peer.crypto.encryptBuf(encrypted);
-        try sock.queueSendBytes(encrypted);
-    } else {
-        try sock.queueSendBytes(data);
-    }
+    // Encrypted last, because a message that is encrypted must also be sent.
+    const queued = try sock.queueSendBytes(data);
+    peer.crypto.encryptBuf(queued);
     // The data is in the stream now. What cannot be sent yet follows later.
     flushUtpPendingData(self, utp_slot) catch |err| {
         log.debug("uTP flush failed for slot {d}: {s}", .{ peer_slot, @errorName(err) });

@@ -846,15 +846,7 @@ fn submitPipelineRequests(
     const send_id = self.nextSendId();
     const ps = self.trackPendingSendCopy(slot, send_id, buf) catch return releaseUnsentRequests(self, slot, buf);
 
-    // MSE/PE: encrypt the copy. If it is not sent, the cipher must not move on,
-    // or the peer could not read anything that follows.
-    const cipher = peer.crypto.encrypt;
-    peer.crypto.encryptBuf(ps.storage.owned.buf);
-    self.submitPendingSend(ps) catch {
-        peer.crypto.encrypt = cipher;
-        self.freeOnePendingSend(slot, send_id);
-        return releaseUnsentRequests(self, slot, buf);
-    };
+    self.submitPendingSend(ps);
     markRequestQueueStarted(self, peer);
     peer.pipeline_sent += p1;
     for (prefetch_counts, 0..) |count, idx| {
@@ -1449,13 +1441,9 @@ pub fn sendKeepAlives(self: anytype) void {
                 utp_handler.utpSendData(self, slot, &keepalive) catch continue;
             } else {
                 var keepalive = [_]u8{ 0, 0, 0, 0 };
-                peer.crypto.encryptBuf(&keepalive);
                 const send_id = self.nextSendId();
                 const ps = self.trackPendingSendCopy(slot, send_id, &keepalive) catch continue;
-                self.submitPendingSend(ps) catch {
-                    self.freeOnePendingSend(slot, send_id);
-                    continue;
-                };
+                self.submitPendingSend(ps);
             }
             peer.last_activity = now;
         }
@@ -2028,16 +2016,12 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
             return 1;
         }
 
-        fn trackPendingSendCopy(self: *@This(), _: u16, _: u64, buf: []const u8) !Sent {
+        fn trackPendingSendCopy(self: *@This(), _: u16, _: u64, buf: []const u8) !usize {
             self.sent_bytes += buf.len;
-            return .{};
+            return 0;
         }
 
-        fn submitPendingSend(_: *@This(), _: Sent) !void {}
-
-        const Sent = struct { storage: struct { owned: struct { buf: []u8 = &.{} } = .{} } = .{} };
-
-        fn freeOnePendingSend(_: *@This(), _: u16, _: u64) void {}
+        fn submitPendingSend(_: *@This(), _: usize) void {}
     };
 
     var peer_storage = @as([1]Peer, @splat(.{}));

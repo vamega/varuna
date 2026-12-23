@@ -191,8 +191,7 @@ const World = struct {
     fn keepDiskContents(self: *World, t: *Torrent) !void {
         const started = t.session.started.? catch return; // The files did not open.
         const fd = started.shared_fds.?[0];
-        // The start worker does this to the real file.
-        defer self.el.io.dropPageCache(fd);
+        defer if (posix.takePageDrop(fd)) self.el.io.dropPageCache(fd);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
         if (self.el.io.file_state.fetchRemove(t.fd)) |kv| try self.el.io.file_state.put(fd, kv.value);

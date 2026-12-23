@@ -42,6 +42,7 @@ test {
     _ = @import("recheck_test.zig");
     _ = @import("rpc_arena_buggify_test.zig");
     _ = @import("rpc_arena_test.zig");
+    _ = @import("rpc_server_sim_test.zig");
     _ = @import("rpc_server_stress_test.zig");
     _ = @import("safety_test.zig");
     _ = @import("seed_serve_after_free_pieces_test.zig");
