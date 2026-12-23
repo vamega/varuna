@@ -279,7 +279,7 @@ const Test = struct {
     fn actions(self: *Test) !void {
         const p = self.p.?;
         self.step("pause and resume");
-        try p.run("space wait:\"Paused: big\" wait:\"Finished \" space wait:\"Resumed: big\" wait:\"Seeding\"");
+        try p.run("space wait:\"Paused: big\" wait:\"Finished  ━\" space wait:\"Resumed: big\" wait:\"Seeding\"");
         self.step("new category and new tag");
         try p.run("c n \"isos & más\" enter wait:\"CATEGORIES\" wait:\"isos & más\"");
         try p.run("t \"later\" enter wait:\"TAGS\" wait:\"later\"");
