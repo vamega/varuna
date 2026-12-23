@@ -216,8 +216,8 @@
     .{
         .name = "two-sends-per-peer",
         .file = "src/io/event_loop.zig",
-        .old = "if (peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) {",
-        .new = "if (peer.untracked_send_pending) {",
+        .old = "peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) return;",
+        .new = "peer.untracked_send_pending) return;",
     },
     .{
         .name = "two-sends-per-peer",
