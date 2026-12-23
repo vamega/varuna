@@ -702,7 +702,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.savePatch(.{ .seeding_time = self.stopped_seeding_time });
             }
             self.state = .paused;
-            self.detachFromSharedEventLoop();
+            self.detachFromSharedEventLoop(.sync_pieces);
             // Wait for background thread to exit
             if (self.thread) |t| {
                 t.join();
@@ -802,7 +802,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (self.state == .seeding) self.stopped_seeding_time = self.secondsSinceCompletion();
                 self.enterDiskError(failure);
             }
-            self.detachFromSharedEventLoop();
+            self.detachFromSharedEventLoop(.drop_pieces);
             return true;
         }
 
@@ -879,7 +879,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 t.join();
                 self.thread = null;
             }
-            self.detachFromSharedEventLoop();
+            self.detachFromSharedEventLoop(.drop_pieces);
             self.stopInternal();
             self.state = .stopped;
         }
@@ -1978,6 +1978,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn stopInternal(self: *Self) void {
+            // The next start reads the pieces in doubt, whatever the sync says.
+            if (self.shared_event_loop) |sel| sel.cancelLastSync(self);
             self.keepFinishedPieces();
             if (self.shared_fds) |fds| {
                 self.allocator.free(fds);
@@ -2961,6 +2963,23 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.last_activity > 0) self.savePatch(.{ .last_activity = self.last_activity });
         }
 
+        /// The pieces that finished shortly before a pause are on the disk now.
+        fn noteSynced(owner: *anyopaque, pieces: []const u32) void {
+            const self: *Self = @ptrCast(@alignCast(owner));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            // If this cannot be saved, the pieces stay in doubt.
+            if (!self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = pieces } })) return;
+            const doubt = if (self.unverified_pieces) |*doubt| doubt else return;
+            for (pieces) |piece| doubt.clear(piece);
+            if (doubt.count == 0) {
+                doubt.deinit(self.allocator);
+                self.unverified_pieces = null;
+                self.bypass_page_cache = self.startup_recheck_requested;
+            }
+            self.saveDoubt();
+        }
+
         fn stopDhtSearch(self: *Self) void {
             if (!self.dht_registered) return;
             self.dht_registered = false;
@@ -2968,8 +2987,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             engine.cancelPeers(self.info_hash, self.dhtV2HashTruncated());
         }
 
-        /// Leave the event loop. Nothing on it calls this session afterwards.
-        fn detachFromSharedEventLoop(self: *Self) void {
+        /// Pieces that finished since the last sync are saved as unverified.
+        /// `sync_pieces` syncs them after that, and then calls `noteSynced`.
+        const DetachMode = enum { sync_pieces, drop_pieces };
+
+        /// Leave the event loop. Nothing on it calls this session afterwards,
+        /// except as `DetachMode` says and until `stopInternal`.
+        fn detachFromSharedEventLoop(self: *Self, mode: DetachMode) void {
             self.mutex.lock();
             defer self.mutex.unlock();
             self.cancelTrackerRequests();
@@ -2986,6 +3010,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.baseline_uploaded += totals.ul_total;
                 self.baseline_downloaded += totals.dl_total;
                 self.baseline_wasted += totals.wasted_total;
+                if (mode == .sync_pieces) sel.startLastSync(tid, self, noteSynced) catch |err| {
+                    std.log.warn("torrent {s}: last sync: {s}", .{ self.info_hash_hex, @errorName(err) });
+                };
                 sel.removeTorrent(tid);
                 self.torrent_id_in_shared = null;
                 self.saveDoubt();

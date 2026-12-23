@@ -566,6 +566,83 @@ test "pieces in doubt are read again, and only those" {
     try testing.expectEqual(0, (try world.saved(content.info_hash)).unverified_pieces.len);
 }
 
+const Ending = enum { pause, pause_during_sync, pause_and_exit, exit, resume_at_once, failed_sync };
+
+test "pieces that finished just before a pause or an exit are saved as finished" {
+    for (std.enums.values(Ending)) |ending| {
+        errdefer std.debug.print("ending: {t}\n", .{ending});
+        var world = try World.init();
+        defer world.deinit();
+        const content = try Content.init(world.arena.allocator(), "fresh");
+        try content.write(world.tmp.dir, "data");
+        try world.apply(&.{.{ .add = .{ .torrent = .{
+            .info_hash = content.info_hash,
+            .source = .{ .metainfo = content.metainfo },
+            .name = "fresh",
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .run_state = .running,
+            .files_created = true,
+        } } }});
+
+        var daemon = try Daemon.start(&world);
+        try daemon.settle();
+        const session = try daemon.get(content);
+        const id = session.torrent_id_in_shared.?;
+        for (0..3) |piece| {
+            // The last piece comes after the periodic sync began.
+            if (piece == 2 and ending == .pause_during_sync) daemon.el.submitTorrentSync(id, false);
+            _ = session.piece_tracker.?.completePiece(@intCast(piece), piece_size);
+            try daemon.el.markPieceAwaitingDurability(id, @intCast(piece));
+        }
+
+        // An error that an earlier fsync took from the kernel says that the
+        // pieces may be lost, although the next fsync succeeds.
+        if (ending == .failed_sync) daemon.el.getTorrentContext(id).?.disk.failure = .{ .operation = .sync, .err = error.InputOutput };
+        if (ending != .exit) try daemon.sm.pauseTorrent(&content.hex);
+        if (ending == .resume_at_once) {
+            try daemon.sm.resumeTorrent(&content.hex);
+            try daemon.settle();
+        }
+        if (ending == .exit or ending == .pause_and_exit) {
+            defer varuna.io.signal.uninstallForTest();
+            var listen_fd: posix.fd_t = -1;
+            var main_loop: varuna.daemon.main_loop.MainLoopOf(varuna.io.backend.RealIO) = .{
+                .event_loop = &daemon.el,
+                .session_manager = &daemon.sm,
+                .listen_fd = &listen_fd,
+            };
+            daemon.el.draining = true;
+            daemon.el.drain_deadline = daemon.el.clock.now() + 20;
+            while (!varuna.io.signal.isShutdownRequested()) {
+                _ = main_loop.beginDrain();
+                main_loop.tick();
+            }
+            main_loop.persistAll();
+        } else {
+            for (0..1_000) |_| {
+                if (!daemon.el.anySyncInFlight()) break;
+                try daemon.pass();
+            } else return error.SyncNeverEnds;
+        }
+        daemon.stop();
+
+        const saved = try world.saved(content.info_hash);
+        const doubtful = ending == .failed_sync;
+        try testing.expectEqual(doubtful, saved.unverified_pieces.len > 0);
+        daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        if (ending != .exit and ending != .resume_at_once) {
+            try testing.expectEqual(.paused, (try daemon.sm.getStats(&content.hex)).state);
+            try daemon.sm.resumeTorrent(&content.hex);
+            try daemon.settle();
+        }
+        try testing.expectEqual(doubtful, daemon.checks_seen);
+        try testing.expectEqual(3, (try daemon.sm.getStats(&content.hex)).pieces_have);
+    }
+}
+
 test "a torrent that a disk error stopped waits for the user" {
     var world = try World.init();
     defer world.deinit();

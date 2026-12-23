@@ -465,4 +465,22 @@
         .old = "self.setDiskFull(self.store.failure.disk_full);",
         .new = "",
     },
+    .{
+        .name = "no-sync-at-pause",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (mode == .sync_pieces) sel.startLastSync",
+        .new = "if (mode == .sync_pieces and tid > 1_000) sel.startLastSync",
+    },
+    .{
+        .name = "no-sync-at-exit",
+        .file = "src/io/event_loop.zig",
+        .old = "if (transfers_done) _ = self.submitShutdownSync();",
+        .new = "",
+    },
+    .{
+        .name = "last-sync-ignores-earlier-error",
+        .file = "src/io/event_loop.zig",
+        .old = "                    last.failed = true;\n",
+        .new = "                    last.failed = false;\n",
+    },
 }

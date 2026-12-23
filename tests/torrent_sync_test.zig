@@ -457,3 +457,51 @@ test "sync_timer_interval_ms default is 30 seconds" {
     try std.testing.expectEqual(@as(u64, 30_000), el.sync_timer_interval_ms);
     try std.testing.expect(!el.sync_timer_armed);
 }
+
+const SyncedPieces = struct {
+    count: usize = 0,
+
+    fn onSynced(owner: *anyopaque, pieces: []const u32) void {
+        const self: *SyncedPieces = @ptrCast(@alignCast(owner));
+        self.count += pieces.len;
+    }
+};
+
+/// Remove a torrent while a sweep runs, and count the pieces that the last sync
+/// reports.
+fn countLastSynced(options: struct { earlier_fails: bool = false, last_fails: bool = false, cancel: bool = false }) !usize {
+    const allocator = std.testing.allocator;
+    var el = try buildEventLoop(allocator);
+    defer el.deinit();
+    const session = try Session.load(allocator, single_piece_torrent, "/unused");
+    defer session.deinit(allocator);
+    var no_pieces = try Bitfield.init(allocator, session.pieceCount());
+    defer no_pieces.deinit(allocator);
+    var pt = try PieceTracker.init(allocator, session.pieceCount(), session.layout.piece_length, session.totalSize(), &no_pieces, 0);
+    defer pt.deinit(allocator);
+    const tid = try registerTorrent(&el, &session, &pt, &.{ 42, -1, 43 });
+    try el.markPieceAwaitingDurability(tid, 0);
+
+    el.io.config.faults.fsync_error_probability = if (options.earlier_fails) 1 else 0;
+    el.submitTorrentSync(tid, false);
+    try el.markPieceAwaitingDurability(tid, 1);
+    var synced: SyncedPieces = .{};
+    try el.startLastSync(tid, &synced, SyncedPieces.onSynced);
+    el.removeTorrent(tid);
+    if (options.cancel) el.cancelLastSync(&synced);
+    el.io.config.faults.fsync_error_probability = if (options.last_fails) 1 else 0;
+    for (0..64) |_| {
+        if (!el.anySyncInFlight()) break;
+        try el.io.tick(1);
+    } else return error.SyncNeverEnds;
+    try std.testing.expectEqual(0, el.last_syncs.items.len);
+    return synced.count;
+}
+
+test "the last sync of a removed torrent reports its pieces only if no sync failed" {
+    try std.testing.expectEqual(2, try countLastSynced(.{}));
+    // The kernel reports a lost write once. Here the sweep before took the error.
+    try std.testing.expectEqual(0, try countLastSynced(.{ .earlier_fails = true }));
+    try std.testing.expectEqual(0, try countLastSynced(.{ .last_fails = true }));
+    try std.testing.expectEqual(0, try countLastSynced(.{ .cancel = true }));
+}

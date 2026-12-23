@@ -1712,7 +1712,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             } else {
                 el.draining = true;
                 el.drain_deadline = Clock.realClock().now() + @as(i64, @intCast(timeout));
-                signal.requestShutdown();
+                // The event loop requests the shutdown when the drain ends.
             }
 
             return .{ .body = "Ok.", .content_type = "text/plain" };
