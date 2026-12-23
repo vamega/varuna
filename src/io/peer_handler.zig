@@ -962,19 +962,17 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
             }
         },
         .inbound_handshake_recv => {
-            // MSE detection: on the very first bytes of an inbound connection,
-            // check if this looks like an MSE handshake (not BT protocol).
-            // After an MSE handshake those bytes are the decrypted BT handshake.
-            if (peer.handshake_offset == 0 and n > 0 and !peer.crypto.isEncrypted()) {
-                if (detectAndHandleInboundMse(self, slot, peer.handshake_buf[0], n)) {
-                    // MSE responder started -- it took ownership of n bytes
-                    return;
-                }
-                // If encryption is forced but first byte looks like BT, reject
-                if (self.encryption_mode == .forced and peer.handshake_buf[0] == pw.protocol_length) {
-                    log.debug("slot {d}: rejecting plaintext inbound (encryption=forced)", .{slot});
-                    self.removePeer(slot);
-                    return;
+            if (!peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {
+                const total = peer.handshake_offset + n;
+                switch (mse.classifyFirstBytes(peer.handshake_buf[0..total])) {
+                    // The responder takes over the bytes that are here.
+                    .encrypted => return startMseResponder(self, slot, total),
+                    .undecided => {},
+                    .plaintext => if (self.encryption_mode == .forced) {
+                        log.debug("slot {d}: rejecting plaintext inbound (encryption=forced)", .{slot});
+                        self.removePeer(slot);
+                        return;
+                    },
                 }
             }
             // Seed mode: we received the peer's handshake
@@ -1318,28 +1316,6 @@ fn startMseResponder(self: anytype, slot: u16, bytes_received: usize) void {
     }
 }
 
-/// Detect whether the first received byte on an inbound connection looks
-/// like an MSE DH key exchange (not a BT protocol handshake).
-/// Called from handleRecv when we get the first bytes on an inbound peer.
-/// `n` is the total number of bytes already received into `peer.handshake_buf`.
-pub fn detectAndHandleInboundMse(self: anytype, slot: u16, first_byte: u8, n: usize) bool {
-    // If encryption is disabled, never try MSE detection
-    if (self.encryption_mode == .disabled) return false;
-
-    // BT handshake starts with 0x13 (protocol string length = 19)
-    if (first_byte == pw.protocol_length) return false;
-
-    // If encryption mode is not "forced", and first byte is 0x13,
-    // treat as plaintext. For non-0x13 first bytes, try MSE.
-    // In "forced" mode, all inbound connections must be MSE.
-    if (self.encryption_mode == .forced or mse.looksLikeMse(&[_]u8{first_byte})) {
-        startMseResponder(self, slot, n);
-        return true;
-    }
-
-    return false;
-}
-
 test "handshake receive rejects invalid protocol prefix" {
     const event_loop_mod = @import("event_loop.zig");
     const SimIO = @import("sim_io.zig").SimIO;
@@ -1377,6 +1353,42 @@ test "handshake receive rejects invalid protocol prefix" {
     handleRecvResult(&el, slot, 68);
 
     try std.testing.expectEqual(PeerState.free, el.peers[slot].state);
+}
+
+test "an inbound handshake is told apart from a key however it is cut" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    const torrent: [20]u8 = @splat(0xAA);
+    var key: [68]u8 = @splat(0x55);
+    @memcpy(key[0..8], "\x13BitTorr");
+    const handshake = pw.serializeHandshake(torrent, @splat(0xBB));
+
+    for ([_][]const u8{ &key, &handshake }) |bytes| for (1..bytes.len) |cut| for ([_]mse.EncryptionMode{ .forced, .enabled }) |mode| {
+        var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .socket_capacity = 2 }), 0);
+        defer el.deinit();
+        el.encryption_mode = mode;
+        const id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = torrent, .peer_id = @splat(0xCC) });
+        const fds = try el.io.createSocketpair();
+        const slot = try el.addInboundPeer(id, fds[0], net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881));
+        const peer = &el.peers[slot];
+        for ([_][]const u8{ bytes[0..cut], bytes[cut..] }) |part| {
+            var completion: io_interface.Completion = .{};
+            try el.io.send(.{ .fd = fds[1], .buf = part }, &completion, null, struct {
+                fn sent(_: ?*anyopaque, _: *io_interface.Completion, _: io_interface.Result) io_interface.CallbackAction {
+                    return .disarm;
+                }
+            }.sent);
+            for (0..4) |_| try el.tick();
+        }
+        if (bytes.ptr == &key) {
+            try std.testing.expectEqual(.mse_resp_recv, peer.state);
+            const have = peer.mse_responder.?.recv_offset;
+            try std.testing.expectEqualSlices(u8, bytes[0..have], peer.mse_responder.?.peer_public_key[0..have]);
+        } else {
+            try std.testing.expectEqual(mode == .forced, peer.state == .free or peer.state == .disconnecting);
+            try std.testing.expectEqual(null, peer.mse_responder);
+        }
+    };
 }
 
 test "body completion does not re-arm a slot removed by message processing" {

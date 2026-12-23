@@ -158,6 +158,12 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         if (cell.restart and !restarted and progress > 0.3) {
             std.debug.print("restarting varuna with the leecher at {d:.2}\n", .{progress});
             node.stop();
+            // libtorrent refuses a new connection from an address and port that it
+            // still has one with (`peer_list::update_peer_port`). It reads at its
+            // speed limit, so it sees the end of the old one late. varuna would
+            // connect again only after 30 s. A uTP connection does not end until
+            // the bug `utp_close` is fixed.
+            if (cell.transport == .tcp) try qbt.waitUntilAlone();
             try node.startAgain();
             if (cell.varuna == .seeds) try node.waitForProgress(1, 30);
             restarted = true;
@@ -404,14 +410,28 @@ const Client = struct {
         return error.Timeout;
     }
 
+    /// Waits until qBittorrent has closed the connections to a peer that ended.
+    fn waitUntilAlone(self: *Client) !void {
+        const deadline = Shell.nowSeconds() + 30;
+        while (Shell.nowSeconds() < deadline) {
+            if ((try self.connectedPeers()).len == 0) return;
+            thread.sleep(50 * std.time.ns_per_ms);
+        }
+        return error.Timeout;
+    }
+
+    fn connectedPeers(self: *Client) ![]const std.json.Value {
+        const hash = (try self.torrent()).hash;
+        if (hash.len == 0) return &.{};
+        const response = try self.get(try self.shell.fmt("/api/v2/sync/torrentPeers?rid=0&hash={s}", .{hash}));
+        if (response != .object) return &.{};
+        const list = response.object.get("peers") orelse return &.{};
+        return list.object.values();
+    }
+
     /// Checks how the peers that moved data are connected.
     fn observePeers(self: *Client, cell: Cell) !void {
-        const hash = (try self.torrent()).hash;
-        if (hash.len == 0) return;
-        const response = try self.get(try self.shell.fmt("/api/v2/sync/torrentPeers?rid=0&hash={s}", .{hash}));
-        if (response != .object) return;
-        const peers = response.object.get("peers") orelse return;
-        for (peers.object.values()) |peer| {
+        for (try self.connectedPeers()) |peer| {
             const object = peer.object;
             if (harness.jsonU64(object.get("downloaded")) + harness.jsonU64(object.get("uploaded")) == 0) continue;
             const connection = object.get("connection").?.string;
