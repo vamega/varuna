@@ -245,7 +245,7 @@ fn runOneSeed(seed: u64, info_bytes: *const [info_dict_size]u8, info_hash: [20]u
         try el.io.tick(0);
     }
 
-    el.cancelMetadataFetch();
+    el.cancelAllMetadataFetches();
 
     return .{
         .completed = ctx.completed,

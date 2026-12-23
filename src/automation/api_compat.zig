@@ -123,7 +123,7 @@ const accepted = [_]Accepted{
 const username = "admin";
 const password = "adminadmin";
 
-const Server = struct {
+pub const Server = struct {
     name: []const u8,
     dir: []const u8,
     record_path: []const u8,
@@ -153,7 +153,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
 
     var varuna = try startVaruna(shell, work_dir);
     defer varuna.process.stop();
-    var qbittorrent = try startQbittorrent(shell, work_dir);
+    var qbittorrent = try startQbittorrent(shell, work_dir, "");
     defer qbittorrent.process.stop();
 
     {
@@ -190,14 +190,14 @@ fn skip(reason: []const u8) void {
 }
 
 /// Returns the first line the command prints, or null if it fails.
-fn probe(shell: *Shell, argv: []const []const u8) ?[]const u8 {
+pub fn probe(shell: *Shell, argv: []const []const u8) ?[]const u8 {
     const result = shell.execCapture(argv, .{}) catch return null;
     defer result.deinit(shell.allocator);
     const line = std.mem.sliceTo(result.stdout, '\n');
     return shell.fmt("{s}", .{line}) catch null;
 }
 
-fn startVaruna(shell: *Shell, work_dir: []const u8) !Server {
+pub fn startVaruna(shell: *Shell, work_dir: []const u8) !Server {
     const dir = try shell.path(&.{ work_dir, "varuna" });
     try shell.makePath(dir);
     const api_port = try shell.ports.take();
@@ -224,7 +224,8 @@ fn startVaruna(shell: *Shell, work_dir: []const u8) !Server {
     return startServer(shell, "varuna", dir, api_port, &.{program});
 }
 
-fn startQbittorrent(shell: *Shell, work_dir: []const u8) !Server {
+/// `more` has further lines for the section `BitTorrent` of the configuration.
+pub fn startQbittorrent(shell: *Shell, work_dir: []const u8, more: []const u8) !Server {
     const dir = try shell.path(&.{ work_dir, "qbittorrent" });
     const config_dir = try shell.path(&.{ dir, "qBittorrent/config" });
     try shell.makePath(config_dir);
@@ -240,6 +241,7 @@ fn startQbittorrent(shell: *Shell, work_dir: []const u8) !Server {
         \\Session\PeXEnabled=false
         \\Session\Interface=lo
         \\Session\InterfaceName=lo
+        \\{s}
         \\Session\QueueingSystemEnabled=false
         \\Session\Port={d}
         \\Session\DefaultSavePath={s}/data
@@ -254,7 +256,7 @@ fn startQbittorrent(shell: *Shell, work_dir: []const u8) !Server {
         \\WebUI\Username={s}
         \\WebUI\Password_PBKDF2="@ByteArray({s})"
         \\
-    , .{ peer_port, dir, api_port, username, try passwordHash(shell.arena.allocator()) }));
+    , .{ more, peer_port, dir, api_port, username, try passwordHash(shell.arena.allocator()) }));
     return startServer(shell, "qbittorrent", dir, api_port, &.{
         "qbittorrent-nox",
         try shell.fmt("--profile={s}", .{dir}),

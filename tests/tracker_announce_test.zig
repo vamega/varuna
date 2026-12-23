@@ -117,6 +117,7 @@ fn expectPeers(head: []const u8, body: []const u8) !void {
     var torrents: [3]Torrent = undefined;
     var ready: usize = 0;
     defer for (torrents[0..ready]) |*t| {
+        t.session.tracker_requests.deinit(allocator);
         t.session.effective_trackers.deinit(allocator);
         t.loaded.deinit(allocator);
     };
@@ -141,7 +142,7 @@ fn expectPeers(head: []const u8, body: []const u8) !void {
         const handshake = try peer.wait(&el);
         try testing.expectEqualStrings("\x13BitTorrent protocol", handshake[0..20]);
         try testing.expectEqualSlices(u8, &torrent.loaded.metainfo.info_hash, handshake[28..48]);
-        try testing.expect(!torrent.session.announcing.load(.acquire));
+        try testing.expect(!torrent.session.hasTrackerRequest(.announce));
     }
 }
 

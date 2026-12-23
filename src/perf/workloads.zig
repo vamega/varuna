@@ -1249,7 +1249,7 @@ fn runTrackerAnnounceExecutor(
 
     for (0..iterations) |_| {
         const job = try HttpExecutor.Job.init(@ptrCast(&state), trackerExecutorBenchCallback, parsed);
-        try executor.submit(job);
+        _ = try executor.submit(job);
     }
 
     state.mutex.lock();
