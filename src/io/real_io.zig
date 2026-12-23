@@ -74,6 +74,7 @@ inline fn realState(c: *Completion) *RealState {
 const link_timeout_sentinel: u64 = std.math.maxInt(u64);
 const pool_wakeup_sentinel: u64 = std.math.maxInt(u64) - 1;
 const detached_close_sentinel: u64 = std.math.maxInt(u64) - 2;
+const detached_cancel_sentinel: u64 = std.math.maxInt(u64) - 3;
 
 const ready_capacity = 64;
 const splice_pipe_offset = std.math.maxInt(u64);
@@ -120,6 +121,7 @@ pub const Config = struct {
     /// production backend normally passes the event-loop allocator; tests
     /// that instantiate RealIO directly can rely on this default.
     allocator: std.mem.Allocator = std.heap.page_allocator,
+    /// `init` rejects 0: file operations would never complete.
     file_pool_workers: u32 = 4,
     file_pool_pending_capacity: u32 = 256,
     file_pool_copy_scratch_bytes: usize = 1024 * 1024,
@@ -146,6 +148,7 @@ pub const RealIO = struct {
     pool_wakeup_armed: bool = false,
 
     pub fn init(config: Config) !RealIO {
+        if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
         // Fall back to plain init if the kernel doesn't accept the requested
         // flags (e.g. COOP_TASKRUN / SINGLE_ISSUER on older kernels). Mirrors
         // the policy in `ring.zig:initIoUring`.
@@ -190,17 +193,47 @@ pub const RealIO = struct {
         self.* = undefined;
     }
 
-    /// Fire-and-forget fd close used by legacy socket teardown paths. Prefer
-    /// `IORING_OP_CLOSE`; if the SQ ring cannot accept the detached close, use
-    /// the backend blocking pool. The final inline close is an overflow escape
-    /// hatch to avoid leaking an fd if both queues are saturated.
+    /// Close `fd` and make every operation still in flight on it complete.
+    ///
+    /// `IORING_OP_CLOSE` alone does not do that: an armed recv, send, accept
+    /// or poll holds its own reference to the file, so the kernel keeps the
+    /// socket open and can still write into the buffer later. Cancelling by
+    /// fd first completes them all with `error.OperationCanceled`. It also
+    /// covers descriptors that `shutdown(2)` does not wake, such as eventfds.
+    ///
+    /// Prefer the ring for the close; if it cannot take one, use the backend
+    /// blocking pool. The final inline close is an overflow escape hatch to
+    /// avoid leaking an fd if both queues are saturated.
     pub fn closeSocket(self: *RealIO, fd: posix.fd_t) void {
+        self.cancelAllOn(fd) catch {
+            // No room to ask the ring. Shutdown wakes everything but polls.
+            _ = linux.shutdown(fd, linux.SHUT.RDWR);
+        };
         if (self.feature_support.supports_close) {
             if (self.ring.close(detached_close_sentinel, fd)) |_| return else |_| {}
         }
+        // The close below runs outside the ring, so the cancel must reach the
+        // kernel first: afterwards the fd number may belong to another file.
+        _ = self.ring.submit() catch 0;
         self.pool.submitDetached(.{ .close = .{ .fd = fd } }) catch {
             posix.close(fd);
         };
+    }
+
+    fn cancelAllOn(self: *RealIO, fd: posix.fd_t) !void {
+        try self.reserveSqes(2); // the cancel and the close that follows it
+        const sqe = try self.ring.get_sqe();
+        sqe.prep_cancel_fd(fd, linux.IORING_ASYNC_CANCEL_ALL);
+        sqe.user_data = detached_cancel_sentinel;
+    }
+
+    /// Make room for `count` SQEs, handing queued ones to the kernel if needed.
+    fn reserveSqes(self: *RealIO, count: u32) !void {
+        const capacity = self.ring.sq.sqes.len;
+        assert(count <= capacity);
+        if (capacity - self.ring.sq_ready() >= count) return;
+        _ = try self.ring.submit();
+        if (capacity - self.ring.sq_ready() < count) return error.SubmissionQueueFull;
     }
 
     /// Submit any pending SQEs and dispatch all available CQEs by
@@ -239,6 +272,7 @@ pub const RealIO = struct {
         // Silently swallow link_timeout CQEs paired with connect.
         if (cqe.user_data == link_timeout_sentinel) return 0;
         if (cqe.user_data == detached_close_sentinel) return 0;
+        if (cqe.user_data == detached_cancel_sentinel) return 0;
         if (cqe.user_data == pool_wakeup_sentinel) {
             self.pool_wakeup_armed = false;
             self.drainPoolWakeup();
@@ -1003,9 +1037,11 @@ pub const RealIO = struct {
     }
 
     fn armCompletion(self: *RealIO, c: *Completion, op: Operation, ud: ?*anyopaque, cb: Callback) !void {
-        _ = self;
         const st = realState(c);
         if (st.in_flight) return error.AlreadyInFlight;
+        // Reserve before marking the completion: a submit that fails must
+        // leave nothing in flight, and must not queue half of a linked pair.
+        try self.reserveSqes(2);
         st.* = .{ .in_flight = true };
         c.op = op;
         c.userdata = ud;
@@ -1172,6 +1208,10 @@ fn errnoToError(e: linux.E) anyerror {
 // ── Tests ─────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "RealIO rejects a file pool without workers" {
+    try std.testing.expectError(error.NoFilePoolWorkers, RealIO.init(.{ .allocator = std.testing.allocator, .file_pool_workers = 0 }));
+}
 
 test "RealIO maps ENOTCONN completions to SocketNotConnected" {
     try testing.expect(errnoToError(.NOTCONN) == error.SocketNotConnected);

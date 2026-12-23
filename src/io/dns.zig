@@ -82,7 +82,7 @@ pub const DnsResolver = backend.DnsResolver;
 pub const resolveOnce = backend.resolveOnce;
 
 /// Per-resolver init configuration. Plumbed explicitly through every
-/// caller that constructs a `DnsResolver` (HttpExecutor / TrackerExecutor
+/// caller that constructs a `DnsResolver` (HttpExecutor
 /// / UdpTrackerExecutor → SessionManager → main).
 ///
 /// **`bind_device`**: when non-null (e.g. "wg0"), the c-ares backend

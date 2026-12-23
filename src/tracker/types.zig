@@ -50,31 +50,6 @@ pub const Response = struct {
     warning_message: ?[]const u8 = null,
 };
 
-pub fn appendPercentEncoded(
-    allocator: std.mem.Allocator,
-    url: *std.ArrayList(u8),
-    bytes: []const u8,
-) !void {
-    const hex = "0123456789ABCDEF";
-
-    for (bytes) |byte| {
-        if (isUnreserved(byte)) {
-            try url.append(allocator, byte);
-        } else {
-            try url.append(allocator, '%');
-            try url.append(allocator, hex[byte >> 4]);
-            try url.append(allocator, hex[byte & 0x0f]);
-        }
-    }
-}
-
-pub fn isUnreserved(byte: u8) bool {
-    return switch (byte) {
-        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => true,
-        else => false,
-    };
-}
-
 pub fn parseCompactPeers(allocator: std.mem.Allocator, bytes: []const u8) ![]Peer {
     if (bytes.len % 6 != 0) {
         return error.InvalidPeersField;

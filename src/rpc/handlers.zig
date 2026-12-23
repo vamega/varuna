@@ -2062,6 +2062,7 @@ const TorrentTrackerResponse = struct {
             .num_seeds = tracker.num_seeds,
             .num_leeches = tracker.num_leeches,
             .num_downloaded = tracker.num_downloaded,
+            .msg = tracker.msg,
         };
     }
 

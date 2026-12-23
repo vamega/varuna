@@ -17,7 +17,7 @@
 //!   `computeMultiPieceRanges` with random `(piece_index, piece_count,
 //!   piece_length, files)` shapes. Asserts: returned ranges fit within
 //!   their files, sum of `length` equals piece bytes, no panic.
-//! * **URL-encoder fuzz**. `appendUrlEncoded` over random bytes.
+//! * **URL-encoder fuzz**. `buildFileUrl` over random path bytes.
 //!   Asserts: the encoded form is ASCII-printable and round-trips
 //!   correctly.
 //!
@@ -317,7 +317,7 @@ test "BUGGIFY: computePieceRanges multi-file ranges sum to piece length" {
 
 // ── Layer 1: URL-encoder fuzz ──────────────────────────────────
 
-test "BUGGIFY: appendUrlEncoded is panic-free over random bytes" {
+test "BUGGIFY: buildFileUrl is panic-free over random bytes" {
     // The URL encoder runs over arbitrary file path components which
     // could come from user-controlled torrents. Verify panic-free over
     // random input.
@@ -328,10 +328,6 @@ test "BUGGIFY: appendUrlEncoded is panic-free over random bytes" {
             var buf: [256]u8 = undefined;
             prng.random().bytes(buf[0..len]);
 
-            // We don't have direct access to appendUrlEncoded (private),
-            // but `buildFileUrl` exercises it for each path component.
-            // Build a single-component path and invoke buildFileUrl with
-            // it.
             const components = [_][]const u8{buf[0..len]};
             const file = metainfo.Metainfo.File{
                 .length = 1024,

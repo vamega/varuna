@@ -20,7 +20,8 @@ const metadata_progress = @import("../net/metadata_progress.zig");
 const ResumeWriter = storage.resume_state.ResumeWriter;
 const ResumeDb = storage.resume_state.ResumeDb;
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
-const tracker_executor_mod = @import("../tracker/executor.zig");
+const http_executor_mod = @import("../io/http_executor.zig");
+const Url = @import("../net/url.zig").Url;
 const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
 const TorrentId = @import("../io/event_loop.zig").TorrentId;
 const Bitfield = @import("../bitfield.zig").Bitfield;
@@ -223,7 +224,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         const Self = @This();
         const EventLoop = event_loop_mod.EventLoopOf(IO);
         const PieceStore = storage.writer.PieceStoreOf(IO);
-        const TrackerExecutor = tracker_executor_mod.TrackerExecutorOf(IO);
+        const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
         const AsyncRecheck = EventLoop.AsyncRecheck;
         const AsyncMetadataFetch = EventLoop.AsyncMetadataFetch;
@@ -253,7 +254,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         store: ?PieceStore = null,
         shared_fds: ?[]posix.fd_t = null,
         shared_event_loop: ?*EventLoop = null,
-        tracker_executor: ?*TrackerExecutor = null,
+        tracker_executor: ?*HttpExecutor = null,
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
         torrent_id_in_shared: ?TorrentId = null,
         pending_peers: ?[]net.Address = null, // peers waiting for main thread to add
@@ -1776,24 +1777,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
         }
 
-        fn getTrackerHostForUrl(url: []const u8) ?[]const u8 {
-            return (@import("../io/http_parse.zig").parseUrl(url) catch return null).host;
-        }
-
-        fn submitTrackerJob(self: *Self, url: []const u8, host: []const u8, on_complete: TrackerExecutor.CompletionFn) !void {
+        fn submitTrackerJob(self: *Self, url: []const u8, on_complete: HttpExecutor.CompletionFn) !void {
             const executor = self.tracker_executor orelse return error.MissingTrackerExecutor;
-            if (url.len > 2048) return error.UrlTooLong;
-            if (host.len > 253) return error.HostNameTooLong;
-
-            var job = TrackerExecutor.Job{
-                .context = @ptrCast(self),
-                .on_complete = on_complete,
-                .url_len = @intCast(url.len),
-                .host_len = @intCast(host.len),
-            };
-            @memcpy(job.url[0..url.len], url);
-            @memcpy(job.host[0..host.len], host);
-            try executor.submit(job);
+            try executor.submit(try .init(@ptrCast(self), on_complete, try Url.parse(url)));
         }
 
         pub fn scheduleCompletedAnnounce(self: *Self) !void {
@@ -1852,10 +1838,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     continue;
                 }
 
-                const host = getTrackerHostForUrl(tracker_url) orelse continue;
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
-                self.submitTrackerJob(url, host, stoppedAnnounceComplete) catch continue;
+                self.submitTrackerJob(url, stoppedAnnounceComplete) catch continue;
                 submitted += 1;
             }
 
@@ -1880,10 +1865,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     continue;
                 }
 
-                const host = getTrackerHostForUrl(tracker_url) orelse continue;
                 const url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(url);
-                self.submitTrackerJob(url, host, announceComplete) catch continue;
+                self.submitTrackerJob(url, announceComplete) catch continue;
                 _ = self.announce_jobs_in_flight.fetchAdd(1, .acq_rel);
                 submitted += 1;
             }
@@ -1904,7 +1888,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn trySubmitUdpAnnounceWithCallback(self: *Self, request: tracker.announce.Request, on_complete: UdpTrackerExecutor.CompletionFn) bool {
             const udp_mod = @import("../tracker/udp.zig");
 
-            const parsed = udp_mod.parseUdpUrl(request.announce_url) orelse return false;
+            const parsed = Url.parse(request.announce_url) catch return false;
+            if (parsed.scheme != .udp) return false;
             const executor = self.udp_tracker_executor orelse return false;
 
             const key_value: u32 = if (request.key) |k| std.mem.readInt(u32, k[0..4], .big) else udp_mod.generateTransactionId(executor.random);
@@ -1962,7 +1947,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn udpStoppedAnnounceComplete(_: *anyopaque, _: UdpTrackerExecutor.RequestResult) void {}
 
-        fn announceComplete(context: *anyopaque, result: TrackerExecutor.RequestResult) void {
+        fn announceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
             defer self.finishAnnounceJob();
             const body = result.body orelse return;
@@ -2000,7 +1985,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             el.enqueueAnnounceResult(tid, addrs) catch self.allocator.free(addrs);
         }
 
-        fn stoppedAnnounceComplete(_: *anyopaque, _: TrackerExecutor.RequestResult) void {}
+        fn stoppedAnnounceComplete(_: *anyopaque, _: HttpExecutor.RequestResult) void {}
 
         /// Trigger a periodic event-less announce when the active torrent's
         /// announce interval has elapsed. Safe to call from the daemon's
@@ -2053,10 +2038,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     continue;
                 }
 
-                const host = getTrackerHostForUrl(announce_url) orelse continue;
                 const scrape_url = tracker.scrape.buildScrapeUrl(self.allocator, announce_url, session.metainfo.info_hash) catch continue;
                 defer self.allocator.free(scrape_url);
-                self.submitTrackerJob(scrape_url, host, scrapeComplete) catch continue;
+                self.submitTrackerJob(scrape_url, scrapeComplete) catch continue;
                 _ = self.scrape_jobs_in_flight.fetchAdd(1, .acq_rel);
                 submitted += 1;
             }
@@ -2068,9 +2052,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn trySubmitUdpScrape(self: *Self, announce_url: []const u8, info_hash: [20]u8) bool {
-            const udp_mod = @import("../tracker/udp.zig");
-
-            const parsed = udp_mod.parseUdpUrl(announce_url) orelse return false;
+            const parsed = Url.parse(announce_url) catch return false;
+            if (parsed.scheme != .udp) return false;
             const executor = self.udp_tracker_executor orelse return false;
 
             var job = UdpTrackerExecutor.Job{
@@ -2106,7 +2089,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
         }
 
-        fn scrapeComplete(context: *anyopaque, result: TrackerExecutor.RequestResult) void {
+        fn scrapeComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
             defer self.finishScrapeJob();
             if (result.body) |body| {
@@ -2170,10 +2153,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
 
                 // Fall back to HTTP
-                const host = getTrackerHostForUrl(url) orelse continue;
                 const built_url = tracker.announce.buildUrl(self.allocator, request) catch continue;
                 defer self.allocator.free(built_url);
-                self.submitTrackerJob(built_url, host, magnetHttpAnnounceComplete) catch continue;
+                self.submitTrackerJob(built_url, magnetHttpAnnounceComplete) catch continue;
                 _ = self.announce_jobs_in_flight.fetchAdd(1, .acq_rel);
                 submitted += 1;
             }
@@ -2192,7 +2174,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// HTTP tracker announce callback for magnet links.
         /// Accumulates peers and triggers metadata fetch when all jobs complete.
-        fn magnetHttpAnnounceComplete(context: *anyopaque, result: TrackerExecutor.RequestResult) void {
+        fn magnetHttpAnnounceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
             const body = result.body orelse {
                 self.finishMagnetAnnounceJob();

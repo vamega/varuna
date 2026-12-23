@@ -284,6 +284,8 @@ pub fn main(init: std.process.Init) !void {
         try runDaemonSeed(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "web-seed")) {
         try runWebSeed(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "ctl")) {
+        try runCtl(&shell);
     } else if (std.mem.eql(u8, args[1], "selective-download")) {
         try runSelectiveDownload(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "e2e-downloads")) {
@@ -324,6 +326,7 @@ fn printUsage() void {
         \\  daemon-swarm   run tools-seeder to daemon-downloader smoke test
         \\  daemon-seed    verify daemon can serve after completing a download
         \\  web-seed       run the BEP 19 web seed integration scenarios
+        \\  ctl            run varuna-ctl against a real daemon
         \\  selective-download run selective file priority integration scenario
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
@@ -1925,7 +1928,10 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
 
-    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64 }{
+    // `at_root`: the URL is only the directory that holds the payload.
+    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64, at_root: bool = false, multi_file: bool = false }{
+        .{ .name = "one file.bin", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true },
+        .{ .name = "many files", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true, .multi_file = true },
         .{ .name = "scenario1.bin", .bytes = 1 * 1024 * 1024, .max_request = 8 * 1024 * 1024 },
         .{ .name = "scenario2.bin", .bytes = 4 * 1024 * 1024, .max_request = 1 * 1024 * 1024 },
         .{ .name = "scenario3.bin", .bytes = 8 * 1024 * 1024, .max_request = 512 * 1024 },
@@ -1935,9 +1941,13 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
     for (scenarios) |scenario| {
         try clearDir(download_root);
         const payload = try shell.path(&.{ seed_files, scenario.name });
-        try createPatternFile(payload, scenario.bytes);
+        if (scenario.multi_file) {
+            try shell.makePath(try shell.path(&.{ payload, "sub dir" }));
+            try createPatternFile(try shell.path(&.{ payload, "a b.bin" }), scenario.bytes);
+            try createPatternFile(try shell.path(&.{ payload, "sub dir", "c&d.bin" }), scenario.bytes + 7);
+        } else try createPatternFile(payload, scenario.bytes);
         const torrent = try shell.path(&.{ work_dir, try shell.fmt("{s}.torrent", .{fs.path.stem(scenario.name)}) });
-        const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}", .{ web_seed_port, scenario.name });
+        const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}", .{ web_seed_port, if (scenario.at_root) "" else scenario.name });
         try createTorrent(shell, payload, torrent, tracker_url, web_seed_url, 262144);
         const info_hash = try torrentInfoHash(shell, torrent);
         const tracker_dir = try shell.path(&.{ work_dir, try shell.fmt("tracker-{s}", .{fs.path.stem(scenario.name)}) });
@@ -1949,11 +1959,77 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         shell.exec(&.{ "curl", "-s", try shell.fmt("http://127.0.0.1:{d}/_reset", .{web_seed_port}) }, .{}) catch {};
         try apiPostTorrent(shell, api_port, sid, torrent, try urlEncode(shell, download_root));
         try waitForFirstTorrentComplete(shell, api_port, sid, 120);
-        try shell.exec(&.{ "cmp", payload, try shell.path(&.{ download_root, scenario.name }) }, .{});
+        try shell.exec(&.{ "diff", "-r", payload, try shell.path(&.{ download_root, scenario.name }) }, .{});
         tracker.stop();
         try deleteAllTorrents(shell, api_port, sid);
     }
     std.debug.print("web seed scenarios PASSED\nwork dir: {s}\n", .{work_dir});
+}
+
+/// Values with `&`, `+` and `%` must reach the daemon whole, and a refused
+/// request must give a non-zero exit code.
+fn runCtl(shell: *Shell) !void {
+    const work_dir = try shell.createTempDir("varuna-ctl");
+    const api_port = try shell.envPortOrFree("API_PORT");
+    const peer_port = try shell.envPortOrFree("PEER_PORT");
+    try shell.writeFile(try shell.path(&.{ work_dir, "varuna.toml" }), try shell.fmt(
+        \\[daemon]
+        \\api_port = {d}
+        \\api_bind = "127.0.0.1"
+        \\api_username = "admin"
+        \\api_password = "a+b&c=%41"
+        \\
+        \\[storage]
+        \\data_dir = "{s}"
+        \\resume_db = ":memory:"
+        \\
+        \\[network]
+        \\port_min = {d}
+        \\port_max = {d}
+        \\dht = false
+        \\pex = false
+        \\
+    , .{ api_port, work_dir, peer_port, peer_port }));
+    var daemon = try startDaemon(shell, work_dir, "ctl", null);
+    defer daemon.stop();
+    try shell.waitForService(&daemon, api_port, 20_000);
+
+    const hash = "0102030405060708091011121314151617181920";
+    const save_path = try shell.path(&.{ work_dir, "a&b+c" });
+    const magnet = "magnet:?xt=urn:btih:" ++ hash ++ "&dn=AT%26T&tr=http%3A%2F%2F127.0.0.1%3A1%2Fa";
+    try ctlExpect(shell, work_dir, &.{ "add", "--magnet", magnet, "--save-path", save_path }, "Ok.");
+    try ctlExpect(shell, work_dir, &.{ "status", hash }, "\"name\":\"AT&T\"");
+    try ctlExpect(shell, work_dir, &.{ "status", hash }, save_path);
+
+    const list = try shell.path(&.{ work_dir, "list.p2p" });
+    try shell.writeFile(list, "AT&T:1.0.0.0-1.0.0.255\nB+C:2.0.0.0-2.0.0.255\n");
+    try ctlExpect(shell, work_dir, &.{ "import-banlist", list }, "\"imported\":2");
+
+    for ([_][]const []const u8{
+        &.{ "properties", "0000000000000000000000000000000000000000" },
+        &.{ "add", "--magnet", magnet },
+        &.{ "--password", "a b&c=%41", "version" },
+        &.{ "version", "extra" },
+        &.{ "shutdown", "--timeout", "soon" },
+    }) |args| {
+        if (ctlExpect(shell, work_dir, args, "")) |_| return error.CtlHidAnError else |err| switch (err) {
+            error.CommandFailed => {},
+            else => return err,
+        }
+    }
+    try ctlExpect(shell, work_dir, &.{ "shutdown", "--timeout", "0" }, "Shutdown initiated");
+    std.debug.print("varuna-ctl scenarios PASSED\nwork dir: {s}\n", .{work_dir});
+}
+
+fn ctlExpect(shell: *Shell, config_dir: []const u8, args: []const []const u8, needle: []const u8) !void {
+    const exe = try shell.path(&.{ shell.root, "zig-out/bin/varuna-ctl" });
+    const argv = try std.mem.concat(shell.allocator, []const u8, &.{ &.{exe}, args });
+    defer shell.allocator.free(argv);
+    const result = try shell.execCapture(argv, .{ .cwd = config_dir });
+    defer result.deinit(shell.allocator);
+    if (std.mem.indexOf(u8, result.stdout, needle) != null) return;
+    std.debug.print("expected {s} in: {s}\n", .{ needle, result.stdout });
+    return error.UnexpectedCtlOutput;
 }
 
 fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {

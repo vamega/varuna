@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const varuna = @import("varuna");
 
 const fs = @import("fs_compat");
-const net = @import("net_compat");
 const posix = @import("posix_compat");
 const thread = @import("thread_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -723,57 +722,6 @@ fn initApiServer(
             return err;
         };
     }
-}
-
-/// Create a non-blocking listen socket for accepting inbound peer connections.
-/// Tries each port in [port_min, port_max] until one succeeds.
-/// Returns the fd and the actual bound port.
-/// Uses standard socket creation (one-time setup, not on the hot path --
-/// io_uring handles the accept calls).
-fn createListenSocket(
-    net_cfg: varuna.config.Config.Network,
-) !struct { fd: posix.fd_t, port: u16 } {
-    const socket_util = varuna.net.socket;
-
-    if (net_cfg.port_min > net_cfg.port_max) return error.InvalidPortRange;
-
-    var port = net_cfg.port_min;
-    while (port <= net_cfg.port_max) : (port += 1) {
-        const bind_addr_str = net_cfg.bind_address orelse "0.0.0.0";
-        const addr = net.Address.parseIp4(bind_addr_str, port) catch
-            net.Address.parseIp6(bind_addr_str, port) catch
-            return error.InvalidBindAddress;
-
-        const fd = posix.socket(
-            addr.any.family,
-            posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-            posix.IPPROTO.TCP,
-        ) catch continue;
-        errdefer posix.close(fd);
-
-        // Allow address reuse
-        const one: u32 = 1;
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
-
-        // Apply SO_BINDTODEVICE if configured
-        if (net_cfg.bind_device) |device| {
-            socket_util.applyBindDevice(fd, device) catch |err| {
-                posix.close(fd);
-                return err;
-            };
-        }
-
-        posix.bind(fd, &addr.any, addr.getOsSockLen()) catch {
-            posix.close(fd);
-            continue;
-        };
-        posix.listen(fd, 128) catch {
-            posix.close(fd);
-            continue;
-        };
-        return .{ .fd = fd, .port = port };
-    }
-    return error.AddressInUse;
 }
 
 // Global state for handler dispatch (Zig fn pointers can't capture state)

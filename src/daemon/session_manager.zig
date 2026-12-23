@@ -14,12 +14,13 @@ pub const QueueConfig = @import("queue_manager.zig").QueueConfig;
 const ResumeDb = @import("../storage/state_db.zig").ResumeDb;
 const BanList = @import("../net/ban_list.zig").BanList;
 const SmartBan = @import("../net/smart_ban.zig").SmartBan;
-const tracker_executor_mod = @import("../tracker/executor.zig");
+const http_executor_mod = @import("../io/http_executor.zig");
 const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
 const session_mod = @import("../torrent/session.zig");
 const move_job_mod = @import("../storage/move_job.zig");
 const delete_job_mod = @import("../storage/delete_job.zig");
-const http_parse = @import("../io/http_parse.zig");
+const http_text = @import("../net/http_text.zig");
+const Url = @import("../net/url.zig").Url;
 pub const MoveJob = move_job_mod.MoveJob;
 pub const MoveJobId = move_job_mod.JobId;
 pub const MoveJobState = move_job_mod.State;
@@ -75,9 +76,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         const Self = @This();
         const TorrentSession = torrent_session_mod.TorrentSessionOf(IO);
         const EventLoop = event_loop_mod.EventLoopOf(IO);
-        const TrackerExecutor = tracker_executor_mod.TrackerExecutorOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
-        const HttpExecutor = TrackerExecutor.HttpExecutor;
+        const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
 
         pub const TorrentAddUrlKind = enum {
             magnet,
@@ -177,7 +177,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         smart_ban: ?*SmartBan = null,
 
         /// Shared tracker executor for daemon-side announces and scrapes.
-        tracker_executor: ?*TrackerExecutor = null,
+        tracker_executor: ?*HttpExecutor = null,
 
         /// Shared UDP tracker executor for daemon-side UDP announces and scrapes (BEP 15).
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
@@ -329,10 +329,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     std.log.warn("leaking tracker executor during process shutdown to preserve in-flight callback contexts", .{});
                 } else {
                     // Null out event loop references before destroying.
-                    if (self.shared_event_loop) |el| {
-                        el.http_executor = null;
-                        el.tracker_executor = null;
-                    }
+                    if (self.shared_event_loop) |el| el.http_executor = null;
                     executor.destroy();
                     self.tracker_executor = null;
                 }
@@ -530,8 +527,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const ctx = try self.createTorrentUrlFetchContext(url, save_path, options);
             errdefer self.retireTorrentUrlFetchContext(ctx);
 
-            const job = try Self.buildTorrentUrlFetchJob(ctx, ctx.url);
-            try tracker_executor.http.submit(job);
+            const job = try Self.buildTorrentUrlFetchJob(ctx);
+            try tracker_executor.submit(job);
         }
 
         fn createTorrentUrlFetchContext(
@@ -564,23 +561,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return ctx;
         }
 
-        fn buildTorrentUrlFetchJob(ctx: *TorrentUrlFetchContext, url: []const u8) !HttpExecutor.Job {
-            if (classifyTorrentAddUrl(url) != .remote_torrent) return error.InvalidUrl;
-
-            const parsed = try http_parse.parseUrl(url);
-            if (parsed.host.len == 0) return error.InvalidUrl;
-            if (url.len > HttpExecutor.max_url_len) return error.UrlTooLong;
-            if (parsed.host.len > HttpExecutor.max_host_len) return error.HostTooLong;
-
-            var job = HttpExecutor.Job{
-                .context = ctx,
-                .on_complete = torrentUrlFetchComplete,
-                .url_len = @intCast(url.len),
-                .host_len = @intCast(parsed.host.len),
-            };
-            @memcpy(job.url[0..url.len], url);
-            @memcpy(job.host[0..parsed.host.len], parsed.host);
-            job.extra_headers[0] = HttpExecutor.ExtraHeader.set(
+        fn buildTorrentUrlFetchJob(ctx: *TorrentUrlFetchContext) !HttpExecutor.Job {
+            var job = try HttpExecutor.Job.init(ctx, torrentUrlFetchComplete, try Url.parse(ctx.url));
+            job.extra_headers[0] = try HttpExecutor.ExtraHeader.set(
                 "Accept: application/x-bittorrent, application/octet-stream;q=0.9, */*;q=0.1",
             );
             return job;
@@ -601,8 +584,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (isRedirectStatus(result.status)) {
                 if (ctx.redirects_remaining > 0) {
                     if (result.headers) |headers| {
-                        if (http_parse.findHeaderValue(headers, "Location")) |location| {
-                            const redirected = Self.resolveTorrentUrlRedirect(self.allocator, ctx.url, location) catch |err| {
+                        if (http_text.findHeader(headers, "Location")) |location| {
+                            const redirected = resolveRedirect(self.allocator, ctx.url, location) catch |err| {
                                 log.warn("torrent URL redirect from {s} has unusable Location: {s}", .{ ctx.url, @errorName(err) });
                                 self.retireTorrentUrlFetchContext(ctx);
                                 return;
@@ -615,12 +598,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
                                 self.retireTorrentUrlFetchContext(ctx);
                                 return;
                             };
-                            const job = Self.buildTorrentUrlFetchJob(ctx, ctx.url) catch |err| {
+                            const job = Self.buildTorrentUrlFetchJob(ctx) catch |err| {
                                 log.warn("torrent URL redirect job failed for {s}: {s}", .{ ctx.url, @errorName(err) });
                                 self.retireTorrentUrlFetchContext(ctx);
                                 return;
                             };
-                            tracker_executor.http.submit(job) catch |err| {
+                            tracker_executor.submit(job) catch |err| {
                                 log.warn("torrent URL redirect submit failed for {s}: {s}", .{ ctx.url, @errorName(err) });
                                 self.retireTorrentUrlFetchContext(ctx);
                             };
@@ -684,57 +667,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
         }
 
-        pub fn resolveTorrentUrlRedirect(allocator: std.mem.Allocator, current_url: []const u8, location: []const u8) ![]u8 {
-            const trimmed = std.mem.trim(u8, location, " \t\r\n");
-            if (trimmed.len == 0) return error.InvalidUrl;
-            if (std.ascii.startsWithIgnoreCase(trimmed, "http://") or
-                std.ascii.startsWithIgnoreCase(trimmed, "https://"))
-            {
-                return allocator.dupe(u8, trimmed);
-            }
-
-            const current = try http_parse.parseUrl(current_url);
-            if (current.host.len == 0) return error.InvalidUrl;
-
-            var out = std.ArrayList(u8).empty;
-            errdefer out.deinit(allocator);
-
-            if (std.mem.startsWith(u8, trimmed, "//")) {
-                try out.appendSlice(allocator, if (current.is_https) "https:" else "http:");
-                try out.appendSlice(allocator, trimmed);
-                return out.toOwnedSlice(allocator);
-            }
-
-            try appendTorrentUrlOrigin(allocator, &out, current);
-            if (trimmed[0] == '/') {
-                try out.appendSlice(allocator, trimmed);
-                return out.toOwnedSlice(allocator);
-            }
-
-            const base_path = stripUrlQueryAndFragment(current.path);
-            const slash = std.mem.lastIndexOfScalar(u8, base_path, '/') orelse 0;
-            const prefix = base_path[0 .. slash + 1];
-            try out.appendSlice(allocator, prefix);
-            try out.appendSlice(allocator, trimmed);
-            return out.toOwnedSlice(allocator);
-        }
-
-        fn appendTorrentUrlOrigin(allocator: std.mem.Allocator, out: *std.ArrayList(u8), parsed: http_parse.ParsedUrl) !void {
-            if (parsed.is_https) {
-                try out.appendSlice(allocator, "https://");
-                try out.appendSlice(allocator, parsed.host);
-                if (parsed.port != 443) try out.print(allocator, ":{d}", .{parsed.port});
-            } else {
-                try out.appendSlice(allocator, "http://");
-                try out.appendSlice(allocator, parsed.host);
-                if (parsed.port != 80) try out.print(allocator, ":{d}", .{parsed.port});
-            }
-        }
-
-        fn stripUrlQueryAndFragment(path: []const u8) []const u8 {
-            const query = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
-            const fragment = std.mem.indexOfScalar(u8, path, '#') orelse path.len;
-            return path[0..@min(query, fragment)];
+        fn resolveRedirect(allocator: std.mem.Allocator, current_url: []const u8, location: []const u8) ![]u8 {
+            return (try Url.parse(current_url)).resolve(allocator, location);
         }
 
         fn configureManagedSession(self: *Self, session: *TorrentSession) !void {
@@ -1236,15 +1170,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
             };
         }
 
-        fn ensureTrackerExecutor(self: *Self) !*TrackerExecutor {
+        fn ensureTrackerExecutor(self: *Self) !*HttpExecutor {
             if (self.tracker_executor == null) {
                 const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
-                self.tracker_executor = try TrackerExecutor.create(self.allocator, &el.io, .{
+                self.tracker_executor = try HttpExecutor.create(self.allocator, &el.io, .{
                     .bind_device = self.bind_device,
                 });
-                // Wire the underlying HttpExecutor into event loop for tick().
-                el.http_executor = self.tracker_executor.?.http;
-                el.tracker_executor = self.tracker_executor;
+                // Wire into the event loop for tick().
+                el.http_executor = self.tracker_executor;
             }
             return self.tracker_executor.?;
         }
@@ -2182,6 +2115,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub const TrackerInfo = struct {
             url: []const u8, // owned, caller must free
             status: u8,
+            msg: []const u8 = "", // static
             tier: i32,
             /// -1 for each count that is unknown.
             num_peers: i64,
@@ -2226,6 +2160,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     .num_peers = if (scrape) |s| @as(i64, s.complete) + s.incomplete else 0,
                 });
             }
+            for (result.items) |*info| {
+                _ = Url.parse(info.url) catch {
+                    info.status = 4; // qBittorrent: not working
+                    info.msg = "Invalid tracker URL";
+                };
+            }
+
             return result.toOwnedSlice(allocator);
         }
 
@@ -2860,9 +2801,45 @@ test "collectTorrentAddUrls accepts newline separated magnet and HTTP torrent UR
     );
 }
 
-test "resolveTorrentUrlRedirect preserves host for absolute-path Location headers" {
+test "an invalid tracker URL shows an error on its entry" {
     const allocator = std.testing.allocator;
-    const redirected = try SessionManager.resolveTorrentUrlRedirect(
+    const torrent_bytes = "d8:announce10:http://a/b13:announce-listll12:http://a/\r\nXel9:wss://a/bel5:a:1/bee" ++
+        "4:infod6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
+    var loaded = try @import("../torrent/session.zig").Session.load(allocator, torrent_bytes, "/tmp");
+    defer loaded.deinit(allocator);
+
+    var session = DefaultTorrentSession{
+        .allocator = allocator,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @splat(0),
+        .info_hash_hex = @splat('0'),
+        .name = "",
+        .total_size = 0,
+        .piece_count = 0,
+        .added_on = 0,
+        .peer_id = @splat(0),
+        .tracker_key = @splat(0),
+        .session = loaded,
+    };
+    defer session.effective_trackers.deinit(allocator);
+    var sm = SessionManager.init(allocator);
+    defer sm.deinit();
+    try sm.sessions.put(&session.info_hash_hex, &session);
+    defer _ = sm.sessions.remove(&session.info_hash_hex);
+
+    const infos = try sm.getSessionTrackers(allocator, &session.info_hash_hex);
+    defer SessionManager.freeTrackerInfos(allocator, infos);
+    try std.testing.expectEqual(4, infos.len);
+    for (infos, [_]bool{ true, false, false, true }) |info, valid| {
+        try std.testing.expectEqual(!valid, info.status == 4);
+        try std.testing.expectEqualStrings(if (valid) "" else "Invalid tracker URL", info.msg);
+    }
+}
+
+test "resolveRedirect preserves host for absolute-path Location headers" {
+    const allocator = std.testing.allocator;
+    const redirected = try SessionManager.resolveRedirect(
         allocator,
         "https://distrowatch.com/dwres/torrents/deepin.torrent",
         "/mirrors/deepin.torrent",

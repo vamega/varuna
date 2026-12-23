@@ -218,6 +218,11 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (slot.state == .free) return .disarm;
             const slot_idx = self.slotIdxFor(slot);
             if (self.done or self.destroy_requested or slot.closing) {
+                // Nobody else knows this socket.
+                switch (result) {
+                    .socket => |r| if (r) |fd| self.io.closeSocket(fd) else |_| {},
+                    else => {},
+                }
                 self.releaseSlot(slot_idx);
                 return .disarm;
             }
