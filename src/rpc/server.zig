@@ -295,7 +295,8 @@ pub fn ApiServerOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             const new_fd = switch (result) {
                 .accept => |r| r catch |err| {
-                    if (err != error.OperationCanceled) return .rearm;
+                    // On a closed socket, a new accept would fail again, for ever.
+                    if (err != error.OperationCanceled and self.listen_fd >= 0) return .rearm;
                     self.ops_in_flight -= 1;
                     return .disarm;
                 },
@@ -1147,4 +1148,16 @@ test "advanceSendProgress rejects invalid completions" {
     try std.testing.expectError(error.InvalidSendLength, advanceSendProgress(&client, 4));
     client.header_buf = null;
     try std.testing.expectError(error.NoSendBuffer, advanceSendProgress(&client, 1));
+}
+
+test "a failed accept is repeated only while the server listens" {
+    var server: ApiServer = undefined;
+    var completion: io_interface.Completion = .{};
+    server.ops_in_flight = 1;
+    server.listen_fd = 0;
+    const failed: io_interface.Result = .{ .accept = error.InvalidArgument };
+    try std.testing.expectEqual(.rearm, ApiServer.apiAcceptComplete(&server, &completion, failed));
+    server.listen_fd = -1;
+    try std.testing.expectEqual(.disarm, ApiServer.apiAcceptComplete(&server, &completion, failed));
+    try std.testing.expectEqual(0, server.ops_in_flight);
 }
