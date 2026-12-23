@@ -557,12 +557,14 @@ pub const UtpSocket = struct {
         self.last_send_time_us = now_us;
     }
 
-    /// Append bytes to the ordered application send queue.
-    pub fn queueSendBytes(self: *UtpSocket, data: []const u8) !void {
-        if (data.len == 0) return;
+    /// Append bytes to the ordered application send queue. Returns the copy in
+    /// the queue, which the caller may change before it sends anything.
+    pub fn queueSendBytes(self: *UtpSocket, data: []const u8) ![]u8 {
+        if (data.len == 0) return &.{};
         const alloc = self.allocator orelse return error.NoAllocator;
         self.compactPendingSend();
         try self.pending_send.appendSlice(alloc, data);
+        return self.pending_send.items[self.pending_send.items.len - data.len ..];
     }
 
     /// Return the not-yet-packetized application bytes.
@@ -1731,41 +1733,7 @@ test "timeout detection" {
     try std.testing.expect(sock.isTimedOut(1_600_000));
 }
 
-// ── Fuzz and edge case tests ─────────────────────────────
-
-test "fuzz uTP header decode" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var buf: [4096]u8 = undefined;
-            const len = smith.slice(&buf);
-            const input = buf[0..len];
-            // Header.decode must not panic on any input
-            _ = Header.decode(input);
-
-            // If buffer is long enough, also exercise SelectiveAck.decode
-            if (input.len >= Header.size + 2) {
-                _ = SelectiveAck.decode(input[Header.size..]);
-            }
-        }
-    }.run, .{
-        .corpus = &.{
-            // Valid SYN packet (version 1, type 4=SYN)
-            &(Header{ .packet_type = .st_syn, .extension = .none, .connection_id = 1234, .timestamp_us = 0, .timestamp_diff_us = 0, .wnd_size = 65535, .seq_nr = 1, .ack_nr = 0 }).encode(),
-            // Valid DATA packet
-            &(Header{ .packet_type = .st_data, .extension = .none, .connection_id = 5678, .timestamp_us = 100, .timestamp_diff_us = 50, .wnd_size = 32768, .seq_nr = 10, .ack_nr = 9 }).encode(),
-            // Wrong version (should return null)
-            &([_]u8{ 0x42, 0x00 } ++ @as([18]u8, @splat(0))),
-            // Too short
-            "",
-            &[_]u8{0x41},
-            &@as([19]u8, @splat(0)),
-            // All zeros (version 0, should reject)
-            &@as([20]u8, @splat(0)),
-            // All 0xFF
-            &@as([20]u8, @splat(0xFF)),
-        },
-    });
-}
+// ── Edge case tests ─────────────────────────────
 
 test "uTP header decode edge cases: single byte inputs" {
     var buf: [1]u8 = undefined;

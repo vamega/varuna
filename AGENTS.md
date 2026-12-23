@@ -110,7 +110,6 @@ Core commands:
 - `zig build bench`
 - `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`
 - `zig build test-swarm`
-- `zig build test-magnets` (in `nix develop .#performance-tools`, also with qBittorrent)
 - `zig build perf-swarm-backends`
 - `zig build perf-real-torrents -- ...`
 - `zig build perf-real-torrent-parity -- ...`

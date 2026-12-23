@@ -29,6 +29,7 @@ test {
     _ = crypto;
     _ = daemon;
     _ = dht;
+    _ = @import("fuzz_corpus.zig");
     _ = io;
     _ = net;
     _ = rpc;

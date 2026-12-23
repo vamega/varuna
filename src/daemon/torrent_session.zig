@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const session_mod = @import("../torrent/session.zig");
@@ -1704,11 +1703,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             /// earlier failure.
             fn dropPageCache(self: *Started, io: *IO) !void {
                 try self.store.?.sync(io);
-                if (builtin.os.tag == .linux) {
-                    for (self.shared_fds.?) |fd| {
-                        if (fd >= 0) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
-                    }
-                }
+                for (self.shared_fds.?) |fd| posix.dropCleanPages(fd);
             }
 
             fn deinitSettings(self: *Started, allocator: std.mem.Allocator) void {
@@ -2771,7 +2766,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             var durable_pieces = std.ArrayList(u32).empty;
             defer durable_pieces.deinit(self.allocator);
             sel.drainDurableResumePieces(tid, self.allocator, &durable_pieces) catch return;
-            for (durable_pieces.items) |piece_index| rw.recordPiece(piece_index) catch {};
+            const pt = &(self.piece_tracker orelse return);
+            for (durable_pieces.items) |piece_index| {
+                // A recheck may have found it broken since it was written.
+                if (!pt.isPieceComplete(piece_index)) continue;
+                rw.recordPiece(piece_index) catch {};
+            }
         }
 
         /// Flush pending resume writes to SQLite, including lifetime

@@ -188,6 +188,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             block_offset: u32,
             block_length: u32,
             piece_buffer: *PieceBuffer,
+            slot_generation: u16 = 0,
         };
 
         const DeferredPieceBuffer = struct {
@@ -207,6 +208,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             piece_buffer: *PieceBuffer,
             spans_remaining: u32,
             read_failed: bool = false,
+            slot_generation: u16,
         };
 
         pub const AnnounceResult = struct {
@@ -393,6 +395,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         max_half_open: u32 = 50,
         peer_connect_timeout_ns: u64 = peer_handler.default_peer_connect_timeout_ns,
         half_open_count: u32 = 0,
+        has_stalled_sends: bool = false,
 
         // Re-announce result handoff: daemon tracker sessions enqueue
         // per-torrent peer results here; the event loop drains them on tick.
@@ -440,10 +443,16 @@ pub fn EventLoopOf(comptime IO: type) type {
         // max_peers slots every tick in tryAssignPieces.
         idle_peers: std.ArrayList(u16),
         active_peer_slots: std.ArrayList(u16),
+        /// How often each peer slot was given up. Work that outlives a peer keeps
+        /// the number, so that it is not charged to the next peer in the slot.
+        slot_generations: [max_peers]u16 = @splat(0),
 
         // Multi-source piece assembly: shared per-piece download state.
         // Key = (torrent_id, piece_index), Value = heap-allocated DownloadingPiece.
         downloading_pieces: DownloadingPieceMap = .empty,
+        /// Peers may wait for work although their piece has some, see
+        /// `peer_policy.refillWaitingPeers`.
+        refill_needed: bool = false,
 
         // ── Periodic durability sync ──────────────────────────
         // Interval (ms) between periodic `submitTorrentSync` sweeps for
@@ -951,14 +960,18 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn addTorrentContext(self: *Self, tc: TorrentContext) !TorrentId {
-            const torrent_id = self.takeFreeTorrentId() orelse blk: {
-                const new_id: TorrentId = @intCast(self.torrents.items.len);
+            const torrent_id = self.free_torrent_ids.pop() orelse blk: {
+                const index = std.math.cast(types.TorrentIndex, self.torrents.items.len) orelse
+                    return error.TooManyTorrents;
                 try self.torrents.append(self.allocator, null);
-                break :blk new_id;
+                break :blk index;
             };
+            errdefer self.free_torrent_ids.append(self.allocator, torrent_id) catch {};
 
-            self.torrents.items[torrent_id] = tc;
-            errdefer self.torrents.items[torrent_id] = null;
+            const entry = &self.torrents.items[torrentIndex(torrent_id)];
+            entry.* = tc;
+            entry.*.?.id = torrent_id;
+            errdefer entry.* = null;
 
             try self.registerTorrentHashes(torrent_id, tc.info_hash, tc.info_hash_v2);
             errdefer self.unregisterTorrentHashes(tc.info_hash, tc.info_hash_v2);
@@ -968,17 +981,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             return torrent_id;
         }
 
-        /// Reuse a removed torrent's id, but only once no work started for the
-        /// old torrent can still complete: it would be charged to the new one.
-        fn takeFreeTorrentId(self: *Self) ?TorrentId {
-            const id = self.free_torrent_ids.getLastOrNull() orelse return null;
-            if (self.syncs_in_flight > 0) return null;
-            if (self.hasher) |h| if (h.hasPendingWork()) return null;
-            var writes = self.pending_writes.valueIterator();
-            while (writes.next()) |w| if (w.torrent_id == id) return null;
-            for (self.pending_reads.items) |r| if (r.torrent_id == id) return null;
-            for (&self.web_seed_slots) |*s| if (s.state != .free and s.torrent_id == id) return null;
-            return self.free_torrent_ids.pop();
+        fn torrentIndex(torrent_id: TorrentId) types.TorrentIndex {
+            return @truncate(torrent_id);
         }
 
         /// Close the files of a torrent that was removed from the event loop. An
@@ -1102,7 +1106,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
-        /// Remove a torrent context and disconnect all its peers.
+        /// Remove a torrent context, disconnect all its peers, and drop what they
+        /// downloaded of unfinished pieces. Reads, writes and hashes that are
+        /// running end later; they find no torrent then, because its id is never
+        /// used again.
         pub fn removeTorrent(self: *Self, torrent_id: TorrentId) void {
             // Smart Ban: free any per-block records / pending attribution for
             // this torrent (otherwise they'd leak).
@@ -1120,8 +1127,16 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             }
             for (to_remove.items) |slot| self.removePeer(slot);
+            self.discardDownloadingPieces(torrent_id);
             // Clean up PEX state
             if (self.getTorrentContext(torrent_id)) |tc| {
+                // It points into the piece tracker, which the caller may free.
+                if (self.complete_pieces == tc.complete_pieces) self.complete_pieces = null;
+                if (tc.web_seed_manager) |wsm| {
+                    wsm.deinit();
+                    self.allocator.destroy(wsm);
+                    tc.web_seed_manager = null;
+                }
                 if (tc.pex_state) |tps| {
                     tps.deinit(self.allocator);
                     self.allocator.destroy(tps);
@@ -1165,10 +1180,27 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.cached_piece) |cached| {
                 if (cached.torrent_id == torrent_id) self.cached_piece = null;
             }
-            self.torrents.items[torrent_id] = null;
+            if (self.getTorrentContext(torrent_id) == null) return;
+            self.torrents.items[torrentIndex(torrent_id)] = null;
             self.removeActiveTorrentId(torrent_id);
-            self.free_torrent_ids.append(self.allocator, torrent_id) catch {};
+            // A slot whose ids are used up stays empty.
+            const next_id = @addWithOverflow(torrent_id, types.torrent_generation_step);
+            if (next_id[1] == 0) self.free_torrent_ids.append(self.allocator, next_id[0]) catch {};
             if (self.torrent_count > 0) self.torrent_count -= 1;
+        }
+
+        /// Drop the partly downloaded pieces of a torrent without peers.
+        fn discardDownloadingPieces(self: *Self, torrent_id: TorrentId) void {
+            const tc = self.getTorrentContext(torrent_id) orelse return;
+            // Removing an entry does not move the others.
+            var it = self.downloading_pieces.iterator();
+            while (it.next()) |entry| {
+                const dp = entry.value_ptr.*;
+                if (dp.torrent_id != torrent_id) continue;
+                if (tc.piece_tracker) |pt| pt.releasePiece(dp.piece_index);
+                self.downloading_pieces.removeByPtr(entry.key_ptr);
+                dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
+            }
         }
 
         pub fn attachPeerToTorrent(self: *Self, torrent_id: TorrentId, slot: u16) void {
@@ -1482,7 +1514,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             peer.connect_pending = true;
             self.peer_count += 1;
-            self.half_open_count += 1;
+            self.startHalfOpen(peer);
             self.markActivePeer(slot);
             self.attachPeerToTorrent(torrent_id, slot);
 
@@ -1750,7 +1782,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             };
             self.storePeerSwarmHash(peer, selected_hash);
             self.peer_count += 1;
-            self.half_open_count += 1;
+            self.startHalfOpen(peer);
             self.markActivePeer(peer_slot);
             self.attachPeerToTorrent(torrent_id, peer_slot);
 
@@ -2047,13 +2079,24 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
+        pub fn startHalfOpen(self: *Self, peer: *Peer) void {
+            if (peer.half_open) return;
+            peer.half_open = true;
+            self.half_open_count += 1;
+        }
+
+        /// The connection exists now, or never will.
+        pub fn endHalfOpen(self: *Self, peer: *Peer) void {
+            if (!peer.half_open) return;
+            peer.half_open = false;
+            self.half_open_count -= 1;
+        }
+
         pub fn removePeer(self: *Self, slot: u16) void {
             const peer = &self.peers[slot];
             if (peer.state == .disconnecting) return;
-            // Track half-open connection cleanup
-            if (peer.state == .connecting and self.half_open_count > 0) {
-                self.half_open_count -= 1;
-            }
+            self.slot_generations[slot] +%= 1;
+            self.endHalfOpen(peer);
             // Detach from DownloadingPiece (releases requested blocks, manages lifecycle)
             if (peer.downloading_piece != null) {
                 peer_policy.detachPeerFromDownloadingPiece(self, peer);
@@ -2164,6 +2207,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             self.closeRetiredStores();
+            self.retryStalledSends();
             peer_policy.processHashResults(self);
             peer_policy.processMerkleResults(self);
             peer_policy.checkPeerTimeouts(self);
@@ -2608,10 +2652,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             // submits its own sync sweep that includes every dirty torrent.
             if (self.draining) return;
 
-            for (self.torrents.items, 0..) |maybe_tc, idx| {
+            for (self.torrents.items) |maybe_tc| {
                 if (maybe_tc) |tc| {
                     if (tc.active and tc.dirty_writes_since_sync > 0 and !tc.sync_in_flight) {
-                        self.submitTorrentSync(@intCast(idx), false);
+                        self.submitTorrentSync(tc.id, false);
                     }
                 }
             }
@@ -2627,10 +2671,10 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// the ring waiting for completions.
         pub fn submitShutdownSync(self: *Self) u32 {
             var submitted: u32 = 0;
-            for (self.torrents.items, 0..) |maybe_tc, idx| {
+            for (self.torrents.items) |maybe_tc| {
                 if (maybe_tc) |tc| {
                     if (tc.dirty_writes_since_sync > 0 and !tc.sync_in_flight) {
-                        self.submitTorrentSync(@intCast(idx), false);
+                        self.submitTorrentSync(tc.id, false);
                         submitted += 1;
                     }
                 }
@@ -3033,6 +3077,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.getTorrentContext(peer.torrent_id)) |tc| {
                 if (!tc.upload_only and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
                     if (tc.piece_tracker) |pt| {
+                        if (policy.resumeAbandonedPiece(self, slot, pt)) return;
                         const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;
                         if (pt.claimPiece(peer_bf)) |piece_index| {
                             if (policy.startPieceDownload(self, slot, piece_index)) {
@@ -3262,13 +3307,35 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Only one send of a connection is in flight at a time. A send can be
         /// short, and the kernel gives no order to sends that wait for space
         /// in the socket, so a second one could end up inside the first.
-        pub fn submitPendingSend(self: *Self, ps: *PendingSend) !void {
+        ///
+        /// This also encrypts it, now that nothing can fail any more. A message
+        /// that is encrypted but never sent breaks the stream, because the peer
+        /// then decrypts everything after it with the wrong key bytes.
+        pub fn submitPendingSend(self: *Self, ps: *PendingSend) void {
             const peer = &self.peers[ps.slot];
-            if (peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) {
-                peer.send_pending = true;
-                return;
+            switch (ps.storage) {
+                .owned => |owned| peer.crypto.encryptBuf(owned.buf),
+                .vectored => std.debug.assert(!peer.crypto.isEncrypted()),
+                .free => unreachable, // active PendingSend can't be in `free` state
             }
-            try self.startPendingSend(ps);
+            peer.send_pending = true;
+            if (peer.send_stalled or peer.untracked_send_pending or self.hasSendInFlight(ps.slot)) return;
+            self.startPendingSend(ps) catch {
+                peer.send_stalled = true;
+                self.has_stalled_sends = true;
+            };
+        }
+
+        /// The queue of the backend was full, or the like. A peer whose send is
+        /// refused again is dropped.
+        fn retryStalledSends(self: *Self) void {
+            if (!self.has_stalled_sends) return;
+            self.has_stalled_sends = false;
+            for (self.peers, 0..) |*peer, slot| {
+                if (!peer.send_stalled) continue;
+                peer.send_stalled = false;
+                self.submitNextPendingSend(@intCast(slot)) catch self.removePeer(@intCast(slot));
+            }
         }
 
         /// Start the oldest send that waits for its turn, once the one before
@@ -3434,13 +3501,17 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn getTorrentContext(self: *Self, torrent_id: TorrentId) ?*TorrentContext {
-            if (torrent_id >= self.torrents.items.len) return null;
-            return if (self.torrents.items[torrent_id]) |*tc| tc else null;
+            const index = torrentIndex(torrent_id);
+            if (index >= self.torrents.items.len) return null;
+            const tc = if (self.torrents.items[index]) |*tc| tc else return null;
+            return if (tc.id == torrent_id) tc else null;
         }
 
         pub fn getTorrentContextConst(self: *const Self, torrent_id: TorrentId) ?*const TorrentContext {
-            if (torrent_id >= self.torrents.items.len) return null;
-            return if (self.torrents.items[torrent_id]) |*tc| tc else null;
+            const index = torrentIndex(torrent_id);
+            if (index >= self.torrents.items.len) return null;
+            const tc = if (self.torrents.items[index]) |*tc| tc else return null;
+            return if (tc.id == torrent_id) tc else null;
         }
 
         pub fn enqueueAnnounceResult(self: *Self, torrent_id: TorrentId, peers: []net.Address) !void {
@@ -3642,7 +3713,12 @@ test "event loop supports high torrent counts with hashed lookup and slot reuse"
         .info_hash = replacement_hash,
         .peer_id = @as([20]u8, @splat(1)),
     });
-    try std.testing.expectEqual(@as(TorrentId, 4_096), replacement_id);
+    // It takes the free slot, but not the id of the torrent that was there.
+    try std.testing.expectEqual(torrent_count, el.torrents.items.len);
+    try std.testing.expect(replacement_id != 4_096);
+    try std.testing.expect(el.getTorrentContext(4_096) == null);
+    el.removeTorrent(4_096);
+    try std.testing.expect(el.getTorrentContext(replacement_id) != null);
     try std.testing.expectEqual(@as(?TorrentId, replacement_id), el.findTorrentIdByInfoHash(&replacement_hash));
 }
 

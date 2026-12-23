@@ -250,7 +250,7 @@ test "fuzz tracker announce response parser" {
             freeResponse(std.testing.allocator, response);
         }
     }.run, .{
-        .corpus = &.{
+        .corpus = @import("../fuzz_corpus.zig").slices(&.{
             // Valid compact response
             "d8:completei1e10:incompletei0e8:intervali30e5:peers6:\x7f\x00\x00\x01\x1a\xe1e",
             // Valid dictionary peer response
@@ -273,7 +273,11 @@ test "fuzz tracker announce response parser" {
             "d5:peers0:e",
             // Negative interval
             "d8:intervali-1e5:peers0:e",
-        },
+            // Errors after the peers were read
+            "d8:interval3:foo5:peers6:\x7f\x00\x00\x01\x1a\xe1e",
+            "d5:peers6:\x7f\x00\x00\x01\x1a\xe16:peers65:shorte",
+            "d5:peersld2:ip9:127.0.0.14:porti7000eed2:ip4:nonsee",
+        }),
     });
 }
 

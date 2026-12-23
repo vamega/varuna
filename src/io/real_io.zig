@@ -21,6 +21,7 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const FailedRearms = @import("failed_rearms.zig").FailedRearms;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
 const Result = ifc.Result;
@@ -54,6 +55,8 @@ pub const RealState = struct {
     deadline_expired: bool = false,
     connect_parts: u8 = 0,
     connect_result: i32 = 0,
+    /// See `FailedRearms`.
+    rearm_error: anyerror = error.Unexpected,
     /// Kernel timespec used by `timeout` and the link_timeout for
     /// `connect`. Reading the SQE keeps this address; we store it in the
     /// completion so it survives until the CQE arrives.
@@ -146,6 +149,7 @@ pub const RealIO = struct {
     pool_wakeup_ctx: *posix.fd_t,
     pool_wakeup_fd: posix.fd_t,
     pool_wakeup_armed: bool = false,
+    failed_rearms: FailedRearms(RealState) = .{},
 
     pub fn init(config: Config) !RealIO {
         if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
@@ -205,6 +209,7 @@ pub const RealIO = struct {
     /// blocking pool. The final inline close is an overflow escape hatch to
     /// avoid leaking an fd if both queues are saturated.
     pub fn closeSocket(self: *RealIO, fd: posix.fd_t) void {
+        self.failed_rearms.cancelOn(fd);
         self.cancelAllOn(fd) catch {
             // No room to ask the ring. Shutdown wakes everything but polls.
             _ = linux.shutdown(fd, linux.SHUT.RDWR);
@@ -244,7 +249,8 @@ pub const RealIO = struct {
     pub fn tick(self: *RealIO, wait_at_least: u32) !void {
         while (true) {
             var fired: u32 = 0;
-            fired += try self.drainReadyCount();
+            fired += self.drainFailedRearms();
+            fired += self.drainReadyCount();
             fired += try self.drainPoolCount();
             if (wait_at_least != 0 and fired > 0) return;
 
@@ -262,7 +268,7 @@ pub const RealIO = struct {
             }
 
             fired += try self.drainPoolCount();
-            fired += try self.drainReadyCount();
+            fired += self.drainReadyCount();
             if (wait_at_least == 0 or fired > 0) return;
         }
     }
@@ -273,9 +279,8 @@ pub const RealIO = struct {
         if (cqe.user_data == pool_wakeup_sentinel) {
             self.pool_wakeup_armed = false;
             self.drainPoolWakeup();
-            const fired = try self.drainPoolCount();
-            try self.armPoolWakeup();
-            return fired;
+            // `tick` listens again before it waits.
+            return self.drainPoolCount();
         }
 
         if (cqe.user_data & deadline_tag != 0) {
@@ -329,7 +334,7 @@ pub const RealIO = struct {
             .disarm => {},
             .rearm => {
                 if (more) return 1; // multishot: next CQE comes from the kernel
-                try self.resubmit(c);
+                self.rearm(c);
             },
         }
         return 1;
@@ -339,7 +344,7 @@ pub const RealIO = struct {
     /// the one of its link_timeout. Only the second says if a canceled
     /// connect ran out of time, and the completion stays in use until both
     /// have arrived.
-    fn connectPartEnded(self: *RealIO, c: *Completion) !u32 {
+    fn connectPartEnded(self: *RealIO, c: *Completion) u32 {
         const st = realState(c);
         st.connect_parts -= 1;
         if (st.connect_parts != 0) return 0;
@@ -353,26 +358,31 @@ pub const RealIO = struct {
         const callback = c.callback orelse return 0;
         switch (callback(c.userdata, c, result)) {
             .disarm => {},
-            .rearm => try self.resubmit(c),
+            .rearm => self.rearm(c),
         }
         return 1;
     }
 
-    fn drainReady(self: *RealIO, wait_at_least: u32) !bool {
-        var fired: u32 = 0;
-        while (self.popReady()) |entry| {
-            fired += 1;
-            try self.dispatchReadyEntry(entry);
-            if (wait_at_least != 0 and fired >= wait_at_least) return true;
+    fn drainFailedRearms(self: *RealIO) u32 {
+        const count: u32 = @intCast(self.failed_rearms.len);
+        // Those that fail again wait for the next tick.
+        for (0..count) |_| {
+            const c, const result = self.failed_rearms.pop().?;
+            if (c.callback.?(c.userdata, c, result) == .rearm) self.rearm(c);
         }
-        return fired > 0 and wait_at_least != 0;
+        return count;
     }
 
-    fn drainReadyCount(self: *RealIO) !u32 {
+    /// Submit an operation again after its callback asked for that.
+    fn rearm(self: *RealIO, c: *Completion) void {
+        self.resubmit(c) catch |err| self.failed_rearms.add(c, err);
+    }
+
+    fn drainReadyCount(self: *RealIO) u32 {
         var fired: u32 = 0;
         while (self.popReady()) |entry| {
             fired += 1;
-            try self.dispatchReadyEntry(entry);
+            self.dispatchReadyEntry(entry);
         }
         return fired;
     }
@@ -393,19 +403,20 @@ pub const RealIO = struct {
         return entry;
     }
 
-    fn dispatchReadyEntry(self: *RealIO, entry: ReadyEntry) !void {
+    fn dispatchReadyEntry(self: *RealIO, entry: ReadyEntry) void {
         const c = entry.completion;
         realState(c).in_flight = false;
         const cb = c.callback orelse return;
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
-            .rearm => try self.resubmit(c),
+            .rearm => self.rearm(c),
         }
     }
 
     fn armPoolWakeup(self: *RealIO) !void {
         if (self.pool_wakeup_armed) return;
+        try self.reserveSqe();
         const sqe = try self.ring.poll_add(pool_wakeup_sentinel, self.pool_wakeup_fd, linux.POLL.IN);
         _ = sqe;
         self.pool_wakeup_armed = true;
@@ -427,19 +438,19 @@ pub const RealIO = struct {
         defer self.pool_swap.clearRetainingCapacity();
         for (self.pool_swap.items) |entry| {
             fired += 1;
-            try self.dispatchPoolEntry(entry);
+            self.dispatchPoolEntry(entry);
         }
         return fired;
     }
 
-    fn dispatchPoolEntry(self: *RealIO, entry: PoolCompleted) !void {
+    fn dispatchPoolEntry(self: *RealIO, entry: PoolCompleted) void {
         const c = entry.completion;
         realState(c).in_flight = false;
         const cb = c.callback orelse return;
         const action = cb(c.userdata, c, entry.result);
         switch (action) {
             .disarm => {},
-            .rearm => try self.resubmit(c),
+            .rearm => self.rearm(c),
         }
     }
 
@@ -889,7 +900,7 @@ pub const RealIO = struct {
         const action = cb(c.userdata, c, result);
         switch (action) {
             .disarm => {},
-            .rearm => try self.resubmit(c),
+            .rearm => self.rearm(c),
         }
     }
 

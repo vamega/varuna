@@ -1,10 +1,9 @@
 const std = @import("std");
-const builtin = @import("builtin");
-const linux = std.os.linux;
 const Clock = @import("../runtime/clock.zig").Clock;
 const TorrentStats = @import("../daemon/torrent_session.zig").Stats;
 const SessionManager = @import("../daemon/session_manager.zig").SessionManager;
 const compat = @import("compat.zig");
+const disk_space = @import("../storage/disk_space.zig");
 const json_body = @import("json_body.zig");
 
 /// Delta sync state for the /api/v2/sync/maindata endpoint.
@@ -265,36 +264,10 @@ const FreeSpace = struct {
     fn get(self: *FreeSpace, path: []const u8) u64 {
         const now = Clock.realClock().now();
         if (now >= self.expires) {
-            self.value = query(path) orelse unknown;
+            self.value = disk_space.available(path) orelse unknown;
             self.expires = now + 10;
         }
         return self.value;
-    }
-
-    /// The directory may not exist yet, so its nearest existing parent counts.
-    fn query(path: []const u8) ?u64 {
-        if (builtin.os.tag != .linux or @sizeOf(usize) != 8) return null;
-        // struct statfs of the 64-bit kernel ABI.
-        const Statfs = extern struct {
-            type: isize,
-            bsize: isize,
-            blocks: u64,
-            bfree: u64,
-            bavail: u64,
-            rest: [9]u64,
-        };
-        var dir = path;
-        while (dir.len > 0) {
-            const dir_z = std.posix.toPosixPath(dir) catch return null;
-            var info: Statfs = undefined;
-            const rc = linux.syscall2(.statfs, @intFromPtr(&dir_z), @intFromPtr(&info));
-            switch (linux.errno(rc)) {
-                .SUCCESS => return info.bavail * @as(u64, @intCast(info.bsize)),
-                .NOENT => dir = std.fs.path.dirname(dir) orelse return null,
-                else => return null,
-            }
-        }
-        return null;
     }
 };
 
