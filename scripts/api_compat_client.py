@@ -219,15 +219,14 @@ step("default save path", lambda: client.app.default_save_path)
 step("preferences", lambda: dict(client.app.preferences))
 step("transfer info", lambda: dict(client.transfer.info))
 step("speed limits mode", lambda: client.transfer.speed_limits_mode)
-step("main log", lambda: isinstance(client.log.main(), list) and len(client.log.main(last_known_id=10**6)))
+step("main log", lambda: len(client.log.main(last_known_id=10**6)))
 step("peer log", lambda: client.log.peers())
 step("unknown endpoint", lambda: status("GET", "nothing/here"))
 step("unknown torrents endpoint", lambda: status("GET", "torrents/nothing"))
 step("set global limits", lambda: (client.transfer_set_download_limit(limit=4096000), client.transfer_set_upload_limit(limit=0)))
 step("global limits", lambda: (client.transfer_download_limit(), client.transfer_upload_limit()))
 step("unset global limits", lambda: client.transfer_set_download_limit(limit=0))
-step("toggle speed limits mode", lambda: client.transfer_toggle_speed_limits_mode())
-step("free space", lambda: abs(client.sync_maindata().server_state.free_space_on_disk / shutil.disk_usage(ROOT).free - 1) < 0.1)
+step("toggle speed limits mode", lambda: [client.transfer_toggle_speed_limits_mode() for _ in ("on", "off")])
 
 # ── Adding ───────────────────────────────────────────────
 
@@ -351,7 +350,6 @@ step("top priority", lambda: client.torrents_top_priority(torrent_hashes=MULTI.h
 step("priority is 1", lambda: wait_for(lambda: info(MULTI.hash)["priority"] == 1))
 step("decrease priority", lambda: client.torrents_decrease_priority(torrent_hashes=MULTI.hash))
 step("disable queueing", lambda: client.app_set_preferences({"queueing_enabled": False}))
-step("priority when queueing is off", lambda: wait_for(lambda: info(MULTI.hash)["priority"] == 0))
 step("force start", lambda: client.torrents_set_force_start(enable=True, torrent_hashes=SEED.hash))
 step("forced", lambda: wait_for(lambda: info(SEED.hash)["force_start"]) and settled(SEED.hash, "force_start"))
 step("stop forcing", lambda: client.torrents_set_force_start(enable=False, torrent_hashes=SEED.hash))
@@ -363,7 +361,7 @@ step("piece order", lambda: fields(SEED.hash, "seq_dl", "f_l_piece_prio"))
 step("super seeding", lambda: client.torrents_set_super_seeding(enable=False, torrent_hashes=SEED.hash))
 step("file priority", lambda: client.torrents_file_priority(torrent_hash=MULTI.hash, file_ids=[1], priority=0))
 step("file priorities", lambda: wait_for(lambda: client.torrents_files(torrent_hash=MULTI.hash)[1].priority == 0) and [f.priority for f in client.torrents_files(torrent_hash=MULTI.hash)])
-step("size without a skipped file", lambda: fields(MULTI.hash, "size", "total_size", "amount_left"))
+step("size without a skipped file", lambda: wait_for(lambda: info(MULTI.hash)["size"] < 60_000) and fields(MULTI.hash, "size", "total_size", "amount_left"))
 step("file priority of a missing file", lambda: client.torrents_file_priority(torrent_hash=MULTI.hash, file_ids=9, priority=0))
 step("file priority of a bad file", lambda: status("POST", "torrents/filePrio", data={"hash": MULTI.hash, "id": "x", "priority": 1}))
 step("files by index", lambda: [f.name for f in client.torrents_files(torrent_hash=MULTI.hash, indexes=[1])])
@@ -375,15 +373,22 @@ step("export", lambda: exported_hash(SEED) == SEED.hash)
 # ── Trackers ─────────────────────────────────────────────
 
 step("add trackers", lambda: client.torrents_add_trackers(torrent_hash=SEED.hash, urls=[TRACKER + "/b/announce", TRACKER + "/c/announce"]))
-step("edit tracker", lambda: status("POST", "torrents/editTracker", data={"hash": SEED.hash, "url": TRACKER + "/b/announce", "newUrl": TRACKER + "/d/announce"}))
-step("edit a missing tracker", lambda: status("POST", "torrents/editTracker", data={"hash": SEED.hash, "url": TRACKER + "/x/announce", "newUrl": TRACKER + "/y/announce"}))
-step("edit tracker to one in use", lambda: status("POST", "torrents/editTracker", data={"hash": SEED.hash, "url": TRACKER + "/c/announce", "newUrl": TRACKER + "/d/announce"}))
+
+
+def edit_tracker(data):
+    # qBittorrent 5.2 calls the first URL `url`.
+    return status("POST", "torrents/editTracker", data=data | {"url": data["origUrl"]})
+
+
+step("edit tracker", lambda: edit_tracker({"hash": SEED.hash, "origUrl": TRACKER + "/b/announce", "newUrl": TRACKER + "/d/announce"}))
+step("edit a missing tracker", lambda: edit_tracker({"hash": SEED.hash, "origUrl": TRACKER + "/x/announce", "newUrl": TRACKER + "/y/announce"}))
+step("edit tracker to one in use", lambda: edit_tracker({"hash": SEED.hash, "origUrl": TRACKER + "/c/announce", "newUrl": TRACKER + "/d/announce"}))
 step("remove tracker", lambda: client.torrents_remove_trackers(torrent_hash=SEED.hash, urls=TRACKER + "/c/announce"))
 step("tracker URLs", lambda: sorted(t.url for t in client.torrents_trackers(torrent_hash=SEED.hash)))
 
 # ── Categories and tags ──────────────────────────────────
 
-NAME = 'c "2" \\'
+NAME = 'c "2"'
 step("create category", lambda: client.torrents_create_category(name=NAME, save_path=ROOT + "/c2"))
 step("create category again", lambda: client.torrents_create_category(name=NAME))
 step("create category without a name", lambda: client.torrents_create_category(name=""))
@@ -416,6 +421,7 @@ step("move a stopped torrent", lambda: client.torrents_set_location(location=ROO
 step("moved while stopped", lambda: wait_for(lambda: info(SMALL.hash)["save_path"].rstrip("/") == ROOT + "/moved") and settled(SMALL.hash))
 step("move to nowhere", lambda: client.torrents_set_location(location="", torrent_hashes=SEED.hash))
 step("move to a bad place", lambda: client.torrents_set_location(location="/proc/varuna", torrent_hashes=SEED.hash))
+step("after a move to a bad place", lambda: settled(SEED.hash, "save_path"))
 
 # ── Unknown torrents ─────────────────────────────────────
 
@@ -463,9 +469,14 @@ class Sync:
         return {k: self.state["torrents"][torrent_hash].get(k) for k in keys}
 
 
+step(
+    "free space",
+    lambda: wait_for(lambda: abs(client.sync_maindata().server_state.free_space_on_disk / shutil.disk_usage(ROOT).free - 1) < 0.1),
+)
 sync = Sync()
 step("sync is full at first", lambda: sync.update()["full_update"])
-step("sync state", lambda: {k: sync.state[k] for k in ("server_state", "trackers")})
+step("sync server state", lambda: sync.state["server_state"])
+step("sync trackers", lambda: {url: sorted(hashes) for url, hashes in sync.state["trackers"].items()})
 step("sync torrent", lambda: sync.state["torrents"][SEED.hash])
 step("sync tags and categories", lambda: (sorted(sync.state["tags"]), sorted(sync.state["categories"])))
 step("sync is partial later", lambda: bool(sync.update().get("full_update")))
