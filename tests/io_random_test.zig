@@ -44,6 +44,7 @@ const Seen = enum {
     connect_refused,
     connect_timed_out,
     accept_ok,
+    accept_again,
     accept_canceled_by_close,
     timeout_ok,
     file_ok,
@@ -95,6 +96,7 @@ fn Runner(comptime IO: type) type {
             started_ns: u64 = 0,
             wait_ns: ?u64 = null,
             refuses: bool = false,
+            multishot: bool = false,
             fd_closed: bool = false,
             /// The cancel that is after this operation, or the operation
             /// that this cancel is after.
@@ -275,7 +277,8 @@ fn Runner(comptime IO: type) type {
             const slot = self.freeSlot(.accept) orelse return;
             self.accepting = true;
             slot.fd = self.listener;
-            try self.submit(slot, "accept", .{ .fd = self.listener });
+            slot.multishot = self.random().boolean();
+            try self.submit(slot, "accept", .{ .fd = self.listener, .multishot = slot.multishot });
         }
 
         fn startFileOp(self: *Self) !void {
@@ -358,6 +361,12 @@ fn Runner(comptime IO: type) type {
                 inline else => |r| if (r) |_| error.NoError else |e| e,
             };
             const may_be_canceled = slot.fd_closed or (slot.kind != .cancel and slot.other != null);
+            if (slot.multishot and err == error.NoError) {
+                slot.busy = true;
+                self.see(.accept_again);
+                self.io.closeSocket((result.accept catch unreachable).fd);
+                return .rearm;
+            }
             if (err == error.OperationCanceled and !may_be_canceled) {
                 return self.stop("an operation was canceled that nobody canceled");
             }
