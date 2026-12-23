@@ -61,6 +61,9 @@ const World = struct {
         );
         self.el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{
             .socket_capacity = 32,
+            // In endgame a peer downloads pieces again while they are being
+            // written, without limit when the network takes no time.
+            .max_ops_per_tick = 128,
         }), 0);
         self.el.hasher = try Hasher.simInit(testing.allocator, 1);
         self.el.encryption_mode = .disabled;
@@ -137,7 +140,7 @@ const World = struct {
         return self.el.addConnectedPeerWithAddress(fds[1], t.session.torrent_id_in_shared.?, address);
     }
 
-    /// Run the main loop for `n` passes of 50 simulated milliseconds.
+    /// Run the main loop for `n` passes of 250 simulated milliseconds.
     fn pump(self: *World, n: usize) !void {
         for (0..n) |_| {
             var waiting = false;
@@ -157,7 +160,7 @@ const World = struct {
                 }
             }
             try self.el.tick();
-            const step_ns = 50 * std.time.ns_per_ms;
+            const step_ns = 250 * std.time.ns_per_ms;
             self.el.clock.advanceNs(step_ns);
             try self.el.io.advance(step_ns);
             if (waiting) thread.sleep(std.time.ns_per_ms);
@@ -198,7 +201,7 @@ const World = struct {
         try testing.expectEqual(null, t.session.torrent_id_in_shared);
 
         const hits = self.el.io.fdFaultHits(t.fd);
-        try self.pump(200);
+        try self.pump(40);
         try testing.expectEqual(.@"error", t.stats().state);
         try testing.expectEqual(hits, self.el.io.fdFaultHits(t.fd));
     }
@@ -215,7 +218,7 @@ test "EIO on one torrent is retried a few times, then stops only that torrent" {
     try w.el.io.setFdFault(flaky.fd, .{ .write = error.InputOutput, .remaining = 2 });
     for ([_]*Torrent{ bad, good, flaky }) |t| _ = try w.connectSeeder(t);
 
-    try w.pump(400);
+    try w.pump(80);
     try testing.expectEqual(.seeding, good.stats().state);
     try testing.expectEqual(.seeding, flaky.stats().state);
     try testing.expectEqual(null, flaky.stats().error_msg);
@@ -230,7 +233,7 @@ test "EIO on one torrent is retried a few times, then stops only that torrent" {
     try w.waitAttached(bad);
     try testing.expectEqual(null, bad.stats().error_msg);
     _ = try w.connectSeeder(bad);
-    try w.pump(50);
+    try w.pump(20);
     try testing.expectEqual(.seeding, bad.stats().state);
     try testing.expectEqual(piece_count, try w.piecesInResumeDb(bad));
 }
@@ -298,7 +301,7 @@ test "a seeding torrent that cannot read its data stops while another keeps serv
     varuna.io.seed_handler.servePieceRequest(&w.el, good_slot, &request);
     try w.pump(1);
     varuna.io.seed_handler.servePieceRequest(&w.el, bad_slot, &request);
-    try w.pump(150);
+    try w.pump(30);
     try testing.expectEqual(0, bad.stats().total_uploaded);
     try testing.expectEqual(piece_size, good.stats().total_uploaded);
     try testing.expectEqual(4, w.el.io.fdFaultHits(bad.fd));
@@ -317,7 +320,7 @@ test "a recheck that cannot read the disk stops the torrent and forgets no piece
 
     try w.el.io.setFdFault(t.fd, .{ .read = error.InputOutput });
     try testing.expect(try t.session.forceRecheckLive());
-    try w.pump(150);
+    try w.pump(30);
     try w.expectStopped(t, "disk I/O error", "could not read");
     try testing.expectEqual(piece_count, try w.piecesInResumeDb(t));
 
@@ -351,7 +354,7 @@ test "a write that outlives its torrent does not count for the next one" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
-    w.el.io.config.faults.write_latency_ns = std.time.ns_per_s;
+    w.el.io.config.faults.write_latency_ns = 10 * std.time.ns_per_s;
     const removed = try w.add("removed.bin");
     _ = try w.connectSeeder(removed);
     try w.pump(5);
@@ -360,7 +363,7 @@ test "a write that outlives its torrent does not count for the next one" {
 
     const next = try w.add("next.bin");
     try testing.expect(w.el.pending_writes.count() > 0);
-    try w.pump(40);
+    try w.pump(50);
     try testing.expectEqual(0, w.el.pending_writes.count());
     try testing.expectEqual(0, next.stats().pieces_have);
 }
