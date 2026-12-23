@@ -40,6 +40,11 @@ const Entry = struct {
     path: []const u8 = daemon_mod.save_root,
     /// Last accepted call that changed anything.
     changed: u64 = 0,
+    added_at: u64 = 0,
+    /// When the user paused or deleted it while it was not paused.
+    left_at: ?u64 = null,
+    /// Since when the API says that it exchanges data, or could.
+    active_since: ?u64 = null,
     progress: f64 = 0,
     complete: bool = false,
     state: [16]u8 = @splat(' '),
@@ -113,6 +118,8 @@ pub const Run = struct {
     quiet: bool,
     polling: bool = true,
     last_silence: u64 = 0,
+    /// Since when every tracker request gets an answer.
+    calm_since: u64 = std.math.maxInt(u64),
     operations: std.ArrayList([]u8) = .empty,
     restart_at: []?u64,
     stop_by: []?u64,
@@ -154,6 +161,7 @@ pub const Run = struct {
             .torrents = alloc(*Torrent, r.intRangeAtMost(usize, 1, 5)),
             .entries = undefined,
             .quiet = quiet,
+            .calm_since = if (quiet) 0 else std.math.maxInt(u64),
             .restart_at = undefined,
             .stop_by = undefined,
         };
@@ -207,6 +215,8 @@ pub const Run = struct {
                 else => .bytes,
             };
             t.* = content.generate(w, i, urls.items, names);
+            t.*.trackers = alloc(usize, n);
+            for (t.*.trackers, 0..) |*index, k| index.* = (first + k) % self.trackers.len;
             for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
                 for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
@@ -280,6 +290,7 @@ pub const Run = struct {
             if (e.files_deleted_at != 0) e.files_deleted_at = now;
             e.changed = now;
             e.queued = null;
+            e.active_since = null;
             e.seen = false;
             e.restored = true;
             e.restarted_at = now;
@@ -513,10 +524,18 @@ pub const Run = struct {
             self.forgetFlips(di);
             if (what != .reannounce and !(what == .@"resume" and !e.paused)) e.disturbed = true;
             e.announces.clearRetainingCapacity();
+            e.active_since = null;
             switch (what) {
-                .pause => e.paused = true,
-                .@"resume" => e.paused = false,
+                .pause => {
+                    if (!e.paused) e.left_at = self.world.now;
+                    e.paused = true;
+                },
+                .@"resume" => {
+                    e.paused = false;
+                    e.left_at = null;
+                },
                 .delete => {
+                    if (!e.paused) e.left_at = self.world.now;
                     e.present = false;
                     e.paused = false;
                     e.complete = false;
@@ -549,6 +568,9 @@ pub const Run = struct {
         e.paused = false;
         e.path = path;
         e.changed = self.world.now;
+        e.added_at = self.world.now;
+        e.left_at = null;
+        e.active_since = null;
         self.forgetFlips(di);
         e.queued = null;
         e.complete = false;
@@ -667,7 +689,10 @@ pub const Run = struct {
         const self = run_state;
         const w = self.world;
         const e, const d, const t = self.entryOf(a.from, &a.hash) orelse return;
-        if (a.event == .stopped) return;
+        if (a.event == .stopped) {
+            if (self.quiet and !a.was_member) w.fail("left-twice", "{s} leaves the swarm of torrent {d}, but it is not in it", .{ d.host.name, t.index });
+            return;
+        }
         // BEP 15 repeats an unanswered request after 15, 30, 60 and 120 s.
         if (self.mustBeQuiet(e, if (self.quiet) 60 * sec else 300 * sec)) w.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} announces torrent {d}", .{ d.host.name, t.index });
         // A tracker bans clients that ask much more often than it allows.
@@ -678,9 +703,38 @@ pub const Run = struct {
             w.fail("announce-flood", "{s} announced torrent {d} {d} times in one minute", .{ d.host.name, t.index, limit });
     }
 
+    /// The trackers must know which torrents run. Private ones count the time
+    /// that a peer is in the swarm, and others get its address from them.
+    fn checkSwarms(self: *Run) void {
+        const w = self.world;
+        const grace = 60 * sec;
+        for (self.daemons, self.entries) |d, list| for (list, self.torrents) |*e, t| {
+            if (d.program == null or d.stopping or e.unsure) continue;
+            if (e.left_at) |left_at| if (left_at >= self.calm_since and w.now > left_at + grace) {
+                e.left_at = null;
+                w.count(.swarms_left);
+                for (t.trackers) |k| {
+                    const member = self.trackers[k].memberAt(t.hash, d.host.ip) orelse continue;
+                    // A process that was killed, or a torrent that was deleted
+                    // while a tracker was down, may have left it there.
+                    if (member.seen <= @max(e.restarted_at, e.added_at)) continue;
+                    w.fail("still-in-swarm", "{s} {s} torrent {d}, but {s} still has it in the swarm", .{
+                        d.host.name, if (e.present) "paused" else "deleted", t.index, self.trackers[k].host.name,
+                    });
+                }
+            };
+            if (e.active_since) |since| if (self.quiet and w.now > since + grace) {
+                w.count(.swarms_joined);
+                for (t.trackers) |k| if (self.trackers[k].memberAt(t.hash, d.host.ip) == null)
+                    w.fail("not-in-swarm", "{s} runs torrent {d}, but {s} does not have it in the swarm", .{ d.host.name, t.index, self.trackers[k].host.name });
+            };
+        };
+    }
+
     fn poll(self: *Run) void {
         if (!self.polling) return;
         const w = self.world;
+        self.checkSwarms();
         for (self.clients, self.daemons) |c, d| {
             const p = d.program orelse continue;
             if (d.stopping) continue;
@@ -741,6 +795,10 @@ pub const Run = struct {
             };
             if (e.progress < 0 or e.progress > 1) w.fail("api-bad-value", "progress is {d}", .{e.progress});
             if (std.mem.eql(u8, state, "error")) w.fail("torrent-error", "{s} reports an error for torrent {d}, but nothing is wrong with it", .{ client.daemon.host.name, t.index });
+            const active = for ([_][]const u8{ "downloading", "stalled", "uploading" }) |s| {
+                if (std.mem.startsWith(u8, state, s)) break true;
+            } else false;
+            e.active_since = if (active) e.active_since orelse w.now else null;
             const queued = std.mem.startsWith(u8, state, "queued");
             // A torrent that is checked, moved or stopped leaves a place free.
             const busy = for ([_][]const u8{ "checking", "moving", "stopped", "paused" }) |s| {
@@ -846,6 +904,8 @@ pub const Run = struct {
         _ = self.spin(60 * sec, allRun);
         _ = self.spin(60 * sec, sure);
         w.log("no more faults", .{});
+        // Requests from before may still wait for their time limit.
+        if (!self.quiet) self.calm_since = w.now + 300 * sec;
         for (self.clients, 0..) |c, i| {
             for (self.entries[i], 0..) |*e, k| {
                 if (!e.present and w.rng().boolean()) self.add(i, k, daemon_mod.save_root, false);

@@ -20,6 +20,8 @@ pub const Announce = struct {
     port: u16,
     left: u64,
     event: enum { none, started, stopped, completed },
+    /// Whether the tracker had this peer in the swarm.
+    was_member: bool = false,
 };
 
 pub const Behaviour = struct {
@@ -63,6 +65,12 @@ pub const Tracker = struct {
         gop.value_ptr.append(gpa, member) catch @panic("OOM");
     }
 
+    pub fn memberAt(self: *const Tracker, hash: [20]u8, ip: [4]u8) ?Member {
+        const list = self.swarms.get(hash) orelse return null;
+        for (list.items) |m| if (std.mem.eql(u8, &m.ip, &ip)) return m;
+        return null;
+    }
+
     fn leave(self: *Tracker, a: Announce) void {
         const list = self.swarms.getPtr(a.hash) orelse return;
         var i: usize = 0;
@@ -72,7 +80,9 @@ pub const Tracker = struct {
     }
 
     /// Returns the compact peer list.
-    fn announce(self: *Tracker, a: Announce, out: *std.ArrayList(u8)) void {
+    fn announce(self: *Tracker, received: Announce, out: *std.ArrayList(u8)) void {
+        var a = received;
+        a.was_member = self.memberAt(a.hash, a.from) != null;
         if (self.onAnnounce) |f| f(a);
         self.world.log("{s}: {d}.{d}.{d}.{d} announces {x}: {s}, {d} left", .{ self.host.name, a.from[0], a.from[1], a.from[2], a.from[3], a.hash[0..4], @tagName(a.event), a.left });
         self.world.count(.announces);

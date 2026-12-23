@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 7 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 10 short seeds, each twice, 1 to 3 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -85,19 +85,19 @@ or a real bug, that makes the check fail.
 | Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | `repeated_requests`: 91 times the size |
 | Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | `repeated_requests`; request twice the block length |
 | Verify | | A peer is banned although no peer sends wrong data | `honest-peer-banned` | stale pieces, recheck during a download |
-| Pause | Quiet after 60 s, or 300 s while UDP requests are repeated | Any request or announce later | `paused-but-active` | pause that only changes the answer |
-| Delete | Not listed after 20 s; sessions, peers, request slots and descriptors are given back | Any traffic later | `torrent-not-deleted`, `deleted-but-active`, `not-given-back` | delete that keeps the session; peers not freed |
+| Pause | Quiet after 60 s, or 300 s while UDP requests are repeated. Without faults, no tracker has it in the swarm after 60 s | Any request or announce later | `paused-but-active`, `still-in-swarm` | pause that only changes the answer; pause without `stopped` |
+| Delete | Not listed after 20 s; sessions, peers, request slots and descriptors are given back. Without faults, no tracker has it in the swarm after 60 s | Any traffic later; `stopped` to a tracker that does not have it, in runs without faults | `torrent-not-deleted`, `deleted-but-active`, `not-given-back`, `still-in-swarm`, `left-twice` | delete that keeps the session; peers not freed |
 | Restart, kill, power cut: torrents | Within 20 s each torrent is listed as before: path, upload limit, tags, stopped or running. This holds for a change that was answered before a clean stop, or 10 s before a kill | A deleted torrent comes back | `torrent-lost`, `torrent-not-deleted`, `wrong-run-state`, `wrong-path`, `setting-lost` | see below |
 | Restart, kill, power cut: pieces | Every piece that the API reported before a clean stop is kept, and those reported 60 s before a kill | Such a piece is downloaded again | `downloaded-again` | pieces never saved |
 | Settings, path and run state at any time | They are as the user set them, 20 s after the call (120 s for a move) | | the same | see below |
-| Announce | Often enough to complete | More than 20 times in a minute; a wrong or missing field | `announce-flood`, `bad-announce`, `bad-scrape`, `bad-http-request` | announce at every pass; see below |
+| Announce | Often enough to complete. In runs without faults, every tracker has a torrent that runs for 60 s | More than 20 times in a minute; a wrong or missing field | `announce-flood`, `not-in-swarm`, `bad-announce`, `bad-scrape`, `bad-http-request` | announce at every pass; see below |
 | Queue | | A torrent goes in or out more than twice while nothing happens | `queue-flaps` | the bug with flapping queues |
 | API call | A correct answer within 10 s while the daemon runs | Status 500, broken JSON, names that are not text, progress outside 0 to 1, the state "error" | `api-no-answer`, `api-bad-http`, `api-login-failed`, `api-internal-error`, `api-bad-json`, `api-name-not-text`, `api-bad-value`, `torrent-error` | B8; see below |
 | One pass of the main loop | Ends within 5 s | Polls without end | `thread-blocked`, `busy-loop` | B4; see below |
 | Exit | Within 40 s | Memory or descriptors left; leaks are not counted if a tracker request is open, because nothing runs after the loop | `exit-late`, `memory-leaked`, `descriptors-leaked` | B4 at exit; executors that stay |
 | IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
 
-**Runs in which nothing happens do not pass.** Each run counts 36 kinds of events
+**Runs in which nothing happens do not pass.** Each run counts 38 kinds of events
 (`World.Counter`): completed downloads, restarts, kills, each fault, each API
 operation, checked files. `--require` fails a batch in which one of them never
 happened.
@@ -113,6 +113,8 @@ how many of them the check failed.
 | Write only one byte of each part | `wrong-content` 23, `honest-peer-banned` 37 |
 | Delete keeps the session | `torrent-not-deleted` 53, `add-rejected` 7 |
 | Pause only changes the answer | `wrong-run-state` 17; `paused-but-active` 2 of 40 before that check existed |
+| Pause, or removal, without `stopped` | `still-in-swarm` 17 and 81, of seeds 1 to 300 |
+| The announce under way is cancelled at a pause | `left-twice` or `still-in-swarm` 4, of seeds 1 to 300 |
 | Peers of a removed torrent are not freed | `not-given-back` 56, crash 4 |
 | Peer sockets are not closed | `not-given-back` 26, `exit-late` 16, `thread-blocked` 12, `api-no-answer` 3, `descriptors-leaked` 3 |
 | Finished pieces are never saved | `downloaded-again` 14 |
@@ -132,13 +134,16 @@ how many of them the check failed.
 | `prefetched-piece-not-finished` in `tests/mutants.zon` | `not-completed` 8, `freed-twice` 2 |
 | `peer-slot-no-quarantine` in `tests/mutants.zon` | `completion-overwritten` 57, `freed-in-flight` 3 |
 
-Not proven by a breakage: `deleted-but-active`, `memory-leaked` and
-`start-failed`. `file-missing`, `queue-flaps`,
+Not proven by a breakage: `deleted-but-active`, `not-in-swarm`,
+`memory-leaked` and `start-failed`. `file-missing`, `queue-flaps`,
 `api-name-not-text`, `asked-again` and `downloaded-too-much` failed on real bugs.
 
 ### What it does not see
 
-The simulator does not replace focused tests. Of about 65 seeded bugs in
+The simulator does not replace focused tests. When the announces of a swarm are
+not kept in order, or `stopped` goes to a tracker that never had an announce,
+seeds 1 to 300 pass: a resume right after a pause is rare. `tests/magnet_test.zig`
+has both cases. Of about 65 seeded bugs in
 `tests/mutants.zon`, seeds 1 to 60 found 6: `hash-always-valid`,
 `pendingsend-early-release-07f4093`, `two-sends-per-peer`,
 `prefetched-piece-not-finished`,
