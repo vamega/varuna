@@ -1233,4 +1233,10 @@
         .old = "self.goodbyes_in_flight == 0 or self.clock.now() >= self.goodbye_deadline;",
         .new = "self.goodbyes_in_flight == 0;",
     },
+    .{
+        .name = "any-spelling-of-all",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (std.mem.eql(u8, selection, \"all\")) {",
+        .new = "if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, \" \\t\\r\\n\"), \"all\")) {",
+    },
 }

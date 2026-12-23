@@ -294,7 +294,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (self.restorer == null) return false;
             self.mutex.lock();
             defer self.mutex.unlock();
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, " \t\r\n"), "all")) return self.restoring.count() > 0;
+            if (std.mem.eql(u8, selection, "all")) return self.restoring.count() > 0;
             var iter = std.mem.splitScalar(u8, selection, '|');
             while (iter.next()) |item| {
                 var info_hash: [20]u8 = undefined;
