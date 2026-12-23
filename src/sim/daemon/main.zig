@@ -268,6 +268,19 @@ fn runMany(args: Args, dir: []const u8) u8 {
         const outcome: Outcome = .of(child, status);
         removeTree(child.dir);
         if (args.hashes) std.debug.print("HASH {d} {s} {s}\n", .{ child.seed, outcome.hash(), if (outcome.signature.len > 0) outcome.signature else "passed" });
+        if (args.twice) {
+            // Runs that fail must be the same too, or a seed is no use.
+            const result = std.fmt.allocPrint(gpa, "{s} {s}", .{ outcome.hash(), outcome.signature }) catch @panic("OOM");
+            const gop = histories.getOrPut(gpa, child.seed) catch @panic("OOM");
+            if (gop.found_existing) {
+                if (!std.mem.eql(u8, gop.value_ptr.*, result)) {
+                    std.debug.print("FAIL: seed {d} ran differently the second time:\n{s}\n{s}\n", .{ child.seed, gop.value_ptr.*, result });
+                    failures += 1;
+                }
+                continue;
+            }
+            gop.value_ptr.* = result;
+        }
         if (args.known.isKnown(outcome.signature)) {
             stopped += 1;
             continue;
@@ -283,17 +296,6 @@ fn runMany(args: Args, dir: []const u8) u8 {
             continue;
         }
         const line = outcome.output[std.mem.lastIndexOf(u8, outcome.output, "RUN ") orelse @panic("no result")..];
-        if (args.twice) {
-            const gop = histories.getOrPut(gpa, child.seed) catch @panic("OOM");
-            if (gop.found_existing) {
-                if (!std.mem.eql(u8, gop.value_ptr.*, line)) {
-                    std.debug.print("FAIL: seed {d} ran differently the second time:\n{s}{s}", .{ child.seed, gop.value_ptr.*, line });
-                    failures += 1;
-                }
-                continue;
-            }
-            gop.value_ptr.* = line;
-        }
         passed += 1;
         var words = std.mem.tokenizeAny(u8, line, " \n");
         _ = words.next();
