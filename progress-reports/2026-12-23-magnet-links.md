@@ -19,8 +19,8 @@
 
 ## Tests
 
-- `tests/magnet_test.zig`: the real main loop, session manager and event loop, with a tracker and peers on loopback. Removal, pause and resume in each phase, lying and silent peers, private torrents, no tracker, duplicates, names.
-- `tests/executor_lifetime_test.zig`: cancel in each phase of a request.
+- `tests/magnet_test.zig`: the real main loop, session manager and event loop, with a tracker and peers on loopback. Removal, pause and resume in each phase, lying and silent peers, private torrents, no tracker, duplicates, names, and crafted metadata (deep lists, a huge string length, file lengths that overflow). A removal with an announce or a scrape that never gets an answer.
+- `tests/executor_lifetime_test.zig`: cancel in each phase of a request. `tests/sim_executors_test.zig` cancels at random times on the hostile SimIO.
 - `zig build test-magnets`: varuna to varuna, qBittorrent to varuna, varuna to qBittorrent. It compares the files.
 - `tests/mutants.zon` has three more bugs.
 

@@ -260,8 +260,8 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 - ~~**PEX (BEP 11)**~~: (DONE) peer exchange via BEP 10 extensions, delta encoding, private torrent enforcement.
 - ~~**DHT (BEP 5)**~~: (DONE) trackerless peer discovery — Phases 1-3 (core protocol, active lookups, announce and persistence).
 - ~~**DHT Phase 4 (partial)**~~: (DONE) IPv6 support (BEP 32 dual-stack socket, `nodes6`/`values6` parsing, IPv4-mapped address normalization). Remaining: rate limiting outbound queries, fuzz tests for incoming KRPC messages.
-- ~~**Magnet links (BEP 9)**~~: (DONE) metadata download via ut_metadata extension.
-- ~~**Magnet link resilience**~~: (DONE) multi-peer retry with per-peer/overall timeouts, DHT peer provider interface stub, metadata fetch progress reporting via Stats/API.
+- ~~**Magnet links (BEP 9)**~~: (DONE 2026-12-23) metadata download via ut_metadata extension. The parts were there before, but nothing in the daemon started a magnet link; now end-to-end tests cover it.
+- ~~**Magnet link resilience**~~: (DONE 2026-12-23) multi-peer retry with per-peer/overall timeouts, DHT peer provider interface stub, metadata fetch progress reporting via Stats/API.
 - ~~**MSE encryption (BEP 6)**~~: (DONE) message stream encryption/obfuscation.
 - ~~**BEP 52 Phase 4**~~: (DONE) peer wire handshake dual info-hash matching, tracker announce with v2 info-hash, resume DB v2 info-hash column, TorrentSession v2 hash propagation.
 - ~~**BEP 52 Phase 5**~~: (DONE) hash request/hashes/hash reject message encode/decode, Merkle proof building from tree, protocol handler integration.
