@@ -147,6 +147,14 @@ fn initUdp(io: *backend.RealIO, random: *Random) !UdpHarness {
     return .{ .io = io, .executor = try UdpTrackerExecutor.create(testing.allocator, io, random, .{ .max_slots = 1 }) };
 }
 
+fn waitForRecv(h: UdpHarness) !void {
+    for (0..patience) |_| {
+        if (h.executor.slots[0].recv_in_flight) return;
+        try h.tick();
+    }
+    return error.TestTimedOut;
+}
+
 /// Answer the connect and the announce of one BEP 15 request.
 fn serveAnnounce(h: UdpHarness, server: Server, outcome: *const Outcome) !void {
     for (0..patience) |_| {
@@ -243,7 +251,7 @@ test "a UDP tracker that never answers does not keep its slot" {
 
     var timed_out = Outcome{};
     try h.executor.submit(try announceJob(&timed_out, "127.0.0.1", silent.port));
-    while (!h.executor.slots[0].recv_in_flight) try h.tick();
+    try waitForRecv(h);
     h.executor.slots[0].deadline = 0;
     h.executor.tick();
     try testing.expectEqual(@as(?anyerror, error.TrackerTimeout), timed_out.err);
@@ -301,6 +309,21 @@ test "a socket that is created after its request ended is closed" {
     }
 }
 
+test "destroying a metadata fetch while it opens a socket closes the socket" {
+    var io = backend.initWithCapacity(testing.allocator, 16) catch return error.SkipZigTest;
+    defer io.deinit();
+    const lowest_free_fd = try nextFd();
+    const peer = net.Address.initIp4(.{ 127, 0, 0, 1 }, 1);
+    const fetch = try varuna.io.metadata_handler.AsyncMetadataFetch.create(testing.allocator, &io, @splat(1), @splat(2), 6881, false, &.{peer}, null, null, null, null);
+    fetch.start();
+    fetch.destroy();
+    for (0..settle_ticks) |_| {
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(lowest_free_fd, try nextFd());
+}
+
 fn expectSocketClosed(h: anytype, outcome: *Outcome, job: anytype) !void {
     const lowest_free_fd = try nextFd();
     try h.executor.submit(job);
@@ -344,7 +367,7 @@ test "destroying an executor with a request in flight is safe" {
         const h = try initUdp(&io, &random);
         var outcome = Outcome{};
         try h.executor.submit(try announceJob(&outcome, "127.0.0.1", silent.port));
-        while (!h.executor.slots[0].recv_in_flight) try h.tick();
+        try waitForRecv(h);
         h.deinit();
         try testing.expectEqual(@as(u32, 0), outcome.calls);
     }
