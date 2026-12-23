@@ -130,6 +130,19 @@ pub const SmartBan = struct {
         return true;
     }
 
+    /// Whether the piece was wrong the last time. While several peers share it,
+    /// it may be wrong every time, and nobody knows because of whom. When one
+    /// peer sends it alone, it is either right, and the bad blocks from before
+    /// are known, or that peer is to blame.
+    pub fn hasFailed(self: *const SmartBan, torrent_id: u32, piece_index: u32, block_count: u32) bool {
+        if (self.records.count() == 0) return false;
+        for (0..block_count) |i| {
+            const block = std.math.cast(u16, i) orelse return false;
+            if (self.records.contains(.{ .torrent_id = torrent_id, .piece_index = piece_index, .block_index = block })) return true;
+        }
+        return false;
+    }
+
     /// Called when a piece fails hash verification.  Computes per-block
     /// SHA-1 digests from the corrupt piece buffer and stores records
     /// keyed by (torrent_id, piece_index, block_index).  The attribution

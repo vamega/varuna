@@ -189,6 +189,7 @@ fn joinablePiece(self: anytype, slot: u16, peer: *const Peer, owed_too: bool) ?*
         const dp = dp_ptr.*;
         if (dp.torrent_id != peer.torrent_id or !peer_bf.has(dp.piece_index)) continue;
         if (peer.downloading_piece == dp or prefetchSlotForPiece(peer, dp.piece_index) != null) continue;
+        if (dp.one_peer_only and dp.peer_count > 0) continue;
         const free: u32 = dp.unrequestedCount();
         if (free == 0 and (!owed_too or dp.nextStealableBlock(slot) == null)) continue;
         const has_room = dp.peer_count < max_peers_per_piece;
@@ -263,6 +264,7 @@ fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32,
     const dp = try dp_mod.createDownloadingPiece(self.allocator, piece_index, torrent_id, piece_size, @intCast(block_count));
     errdefer dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     dp.started_at = self.clock.now();
+    if (self.smart_ban) |sb| dp.one_peer_only = sb.hasFailed(torrent_id, piece_index, block_count);
     try self.downloading_pieces.put(self.allocator, key, dp);
     return dp;
 }
@@ -279,7 +281,7 @@ pub fn startPieceDownload(self: anytype, slot: u16, piece_index: u32) !void {
     peer.current_piece = piece_index;
     peer.piece_buf = dp.buf;
     peer.downloading_piece = dp;
-    dp.peer_count += 1;
+    addPeerToPiece(self, dp, peer);
 
     peer.blocks_received = 0;
     peer.blocks_expected = block_count;
@@ -305,7 +307,7 @@ pub fn joinPieceDownload(self: anytype, slot: u16, dp: *DownloadingPiece) !void 
     peer.current_piece = dp.piece_index;
     peer.piece_buf = dp.buf;
     peer.downloading_piece = dp;
-    dp.peer_count += 1;
+    addPeerToPiece(self, dp, peer);
 
     peer.blocks_received = 0;
     peer.blocks_expected = dp.blocks_total;
@@ -686,8 +688,8 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
                         pt.releasePiece(next_idx);
                         break;
                     };
-                    addPrefetchPiece(peer, prefetch_idx, next_dp);
-                } else addPrefetchPiece(peer, prefetch_idx, joinablePiece(self, slot, peer, false) orelse break);
+                    addPrefetchPiece(self, peer, prefetch_idx, next_dp);
+                } else addPrefetchPiece(self, peer, prefetch_idx, joinablePiece(self, slot, peer, false) orelse break);
             }
 
             if (prefetchPiece(peer, prefetch_idx)) |next_idx| {
@@ -751,7 +753,7 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
         if (p1 + prefetch_total == 0 and !self.draining and tc.disk.acceptsDownloads() and !canHelp(peer, slot)) {
             for (0..prefetch_piece_count) |i| {
                 if (prefetchPiece(peer, i) != null) continue;
-                if (joinablePiece(self, slot, peer, true)) |dp| addPrefetchPiece(peer, i, dp);
+                if (joinablePiece(self, slot, peer, true)) |dp| addPrefetchPiece(self, peer, i, dp);
                 break;
             }
         }
@@ -784,9 +786,15 @@ fn canHelp(peer: *const Peer, slot: u16) bool {
     return false;
 }
 
-fn addPrefetchPiece(peer: *Peer, idx: usize, dp: *DownloadingPiece) void {
+fn addPrefetchPiece(self: anytype, peer: *Peer, idx: usize, dp: *DownloadingPiece) void {
     setPrefetchSlot(peer, idx, dp.piece_index, dp, dp.blocks_total);
-    dp.peer_count += 1;
+    addPeerToPiece(self, dp, peer);
+}
+
+fn addPeerToPiece(self: anytype, dp: *DownloadingPiece, peer: *const Peer) void {
+    const forgotten = dp.addPeer(peer.address);
+    if (forgotten == 0) return;
+    if (self.getTorrentContext(dp.torrent_id)) |tc| tc.wasted_bytes += @min(@as(u64, forgotten) * request_block_size, dp.buf.len);
 }
 
 fn writeRequestMsg(buf: []u8, req: anytype) void {
@@ -2347,6 +2355,48 @@ test "checkPeerTimeouts removes a peer that dialed us and owes us blocks" {
     checkPeerTimeouts(&el);
 
     try std.testing.expectEqual(PeerState.free, el.peers[0].state);
+}
+
+test "a piece that was wrong is not shared the next time" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    const allocator = std.testing.allocator;
+    var sb = SmartBan.init(allocator);
+    defer sb.deinit();
+    el.smart_ban = &sb;
+    defer el.smart_ban = null;
+
+    for ([_]u16{ 0, 1 }) |slot| {
+        const peer = &el.peers[slot];
+        peer.address = try @import("net_compat").Address.parseIp4("10.0.0.1", 1000 + slot);
+        peer.availability = try Bitfield.init(allocator, 1);
+        try peer.availability.?.set(0);
+    }
+    defer for ([_]u16{ 0, 1 }) |slot| {
+        el.peers[slot].availability.?.deinit(allocator);
+        el.peers[slot].availability = null;
+    };
+
+    for ([_]bool{ false, true }) |failed| {
+        if (failed) {
+            const senders = try allocator.alloc(?@import("net_compat").Address, 2);
+            for (senders, 0..) |*sender, i| sender.* = el.peers[i].address;
+            const bytes: [2 * request_block_size]u8 = @splat(0);
+            try sb.snapshotAttribution(0, 0, &bytes, senders);
+            try sb.onPieceFailed(0, 0, &bytes, request_block_size);
+        }
+        const dp = try getOrCreateDownloadingPiece(&el, 0, 0, 2 * request_block_size, 2);
+        defer {
+            _ = el.downloading_pieces.remove(.{ .torrent_id = 0, .piece_index = 0 });
+            dp_mod.destroyDownloadingPieceFull(allocator, dp);
+        }
+        addPeerToPiece(&el, dp, &el.peers[0]);
+        try std.testing.expectEqual(if (failed) null else dp, joinablePiece(&el, 1, &el.peers[1], true));
+
+        // The first one leaves. The other one may take over.
+        dp.peer_count = 0;
+        try std.testing.expectEqual(dp, joinablePiece(&el, 1, &el.peers[1], true));
+    }
 }
 
 test "checkPeerTimeouts keeps peers with recent request progress" {
