@@ -71,6 +71,7 @@ test "addPeersToEventLoop honors uTP-only transport for tracker peers" {
         .shared_event_loop = &el,
         .pending_peers = pending,
     };
+    defer session.effective_trackers.deinit(allocator);
 
     try std.testing.expect(session.addPeersToEventLoop());
     try std.testing.expectEqual(@as(u64, 1), session.conn_attempts);
@@ -86,6 +87,57 @@ test "addPeersToEventLoop honors uTP-only transport for tracker peers" {
         try std.testing.expect(peer.utp_slot != null);
     }
     try std.testing.expect(found_utp_peer);
+}
+
+// The API reads a session while its worker runs, without a lock.
+test "a starting torrent does not change before the main thread takes the result" {
+    const allocator = std.testing.allocator;
+    const torrent_bytes =
+        "d8:announce14:http://tracker4:infod6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
+
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const save_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(save_path);
+    const db_path = try std.fmt.allocPrintSentinel(allocator, "{s}/resume.db", .{save_path}, 0);
+    defer allocator.free(db_path);
+
+    var el = EventLoop.initBare(allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var random = Random.simRandom(0x516b1e);
+    var session = try TorrentSession.create(allocator, &random, torrent_bytes, save_path, null);
+    defer session.deinit();
+    session.shared_event_loop = &el;
+    session.resume_db_path = db_path.ptr;
+    try session.loadMetainfo();
+    {
+        var db = try varuna.storage.resume_state.ResumeDb.open(db_path);
+        defer db.close();
+        try db.saveTrackerOverride(session.info_hash, "http://added", 1, "add", null);
+        try db.saveTorrentCategory(session.info_hash, "old");
+        try db.saveRateLimits(session.info_hash, 10, 20);
+    }
+
+    const url = session.effectiveTrackers()[0];
+    session.start();
+    session.dl_limit = 30; // The user changes a limit during the start.
+    var waited: u32 = 0;
+    while (!session.background_init_done.load(.acquire) and waited < 10_000) : (waited += 1) {
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try std.testing.expect(session.store == null);
+    try std.testing.expect(session.category == null);
+    try std.testing.expectEqual(1, session.effectiveTrackers().len);
+    try std.testing.expectEqual(url.ptr, session.effectiveTrackers()[0].ptr);
+
+    try std.testing.expect(session.integrateIntoEventLoop());
+    try std.testing.expectEqualStrings("old", session.category.?);
+    try std.testing.expectEqual(2, session.effectiveTrackers().len);
+    try std.testing.expectEqual(30, session.dl_limit);
+    try std.testing.expectEqual(20, session.ul_limit);
 }
 
 test "normal startup skips recheck even when target file already exists" {
@@ -125,7 +177,7 @@ test "normal startup skips recheck even when target file already exists" {
     session.start();
 
     var waited: u32 = 0;
-    while (!session.background_init_done.load(.acquire) and waited < 500) : (waited += 1) {
+    while (!session.background_init_done.load(.acquire) and waited < 10_000) : (waited += 1) {
         thread.sleep(std.time.ns_per_ms);
     }
     try std.testing.expect(session.background_init_done.load(.acquire));

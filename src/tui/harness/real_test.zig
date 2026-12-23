@@ -301,10 +301,13 @@ const Test = struct {
         try self.arrived(d, content, "album/one.flac");
         try self.arrived(d, content, "album/two.flac");
         self.step("change the priority of a file");
-        try p.run("3 j space wait:\"skip        100%\" space gone:\"skip        100%\" + wait:\"high        100%\"");
+        // Each key depends on the priority that the client knows, so wait until
+        // the list shows it. The other file stays "normal".
+        try p.run("3 j space wait:\"File priority: skip\" wait:\"skip  \" space wait:\"File priority: normal\" gone:\"skip  \" + wait:\"high\"");
         try p.run("] wait:\"/announce\" wait:\"working\"");
         try self.picture("trackers");
-        try p.run("] wait:\"Varuna\" wait:\"100%\"");
+        // The seeder may still be connected, so there is a list or none.
+        try p.run("] gone:\"/announce\" gone:\"Loading\"");
         try p.run("[ [ [ 2 esc wait:\"Torrents · 2\"");
     }
 

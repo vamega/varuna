@@ -14,6 +14,68 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-23: Follow the WebAPI of qBittorrent 5.1.4
+
+Context:
+varuna said that it was v5.0.0 with WebAPI 2.9.3. No qBittorrent release had both. Clients choose the names of requests and the features they show by these versions.
+
+Decision:
+- Report `v5.1.4` and WebAPI `2.11.4`, which belong together, and compare varuna with exactly that release in `zig build test-api-compat`.
+- Accept old and new names of requests in any case (`pause` and `stop`, `paused` and `stopped`, `origUrl` and `url`).
+
+Reasoning:
+- From WebAPI 2.11.0 on, Sonarr, Radarr, `go-qbittorrent` (used by qui) and `qbittorrent-api` use `stop` and `start`. qui needs 2.11.4 for `setTags` and `includeTrackers`, which varuna now has.
+- WebAPI 2.16 (qBittorrent 5.3.1) replies differently, such as 204 for a login. A client that sees a newer version may expect that.
+- The version also promises things that varuna lacks, such as creating torrents. Those requests give 404.
+
+Follow-up triggers:
+- When the Nix shell gets a newer qBittorrent, run the check, adopt the new replies, and raise both versions together.
+
+### 2026-12-23: `setLocation` Starts The Move And Returns
+
+Context:
+`setLocation` gave 400, because qBittorrent's call was thought to return only after the move. That was wrong: qBittorrent queues the move and returns at once.
+
+Decision:
+- `setLocation` starts the existing `MoveJob` and returns. The daemon commits the new path itself when the job succeeds. Meanwhile the state is `moving`.
+- If the job fails before any file moved, the torrent resumes at its old path. If some files moved, it stays stopped, because it would download those again.
+- `POST /api/v2/varuna/torrents/move` stays for clients that want progress, cancellation, and their own commit.
+
+Reasoning:
+- The event-loop thread never waits for the disk, so the old objection does not apply.
+- The daemon creates the new directory after the reply, so a bad path is in the log, not in the reply. qBittorrent gives 409. Checking first would be a blocking call on the event-loop thread.
+
+### 2026-12-23: Report Real Free Space With A Cached `statfs`
+
+Context:
+`free_space_on_disk` was always 100 GiB. Automation tools use it to decide whether to download.
+
+Decision:
+- Call `statfs` on the default save path when `sync/maindata` is read, at most every 10 seconds. If the call fails, report 100 GiB.
+
+Reasoning:
+- `io_uring` has no `statfs` operation. The call reads counters that a local filesystem keeps in memory, and network filesystems are out of scope.
+- A thread and a queue for one such call would cost more than they save.
+
+Follow-up triggers:
+- If the call shows up in a latency profile, move it to a worker thread.
+
+### 2026-12-23: Do Not Split The Large Files Yet
+
+Context:
+Several branches at once change `event_loop.zig`, the torrent session, and `build.zig`, so they conflict. Splitting the code by owner would let more work run in parallel.
+
+Decision:
+- Defer it. Resolve the conflicts as they come. The refactorings accepted in the review (see "Refactoring Review Outcomes") go ahead where a bug fix needs them.
+- If it is done later, split by who owns the data, not by file size: first `build.zig` and `src/automation/main.zig`, then the API handlers and `SessionManager`, then announces and magnets out of `TorrentSession`, last the state in `EventLoop`.
+
+Reasoning:
+- Moving this code now would conflict with nearly every open branch.
+- Five files write the fields of a peer directly. More files alone would hide such conflicts from Git instead of removing them.
+
+Follow-up triggers:
+- Merges keep breaking behavior without a Git conflict, or resolving them takes longer than the work itself.
+
 ### 2026-12-23: Build The Terminal Client On libvaxis, Outside The Normal Build
 
 Context:

@@ -842,6 +842,8 @@ const FakeEventLoop = struct {
     hasher: ?*FakeHasher = null,
     accounted_download_bytes: u64 = 0,
     draining: bool = false,
+    /// The pieces that the handler wanted to write to disk.
+    written: Bitfield = undefined,
 
     pub fn getTorrentContext(self: *FakeEventLoop, torrent_id: TorrentId) ?*TorrentContext {
         if (torrent_id != self.torrent_id) return null;
@@ -849,9 +851,8 @@ const FakeEventLoop = struct {
     }
 
     pub fn createPendingWrite(self: *FakeEventLoop, key: PendingWriteKey, pending_write: PendingWrite) !u32 {
-        _ = self;
-        _ = key;
         _ = pending_write;
+        try self.written.set(key.piece_index);
         return error.UnexpectedWrite;
     }
 
@@ -1077,6 +1078,40 @@ test "web seed fake server rejects ignored Range response even for zero start" {
     try std.testing.expectEqualStrings("Range: bytes=0-15", server.observedRange());
     try std.testing.expectEqual(@as(u8, 1), el.web_seed_slots[0].ranges_completed);
     try std.testing.expect(el.web_seed_slots[0].ranges_failed);
+}
+
+test "a corrupt piece from a web seed is not written" {
+    const a = std.testing.allocator;
+    const data = "good....bad.....";
+    var hashes: [40]u8 = undefined;
+    const Sha1 = @import("../crypto/root.zig").Sha1;
+    Sha1.hash(data[0..8], hashes[0..20], .{});
+    Sha1.hash("not bad.", hashes[20..40], .{});
+    const torrent = try std.mem.concat(a, u8, &.{
+        "d8:announce8:http://t4:infod6:lengthi16e4:name1:f12:piece lengthi8e6:pieces40:", &hashes, "ee",
+    });
+    defer a.free(torrent);
+    var session = try @import("../torrent/session.zig").Session.load(a, torrent, "/unused");
+    defer session.deinit(a);
+
+    var none = try Bitfield.init(a, 2);
+    defer none.deinit(a);
+    var pt = try PieceTracker.init(a, 2, 8, 16, &none, 0);
+    defer pt.deinit(a);
+    try std.testing.expect(pt.claimSpecificPiece(0) and pt.claimSpecificPiece(1));
+
+    var wsm = try initSingleFileWebSeedManager(a);
+    defer wsm.deinit();
+    var tc = initFakeTorrentContext(&wsm, &pt);
+    tc.session = &session;
+    var el = FakeEventLoop{ .allocator = a, .torrent_id = 7, .tc = &tc, .written = none };
+    const slot = &el.web_seed_slots[0];
+    slot.* = .{ .state = .downloading, .torrent_id = 7, .piece_count = 2, .total_bytes = 16, .buf = try a.dupe(u8, data) };
+    submitPiecesToHasher(&el, slot, 0);
+    try std.testing.expect(el.written.has(0));
+    try std.testing.expect(!el.written.has(1));
+    // The corrupt piece can be downloaded again.
+    try std.testing.expect(pt.claimSpecificPiece(1));
 }
 
 test "web seed range response accepts exact 206 Content-Range" {

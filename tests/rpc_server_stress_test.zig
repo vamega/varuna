@@ -435,7 +435,7 @@ test "ApiServer routing: authed app/version, app/buildInfo, app/defaultSavePath 
         var resp = try doRequest(ctx.server, ctx.port, "GET", "/api/v2/app/version", cookie_hdr, "");
         defer resp.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status);
-        try std.testing.expectEqualStrings("v5.0.0", resp.body);
+        try std.testing.expectEqualStrings("v5.1.4", resp.body);
     }
     {
         var resp = try doRequest(ctx.server, ctx.port, "GET", "/api/v2/app/buildInfo", cookie_hdr, "");

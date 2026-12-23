@@ -497,10 +497,12 @@ pub const UtpSocket = struct {
                 if (self.state != .connected) return result;
 
                 self.processAck(hdr.ack_nr, sack, ack_delay_us, now_us);
-                self.ack_nr = hdr.seq_nr;
-                self.state = .closed;
-
-                // ACK the FIN.
+                // Data sent before the FIN may still be missing. Then only ACK what
+                // we have: the peer sends the lost data and the FIN again.
+                if (hdr.seq_nr == self.ack_nr +% 1) {
+                    self.ack_nr = hdr.seq_nr;
+                    self.state = .closed;
+                }
                 result.setResponse(self.makeAckPacket(now_us));
                 return result;
             },
@@ -796,12 +798,12 @@ pub const UtpSocket = struct {
         } else {
             // RFC 6298 smoothed RTT.
             const diff = if (rtt_us > self.srtt) rtt_us - self.srtt else self.srtt - rtt_us;
-            self.rttvar = (3 * self.rttvar + diff) / 4;
-            self.srtt = (7 * self.srtt + rtt_us) / 8;
+            self.rttvar = @intCast((3 * @as(u64, self.rttvar) + diff) / 4);
+            self.srtt = @intCast((7 * @as(u64, self.srtt) + rtt_us) / 8);
         }
 
         // RTO = SRTT + 4 * RTTVAR, clamped.
-        self.rto = @min(@max(self.srtt + 4 * self.rttvar, self.settings.minTimeoutUs()), max_rto_us);
+        self.rto = @min(@max(self.srtt +| 4 *| self.rttvar, self.settings.minTimeoutUs()), max_rto_us);
     }
 
     pub fn makeAck(self: *UtpSocket, now_us: u32) [Header.size]u8 {
@@ -1702,6 +1704,15 @@ test "RTT estimation updates RTO" {
     sock.updateRtt(120_000);
     try std.testing.expect(sock.srtt > 100_000);
     try std.testing.expect(sock.rto >= default_min_rto_us);
+}
+
+test "an ACK that is an hour late does not overflow the RTT estimate" {
+    // For example, the daemon was stopped with SIGSTOP and then continued.
+    const hour: u32 = 3600 * 1_000_000;
+    var sock = UtpSocket{};
+    for (0..3) |_| sock.updateRtt(hour);
+    try std.testing.expectEqual(hour, sock.srtt);
+    try std.testing.expectEqual(max_rto_us, sock.rto);
 }
 
 test "timeout detection" {
