@@ -634,6 +634,18 @@
         .new = "",
     },
     .{
+        .name = "exit-drops-late-pieces",
+        .file = "src/io/peer_policy.zig",
+        .old = "    if (self.is_deiniting) {",
+        .new = "    if (self.draining) {",
+    },
+    .{
+        .name = "exit-asks-for-more-pieces",
+        .file = "src/io/event_loop.zig",
+        .old = "if (!tc.upload_only and !self.draining and",
+        .new = "if (!tc.upload_only and",
+    },
+    .{
         .name = "last-sync-ignores-earlier-error",
         .file = "src/io/event_loop.zig",
         .old = "                    last.failed = true;\n",

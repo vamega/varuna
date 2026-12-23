@@ -242,6 +242,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Graceful shutdown: when true, the event loop stops accepting new work
         /// and waits for in-flight transfers to complete before setting running=false.
         draining: bool = false,
+        /// The hasher takes no more pieces.
+        is_deiniting: bool = false,
         /// Monotonic timestamp (seconds) when the drain timeout expires and
         /// shutdown is forced regardless of pending work.
         drain_deadline: i64 = 0,
@@ -606,13 +608,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn deinit(self: *Self) void {
             // Mark draining at deinit start. The signal-handler graceful-
             // shutdown path already sets this; tests and crash paths
-            // calling deinit directly didn't, which left the picker /
-            // hash-submission paths thinking new work was acceptable
-            // even as the hasher was being torn down.
-            // `peer_policy.completePieceDownload` (and any other
-            // hash-submitting path) checks this flag and drops new
-            // submissions during teardown. Idempotent if already set.
+            // calling deinit directly didn't, which left the picker
+            // thinking new work was acceptable.
             self.draining = true;
+            // `peer_policy.completePieceDownload` submits no hash from here on.
+            self.is_deiniting = true;
 
             // ── Phase -1: Drain hasher → pending_writes ──────────────
             // Before tearing down the hasher, give any verified piece
@@ -3208,7 +3208,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Try to claim a piece and start the download immediately rather than
             // waiting for the next tick's processIdlePeers pass.
             if (self.getTorrentContext(peer.torrent_id)) |tc| {
-                if (!tc.upload_only and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
+                if (!tc.upload_only and !self.draining and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
                     if (tc.piece_tracker) |pt| {
                         if (policy.resumeAbandonedPiece(self, slot, pt)) return;
                         const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;

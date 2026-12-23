@@ -21,9 +21,9 @@ const TorrentStore = varuna.storage.torrent_store.TorrentStore;
 const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
 const Sha1 = varuna.crypto.Sha1;
 
-const piece_count = 4;
+const piece_count = 8;
 const piece_size = 32;
-const all_pieces = [_]u8{0xf0};
+const all_pieces = [_]u8{0xff};
 
 const Torrent = struct {
     session: TorrentSession,
@@ -384,6 +384,29 @@ test "pausing records only pieces that were synced, and loses none" {
     try w.waitAttached(t);
     try testing.expectEqual(2, t.stats().pieces_have);
     try testing.expectEqual(2, try w.piecesInResumeDb(t));
+}
+
+test "an exit finishes the pieces that are on their way, and asks for no others" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    defer varuna.io.signal.uninstallForTest();
+    const t = try w.add("exit.bin");
+    const slot = try w.connectSeeder(t);
+    const peer = &w.el.peers[slot];
+    for (0..100) |_| {
+        if (peer.current_piece != null) break;
+        try w.pump(1);
+    } else return error.NothingRequested;
+    // With the peer, or already with the hasher or the disk.
+    const on_their_way = t.session.piece_tracker.?.in_progress.count;
+    try testing.expect(on_their_way < piece_count);
+
+    w.el.draining = true;
+    w.el.drain_deadline = w.el.clock.now() + 10;
+    while (w.el.running) try w.pump(1);
+    try testing.expect(w.el.clock.now() < w.el.drain_deadline);
+    try testing.expectEqual(on_their_way, t.stats().pieces_have);
 }
 
 test "a finished torrent counts as finished while it is loaded again" {

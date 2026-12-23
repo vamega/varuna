@@ -36,6 +36,8 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 - The daemon allocates disk space for a file when it starts, also for a sparse file that is complete. A measurement with sparse files filled the disk of the test machine.
 - A test that fails is not proof until the reason was read. The first version of the list test failed because it had no event loop.
 
+- During an exit the daemon asked for more pieces and threw away each one that arrived, until its 10 s were over: 77 MB for a torrent of 30 MB (`completePieceDownload` in `src/io/peer_policy.zig`). Now it saves what is on its way and asks for nothing. Only the transfer with a real qBittorrent showed this.
+
 ## Remaining
 
 - First announces are spread only by the pace of the restore, so 5,000 torrents announce within about 7 to 15 seconds. A tracker gets one request until it answers, and then up to 8 (UDP) or 3 (HTTP) at a time. A dead one holds up only its own torrents (`src/io/request_queue.zig`).
@@ -44,3 +46,4 @@ A restarted daemon knew none of its torrents. Now they come back with everything
 - One row for each finished piece makes the database large: 672 MiB for the 5,000 torrents.
 - `queue_positions` and `info_hash_v2` are no longer used by the daemon.
 - AGENTS.md still describes the shared `ResumeDb` connection, which is gone.
+- A qBittorrent that is downloading often shows no interest in a restarted seed that connects to it (`test-qbittorrent -- seed-restart`). It happens on `integration` as well (5 of 6 runs there). The cause is unknown.
