@@ -12,6 +12,7 @@ const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
 const Hasher = @import("hasher.zig").Hasher;
 const RateLimiter = @import("rate_limiter.zig").RateLimiter;
+const TokenBucket = @import("rate_limiter.zig").TokenBucket;
 const pex_mod = @import("../net/pex.zig");
 const addr_mod = @import("../net/address.zig");
 const utp_mod = @import("../net/utp.zig");
@@ -47,6 +48,7 @@ const utp_handler = @import("utp_handler.zig");
 const dht_handler = @import("dht_handler.zig");
 const metadata_handler = @import("metadata_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
+const file_space_mod = @import("file_space.zig");
 const have = @import("have.zig");
 const peer_candidates_mod = @import("peer_candidates.zig");
 
@@ -419,6 +421,13 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         // Global rate limiter (applies across all torrents, 0 = unlimited)
         global_rate_limiter: RateLimiter = RateLimiter.initComptime(0, 0),
+        /// The place in `active_peer_slots` of the peer that is asked next when
+        /// a speed limit ends.
+        refill_turn: usize = 0,
+        /// Some peer has `waiting_requests`.
+        requests_wait: bool = false,
+        /// The place in `active_peer_slots` of the peer that is served next.
+        upload_turn: usize = 0,
 
         // Peer banning: shared ban list (owned by SessionManager, shared with API handlers)
         ban_list: ?*BanList = null,
@@ -486,6 +495,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         open_rechecks: u32 = 0,
         /// Files of removed torrents, see `closeStore`.
         retired_stores: std.ArrayList(PieceStore) = .empty,
+        file_space: file_space_mod.Queue = .{},
         /// See `startLastSync`.
         last_syncs: std.ArrayList(*LastSync) = .empty,
 
@@ -758,6 +768,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             for (self.retired_stores.items) |*s| s.deinit();
             self.retired_stores.deinit(self.allocator);
+            self.file_space.deinit(self.allocator);
             // One that is left here waits for an fsync that the kernel still
             // holds, so its memory must stay.
             self.last_syncs.deinit(self.allocator);
@@ -837,6 +848,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     self.allocator.destroy(ps);
                 }
                 if (peer.mse_known_hashes) |hashes| self.allocator.free(hashes);
+                peer.waiting_requests.deinit(self.allocator);
                 // Free async MSE handshake state
                 if (peer.mse_initiator) |mi| self.allocator.destroy(mi);
                 if (peer.mse_responder) |mr| self.allocator.destroy(mr);
@@ -929,7 +941,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             var count = self.pending_writes.count() + self.pending_sends.items.len + self.pending_reads.items.len;
             count += self.utp_recv_active + self.utp_send_inflight;
             count += self.shutdown_cancels + self.ending_fetches + self.open_rechecks + self.syncs_in_flight;
-            for ([_]bool{ self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
+            for ([_]bool{ self.file_space.current != null, self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
                 count += @intFromBool(pending);
             }
             for (self.peers) |*peer| count += peerEmbeddedCompletionCount(peer);
@@ -1039,6 +1051,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         fn hasOrphanedDiskOps(self: *Self) bool {
             if (self.syncs_in_flight > 0) return true;
+            if (self.file_space.current) |file| if (self.getTorrentContext(file.torrent_id) == null) return true;
             if (self.open_rechecks > self.rechecks.items.len) return true;
             var writes = self.pending_writes.valueIterator();
             while (writes.next()) |w| if (self.getTorrentContext(w.torrent_id) == null) return true;
@@ -2274,12 +2287,14 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             self.closeRetiredStores();
+            file_space_mod.step(self);
             self.retryStalledSends();
             peer_policy.processHashResults(self);
             peer_policy.processMerkleResults(self);
             peer_policy.checkPeerTimeouts(self);
             peer_policy.checkReannounce(self);
             peer_policy.recalculateUnchokes(self);
+            seed_handler.serveWaitingRequests(self);
             peer_policy.tryAssignPieces(self);
             web_seed_handler.tryAssignWebSeedPieces(self);
             have.tellPeers(self);
@@ -3187,69 +3202,41 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
-        /// Check if a download of `amount` bytes is allowed by both per-torrent
-        /// and global rate limiters. Returns the number of bytes allowed (may be
-        /// less than requested). Returns 0 if throttled.
-        pub fn consumeDownloadTokens(self: *Self, torrent_id: TorrentId, amount: u64) u64 {
-            const now_ns = self.clock.nowNs();
-            // Check per-torrent limit first
-            var allowed = amount;
-            if (self.getTorrentContext(torrent_id)) |tc| {
-                if (tc.rate_limiter.download.isActive()) {
-                    allowed = tc.rate_limiter.download.consumeAt(allowed, now_ns);
-                    if (allowed == 0) return 0;
-                }
-            }
-            // Then check global limit
-            if (self.global_rate_limiter.download.isActive()) {
-                allowed = self.global_rate_limiter.download.consumeAt(allowed, now_ns);
-            }
-            return allowed;
+        const Direction = enum { download, upload };
+
+        fn bucketsOf(self: *Self, torrent_id: TorrentId, comptime direction: Direction) [2]?*TokenBucket {
+            return .{
+                &@field(self.global_rate_limiter, @tagName(direction)),
+                if (self.getTorrentContext(torrent_id)) |tc| &@field(tc.rate_limiter, @tagName(direction)) else null,
+            };
         }
 
-        /// Check if an upload of `amount` bytes is allowed by both per-torrent
-        /// and global rate limiters. Returns the number of bytes allowed.
-        pub fn consumeUploadTokens(self: *Self, torrent_id: TorrentId, amount: u64) u64 {
+        /// How many bytes the limits of the torrent and of the daemon let us
+        /// transfer now. Something larger may start as well, unless this is 0.
+        /// Call `spend` when it starts, not when its bytes arrive: until then,
+        /// everybody else would start something with the same tokens.
+        pub fn allowance(self: *Self, torrent_id: TorrentId, comptime direction: Direction) u64 {
             const now_ns = self.clock.nowNs();
-            var allowed = amount;
-            if (self.getTorrentContext(torrent_id)) |tc| {
-                if (tc.rate_limiter.upload.isActive()) {
-                    allowed = tc.rate_limiter.upload.consumeAt(allowed, now_ns);
-                    if (allowed == 0) return 0;
-                }
+            var least: u64 = std.math.maxInt(u64);
+            for (self.bucketsOf(torrent_id, direction)) |maybe| {
+                if (maybe) |bucket| least = @min(least, bucket.availableAt(now_ns));
             }
-            if (self.global_rate_limiter.upload.isActive()) {
-                allowed = self.global_rate_limiter.upload.consumeAt(allowed, now_ns);
-            }
-            return allowed;
+            return least;
+        }
+
+        pub fn spend(self: *Self, torrent_id: TorrentId, comptime direction: Direction, bytes: u64) void {
+            const now_ns = self.clock.nowNs();
+            for (self.bucketsOf(torrent_id, direction)) |maybe| if (maybe) |bucket| bucket.spendAt(bytes, now_ns);
+        }
+
+        /// A transfer that was paid for with `spend` does not take place.
+        pub fn giveBack(self: *Self, torrent_id: TorrentId, comptime direction: Direction, bytes: u64) void {
+            for (self.bucketsOf(torrent_id, direction)) |maybe| if (maybe) |bucket| bucket.giveBack(bytes);
         }
 
         /// Check if download is currently throttled for a torrent.
         pub fn isDownloadThrottled(self: *Self, torrent_id: TorrentId) bool {
-            const now_ns = self.clock.nowNs();
-            if (self.global_rate_limiter.download.isActive()) {
-                if (self.global_rate_limiter.download.availableAt(now_ns) == 0) return true;
-            }
-            if (self.getTorrentContext(torrent_id)) |tc| {
-                if (tc.rate_limiter.download.isActive()) {
-                    if (tc.rate_limiter.download.availableAt(now_ns) == 0) return true;
-                }
-            }
-            return false;
-        }
-
-        /// Check if upload is currently throttled for a torrent.
-        pub fn isUploadThrottled(self: *Self, torrent_id: TorrentId) bool {
-            const now_ns = self.clock.nowNs();
-            if (self.global_rate_limiter.upload.isActive()) {
-                if (self.global_rate_limiter.upload.availableAt(now_ns) == 0) return true;
-            }
-            if (self.getTorrentContext(torrent_id)) |tc| {
-                if (tc.rate_limiter.upload.isActive()) {
-                    if (tc.rate_limiter.upload.availableAt(now_ns) == 0) return true;
-                }
-            }
-            return false;
+            return self.allowance(torrent_id, .download) == 0;
         }
 
         // ── Idle-peer tracking (for efficient tryAssignPieces) ─
@@ -3776,6 +3763,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.allocator.destroy(ps);
             }
             if (peer.mse_known_hashes) |hashes| self.allocator.free(hashes);
+            peer.waiting_requests.deinit(self.allocator);
             // Free async MSE handshake state
             if (peer.mse_initiator) |mi| self.allocator.destroy(mi);
             if (peer.mse_responder) |mr| self.allocator.destroy(mr);

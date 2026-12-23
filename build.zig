@@ -5,6 +5,7 @@ const cares = @import("build/cares.zig");
 const tui = @import("build/tui.zig");
 const compile_all = @import("build/compile_all.zig");
 const properties = @import("build/properties.zig");
+const test_binaries = @import("build/test_binaries.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -1537,7 +1538,7 @@ pub fn build(b: *std.Build) void {
         // Short seeds in which every kind of event happens (`--pick` names them),
         // each run twice: the same seed must give the same run.
         const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
-        sim_short_cmd.addArgs(&.{ "--seeds", "462,657,757,785,550,879,613,712,589,660,13", "--jobs", "4", "--twice", "--require" });
+        sim_short_cmd.addArgs(&.{ "--seeds", "462,657,757,879,785,550,613,279,187,13,611", "--jobs", "4", "--twice", "--require" });
         b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
         test_step.dependOn(&sim_short_cmd.step);
 
@@ -1814,6 +1815,7 @@ pub fn build(b: *std.Build) void {
     verify_cmd.addPassthruArgs();
     verify_step.dependOn(&verify_cmd.step);
 
+    test_binaries.add(b, test_step);
     compile_all.add(b, if (target.result.os.tag != .linux)
         &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
     else if (!build_perf_workload)

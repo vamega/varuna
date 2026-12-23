@@ -114,7 +114,7 @@ Core commands:
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build bench`
-- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones the tests miss; slow, not part of `test`, which only checks that the entries still fit the source
+- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones that `test` misses. It runs the likely tests first and all of `test` only for a bug that they miss, so one bug takes about 15 s, or a few minutes if it is new, and all of them about 30 minutes. A survivor takes 10 minutes. Commit what it writes to `tests/mutants-caught-by.tsv`: the next run starts with those tests. Not part of `test`, which only checks that the entries still fit the source
 - `zig build perf-history -- --runs 7` - measures a transfer and idle torrents, and compares with earlier runs on this machine (`perf/README.md`)
 - `zig build test-swarm`
 - `zig build perf-swarm-backends`

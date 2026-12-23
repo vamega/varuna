@@ -119,13 +119,19 @@ pub fn tryAssignPieces(self: anytype) void {
 fn refillWaitingPeers(self: anytype) void {
     if (!self.refill_needed) return;
     self.refill_needed = false;
-    for (self.active_peer_slots.items) |slot| {
+    // Under a speed limit the first one may take all there is.
+    const first = self.refill_turn;
+    for (0..self.active_peer_slots.items.len) |n| {
+        const count = self.active_peer_slots.items.len;
+        if (n >= count) break;
+        const slot = self.active_peer_slots.items[(first + n) % count];
         const peer = &self.peers[slot];
         if (peer.state != .active_recv_header and peer.state != .active_recv_body) continue;
         if (peer.current_piece == null or peer.peer_choking or peer.inflight_requests > 0) continue;
         tryFillPipeline(self, slot) catch |err| {
             log.debug("refill failed for slot {d}: {s}", .{ slot, @errorName(err) });
         };
+        if (peer.inflight_requests > 0) self.refill_turn = (first + n + 1) % count;
     }
 }
 
@@ -323,7 +329,7 @@ pub fn joinPieceDownload(self: anytype, slot: u16, dp: *DownloadingPiece) !void 
 pub fn detachPeerFromDownloadingPiece(self: anytype, peer: *Peer) void {
     const dp = peer.downloading_piece orelse return;
     const slot = peerSlot(self, peer);
-    dp.releaseBlocksForPeer(slot);
+    releaseOwedBlocks(self, dp, slot);
     if (dp.peer_count > 0) dp.peer_count -= 1;
     self.refill_needed = true;
     peer.downloading_piece = null;
@@ -373,7 +379,7 @@ fn detachPeerFromPrefetchSlot(self: anytype, peer: *Peer, idx: usize) void {
         return;
     };
     const slot = peerSlot(self, peer);
-    dp.releaseBlocksForPeer(slot);
+    releaseOwedBlocks(self, dp, slot);
     if (dp.peer_count > 0) dp.peer_count -= 1;
     self.refill_needed = true;
     clearPrefetchSlot(peer, idx);
@@ -572,19 +578,19 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
     // per slot. Gating on send_pending was serializing pipeline refills,
     // adding up to 40ms latency per CQE batch when combined with Nagle.
 
-    // Skip filling pipeline when download is throttled
-    if (self.isDownloadThrottled(peer.torrent_id)) {
-        self.refill_needed = true;
-        return;
-    }
+    // The speed limits count what we ask for. Each request pays when it is sent.
+    const allowed_bytes = self.allowance(peer.torrent_id, .download);
+    if (allowed_bytes < pipeline_depth * request_block_size) self.refill_needed = true;
+    if (allowed_bytes == 0) return;
+    const allowed_requests: u32 = @intCast(@min(pipeline_depth, (allowed_bytes - 1) / request_block_size + 1));
 
     const tc = self.getTorrentContext(peer.torrent_id) orelse return;
     const sess = tc.session orelse return;
     const geometry = sess.geometry();
 
     var send_buf: [request_size * pipeline_depth]u8 = undefined;
-    const target_depth = requestPipelineDepth(peer);
-    peer.request_target_depth = target_depth;
+    peer.request_target_depth = requestPipelineDepth(peer);
+    const target_depth = @min(peer.request_target_depth, peer.inflight_requests + allowed_requests);
 
     // --- Phase 1: fill requests for current piece using DownloadingPiece ---
     var p1: u32 = 0; // requests to send for current piece this call
@@ -753,7 +759,7 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
             if (p1 + prefetch_total > 0) break;
             const dp = (if (i == 0) peer.downloading_piece else prefetchDownloadingPiece(peer, i - 1)) orelse continue;
             var count: u32 = 0;
-            while (count < if (endgame) 1 else pipeline_depth / max_peers_per_piece) : (count += 1) {
+            while (count < if (endgame) 1 else @min(target_depth, pipeline_depth / max_peers_per_piece)) : (count += 1) {
                 const block = (if (endgame) dp.nextStealableBlock(slot) else dp.nextUnrequestedBlock()) orelse break;
                 const req = geometry.requestForBlock(dp.piece_index, block) catch break;
                 if (endgame) dp.markBlockStolen(block, slot) else if (!dp.markBlockRequested(block, slot)) break;
@@ -801,7 +807,7 @@ fn releaseUnsentRequests(self: anytype, slot: u16, requests: []const u8) void {
             .piece_index = std.mem.readInt(u32, requests[i + 5 ..][0..4], .big),
         };
         const dp = self.downloading_pieces.get(key) orelse continue;
-        dp.releaseBlock(std.mem.readInt(u32, requests[i + 9 ..][0..4], .big) / @import("../torrent/blocks.zig").default_block_size, slot);
+        _ = dp.releaseBlock(std.mem.readInt(u32, requests[i + 9 ..][0..4], .big) / @import("../torrent/blocks.zig").default_block_size, slot);
     }
 }
 
@@ -820,6 +826,7 @@ pub fn settleRequests(self: anytype, dp: *const DownloadingPiece, asked: [2]?u16
         const tc = self.getTorrentContext(dp.torrent_id) orelse continue;
         const sess = tc.session orelse continue;
         const req = sess.geometry().requestForBlock(dp.piece_index, block_index) catch continue;
+        self.giveBack(dp.torrent_id, .download, req.length);
         var message: [request_size]u8 = undefined;
         writeRequestMsg(&message, req);
         protocol.submitMessage(self, debtor, 8, message[5..]) catch |err| {
@@ -852,6 +859,7 @@ fn submitPipelineRequests(
             addPrefetchPipelineSent(peer, idx, count);
         }
         peer.inflight_requests += total;
+        payForRequests(self, peer.torrent_id, buf);
         return;
     }
 
@@ -865,6 +873,20 @@ fn submitPipelineRequests(
         addPrefetchPipelineSent(peer, idx, count);
     }
     peer.inflight_requests += total;
+    payForRequests(self, peer.torrent_id, buf);
+}
+
+fn payForRequests(self: anytype, torrent_id: u32, requests: []const u8) void {
+    var bytes: u64 = 0;
+    var i: usize = 0;
+    while (i < requests.len) : (i += request_size) bytes += std.mem.readInt(u32, requests[i + 13 ..][0..4], .big);
+    self.spend(torrent_id, .download, bytes);
+}
+
+/// The peer will not send what it owes us of this piece.
+fn releaseOwedBlocks(self: anytype, dp: *DownloadingPiece, slot: u16) void {
+    const bytes = @as(u64, dp.releaseBlocksForPeer(slot)) * request_block_size;
+    self.giveBack(dp.torrent_id, .download, @min(bytes, dp.buf.len));
 }
 
 pub fn hasPrefetchedPiece(peer: *const Peer) bool {
@@ -1441,6 +1463,7 @@ pub fn recalculateUnchokes(self: anytype) void {
         } else {
             if (!peer.am_choking) {
                 peer.am_choking = true;
+                peer.waiting_requests.clearRetainingCapacity();
                 protocol.submitMessage(self, slot, 0, &.{}) catch {};
             }
         }
@@ -1919,9 +1942,12 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         refill_needed: bool = false,
         draining: bool = false,
 
-        fn isDownloadThrottled(_: *@This(), _: u32) bool {
-            return false;
+        fn allowance(_: *@This(), _: u32, comptime _: anytype) u64 {
+            return std.math.maxInt(u64);
         }
+
+        fn spend(_: *@This(), _: u32, comptime _: anytype, _: u64) void {}
+        const giveBack = spend;
 
         fn getTorrentContext(self: *@This(), _: u32) ?*FakeTorrentContext {
             return &self.torrent_context;
