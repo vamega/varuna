@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
+const tui = @import("build/tui.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -308,6 +309,16 @@ pub fn build(b: *std.Build) void {
         "test-filter",
         "Run only tests whose name contains this text (repeatable)",
     ) orelse &.{};
+
+    // ── varuna-tui (terminal client) ──────────────────────
+    tui.add(b, .{
+        .target = target,
+        .optimize = optimize,
+        .varuna_import = &varuna_import,
+        .daemon = daemon_exe,
+        .tools = tools_exe,
+        .test_filters = test_filters,
+    });
 
     const mod_tests = b.addTest(.{ .root_module = varuna_mod, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
