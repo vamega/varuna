@@ -926,8 +926,10 @@ pub const SimIO = struct {
         errdefer allocator.free(sockets);
 
         const queue_total: usize = @as(usize, config.socket_capacity) * config.recv_queue_capacity_bytes;
-        const queue_buf = try allocator.alloc(u8, queue_total);
-        errdefer allocator.free(queue_buf);
+        // `alloc` and `free` fill the memory in a debug build. That takes long
+        // and makes all of it resident, but most sockets hold little.
+        const queue_buf = (allocator.rawAlloc(queue_total, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..queue_total];
+        errdefer allocator.rawFree(queue_buf, .@"1", @returnAddress());
 
         // Build the free list by linking slot i → slot i-1 → ...; the
         // head is the highest index so allocations come out in descending
@@ -1022,7 +1024,7 @@ pub const SimIO = struct {
         self.pipe_endpoints.deinit();
         self.prepared_socket_fds.deinit(self.allocator);
         self.allocator.free(self.pending);
-        self.allocator.free(self.recv_queue_pool);
+        self.allocator.rawFree(self.recv_queue_pool, .@"1", @returnAddress());
         self.allocator.free(self.sockets);
         self.* = undefined;
     }
