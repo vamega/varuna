@@ -108,6 +108,7 @@ const Torrent = struct {
 
     fn deinit(self: *Torrent) void {
         self.session.tracker_requests.deinit(testing.allocator);
+        self.session.memberships.deinit(testing.allocator);
         self.session.effective_trackers.deinit(testing.allocator);
         self.loaded.deinit(testing.allocator);
     }
@@ -211,7 +212,7 @@ fn expectAnnouncePerSwarm(comptime info: []const u8, count: usize) !void {
     }
     try testing.expect(!torrent.session.hasTrackerRequest(.announce));
 
-    torrent.session.scheduleStoppedAnnounce();
+    torrent.session.leaveTrackers();
     for (hashes) |hash| {
         try expectAnnounce(try tracker.wait(&el), hash, "stopped");
         try tracker.answer(plain_head ++ peers_reply);

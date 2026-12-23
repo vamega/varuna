@@ -231,7 +231,7 @@ See [api-compatibility.md](api-compatibility.md) for the full qBittorrent WebAPI
 
 ## ~~Graceful Shutdown~~ (DONE)
 
-Implemented in `src/io/event_loop.zig` (draining state, drain deadline, `hasPendingTransferWork`), `src/io/peer_policy.zig` (skip piece assignment during drain), `src/io/web_seed_handler.zig` (skip web seed assignment during drain), `src/io/peer_handler.zig` (reject inbound connections during drain), `src/daemon/torrent_session.zig` (`scheduleStoppedAnnounce`), `src/main.zig` (drain orchestration, final state persistence).
+Implemented in `src/io/event_loop.zig` (draining state, drain deadline, `hasPendingTransferWork`), `src/io/peer_policy.zig` (skip piece assignment during drain), `src/io/web_seed_handler.zig` (skip web seed assignment during drain), `src/io/peer_handler.zig` (reject inbound connections during drain), `src/daemon/torrent_session.zig` (`leaveTrackers`), `src/main.zig` (drain orchestration, final state persistence).
 
 On SIGTERM/SIGINT:
 1. **Stop accepting new work**: `tryAssignPieces` and `tryAssignWebSeedPieces` return immediately, `handleAccept` rejects inbound connections, `addPeerForTorrent` and `addUtpPeer` return `error.ShuttingDown`.

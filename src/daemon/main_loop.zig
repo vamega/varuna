@@ -31,9 +31,8 @@ pub fn MainLoopOf(comptime IO: type) type {
             var iter = self.session_manager.sessions.iterator();
             while (iter.next()) |entry| {
                 const sess = entry.value_ptr.*;
-                if (sess.state == .metadata_fetching) sess.scheduleStoppedAnnounce();
+                sess.leaveTrackers();
                 if (sess.state == .downloading or sess.state == .seeding) {
-                    sess.scheduleStoppedAnnounce();
                     sess.persistNewCompletions();
                     sess.flushResume();
                 }
