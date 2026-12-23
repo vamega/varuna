@@ -274,7 +274,7 @@ test "a request on a pooled connection that the server closed is sent once more"
     }
 }
 
-test "chunked responses are decoded, bounded and checked" {
+test "response bodies are decoded, bounded and checked" {
     const server = try Server.init(posix.SOCK.STREAM);
     defer server.deinit();
     var io: backend.RealIO = undefined;
@@ -307,6 +307,8 @@ test "chunked responses are decoded, bounded and checked" {
         .{ .reply = chunked ++ "\r\n11111111111111111\r\n", .err = error.InvalidChunkedBody },
         .{ .reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", .err = error.UnsupportedTransferEncoding },
         .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcHTTP/1.1 666 No", .body = "abc" },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", .err = error.UnexpectedEndOfStream },
+        .{ .reply = "HTTP/1.1 200 OK\r\n\r\nabc", .body = "abc" },
     }) |case| {
         var target: [8]u8 = @splat('-');
         // The same reply, for a body in memory and for one in the buffer of the caller.
