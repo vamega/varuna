@@ -98,6 +98,8 @@ const SwarmConfig = struct {
     transport: []const u8 = "tcp_and_utp",
     payload_bytes: u64 = 0,
     piece_length: ?u64 = null,
+    /// Daemons that have the whole torrent.
+    seeders: u32 = 1,
     timeout_seconds: u64 = 60,
     work_dir: ?[]const u8 = null,
     ports: SwarmPortChoices = .{},
@@ -221,6 +223,7 @@ const TorrentSnapshot = struct {
     name: []const u8 = "",
     progress: f64 = 0,
     downloaded: u64 = 0,
+    wasted: u64 = 0,
     total_size: u64 = 0,
     dl_speed: u64 = 0,
 };
@@ -356,6 +359,7 @@ fn parseSwarmConfig(shell: *Shell, args: []const []const u8) !SwarmConfig {
         .transport = normalizeTransport(shell.envString("TRANSPORT_MODE", "tcp_and_utp")),
         .payload_bytes = try shell.envInt(u64, "PAYLOAD_BYTES", 0),
         .piece_length = if (shell.envOpt("PIECE_LENGTH")) |raw| try std.fmt.parseInt(u64, raw, 10) else null,
+        .seeders = try shell.envInt(u32, "SEEDERS", 1),
         .timeout_seconds = try shell.envInt(u64, "TIMEOUT", 60),
         .work_dir = shell.envOpt("WORK_DIR"),
         .ports = .{
@@ -616,14 +620,29 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     try writeDaemonConfig(shell, seed_daemon_dir, seed_root, config.runtime_backend, config.transport, seed_ports, false);
     try writeDaemonConfig(shell, download_daemon_dir, download_root, config.runtime_backend, config.transport, download_ports, false);
 
-    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", config.strace_dir);
-    defer seed_daemon.stop();
-    try shell.waitForService(&seed_daemon, seed_ports.api, 20_000);
-    const seed_sid = try apiLogin(shell, seed_ports.api);
+    var seed_daemons = std.ArrayList(Shell.ManagedProcess).empty;
+    defer {
+        for (seed_daemons.items) |*daemon| daemon.stop();
+        seed_daemons.deinit(shell.allocator);
+    }
     const encoded_seed_root = try urlEncode(shell, seed_root);
-    try apiPostTorrent(shell, seed_ports.api, seed_sid, torrent_path, encoded_seed_root);
-    try apiPostForm(shell, seed_ports.api, seed_sid, "/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{info_hash}));
-    try waitForFirstTorrentComplete(shell, seed_ports.api, seed_sid, 30);
+    for (0..@max(1, config.seeders)) |i| {
+        var api_port = seed_ports.api;
+        var dir = seed_daemon_dir;
+        if (i > 0) {
+            dir = try shell.path(&.{ work_dir, try shell.fmt("seed-daemon-{d}", .{i + 1}) });
+            try shell.makePath(dir);
+            const more = DaemonPorts{ .peer = try shell.portOrFree(null), .api = try shell.portOrFree(null) };
+            try writeDaemonConfig(shell, dir, seed_root, config.runtime_backend, config.transport, more, false);
+            api_port = more.api;
+        }
+        try seed_daemons.append(shell.allocator, try startDaemon(shell, dir, "seed", config.strace_dir));
+        try shell.waitForService(&seed_daemons.items[i], api_port, 20_000);
+        const sid = try apiLogin(shell, api_port);
+        try apiPostTorrent(shell, api_port, sid, torrent_path, encoded_seed_root);
+        try apiPostForm(shell, api_port, sid, "/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{info_hash}));
+        try waitForFirstTorrentComplete(shell, api_port, sid, 30);
+    }
 
     var download_daemon = try startDaemon(shell, download_daemon_dir, "download", config.strace_dir);
     defer download_daemon.stop();
@@ -646,7 +665,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
                 break;
             }
         }
-        thread.sleep(std.time.ns_per_s);
+        thread.sleep(100 * std.time.ns_per_ms);
     }
 
     if (!completed) {
@@ -661,6 +680,8 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     }
 
     const transfer_seconds = Shell.nowSeconds() - transfer_start;
+    std.debug.print("{d} seeder(s): {d:.1} MiB/s\n", .{ config.seeders, @as(f64, @floatFromInt(payload_size)) / (1024 * 1024) / transfer_seconds });
+    try printReceived(shell, download_ports.api, download_sid, "swarm");
     try shell.exec(&.{ "cmp", payload_path, try shell.path(&.{ download_root, "fixture.bin" }) }, .{});
 
     return .{
@@ -689,6 +710,16 @@ fn waitForFirstTorrentComplete(shell: *Shell, port: u16, sid: []const u8, timeou
     }
     std.debug.print("timed out waiting for seeder to become complete (progress={d:.4})\n", .{progress});
     return error.Timeout;
+}
+
+/// The torrent is complete. Show how much came more than once.
+fn printReceived(shell: *Shell, port: u16, sid: []const u8, label: []const u8) !void {
+    thread.sleep(std.time.ns_per_s); // for what is still on its way
+    const snapshots = try apiTorrentSnapshots(shell, port, sid);
+    defer freeSnapshots(shell.allocator, snapshots);
+    if (snapshots.len != 1) return error.UnexpectedJson;
+    const got = snapshots[0];
+    std.debug.print("{s}: downloaded {d} + wasted {d} of {d} bytes\n", .{ label, got.downloaded, got.wasted, got.total_size });
 }
 
 fn parseRealConfig(shell: *Shell, args: []const []const u8) !ParsedRealConfig {
@@ -1519,6 +1550,7 @@ fn apiTorrentSnapshots(shell: *Shell, port: u16, sid: []const u8) ![]TorrentSnap
             snapshot.progress = jsonFloat(object.get("progress"));
             snapshot.downloaded = jsonU64(object.get("downloaded"));
             snapshot.total_size = jsonU64(object.get("size"));
+            snapshot.wasted = jsonU64(object.get("total_wasted"));
             snapshot.dl_speed = jsonU64(object.get("dlspeed"));
         }
         snapshots[idx] = snapshot;
@@ -2109,6 +2141,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         shell.exec(&.{ "curl", "-s", try shell.fmt("http://127.0.0.1:{d}/_reset", .{web_seed_port}) }, .{}) catch {};
         try apiPostTorrent(shell, api_port, sid, torrent, try urlEncode(shell, download_root));
         try waitForFirstTorrentComplete(shell, api_port, sid, 120);
+        try printReceived(shell, api_port, sid, scenario.name);
         try shell.exec(&.{ "diff", "-r", payload, try shell.path(&.{ download_root, scenario.name }) }, .{});
         tracker.stop();
         try deleteAllTorrents(shell, api_port, sid);
