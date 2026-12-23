@@ -6,6 +6,7 @@ const system_c = @import("system_c");
 
 /// Free bytes at a path. The directory may not exist yet, so its nearest existing parent counts.
 pub fn available(path: []const u8) ?u64 {
+    if (comptime @import("posix_compat").sim) |s| return s.freeSpace();
     var dir = path;
     while (dir.len > 0) {
         const dir_z = std.posix.toPosixPath(dir) catch return null;

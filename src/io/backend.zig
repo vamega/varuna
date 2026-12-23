@@ -147,6 +147,7 @@ pub const SelectedBackend = enum {
 /// config. There's no sensible default `SimIO.init` shape we could pick
 /// here that would match what tests actually want.
 pub fn initWithCapacityFor(comptime IO: type, allocator: std.mem.Allocator, capacity: u32) !IO {
+    if (@hasDecl(IO, "initForDaemon")) return IO.initForDaemon(allocator);
     const entries: u16 = @intCast(@min(capacity, std.math.maxInt(u16)));
     if (IO == IoUringBackend) {
         return IO.init(.{ .entries = entries });
