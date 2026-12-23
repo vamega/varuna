@@ -5,6 +5,7 @@ const cares = @import("build/cares.zig");
 const tui = @import("build/tui.zig");
 const compile_all = @import("build/compile_all.zig");
 const properties = @import("build/properties.zig");
+const test_binaries = @import("build/test_binaries.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -1796,6 +1797,7 @@ pub fn build(b: *std.Build) void {
     verify_cmd.addPassthruArgs();
     verify_step.dependOn(&verify_cmd.step);
 
+    test_binaries.add(b, test_step);
     compile_all.add(b, if (target.result.os.tag != .linux)
         &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
     else if (!build_perf_workload)

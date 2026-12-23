@@ -2282,6 +2282,8 @@ test {
     _ = @import("verify.zig");
     _ = @import("harness.zig");
     _ = api_compat;
+    _ = mutants;
+    _ = @import("test_binary.zig");
 }
 
 test "swarm ports follow the port base only when one is set" {
