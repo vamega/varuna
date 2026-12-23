@@ -4,18 +4,26 @@ const Sha256 = @import("../crypto/root.zig").Sha256;
 /// SHA-256 Merkle tree for BEP 52 per-file piece verification.
 ///
 /// In BitTorrent v2, each file has a Merkle hash tree where:
-/// - Leaf nodes = SHA-256 of piece data (piece_length bytes each)
+/// - Leaf nodes = SHA-256 of a block of 16 KiB
 /// - Internal nodes = SHA-256(left_child ++ right_child)
-/// - The tree is a balanced binary tree, padded with zero-hashes
+/// - The tree is a balanced binary tree; leaves beyond the end are zero
 /// - The root is stored in the .torrent as `pieces root` per file
+///
+/// This type starts at the layer of the pieces, see `pieceHash`.
 pub const MerkleTree = struct {
     /// Flat array of node hashes in level-order.
-    /// Layer 0 = leaves (piece hashes), layer N = root.
+    /// Layer 0 = piece hashes, layer N = root.
     /// Each layer is a slice of 32-byte SHA-256 digests.
     layers: []const [][32]u8,
     allocator: std.mem.Allocator,
 
+    /// For pieces of one block.
     pub fn fromPieceHashes(allocator: std.mem.Allocator, piece_hashes: []const [32]u8) !MerkleTree {
+        return fromPieceHashesPadded(allocator, piece_hashes, zero_hash);
+    }
+
+    /// `padding` stands for each piece beyond the end, see `emptyPieceHash`.
+    pub fn fromPieceHashesPadded(allocator: std.mem.Allocator, piece_hashes: []const [32]u8, padding: [32]u8) !MerkleTree {
         if (piece_hashes.len == 0) return error.EmptyPieceHashes;
 
         // Pad leaf count to the next power of 2
@@ -31,8 +39,7 @@ pub const MerkleTree = struct {
         // Build leaf layer (layer 0)
         const leaves = try allocator.alloc([32]u8, padded_count);
         @memcpy(leaves[0..piece_hashes.len], piece_hashes);
-        // Pad with zero hashes
-        for (leaves[piece_hashes.len..]) |*h| h.* = zero_hash;
+        @memset(leaves[piece_hashes.len..], padding);
         try layer_list.append(allocator, leaves);
 
         // Build parent layers until we reach the root
@@ -108,7 +115,37 @@ pub const MerkleTree = struct {
     }
 };
 
-/// Hash a single piece (leaf node) using SHA-256.
+const block_size = 16 * 1024;
+
+/// How many leaves are under the hash of a piece. The tree of a file that fits
+/// in a piece is no larger than its blocks need, every other piece is full.
+pub fn leavesPerPiece(piece_length: u32, file_length: u64) u32 {
+    const length: u32 = @intCast(@min(piece_length, file_length));
+    return @intCast(nextPowerOf2(std.math.divCeil(u32, length, block_size) catch unreachable));
+}
+
+/// The hash of a piece: the root over the hashes of its blocks.
+pub fn pieceHash(data: []const u8, leaf_count: u32) [32]u8 {
+    std.debug.assert(std.math.isPowerOfTwo(leaf_count) and data.len <= @as(usize, leaf_count) * block_size);
+    // By height: the left half of a tree whose right half is not there yet.
+    var left: [32][32]u8 = undefined;
+    for (0..leaf_count) |i| {
+        const start = @min(i * block_size, data.len);
+        const block = data[start..@min(start + block_size, data.len)];
+        var node = if (block.len > 0) hashLeaf(block) else zero_hash;
+        const height = @ctz(~i);
+        for (left[0..height]) |sibling| node = hashPair(sibling, node);
+        left[height] = node;
+    }
+    return left[@ctz(leaf_count)];
+}
+
+/// The hash of a piece beyond the end of a file.
+pub fn emptyPieceHash(piece_length: u32) [32]u8 {
+    return pieceHash("", leavesPerPiece(piece_length, piece_length));
+}
+
+/// Hash a single block (leaf node) using SHA-256.
 pub fn hashLeaf(data: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     Sha256.hash(data, &digest, .{});
@@ -125,15 +162,8 @@ pub fn hashPair(left: [32]u8, right: [32]u8) [32]u8 {
     return digest;
 }
 
-/// The zero hash used for padding incomplete Merkle tree layers.
-/// SHA-256 of empty data.
-pub const zero_hash: [32]u8 = blk: {
-    @setEvalBranchQuota(10000);
-    var digest: [32]u8 = undefined;
-    // Evaluated at comptime, so it cannot call the BoringSSL backend.
-    std.crypto.hash.sha2.Sha256.hash(&.{}, &digest, .{});
-    break :blk digest;
-};
+/// The leaf for a block beyond the end of the file.
+pub const zero_hash: [32]u8 = @splat(0);
 
 /// Round up to the next power of 2 (minimum 1).
 fn nextPowerOf2(n: usize) usize {
@@ -321,4 +351,24 @@ test "verify piece data matches leaf in tree" {
     try std.testing.expect(!tree.verifyPiece(0, data1));
     try std.testing.expect(!tree.verifyPiece(1, data0));
     try std.testing.expect(!tree.verifyPiece(2, data0)); // out of range
+}
+
+test "piece hash is the root over its blocks" {
+    var data: [block_size * 2 + 100]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i * 31 >> 3);
+    const h0 = hashLeaf(data[0..block_size]);
+    const h1 = hashLeaf(data[block_size..][0..block_size]);
+    const h2 = hashLeaf(data[2 * block_size ..]);
+    const zero: [32]u8 = @splat(0);
+    const four = hashPair(hashPair(h0, h1), hashPair(h2, zero));
+
+    try std.testing.expectEqual(h2, pieceHash(data[2 * block_size ..], 1));
+    try std.testing.expectEqual(four, pieceHash(&data, 4));
+    const no_blocks = hashPair(hashPair(zero, zero), hashPair(zero, zero));
+    try std.testing.expectEqual(hashPair(four, no_blocks), pieceHash(&data, 8));
+    try std.testing.expectEqual(no_blocks, emptyPieceHash(4 * block_size));
+
+    try std.testing.expectEqual(1, leavesPerPiece(8 * block_size, 1));
+    try std.testing.expectEqual(4, leavesPerPiece(8 * block_size, data.len));
+    try std.testing.expectEqual(8, leavesPerPiece(8 * block_size, 100 * block_size));
 }

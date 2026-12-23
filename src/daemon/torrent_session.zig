@@ -1294,15 +1294,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Compute a deterministic jitter delay in milliseconds for the initial announce.
         /// Uses info_hash bytes for deterministic spread, capped at 5 seconds.
-        /// BEP 52: return the v2 info-hash truncated to its first 20 bytes for
-        /// use as a DHT key. Returns null for pure-v1 torrents. The DHT mainline
-        /// only supports 20-byte keys, so v2 hashes (32 bytes / SHA-256) are
-        /// truncated per BEP 52's DHT integration guidance.
+        /// The second swarm of a hybrid torrent: trackers and the DHT know it
+        /// by the start of the v2 hash (BEP 52). The swarm of any other torrent
+        /// is `info_hash`.
         pub fn dhtV2HashTruncated(self: *const Self) ?[20]u8 {
             const full_v2 = self.info_hash_v2 orelse return null;
             var truncated: [20]u8 = undefined;
             @memcpy(&truncated, full_v2[0..20]);
-            return truncated;
+            return if (std.mem.eql(u8, &truncated, &self.info_hash)) null else truncated;
         }
 
         /// Register this torrent's info-hash(es) for DHT peer discovery.
@@ -2053,13 +2052,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
         }
 
-        /// The swarms of this torrent, each with its own announce. BEP 52: the
-        /// swarm of the v2 version is known by the start of its hash, and a
-        /// hybrid torrent is in both swarms.
+        /// The swarms of this torrent, each with its own announce.
         fn swarmHashes(self: *const Self) [2]?[20]u8 {
-            const v2_hash = self.dhtV2HashTruncated() orelse return .{ self.info_hash, null };
-            const is_v2_only = if (self.session) |*session| session.metainfo.version == .v2 else false;
-            return if (is_v2_only) .{ v2_hash, null } else .{ self.info_hash, v2_hash };
+            return .{ self.info_hash, self.dhtV2HashTruncated() };
         }
 
         fn submitTrackerJob(self: *Self, url: []const u8, kind: TrackerRequest.Kind, swarm_hash: [20]u8, on_complete: HttpExecutor.CompletionFn) !void {

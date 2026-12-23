@@ -2,8 +2,6 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const log = std.log.scoped(.event_loop);
-const Sha1 = @import("../crypto/root.zig").Sha1;
-const Sha256 = @import("../crypto/root.zig").Sha256;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const pex_mod = @import("../net/pex.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
@@ -965,38 +963,26 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
         return;
     }
 
-    // BEP 52 (v2) per-piece validation. `layout.pieceHash` returns
-    // `error.UnsupportedForV2` for pure-v2 torrents — there's no SHA-1
-    // to feed the existing background hasher, and rebuild-the-whole-
-    // file Merkle verification can only run after every piece in the
-    // file is on disk. Instead we consult the `LeafHashStore` (filled
-    // by peer-provided BEP 52 `hashes` messages, see
-    // `src/torrent/leaf_hashes.zig` and the message-handler in
-    // `src/io/protocol.zig`). Each stored leaf is a SHA-256 of one
-    // piece, vouched by a Merkle proof that chained up to the file's
-    // authoritative `pieces_root` from the torrent metadata. Verifying
-    // the piece data against that leaf gives us the same correctness
-    // guarantee as v1's SHA-1 check — incrementally, per-piece, before
-    // the rest of the file has even arrived.
-    //
-    // Hybrid torrents keep the v1 path (their SHA-1 hashes are present
-    // in metainfo and the existing background-hasher pipeline already
-    // handles them); the leaf-store path is currently a pure-v2-only
-    // unblock. Smart-ban-on-failure follow-up is deferred (the failed-
-    // peer attribution path runs through the SHA-1 hasher's Phase 1
-    // snapshot — wiring it into this inline path is a separate change).
+    var hash: [20]u8 = @splat(0);
+    var options: Hasher.VerifyOptions = .{ .slot_generation = self.slot_generations[slot] };
     if (sess.layout.version == .v2) {
-        completeV2PieceDownload(self, slot, peer, dp, pt, tc, piece_index, piece_buf);
-        return;
+        // A torrent from a magnet link has the hashes from the peers, if at all.
+        const v2_hash = (sess.layout.v2PieceHash(piece_index) catch null) orelse
+            if (tc.leaf_hashes) |leaf_hashes| leaf_hashes.get(piece_index) else null;
+        options.hash_type = .sha256;
+        options.expected_hash_v2 = v2_hash orelse {
+            log.debug("torrent {d}: the hash of piece {d} is not known", .{ peer.torrent_id, piece_index });
+            cleanupCompletionFailure(self, peer, dp, pt, piece_index);
+            return;
+        };
+        options.v2_leaf_count = sess.layout.v2LeafCount(piece_index) catch unreachable; // it has a hash
+    } else {
+        const expected_hash = sess.layout.pieceHash(piece_index) catch {
+            cleanupCompletionFailure(self, peer, dp, pt, piece_index);
+            return;
+        };
+        @memcpy(&hash, expected_hash);
     }
-
-    // Get the expected hash for this piece
-    const expected_hash = sess.layout.pieceHash(piece_index) catch {
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-        return;
-    };
-    var hash: [20]u8 = undefined;
-    @memcpy(&hash, expected_hash);
 
     if (self.hasher) |h| {
         // Smart Ban Phase 1: snapshot per-block peer attribution before
@@ -1009,9 +995,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
         }
 
         // Submit to background hasher thread (non-blocking)
-        h.submitVerifyEx(slot, piece_index, piece_buf, hash, peer.torrent_id, .{
-            .slot_generation = self.slot_generations[slot],
-        }) catch {
+        h.submitVerifyEx(slot, piece_index, piece_buf, hash, peer.torrent_id, options) catch {
             cleanupCompletionFailure(self, peer, dp, pt, piece_index);
             return;
         };
@@ -1037,9 +1021,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     } else {
         // Fallback: inline verification and write (blocks event loop).
         // This path is only reached if the hasher thread pool failed to create.
-        var actual: [20]u8 = undefined;
-        Sha1.hash(piece_buf[0..piece_buf.len], &actual, .{});
-        const valid = std.mem.eql(u8, &actual, &hash);
+        const valid = Hasher.isValid(piece_buf, hash, options);
         if (valid) {
             // Takes ownership of the buffer.
             disk_io.startPieceWrite(self, peer.torrent_id, piece_index, slot, piece_buf);
@@ -1121,85 +1103,6 @@ fn cleanupCompletionFailure(
     peer.downloading_piece = null;
     peer.current_piece = null;
     self.markIdle(peerSlot(self, peer));
-}
-
-/// BEP 52 piece-completion path for pure-v2 torrents. Verifies the piece
-/// data via SHA-256 against the leaf hash stored by
-/// `verifyAndStoreHashesResponse` (in `src/torrent/leaf_hashes.zig`),
-/// then submits the same per-span disk-writes as the inline-verify
-/// fallback for v1.
-///
-/// Why a separate path: `layout.pieceHash` returns
-/// `error.UnsupportedForV2` for pure-v2 torrents, and the background
-/// hasher pool is hard-coded to SHA-1. Wiring SHA-256 into the hasher
-/// pool is out of scope for this round (and also gated by the
-/// simhasher-engineer's parallel work). For now we run the SHA-256
-/// inline on the event-loop thread — the same blocking shape as the
-/// `hasher == null` fallback below, only justified by being the
-/// unblocking step for v2 torrents that today simply can't complete.
-///
-/// Failure modes:
-///   * No `LeafHashStore` allocated yet — peer hasn't sent / we
-///     haven't successfully verified any `hashes` message for this
-///     torrent. We can't verify the piece, so cleanup as failure.
-///   * Leaf hash for this piece not stored yet — same: no oracle to
-///     verify against. Cleanup as failure (the piece will get
-///     re-attempted on a future request that arrives after a
-///     `hashes` round-trip lands).
-///   * SHA-256 mismatch — the peer sent us bad data. Cleanup as
-///     failure. (Smart-ban-on-mismatch is a deferred follow-up; the
-///     existing smart-ban infra is wired to the SHA-1 hasher's
-///     Phase 1 attribution snapshot, not this inline path.)
-fn completeV2PieceDownload(
-    self: anytype,
-    slot: u16,
-    peer: *Peer,
-    dp: ?*DownloadingPiece,
-    pt: *PieceTracker,
-    tc: *TorrentContext,
-    piece_index: u32,
-    piece_buf: []u8,
-) void {
-    const lh = tc.leaf_hashes orelse {
-        log.debug("v2 piece {d} torrent {d}: no leaf hashes stored yet, cannot verify", .{
-            piece_index, peer.torrent_id,
-        });
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-        return;
-    };
-    const leaf_hash = lh.get(piece_index) orelse {
-        log.debug("v2 piece {d} torrent {d}: leaf hash absent from store, cannot verify", .{
-            piece_index, peer.torrent_id,
-        });
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-        return;
-    };
-
-    // Inline SHA-256 verify. See doc comment for why this isn't on
-    // the hasher thread pool yet.
-    var actual: [32]u8 = undefined;
-    Sha256.hash(piece_buf, &actual, .{});
-    const valid = std.mem.eql(u8, &actual, &leaf_hash);
-    if (!valid) {
-        log.debug("v2 piece {d} torrent {d}: SHA-256 mismatch against stored leaf", .{
-            piece_index, peer.torrent_id,
-        });
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-        return;
-    }
-
-    // Takes ownership of the buffer.
-    disk_io.startPieceWrite(self, peer.torrent_id, piece_index, slot, piece_buf);
-    if (dp) |d| {
-        const dp_key = DownloadingPieceKey{ .torrent_id = d.torrent_id, .piece_index = d.piece_index };
-        _ = self.downloading_pieces.remove(dp_key);
-        detachAllPeersExcept(self, d, slot);
-        dp_mod.destroyDownloadingPiece(self.allocator, d);
-    }
-    peer.piece_buf = null;
-    peer.downloading_piece = null;
-    peer.current_piece = null;
-    self.markIdle(slot);
 }
 
 /// Detach all peers from a DownloadingPiece except the specified slot.
@@ -2673,21 +2576,11 @@ test "hash failure penalization with ban uses ban_list" {
     try std.testing.expectEqual(true, bl.isBanned(net.Address.initIp4(.{ 192, 168, 1, 100 }, 6881)));
 }
 
-// ── BEP 52 v2 piece-completion: LeafHashStore-driven validation ──
-
-const v2_test_torrent = blk: {
-    // Single-file v2 torrent: 5-byte file, 16384-byte piece length → 1 piece.
-    // pieces_root is bogus (all 0xAA), but we never verify it in these tests
-    // — we drive completeV2PieceDownload directly with a pre-populated
-    // LeafHashStore so the proof check is bypassed.
-    const pr = @as([32]u8, @splat(0xAA));
-    break :blk "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee4:name4:test12:piece lengthi16384eee";
-};
+// ── BEP 52 v2 piece completion ──────────────────────────
 
 /// Helper for the v2 completion tests: spin up a minimal EL + v2 session +
 /// piece tracker + torrent context with shared_fds = [-1] (no real files),
-/// so a piece that passes SHA-256 cannot be stored and is released. The
-/// test then asserts on the post-conditions.
+/// so a piece that is accepted cannot be stored and stops the torrent.
 const V2Fixture = struct {
     el: *EventLoop,
     sess: *@import("../torrent/session.zig").Session,
@@ -2695,11 +2588,11 @@ const V2Fixture = struct {
     fds: []posix.fd_t,
     bf: *Bitfield,
 
-    fn init(allocator: std.mem.Allocator) !V2Fixture {
+    fn init(allocator: std.mem.Allocator, torrent: []const u8) !V2Fixture {
         const Session = @import("../torrent/session.zig").Session;
         const sess = try allocator.create(Session);
         errdefer allocator.destroy(sess);
-        sess.* = try Session.loadForDownload(allocator, v2_test_torrent, "/srv/torrents");
+        sess.* = try Session.loadForDownload(allocator, torrent, "/srv/torrents");
         errdefer sess.deinit(allocator);
         std.debug.assert(sess.layout.version == .v2);
 
@@ -2753,104 +2646,55 @@ const V2Fixture = struct {
     }
 };
 
-test "completeV2PieceDownload: no leaf hashes stored → fails closed" {
-    // Pure-v2 piece arriving before any peer has sent a `hashes` message.
-    // tc.leaf_hashes is null, so the verify oracle is missing — the
-    // function must clean up via cleanupCompletionFailure (piece released
-    // back to the tracker, peer marked idle).
+test "a v2 piece is accepted only with its hash" {
     const allocator = std.testing.allocator;
-    var fx = try V2Fixture.init(allocator);
-    defer fx.deinit(allocator);
+    const merkle = @import("../torrent/merkle.zig");
+    const LeafHashStore = @import("../torrent/leaf_hashes.zig").LeafHashStore;
+    const start = "d4:infod9:file treed1:ad0:d6:length";
+    const end = "eee4:name1:a12:piece lengthi16384ee";
+    const good = merkle.pieceHash("hello", 1);
+    const other = merkle.pieceHash("other", 1);
+    const root = merkle.hashPair(other, good);
 
-    const slot: u16 = 0;
-    const peer = &fx.el.peers[slot];
-    peer.state = .active_recv_header;
-    peer.mode = .outbound;
-    peer.torrent_id = 0;
-    peer.current_piece = 0;
-    peer.piece_buf = try allocator.alloc(u8, 5);
-    @memcpy(peer.piece_buf.?, "hello");
-    fx.el.markActivePeer(slot);
-    try fx.pt.in_progress.set(0);
+    const one_piece = start ++ "i5e11:pieces root32:" ++ good ++ end ++ "e";
+    const other_piece = start ++ "i5e11:pieces root32:" ++ other ++ end ++ "e";
+    const two_pieces = start ++ "i16389e11:pieces root32:" ++ root ++ end;
+    const layer = "12:piece layersd32:" ++ root ++ "64:" ++ other ++ good ++ "ee";
 
-    const tc = fx.el.getTorrentContext(0).?;
-    try std.testing.expect(tc.leaf_hashes == null);
+    for ([_]struct { torrent: []const u8, piece: u32 = 0, from_peer: ?[32]u8 = null, accepted: bool }{
+        .{ .torrent = one_piece, .accepted = true },
+        .{ .torrent = other_piece, .accepted = false },
+        .{ .torrent = two_pieces ++ layer, .piece = 1, .accepted = true },
+        // As after a magnet link: a peer has to give the hash.
+        .{ .torrent = two_pieces ++ "e", .piece = 1, .accepted = false },
+        .{ .torrent = two_pieces ++ "e", .piece = 1, .from_peer = other, .accepted = false },
+        .{ .torrent = two_pieces ++ "e", .piece = 1, .from_peer = good, .accepted = true },
+    }) |case| {
+        var fx = try V2Fixture.init(allocator, case.torrent);
+        defer fx.deinit(allocator);
+        const tc = fx.el.getTorrentContext(0).?;
+        if (case.from_peer) |hash| {
+            const store = try allocator.create(LeafHashStore);
+            store.* = try .init(allocator, 2);
+            store.leaves[case.piece] = hash;
+            tc.leaf_hashes = store;
+        }
 
-    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, tc, 0, peer.piece_buf.?);
+        const peer = &fx.el.peers[0];
+        peer.state = .active_recv_header;
+        peer.mode = .outbound;
+        peer.torrent_id = 0;
+        peer.current_piece = case.piece;
+        peer.piece_buf = try allocator.dupe(u8, "hello");
+        fx.el.markActivePeer(0);
+        try fx.pt.in_progress.set(case.piece);
+        completePieceDownload(fx.el, 0);
 
-    // Cleanup-as-failure post-conditions: piece released, peer idle, buf freed.
-    try std.testing.expectEqual(@as(?u32, null), peer.current_piece);
-    try std.testing.expectEqual(@as(?[]u8, null), peer.piece_buf);
-    try std.testing.expect(!fx.pt.in_progress.has(0));
-}
-
-test "completeV2PieceDownload: stored leaf with mismatched data → fails closed" {
-    // Peer-provided leaf hash is in the store; the piece data the peer just
-    // sent doesn't match. Must clean up as failure — the SHA-256 check is
-    // load-bearing for v2 correctness.
-    const allocator = std.testing.allocator;
-    var fx = try V2Fixture.init(allocator);
-    defer fx.deinit(allocator);
-
-    const slot: u16 = 0;
-    const peer = &fx.el.peers[slot];
-    peer.state = .active_recv_header;
-    peer.mode = .outbound;
-    peer.torrent_id = 0;
-    peer.current_piece = 0;
-    peer.piece_buf = try allocator.alloc(u8, 5);
-    @memcpy(peer.piece_buf.?, "hello");
-    fx.el.markActivePeer(slot);
-    try fx.pt.in_progress.set(0);
-
-    // Pre-populate the LeafHashStore with a hash that does NOT match SHA-256("hello").
-    const tc = fx.el.getTorrentContext(0).?;
-    const leaf_hashes_mod = @import("../torrent/leaf_hashes.zig");
-    const lh = try allocator.create(leaf_hashes_mod.LeafHashStore);
-    lh.* = try leaf_hashes_mod.LeafHashStore.init(allocator, 1);
-    lh.leaves[0] = @as([32]u8, @splat(0xCC));
-    tc.leaf_hashes = lh;
-
-    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, tc, 0, peer.piece_buf.?);
-
-    try std.testing.expectEqual(@as(?u32, null), peer.current_piece);
-    try std.testing.expectEqual(@as(?[]u8, null), peer.piece_buf);
-    try std.testing.expect(!fx.pt.in_progress.has(0));
-}
-
-test "completeV2PieceDownload: stored leaf matching data → SHA-256 passes" {
-    // Happy path for the verify decision: the stored leaf is SHA-256 of the
-    // piece data, so the check passes and the piece goes to the disk. The
-    // fixture has no open file, which stops the torrent.
-    const allocator = std.testing.allocator;
-    var fx = try V2Fixture.init(allocator);
-    defer fx.deinit(allocator);
-
-    const slot: u16 = 0;
-    const peer = &fx.el.peers[slot];
-    peer.state = .active_recv_header;
-    peer.mode = .outbound;
-    peer.torrent_id = 0;
-    peer.current_piece = 0;
-    peer.piece_buf = try allocator.alloc(u8, 5);
-    @memcpy(peer.piece_buf.?, "hello");
-    fx.el.markActivePeer(slot);
-    try fx.pt.in_progress.set(0);
-
-    // Stored leaf = SHA-256("hello"); the SHA-256 verify will pass.
-    const tc = fx.el.getTorrentContext(0).?;
-    const leaf_hashes_mod = @import("../torrent/leaf_hashes.zig");
-    const lh = try allocator.create(leaf_hashes_mod.LeafHashStore);
-    lh.* = try leaf_hashes_mod.LeafHashStore.init(allocator, 1);
-    var expected: [32]u8 = undefined;
-    Sha256.hash("hello", &expected, .{});
-    lh.leaves[0] = expected;
-    tc.leaf_hashes = lh;
-
-    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, tc, 0, peer.piece_buf.?);
-
-    try std.testing.expectEqual(error.FileNotOpen, tc.disk.failure.?.err);
-    try std.testing.expectEqual(@as(?u32, null), peer.current_piece);
-    try std.testing.expectEqual(@as(?[]u8, null), peer.piece_buf);
-    try std.testing.expect(!fx.pt.in_progress.has(0));
+        // It goes to the disk, where the fixture has no file for it.
+        const err: ?anyerror = if (tc.disk.failure) |failure| failure.err else null;
+        try std.testing.expectEqual(@as(?anyerror, if (case.accepted) error.FileNotOpen else null), err);
+        try std.testing.expectEqual(null, peer.current_piece);
+        try std.testing.expectEqual(null, peer.piece_buf);
+        try std.testing.expect(!fx.pt.in_progress.has(case.piece));
+    }
 }

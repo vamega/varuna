@@ -83,8 +83,8 @@
     .{
         .name = "serve-past-piece-end",
         .file = "src/io/seed_handler.zig",
-        .old = "if (@as(u64, block_offset) + @as(u64, block_length) > piece_size) return;",
-        .new = "if (block_offset > piece_size) return;",
+        .old = "if (@as(u64, block_offset) + @as(u64, block_length) > served_size) return;",
+        .new = "if (block_offset > served_size) return;",
     },
     // Two later checks refuse the same range, so the first alone changes nothing.
     .{
@@ -694,9 +694,39 @@
         .new = "el.enqueueAnnounceResult(tid, if (swarm_hash.len > 0) self.info_hash else swarm_hash, addrs)",
     },
     .{
-        .name = "announce-v2-under-v1-hash",
+        .name = "announce-only-one-swarm",
         .file = "src/daemon/torrent_session.zig",
-        .old = "return if (is_v2_only) .{ v2_hash, null }",
-        .new = "return if (is_v2_only) .{ self.info_hash, null }",
+        .old = "return .{ self.info_hash, self.dhtV2HashTruncated() };",
+        .new = "return .{ self.info_hash, null };",
+    },
+    .{
+        .name = "v2-torrent-named-by-sha1",
+        .file = "src/torrent/metainfo.zig",
+        .old = "if (version == .v2) info_hash_v2.?[0..20].* else sha1",
+        .new = "sha1",
+    },
+    .{
+        .name = "v2-piece-hashed-whole",
+        .file = "src/torrent/merkle.zig",
+        .old = "    // By height: the left half",
+        .new = "    if (data.len > 0) return hashLeaf(data);\n    // By height: the left half",
+    },
+    .{
+        .name = "v2-piece-layer-unchecked",
+        .file = "src/torrent/metainfo.zig",
+        .old = "if (!std.mem.eql(u8, &tree.root(), &file.pieces_root)) return error.InvalidPieceLayer;",
+        .new = "",
+    },
+    .{
+        .name = "v2-empty-piece-is-zero",
+        .file = "src/torrent/merkle.zig",
+        .old = "return pieceHash(\"\", leavesPerPiece(piece_length, piece_length));",
+        .new = "return pieceHash(\"\", if (piece_length > 0) 1 else 2);",
+    },
+    .{
+        .name = "v2-last-block-without-padding",
+        .file = "src/io/seed_handler.zig",
+        .old = "const served_size = if (sess.layout.version == .v2)",
+        .new = "const served_size = if (sess.layout.version == .hybrid)",
     },
 }
