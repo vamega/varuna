@@ -127,6 +127,10 @@ fn errnoToError(e: E) anyerror {
         .NODEV => error.NoDevice,
         .XDEV => error.RenameAcrossMountPoints,
         .FBIG => error.FileTooBig,
+        .ROFS => error.ReadOnlyFileSystem,
+        .DQUOT => error.DiskQuota,
+        .NXIO => error.NoDevice,
+        .STALE => error.StaleFileHandle,
         else => unexpectedErrno(e),
     };
 }
@@ -152,8 +156,19 @@ fn checkVoid(rc: anytype) anyerror!void {
     _ = try check(rc);
 }
 
+/// Lets a simulated kernel see a close that does not go through it. Returns
+/// true if the descriptor was its own, so that no real one is closed.
+pub threadlocal var close_observer: ?*const fn (fd: fd_t) bool = null;
+
+pub fn observeClose(fd: fd_t) bool {
+    if (!builtin.is_test) return false;
+    const observer = close_observer orelse return false;
+    return observer(fd);
+}
+
 pub fn close(fd: fd_t) void {
     if (comptime sim) |s| if (s.closeFile(fd)) return;
+    if (observeClose(fd)) return;
     switch (sysErrno(sys.close(fd))) {
         .SUCCESS, .BADF => return,
         else => return,

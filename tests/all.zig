@@ -19,6 +19,7 @@ test {
     _ = @import("clock_random_determinism_test.zig");
     _ = @import("csprng_determinism_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
+    _ = @import("disk_failure_test.zig");
     _ = @import("dns_custom_integration_test.zig");
     _ = @import("event_loop_health_test.zig");
     _ = @import("executor_lifetime_test.zig");
@@ -55,6 +56,8 @@ test {
     _ = @import("sim_smart_ban_eventloop_test.zig");
     _ = @import("sim_smart_ban_phase12_eventloop_test.zig");
     _ = @import("sim_smart_ban_protocol_test.zig");
+    _ = @import("sim_executors_test.zig");
+    _ = @import("sim_hostility_test.zig");
     _ = @import("sim_socketpair_test.zig");
     _ = @import("sim_swarm_test.zig");
     _ = @import("storage_writer_live_buggify_test.zig");

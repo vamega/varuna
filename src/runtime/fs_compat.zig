@@ -51,6 +51,7 @@ pub const File = struct {
 
     pub fn close(self: File) void {
         if (comptime posix_compat.sim) |s| if (s.closeFile(self.handle)) return;
+        if (posix_compat.observeClose(self.handle)) return;
         self.toIo().close(io());
     }
 
@@ -124,6 +125,7 @@ pub const Dir = struct {
     }
 
     pub fn close(self: Dir) void {
+        if (posix_compat.observeClose(self.fd)) return;
         self.toIo().close(io());
     }
 

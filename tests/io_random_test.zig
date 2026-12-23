@@ -40,10 +40,13 @@ const Seen = enum {
     send_to_closed_peer,
     send_canceled_by_close,
     send_done_despite_close,
+    poll_ready,
+    poll_canceled_by_close,
     connect_ok,
     connect_refused,
     connect_timed_out,
     accept_ok,
+    accept_again,
     accept_canceled_by_close,
     timeout_ok,
     file_ok,
@@ -61,7 +64,7 @@ const Seen = enum {
 const Coverage = std.EnumSet(Seen);
 
 const Where = enum { tick, submit, close, cancel, connect };
-const Kind = enum { recv, send, connect, accept, timeout, read, write, fsync, cancel };
+const Kind = enum { recv, send, poll, connect, accept, timeout, read, write, fsync, cancel };
 
 const buffer_size = 16 * 1024;
 const block_size = 4096;
@@ -71,6 +74,7 @@ const Side = struct {
     closed: bool = false,
     receiving: bool = false,
     sending: bool = false,
+    polling: bool = false,
     sent: u64 = 0,
     received: u64 = 0,
 };
@@ -95,6 +99,7 @@ fn Runner(comptime IO: type) type {
             started_ns: u64 = 0,
             wait_ns: ?u64 = null,
             refuses: bool = false,
+            multishot: bool = false,
             fd_closed: bool = false,
             /// The cancel that is after this operation, or the operation
             /// that this cancel is after.
@@ -122,6 +127,8 @@ fn Runner(comptime IO: type) type {
         last_file_sequence: u64 = 0,
         coverage: Coverage = .empty,
         failure: ?[]const u8 = null,
+        /// Every callback, in order, with its result.
+        trace: std.hash.Wyhash = .init(0),
 
         fn random(self: *Self) std.Random {
             return self.rng.random();
@@ -158,11 +165,24 @@ fn Runner(comptime IO: type) type {
         };
 
         fn finish(self: *Self, wait: *Wait) !Result {
-            for (0..100_000) |_| {
+            var patience = Patience{ .started_ns = self.now() };
+            while (true) {
                 if (wait.result) |result| return result;
-                try self.pass();
+                try self.passPatiently(&patience);
             }
-            return error.OperationNeverEnded;
+        }
+
+        const Patience = struct { started_ns: u64, passes: u32 = 0 };
+
+        /// Real time counts for a real backend, because an fsync on a busy
+        /// machine can take seconds.
+        fn passPatiently(self: *Self, patience: *Patience) !void {
+            patience.passes += 1;
+            if (patience.passes > 20_000) {
+                if (is_sim or self.now() - patience.started_ns > 60 * std.time.ns_per_s) return error.OperationNeverEnded;
+                thread.sleep(std.time.ns_per_ms);
+            }
+            try self.pass();
         }
 
         fn newSocket(self: *Self) !posix.fd_t {
@@ -254,6 +274,15 @@ fn Runner(comptime IO: type) type {
             try self.submit(slot, "send", .{ .fd = side.fd, .buf = slot.buf[0..slot.len], .flags = posix.MSG.NOSIGNAL });
         }
 
+        fn startPoll(self: *Self, index: usize) !void {
+            const side = &self.sides[index];
+            if (side.closed or side.polling) return;
+            const slot = self.freeSlot(.poll) orelse return;
+            side.polling = true;
+            slot.index = index;
+            try self.submit(slot, "poll", .{ .fd = side.fd, .events = posix.POLL.IN });
+        }
+
         fn startTimeout(self: *Self) !void {
             const slot = self.freeSlot(.timeout) orelse return;
             slot.wait_ns = self.random().uintLessThan(u64, 3 * std.time.ns_per_ms);
@@ -275,7 +304,8 @@ fn Runner(comptime IO: type) type {
             const slot = self.freeSlot(.accept) orelse return;
             self.accepting = true;
             slot.fd = self.listener;
-            try self.submit(slot, "accept", .{ .fd = self.listener });
+            slot.multishot = self.random().boolean();
+            try self.submit(slot, "accept", .{ .fd = self.listener, .multishot = slot.multishot });
         }
 
         fn startFileOp(self: *Self) !void {
@@ -321,7 +351,7 @@ fn Runner(comptime IO: type) type {
             for (self.slots) |*slot| {
                 if (!slot.busy) continue;
                 switch (slot.kind) {
-                    .recv, .send => slot.fd_closed = slot.fd_closed or self.sides[slot.index].fd == fd,
+                    .recv, .send, .poll => slot.fd_closed = slot.fd_closed or self.sides[slot.index].fd == fd,
                     .connect, .accept => slot.fd_closed = slot.fd_closed or slot.fd == fd,
                     else => {},
                 }
@@ -346,6 +376,11 @@ fn Runner(comptime IO: type) type {
             if (!slot.busy) self.broken("an operation completed twice");
             if (c != &slot.c) self.broken("the callback got another completion");
             slot.busy = false;
+            self.trace.update(std.mem.asBytes(&[_]u64{ slot.sequence, @backingInt(result), self.now() }));
+            switch (result) {
+                inline .recv, .send, .read, .write => |r| self.trace.update(std.mem.asBytes(&@as(u64, r catch 0))),
+                else => {},
+            }
             self.see(switch (self.where) {
                 .tick => .callback_in_tick,
                 .submit => return self.stop("a callback ran inside a submit other than connect"),
@@ -358,12 +393,19 @@ fn Runner(comptime IO: type) type {
                 inline else => |r| if (r) |_| error.NoError else |e| e,
             };
             const may_be_canceled = slot.fd_closed or (slot.kind != .cancel and slot.other != null);
+            if (slot.multishot and err == error.NoError) {
+                slot.busy = true;
+                self.see(.accept_again);
+                self.io.closeSocket((result.accept catch unreachable).fd);
+                return .rearm;
+            }
             if (err == error.OperationCanceled and !may_be_canceled) {
                 return self.stop("an operation was canceled that nobody canceled");
             }
             switch (slot.kind) {
                 .recv => self.recvEnded(slot, result.recv),
                 .send => self.sendEnded(slot, result.send),
+                .poll => self.pollEnded(slot, result.poll),
                 .connect => self.connectEnded(slot, result.connect),
                 .accept => self.acceptEnded(slot, result.accept),
                 .timeout => self.timeoutEnded(slot, result.timeout),
@@ -435,6 +477,21 @@ fn Runner(comptime IO: type) type {
                     self.see(.send_to_closed_peer);
                 },
                 else => self.unexpected("send", err),
+            }
+        }
+
+        fn pollEnded(self: *Self, slot: *Slot, result: anyerror!u32) void {
+            const side = &self.sides[slot.index];
+            const peer = &self.sides[slot.index ^ 1];
+            side.polling = false;
+            if (result) |events| {
+                if (events == 0) self.broken("a poll ended without an event");
+                // `sent` is not up to date before the callback of the send.
+                if (peer.sent == 0 and !peer.sending and !peer.closed) self.broken("a poll saw data that nobody sent");
+                self.see(.poll_ready);
+            } else |err| switch (err) {
+                error.OperationCanceled => if (slot.fd_closed) self.see(.poll_canceled_by_close),
+                else => self.unexpected("poll", err),
             }
         }
 
@@ -555,7 +612,8 @@ fn Runner(comptime IO: type) type {
             switch (self.random().uintLessThan(u32, 32)) {
                 0...6 => try self.startRecv(side),
                 7...13 => try self.startSend(side),
-                14, 15 => try self.startTimeout(),
+                14 => try self.startTimeout(),
+                15 => try self.startPoll(side),
                 16, 17 => try self.startFileOp(),
                 18 => try self.startConnect(),
                 19 => try self.startAccept(),
@@ -573,7 +631,7 @@ fn Runner(comptime IO: type) type {
         }
 
         fn pairBusy(self: *Self, pair: usize) bool {
-            for (self.sides[pair..][0..2]) |side| if (side.receiving or side.sending) return true;
+            for (self.sides[pair..][0..2]) |side| if (side.receiving or side.sending or side.polling) return true;
             return false;
         }
 
@@ -612,10 +670,9 @@ fn Runner(comptime IO: type) type {
             self.listener_closed = true;
             self.closeSocket(self.listener);
             self.closeSocket(dead_fd);
-            var rounds: u32 = 0;
-            while (self.busy()) : (rounds += 1) {
-                if (rounds == 20_000) return error.OperationNeverEnded;
-                try self.pass();
+            var patience = Patience{ .started_ns = self.now() };
+            while (self.busy()) {
+                try self.passPatiently(&patience);
                 if (self.failure != null) return error.ContractBroken;
             }
             wait = .{};
@@ -627,7 +684,9 @@ fn Runner(comptime IO: type) type {
     };
 }
 
-fn run(comptime IO: type, io: *IO, dir: posix.fd_t, seed: u64) !Coverage {
+const Outcome = struct { coverage: Coverage, trace: u64 };
+
+fn run(comptime IO: type, io: *IO, dir: posix.fd_t, seed: u64) !Outcome {
     const R = Runner(IO);
     const slots = try testing.allocator.alloc(R.Slot, 24);
     defer testing.allocator.free(slots);
@@ -638,24 +697,24 @@ fn run(comptime IO: type, io: *IO, dir: posix.fd_t, seed: u64) !Coverage {
         // The kernel may still use the slots, so there is no safe way on.
         std.process.abort();
     };
-    return runner.coverage;
+    return .{ .coverage = runner.coverage, .trace = runner.trace.final() };
 }
 
-fn runSim(seed: u64) !Coverage {
+fn runSim(seed: u64) !Outcome {
     var io = try SimIO.init(testing.allocator, .{
         .seed = seed,
         .recv_queue_capacity_bytes = 8 * 1024,
         .faults = .{ .connect_stall_probability = 0.1 },
     });
     defer io.deinit();
-    const coverage = try run(SimIO, &io, posix.AT.FDCWD, seed);
+    const outcome = try run(SimIO, &io, posix.AT.FDCWD, seed);
     io.checkAllReturned();
-    return coverage;
+    return outcome;
 }
 
 test "every backend keeps the contract, and SimIO can do what the others do" {
     var simulated = Coverage.empty;
-    for (0..200) |seed| simulated.setUnion(try runSim(seed));
+    for (0..200) |seed| simulated.setUnion((try runSim(seed)).coverage);
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -667,7 +726,7 @@ test "every backend keeps the contract, and SimIO can do what the others do" {
             else
                 try IO.init(testing.allocator, .{});
             defer io.deinit();
-            seen.setUnion(try run(IO, &io, tmp.dir.handle, seed));
+            seen.setUnion((try run(IO, &io, tmp.dir.handle, seed)).coverage);
         }
         var missing = seen.differenceWith(simulated).iterator();
         var kinder = false;
@@ -676,9 +735,10 @@ test "every backend keeps the contract, and SimIO can do what the others do" {
             std.debug.print("{s} did what SimIO never does: {s}\n", .{ @typeName(IO), @tagName(what) });
         }
         try testing.expect(!kinder);
-        if (false) {
-            var it = seen.complement().iterator();
-            while (it.next()) |what| std.debug.print("{s} never: {s}\n", .{ @typeName(IO), @tagName(what) });
-        }
     }
+}
+
+test "the same seed gives the same run" {
+    for (0..20) |seed| try testing.expectEqual((try runSim(seed)).trace, (try runSim(seed)).trace);
+    try testing.expect((try runSim(1)).trace != (try runSim(2)).trace);
 }

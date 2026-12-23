@@ -156,6 +156,8 @@ pub const FaultConfig = struct {
     recv_latency_ns: u64 = 0,
     /// Added to every send delivery time.
     send_latency_ns: u64 = 0,
+    /// Added to every disk read delivery time.
+    read_latency_ns: u64 = 0,
     /// Added to every disk write delivery time (simulates slow disk).
     write_latency_ns: u64 = 0,
     /// Random jitter added to each completion's deadline. 0 disables.
@@ -199,6 +201,13 @@ pub const Hostility = struct {
     spurious_error: f32 = 0,
     /// Lose, or duplicate, a datagram.
     datagram_loss: f32 = 0,
+    /// Give a new descriptor the lowest number that was closed before, as
+    /// the kernel does. Otherwise it gets a number that was never used, and
+    /// then `SimIO` notices when somebody still uses the old one.
+    fd_reuse: f32 = 0,
+    /// After a failed fsync, reads still return the lost bytes from the page
+    /// cache, as on ext4 and XFS. Otherwise the bytes are gone at once.
+    stale_cache: f32 = 0,
 
     /// A tidy kernel, for tests that check the exact behaviour of `SimIO`.
     pub const none: Hostility = .{};
@@ -212,6 +221,8 @@ pub const Hostility = struct {
         .short_file = 0.05,
         .cancel_loses = 0.5,
         .inline_callback = 0.2,
+        .fd_reuse = 0.5,
+        .stale_cache = 1,
     };
 
     /// Also fails operations. Only for simulations that check safety, or
@@ -223,8 +234,23 @@ pub const Hostility = struct {
         h.submit_failure = 0.02;
         h.spurious_error = 0.02;
         h.datagram_loss = 0.1;
+        h.fd_reuse = 1;
         break :blk h;
     };
+};
+
+/// Scripted fault for one fd, so a test can break one torrent's disk while
+/// the others stay healthy. `FaultConfig` probabilities apply to every fd.
+pub const FdFault = struct {
+    read: ?anyerror = null,
+    write: ?anyerror = null,
+    fsync: ?anyerror = null,
+    /// A write transfers at most this many bytes.
+    max_write: usize = std.math.maxInt(usize),
+    /// The fault heals after this many failed ops.
+    remaining: u32 = std.math.maxInt(u32),
+    /// Number of ops that have failed so far.
+    hits: u32 = 0,
 };
 
 pub const Config = struct {
@@ -339,10 +365,7 @@ const RecvQueue = struct {
 
 pub const SimSocket = struct {
     in_use: bool = false,
-    /// The descriptor is closed.
     closed: bool = false,
-    /// The socket is closed as well: nothing is in flight on it any more.
-    shut: bool = false,
     datagram: bool = false,
     listening: bool = false,
     fd: posix.fd_t = -1,
@@ -403,7 +426,34 @@ const SimPipe = struct {
 /// First descriptor that `SimIO` hands out. It is larger than any descriptor
 /// the test process is likely to have open. Numbers are never used twice, so
 /// a descriptor that is used after it was closed can be recognised.
-const first_fd: posix.fd_t = 1000;
+/// The simulated kernels of this thread. Each hands out its own range of
+/// descriptors, so a number shows whose it is.
+threadlocal var kernels: [16]struct { used: bool = false, io: ?*SimIO = null } = @splat(.{});
+const fds_per_sim: posix.fd_t = 1_000_000;
+/// Above every number that the real kernel hands out.
+const first_sim_fd: posix.fd_t = 10_000_000;
+
+fn takeLiveIndex() ?usize {
+    for (&kernels, 0..) |*entry, i| {
+        if (entry.used) continue;
+        entry.* = .{ .used = true };
+        return i;
+    }
+    return null; // too many to watch
+}
+
+/// Called for every descriptor that is closed without the IO backend, for
+/// example by `File.close`. Returns true if the descriptor was simulated.
+fn closedOutside(fd: posix.fd_t) bool {
+    for (&kernels) |*entry| {
+        const io = entry.io orelse continue;
+        io.checkUnused(fd, null);
+        if (!io.open_fds.contains(fd)) continue;
+        io.endFd(fd);
+        return true;
+    }
+    return false;
+}
 
 /// Local ports for sockets that did not ask for one.
 const first_ephemeral_port: u16 = 40_000;
@@ -690,7 +740,13 @@ pub const SimIO = struct {
     /// Descriptors handed out by `socket`, `accept` and `openat` that were
     /// not closed yet, with the operation that made them.
     open_fds: std.AutoArrayHashMapUnmanaged(posix.fd_t, OpenFd) = .empty,
-    next_fd: posix.fd_t = first_fd,
+    /// Descriptors of the real kernel that the code under test polls, such as
+    /// an eventfd. `closeSocket` really closes them.
+    real_fds: std.AutoHashMapUnmanaged(posix.fd_t, void) = .empty,
+    next_fd: posix.fd_t,
+    first_fd: posix.fd_t,
+    /// Position in `kernels`.
+    live_index: ?usize,
     next_port: u16 = first_ephemeral_port,
     /// Once a simulation has a listener, addresses are taken seriously: a
     /// connect to an address without a listener is refused.
@@ -731,6 +787,7 @@ pub const SimIO = struct {
     /// public API. Bytes are owned by SimIO (`setFileBytes` copies); the
     /// caller may free its source slice immediately after the call.
     file_state: std.AutoHashMap(posix.fd_t, SimFile),
+    fd_faults: std.AutoHashMapUnmanaged(posix.fd_t, FdFault) = .empty,
 
     /// Minimal virtual namespace for fd-relative directory ops. Keys are
     /// normalized path strings owned by SimIO; fd handles opened through
@@ -803,8 +860,15 @@ pub const SimIO = struct {
             head = i;
         }
 
+        const live_index = takeLiveIndex();
+        const own_fds = first_sim_fd + fds_per_sim * @as(posix.fd_t, @intCast(live_index orelse kernels.len));
+        if (builtin.is_test) posix.close_observer = closedOutside;
+
         var self = SimIO{
             .allocator = allocator,
+            .next_fd = own_fds,
+            .first_fd = own_fds,
+            .live_index = live_index,
             .rng = std.Random.DefaultPrng.init(config.seed),
             .hostile_rng = std.Random.DefaultPrng.init(config.seed ^ 0x9e37_79b9_7f4a_7c15),
             .config = config,
@@ -830,6 +894,7 @@ pub const SimIO = struct {
     /// operations (contract item 9) before it frees their memory.
     pub fn deinit(self: *SimIO) void {
         self.checkNothingLent();
+        if (self.live_index) |i| kernels[i] = .{};
         self.loans.deinit(loan_allocator);
         self.loan_index.deinit(loan_allocator);
         self.fd_slots.deinit(self.allocator);
@@ -842,6 +907,7 @@ pub const SimIO = struct {
         var it = self.file_state.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.file_state.deinit();
+        self.fd_faults.deinit(self.allocator);
         var path_file_it = self.path_file_state.iterator();
         while (path_file_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -859,6 +925,7 @@ pub const SimIO = struct {
         self.fd_paths.deinit();
         self.fd_dir_offsets.deinit();
         self.closed_fds.deinit();
+        self.real_fds.deinit(self.allocator);
         for (self.pipe_states.items) |pipe| {
             pipe.deinit(self.allocator);
             self.allocator.destroy(pipe);
@@ -926,6 +993,25 @@ pub const SimIO = struct {
         _ = self.closed_fds.remove(fd);
         const sf = try self.getOrPutFileStateForFd(fd);
         try self.resetFileBytes(sf, bytes);
+    }
+
+    /// Make ops on `fd` fail with the errors named in `fault`. Replaces any
+    /// earlier fault for the fd; pass `.{}` to heal it.
+    pub fn setFdFault(self: *SimIO, fd: posix.fd_t, fault: FdFault) !void {
+        try self.fd_faults.put(self.allocator, fd, fault);
+    }
+
+    pub fn fdFaultHits(self: *const SimIO, fd: posix.fd_t) u32 {
+        return if (self.fd_faults.get(fd)) |fault| fault.hits else 0;
+    }
+
+    fn takeFdFault(self: *SimIO, fd: posix.fd_t, comptime op: []const u8) ?anyerror {
+        const fault = self.fd_faults.getPtr(fd) orelse return null;
+        const err = @field(fault, op) orelse return null;
+        if (fault.remaining == 0) return null;
+        fault.remaining -= 1;
+        fault.hits += 1;
+        return err;
     }
 
     /// Drop every fd's pending (un-fsynced) bytes; durable bytes stay.
@@ -1006,6 +1092,7 @@ pub const SimIO = struct {
     /// Time does not advance, so completions that are due later do not count.
     pub fn tick(self: *SimIO, wait_at_least: u32) !void {
         assert(!self.in_tick); // no recursive ticks
+        self.noteAddress();
         for (self.loans.items) |*loan| verifyLoan(loan, false);
 
         // Pre-tick hook (BUGGIFY harness entry-point). Fires before the
@@ -1020,6 +1107,7 @@ pub const SimIO = struct {
 
         while (true) {
             self.delivery_tick +%= 1;
+            self.wakePolls();
             // Cap ops processed per tick (Config.max_ops_per_tick). See
             // Config docstring for rationale.
             var ops: u32 = 0;
@@ -1049,9 +1137,7 @@ pub const SimIO = struct {
 
         // Like io_uring, a multishot accept is still in flight while its
         // callback runs.
-        if (live.op == .accept and live.op.accept.multishot and live.op.accept.addr == null) {
-            if (newFdIn(result) != null) return self.deliverMultishot(c, result);
-        }
+        if (isMultishot(live.op) and newFdIn(result) != null) return self.deliverMultishot(c, result);
 
         var loan = live.*;
         self.forgetWaiter(c, loan.op);
@@ -1072,14 +1158,18 @@ pub const SimIO = struct {
         const loan = self.loanOf(c).?;
         const serial = loan.serial;
         const callback = loan.callback;
-        self.parkUntilWoken(c);
-        const slot = self.slotForFd(loan.op.accept.fd).?;
-        if (self.sockets[slot].backlog.items.len > 0) self.completeAccept(slot);
+        const fd = loan.op.accept.fd;
+        if (loan.ending) {
+            self.scheduleCloseReset(c, cancelResultFor(loan.op));
+        } else {
+            self.parkUntilWoken(c);
+            self.completeAccept(self.slotForFd(fd).?);
+        }
 
         if (callback(c.userdata, c, result) == .rearm) return;
         const after = self.loanOf(c) orelse return;
         // The kernel would go on accepting connections that nobody expects.
-        if (after.serial == serial and !after.fd_closed) {
+        if (after.serial == serial and !after.ending) {
             after.fail("its callback returned .disarm, which does not end a multishot accept", .{});
         }
     }
@@ -1250,6 +1340,7 @@ pub const SimIO = struct {
     /// Initialise a completion for a new submission and lend its memory to
     /// the kernel. Nothing is borrowed if this fails.
     fn armCompletion(self: *SimIO, c: *Completion, op: Operation, ud: ?*anyopaque, cb: Callback) !void {
+        self.noteAddress();
         if (self.loanOf(c)) |loan| loan.fail("{t} was submitted on the same completion", .{op});
         const st = simState(c);
         if (st.in_flight != 0) std.debug.panic(
@@ -1430,10 +1521,47 @@ pub const SimIO = struct {
         return min + self.rng.random().uintLessThan(u32, span + 1);
     }
 
-    /// Every descriptor is new, so a stale one never works by accident.
     fn newFd(self: *SimIO) posix.fd_t {
+        if (self.chance(self.config.hostility.fd_reuse)) {
+            if (self.lowestClosedFd()) |fd| {
+                _ = self.closed_fds.remove(fd);
+                // Nothing may be left of the old owner.
+                if (self.file_state.fetchRemove(fd)) |kv| {
+                    var file = kv.value;
+                    file.deinit(self.allocator);
+                }
+                _ = self.fd_faults.remove(fd);
+                if (self.fd_slots.fetchRemove(fd)) |kv| self.sockets[kv.value].fd = -1;
+                return fd;
+            }
+        }
         defer self.next_fd += 1;
+        assert(self.next_fd < self.first_fd + fds_per_sim);
         return self.next_fd;
+    }
+
+    fn lowestClosedFd(self: *const SimIO) ?posix.fd_t {
+        var lowest: ?posix.fd_t = null;
+        var it = self.closed_fds.keyIterator();
+        while (it.next()) |fd| {
+            if (fd.* < self.first_fd or fd.* >= self.next_fd) continue; // the test made it up
+            if (lowest == null or fd.* < lowest.?) lowest = fd.*;
+        }
+        return lowest;
+    }
+
+    /// The owner may move a `SimIO` until it is used.
+    fn noteAddress(self: *SimIO) void {
+        if (self.live_index) |i| kernels[i].io = self;
+    }
+
+    /// Panic if an operation other than `except` still needs `fd`. It may
+    /// look the number up late, and find a file that was opened meanwhile.
+    fn checkUnused(self: *const SimIO, fd: posix.fd_t, except: ?*const Completion) void {
+        for (self.loans.items) |*loan| {
+            if (loan.completion == except or loan.fd_closed or !usesFd(loan.op, fd)) continue;
+            loan.fail("fd {d} was closed", .{fd});
+        }
     }
 
     fn putFsNode(self: *SimIO, path: []const u8, kind: SimFsKind) !void {
@@ -1644,7 +1772,7 @@ pub const SimIO = struct {
     fn releaseSocketSlot(self: *SimIO, slot: u32) void {
         const sock = &self.sockets[slot];
         assert(sock.in_use);
-        _ = self.fd_slots.remove(sock.fd);
+        if (sock.fd >= 0) _ = self.fd_slots.remove(sock.fd);
         clearDatagrams(self.allocator, sock);
         sock.datagrams.deinit(self.allocator);
         sock.backlog.deinit(self.allocator);
@@ -1735,12 +1863,12 @@ pub const SimIO = struct {
         var ended: std.ArrayListUnmanaged(Ended) = .empty;
         defer ended.deinit(loan_allocator);
         for (self.loans.items) |*loan| {
-            if (!usesFd(loan.op, fd)) continue;
+            if (loan.fd_closed or !usesFd(loan.op, fd)) continue;
             loan.fd_closed = true;
             ended.append(loan_allocator, .{ .completion = loan.completion, .serial = loan.serial }) catch @panic("out of memory");
         }
         for (ended.items) |e| _ = self.tryCancel(e.completion);
-        self.endFd(fd, true);
+        self.endFd(fd);
 
         // Everything is in its final state now, so callbacks can run.
         for (ended.items) |e| {
@@ -1749,38 +1877,31 @@ pub const SimIO = struct {
         }
     }
 
-    /// Forget a descriptor. A receive or accept in flight keeps the socket
-    /// itself open, unless `force` is set.
-    fn endFd(self: *SimIO, fd: posix.fd_t, force: bool) void {
+    /// Forget a descriptor that nothing uses any more.
+    fn endFd(self: *SimIO, fd: posix.fd_t) void {
         self.settleFiles();
-        self.closed_fds.put(fd, {}) catch @panic("out of memory");
+        if (self.real_fds.remove(fd)) {
+            _ = std.c.close(fd);
+        } else self.closed_fds.put(fd, {}) catch @panic("out of memory");
         _ = self.open_fds.swapRemove(fd);
         if (self.fd_paths.fetchRemove(fd)) |kv| {
             self.allocator.free(kv.value);
             _ = self.fd_dir_offsets.remove(fd);
         }
         _ = self.closePipeEndpoint(fd);
-        if (self.slotForFd(fd)) |slot| {
-            self.sockets[slot].closed = true;
-            if (force or !isBusy(&self.sockets[slot])) self.shutSlot(slot);
-        }
+        if (self.slotForFd(fd)) |slot| self.shutSlot(slot);
     }
 
-    fn isBusy(sock: *const SimSocket) bool {
-        return sock.receiver != null or sock.acceptor != null or sock.parked_sends > 0;
-    }
-
-    /// The last reference to a socket is gone: tell the other side.
+    /// The socket is gone: tell the other side.
     fn shutSlot(self: *SimIO, slot: u32) void {
         const sock = &self.sockets[slot];
         sock.closed = true;
         while (sock.backlog.pop()) |waiting| self.shutSlot(waiting);
-        sock.shut = true;
 
         const partner_index = sock.partner_index;
         if (partner_index == sentinel_index) return self.releaseSocketSlot(slot);
         const partner = &self.sockets[partner_index];
-        if (partner.shut) {
+        if (partner.closed) {
             self.releaseSocketSlot(slot);
             self.releaseSocketSlot(partner_index);
             return;
@@ -1796,14 +1917,13 @@ pub const SimIO = struct {
         const sock = &self.sockets[slot];
         if (sock.receiver == c) sock.receiver = null;
         if (sock.acceptor == c) sock.acceptor = null;
-        if (sock.closed and !sock.shut and !isBusy(sock)) self.shutSlot(slot);
     }
 
     fn isReadable(self: *SimIO, slot: u32) bool {
         const sock = &self.sockets[slot];
         if (sock.datagram) return sock.datagrams.items.len > 0 or sock.refused;
         const partner = self.partnerOf(slot) orelse return true; // not connected
-        return sock.recv_queue.count > 0 or partner.shut;
+        return sock.recv_queue.count > 0 or partner.closed;
     }
 
     /// Finish the receive that waits on `slot`, if there is something for it.
@@ -1828,7 +1948,7 @@ pub const SimIO = struct {
             var first: ?*Loan = null;
             for (self.loans.items) |*loan| {
                 if (loan.op != .send and loan.op != .sendmsg) continue;
-                if (loan.heap_index != null or !usesFd(loan.op, sock.fd)) continue;
+                if (loan.heap_index != null or loan.fd_closed or !usesFd(loan.op, sock.fd)) continue;
                 if (first == null or loan.serial < first.?.serial) first = loan;
             }
             const loan = first.?;
@@ -1996,16 +2116,17 @@ pub const SimIO = struct {
 
     // ── Public submission methods (interface) ─────────────
 
-    /// Like IORING_OP_CLOSE, this does not end a recv in flight on the
-    /// socket: it keeps the socket open and can still fill its buffer.
+    /// The descriptor must have nothing in flight. IORING_OP_CLOSE ends
+    /// nothing: a recv goes on, and can still fill its buffer.
     pub fn close(self: *SimIO, op: ifc.CloseOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .close = op }, ud, cb);
+        self.checkUnused(op.fd, c);
         const known = self.open_fds.contains(op.fd) or self.fd_paths.contains(op.fd) or
             self.pipe_endpoints.contains(op.fd) or self.fd_slots.contains(op.fd) or self.file_state.contains(op.fd);
         if (!known) return self.schedule(c, .{ .close = error.BadFileDescriptor }, 0);
 
         // The descriptor is gone even when close reports an error.
-        self.endFd(op.fd, false);
+        self.endFd(op.fd);
         const failed = self.rng.random().float(f32) < self.config.faults.close_error_probability;
         self.schedule(c, .{ .close = if (failed) error.InputOutput else {} }, 0);
     }
@@ -2068,7 +2189,7 @@ pub const SimIO = struct {
 
     pub fn read(self: *SimIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .read = op }, ud, cb);
-        self.startEffect(c, 0);
+        self.startEffect(c, self.config.faults.read_latency_ns);
     }
 
     pub fn write(self: *SimIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -2149,6 +2270,7 @@ pub const SimIO = struct {
     }
 
     fn doRead(self: *SimIO, op: ifc.ReadOp) anyerror!usize {
+        if (self.takeFdFault(op.fd, "read")) |err| return err;
         const r = self.rng.random();
         // Fault injection is the higher-priority signal: when both a
         // registered content map and a fault probability fire, the fault
@@ -2176,6 +2298,7 @@ pub const SimIO = struct {
     }
 
     fn doWrite(self: *SimIO, op: ifc.WriteOp) anyerror!usize {
+        if (self.takeFdFault(op.fd, "write")) |err| return err;
         const r = self.rng.random();
         if (r.float(f32) < self.config.faults.write_error_probability) {
             return error.NoSpaceLeft;
@@ -2189,8 +2312,10 @@ pub const SimIO = struct {
         // We populate the SimFile even when the caller has not previously
         // called `setFileBytes` so that a fully-write-driven test still
         // exercises the durability model end-to-end.
+        const max_write = if (self.fd_faults.get(op.fd)) |fault| fault.max_write else op.buf.len;
+        const buf = op.buf[0..@min(op.buf.len, max_write)];
         const off: usize = @intCast(op.offset);
-        const bytes = op.buf[0..self.shorten(op.buf.len, self.config.hostility.short_file)];
+        const bytes = buf[0..self.shorten(buf.len, self.config.hostility.short_file)];
         const end: usize = off + bytes.len;
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             // Out of memory while creating the entry — surface as EIO
@@ -2211,10 +2336,14 @@ pub const SimIO = struct {
 
     fn doFsync(self: *SimIO, op: ifc.FsyncOp) anyerror!void {
         const r = self.rng.random();
-        if (r.float(f32) < self.config.faults.fsync_error_probability) {
-            const failed = self.fileStatePtrForFd(op.fd) catch null;
-            if (failed) |sf| sf.losePending();
-            return error.InputOutput;
+        var fault: ?anyerror = null;
+        if (r.float(f32) < self.config.faults.fsync_error_probability) fault = error.InputOutput;
+        if (self.takeFdFault(op.fd, "fsync")) |err| fault = err;
+        if (fault) |err| {
+            if (self.fileStatePtrForFd(op.fd) catch null) |sf| {
+                if (self.rng.random().float(f32) < self.config.hostility.stale_cache) sf.losePending() else sf.dropPending();
+            }
+            return err;
         }
         // Success: promote dirty pending bytes into durable. This is
         // the kernel-pagecache barrier the daemon is supposed to wait
@@ -2782,7 +2911,45 @@ pub const SimIO = struct {
 
     pub fn poll(self: *SimIO, op: ifc.PollOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .poll = op }, ud, cb);
-        self.schedule(c, .{ .poll = @as(u32, 0) }, 0);
+        self.parkUntilWoken(c);
+        self.wakePoll(self.loanOf(c).?);
+    }
+
+    fn wakePolls(self: *SimIO) void {
+        for (self.loans.items) |*loan| {
+            if (loan.op == .poll) self.wakePoll(loan);
+        }
+    }
+
+    fn wakePoll(self: *SimIO, loan: *const Loan) void {
+        const idx = loan.heap_index orelse return;
+        if (self.pending[idx].deadline_ns != std.math.maxInt(u64)) return; // has a result
+        const events = self.readyEvents(loan.op.poll);
+        if (events == 0) return;
+        const c = loan.completion;
+        _ = self.removeAt(idx);
+        self.schedule(c, .{ .poll = events }, 0);
+    }
+
+    fn readyEvents(self: *SimIO, op: ifc.PollOp) u32 {
+        if (self.slotForFd(op.fd)) |slot| {
+            var events: u32 = 0;
+            if (self.isReadable(slot)) events |= posix.POLL.IN;
+            if (self.partnerOf(slot)) |partner| {
+                if (partner.closed) events |= posix.POLL.HUP;
+                if (partner.recv_queue.count < partner.recv_queue.buf.len) events |= posix.POLL.OUT;
+            } else events |= posix.POLL.OUT;
+            return events & (op.events | @as(u32, posix.POLL.HUP));
+        }
+        if (op.fd >= self.first_fd) return op.events; // a file is always ready
+        // Not one of ours, such as an eventfd that a thread writes to.
+        var fds = [_]std.posix.pollfd{.{ .fd = op.fd, .events = @intCast(op.events), .revents = 0 }};
+        _ = std.posix.poll(&fds, 0) catch return 0;
+        const revents: u16 = @bitCast(fds[0].revents);
+        if (revents & @as(u16, @bitCast(@as(i16, posix.POLL.NVAL))) == 0) {
+            self.real_fds.put(self.allocator, op.fd, {}) catch @panic("out of memory");
+        }
+        return revents;
     }
 
     /// Result of a BUGGIFY fault injection — describes the op kind that
@@ -2854,6 +3021,13 @@ pub const SimIO = struct {
         const op = loan.op;
         if (loan.heap_index) |idx| {
             if (self.pending[idx].result != null) {
+                if (isMultishot(op) and newFdIn(self.pending[idx].result.?) != null) {
+                    // It ends after it has delivered this connection.
+                    loan.ending = true;
+                    self.expedite(idx);
+                    self.forgetWaiter(c, op);
+                    return true;
+                }
                 if (self.isTooLateToCancel(idx)) {
                     self.expedite(idx);
                     return false;
@@ -2895,6 +3069,10 @@ pub const SimIO = struct {
         return self.chance(self.config.hostility.cancel_loses);
     }
 };
+
+fn isMultishot(op: Operation) bool {
+    return op == .accept and op.accept.multishot and op.accept.addr == null;
+}
 
 fn usesFd(op: Operation, fd: posix.fd_t) bool {
     const fds = kernel_loans.fdsOf(op);

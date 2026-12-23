@@ -1393,14 +1393,18 @@ fn simOpen(io: *SimIO, path: [:0]const u8, flags: posix.O, mode: posix.mode_t) !
     };
 }
 
-fn simWrite(io: *SimIO, fd: posix.fd_t, offset: u64, bytes: []const u8) !void {
+fn simWrite(io: *SimIO, fd: posix.fd_t, offset: u64, bytes: []const u8) anyerror!void {
     var c = Completion{};
     var ctx = SimCtx{};
     try io.write(.{ .fd = fd, .buf = bytes, .offset = offset }, &c, &ctx, simCallback);
     try io.tick(1);
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     switch (ctx.result.?) {
-        .write => |r| try testing.expectEqual(bytes.len, try r),
+        .write => |r| {
+            // A write may be short.
+            const written = try r;
+            if (written < bytes.len) try simWrite(io, fd, offset + written, bytes[written..]);
+        },
         else => return error.UnexpectedMoveJobCompletion,
     }
 }

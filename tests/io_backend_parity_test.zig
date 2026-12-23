@@ -29,6 +29,7 @@ const ready_backends = if (is_linux)
 else
     .{ KqueuePosixIO, KqueueMmapIO };
 
+const BlockingOpPool = varuna.io.posix_file_pool.BlockingOpPool;
 const Completion = ifc.Completion;
 const Result = ifc.Result;
 const CallbackAction = ifc.CallbackAction;
@@ -814,6 +815,39 @@ test "RealIO queues more operations than its ring has entries" {
     var completions: [5]Completion = @splat(.{});
     for (&completions) |*c| try io.timeout(.{ .ns = 1 }, c, &counter, counterCallback);
     while (counter.fires < completions.len) try io.tick(1);
+}
+
+fn setsockoptIsHeld(pool: *BlockingOpPool) void {
+    pool.held_op.store(@backingInt(@as(std.meta.Tag(varuna.io.posix_file_pool.BlockingOp), .setsockopt)), .release);
+}
+
+fn releaseLater(pool: *BlockingOpPool) void {
+    thread.sleep(100 * std.time.ns_per_ms);
+    pool.held_op.store(std.math.maxInt(u8), .release);
+}
+
+test "the event loop keeps its peers until the pool has read their socket options" {
+    inline for (ready_backends) |IO| {
+        const EventLoop = varuna.io.event_loop.EventLoopOf(IO);
+        var el = try EventLoop.initBareWithIO(testing.allocator, try IO.init(testing.allocator, .{}), 0);
+        const pool = el.io.pool;
+        const no_fds = [_]posix.fd_t{};
+        const torrent = try el.addTorrentContext(.{
+            .shared_fds = no_fds[0..],
+            .info_hash = @splat(1),
+            .peer_id = @splat(2),
+        });
+        setsockoptIsHeld(pool);
+        const slot = try el.addPeerForTorrent(try net.Address.parseIp4("127.0.0.1", 6882), torrent);
+        // A worker has the operation now, so it cannot be canceled any more.
+        while (el.peers[slot].fd < 0 or !pool.uses(el.peers[slot].fd) or pool.in_flight.load(.acquire) == 0) {
+            try el.io.tick(0);
+            thread.sleep(std.time.ns_per_ms);
+        }
+        const releaser = try std.Thread.spawn(.{}, releaseLater, .{pool});
+        el.deinit();
+        releaser.join();
+    }
 }
 
 test "every backend reports OperationNotFound for stray cancels" {

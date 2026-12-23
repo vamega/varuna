@@ -175,6 +175,9 @@ pub fn initOneshot(allocator: std.mem.Allocator) !RealIO {
 }
 
 pub fn initOneshotFor(comptime IO: type, allocator: std.mem.Allocator) !IO {
+    // Lets simulated `TorrentSession`s start; their faults are injected on
+    // the event loop's SimIO.
+    if (IO == SimBackend) return IO.init(allocator, .{});
     return initWithCapacityFor(IO, allocator, 16);
 }
 

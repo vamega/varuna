@@ -4,7 +4,7 @@
 //! timer with synthetic torrents to verify:
 //!
 //!   * Dirty-write tracking on `TorrentContext.dirty_writes_since_sync`
-//!     bumps from `peer_handler.handleDiskWriteResult` and decrements
+//!     bumps from `disk_io.finishWriteSpan` and decrements
 //!     after a sync sweep drains.
 //!   * `submitTorrentSync` submits one fsync per non-skipped fd in
 //!     `tc.shared_fds`, marks `sync_in_flight` while sweeping, and

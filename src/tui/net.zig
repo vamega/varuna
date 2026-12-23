@@ -85,10 +85,7 @@ pub const Net = struct {
         };
         const result = try api.decode(arena, request.kind, response.status, response.body);
         if (result == .login_ok) {
-            const cookie = response.headerValue("set-cookie") orelse "";
-            const at = std.mem.indexOf(u8, cookie, "SID=") orelse return .{ .login_failed = "The daemon sent no session." };
-            const value = cookie[at + 4 ..];
-            const sid = value[0 .. std.mem.indexOfScalar(u8, value, ';') orelse value.len];
+            const sid = api_client.sidFromSetCookie(response.headers) orelse return .{ .login_failed = "The daemon sent no session." };
             if (sid.len > self.sid.len) return .{ .login_failed = "The daemon sent a session that is too long." };
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -99,19 +96,21 @@ pub const Net = struct {
     }
 
     fn exchange(self: *Net, arena: Allocator, request: api.Request, path: []const u8, body: []const u8, content_type: []const u8) !api_client.Response {
-        var client: api_client.Client = .init(arena, self.host, self.port);
-        {
+        var client: api_client.Client = .{ .arena = arena, .host = self.host, .port = self.port };
+        if (request.kind != .login) {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.sid_len > 0) client.sid = try arena.dupe(u8, self.sid[0..self.sid_len]);
         }
-        return client.request(.{
-            .method = @tagName(request.method),
+        const reply = try client.send(.{
+            .method = if (request.method == .POST) .POST else .GET,
             .path = path,
             .body = body,
             .content_type = if (request.method == .POST) content_type else null,
-            .authenticated = request.kind != .login,
         });
+        return switch (reply) {
+            inline else => |response| response,
+        };
     }
 };
 

@@ -131,7 +131,7 @@ const Exchange = struct {
     }
 };
 
-fn sidFromSetCookie(headers: []const u8) ?[]const u8 {
+pub fn sidFromSetCookie(headers: []const u8) ?[]const u8 {
     var it = http_text.HeaderIterator.init(headers);
     while (it.next()) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, "set-cookie")) continue;

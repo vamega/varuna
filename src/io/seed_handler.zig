@@ -8,7 +8,7 @@ const PieceBuffer = buffer_pools.PieceBuffer;
 const VectoredSendState = buffer_pools.VectoredSendState;
 const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const utp_handler = @import("utp_handler.zig");
-const io_interface = @import("io_interface.zig");
+const disk_io = @import("disk_io.zig");
 
 // ── Piece upload (seed mode) ─────────────────────────
 
@@ -24,46 +24,6 @@ fn findPendingSeedReadIndex(items: anytype, read_id: u32) ?usize {
         if (pr.read_id == read_id) return i;
     }
     return null;
-}
-
-/// Per-span read tracking for seed disk reads on the io_interface
-/// backend. Heap-allocated; one per submitted span, freed by
-/// `seedReadComplete`. Carries the (read_id, span_index) that the legacy
-/// path packed into `user_data.context` so the callback can find the
-/// owning PendingPieceRead.
-fn SeedReadOpOf(comptime EL: type) type {
-    return struct {
-        completion: io_interface.Completion = .{},
-        el: *EL,
-        read_id: u32,
-        span_index: usize,
-    };
-}
-
-fn seedReadCompleteFor(comptime EL: type) io_interface.Callback {
-    return struct {
-        fn cb(
-            userdata: ?*anyopaque,
-            _: *io_interface.Completion,
-            result: io_interface.Result,
-        ) io_interface.CallbackAction {
-            const SeedReadOp = SeedReadOpOf(EL);
-            const op: *SeedReadOp = @ptrCast(@alignCast(userdata.?));
-            const res: i32 = switch (result) {
-                .read => |r| if (r) |n|
-                    std.math.cast(i32, n) orelse std.math.maxInt(i32)
-                else |_|
-                    -1,
-                else => -1,
-            };
-            const el = op.el;
-            const read_id = op.read_id;
-            const span_index = op.span_index;
-            el.allocator.destroy(op);
-            handleSeedReadResult(el, read_id, span_index, res);
-            return .disarm;
-        }
-    }.cb;
 }
 
 fn queuePieceBlockResponse(
@@ -253,6 +213,7 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
 
     const tc = self.getTorrentContext(peer.torrent_id) orelse return;
     const sess = tc.session orelse return;
+    if (tc.disk.failure != null) return;
 
     // Validate
     // Use per-torrent complete_pieces, falling back to global
@@ -265,8 +226,9 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
     if (@as(u64, block_offset) + @as(u64, block_length) > piece_size) return;
 
     // If piece is cached, queue for batched send (flushed after CQE dispatch)
-    if (self.cached_piece_index != null and self.cached_piece_index.? == piece_index) {
-        if (self.cached_piece_buffer) |cached_piece| {
+    if (self.cached_piece) |cached| {
+        if (cached.torrent_id == peer.torrent_id and cached.piece_index == piece_index) {
+            const cached_piece = self.cached_piece_buffer.?;
             queuePieceBlockResponse(self, slot, piece_index, block_offset, block_length, cached_piece) catch |err| {
                 log.warn("queue cached piece response: {s}", .{@errorName(err)});
             };
@@ -317,137 +279,89 @@ pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
         });
         return;
     };
-    const expected_read_lengths = self.allocator.alloc(u32, plan.spans.len) catch |err| {
-        log.warn("seed: expected read lengths alloc piece={d} spans={d} err={s}", .{
-            piece_index, plan.spans.len, @errorName(err),
-        });
-        self.releasePieceBuffer(piece_buffer);
-        return;
-    };
     const read_id = nextSeedReadId(self);
 
+    // The extra span held here keeps the entry alive until every span has
+    // been submitted, even if some fail at once.
     self.pending_reads.append(self.allocator, .{
         .read_id = read_id,
+        .torrent_id = peer.torrent_id,
         .slot = slot,
         .piece_index = piece_index,
         .block_offset = block_offset,
         .block_length = block_length,
         .piece_buffer = piece_buffer,
-        .reads_remaining = 0,
-        .submitted_span_count = 0,
-        .expected_read_lengths = expected_read_lengths,
+        .spans_remaining = 1,
     }) catch |err| {
         log.warn("seed: pending_reads.append err={s}; releasing buffer", .{@errorName(err)});
-        self.allocator.free(expected_read_lengths);
         self.releasePieceBuffer(piece_buffer);
         return;
     };
 
-    const pending_index = self.pending_reads.items.len - 1;
-    var submitted_reads: usize = 0;
-    const EL = @TypeOf(self.*);
-    const SeedReadOp = SeedReadOpOf(EL);
-
-    // Submit one backend read per span (all non-blocking) via the
-    // io_interface backend. Each span's SeedReadOp lives on the heap and
-    // carries (read_id, span_index) so the callback can locate the
-    // owning PendingPieceRead.
+    const DiskOp = disk_io.DiskOpOf(@TypeOf(self.*));
+    var ok = true;
     for (plan.spans) |span| {
-        const target = piece_buffer.buf[span.piece_offset .. span.piece_offset + span.length];
-        const op = self.allocator.create(SeedReadOp) catch |err| {
-            log.warn("seed read op alloc for piece {d}: {s}", .{ piece_index, @errorName(err) });
-            continue;
-        };
-        const submitted_index = submitted_reads;
-        op.* = .{ .el = self, .read_id = read_id, .span_index = submitted_index };
-        self.io.read(
-            .{ .fd = tc.shared_fds[span.file_index], .buf = target, .offset = span.file_offset },
-            &op.completion,
-            op,
-            seedReadCompleteFor(EL),
-        ) catch |err| {
-            log.warn("disk read submit for piece {d}: {s}", .{ piece_index, @errorName(err) });
-            self.allocator.destroy(op);
-            continue;
-        };
-        self.pending_reads.items[pending_index].expected_read_lengths[submitted_index] = @intCast(span.length);
-        submitted_reads += 1;
-    }
-
-    if (submitted_reads == 0) {
-        _ = self.pending_reads.pop();
-        self.allocator.free(expected_read_lengths);
-        self.releasePieceBuffer(piece_buffer);
-        return;
-    }
-
-    self.pending_reads.items[pending_index].reads_remaining = submitted_reads;
-    self.pending_reads.items[pending_index].submitted_span_count = submitted_reads;
-}
-
-fn destroyFailedPendingSeedRead(self: anytype, idx: usize, pending: anytype) void {
-    self.allocator.free(pending.expected_read_lengths);
-    self.releasePieceBuffer(pending.piece_buffer);
-    _ = self.pending_reads.swapRemove(idx);
-}
-
-fn markPendingSeedReadFailed(self: anytype, idx: usize, pending_in: anytype) void {
-    var pending = pending_in;
-    pending.read_failed = true;
-    if (pending.reads_remaining > 0) {
-        pending.reads_remaining -= 1;
-    }
-    if (pending.reads_remaining > 0) {
-        self.pending_reads.items[idx] = pending;
-        return;
-    }
-    destroyFailedPendingSeedRead(self, idx, pending);
-}
-
-fn handleSeedReadResult(self: anytype, read_id: u32, span_index: usize, res: i32) void {
-    const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
-    var pending = self.pending_reads.items[idx];
-    if (span_index >= pending.submitted_span_count) {
-        markPendingSeedReadFailed(self, idx, pending);
-        return;
-    }
-
-    if (res <= 0) {
-        markPendingSeedReadFailed(self, idx, pending);
-        return;
-    }
-
-    const expected_len = pending.expected_read_lengths[span_index];
-    const actual_len: u32 = @intCast(res);
-    if (actual_len != expected_len) {
-        markPendingSeedReadFailed(self, idx, pending);
-        return;
-    }
-
-    pending.reads_remaining -= 1;
-    if (pending.read_failed) {
-        if (pending.reads_remaining > 0) {
-            self.pending_reads.items[idx] = pending;
-            return;
+        const fd = tc.shared_fds[span.file_index];
+        if (fd < 0) {
+            // The piece reaches into a do_not_download file.
+            ok = false;
+            break;
         }
-        destroyFailedPendingSeedRead(self, idx, pending);
-        return;
+        const op = self.allocator.create(DiskOp) catch |err| {
+            log.warn("seed read op alloc for piece {d}: {s}", .{ piece_index, @errorName(err) });
+            ok = false;
+            break;
+        };
+        op.* = .{
+            .el = self,
+            .torrent_id = peer.torrent_id,
+            .piece_index = piece_index,
+            .file_index = span.file_index,
+            .fd = fd,
+            .offset = span.file_offset,
+            .data = .{ .read = piece_buffer.buf[span.piece_offset..][0..span.length] },
+            .owner_id = read_id,
+            .on_done = ReadSpanDone(@TypeOf(self.*)).call,
+        };
+        const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id).?;
+        self.pending_reads.items[idx].spans_remaining += 1;
+        op.submit();
     }
-    if (pending.reads_remaining > 0) {
-        self.pending_reads.items[idx] = pending;
-        return;
-    }
+    finishReadSpan(self, read_id, ok);
+}
 
-    // All spans read -- remove from pending list before queueing/sending.
-    _ = self.pending_reads.swapRemove(idx);
-    self.allocator.free(pending.expected_read_lengths);
+fn ReadSpanDone(comptime EL: type) type {
+    return struct {
+        fn call(self: *EL, read_id: u32, ok: bool) void {
+            finishReadSpan(self, read_id, ok);
+        }
+    };
+}
+
+/// Called once per span. When the last span is done the block
+/// is sent, or dropped if any span could not be read.
+fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
+    const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
+    const entry = &self.pending_reads.items[idx];
+    if (!ok) entry.read_failed = true;
+    entry.spans_remaining -= 1;
+    if (entry.spans_remaining > 0) return;
+
+    const pending = self.pending_reads.swapRemove(idx);
+    // The slot may have been given to another torrent's peer meanwhile.
+    if (pending.read_failed or self.peers[pending.slot].torrent_id != pending.torrent_id or
+        self.getTorrentContext(pending.torrent_id) == null)
+    {
+        self.releasePieceBuffer(pending.piece_buffer);
+        return;
+    }
 
     // Update cache
     if (self.cached_piece_buffer) |old| {
         deferCachedPieceBuffer(self, old);
     }
     self.cached_piece_buffer = pending.piece_buffer;
-    self.cached_piece_index = pending.piece_index;
+    self.cached_piece = .{ .torrent_id = pending.torrent_id, .piece_index = pending.piece_index };
 
     // Queue for batched send (flushed after CQE dispatch)
     queuePieceBlockResponse(
@@ -626,21 +540,23 @@ test "findPendingSeedReadIndex matches by unique read id" {
     const reads = [_]EventLoop.PendingPieceRead{
         .{
             .read_id = 11,
+            .torrent_id = 0,
             .slot = 3,
             .piece_index = 7,
             .block_offset = 0,
             .block_length = 16,
             .piece_buffer = &piece_a,
-            .reads_remaining = 1,
+            .spans_remaining = 1,
         },
         .{
             .read_id = 12,
+            .torrent_id = 0,
             .slot = 3,
             .piece_index = 7,
             .block_offset = 16,
             .block_length = 16,
             .piece_buffer = &piece_b,
-            .reads_remaining = 1,
+            .spans_remaining = 1,
         },
     };
 

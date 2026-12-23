@@ -19,7 +19,7 @@
 //! `EventLoopOf(SimIO)` with fault injection. The failure modes that come
 //! into scope here:
 //!
-//!   * Read EIO on a span — `recheck.handleReadCqe` must mark the slot
+//!   * Read EIO on a span — `recheck.finishRead` must mark the slot
 //!     `read_failed`, finish the slot (which frees `plan` + `buf`), and
 //!     advance the pipeline. Repeated EIOs across all 4 pipeline slots
 //!     must drain cleanly without leaks or double-free.
@@ -296,7 +296,7 @@ fn runOneSeed(seed: u64, opts: RunOpts) !SeedOutcome {
 // Per-op `FaultConfig.read_error_probability = 0.01` plus per-tick
 // `injectRandomFault` at p=0.05 over 32 seeds. The state machine has 4
 // pipeline slots; with these densities every seed sees a few read
-// failures, exercising `recheck.handleReadCqe`'s `read_failed` path
+// failures, exercising `recheck.finishRead`'s `read_failed` path
 // (slot cleanup, advance pipeline) and `submitNextPiece`'s
 // re-fill-after-failure logic without strangling forward progress.
 //

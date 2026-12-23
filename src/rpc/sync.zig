@@ -389,6 +389,7 @@ pub const PeerSyncState = struct {
 fn statsHash(stat: TorrentStats) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(std.mem.asBytes(&stat.state));
+    hasher.update(stat.error_msg orelse "");
     hasher.update(std.mem.asBytes(&stat.progress));
     hasher.update(std.mem.asBytes(&stat.download_speed));
     hasher.update(std.mem.asBytes(&stat.upload_speed));

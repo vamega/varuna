@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const io_backend = b.option(
         IoBackend,
         "io",
-        "IO backend: 'io_uring' (default, except on macOS; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O), 'kqueue_posix' (default on macOS) / 'kqueue_mmap' (macOS/BSD), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
+        "IO backend: 'io_uring' (default, except on macOS; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O; a disk error can kill the whole daemon with SIGBUS), 'kqueue_posix' (default on macOS) / 'kqueue_mmap' (macOS/BSD; the mmap one has the same SIGBUS risk), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
     ) orelse if (target.result.os.tag == .macos) IoBackend.kqueue_posix else IoBackend.io_uring;
 
     const cares_mode = b.option(
@@ -319,6 +319,31 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = test_filters,
     });
+    // A few seeds in the full suite, and many in the step of their own.
+    const sim_first_seed = b.option(u64, "sim-first-seed", "First seed of the executor simulations") orelse 0;
+    const sim_seeds = b.option(u64, "sim-seeds", "Number of seeds of the executor simulations");
+    const sim_verbose = b.option(bool, "sim-verbose", "Print each seed of the executor simulations") orelse false;
+    const few_seeds = b.addOptions();
+    const many_seeds = b.addOptions();
+    for ([_]*std.Build.Step.Options{ few_seeds, many_seeds }, [_]u64{ 10, 500 }) |sim_options, seeds| {
+        sim_options.addOption(u64, "first_seed", sim_first_seed);
+        sim_options.addOption(u64, "seeds", sim_seeds orelse seeds);
+        sim_options.addOption(bool, "verbose", sim_verbose);
+    }
+    combined_tests.root_module.addOptions("sim_options", few_seeds);
+    const sim_executor_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/sim_executors_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &varuna_import,
+        }),
+        .filters = test_filters,
+    });
+    sim_executor_tests.root_module.addOptions("sim_options", many_seeds);
+    const test_sim_executors_step = b.step("test-sim-executors", "Simulate HTTP, UDP, DNS and metadata requests with many seeds");
+    test_sim_executors_step.dependOn(&b.addRunArtifact(sim_executor_tests).step);
+
     const run_combined_tests = b.addRunArtifact(combined_tests);
     run_combined_tests.setCwd(b.path("."));
     test_step.dependOn(&run_combined_tests.step);
@@ -730,6 +755,17 @@ pub fn build(b: *std.Build) void {
             .imports = &varuna_import,
         }),
     });
+    const sim_hostility_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/sim_hostility_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &varuna_import,
+        }),
+    });
+    const test_sim_hostility_step = b.step("test-sim-hostility", "Check that SimIO stops code that breaks the IO contract");
+    test_sim_hostility_step.dependOn(&b.addRunArtifact(sim_hostility_tests).step);
+
     const test_io_random_step = b.step("test-io-random", "Run the same random operations against every IO backend");
     test_io_random_step.dependOn(&b.addRunArtifact(io_random_tests).step);
 

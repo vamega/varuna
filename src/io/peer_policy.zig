@@ -6,7 +6,6 @@ const Sha1 = @import("../crypto/root.zig").Sha1;
 const Sha256 = @import("../crypto/root.zig").Sha256;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const pex_mod = @import("../net/pex.zig");
-const storage = @import("../storage/root.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
 const Peer = @import("event_loop.zig").Peer;
 const PeerState = @import("event_loop.zig").PeerState;
@@ -15,11 +14,10 @@ const max_peers = @import("event_loop.zig").max_peers;
 const protocol = @import("protocol.zig");
 const MerkleCache = @import("../torrent/merkle_cache.zig").MerkleCache;
 const Hasher = @import("hasher.zig").Hasher;
-const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const utp_handler = @import("utp_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
-const peer_handler = @import("peer_handler.zig");
+const disk_io = @import("disk_io.zig");
 const SmartBan = @import("../net/smart_ban.zig").SmartBan;
 const dp_mod = @import("downloading_piece.zig");
 const DownloadingPiece = dp_mod.DownloadingPiece;
@@ -75,7 +73,7 @@ pub fn tryAssignPieces(self: anytype) void {
         };
 
         // BEP 21: when we are a partial seed (upload_only), don't request pieces
-        if (tc.upload_only) {
+        if (tc.upload_only or !tc.disk.acceptsDownloads()) {
             i += 1;
             continue;
         }
@@ -642,7 +640,7 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
     else
         false;
 
-    if (cur_fully_requested and peer.inflight_requests + p1 < target_depth) {
+    if (cur_fully_requested and peer.inflight_requests + p1 < target_depth and tc.disk.acceptsDownloads()) {
         compactPrefetchSlots(peer);
         const max_prefetch = requestPrefetchPieceCount(peer);
         var prefetch_idx: usize = 0;
@@ -926,7 +924,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     // peer attribution path runs through the SHA-1 hasher's Phase 1
     // snapshot — wiring it into this inline path is a separate change).
     if (sess.layout.version == .v2) {
-        completeV2PieceDownload(self, slot, peer, dp, pt, sess, tc, piece_index, piece_buf);
+        completeV2PieceDownload(self, slot, peer, dp, pt, tc, piece_index, piece_buf);
         return;
     }
 
@@ -979,79 +977,8 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
         Sha1.hash(piece_buf[0..piece_buf.len], &actual, .{});
         const valid = std.mem.eql(u8, &actual, &hash);
         if (valid) {
-            // Write piece to disk via io_uring. The hash has already been
-            // verified above (or by the SHA-256 leaf check in the v2 path);
-            // we only need the span layout here, so use planPieceSpans —
-            // safe even after Session.freePieces() drops the v1 hash table.
-            var span_scratch: [8]LayoutSpan = undefined;
-            const plan = storage.verify.planPieceSpansWithScratch(self.allocator, sess, piece_index, span_scratch[0..]) catch {
-                cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-                return;
-            };
-            defer plan.deinit(self.allocator);
-
-            const span_count: u32 = @intCast(plan.spans.len);
-            if (span_count == 0) {
-                cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-                return;
-            }
-
-            // Track pending writes for completion
-            const pending_key = @TypeOf(self.*).PendingWriteKey{
-                .piece_index = piece_index,
-                .torrent_id = peer.torrent_id,
-            };
-            const write_id = self.createPendingWrite(pending_key, .{
-                .write_id = 0,
-                .piece_index = piece_index,
-                .torrent_id = peer.torrent_id,
-                .slot = slot,
-                .buf = piece_buf,
-                .spans_remaining = 0,
-            }) catch {
-                cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-                return;
-            };
-
-            for (plan.spans) |span| {
-                // Skip spans for do_not_download files (fd == -1)
-                if (tc.shared_fds[span.file_index] < 0) continue;
-                const block = piece_buf[span.piece_offset .. span.piece_offset + span.length];
-                const EL = @TypeOf(self.*);
-                const wop = self.allocator.create(peer_handler.DiskWriteOpOf(EL)) catch |err| {
-                    log.warn("inline disk write op alloc for piece {d}: {s}", .{ piece_index, @errorName(err) });
-                    if (self.getPendingWrite(pending_key)) |pending_w| {
-                        pending_w.write_failed = true;
-                    }
-                    continue;
-                };
-                wop.* = .{ .el = self, .write_id = write_id };
-                self.io.write(
-                    .{ .fd = tc.shared_fds[span.file_index], .buf = block, .offset = span.file_offset },
-                    &wop.completion,
-                    wop,
-                    peer_handler.diskWriteCompleteFor(EL),
-                ) catch |err| {
-                    log.warn("inline disk write for piece {d}: {s}", .{ piece_index, @errorName(err) });
-                    self.allocator.destroy(wop);
-                    if (self.getPendingWrite(pending_key)) |pending_w| {
-                        pending_w.write_failed = true;
-                    }
-                    continue;
-                };
-                if (self.getPendingWrite(pending_key)) |pending_w| {
-                    pending_w.spans_remaining += 1;
-                }
-            }
-
-            if (self.getPendingWrite(pending_key)) |pending_w| {
-                if (pending_w.spans_remaining == 0) {
-                    _ = self.removePendingWrite(pending_key);
-                    cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-                    return;
-                }
-            }
-            // Buffer ownership transferred to pending_writes; will be freed on completion
+            // Takes ownership of the buffer.
+            disk_io.startPieceWrite(self, peer.torrent_id, piece_index, slot, piece_buf);
             if (dp) |d| {
                 const dp_key = DownloadingPieceKey{ .torrent_id = d.torrent_id, .piece_index = d.piece_index };
                 _ = self.downloading_pieces.remove(dp_key);
@@ -1167,7 +1094,6 @@ fn completeV2PieceDownload(
     peer: *Peer,
     dp: ?*DownloadingPiece,
     pt: *PieceTracker,
-    sess: *const session_mod.Session,
     tc: *TorrentContext,
     piece_index: u32,
     piece_buf: []u8,
@@ -1200,78 +1126,8 @@ fn completeV2PieceDownload(
         return;
     }
 
-    // Verified: submit the per-span disk writes. Same shape as the
-    // inline-verify path below — see that path's comments for
-    // pending-write tracking semantics. Span-only plan: hash already
-    // verified above, so safe across Session.freePieces().
-    var span_scratch: [8]LayoutSpan = undefined;
-    const plan = storage.verify.planPieceSpansWithScratch(self.allocator, sess, piece_index, span_scratch[0..]) catch {
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-        return;
-    };
-    defer plan.deinit(self.allocator);
-
-    const span_count: u32 = @intCast(plan.spans.len);
-    if (span_count == 0) {
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-        return;
-    }
-
-    const pending_key = @TypeOf(self.*).PendingWriteKey{
-        .piece_index = piece_index,
-        .torrent_id = peer.torrent_id,
-    };
-    const write_id = self.createPendingWrite(pending_key, .{
-        .write_id = 0,
-        .piece_index = piece_index,
-        .torrent_id = peer.torrent_id,
-        .slot = slot,
-        .buf = piece_buf,
-        .spans_remaining = 0,
-    }) catch {
-        cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-        return;
-    };
-
-    for (plan.spans) |span| {
-        if (tc.shared_fds[span.file_index] < 0) continue;
-        const block = piece_buf[span.piece_offset .. span.piece_offset + span.length];
-        const EL = @TypeOf(self.*);
-        const wop = self.allocator.create(peer_handler.DiskWriteOpOf(EL)) catch |err| {
-            log.warn("v2 disk write op alloc for piece {d}: {s}", .{ piece_index, @errorName(err) });
-            if (self.getPendingWrite(pending_key)) |pending_w| {
-                pending_w.write_failed = true;
-            }
-            continue;
-        };
-        wop.* = .{ .el = self, .write_id = write_id };
-        self.io.write(
-            .{ .fd = tc.shared_fds[span.file_index], .buf = block, .offset = span.file_offset },
-            &wop.completion,
-            wop,
-            peer_handler.diskWriteCompleteFor(EL),
-        ) catch |err| {
-            log.warn("v2 disk write submit for piece {d}: {s}", .{ piece_index, @errorName(err) });
-            self.allocator.destroy(wop);
-            if (self.getPendingWrite(pending_key)) |pending_w| {
-                pending_w.write_failed = true;
-            }
-            continue;
-        };
-        if (self.getPendingWrite(pending_key)) |pending_w| {
-            pending_w.spans_remaining += 1;
-        }
-    }
-
-    if (self.getPendingWrite(pending_key)) |pending_w| {
-        if (pending_w.spans_remaining == 0) {
-            _ = self.removePendingWrite(pending_key);
-            cleanupCompletionFailure(self, peer, dp, pt, piece_index);
-            return;
-        }
-    }
-
-    // Buffer ownership transferred to pending_writes; freed on completion.
+    // Takes ownership of the buffer.
+    disk_io.startPieceWrite(self, peer.torrent_id, piece_index, slot, piece_buf);
     if (dp) |d| {
         const dp_key = DownloadingPieceKey{ .torrent_id = d.torrent_id, .piece_index = d.piece_index };
         _ = self.downloading_pieces.remove(dp_key);
@@ -1320,7 +1176,7 @@ pub fn processHashResults(self: anytype) void {
         if (result.is_recheck) {
             var found = false;
             for (self.rechecks.items) |rc| {
-                if (rc.torrent_id == result.torrent_id) {
+                if (rc.id == result.torrent_id) {
                     rc.handleHashResult(result.piece_index, result.valid, result.piece_buf, result.actual_hash_v2);
                     found = true;
                     break;
@@ -1362,124 +1218,7 @@ pub fn processHashResults(self: anytype) void {
                 } else |_| {}
             }
 
-            const sess = tc.session orelse {
-                self.allocator.free(result.piece_buf);
-                continue;
-            };
-
-            // Endgame duplicate: another peer already verified this piece
-            // and a write is in flight. Skip the duplicate -- just free
-            // the buffer and mark the piece complete (the first write
-            // will handle persistence).
-            const pending_key = @TypeOf(self.*).PendingWriteKey{
-                .piece_index = result.piece_index,
-                .torrent_id = torrent_id,
-            };
-            if (self.hasPendingWrite(pending_key)) {
-                log.debug("skipping duplicate write for piece {d} torrent {d} (endgame)", .{
-                    result.piece_index, torrent_id,
-                });
-                self.allocator.free(result.piece_buf);
-                continue;
-            }
-
-            // Write verified piece to disk via io_uring. The hasher returned
-            // valid=true for this result, so we only need the span layout —
-            // planPieceSpans is safe across Session.freePieces().
-            var span_scratch: [8]LayoutSpan = undefined;
-            const plan = storage.verify.planPieceSpansWithScratch(self.allocator, sess, result.piece_index, span_scratch[0..]) catch {
-                self.allocator.free(result.piece_buf);
-                continue;
-            };
-            defer plan.deinit(self.allocator);
-
-            const span_count: u32 = @intCast(plan.spans.len);
-            if (span_count == 0) {
-                self.allocator.free(result.piece_buf);
-                continue;
-            }
-
-            // Track the buffer so we can free it after all writes complete
-            const write_id = self.createPendingWrite(pending_key, .{
-                .write_id = 0,
-                .piece_index = result.piece_index,
-                .torrent_id = torrent_id,
-                .slot = result.slot,
-                .buf = result.piece_buf,
-                .spans_remaining = 0,
-            }) catch {
-                self.allocator.free(result.piece_buf);
-                continue;
-            };
-
-            for (plan.spans) |span| {
-                // Skip spans for do_not_download files (fd == -1)
-                if (tc.shared_fds[span.file_index] < 0) continue;
-                const block = result.piece_buf[span.piece_offset .. span.piece_offset + span.length];
-                const EL = @TypeOf(self.*);
-                const wop = self.allocator.create(peer_handler.DiskWriteOpOf(EL)) catch |err| {
-                    log.warn("disk write op alloc for piece {d}: {s}", .{ result.piece_index, @errorName(err) });
-                    if (self.getPendingWrite(pending_key)) |pending_w| {
-                        pending_w.write_failed = true;
-                    }
-                    continue;
-                };
-                wop.* = .{ .el = self, .write_id = write_id };
-                self.io.write(
-                    .{ .fd = tc.shared_fds[span.file_index], .buf = block, .offset = span.file_offset },
-                    &wop.completion,
-                    wop,
-                    peer_handler.diskWriteCompleteFor(EL),
-                ) catch |err| {
-                    log.warn("disk write submit for piece {d}: {s}", .{ result.piece_index, @errorName(err) });
-                    self.allocator.destroy(wop);
-                    if (self.getPendingWrite(pending_key)) |pending_w| {
-                        pending_w.write_failed = true;
-                    }
-                    continue;
-                };
-                if (self.getPendingWrite(pending_key)) |pending_w| {
-                    pending_w.spans_remaining += 1;
-                }
-            }
-
-            if (self.getPendingWrite(pending_key)) |pending_w| {
-                if (pending_w.spans_remaining == 0) {
-                    // No disk writes were submitted. This happens when all
-                    // file spans have fd == -1 (do_not_download) or all
-                    // io_uring write submissions failed.
-                    _ = self.removePendingWrite(pending_key);
-                    if (pending_w.write_failed) {
-                        // Actual write submission failures -- release piece
-                        // so it can be retried.
-                        log.warn("piece {d} torrent {d}: all write submissions failed, releasing", .{
-                            result.piece_index, torrent_id,
-                        });
-                        if (tc.piece_tracker) |pt| pt.releasePiece(result.piece_index);
-                    } else {
-                        // All spans skipped (do_not_download) -- the piece
-                        // data is verified correct, mark complete.
-                        const piece_length = sess.layout.pieceSize(result.piece_index) catch 0;
-                        if (tc.piece_tracker) |pt| {
-                            const first_completion = pt.completePiece(result.piece_index, piece_length);
-                            // Phase 1: also fire the piece-hash lifecycle hook
-                            // here so do_not_download torrents free hashes too.
-                            if (first_completion) {
-                                self.markPieceDurableForResume(torrent_id, result.piece_index) catch |err| {
-                                    log.warn("piece {d} torrent {d}: durable resume tracking failed: {s}", .{
-                                        result.piece_index,
-                                        torrent_id,
-                                        @errorName(err),
-                                    });
-                                };
-                                onPieceVerifiedAndPersisted(self, torrent_id, result.piece_index);
-                            }
-                        }
-                    }
-                    self.allocator.free(result.piece_buf);
-                    continue;
-                }
-            }
+            disk_io.startPieceWrite(self, torrent_id, result.piece_index, result.slot, result.piece_buf);
         } else {
             tc.wasted_bytes +%= @as(u64, @intCast(result.piece_buf.len));
 
@@ -2217,6 +1956,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
     const FakeTorrentContext = struct {
         session: ?*FakeSession,
         piece_tracker: ?*PieceTracker,
+        disk: @import("disk_failure.zig").Health = .{},
     };
     const FakeLoop = struct {
         allocator: std.mem.Allocator,
@@ -2998,7 +2738,7 @@ test "completeV2PieceDownload: no leaf hashes stored → fails closed" {
     const tc = fx.el.getTorrentContext(0).?;
     try std.testing.expect(tc.leaf_hashes == null);
 
-    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, fx.sess, tc, 0, peer.piece_buf.?);
+    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, tc, 0, peer.piece_buf.?);
 
     // Cleanup-as-failure post-conditions: piece released, peer idle, buf freed.
     try std.testing.expectEqual(@as(?u32, null), peer.current_piece);
@@ -3033,7 +2773,7 @@ test "completeV2PieceDownload: stored leaf with mismatched data → fails closed
     lh.leaves[0] = @as([32]u8, @splat(0xCC));
     tc.leaf_hashes = lh;
 
-    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, fx.sess, tc, 0, peer.piece_buf.?);
+    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, tc, 0, peer.piece_buf.?);
 
     try std.testing.expectEqual(@as(?u32, null), peer.current_piece);
     try std.testing.expectEqual(@as(?[]u8, null), peer.piece_buf);
@@ -3072,7 +2812,7 @@ test "completeV2PieceDownload: stored leaf matching data → SHA-256 passes" {
     lh.leaves[0] = expected;
     tc.leaf_hashes = lh;
 
-    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, fx.sess, tc, 0, peer.piece_buf.?);
+    completeV2PieceDownload(fx.el, slot, peer, null, fx.pt, tc, 0, peer.piece_buf.?);
 
     // Post-conditions: verify passed but every span had fd = -1, so we
     // route through the "no spans submitted" cleanup branch — same shape
