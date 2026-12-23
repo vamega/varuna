@@ -10,6 +10,8 @@ pub const Hash = [40]u8;
 pub const TorrentPatch = struct {
     name: ?[]const u8 = null,
     state: ?[]const u8 = null,
+    /// varuna only: why the state is "error".
+    error_msg: ?[]const u8 = null,
     size: ?i64 = null,
     total_size: ?i64 = null,
     progress: ?f64 = null,

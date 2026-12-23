@@ -31,6 +31,22 @@ test "space pauses a running torrent and resumes a paused one" {
     try expectActions("/ \"fedora\" enter space", "torrents/start hashes=0000000000000000000000000000000000000004\n");
 }
 
+test "space resumes a torrent after an error" {
+    const failed = "000000000000000000000000000000000000000b";
+    try expectActions("/ \"blender\" enter space", "torrents/start hashes=" ++ failed ++ "\n");
+}
+
+test "the details show why a torrent failed, and only then" {
+    var s = try start(.{ .cols = 80, .rows = 24, .daemon = .{ .failure = fixture.disk_gone } });
+    defer s.deinit();
+    try s.run("/ \"blender\" enter");
+    try expectText(&s, "storage unavailable: could not write");
+    try expectText(&s, "StaleFileHandle after 3 retries");
+    // The daemon may keep the reason for a while after a resume.
+    s.state.current().?.state = .downloading;
+    try testing.expect(!try (try s.frame()).contains(s.arena.allocator(), "storage unavailable"));
+}
+
 test "an action applies to all marked torrents" {
     try expectActions("m m space", "torrents/stop hashes=" ++ first ++ "%7C" ++ second ++ "\n");
 }
@@ -185,10 +201,10 @@ test "sorting, search and filters work together" {
 test "no screen contains control characters" {
     const scripts = [_][]const u8{
         "",  "1 j j",     "] 3 j", "] ] 3",            "[ 3",   "?",                    "a \"\x01\"", "/ \"evil\" enter d j",
-        "c", "t n \"x\"", "b",     "/ \"evil\" enter", "m m d", "/ \"evil\" enter ] ]", "r",
+        "c", "t n \"x\"", "b",     "/ \"evil\" enter", "m m d", "/ \"evil\" enter ] ]", "r",          "/ \"blender\" enter",
     };
     for (scripts) |script| {
-        var s = try start(.{});
+        var s = try start(.{ .daemon = .{ .failure = fixture.disk_gone } });
         defer s.deinit();
         try s.run(script);
         var cols: u16 = 1;

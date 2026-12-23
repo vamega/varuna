@@ -64,6 +64,12 @@ pub const peers =
     \\"[2001:db8::7]:6881":{"ip":"2001:db8::7","port":6881,"client":"bad\u001b[5mclient","flags":"u","progress":0.02,"dl_speed":0,"up_speed":31000}}}
 ;
 
+/// As `src/io/disk_failure.zig` writes them.
+pub const disk_full = "disk full: could not write /srv/torrents/blender-open-movies-collection/Sintel 4K.mkv (piece 384): NoSpaceLeft";
+/// Too long for a small window, and the path holds an escape sequence.
+pub const disk_gone = "storage unavailable: could not write /srv/torrents/blender-open-movies-collection/extras/\x1b[2J" ++
+    "日本語の長い名前のフォルダ/second folder with a long name/third folder with an even longer name/scenes/making-of/Elephants Dream - Interviews with the Team (Director's Cut).mkv (piece 12345): StaleFileHandle after 3 retries";
+
 pub const Daemon = struct {
     mode: Mode = .normal,
     password: []const u8 = "",
@@ -73,6 +79,9 @@ pub const Daemon = struct {
     /// More torrents than the fixed ones, for tests with long lists.
     extra: usize = 0,
     empty: bool = false,
+    /// The reason that the failed torrent gives. Null leaves the field out, as
+    /// qBittorrent does.
+    failure: ?[]const u8 = null,
     /// "path body" of every action, one per line.
     log: std.ArrayList(u8) = .empty,
 
@@ -127,7 +136,7 @@ pub const Daemon = struct {
     }
 
     fn writeMaindata(self: *const Daemon, w: *std.Io.Writer) !void {
-        var j: std.json.Stringify = .{ .writer = w };
+        var j: std.json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
         try j.beginObject();
         try j.objectField("rid");
         try j.write(1);
@@ -142,9 +151,11 @@ pub const Daemon = struct {
             try j.objectField(&hash);
             var name_buf: [300]u8 = undefined;
             const name = if (i < torrents.len) t.name else std.fmt.bufPrint(&name_buf, "{s} #{d}", .{ t.name, i }) catch t.name;
+            const failed = std.mem.eql(u8, t.state, "missingFiles");
             try j.write(.{
                 .name = name,
                 .state = t.state,
+                .error_msg = if (failed) self.failure else @as(?[]const u8, null),
                 .size = t.size,
                 .progress = t.progress,
                 .dlspeed = t.down,
