@@ -54,7 +54,7 @@ const cells = [_]Cell{
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "varuna asks for metadata with a plaintext handshake, even with encryption forced, and a peer that needs encryption refuses it (src/io/metadata_handler.zig)" } },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
     .{ .name = "leech-restart", .varuna = .leeches, .restart = true, .known_bug = lost_pieces },
-    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = lost_pieces },
+    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
     .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid, .known_bug = two_hashes },
     .{ .name = "seed-v2", .varuna = .seeds, .version = .v2, .known_bug = .{ .err = error.Timeout, .reason = "a recheck of a pure v2 torrent never ends" } },
     .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
