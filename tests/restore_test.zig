@@ -1,0 +1,1586 @@
+//! Torrents come back after the daemon ends, however it ends.
+//!
+//! `Daemon` is the session manager on a real event loop, driven as the main
+//! loop does it. Files and database are real. A kill is simulated by
+//! `crash_vfs`: no database write happens after it, and because files are only
+//! moved or deleted after a write, those stop as well.
+
+const std = @import("std");
+const testing = std.testing;
+const varuna = @import("varuna");
+const fs = @import("fs_compat");
+const crash_vfs = @import("crash_vfs.zig");
+const fake_swarm = @import("fake_swarm.zig");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const manager_mod = varuna.daemon.session_manager;
+const SessionManager = manager_mod.SessionManager;
+const State = varuna.daemon.torrent_session.State;
+const TorrentSession = varuna.daemon.torrent_session.TorrentSession;
+const EventLoop = varuna.io.event_loop.EventLoop;
+const store_mod = varuna.storage.torrent_store;
+const TorrentStore = store_mod.TorrentStore;
+const Sha1 = varuna.crypto.Sha1;
+const sqlite = varuna.storage.sqlite3;
+
+const piece_size = 1024;
+const file_size = 2 * piece_size;
+const files_per_torrent = 3;
+const piece_count = files_per_torrent * file_size / piece_size;
+
+/// A directory with a database and the places where torrents are.
+const World = struct {
+    tmp: fs.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+    db_path: [:0]const u8,
+
+    fn init() !World {
+        var world: World = .{ .tmp = fs.tmpDir(.{}), .arena = .init(testing.allocator), .root = undefined, .db_path = undefined };
+        const arena = world.arena.allocator();
+        world.root = try world.tmp.dir.realpathAlloc(arena, ".");
+        world.db_path = try std.fmt.allocPrintSentinel(arena, "{s}/resume.db", .{world.root}, 0);
+        return world;
+    }
+
+    fn deinit(self: *World) void {
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *World, name: []const u8) []const u8 {
+        return std.fmt.allocPrint(self.arena.allocator(), "{s}/{s}", .{ self.root, name }) catch @panic("OOM");
+    }
+
+    fn exists(self: *World, sub_path: []const u8) bool {
+        self.tmp.dir.access(sub_path, .{}) catch return false;
+        return true;
+    }
+
+    /// Change the database while no daemon runs.
+    fn apply(self: *World, changes: []const store_mod.Change) !void {
+        var store = try TorrentStore.open(self.db_path);
+        defer store.close();
+        try store.apply(changes);
+    }
+
+    fn sql(self: *World, text: [:0]const u8) !void {
+        var db: ?*sqlite.Db = null;
+        const flags = sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE;
+        try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(self.db_path, &db, flags, null));
+        defer _ = sqlite.sqlite3_close(db.?);
+        try sqlite.exec(db.?, text);
+    }
+
+    fn countDeletions(self: *World) !usize {
+        var store = try TorrentStore.open(self.db_path);
+        defer store.close();
+        return (try store.pendingDeletions(self.arena.allocator())).len;
+    }
+
+    fn saved(self: *World, info_hash: [20]u8) !store_mod.Torrent {
+        var store = try TorrentStore.open(self.db_path);
+        defer store.close();
+        return store.load(self.arena.allocator(), info_hash);
+    }
+};
+
+/// A torrent with three files of two pieces each.
+const Content = struct {
+    name: []const u8,
+    metainfo: []const u8,
+    info_hash: [20]u8,
+    hex: [40]u8,
+    data: [files_per_torrent * file_size]u8,
+
+    fn init(arena: std.mem.Allocator, name: []const u8) !*Content {
+        return initVariant(arena, name, "");
+    }
+
+    /// The same files in another torrent. `extra` ends the info dictionary.
+    fn initVariant(arena: std.mem.Allocator, name: []const u8, extra: []const u8) !*Content {
+        const self = try arena.create(Content);
+        var seed = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(1, name));
+        seed.random().bytes(&self.data);
+        var info: std.Io.Writer.Allocating = .init(arena);
+        const w = &info.writer;
+        try w.writeAll("d5:filesl");
+        for (0..files_per_torrent) |i| try w.print("d6:lengthi{d}e4:pathl1:{d}ee", .{ file_size, i });
+        try w.print("e4:name{d}:{s}12:piece lengthi{d}e6:pieces{d}:", .{ name.len, name, piece_size, piece_count * 20 });
+        for (0..piece_count) |i| {
+            var hash: [20]u8 = undefined;
+            Sha1.hash(self.data[i * piece_size ..][0..piece_size], &hash, .{});
+            try w.writeAll(&hash);
+        }
+        try w.print("{s}e", .{extra});
+        self.name = name;
+        self.metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info.written()});
+        Sha1.hash(info.written(), &self.info_hash, .{});
+        self.hex = std.fmt.bytesToHex(self.info_hash, .lower);
+        return self;
+    }
+
+    /// A peer that has the metadata, and nothing else.
+    fn servePeer(self: *const Content) !fake_swarm.Peer {
+        const info = self.metainfo["d4:info".len .. self.metainfo.len - 1];
+        return .{ .server = .{ .listener = try .init() }, .info = info };
+    }
+
+    fn write(self: *const Content, dir: fs.Dir, place: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        try dir.makePath(try std.fmt.bufPrint(&buf, "{s}/{s}", .{ place, self.name }));
+        for (0..files_per_torrent) |i| {
+            const sub_path = try std.fmt.bufPrint(&buf, "{s}/{s}/{d}", .{ place, self.name, i });
+            try dir.writeFile(.{ .sub_path = sub_path, .data = self.data[i * file_size ..][0..file_size] });
+        }
+    }
+
+    /// Files with the right content.
+    fn countFiles(self: *const Content, dir: fs.Dir, place: []const u8) !usize {
+        var count: usize = 0;
+        for (0..files_per_torrent) |i| {
+            var buf: [256]u8 = undefined;
+            const sub_path = try std.fmt.bufPrint(&buf, "{s}/{s}/{d}", .{ place, self.name, i });
+            const bytes = dir.readFileAlloc(testing.allocator, sub_path, file_size + 1) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            defer testing.allocator.free(bytes);
+            count += @intFromBool(std.mem.eql(u8, bytes, self.data[i * file_size ..][0..file_size]));
+        }
+        return count;
+    }
+};
+
+const Daemon = struct {
+    el: EventLoop,
+    sm: SessionManager,
+    checks_seen: bool,
+    /// They answer in `pass`.
+    peers: []fake_swarm.Peer,
+
+    fn start(world: *World) !*Daemon {
+        const self = try create(world);
+        errdefer self.stop();
+        try self.sm.restoreTorrents();
+        return self;
+    }
+
+    fn create(world: *World) !*Daemon {
+        const self = try testing.allocator.create(Daemon);
+        errdefer testing.allocator.destroy(self);
+        self.checks_seen = false;
+        self.peers = &.{};
+        self.el = EventLoop.initBare(testing.allocator, 1) catch |err| {
+            if (err == error.SystemResources) return error.SkipZigTest;
+            return err;
+        };
+        self.el.encryption_mode = .disabled;
+        self.el.transport_disposition = .tcp_only;
+        self.sm = SessionManager.init(testing.allocator);
+        self.sm.shared_event_loop = &self.el;
+        self.sm.resume_db_path = world.db_path;
+        self.sm.store_options = .{ .retry_delay_ms = 1, .stop_attempts_max = 1 };
+        errdefer {
+            self.sm.deinit();
+            self.el.deinit();
+        }
+        try self.sm.loadCategoriesAndTags();
+        return self;
+    }
+
+    fn stop(self: *Daemon) void {
+        self.sm.saveProgress();
+        self.sm.deinit();
+        self.el.deinit();
+        testing.allocator.destroy(self);
+    }
+
+    /// End without another database write.
+    fn kill(self: *Daemon) void {
+        crash_vfs.crashNow();
+        self.stop();
+        crash_vfs.disarm();
+    }
+
+    fn pass(self: *Daemon) !void {
+        self.sm.tickRestore();
+        self.sm.tickStarts();
+        _ = self.sm.tickSessions();
+        self.sm.tickMoveJobs();
+        self.sm.tickDeleteJobs();
+        self.checks_seen = self.checks_seen or self.el.rechecks.items.len > 0;
+        try self.el.submitTimeout(std.time.ns_per_ms);
+        try self.el.tick();
+        for (self.peers) |*peer| try peer.poll();
+    }
+
+    fn isIdle(self: *Daemon) bool {
+        if (self.sm.isBusyStarting() or self.sm.hasActiveMoveJobs() or self.sm.hasActiveDeleteJobs()) return false;
+        var iter = self.sm.sessions.valueIterator();
+        while (iter.next()) |session| {
+            if (session.*.state == .checking) return false;
+            // A link without a peer to ask has nothing to do.
+            if (session.*.state == .metadata_fetching and session.*.magnet_peers.items.len > 0) return false;
+            if (session.*.commit_move or session.*.pending_peers != null) return false;
+        }
+        return true;
+    }
+
+    fn settle(self: *Daemon) !void {
+        for (0..5_000) |_| {
+            try self.pass();
+            if (self.isIdle()) return self.sm.store_writer.?.flush();
+        }
+        var iter = self.sm.sessions.valueIterator();
+        while (iter.next()) |session| std.debug.print("{s}: {t}\n", .{ session.*.name, session.*.state });
+        return error.DaemonNeverIdle;
+    }
+
+    fn get(self: *Daemon, content: *const Content) !*TorrentSession {
+        return self.sm.sessions.get(&content.hex) orelse error.TorrentNotFound;
+    }
+
+    /// Tell the magnet link of `content` about a peer.
+    fn introduce(self: *Daemon, content: *const Content, peer: *const fake_swarm.Peer) !void {
+        const address = try net.Address.parseIp4("127.0.0.1", peer.server.listener.port);
+        _ = try self.sm.addManualPeers(&content.hex, &.{address});
+    }
+
+    /// Add a torrent whose files are at `place`, and let a check find them.
+    fn addSeed(self: *Daemon, world: *World, content: *const Content, place: []const u8, options: manager_mod.AddOptions) !void {
+        try content.write(world.tmp.dir, place);
+        _ = try self.sm.addTorrent(content.metainfo, world.path(place), options);
+        try self.settle();
+        try self.sm.forceRecheck(&content.hex);
+        try self.settle();
+        try testing.expectEqual(1, (try self.sm.getStats(&content.hex)).progress);
+    }
+};
+
+test "a torrent comes back with all its settings and seeds without a check" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "seed");
+    const hash = &content.hex;
+
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "data", .{ .category = "films", .tags = "b,a", .name = "My film", .dl_limit = 1000 });
+    const sm = &daemon.sm;
+    try sm.setTorrentUlLimit(hash, 2000);
+    try sm.setShareLimits(hash, 1.5, 90);
+    try sm.addTrackers(hash, &.{"http://127.0.0.1:1/announce"});
+    try sm.setFilePriority(hash, &.{1}, 7);
+    try sm.setSequentialDownload(hash, true);
+    try sm.toggleFirstLastPiecePrio(hash);
+    const session = try daemon.get(content);
+    session.baseline_uploaded = 777;
+    session.last_activity = 1234;
+    const before = try sm.getStats(hash);
+    const added_on = before.added_on;
+    const completed_on = before.completion_on;
+    try testing.expect(completed_on > 0);
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addTorrent(content.metainfo, "/elsewhere", .{}));
+    try daemon.settle();
+    const after = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.seeding, after.state);
+    try testing.expect(!daemon.checks_seen);
+    try testing.expectEqualStrings("My film", after.name);
+    try testing.expectEqualStrings(world.path("data"), after.save_path);
+    try testing.expectEqualStrings("films", after.category);
+    try testing.expectEqualStrings("a, b", after.tags);
+    try testing.expectEqual(added_on, after.added_on);
+    try testing.expectEqual(completed_on, after.completion_on);
+    try testing.expectEqual(1000, after.dl_limit);
+    try testing.expectEqual(2000, after.ul_limit);
+    try testing.expectEqual(1.5, after.ratio_limit);
+    try testing.expectEqual(90, after.seeding_time_limit);
+    try testing.expectEqual(777, after.total_uploaded);
+    try testing.expectEqualStrings("http://127.0.0.1:1/announce", after.trackers[0]);
+    try testing.expect(after.sequential_download and after.first_last_piece_prio);
+    try testing.expectEqualSlices(u8, &.{ 1, 7, 1 }, (try daemon.get(content)).file_priorities.?);
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "data"));
+}
+
+test "stopped, running and forced torrents, magnet links and the queue come back" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const stopped = try Content.init(arena, "stopped");
+    const running = try Content.init(arena, "running");
+    const forced = try Content.init(arena, "forced");
+    const removed = try Content.init(arena, "removed");
+    const magnet_hash = "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4";
+    const magnet = "magnet:?xt=urn:btih:" ++ magnet_hash ++ "&dn=link&tr=http%3A%2F%2F127.0.0.1%3A1%2F";
+
+    var daemon = try Daemon.start(&world);
+    for ([_]*Content{ stopped, running, forced, removed }) |content| try daemon.addSeed(&world, content, "data", .{});
+    _ = try daemon.sm.addMagnet(magnet, world.path("data"), .{ .stopped = true, .top_of_queue = true });
+    try daemon.sm.pauseTorrent(&stopped.hex);
+    try daemon.sm.setForceStart(&forced.hex, true);
+    try daemon.sm.queueIncreasePrio(&forced.hex);
+    try daemon.sm.queueBottomPrio(&stopped.hex);
+    try daemon.sm.removeTorrent(&removed.hex);
+    try daemon.settle();
+    const queue = try arena.dupe([40]u8, daemon.sm.queue_manager.queue.items);
+    try testing.expectEqualSlices([40]u8, &.{ magnet_hash.*, forced.hex, running.hex, stopped.hex }, queue);
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqualSlices([40]u8, queue, daemon.sm.queue_manager.queue.items);
+    try testing.expectEqual(4, daemon.sm.count());
+    const at_rest = try daemon.sm.getStats(&stopped.hex);
+    try testing.expectEqual(.paused, at_rest.state);
+    try testing.expectEqual(1, at_rest.progress);
+    try testing.expectEqual(files_per_torrent, at_rest.num_files);
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&running.hex)).state);
+    try testing.expect(!(try daemon.sm.getStats(&running.hex)).force_start);
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&forced.hex)).state);
+    try testing.expect((try daemon.sm.getStats(&forced.hex)).force_start);
+    const link = try daemon.sm.getStats(magnet_hash);
+    try testing.expectEqualStrings("link", link.name);
+    try testing.expect(!link.has_metadata);
+    try testing.expectEqualStrings("http://127.0.0.1:1/", link.trackers[0]);
+
+    // A stopped torrent starts with the pieces that it had.
+    try daemon.sm.resumeTorrent(&stopped.hex);
+    try daemon.settle();
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&stopped.hex)).state);
+    try testing.expect(!daemon.checks_seen);
+}
+
+test "magnet links come back, and as torrents once they had their metadata" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const tracker = "http://127.0.0.1:1/link";
+    const added = "http://127.0.0.1:1/added";
+    const Kind = enum { unnamed, named, renamed };
+    var contents: [3]*Content = undefined;
+    var peers: [3]fake_swarm.Peer = undefined;
+    for (&contents, &peers, [_][]const u8{ "one", "two", "three" }) |*content, *peer, name| {
+        content.* = try Content.init(arena, name);
+        peer.* = try content.*.servePeer();
+    }
+    defer for (&peers) |*peer| peer.server.deinit();
+
+    var daemon = try Daemon.start(&world);
+    for (contents, std.enums.values(Kind)) |content, kind| {
+        const uri = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}&tr=http%3A%2F%2F127.0.0.1%3A1%2Flink&tr=http%3A%2F%2F127.0.0.1%3A1%2Fgone{s}", .{
+            content.hex, if (kind == .named) "&dn=from+the+link" else "",
+        });
+        _ = try daemon.sm.addMagnet(uri, world.path("data"), .{ .category = "films", .tags = "a", .dl_limit = 1000, .sequential_download = true });
+        try daemon.sm.addTrackers(&content.hex, &.{added});
+        try daemon.sm.removeTrackers(&content.hex, &.{"http://127.0.0.1:1/gone"});
+        if (kind == .renamed) try daemon.sm.renameTorrent(&content.hex, "mine");
+    }
+
+    // Twice without the metadata, twice after it came. The run in which it
+    // comes ends at once.
+    for (0..4) |run| {
+        if (run > 0) daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        daemon.peers = &peers;
+        try daemon.settle();
+        const has_metadata = run >= 2;
+        for (contents, std.enums.values(Kind)) |content, kind| {
+            errdefer std.debug.print("{t} link in run {d}\n", .{ kind, run });
+            const stats = try daemon.sm.getStats(&content.hex);
+            try testing.expectEqual(has_metadata, stats.has_metadata);
+            try testing.expectEqual(if (has_metadata) State.downloading else State.metadata_fetching, stats.state);
+            if (has_metadata) try testing.expectEqual(files_per_torrent, stats.num_files);
+            try testing.expectEqualStrings(switch (kind) {
+                .unnamed => if (has_metadata) content.name else &content.hex,
+                .named => "from the link",
+                .renamed => "mine",
+            }, stats.name);
+            try testing.expectEqualStrings(world.path("data"), stats.save_path);
+            try testing.expectEqualStrings("films", stats.category);
+            try testing.expectEqualStrings("a", stats.tags);
+            try testing.expectEqual(1000, stats.dl_limit);
+            try testing.expect(stats.sequential_download);
+            try testing.expectEqual(2, stats.trackers.len);
+            try testing.expectEqualStrings(tracker, stats.trackers[0]);
+            try testing.expectEqualStrings(added, stats.trackers[1]);
+        }
+        if (run != 1) continue;
+        for (contents, &peers) |content, *peer| try daemon.introduce(content, peer);
+        for (contents) |content| {
+            const session = try daemon.get(content);
+            for (0..5_000) |_| {
+                if (session.session != null) break;
+                try daemon.pass();
+            } else return error.NoMetadata;
+        }
+    }
+    // Nobody was asked again.
+    for (&peers) |*peer| try testing.expectEqual(1, peer.pieces_sent);
+}
+
+test "a DHT peer reaches a magnet link of the last run" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "link");
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+    const uri = try std.fmt.allocPrint(world.arena.allocator(), "magnet:?xt=urn:btih:{s}", .{content.hex});
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addMagnet(uri, world.path("data"), .{});
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.peers = &peers;
+    try daemon.settle();
+    const finder = daemon.el.magnet_peers orelse return error.NobodyListens;
+    finder.found(finder.context, content.info_hash, &.{try net.Address.parseIp4("127.0.0.1", peers[0].server.listener.port)});
+    try daemon.settle();
+    try testing.expectEqual(.downloading, (try daemon.sm.getStats(&content.hex)).state);
+}
+
+test "a damaged torrent does not stop the others and stays in the database" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const good = try Content.init(arena, "good");
+    const bad = try Content.init(arena, "bad");
+    try good.write(world.tmp.dir, "data");
+    try world.apply(&.{
+        .{ .add = .{ .torrent = .{ .info_hash = bad.info_hash, .source = .{ .metainfo = "junk" }, .name = "bad", .save_path = "/x", .added_on = 1, .run_state = .running } } },
+        .{ .add = .{ .torrent = .{ .info_hash = @splat(9), .source = .{ .metainfo = bad.metainfo }, .name = "other", .save_path = "/x", .added_on = 1 } } },
+        .{ .add = .{ .torrent = .{ .info_hash = good.info_hash, .source = .{ .metainfo = good.metainfo }, .name = "good", .save_path = world.path("data"), .added_on = 1 } } },
+    });
+
+    const daemon = try Daemon.start(&world);
+    try daemon.settle();
+    try testing.expectEqual(1, daemon.sm.count());
+    try testing.expectEqualStrings("good", (try daemon.sm.getStats(&good.hex)).name);
+    // The user can add it again.
+    _ = try daemon.sm.addTorrent(bad.metainfo, world.path("data"), .{ .stopped = true });
+    daemon.stop();
+    try testing.expectEqualStrings("other", (try world.saved(@splat(9))).name);
+    try testing.expectEqualStrings(bad.metainfo, (try world.saved(bad.info_hash)).source.metainfo);
+}
+
+test "a missing disk stops the torrent, and the next start finds everything" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "seed");
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "disk", .{});
+    daemon.stop();
+
+    try world.tmp.dir.makeDir("away");
+    const moved = try std.fmt.allocPrintSentinel(world.arena.allocator(), "{s}/away/disk", .{world.root}, 0);
+    const place = try std.fmt.allocPrintSentinel(world.arena.allocator(), "{s}/disk", .{world.root}, 0);
+    try testing.expectEqual(0, std.c.rename(place, moved));
+    daemon = try Daemon.start(&world);
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(.@"error", stats.state);
+    try testing.expect(std.mem.find(u8, stats.error_msg.?, "storage unavailable") != null);
+    try testing.expect(!world.exists("disk"));
+    // Trying again does not create an empty copy either.
+    try daemon.sm.resumeTorrent(&content.hex);
+    try daemon.settle();
+    try testing.expect(!world.exists("disk"));
+    daemon.stop();
+
+    try testing.expectEqual(0, std.c.rename(moved, place));
+    daemon = try Daemon.start(&world);
+    try daemon.settle();
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expect(!daemon.checks_seen);
+    daemon.stop();
+
+    // Only a check that the user asks for starts from nothing.
+    try world.tmp.dir.deleteTree("disk");
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(.@"error", (try daemon.sm.getStats(&content.hex)).state);
+    try daemon.sm.forceRecheck(&content.hex);
+    try daemon.settle();
+    try testing.expectEqual(.downloading, (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expectEqual(0, (try daemon.sm.getStats(&content.hex)).progress);
+}
+
+test "a torrent stops if one file with finished pieces is gone" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "hole");
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.stop();
+
+    try world.tmp.dir.deleteFile("data/hole/1");
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(.@"error", stats.state);
+    try testing.expect(std.mem.find(u8, stats.error_msg.?, "hole/1") != null);
+    try testing.expect(!world.exists("data/hole/1"));
+}
+
+test "a torrent whose file is outside its folder stops and names both paths" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const data: [piece_size]u8 = @splat('d');
+    var hash: [20]u8 = undefined;
+    Sha1.hash(&data, &hash, .{});
+    const info = try std.fmt.allocPrint(arena, "d5:filesld6:lengthi{d}e4:pathl5:a.bineee4:name4:lone12:piece lengthi{d}e6:pieces20:{s}e", .{ piece_size, piece_size, &hash });
+    var info_hash: [20]u8 = undefined;
+    Sha1.hash(info, &info_hash, .{});
+    const hex = std.fmt.bytesToHex(info_hash, .lower);
+    try world.tmp.dir.makeDir("data");
+    try world.tmp.dir.writeFile(.{ .sub_path = "data/a.bin", .data = &data });
+    try world.apply(&.{ .{ .add = .{ .torrent = .{
+        .info_hash = info_hash,
+        .source = .{ .metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info}) },
+        .name = "lone",
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }, .{ .pieces_added = .{ .info_hash = info_hash, .pieces = &.{0} } } });
+
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&hex);
+    try testing.expectEqual(.@"error", stats.state);
+    for ([_][]const u8{ "data/lone/a.bin", "data/a.bin" }) |path| {
+        try testing.expect(std.mem.find(u8, stats.error_msg.?, world.path(path)) != null);
+    }
+    try testing.expect(!world.exists("data/lone"));
+
+    // It seeds once the user has moved the file.
+    try world.tmp.dir.makeDir("data/lone");
+    try testing.expectEqual(0, std.c.rename(
+        try arena.dupeSentinel(u8, world.path("data/a.bin"), 0),
+        try arena.dupeSentinel(u8, world.path("data/lone/a.bin"), 0),
+    ));
+    try daemon.sm.resumeTorrent(&hex);
+    try daemon.settle();
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&hex)).state);
+}
+
+test "the queue knows which torrents of the last run are finished before they start" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const names = [_][]const u8{ "seed1", "download1", "seed2", "download2" };
+    var contents: [names.len]*Content = undefined;
+    for (&contents, names) |*content, name| {
+        content.* = try Content.init(arena, name);
+        try content.*.write(world.tmp.dir, "data");
+        const finished = std.mem.startsWith(u8, name, "seed");
+        try world.apply(&.{
+            .{
+                .add = .{
+                    .torrent = .{
+                        .info_hash = content.*.info_hash,
+                        .source = .{ .metainfo = content.*.metainfo },
+                        .name = name,
+                        .save_path = world.path("data"),
+                        .added_on = 1,
+                        // An older version did not save when a seed was finished.
+                        .completed_on = 0,
+                        .run_state = .running,
+                        .files_created = true,
+                    },
+                },
+            },
+            .{ .pieces_added = .{ .info_hash = content.*.info_hash, .pieces = if (finished) &.{ 0, 1, 2, 3, 4, 5 } else &.{0} } },
+        });
+    }
+    const daemon = try Daemon.create(&world);
+    defer daemon.stop();
+    daemon.sm.queue_manager.config = .{ .enabled = true, .max_active_downloads = 1, .max_active_uploads = 1, .max_active_torrents = -1 };
+    try daemon.sm.restoreTorrents();
+    for (0..5_000) |_| {
+        try daemon.pass();
+        var active: usize = 0;
+        for (contents) |content| {
+            const session = daemon.sm.sessions.get(&content.hex) orelse continue;
+            active += @intFromBool(session.state != .queued and session.state != .paused);
+        }
+        try testing.expect(active <= 2);
+        if (daemon.isIdle()) break;
+    } else return error.DaemonNeverIdle;
+    for (contents, [_]State{ .seeding, .downloading, .queued, .queued }) |content, state| {
+        try testing.expectEqual(state, (try daemon.sm.getStats(&content.hex)).state);
+    }
+    try testing.expectEqual(names.len, daemon.sm.queue_manager.queue.items.len);
+}
+
+test "a missing disk stops a download that has no finished piece yet" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "new");
+    try world.apply(&.{.{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = content.metainfo },
+        .name = "new",
+        .save_path = world.path("disk"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }});
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(.@"error", (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expect(!world.exists("disk"));
+}
+
+test "pieces in doubt are read again, and only those" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "doubt");
+    try content.write(world.tmp.dir, "data");
+    // Piece 0 is damaged, but the resume DB trusts it. Pieces 2 and 3 were
+    // written before the kill; 3 did not reach the disk.
+    var file = try world.tmp.dir.openFile("data/doubt/0", .{ .mode = .read_write });
+    try file.pwriteAll("xx", 0);
+    file.close();
+    file = try world.tmp.dir.openFile("data/doubt/1", .{ .mode = .read_write });
+    try file.pwriteAll("xx", piece_size);
+    file.close();
+    try world.apply(&.{ .{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = content.metainfo },
+        .name = "doubt",
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+        .unverified_pieces = &.{0b0011_0000},
+    } } }, .{ .pieces_added = .{ .info_hash = content.info_hash, .pieces = &.{ 0, 1 } } } });
+
+    const daemon = try Daemon.start(&world);
+    try daemon.settle();
+    try testing.expectEqual(.downloading, (try daemon.sm.getStats(&content.hex)).state);
+    const tracker = &(try daemon.get(content)).piece_tracker.?;
+    for ([_]bool{ true, true, true, false, false, false }, 0..) |finished, piece| {
+        try testing.expectEqual(finished, tracker.isPieceComplete(@intCast(piece)));
+    }
+    daemon.stop();
+    try testing.expectEqual(0, (try world.saved(content.info_hash)).unverified_pieces.len);
+}
+
+const Ending = enum { pause, pause_during_sync, pause_and_exit, exit, resume_at_once, failed_sync };
+
+test "pieces that finished just before a pause or an exit are saved as finished" {
+    for (std.enums.values(Ending)) |ending| {
+        errdefer std.debug.print("ending: {t}\n", .{ending});
+        var world = try World.init();
+        defer world.deinit();
+        const content = try Content.init(world.arena.allocator(), "fresh");
+        try content.write(world.tmp.dir, "data");
+        try world.apply(&.{.{ .add = .{ .torrent = .{
+            .info_hash = content.info_hash,
+            .source = .{ .metainfo = content.metainfo },
+            .name = "fresh",
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .run_state = .running,
+            .files_created = true,
+        } } }});
+
+        var daemon = try Daemon.start(&world);
+        try daemon.settle();
+        const session = try daemon.get(content);
+        const id = session.torrent_id_in_shared.?;
+        for (0..3) |piece| {
+            // The last piece comes after the periodic sync began.
+            if (piece == 2 and ending == .pause_during_sync) daemon.el.submitTorrentSync(id, false);
+            _ = session.piece_tracker.?.completePiece(@intCast(piece), piece_size);
+            try daemon.el.markPieceAwaitingDurability(id, @intCast(piece));
+        }
+
+        // An error that an earlier fsync took from the kernel says that the
+        // pieces may be lost, although the next fsync succeeds.
+        if (ending == .failed_sync) daemon.el.getTorrentContext(id).?.disk.failure = .{ .operation = .sync, .err = error.InputOutput };
+        if (ending != .exit) try daemon.sm.pauseTorrent(&content.hex);
+        if (ending == .resume_at_once) {
+            try daemon.sm.resumeTorrent(&content.hex);
+            try daemon.settle();
+        }
+        if (ending == .exit or ending == .pause_and_exit) {
+            defer varuna.io.signal.uninstallForTest();
+            var listen_fd: posix.fd_t = -1;
+            var main_loop: varuna.daemon.main_loop.MainLoopOf(varuna.io.backend.RealIO) = .{
+                .event_loop = &daemon.el,
+                .session_manager = &daemon.sm,
+                .listen_fd = &listen_fd,
+            };
+            daemon.el.draining = true;
+            daemon.el.drain_deadline = daemon.el.clock.now() + 20;
+            while (!varuna.io.signal.isShutdownRequested()) {
+                _ = main_loop.beginDrain();
+                main_loop.tick();
+            }
+            main_loop.persistAll();
+        } else {
+            for (0..1_000) |_| {
+                if (!daemon.el.anySyncInFlight()) break;
+                try daemon.pass();
+            } else return error.SyncNeverEnds;
+        }
+        daemon.stop();
+
+        const saved = try world.saved(content.info_hash);
+        const doubtful = ending == .failed_sync;
+        try testing.expectEqual(doubtful, saved.unverified_pieces.len > 0);
+        daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        if (ending != .exit and ending != .resume_at_once) {
+            try testing.expectEqual(.paused, (try daemon.sm.getStats(&content.hex)).state);
+            try daemon.sm.resumeTorrent(&content.hex);
+            try daemon.settle();
+        }
+        try testing.expectEqual(doubtful, daemon.checks_seen);
+        try testing.expectEqual(3, (try daemon.sm.getStats(&content.hex)).pieces_have);
+    }
+}
+
+test "a torrent that a disk error stopped waits for the user" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "full");
+    try content.write(world.tmp.dir, "data");
+    try world.apply(&.{.{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = content.metainfo },
+        .name = "full",
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .error_message = "disk full",
+        .needs_recheck = true,
+        .files_created = true,
+    } } }});
+    const daemon = try Daemon.start(&world);
+    try daemon.settle();
+    try testing.expectEqual(.@"error", (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expectEqualStrings("disk full", (try daemon.sm.getStats(&content.hex)).error_msg.?);
+    try daemon.sm.resumeTorrent(&content.hex);
+    try daemon.settle();
+    try testing.expect(daemon.checks_seen);
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+    daemon.stop();
+    const saved = try world.saved(content.info_hash);
+    try testing.expectEqualStrings("", saved.error_message);
+    try testing.expect(!saved.needs_recheck);
+}
+
+test "a removed torrent leaves nothing behind for when it is added again" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "again");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "data", .{ .category = "films" });
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    try testing.expectError(error.TorrentBusy, daemon.sm.addTorrent(content.metainfo, world.path("data"), .{}));
+    try daemon.settle();
+    try testing.expect(!world.exists("data/again"));
+
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(.downloading, stats.state);
+    try testing.expectEqual(0, stats.pieces_have);
+    try testing.expectEqualStrings("", stats.category);
+}
+
+test "a torrent added again at another path has only the pieces that are there" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "known");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "first", .{});
+    try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addTorrent(content.metainfo, world.path("second"), .{}));
+    try daemon.sm.removeTorrentEx(&content.hex, false);
+    try daemon.settle();
+
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("second"), .{});
+    try daemon.settle();
+    try testing.expectEqual(0, (try daemon.sm.getStats(&content.hex)).pieces_have);
+    try daemon.sm.removeTorrentEx(&content.hex, false);
+    try daemon.settle();
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("first"), .{});
+    try daemon.settle();
+    try testing.expectEqual(piece_count, (try daemon.sm.getStats(&content.hex)).pieces_have);
+}
+
+test "a torrent added again after an upgrade keeps finished pieces only where files are" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "old");
+    try content.write(world.tmp.dir, "data");
+    try world.tmp.dir.deleteFile("data/old/2");
+    {
+        var db = try varuna.storage.resume_state.ResumeDb.open(world.db_path);
+        defer db.close();
+        for (0..piece_count) |piece| try db.markComplete(content.info_hash, @intCast(piece));
+        try db.saveTorrentCategory(content.info_hash, "films");
+        try db.saveCategory("films", "");
+    }
+    const daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(piece_count - 2, stats.pieces_have);
+    try testing.expectEqualStrings("films", stats.category);
+    daemon.stop();
+
+    const second = try Daemon.start(&world);
+    defer second.stop();
+    try second.settle();
+    try testing.expectEqual(piece_count - 2, (try second.sm.getStats(&content.hex)).pieces_have);
+}
+
+test "a newer database is refused" {
+    var world = try World.init();
+    defer world.deinit();
+    (try Daemon.start(&world)).stop();
+    var db: ?*varuna.storage.sqlite3.Db = null;
+    try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(world.db_path, &db, sqlite.SQLITE_OPEN_READWRITE, null));
+    try sqlite.exec(db.?, "PRAGMA user_version = 99");
+    _ = sqlite.sqlite3_close(db.?);
+    try testing.expectError(error.SqliteSchemaTooNew, Daemon.start(&world));
+}
+
+test "many torrents come back a few at a time and in the order of the queue" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const total = 60;
+    var contents: [total]*Content = undefined;
+    for (&contents, 0..) |*content, i| {
+        content.* = try Content.init(arena, try std.fmt.allocPrint(arena, "t{d}", .{i}));
+        try content.*.write(world.tmp.dir, "data");
+        try world.apply(&.{ .{ .add = .{ .torrent = .{
+            .info_hash = content.*.info_hash,
+            .source = .{ .metainfo = content.*.metainfo },
+            .name = content.*.name,
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .run_state = .running,
+            .files_created = true,
+        } } }, .{ .pieces_added = .{ .info_hash = content.*.info_hash, .pieces = &.{ 0, 1, 2, 3, 4, 5 } } } });
+    }
+
+    {
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        while (!daemon.isIdle()) {
+            try daemon.pass();
+            var workers: u32 = 0;
+            for (contents) |content| {
+                const session = daemon.sm.sessions.get(&content.hex) orelse continue;
+                workers += @intFromBool(session.thread != null);
+            }
+            try testing.expect(workers <= 16);
+        }
+        try daemon.settle();
+        for (contents) |content| try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+    }
+
+    // With a limit, exactly the first ones seed, at any moment.
+    const daemon = try Daemon.create(&world);
+    defer daemon.stop();
+    daemon.sm.queue_manager.config = .{ .enabled = true, .max_active_downloads = 1, .max_active_uploads = 3 };
+    try daemon.sm.restoreTorrents();
+    for (0..200) |_| {
+        try daemon.pass();
+        for (contents[3..]) |content| {
+            const session = daemon.sm.sessions.get(&content.hex) orelse continue;
+            try testing.expect(session.state == .queued or session.state == .paused);
+        }
+        if (daemon.isIdle()) break;
+    }
+    daemon.sm.runQueueEnforcement();
+    try daemon.settle();
+    for (contents[0..3]) |content| try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+}
+
+test "a seed that comes back tells its tracker that it started, not that it completed" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "seed");
+    try content.write(world.tmp.dir, "data");
+
+    const server = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    defer posix.close(server);
+    var address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+    try posix.bind(server, &address.any, address.getOsSockLen());
+    try posix.listen(server, 8);
+    var len: posix.socklen_t = @sizeOf(net.Address);
+    try posix.getsockname(server, &address.any, &len);
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/announce", .{address.getPort()});
+
+    try world.apply(&.{ .{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = try std.fmt.allocPrint(arena, "d8:announce{d}:{s}{s}", .{ url.len, url, content.metainfo[1..] }) },
+        .name = "seed",
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }, .{ .pieces_added = .{ .info_hash = content.info_hash, .pieces = &.{ 0, 1, 2, 3, 4, 5 } } } });
+
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    const connection = for (0..5_000) |_| {
+        try daemon.pass();
+        break posix.accept(server, null, null, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch continue;
+    } else return error.NoAnnounce;
+    defer posix.close(connection);
+    var request: [2048]u8 = undefined;
+    const size = for (0..5_000) |_| {
+        try daemon.pass();
+        break posix.read(connection, &request) catch continue;
+    } else return error.NoRequest;
+    _ = try posix.write(connection, "HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\nd8:intervali1800e5:peers0:e   ");
+    try testing.expect(std.mem.find(u8, request[0..size], "event=started") != null);
+    try testing.expect(std.mem.find(u8, request[0..size], "event=completed") == null);
+}
+
+// ── Kills ─────────────────────────────────────────────────
+
+const Operation = enum { add, move, remove, remove_with_files };
+
+/// What the daemon did before the kill came.
+const Moment = union(enum) {
+    /// At this database write.
+    write: u32,
+    /// After this many passes of the main loop.
+    pass: u32,
+};
+
+/// Two torrents that seed from the same place, except that `victim` is not
+/// added yet if the operation is to add it. Each kill starts from here.
+const Victims = struct {
+    world: *World,
+    operation: Operation,
+    content: *Content,
+    /// It must not be touched by what happens to `content`.
+    other: *Content,
+    db: []const u8,
+
+    fn init(world: *World, operation: Operation) !Victims {
+        const arena = world.arena.allocator();
+        const content = try Content.init(arena, "victim");
+        const other = try Content.init(arena, "other");
+        const daemon = try Daemon.start(world);
+        {
+            defer daemon.stop();
+            try daemon.addSeed(world, other, "old", .{});
+            if (operation != .add) try daemon.addSeed(world, content, "old", .{});
+        }
+        return .{
+            .world = world,
+            .operation = operation,
+            .content = content,
+            .other = other,
+            .db = try world.tmp.dir.readFileAlloc(arena, "resume.db", 16 << 20),
+        };
+    }
+
+    fn reset(self: *const Victims) !void {
+        const dir = self.world.tmp.dir;
+        for ([_][]const u8{ "old", "new", "resume.db-wal", "resume.db-shm" }) |name| try dir.deleteTree(name);
+        try dir.writeFile(.{ .sub_path = "resume.db", .data = self.db });
+        try self.other.write(dir, "old");
+        try self.content.write(dir, "old");
+    }
+};
+
+/// Do the operation, die at `moment`, start again, and check the result.
+/// Returns whether the operation was over before the kill.
+fn killDuring(victims: *const Victims, moment: Moment) !bool {
+    const world = victims.world;
+    const operation = victims.operation;
+    const content = victims.content;
+    const other = victims.other;
+    errdefer std.debug.print("{t} with a kill at {any}\n", .{ operation, moment });
+    try victims.reset();
+
+    var daemon: *Daemon = undefined;
+    crash_vfs.arm(std.math.maxInt(u32));
+    daemon = try Daemon.start(world);
+    try daemon.settle();
+    if (moment == .write) crash_vfs.arm(moment.write);
+    switch (operation) {
+        .add => _ = try daemon.sm.addTorrent(content.metainfo, world.path("old"), .{ .category = "films", .tags = "a", .dl_limit = 9 }),
+        .move => try daemon.sm.setLocation(&content.hex, world.path("new")),
+        .remove => try daemon.sm.removeTorrent(&content.hex),
+        .remove_with_files => try daemon.sm.removeTorrentEx(&content.hex, true),
+    }
+    var over = false;
+    var passes: u32 = 0;
+    while (!over) : (passes += 1) {
+        if (moment == .pass and moment.pass == passes) break;
+        if (crash_vfs.crashed() or passes == 5000) break;
+        try daemon.pass();
+        if (moment == .pass) daemon.sm.store_writer.?.flush();
+        over = daemon.isIdle();
+    }
+    if (moment == .write and over) {
+        while (!crash_vfs.crashed() and !daemon.sm.store_writer.?.isIdle()) std.Thread.yield() catch {};
+        over = !crash_vfs.crashed();
+    }
+    daemon.kill();
+
+    daemon = try Daemon.start(world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&other.hex)).state);
+    try testing.expectEqual(files_per_torrent, try other.countFiles(world.tmp.dir, "old"));
+    const old_files = try content.countFiles(world.tmp.dir, "old");
+    const new_files = try content.countFiles(world.tmp.dir, "new");
+    const stats: ?varuna.daemon.torrent_session.Stats = daemon.sm.getStats(&content.hex) catch null;
+    switch (operation) {
+        .add => {
+            try testing.expectEqual(files_per_torrent, old_files);
+            if (over) try testing.expect(stats != null);
+            if (stats) |s| {
+                try testing.expectEqualStrings("films", s.category);
+                try testing.expectEqualStrings("a", s.tags);
+                try testing.expectEqual(9, s.dl_limit);
+                // Its files were there, and a check found them.
+                try testing.expectEqual(.seeding, s.state);
+            }
+        },
+        .move => {
+            const s = stats orelse return error.TorrentLost;
+            try testing.expectEqual(.seeding, s.state);
+            try testing.expect(!daemon.checks_seen);
+            const at_new = std.mem.eql(u8, s.save_path, world.path("new"));
+            try testing.expectEqual(files_per_torrent, if (at_new) new_files else old_files);
+            try testing.expectEqual(files_per_torrent, old_files + new_files);
+            if (over) try testing.expect(at_new);
+        },
+        .remove => {
+            try testing.expectEqual(files_per_torrent, old_files);
+            if (stats) |s| try testing.expectEqual(.seeding, s.state);
+            if (over) try testing.expect(stats == null);
+        },
+        .remove_with_files => {
+            if (over) try testing.expect(stats == null);
+            // Either all of it is gone, or none of it.
+            if (stats) |s| {
+                try testing.expectEqual(.seeding, s.state);
+                try testing.expectEqual(files_per_torrent, old_files);
+            } else try testing.expect(!world.exists("old/victim"));
+        },
+    }
+    return over;
+}
+
+fn killEverywhere(operation: Operation, passes_min: u32) !void {
+    var world = try World.init();
+    defer world.deinit();
+    const victims = try Victims.init(&world, operation);
+    var write: u32 = 0;
+    while (!try killDuring(&victims, .{ .write = write })) write += 1;
+    try testing.expect(write >= 2);
+    var pass: u32 = 0;
+    while (!try killDuring(&victims, .{ .pass = pass })) pass += 1;
+    try testing.expect(pass >= passes_min);
+    // The kills must come at different moments, but not at thousands.
+    try testing.expect(write + pass < 500);
+}
+
+test "a kill during an add leaves the torrent there completely or not at all" {
+    try killEverywhere(.add, 1);
+}
+
+test "a kill during a move leaves the torrent with its files" {
+    try killEverywhere(.move, files_per_torrent);
+}
+
+test "a removed torrent does not come back after a kill" {
+    try killEverywhere(.remove, 0);
+}
+
+test "a kill during a removal deletes all files or none" {
+    try killEverywhere(.remove_with_files, files_per_torrent);
+}
+
+test "a kill while a magnet link becomes a torrent leaves one or the other" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "real");
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+    const uri = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}", .{content.hex});
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addMagnet(uri, world.path("data"), .{ .category = "films" });
+    try daemon.settle();
+    daemon.stop();
+    const db = try world.tmp.dir.readFileAlloc(arena, "resume.db", 16 << 20);
+
+    var links: u32 = 0;
+    var torrents: u32 = 0;
+    var write: u32 = 0;
+    var over = false;
+    while (!over) : (write += 1) {
+        errdefer std.debug.print("with a kill at write {d}\n", .{write});
+        for ([_][]const u8{ "data", "resume.db-wal", "resume.db-shm" }) |name| try world.tmp.dir.deleteTree(name);
+        try world.tmp.dir.writeFile(.{ .sub_path = "resume.db", .data = db });
+        crash_vfs.arm(std.math.maxInt(u32));
+        daemon = try Daemon.start(&world);
+        daemon.peers = &peers;
+        try daemon.settle();
+        try testing.expectEqual(.metadata_fetching, (try daemon.sm.getStats(&content.hex)).state);
+        crash_vfs.arm(write);
+        try daemon.introduce(content, &peers[0]);
+        for (0..5_000) |_| {
+            if (crash_vfs.crashed() or daemon.isIdle()) break;
+            try daemon.pass();
+        } else return error.DaemonNeverIdle;
+        while (!crash_vfs.crashed() and !daemon.sm.store_writer.?.isIdle()) std.Thread.yield() catch {};
+        over = !crash_vfs.crashed();
+        daemon.kill();
+
+        const saved = try world.saved(content.info_hash);
+        switch (saved.source) {
+            .magnet => |link| {
+                links += 1;
+                try testing.expectEqualStrings(uri, link);
+                try testing.expectEqualStrings(&content.hex, saved.name);
+            },
+            .metainfo => {
+                torrents += 1;
+                try testing.expectEqualStrings("real", saved.name);
+            },
+        }
+        // Either way it goes on from there.
+        daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        daemon.peers = &peers;
+        try daemon.settle();
+        if (saved.source == .magnet) {
+            try daemon.introduce(content, &peers[0]);
+            try daemon.settle();
+        }
+        const stats = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqual(.downloading, stats.state);
+        try testing.expectEqualStrings("real", stats.name);
+        try testing.expectEqualStrings("films", stats.category);
+        try testing.expectEqual(files_per_torrent, stats.num_files);
+    }
+    try testing.expect(links >= 2 and torrents >= 1);
+}
+
+test "files stay where they are until the database knows about their move" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "slow");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "old", .{});
+
+    // Someone else holds the database.
+    var other: ?*sqlite.Db = null;
+    try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(world.db_path, &other, sqlite.SQLITE_OPEN_READWRITE, null));
+    defer _ = sqlite.sqlite3_close(other.?);
+    try sqlite.exec(other.?, "BEGIN IMMEDIATE");
+    try daemon.sm.setLocation(&content.hex, world.path("new"));
+    for (0..50) |_| try daemon.pass();
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "old"));
+
+    try sqlite.exec(other.?, "COMMIT");
+    try daemon.settle();
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
+}
+
+test "a move whose disk went missing waits for the disk" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "torn");
+    // One file had moved when the daemon died, and now that disk is missing.
+    try content.write(world.tmp.dir, "old");
+    try world.tmp.dir.deleteFile("old/torn/0");
+    // What is left of the disk is the directory where it belongs.
+    try world.tmp.dir.makeDir("new");
+    try world.apply(&.{ .{ .add = .{ .torrent = .{
+        .info_hash = content.info_hash,
+        .source = .{ .metainfo = content.metainfo },
+        .name = "torn",
+        .save_path = world.path("old"),
+        .move_target = world.path("new"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }, .{ .pieces_added = .{ .info_hash = content.info_hash, .pieces = &.{ 0, 1, 2, 3, 4, 5 } } } });
+
+    var daemon = try Daemon.start(&world);
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(.@"error", stats.state);
+    try testing.expectEqualStrings(world.path("old"), stats.save_path);
+    try testing.expectEqual(files_per_torrent - 1, try content.countFiles(world.tmp.dir, "old"));
+    try testing.expect(!world.exists("new/torn"));
+    daemon.stop();
+
+    var buf: [256]u8 = undefined;
+    const sub_path = try std.fmt.bufPrint(&buf, "new/{s}/0", .{content.name});
+    try world.tmp.dir.makeDir("new/torn");
+    try world.tmp.dir.writeFile(.{ .sub_path = sub_path, .data = content.data[0..file_size] });
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
+}
+
+// ── Torrents that varuna knew before ──────────────────────
+
+/// A database as a varuna without the `torrents` table left it, for a torrent
+/// that was complete.
+fn makeOldDatabase(world: *World, content: *const Content) !void {
+    try world.sql(try std.fmt.allocPrintSentinel(world.arena.allocator(),
+        \\PRAGMA journal_mode=wal;
+        \\CREATE TABLE pieces (info_hash BLOB NOT NULL, piece_index INTEGER NOT NULL,
+        \\  completed_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (info_hash, piece_index));
+        \\CREATE TABLE categories (name TEXT PRIMARY KEY, save_path TEXT NOT NULL DEFAULT '');
+        \\CREATE TABLE torrent_categories (info_hash BLOB NOT NULL, category TEXT NOT NULL, PRIMARY KEY (info_hash));
+        \\CREATE TABLE torrent_tags (info_hash BLOB NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (info_hash, tag));
+        \\CREATE TABLE global_tags (name TEXT PRIMARY KEY);
+        \\CREATE TABLE rate_limits (info_hash BLOB NOT NULL PRIMARY KEY, dl_limit INTEGER NOT NULL DEFAULT 0,
+        \\  ul_limit INTEGER NOT NULL DEFAULT 0);
+        \\CREATE TABLE share_limits (info_hash BLOB NOT NULL PRIMARY KEY, ratio_limit REAL NOT NULL DEFAULT -2.0,
+        \\  seeding_time_limit INTEGER NOT NULL DEFAULT -2, completion_on INTEGER NOT NULL DEFAULT 0);
+        \\CREATE TABLE tracker_overrides (info_hash BLOB NOT NULL, url TEXT NOT NULL, tier INTEGER NOT NULL DEFAULT 0,
+        \\  action TEXT NOT NULL DEFAULT 'add', orig_url TEXT, PRIMARY KEY (info_hash, url));
+        \\CREATE TABLE banned_ips (address TEXT NOT NULL PRIMARY KEY, source INTEGER NOT NULL DEFAULT 0, reason TEXT,
+        \\  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
+        \\CREATE TABLE banned_ranges (id INTEGER PRIMARY KEY AUTOINCREMENT, start_addr TEXT NOT NULL,
+        \\  end_addr TEXT NOT NULL, source INTEGER NOT NULL DEFAULT 0,
+        \\  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
+        \\WITH RECURSIVE p(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM p WHERE i < {[last]d})
+        \\  INSERT INTO pieces (info_hash, piece_index) SELECT x'{[hash]s}', i FROM p;
+        \\INSERT INTO categories VALUES ('films', '/films'), ('unused', '');
+        \\INSERT INTO torrent_categories VALUES (x'{[hash]s}', 'films');
+        \\INSERT INTO global_tags VALUES ('a'), ('unused');
+        \\INSERT INTO torrent_tags VALUES (x'{[hash]s}', 'a');
+        \\INSERT INTO rate_limits VALUES (x'{[hash]s}', 1000, 2000);
+        \\INSERT INTO share_limits VALUES (x'{[hash]s}', 1.5, 90, 1234);
+        \\INSERT INTO tracker_overrides (info_hash, url) VALUES (x'{[hash]s}', 'http://127.0.0.1:1/added');
+        \\INSERT INTO banned_ips (address, reason) VALUES ('192.0.2.1', 'why');
+        \\INSERT INTO banned_ranges (start_addr, end_addr) VALUES ('198.51.100.0', '198.51.100.255');
+    , .{ .last = piece_count - 1, .hash = content.hex }, 0));
+}
+
+/// That the values from `makeOldDatabase` are in use.
+fn expectOldValues(daemon: *Daemon, content: *const Content) !void {
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqualStrings("films", stats.category);
+    try testing.expectEqualStrings("a", stats.tags);
+    try testing.expectEqual(1000, stats.dl_limit);
+    try testing.expectEqual(2000, stats.ul_limit);
+    try testing.expectEqual(1.5, stats.ratio_limit);
+    try testing.expectEqual(90, stats.seeding_time_limit);
+    try testing.expectEqual(1234, stats.completion_on);
+    try testing.expectEqualStrings("http://127.0.0.1:1/added", stats.trackers[0]);
+    try testing.expectEqualStrings("/films", daemon.sm.category_store.get("films").?.save_path);
+    try testing.expect(daemon.sm.category_store.get("unused") != null);
+    try testing.expect(daemon.sm.tag_store.contains("unused"));
+    for ([_][]const u8{ "192.0.2.1", "198.51.100.7" }) |address| {
+        try testing.expect(daemon.sm.ban_list.?.isBanned(try net.Address.parseIp4(address, 1)));
+    }
+}
+
+test "everything that an old database knows about a torrent holds when it is added again" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "old");
+    try makeOldDatabase(&world, content);
+    try content.write(world.tmp.dir, "data");
+    for (0..3) |run| {
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        if (run == 0) _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+        try daemon.settle();
+        try expectOldValues(daemon, content);
+        try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+        // The files are read once, and never again.
+        try testing.expectEqual(run == 0, daemon.checks_seen);
+    }
+}
+
+const Return = enum { torrent, stopped_torrent, magnet };
+
+/// Add a torrent whose files are gone, but whose pieces an old database has,
+/// die at `write`, and start twice more. Returns whether the kill came too late.
+fn addWithoutFiles(world: *World, content: *const Content, how: Return, write: u32) !bool {
+    for ([_][]const u8{ "data", "resume.db", "resume.db-wal", "resume.db-shm" }) |name| try world.tmp.dir.deleteTree(name);
+    try makeOldDatabase(world, content);
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+
+    crash_vfs.arm(std.math.maxInt(u32));
+    var daemon = try Daemon.start(world);
+    daemon.peers = &peers;
+    crash_vfs.arm(write);
+    const place = world.path("data");
+    switch (how) {
+        .torrent, .stopped_torrent => _ = try daemon.sm.addTorrent(content.metainfo, place, .{ .stopped = how == .stopped_torrent }),
+        .magnet => {
+            const uri = try std.fmt.allocPrint(world.arena.allocator(), "magnet:?xt=urn:btih:{s}", .{content.hex});
+            _ = try daemon.sm.addMagnet(uri, place, .{});
+            try daemon.introduce(content, &peers[0]);
+        },
+    }
+    for (0..5_000) |_| {
+        if (crash_vfs.crashed() or daemon.isIdle()) break;
+        try daemon.pass();
+    } else return error.DaemonNeverIdle;
+    while (!crash_vfs.crashed() and !daemon.sm.store_writer.?.isIdle()) std.Thread.yield() catch {};
+    const over = !crash_vfs.crashed();
+    if (over) try testing.expectEqual(0, (try daemon.sm.getStats(&content.hex)).pieces_have);
+    daemon.kill();
+
+    for (0..2) |_| {
+        daemon = try Daemon.start(world);
+        defer daemon.stop();
+        try daemon.settle();
+        const stats = daemon.sm.getStats(&content.hex) catch |err| {
+            try testing.expect(err == error.TorrentNotFound and !over);
+            return false;
+        };
+        if (how == .stopped_torrent) {
+            try daemon.sm.resumeTorrent(&content.hex);
+            try daemon.settle();
+        }
+        if (!stats.has_metadata) return false;
+        const now = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqual(State.downloading, now.state);
+        try testing.expectEqual(0, now.pieces_have);
+    }
+    return over;
+}
+
+test "old pieces do not count for a torrent whose files are gone" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "gone");
+    for (std.enums.values(Return)) |how| {
+        var write: u32 = 0;
+        while (true) : (write += 1) {
+            errdefer std.debug.print("{t} with a kill at write {d}\n", .{ how, write });
+            if (try addWithoutFiles(&world, content, how, write)) break;
+        }
+        try testing.expect(write >= 2);
+    }
+}
+
+// ── Moves that do not end well ────────────────────────────
+
+test "the next start does not repeat a move that was given up" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "stay");
+    const hash = &content.hex;
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "old", .{});
+    try world.tmp.dir.writeFile(.{ .sub_path = "file", .data = "" });
+    const old = world.path("old");
+    const new = world.path("new");
+
+    const End = enum { failed, cancelled, forgotten, resumed, picked };
+    for (std.enums.values(End)) |end| {
+        errdefer std.debug.print("{t}\n", .{end});
+        switch (end) {
+            .failed, .cancelled, .forgotten => {
+                const id = try daemon.sm.startMoveJob(hash, if (end == .failed) world.path("file/x") else new);
+                if (end == .cancelled) try daemon.sm.cancelMoveJob(id);
+                try daemon.settle();
+                const state = (try daemon.sm.getMoveJobProgress(id)).state;
+                switch (end) {
+                    .failed => try testing.expectEqual(.failed, state),
+                    .cancelled => try testing.expectEqual(.canceled, state),
+                    else => {
+                        try testing.expectEqual(.succeeded, state);
+                        try testing.expectEqualStrings(new, (try world.saved(content.info_hash)).move_target);
+                    },
+                }
+                if (end != .forgotten) {
+                    try testing.expectEqualStrings("", (try world.saved(content.info_hash)).move_target);
+                }
+                try daemon.sm.forgetMoveJob(id);
+                try content.write(world.tmp.dir, "old");
+            },
+            .resumed, .picked => {
+                // The disk is missing, and comes back at the old place.
+                try world.tmp.dir.deleteTree("old");
+                try world.tmp.dir.deleteTree("new");
+                try daemon.sm.setLocation(hash, new);
+                try daemon.settle();
+                try testing.expectEqual(State.@"error", (try daemon.sm.getStats(hash)).state);
+                try testing.expectEqualStrings(new, (try world.saved(content.info_hash)).move_target);
+                try content.write(world.tmp.dir, "old");
+                if (end == .picked) try daemon.sm.setLocation(hash, old);
+            },
+        }
+        if (end != .picked) try daemon.sm.resumeTorrent(hash);
+        try daemon.settle();
+        const saved = try world.saved(content.info_hash);
+        try testing.expectEqualStrings("", saved.move_target);
+        try testing.expectEqualStrings(old, saved.save_path);
+        if (end != .picked) try testing.expectEqual(State.seeding, (try daemon.sm.getStats(hash)).state);
+    }
+}
+
+// ── Deletions ─────────────────────────────────────────────
+
+test "files are deleted although the full disk cannot take the removal" {
+    for ([_]bool{ false, true }) |killed| try removeOnFullDisk(killed);
+}
+
+fn removeOnFullDisk(killed: bool) !void {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "big");
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "data", .{});
+    try world.tmp.dir.writeFile(.{ .sub_path = "data/unrelated", .data = "" });
+    crash_vfs.setFull(true);
+    errdefer crash_vfs.setFull(false);
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    for (0..5_000) |_| {
+        if (!world.exists("data/big")) break;
+        try daemon.pass();
+    } else return error.FilesStay;
+    if (killed) {
+        // The torrent comes back, says so, and can be removed.
+        daemon.kill();
+        daemon = try Daemon.start(&world);
+        try daemon.settle();
+        try testing.expectEqual(State.@"error", (try daemon.sm.getStats(&content.hex)).state);
+        try daemon.sm.removeTorrentEx(&content.hex, true);
+        try daemon.settle();
+    } else {
+        crash_vfs.setFull(false);
+        daemon.sm.store_writer.?.flush();
+    }
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(0, daemon.sm.count());
+    try testing.expectEqual(0, try world.countDeletions());
+}
+
+test "a deletion of the last run spares files that another torrent has now" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const removed = try Content.init(arena, "same");
+    const other = try Content.initVariant(arena, "same", "6:source1:x");
+    const lone = try Content.init(arena, "lone");
+    try removed.write(world.tmp.dir, "data");
+    try lone.write(world.tmp.dir, "data");
+    for ([_]*Content{ removed, lone, other }) |content| {
+        try world.apply(&.{ .{ .add = .{ .torrent = .{
+            .info_hash = content.info_hash,
+            .source = .{ .metainfo = content.metainfo },
+            .name = content.name,
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .run_state = .running,
+            .files_created = true,
+        } } }, .{ .pieces_added = .{ .info_hash = content.info_hash, .pieces = &.{ 0, 1, 2, 3, 4, 5 } } } });
+        if (content != other) try world.apply(&.{.{ .remove = .{ .info_hash = content.info_hash, .delete_files = true } }});
+    }
+    try testing.expectEqual(2, try world.countDeletions());
+
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expect(!world.exists("data/lone"));
+    try testing.expectEqual(files_per_torrent, try other.countFiles(world.tmp.dir, "data"));
+    try testing.expectEqual(State.seeding, (try daemon.sm.getStats(&other.hex)).state);
+    try testing.expectEqual(0, try world.countDeletions());
+}
+
+test "a deletion waits for the disk with the files" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "late");
+    try world.apply(&.{
+        .{ .add = .{ .torrent = .{
+            .info_hash = content.info_hash,
+            .source = .{ .metainfo = content.metainfo },
+            .name = "late",
+            .save_path = world.path("disk"),
+            .added_on = 1,
+            .files_created = true,
+        } } },
+        .{ .remove = .{ .info_hash = content.info_hash, .delete_files = true } },
+    });
+    // The directory for the disk is there, the disk is not.
+    try world.tmp.dir.makeDir("disk");
+    for ([_]usize{ 1, 0 }) |left| {
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        try testing.expectEqual(left, try world.countDeletions());
+        try content.write(world.tmp.dir, "disk");
+        if (left == 0) break;
+    }
+}
+
+test "categories and tags that cannot be read stop the start and stay on the torrents" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "sorted");
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{ .stopped = true, .category = "films", .tags = "a" });
+    daemon.stop();
+
+    for ([_][3][:0]const u8{
+        .{ "categories", "name, save_path", "'x', abs(-9223372036854775807 - 1)" },
+        .{ "global_tags", "name", "abs(-9223372036854775807 - 1)" },
+        .{ "banned_ips", "address, source, reason, created_at", "'x', 0, '', abs(-9223372036854775807 - 1)" },
+        .{ "banned_ranges", "start_addr, end_addr, source, id, created_at", "'x', 'x', 0, 0, abs(-9223372036854775807 - 1)" },
+    }) |damage| {
+        errdefer std.debug.print("{s}\n", .{damage[0]});
+        const arena = world.arena.allocator();
+        // Reading this view fails after its first row, as a bad sector would.
+        // Without the triggers, SQLite would refuse the statements that write.
+        try world.sql(try std.fmt.allocPrintSentinel(arena,
+            \\ALTER TABLE {[0]s} RENAME TO kept;
+            \\CREATE VIEW {[0]s} ({[1]s}) AS SELECT {[1]s} FROM kept UNION ALL SELECT {[2]s};
+            \\CREATE TRIGGER damaged_insert INSTEAD OF INSERT ON {[0]s} BEGIN SELECT 1; END;
+            \\CREATE TRIGGER damaged_delete INSTEAD OF DELETE ON {[0]s} BEGIN SELECT 1; END;
+        , .{ damage[0], damage[1], damage[2] }, 0));
+        try testing.expectError(error.SqliteRejected, Daemon.start(&world));
+        try world.sql(try std.fmt.allocPrintSentinel(arena, "DROP VIEW {[0]s}; ALTER TABLE kept RENAME TO {[0]s};", .{damage[0]}, 0));
+    }
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqualStrings("films", stats.category);
+    try testing.expectEqualStrings("a", stats.tags);
+}

@@ -1,26 +1,50 @@
 const std = @import("std");
 const Shell = @import("shell.zig");
+const harness = @import("harness.zig");
+const swarm_scenarios = @import("swarm_scenarios.zig");
+const qbittorrent = @import("qbittorrent.zig");
+const syscall_policy = @import("syscall_policy.zig");
+const perf_history = @import("perf_history.zig");
+const verify = @import("verify.zig");
+
+const apiLogin = harness.apiLogin;
+const apiLoginHost = harness.apiLoginHost;
+const apiLoginHostRequired = harness.apiLoginHostRequired;
+const apiPostForm = harness.apiPostForm;
+const apiPostTorrent = harness.apiPostTorrent;
+const apiPostTorrentMultipart = harness.apiPostTorrentMultipart;
+const apiTorrentSnapshots = harness.apiTorrentSnapshots;
+const argsContain = harness.argsContain;
+const clearDir = harness.clearDir;
+const createPatternFile = harness.createPatternFile;
+const createTorrent = harness.createTorrent;
+const DaemonPorts = harness.DaemonPorts;
+const deleteAllTorrents = harness.deleteAllTorrents;
+const findExecutable = harness.findExecutable;
+const freeSnapshots = harness.freeSnapshots;
+const opentrackerArgv = harness.opentrackerArgv;
+const parseInfoHash = harness.parseInfoHash;
+const parseQbtTemporaryPassword = harness.parseQbtTemporaryPassword;
+const qbtLoginFromLogs = harness.qbtLoginFromLogs;
+const splitWords = harness.splitWords;
+const startDaemon = harness.startDaemon;
+const startTracker = harness.startTracker;
+const torrentInfoHash = harness.torrentInfoHash;
+const torrentName = harness.torrentName;
+const TorrentSnapshot = harness.TorrentSnapshot;
+const urlEncode = harness.urlEncode;
+const waitForFirstTorrentComplete = harness.waitForFirstTorrentComplete;
+const wallMilliTimestamp = harness.wallMilliTimestamp;
+const wallNow = harness.wallNow;
+const wallTimestamp = harness.wallTimestamp;
+const writeDaemonConfig = harness.writeDaemonConfig;
+const writeTrackerConfig = harness.writeTrackerConfig;
 const api_compat = @import("api_compat.zig");
 const mutants = @import("mutants.zig");
+const restart = @import("restart.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
-
-fn processIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
-}
-
-fn wallNow() std.Io.Timestamp {
-    return std.Io.Timestamp.now(processIo(), .real);
-}
-
-fn wallTimestamp() i64 {
-    return wallNow().toSeconds();
-}
-
-fn wallMilliTimestamp() i64 {
-    return wallNow().toMilliseconds();
-}
 
 fn wallNanoTimestamp() u64 {
     return @intCast(wallNow().toNanoseconds());
@@ -44,11 +68,6 @@ const default_torrents = [_]TorrentSource{
 const TorrentSource = struct {
     name: []const u8,
     source: []const u8,
-};
-
-const DaemonPorts = struct {
-    peer: u16,
-    api: u16,
 };
 
 const SwarmPorts = struct {
@@ -218,16 +237,6 @@ const ConformanceReport = struct {
     }
 };
 
-const TorrentSnapshot = struct {
-    hash: []const u8 = "",
-    name: []const u8 = "",
-    progress: f64 = 0,
-    downloaded: u64 = 0,
-    wasted: u64 = 0,
-    total_size: u64 = 0,
-    dl_speed: u64 = 0,
-};
-
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
@@ -268,6 +277,16 @@ pub fn main(init: std.process.Init) !void {
             result.seed_log,
             result.download_log,
         });
+    } else if (std.mem.eql(u8, args[1], "verify")) {
+        try verify.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "scenarios")) {
+        try swarm_scenarios.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "qbittorrent")) {
+        try qbittorrent.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "syscalls")) {
+        try syscall_policy.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "perf-history")) {
+        try perf_history.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "backend-swarm")) {
         try runBackendSwarmMatrix(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "real-torrents")) {
@@ -290,6 +309,8 @@ pub fn main(init: std.process.Init) !void {
         try runWebSeed(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "ctl")) {
         try runCtl(&shell);
+    } else if (std.mem.eql(u8, args[1], "restart")) {
+        try restart.run(&shell);
     } else if (std.mem.eql(u8, args[1], "selective-download")) {
         try runSelectiveDownload(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "e2e-downloads")) {
@@ -307,6 +328,7 @@ pub fn main(init: std.process.Init) !void {
         printUsage();
         return error.InvalidArgument;
     }
+    try shell.checkFaults();
 }
 
 fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
@@ -324,17 +346,23 @@ fn printUsage() void {
         \\
         \\commands:
         \\  swarm          run one local tracker/seeder/downloader transfer
+        \\  verify         run the checks for a change (--full for all of them)
+        \\  scenarios      run harder transfers: churn, halves, chain, poison (default all)
+        \\  qbittorrent    run transfers with a real qBittorrent (default every cell)
         \\  backend-swarm  run the local swarm transfer across IO backends
         \\  real-torrents  run a real-public-torrent Varuna performance sample
         \\  real-torrent-parity compare Varuna and qBittorrent public-torrent samples
         \\  tracker        run opentracker with an optional whitelist
         \\  setup-worktree prepare a git worktree for Varuna development
+        \\  syscalls       trace daemons in a transfer and check them against the io_uring policy
+        \\  perf-history   measure a fixed transfer, and compare with earlier measurements
         \\  validate-strace validate strace -c output against daemon IO policy
         \\  large-transfer run daemon transfer stress cases
         \\  daemon-swarm   run tools-seeder to daemon-downloader smoke test
         \\  daemon-seed    verify daemon can serve after completing a download
         \\  web-seed       run the BEP 19 web seed integration scenarios
         \\  ctl            run varuna-ctl against a real daemon
+        \\  restart        end daemons in the middle of a download and start them again
         \\  selective-download run selective file priority integration scenario
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
@@ -617,8 +645,18 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     var tracker = try startTracker(shell, tracker_dir, tracker_port, info_hash);
     defer tracker.stop();
 
-    try writeDaemonConfig(shell, seed_daemon_dir, seed_root, config.runtime_backend, config.transport, seed_ports, false);
-    try writeDaemonConfig(shell, download_daemon_dir, download_root, config.runtime_backend, config.transport, download_ports, false);
+    try writeDaemonConfig(shell, seed_daemon_dir, .{
+        .ports = seed_ports,
+        .data_dir = seed_root,
+        .backend = config.runtime_backend,
+        .transport = config.transport,
+    });
+    try writeDaemonConfig(shell, download_daemon_dir, .{
+        .ports = download_ports,
+        .data_dir = download_root,
+        .backend = config.runtime_backend,
+        .transport = config.transport,
+    });
 
     var seed_daemons = std.ArrayList(Shell.ManagedProcess).empty;
     defer {
@@ -629,14 +667,21 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     for (0..@max(1, config.seeders)) |i| {
         var api_port = seed_ports.api;
         var dir = seed_daemon_dir;
+        var label: []const u8 = "seed";
         if (i > 0) {
-            dir = try shell.path(&.{ work_dir, try shell.fmt("seed-daemon-{d}", .{i + 1}) });
+            label = try shell.fmt("seed-{d}", .{i + 1});
+            dir = try shell.path(&.{ work_dir, try shell.fmt("{s}-daemon", .{label}) });
             try shell.makePath(dir);
             const more = DaemonPorts{ .peer = try shell.portOrFree(null), .api = try shell.portOrFree(null) };
-            try writeDaemonConfig(shell, dir, seed_root, config.runtime_backend, config.transport, more, false);
+            try writeDaemonConfig(shell, dir, .{
+                .ports = more,
+                .data_dir = seed_root,
+                .backend = config.runtime_backend,
+                .transport = config.transport,
+            });
             api_port = more.api;
         }
-        try seed_daemons.append(shell.allocator, try startDaemon(shell, dir, "seed", config.strace_dir));
+        try seed_daemons.append(shell.allocator, try startDaemon(shell, dir, label, try syscallTrace(shell, config.strace_dir, label)));
         try shell.waitForService(&seed_daemons.items[i], api_port, 20_000);
         const sid = try apiLogin(shell, api_port);
         try apiPostTorrent(shell, api_port, sid, torrent_path, encoded_seed_root);
@@ -644,7 +689,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
         try waitForFirstTorrentComplete(shell, api_port, sid, 30);
     }
 
-    var download_daemon = try startDaemon(shell, download_daemon_dir, "download", config.strace_dir);
+    var download_daemon = try startDaemon(shell, download_daemon_dir, "download", try syscallTrace(shell, config.strace_dir, "download"));
     defer download_daemon.stop();
     try shell.waitForService(&download_daemon, download_ports.api, 20_000);
     const download_sid = try apiLogin(shell, download_ports.api);
@@ -694,22 +739,6 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
         .seed_log = try shell.path(&.{ seed_daemon_dir, "seed.stderr.log" }),
         .download_log = try shell.path(&.{ download_daemon_dir, "download.stderr.log" }),
     };
-}
-
-fn waitForFirstTorrentComplete(shell: *Shell, port: u16, sid: []const u8, timeout_seconds: u64) !void {
-    const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
-    var progress: f64 = 0;
-    while (wallTimestamp() < deadline) {
-        const snapshots = try apiTorrentSnapshots(shell, port, sid);
-        defer freeSnapshots(shell.allocator, snapshots);
-        if (snapshots.len > 0) {
-            progress = snapshots[0].progress;
-            if (progress >= 1.0) return;
-        }
-        thread.sleep(std.time.ns_per_s);
-    }
-    std.debug.print("timed out waiting for seeder to become complete (progress={d:.4})\n", .{progress});
-    return error.Timeout;
 }
 
 /// The torrent is complete. Show how much came more than once.
@@ -815,17 +844,15 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
     try shell.writeFile(samples_path, "elapsed_seconds\thash\tname\tprogress\tdownloaded\tsize\tdl_speed\n");
     try shell.writeFile(summary_path, "hash\tname\tprogress\tdownloaded\tsize\telapsed_seconds\tavg_mib_s\n");
 
-    try writeDaemonConfig(
-        shell,
-        daemon_dir,
-        data_dir,
-        config.runtime_backend,
-        config.transport,
-        .{ .peer = peer_port, .api = api_port },
-        true,
-    );
+    try writeDaemonConfig(shell, daemon_dir, .{
+        .ports = .{ .peer = peer_port, .api = api_port },
+        .data_dir = data_dir,
+        .backend = config.runtime_backend,
+        .transport = config.transport,
+        .public = true,
+    });
 
-    var daemon = try startDaemon(shell, daemon_dir, "real-torrents", null);
+    var daemon = try startDaemon(shell, daemon_dir, "real-torrents", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -1199,28 +1226,6 @@ fn qbtProtocolForTransport(transport: []const u8) u8 {
     return 0;
 }
 
-fn qbtLoginFromLogs(shell: *Shell, port: u16, stdout_log: []const u8, stderr_log: []const u8) ![]const u8 {
-    if (try apiLoginHost(shell, "127.0.0.1", port, "admin", "adminadmin")) |sid| return sid;
-
-    const deadline = wallMilliTimestamp() + 10_000;
-    while (wallMilliTimestamp() < deadline) {
-        if (try qbtTemporaryPasswordFromLog(shell, stdout_log)) |password| {
-            if (try apiLoginHost(shell, "127.0.0.1", port, "admin", password)) |sid| return sid;
-        }
-        if (try qbtTemporaryPasswordFromLog(shell, stderr_log)) |password| {
-            if (try apiLoginHost(shell, "127.0.0.1", port, "admin", password)) |sid| return sid;
-        }
-        thread.sleep(200 * std.time.ns_per_ms);
-    }
-    return error.LoginFailed;
-}
-
-fn qbtTemporaryPasswordFromLog(shell: *Shell, path: []const u8) !?[]const u8 {
-    const bytes = fs.cwd().readFileAlloc(shell.allocator, path, 1024 * 1024) catch return null;
-    defer shell.allocator.free(bytes);
-    return parseQbtTemporaryPassword(shell, bytes);
-}
-
 fn buildForBackend(shell: *Shell, zig_exe: []const u8, backend: []const u8, extra_args: []const []const u8) !void {
     if (std.mem.eql(u8, backend, "io_uring")) {
         var argv = std.ArrayList([]const u8).empty;
@@ -1239,350 +1244,16 @@ fn buildForBackend(shell: *Shell, zig_exe: []const u8, backend: []const u8, extr
     try shell.exec(argv.items, .{ .cwd = shell.root });
 }
 
-fn createTorrent(
-    shell: *Shell,
-    input_path: []const u8,
-    output_path: []const u8,
-    tracker_url: []const u8,
-    web_seed_url: ?[]const u8,
-    piece_length: ?u64,
-) !void {
-    var argv = std.ArrayList([]const u8).empty;
-    defer argv.deinit(shell.allocator);
-    try argv.appendSlice(shell.allocator, &.{
-        try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }),
-        "create",
-        "-a",
-        tracker_url,
-    });
-    if (web_seed_url) |url| {
-        try argv.appendSlice(shell.allocator, &.{ "-w", url });
-    }
-    if (piece_length) |len| {
-        try argv.appendSlice(shell.allocator, &.{ "-l", try shell.fmt("{d}", .{len}) });
-    }
-    try argv.appendSlice(shell.allocator, &.{ "-o", output_path, input_path });
-    try shell.exec(argv.items, .{});
-}
-
 fn createPayload(path: []const u8, payload_bytes: u64) !u64 {
-    var file = try fs.cwd().createFile(path, .{ .truncate = true, .read = true });
+    if (payload_bytes > 0) {
+        try createPatternFile(path, payload_bytes);
+        return payload_bytes;
+    }
+    const data = "hello from varuna swarm automation\n";
+    var file = try fs.cwd().createFile(path, .{ .truncate = true });
     defer file.close();
-
-    if (payload_bytes == 0) {
-        const data = "hello from varuna swarm automation\n";
-        try file.writeAll(data);
-        return data.len;
-    }
-
-    try file.setEndPos(payload_bytes);
-    const piece_length = autoPieceLength(payload_bytes);
-    var offset: u64 = 0;
-    const marker = [_]u8{1};
-    while (offset < payload_bytes) : (offset += piece_length) {
-        try file.pwriteAll(&marker, offset);
-    }
-    return payload_bytes;
-}
-
-fn autoPieceLength(total_size: u64) u64 {
-    if (total_size == 0) return 256 * 1024;
-    const target_pieces = 1500;
-    const ideal = total_size / target_pieces;
-    var piece_length: u64 = 16 * 1024;
-    while (piece_length < 16 * 1024 * 1024 and piece_length < ideal) {
-        piece_length *= 2;
-    }
-    return piece_length;
-}
-
-fn writeTrackerConfig(
-    shell: *Shell,
-    tracker_dir: []const u8,
-    host: []const u8,
-    port: u16,
-    info_hashes: []const []const u8,
-) ![]const u8 {
-    const whitelist_path = try shell.path(&.{ tracker_dir, "whitelist.txt" });
-    const config_path = try shell.path(&.{ tracker_dir, "opentracker.conf" });
-    var whitelist = std.ArrayList(u8).empty;
-    defer whitelist.deinit(shell.allocator);
-    for (info_hashes) |info_hash| {
-        try whitelist.print(shell.allocator, "{s}\n", .{info_hash});
-    }
-    try shell.writeFile(whitelist_path, whitelist.items);
-    const whitelist_line = if (info_hashes.len > 0)
-        try shell.fmt("access.whitelist {s}\n", .{whitelist_path})
-    else
-        "";
-    try shell.writeFile(config_path, try shell.fmt(
-        \\listen.tcp {s}:{d}
-        \\tracker.rootdir {s}
-        \\{s}
-        \\
-    , .{ host, port, tracker_dir, whitelist_line }));
-    return config_path;
-}
-
-fn opentrackerArgv(shell: *Shell, config_path: []const u8) ![]const []const u8 {
-    const vendored_bin = try shell.path(&.{ shell.root, ".tools/opentracker/usr/bin/opentracker" });
-    if (shell.fileExists(vendored_bin)) {
-        const lib_path = try shell.path(&.{ shell.root, ".tools/opentracker/usr/lib" });
-        const ld = if (shell.envOpt("LD_LIBRARY_PATH")) |existing|
-            try shell.fmt("LD_LIBRARY_PATH={s}:{s}", .{ lib_path, existing })
-        else
-            try shell.fmt("LD_LIBRARY_PATH={s}", .{lib_path});
-        return try shell.arena.allocator().dupe([]const u8, &.{ "env", ld, vendored_bin, "-f", config_path });
-    }
-
-    if (try findExecutable(shell, "opentracker")) |bin| {
-        return try shell.arena.allocator().dupe([]const u8, &.{ bin, "-f", config_path });
-    }
-
-    try maybeStageDebianPackage(shell, "libowfat0t64");
-    try maybeStageDebianPackage(shell, "opentracker");
-    if (shell.fileExists(vendored_bin)) {
-        const lib_path = try shell.path(&.{ shell.root, ".tools/opentracker/usr/lib" });
-        const ld = if (shell.envOpt("LD_LIBRARY_PATH")) |existing|
-            try shell.fmt("LD_LIBRARY_PATH={s}:{s}", .{ lib_path, existing })
-        else
-            try shell.fmt("LD_LIBRARY_PATH={s}", .{lib_path});
-        return try shell.arena.allocator().dupe([]const u8, &.{ "env", ld, vendored_bin, "-f", config_path });
-    }
-
-    std.debug.print("opentracker not found; install via nix shell nixpkgs#opentracker or apt\n", .{});
-    return error.MissingOpentracker;
-}
-
-fn maybeStageDebianPackage(shell: *Shell, package: []const u8) !void {
-    if ((try findExecutable(shell, "apt-get")) == null or (try findExecutable(shell, "dpkg-deb")) == null) return;
-
-    const tools_dir = try shell.path(&.{ shell.root, ".tools/opentracker" });
-    const marker = try shell.path(&.{ tools_dir, try shell.fmt(".{s}.ready", .{package}) });
-    if (shell.fileExists(marker)) return;
-
-    try shell.makePath(tools_dir);
-    const tmp = try shell.createTempDir("varuna-opentracker-deb");
-    defer shell.removeTree(tmp);
-
-    shell.exec(&.{ "apt-get", "download", package }, .{ .cwd = tmp }) catch return;
-
-    var dir = try fs.cwd().openDir(tmp, .{ .iterate = true });
-    defer dir.close();
-    var it = dir.iterate();
-    while (try it.next()) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".deb")) continue;
-        try shell.exec(&.{ "dpkg-deb", "-x", try shell.path(&.{ tmp, entry.name }), tools_dir }, .{});
-    }
-    try shell.writeFile(marker, "ready\n");
-}
-
-fn findExecutable(shell: *Shell, name: []const u8) !?[]const u8 {
-    const path_env = shell.envOpt("PATH") orelse return null;
-    var it = std.mem.tokenizeScalar(u8, path_env, ':');
-    while (it.next()) |dir| {
-        const candidate = try shell.path(&.{ dir, name });
-        fs.cwd().access(candidate, .{}) catch continue;
-        return candidate;
-    }
-    return null;
-}
-
-fn writeDaemonConfig(
-    shell: *Shell,
-    daemon_dir: []const u8,
-    data_dir: []const u8,
-    backend: []const u8,
-    transport: []const u8,
-    ports: DaemonPorts,
-    public_mode: bool,
-) !void {
-    const config_path = try shell.path(&.{ daemon_dir, "varuna.toml" });
-    try shell.writeFile(config_path, try shell.fmt(
-        \\[daemon]
-        \\io_backend = "{s}"
-        \\api_port = {d}
-        \\api_bind = "127.0.0.1"
-        \\api_username = "admin"
-        \\api_password = "adminadmin"
-        \\
-        \\[storage]
-        \\data_dir = "{s}"
-        \\resume_db = "{s}/resume.db"
-        \\
-        \\[network]
-        \\port_min = {d}
-        \\port_max = {d}
-        \\dht = {s}
-        \\pex = {s}
-        \\disable_trackers = false
-        \\encryption = "preferred"
-        \\transport = "{s}"
-        \\
-    , .{
-        backend,
-        ports.api,
-        data_dir,
-        daemon_dir,
-        ports.peer,
-        ports.peer,
-        if (public_mode) "true" else "false",
-        if (public_mode) "true" else "false",
-        transport,
-    }));
-}
-
-fn startDaemon(shell: *Shell, daemon_dir: []const u8, label: []const u8, strace_dir: ?[]const u8) !Shell.ManagedProcess {
-    const varuna_path = try shell.path(&.{ shell.root, "zig-out/bin/varuna" });
-    var argv = std.ArrayList([]const u8).empty;
-    defer argv.deinit(shell.allocator);
-    if (strace_dir) |dir| {
-        try shell.makePath(dir);
-        try argv.appendSlice(shell.allocator, &.{
-            "strace",
-            // Trace from a grandchild. As the parent, strace ignores SIGTERM and
-            // stopping it would hang.
-            "-D",
-            "-f",
-            "-qq",
-            "-yy",
-            "-e",
-            "trace=io_uring_setup,io_uring_enter,io_uring_register,epoll_pwait,read,write,pread64,pwrite64,recvfrom,sendto,recvmsg,sendmsg,connect,accept4,futex",
-            "-o",
-            try shell.path(&.{ dir, try shell.fmt("{s}.trace", .{label}) }),
-            varuna_path,
-        });
-    } else {
-        try argv.append(shell.allocator, varuna_path);
-    }
-
-    return try shell.spawnLogged(argv.items, .{
-        .cwd = daemon_dir,
-        // The daemon keeps its DHT table under HOME. Do not touch the user's.
-        .home = daemon_dir,
-        .stdout_log = try shell.path(&.{ daemon_dir, try shell.fmt("{s}.stdout.log", .{label}) }),
-        .stderr_log = try shell.path(&.{ daemon_dir, try shell.fmt("{s}.stderr.log", .{label}) }),
-    });
-}
-
-/// Starts opentracker for one torrent and waits until it accepts connections.
-fn startTracker(shell: *Shell, tracker_dir: []const u8, port: u16, info_hash: []const u8) !Shell.ManagedProcess {
-    const config_path = try writeTrackerConfig(shell, tracker_dir, "127.0.0.1", port, &.{info_hash});
-    var tracker = try shell.spawnLogged(try opentrackerArgv(shell, config_path), .{
-        .cwd = tracker_dir,
-        .stdout_log = try shell.path(&.{ tracker_dir, "stdout.log" }),
-        .stderr_log = try shell.path(&.{ tracker_dir, "stderr.log" }),
-    });
-    errdefer tracker.stop();
-    try shell.waitForService(&tracker, port, 10_000);
-    return tracker;
-}
-
-fn parseInfoHash(shell: *Shell, inspect_output: []const u8) ![]const u8 {
-    var it = std.mem.splitScalar(u8, inspect_output, '\n');
-    while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "info_hash=")) {
-            return try shell.fmt("{s}", .{line["info_hash=".len..]});
-        }
-    }
-    return error.MissingInfoHash;
-}
-
-fn apiLogin(shell: *Shell, port: u16) ![]const u8 {
-    return try apiLoginHostRequired(shell, "127.0.0.1", port, "admin", "adminadmin");
-}
-
-fn apiLoginHostRequired(shell: *Shell, host: []const u8, port: u16, username: []const u8, password: []const u8) ![]const u8 {
-    return (try apiLoginHost(shell, host, port, username, password)) orelse error.LoginFailed;
-}
-
-fn apiLoginHost(shell: *Shell, host: []const u8, port: u16, username: []const u8, password: []const u8) !?[]const u8 {
-    const url = try shell.fmt("http://{s}:{d}/api/v2/auth/login", .{ host, port });
-    const username_arg = try shell.fmt("username={s}", .{username});
-    const password_arg = try shell.fmt("password={s}", .{password});
-    const result = try shell.execCapture(&.{ "curl", "-s", "-c", "-", url, "--data-urlencode", username_arg, "--data-urlencode", password_arg }, .{});
-    defer result.deinit(shell.allocator);
-    var it = std.mem.splitScalar(u8, result.stdout, '\n');
-    while (it.next()) |line| {
-        if (std.mem.indexOf(u8, line, "SID")) |_| {
-            var fields = std.mem.tokenizeAny(u8, line, " \t\r\n");
-            var last: ?[]const u8 = null;
-            while (fields.next()) |field| last = field;
-            if (last) |sid| return try shell.fmt("{s}", .{sid});
-        }
-    }
-    return null;
-}
-
-fn apiPostTorrent(shell: *Shell, port: u16, sid: []const u8, torrent_path: []const u8, encoded_save_path: []const u8) !void {
-    const url = try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/add?savepath={s}", .{ port, encoded_save_path });
-    const cookie = try shell.fmt("SID={s}", .{sid});
-    const data_arg = try shell.fmt("@{s}", .{torrent_path});
-    try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "--data-binary", data_arg }, .{});
-}
-
-fn apiPostForm(shell: *Shell, port: u16, sid: []const u8, path: []const u8, body: []const u8) !void {
-    const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
-    const cookie = try shell.fmt("SID={s}", .{sid});
-    try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-d", body }, .{});
-}
-
-fn apiTorrentSnapshots(shell: *Shell, port: u16, sid: []const u8) ![]TorrentSnapshot {
-    const url = try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/info", .{port});
-    const cookie = try shell.fmt("SID={s}", .{sid});
-    const result = try shell.execCapture(&.{ "curl", "-s", "-b", cookie, url }, .{});
-    defer result.deinit(shell.allocator);
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, shell.allocator, result.stdout, .{});
-    defer parsed.deinit();
-    if (parsed.value != .array) return error.UnexpectedJson;
-
-    const items = parsed.value.array.items;
-    const snapshots = try shell.allocator.alloc(TorrentSnapshot, items.len);
-    errdefer shell.allocator.free(snapshots);
-
-    for (items, 0..) |item, idx| {
-        var snapshot = TorrentSnapshot{};
-        if (item == .object) {
-            const object = item.object;
-            snapshot.hash = try dupeJsonString(shell.allocator, object.get("hash"));
-            snapshot.name = try dupeJsonString(shell.allocator, object.get("name"));
-            snapshot.progress = jsonFloat(object.get("progress"));
-            snapshot.downloaded = jsonU64(object.get("downloaded"));
-            snapshot.total_size = jsonU64(object.get("size"));
-            snapshot.wasted = jsonU64(object.get("total_wasted"));
-            snapshot.dl_speed = jsonU64(object.get("dlspeed"));
-        }
-        snapshots[idx] = snapshot;
-    }
-    return snapshots;
-}
-
-fn dupeJsonString(allocator: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
-    if (value) |v| {
-        if (v == .string) return try allocator.dupe(u8, v.string);
-    }
-    return "";
-}
-
-fn jsonFloat(value: ?std.json.Value) f64 {
-    const v = value orelse return 0;
-    return switch (v) {
-        .float => |f| f,
-        .integer => |i| @floatFromInt(i),
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch 0,
-        else => 0,
-    };
-}
-
-fn jsonU64(value: ?std.json.Value) u64 {
-    const v = value orelse return 0;
-    return switch (v) {
-        .integer => |i| if (i > 0) @intCast(i) else 0,
-        .float => |f| if (f > 0) @intFromFloat(f) else 0,
-        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch 0,
-        else => 0,
-    };
+    try file.writeAll(data);
+    return data.len;
 }
 
 fn materializeTorrent(shell: *Shell, torrent_dir: []const u8, source: TorrentSource) ![]const u8 {
@@ -1613,23 +1284,6 @@ fn allComplete(snapshots: []const TorrentSnapshot, expected_count: usize) bool {
         if (snapshot.progress < 1.0) return false;
     }
     return true;
-}
-
-fn freeSnapshots(allocator: std.mem.Allocator, snapshots: []TorrentSnapshot) void {
-    if (snapshots.len == 0) return;
-    for (snapshots) |snapshot| {
-        if (snapshot.hash.len > 0) allocator.free(snapshot.hash);
-        if (snapshot.name.len > 0) allocator.free(snapshot.name);
-    }
-    allocator.free(snapshots);
-}
-
-fn splitWords(allocator: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
-    var list = std.ArrayList([]const u8).empty;
-    errdefer list.deinit(allocator);
-    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
-    while (it.next()) |word| try list.append(allocator, word);
-    return try list.toOwnedSlice(allocator);
 }
 
 fn normalizeTransport(transport: []const u8) []const u8 {
@@ -1741,11 +1395,23 @@ fn runSetupWorktree(shell: *Shell, args: []const []const u8) !void {
     std.debug.print("worktree ready: {s}\n", .{worktree_abs});
 }
 
-fn runValidateStrace(_: *Shell, args: []const []const u8) !void {
+/// Traces a daemon of the swarm when `VARUNA_STRACE_DIR` is set.
+fn syscallTrace(shell: *Shell, dir: ?[]const u8, label: []const u8) ![]const []const u8 {
+    const path = dir orelse return &.{};
+    try shell.makePath(path);
+    return try syscall_policy.straceArgv(shell, path, label);
+}
+
+fn runValidateStrace(shell: *Shell, args: []const []const u8) !void {
     if (args.len != 1) {
-        std.debug.print("Usage: varuna-automation validate-strace <strace-summary-file>\n", .{});
+        std.debug.print("Usage: varuna-automation validate-strace <strace-summary-file | directory of VARUNA_STRACE_DIR>\n", .{});
         return error.InvalidArgument;
     }
+    if (fs.cwd().openDir(args[0], .{})) |opened| {
+        var dir = opened;
+        dir.close();
+        return try syscall_policy.check(shell, args[0]);
+    } else |_| {}
     const bytes = try fs.cwd().readFileAlloc(std.heap.page_allocator, args[0], 16 * 1024 * 1024);
     defer std.heap.page_allocator.free(bytes);
 
@@ -1878,8 +1544,11 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     var tracker = try startTracker(shell, tracker_dir, tracker_port, info_hash);
     defer tracker.stop();
 
-    try writeDaemonConfig(shell, seed_daemon_dir, seed_root, "io_uring", "tcp_and_utp", .{ .peer = seed_port, .api = seed_api_port }, false);
-    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", null);
+    try writeDaemonConfig(shell, seed_daemon_dir, .{
+        .ports = .{ .peer = seed_port, .api = seed_api_port },
+        .data_dir = seed_root,
+    });
+    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", &.{});
     defer seed_daemon.stop();
     try shell.waitForService(&seed_daemon, seed_api_port, 20_000);
     const seed_sid = try apiLogin(shell, seed_api_port);
@@ -1887,8 +1556,11 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     try apiPostForm(shell, seed_api_port, seed_sid, "/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{info_hash}));
     try waitForFirstTorrentComplete(shell, seed_api_port, seed_sid, 30);
 
-    try writeDaemonConfig(shell, daemon_dir, daemon_download, "io_uring", "tcp_and_utp", .{ .peer = daemon_peer_port, .api = api_port }, false);
-    var daemon = try startDaemon(shell, daemon_dir, "daemon", null);
+    try writeDaemonConfig(shell, daemon_dir, .{
+        .ports = .{ .peer = daemon_peer_port, .api = api_port },
+        .data_dir = daemon_download,
+    });
+    var daemon = try startDaemon(shell, daemon_dir, "daemon", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -1897,8 +1569,11 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     try shell.exec(&.{ "cmp", payload, try shell.path(&.{ daemon_download, "payload.bin" }) }, .{});
 
     seed_daemon.stop();
-    try writeDaemonConfig(shell, dl2_daemon_dir, dl2_root, "io_uring", "tcp_and_utp", .{ .peer = dl2_port, .api = dl2_api_port }, false);
-    var dl2 = try startDaemon(shell, dl2_daemon_dir, "dl2", null);
+    try writeDaemonConfig(shell, dl2_daemon_dir, .{
+        .ports = .{ .peer = dl2_port, .api = dl2_api_port },
+        .data_dir = dl2_root,
+    });
+    var dl2 = try startDaemon(shell, dl2_daemon_dir, "dl2", &.{});
     defer dl2.stop();
     try shell.waitForService(&dl2, dl2_api_port, 20_000);
     const dl2_sid = try apiLogin(shell, dl2_api_port);
@@ -1975,10 +1650,10 @@ fn runMagnets(shell: *Shell) !void {
             try apiPostForm(shell, client.api_port, sid, "/api/v2/torrents/reannounce", try shell.fmt("hashes={s}", .{info_hash}));
             thread.sleep(2 * std.time.ns_per_s);
             const now = (try apiGet(shell, client.api_port, sid, info_path)).array.items[0];
-            if (jsonFloat(now.object.get("progress")) >= 1) {
+            if (harness.jsonFloat(now.object.get("progress")) >= 1) {
                 // qBittorrent keeps the name of the link.
                 if (!std.mem.eql(u8, now.object.get("name").?.string, "from the link")) return error.WrongName;
-                if (jsonU64(now.object.get("size")) != 20 * 1024 * 1024 + 123 + 4567) return error.WrongSize;
+                if (harness.jsonU64(now.object.get("size")) != 20 * 1024 * 1024 + 123 + 4567) return error.WrongSize;
                 break;
             }
             if (wallTimestamp() > deadline) {
@@ -2105,7 +1780,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         \\web_seed_max_request_bytes = 4194304
         \\
     , .{ api_port, download_root, peer_port, peer_port }));
-    var daemon = try startDaemon(shell, daemon_dir, "web-seed", null);
+    var daemon = try startDaemon(shell, daemon_dir, "web-seed", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -2173,7 +1848,7 @@ fn runCtl(shell: *Shell) !void {
         \\pex = false
         \\
     , .{ api_port, work_dir, peer_port, peer_port }));
-    var daemon = try startDaemon(shell, work_dir, "ctl", null);
+    var daemon = try startDaemon(shell, work_dir, "ctl", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
 
@@ -2251,8 +1926,11 @@ fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {
     var tracker = try startTracker(shell, tracker_dir, tracker_port, info_hash);
     defer tracker.stop();
 
-    try writeDaemonConfig(shell, seed_daemon_dir, try shell.path(&.{ work_dir, "seed-root" }), "io_uring", "tcp_and_utp", .{ .peer = seed_port, .api = seed_api_port }, false);
-    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", null);
+    try writeDaemonConfig(shell, seed_daemon_dir, .{
+        .ports = .{ .peer = seed_port, .api = seed_api_port },
+        .data_dir = try shell.path(&.{ work_dir, "seed-root" }),
+    });
+    var seed_daemon = try startDaemon(shell, seed_daemon_dir, "seed", &.{});
     defer seed_daemon.stop();
     try shell.waitForService(&seed_daemon, seed_api_port, 20_000);
     const seed_sid = try apiLogin(shell, seed_api_port);
@@ -2260,8 +1938,11 @@ fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {
     try apiPostForm(shell, seed_api_port, seed_sid, "/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{info_hash}));
     try waitForFirstTorrentComplete(shell, seed_api_port, seed_sid, 30);
 
-    try writeDaemonConfig(shell, daemon_dir, download_root, "io_uring", "tcp_and_utp", .{ .peer = peer_port, .api = api_port }, false);
-    var daemon = try startDaemon(shell, daemon_dir, "selective", null);
+    try writeDaemonConfig(shell, daemon_dir, .{
+        .ports = .{ .peer = peer_port, .api = api_port },
+        .data_dir = download_root,
+    });
+    var daemon = try startDaemon(shell, daemon_dir, "selective", &.{});
     defer daemon.stop();
     try shell.waitForService(&daemon, api_port, 20_000);
     const sid = try apiLogin(shell, api_port);
@@ -2491,29 +2172,6 @@ fn qbtLogin(shell: *Shell, compose_file: []const u8, host: []const u8, port: u16
     return error.LoginFailed;
 }
 
-fn parseQbtTemporaryPassword(shell: *Shell, logs: []const u8) ?[]const u8 {
-    var found: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, logs, '\n');
-    while (lines.next()) |line| {
-        const password_pos = std.mem.indexOf(u8, line, "temporary password") orelse continue;
-        const after_phrase = line[password_pos..];
-        const colon_pos = std.mem.indexOfScalar(u8, after_phrase, ':') orelse continue;
-        const tail = std.mem.trim(u8, after_phrase[colon_pos + 1 ..], " \t\r\n");
-        var fields = std.mem.tokenizeAny(u8, tail, " \t\r\n");
-        if (fields.next()) |password| found = password;
-    }
-    if (found) |password| return shell.fmt("{s}", .{password}) catch null;
-    return null;
-}
-
-fn apiPostTorrentMultipart(shell: *Shell, host: []const u8, port: u16, sid: []const u8, torrent_path: []const u8, save_path: []const u8) !void {
-    const url = try shell.fmt("http://{s}:{d}/api/v2/torrents/add", .{ host, port });
-    const cookie = try shell.fmt("SID={s}", .{sid});
-    const torrent_form = try shell.fmt("torrents=@{s}", .{torrent_path});
-    const save_form = try shell.fmt("savepath={s}", .{save_path});
-    try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-F", torrent_form, "-F", save_form }, .{});
-}
-
 fn waitForApiCompletion(shell: *Shell, label: []const u8, port: u16, sid: []const u8, timeout_seconds: u64, poll_interval_seconds: u64) !bool {
     const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
     std.debug.print("[conformance] waiting for {s} to complete (timeout: {d}s)\n", .{ label, timeout_seconds });
@@ -2555,39 +2213,6 @@ fn dumpComposeLogs(shell: *Shell, compose_file: []const u8, tail: []const u8) vo
     if (result.stderr.len > 0) std.debug.print("{s}\n", .{result.stderr});
 }
 
-fn createPatternFile(path: []const u8, bytes: u64) !void {
-    var file = try fs.cwd().createFile(path, .{ .truncate = true });
-    defer file.close();
-    var buf: [8192]u8 = undefined;
-    var seed: u8 = 17;
-    var remaining = bytes;
-    while (remaining > 0) {
-        for (&buf) |*b| {
-            seed = seed *% 131 +% 29;
-            b.* = seed;
-        }
-        const n: usize = @intCast(@min(remaining, buf.len));
-        try file.writeAll(buf[0..n]);
-        remaining -= n;
-    }
-}
-
-fn torrentInfoHash(shell: *Shell, torrent_path: []const u8) ![]const u8 {
-    const inspect = try shell.execCapture(&.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "inspect", torrent_path }, .{});
-    defer inspect.deinit(shell.allocator);
-    return try parseInfoHash(shell, inspect.stdout);
-}
-
-fn torrentName(shell: *Shell, torrent_path: []const u8) ![]const u8 {
-    const inspect = try shell.execCapture(&.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "inspect", torrent_path }, .{});
-    defer inspect.deinit(shell.allocator);
-    var it = std.mem.splitScalar(u8, inspect.stdout, '\n');
-    while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "name=")) return try shell.fmt("{s}", .{line["name=".len..]});
-    }
-    return error.MissingTorrentName;
-}
-
 fn waitForFileText(path: []const u8, needle: []const u8, timeout_ms: u64) !void {
     const deadline = wallMilliTimestamp() + @as(i64, @intCast(timeout_ms));
     while (wallMilliTimestamp() < deadline) {
@@ -2616,23 +2241,6 @@ fn waitForFileEqual(expected_path: []const u8, actual_path: []const u8, timeout_
         thread.sleep(std.time.ns_per_s);
     }
     return error.Timeout;
-}
-
-fn deleteAllTorrents(shell: *Shell, port: u16, sid: []const u8) !void {
-    const snapshots = try apiTorrentSnapshots(shell, port, sid);
-    defer freeSnapshots(shell.allocator, snapshots);
-    for (snapshots) |snapshot| {
-        try apiPostForm(shell, port, sid, "/api/v2/torrents/delete", try shell.fmt("hashes={s}&deleteFiles=true", .{snapshot.hash}));
-    }
-}
-
-fn clearDir(path: []const u8) !void {
-    var dir = fs.cwd().openDir(path, .{ .iterate = true }) catch return;
-    defer dir.close();
-    var it = dir.iterate();
-    while (try it.next()) |entry| {
-        try dir.deleteTree(entry.name);
-    }
 }
 
 fn pathExists(path: []const u8) bool {
@@ -2665,29 +2273,16 @@ fn ensureFileContainsLine(shell: *Shell, path: []const u8, line: []const u8) !vo
     try file.writeAll(try shell.fmt("\n# varuna-automation setup-worktree\n{s}\n", .{line}));
 }
 
-fn argsContain(args: []const []const u8, needle: []const u8) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, needle)) return true;
-    }
-    return false;
-}
-
-fn urlEncode(shell: *Shell, input: []const u8) ![]const u8 {
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(shell.arena.allocator());
-    for (input) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or c == '/') {
-            try out.append(shell.arena.allocator(), c);
-        } else {
-            try out.print(shell.arena.allocator(), "%{X:0>2}", .{c});
-        }
-    }
-    return try out.toOwnedSlice(shell.arena.allocator());
-}
-
 test {
     _ = @import("PortAllocator.zig");
     _ = Shell;
+    _ = harness;
+    _ = swarm_scenarios;
+    _ = @import("checks.zig");
+    _ = @import("syscall_policy.zig");
+    _ = @import("perf_history.zig");
+    _ = @import("verify.zig");
+    _ = @import("harness.zig");
     _ = api_compat;
 }
 

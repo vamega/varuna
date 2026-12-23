@@ -678,7 +678,8 @@ test "a quick peer gets the free blocks of a piece before one that is owed" {
         const block = std.mem.readInt(u32, quick.heard(.request, i).?[4..8], .big) / block_size;
         try testing.expectEqual(0, countBlock(a, .request, block) + countBlock(b, .request, block));
     }
-    try testing.expect(s.tracker.isPieceComplete(0));
+    // Then come the blocks that they owe. `b` was asked for the last one of `a`.
+    try testing.expectEqual(blocks - 1, quick.requestsFor(0));
 }
 
 test "a choke makes a block askable again, and leaves it with the other peer" {

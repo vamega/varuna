@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
 const tui = @import("build/tui.zig");
+const compile_all = @import("build/compile_all.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -418,6 +419,14 @@ pub fn build(b: *std.Build) void {
     const test_automation_step = b.step("test-automation", "Run automation harness unit tests");
     test_automation_step.dependOn(&run_automation_tests.step);
     test_step.dependOn(&run_automation_tests.step);
+
+    // Runs every time. As a unit test it would come from the cache after a change
+    // to one of the files that the mutants edit.
+    const check_mutants = b.addRunArtifact(automation_exe);
+    check_mutants.addArgs(&.{ "mutants", "--check" });
+    check_mutants.setCwd(b.path("."));
+    check_mutants.has_side_effects = true;
+    test_step.dependOn(&check_mutants.step);
 
     const ctl_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1207,6 +1216,23 @@ pub fn build(b: *std.Build) void {
     );
     test_sim_resume_backend_step.dependOn(&run_sim_resume_backend_tests.step);
 
+    // ── Torrent store: torrents that survive a restart ────
+    const test_torrent_store_step = b.step(
+        "test-torrent-store",
+        "Test that torrents survive a restart, with a crash at every database write",
+    );
+    for ([_][]const u8{ "tests/torrent_store_test.zig", "tests/torrent_store_crash_test.zig", "tests/restore_test.zig" }) |path| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &varuna_import,
+            }),
+        });
+        test_torrent_store_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
     // ── API endpoint tests ─────────────────────────────────
     const api_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1497,6 +1523,27 @@ pub fn build(b: *std.Build) void {
     swarm_cmd.step.dependOn(b.getInstallStep());
     swarm_step.dependOn(&swarm_cmd.step);
 
+    const scenarios_step = b.step("test-scenarios", "Run harder daemon transfers: churn, halves, chain, poison (requires opentracker)");
+    const scenarios_cmd = b.addRunArtifact(automation_exe);
+    scenarios_cmd.addArg("scenarios");
+    scenarios_cmd.step.dependOn(b.getInstallStep());
+    scenarios_cmd.addPassthruArgs();
+    scenarios_step.dependOn(&scenarios_cmd.step);
+
+    const syscalls_step = b.step("test-syscalls", "Trace daemons in a transfer and fail on file or network calls outside io_uring (requires strace and opentracker)");
+    const syscalls_cmd = b.addRunArtifact(automation_exe);
+    syscalls_cmd.step.dependOn(b.getInstallStep());
+    syscalls_cmd.addArg("syscalls");
+    syscalls_cmd.addPassthruArgs();
+    syscalls_step.dependOn(&syscalls_cmd.step);
+
+    const qbittorrent_step = b.step("test-qbittorrent", "Run transfers between the daemon and a real qBittorrent (requires opentracker and qbittorrent-nox)");
+    const qbittorrent_cmd = b.addRunArtifact(automation_exe);
+    qbittorrent_cmd.addArg("qbittorrent");
+    qbittorrent_cmd.step.dependOn(b.getInstallStep());
+    qbittorrent_cmd.addPassthruArgs();
+    qbittorrent_step.dependOn(&qbittorrent_cmd.step);
+
     const swarm_backends_step = b.step("test-swarm-backends", "Run end-to-end swarm transfer test across Linux IO backends");
     const swarm_backends_cmd = b.addRunArtifact(automation_exe);
     swarm_backends_cmd.addArgs(&.{ "backend-swarm", "--mode", "test", "--zig-exe", b.graph.zig_exe });
@@ -1508,6 +1555,13 @@ pub fn build(b: *std.Build) void {
     perf_swarm_backends_cmd.addArgs(&.{ "backend-swarm", "--mode", "perf", "--zig-exe", b.graph.zig_exe });
     perf_swarm_backends_cmd.step.dependOn(b.getInstallStep());
     perf_swarm_backends_step.dependOn(&perf_swarm_backends_cmd.step);
+
+    const perf_history_step = b.step("perf-history", "Measure a fixed transfer in a release build, and compare with earlier measurements (requires strace)");
+    const perf_history_cmd = b.addRunArtifact(automation_exe);
+    perf_history_cmd.addArgs(&.{ "perf-history", "--zig-exe", b.graph.zig_exe });
+    perf_history_cmd.step.dependOn(b.getInstallStep());
+    perf_history_cmd.addPassthruArgs();
+    perf_history_step.dependOn(&perf_history_cmd.step);
 
     const perf_real_torrents_step = b.step("perf-real-torrents", "Measure real public torrent downloads through the Zig automation harness");
     const perf_real_torrents_cmd = b.addRunArtifact(automation_exe);
@@ -1574,6 +1628,12 @@ pub fn build(b: *std.Build) void {
     ctl_e2e_cmd.addArg("ctl");
     ctl_e2e_cmd.step.dependOn(b.getInstallStep());
     ctl_e2e_step.dependOn(&ctl_e2e_cmd.step);
+
+    const restart_e2e_step = b.step("test-restart-e2e", "Stop and kill real daemons, and check that their torrents come back");
+    const restart_e2e_cmd = b.addRunArtifact(automation_exe);
+    restart_e2e_cmd.addArg("restart");
+    restart_e2e_cmd.step.dependOn(b.getInstallStep());
+    restart_e2e_step.dependOn(&restart_e2e_cmd.step);
 
     const selective_download_step = b.step("test-selective-download", "Run selective file priority integration scenario");
     const selective_download_cmd = b.addRunArtifact(automation_exe);
@@ -1679,6 +1739,20 @@ pub fn build(b: *std.Build) void {
     perf_record_cmd.step.dependOn(b.getInstallStep());
     perf_record_cmd.addPassthruArgs();
     perf_record_step.dependOn(&perf_record_cmd.step);
+
+    const verify_step = b.step("verify", "Run the checks for a change and print a summary (-- --full for all of them)");
+    const verify_cmd = b.addRunArtifact(automation_exe);
+    verify_cmd.addArgs(&.{ "verify", "--zig-exe", b.graph.zig_exe });
+    verify_cmd.step.dependOn(b.getInstallStep());
+    verify_cmd.addPassthruArgs();
+    verify_step.dependOn(&verify_cmd.step);
+
+    compile_all.add(b, if (target.result.os.tag != .linux)
+        &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
+    else if (!build_companion_tools)
+        &.{perf_workload_exe}
+    else
+        &.{});
 }
 
 fn resolvePerfExecutable(b: *std.Build) []const u8 {

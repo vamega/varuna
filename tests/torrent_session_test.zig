@@ -140,7 +140,8 @@ test "a starting torrent does not change before the main thread takes the result
     try std.testing.expectEqual(20, session.ul_limit);
 }
 
-test "normal startup skips recheck even when target file already exists" {
+// As in libtorrent, which checks when it has no resume data and any file exists.
+test "a new torrent whose file exists already is checked first" {
     const allocator = std.testing.allocator;
     const torrent_bytes =
         "d8:announce14:http://tracker4:infod6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
@@ -162,7 +163,7 @@ test "normal startup skips recheck even when target file already exists" {
     const resume_db_path = try allocator.dupeSentinel(u8, resume_db_path_raw, 0);
     defer allocator.free(resume_db_path);
 
-    var el = EventLoop.initBare(allocator, 0) catch |err| {
+    var el = EventLoop.initBare(allocator, 1) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;
         return err;
     };
@@ -183,8 +184,13 @@ test "normal startup skips recheck even when target file already exists" {
     try std.testing.expect(session.background_init_done.load(.acquire));
 
     try std.testing.expect(session.integrateIntoEventLoop());
-    try std.testing.expectEqual(@as(usize, 0), el.rechecks.items.len);
+    try std.testing.expectEqual(1, el.rechecks.items.len);
+    for (0..10_000) |_| {
+        if (session.state != .checking) break;
+        try el.submitTimeout(std.time.ns_per_ms);
+        try el.tick();
+    }
     try std.testing.expectEqual(TorrentState.downloading, session.state);
-    try std.testing.expect(session.piece_tracker != null);
+    try std.testing.expectEqual(0, session.getStats().pieces_have);
     try std.testing.expect(session.pending_peers != null);
 }

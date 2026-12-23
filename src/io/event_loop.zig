@@ -242,6 +242,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Graceful shutdown: when true, the event loop stops accepting new work
         /// and waits for in-flight transfers to complete before setting running=false.
         draining: bool = false,
+        /// The hasher takes no more pieces.
+        is_deiniting: bool = false,
         /// Monotonic timestamp (seconds) when the drain timeout expires and
         /// shutdown is forced regardless of pending work.
         drain_deadline: i64 = 0,
@@ -471,6 +473,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         open_rechecks: u32 = 0,
         /// Files of removed torrents, see `closeStore`.
         retired_stores: std.ArrayList(PieceStore) = .empty,
+        /// See `startLastSync`.
+        last_syncs: std.ArrayList(*LastSync) = .empty,
 
         // ── Lifecycle ──────────────────────────────────────────
 
@@ -604,13 +608,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn deinit(self: *Self) void {
             // Mark draining at deinit start. The signal-handler graceful-
             // shutdown path already sets this; tests and crash paths
-            // calling deinit directly didn't, which left the picker /
-            // hash-submission paths thinking new work was acceptable
-            // even as the hasher was being torn down.
-            // `peer_policy.completePieceDownload` (and any other
-            // hash-submitting path) checks this flag and drops new
-            // submissions during teardown. Idempotent if already set.
+            // calling deinit directly didn't, which left the picker
+            // thinking new work was acceptable.
             self.draining = true;
+            // `peer_policy.completePieceDownload` submits no hash from here on.
+            self.is_deiniting = true;
 
             // ── Phase -1: Drain hasher → pending_writes ──────────────
             // Before tearing down the hasher, give any verified piece
@@ -742,6 +744,9 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             for (self.retired_stores.items) |*s| s.deinit();
             self.retired_stores.deinit(self.allocator);
+            // One that is left here waits for an fsync that the kernel still
+            // holds, so its memory must stay.
+            self.last_syncs.deinit(self.allocator);
 
             // ── Phase 3: Free all buffers ────────────────────────────
             // Now that the kernel has completed all pending operations,
@@ -2242,7 +2247,11 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             // Graceful shutdown drain check
             if (self.draining) {
-                if (!self.hasPendingTransferWork()) {
+                // What just arrived must reach the disk too. A torrent whose
+                // sync fails has nothing in flight and does not hold up the exit.
+                const transfers_done = !self.hasPendingTransferWork();
+                if (transfers_done) _ = self.submitShutdownSync();
+                if (transfers_done and !self.anySyncInFlight()) {
                     log.info("drain complete, all in-flight transfers finished", .{});
                     const signal = @import("signal.zig");
                     signal.requestShutdown();
@@ -2557,7 +2566,10 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.allocator.free(ctx.completions);
                 self.allocator.destroy(ctx);
             }
-            const tc = self.getTorrentContext(ctx.torrent_id) orelse return;
+            const tc = self.getTorrentContext(ctx.torrent_id) orelse {
+                self.resumeLastSync(ctx.torrent_id, ctx.first_error);
+                return;
+            };
             tc.sync_in_flight = false;
 
             if (ctx.first_error) |err| {
@@ -2584,6 +2596,138 @@ pub fn EventLoopOf(comptime IO: type) type {
             pending.replaceRangeAssumeCapacity(0, ready_count, &.{});
             // Writes that completed during the sweep stay dirty.
             tc.dirty_writes_since_sync -|= ctx.dirty_snapshot;
+        }
+
+        /// The sync of a torrent that leaves the event loop. It has its own
+        /// copies, because the torrent context goes away at once.
+        const LastSync = struct {
+            el: *Self,
+            torrent_id: TorrentId,
+            /// Null once `cancelLastSync` was called.
+            owner: ?*anyopaque,
+            on_synced: *const fn (owner: *anyopaque, pieces: []const u32) void,
+            pieces: []u32,
+            fds: []posix.fd_t,
+            completions: []io_interface.Completion,
+            pending: u32 = 0,
+            failed: bool = false,
+            /// An earlier sweep of the same files still runs. The kernel reports
+            /// a lost write only once, perhaps to that sweep, so its result
+            /// must be known first.
+            waiting: bool,
+
+            fn submit(self: *LastSync) void {
+                std.debug.assert(self.pending == 0);
+                self.waiting = false;
+                // Held so that the loop cannot free `self`.
+                self.pending = 1;
+                for (self.fds, self.completions) |fd, *completion| {
+                    self.pending += 1;
+                    self.el.io.fsync(.{ .fd = fd, .datasync = true }, completion, self, onFsync) catch |err| {
+                        log.warn("torrent {d} last fsync submit: {s}", .{ self.torrent_id, @errorName(err) });
+                        self.failed = true;
+                        self.pending -= 1;
+                    };
+                }
+                self.release();
+            }
+
+            fn onFsync(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
+                const self: *LastSync = @ptrCast(@alignCast(userdata.?));
+                result.fsync catch |err| {
+                    log.warn("torrent {d} last fsync: {s}", .{ self.torrent_id, @errorName(err) });
+                    self.failed = true;
+                };
+                self.release();
+                return .disarm;
+            }
+
+            fn release(self: *LastSync) void {
+                std.debug.assert(self.pending > 0);
+                self.pending -= 1;
+                if (self.pending == 0) self.finish();
+            }
+
+            fn finish(self: *LastSync) void {
+                const el = self.el;
+                const index = std.mem.findScalar(*LastSync, el.last_syncs.items, self).?;
+                _ = el.last_syncs.swapRemove(index);
+                el.syncs_in_flight -= 1;
+                if (!self.failed) if (self.owner) |owner| self.on_synced(owner, self.pieces);
+                self.destroy();
+            }
+
+            fn destroy(self: *LastSync) void {
+                const allocator = self.el.allocator;
+                allocator.free(self.pieces);
+                allocator.free(self.fds);
+                allocator.free(self.completions);
+                allocator.destroy(self);
+            }
+        };
+
+        /// Sync the files of a torrent once more. Call this just before
+        /// `removeTorrent`, and close the files with `closeStore`. `on_synced`
+        /// gets the pieces that no sync had covered. It is not called if the
+        /// sync fails or cannot start: the caller must have those pieces noted
+        /// as unverified already.
+        pub fn startLastSync(
+            self: *Self,
+            torrent_id: TorrentId,
+            owner: *anyopaque,
+            on_synced: *const fn (owner: *anyopaque, pieces: []const u32) void,
+        ) !void {
+            const tc = self.getTorrentContext(torrent_id) orelse return;
+            if (tc.pending_resume_durability.items.len == 0 or tc.disk.failure != null) return;
+
+            const allocator = self.allocator;
+            const pieces = try allocator.dupe(u32, tc.pending_resume_durability.items);
+            errdefer allocator.free(pieces);
+            var open_files: std.ArrayList(posix.fd_t) = .empty;
+            errdefer open_files.deinit(allocator);
+            for (tc.shared_fds) |fd| if (fd >= 0) try open_files.append(allocator, fd);
+            const fds = try open_files.toOwnedSlice(allocator);
+            errdefer allocator.free(fds);
+            const completions = try allocator.alloc(io_interface.Completion, fds.len);
+            errdefer allocator.free(completions);
+            @memset(completions, .{});
+            const last = try allocator.create(LastSync);
+            errdefer allocator.destroy(last);
+            last.* = .{
+                .el = self,
+                .torrent_id = torrent_id,
+                .owner = owner,
+                .on_synced = on_synced,
+                .pieces = pieces,
+                .fds = fds,
+                .completions = completions,
+                .waiting = tc.sync_in_flight,
+                // Without an open file nothing proves that the pieces are safe.
+                .failed = fds.len == 0,
+            };
+            try self.last_syncs.append(allocator, last);
+            self.syncs_in_flight += 1;
+            if (!last.waiting) last.submit();
+        }
+
+        /// `owner` starts again or goes away.
+        pub fn cancelLastSync(self: *Self, owner: *anyopaque) void {
+            for (self.last_syncs.items) |last| if (last.owner == owner) {
+                last.owner = null;
+            };
+        }
+
+        /// The sweep that ran when the torrent left has ended. The id is not
+        /// in use again, see `takeFreeTorrentId`.
+        fn resumeLastSync(self: *Self, torrent_id: TorrentId, earlier_error: ?anyerror) void {
+            for (self.last_syncs.items) |last| {
+                if (last.torrent_id != torrent_id or !last.waiting) continue;
+                // A sweep that never reached the disk took no error from it.
+                if (earlier_error) |err| if (disk_failure.classify(err) != .busy) {
+                    last.failed = true;
+                };
+                return last.submit();
+            }
         }
 
         pub fn markPieceAwaitingDurability(
@@ -3064,7 +3208,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Try to claim a piece and start the download immediately rather than
             // waiting for the next tick's processIdlePeers pass.
             if (self.getTorrentContext(peer.torrent_id)) |tc| {
-                if (!tc.upload_only and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
+                if (!tc.upload_only and !self.draining and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
                     if (tc.piece_tracker) |pt| {
                         if (policy.resumeAbandonedPiece(self, slot, pt)) return;
                         const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;
@@ -3709,6 +3853,28 @@ test "event loop supports high torrent counts with hashed lookup and slot reuse"
     el.removeTorrent(4_096);
     try std.testing.expect(el.getTorrentContext(replacement_id) != null);
     try std.testing.expectEqual(@as(?TorrentId, replacement_id), el.findTorrentIdByInfoHash(&replacement_hash));
+}
+
+test "removing a torrent frees its web seed manager" {
+    const web_seed = @import("../net/web_seed.zig");
+    const SimIO = @import("sim_io.zig").SimIO;
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+    defer el.deinit();
+
+    const torrent_id = try el.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = @splat(1),
+        .peer_id = @splat(2),
+    });
+    const wsm = try allocator.create(web_seed.WebSeedManager);
+    wsm.* = web_seed.WebSeedManager.init(allocator, &.{"http://127.0.0.1/a"}, "a", false, &.{}, 1, 1) catch |err| {
+        allocator.destroy(wsm);
+        return err;
+    };
+    el.getTorrentContext(torrent_id).?.web_seed_manager = wsm;
+
+    el.removeTorrent(torrent_id);
 }
 
 test "announce results are queued per torrent" {

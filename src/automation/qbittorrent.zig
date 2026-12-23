@@ -1,0 +1,440 @@
+//! Transfers between a varuna daemon and a real qBittorrent, which uses
+//! libtorrent-rasterbar. Each cell moves the payload one way, over the transport
+//! and encryption that the cell names, and asks qBittorrent whether the peers
+//! really used them. All peers are on loopback, with DHT, PEX and LSD off.
+
+const std = @import("std");
+const Shell = @import("shell.zig");
+const harness = @import("harness.zig");
+const checks = @import("checks.zig");
+const Fixture = @import("fixture.zig");
+const Node = @import("Node.zig");
+const thread = @import("thread_compat");
+
+const Cell = struct {
+    name: []const u8,
+    varuna: enum { seeds, leeches },
+    encryption: enum { required, off } = .required,
+    transport: enum { tcp, utp } = .tcp,
+    version: enum { v1, v2, hybrid } = .v1,
+    /// How the leecher gets the torrent.
+    source: enum { file, magnet } = .file,
+    /// Restarts varuna when the leecher has part of the payload.
+    restart: bool = false,
+    /// Why the cell fails today.
+    known_bug: ?checks.KnownBug = null,
+};
+
+const two_hashes: checks.KnownBug = .{
+    .err = error.Stalled,
+    .reason = "varuna puts both info hashes of a torrent in one announce, which the tracker refuses (buildUrl in src/tracker/announce.zig)",
+};
+const utp_close: checks.KnownBug = .{
+    .err = error.Stalled,
+    .reason = "varuna never tells a uTP peer that it closes: cleanupPeer drops the RESET packet (src/io/event_loop.zig)",
+};
+
+const cells = [_]Cell{
+    // Every combination of direction, encryption and transport.
+    .{ .name = "leech-tcp-encrypted", .varuna = .leeches },
+    .{ .name = "leech-tcp-plain", .varuna = .leeches, .encryption = .off },
+    .{ .name = "leech-utp-encrypted", .varuna = .leeches, .transport = .utp },
+    .{ .name = "leech-utp-plain", .varuna = .leeches, .transport = .utp, .encryption = .off },
+    .{ .name = "seed-tcp-encrypted", .varuna = .seeds },
+    .{ .name = "seed-tcp-plain", .varuna = .seeds, .encryption = .off },
+    .{ .name = "seed-utp-encrypted", .varuna = .seeds, .transport = .utp, .known_bug = .{ .err = error.Stalled, .reason = "varuna cannot do this: its uTP side does not answer an encrypted handshake" } },
+    .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
+    // The other properties one at a time, in both directions.
+    .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid, .known_bug = two_hashes },
+    .{ .name = "leech-v2", .varuna = .leeches, .version = .v2, .known_bug = two_hashes },
+    .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet, .known_bug = .{ .err = error.Stalled, .reason = "varuna asks for metadata with a plaintext handshake, even with encryption forced, and a peer that needs encryption refuses it (src/io/metadata_handler.zig)" } },
+    .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
+    .{ .name = "leech-restart", .varuna = .leeches, .restart = true },
+    .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
+    .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid, .known_bug = two_hashes },
+    .{ .name = "seed-v2", .varuna = .seeds, .version = .v2, .known_bug = .{ .err = error.Timeout, .reason = "a recheck of a pure v2 torrent never ends" } },
+    .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
+    .{ .name = "seed-restart", .varuna = .seeds, .restart = true },
+    .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off, .known_bug = utp_close },
+};
+
+/// A transfer without a problem takes about 4 s at qBittorrent's speed limit. The
+/// first number is the longest wait for any progress, the second for all of it.
+const stall_seconds = 25;
+const transfer_timeout_seconds = 180;
+/// Slow enough to see the peers while they transfer, and to restart midway.
+const speed_limit_kib = 8 * 1024;
+
+/// Runs one named cell in this process, or all cells as parallel checks.
+pub fn run(shell: *Shell, args: []const []const u8) !void {
+    if (args.len == 0) {
+        var list: [cells.len]checks.Check = undefined;
+        for (&list, cells) |*check, cell| check.* = try cellCheck(shell, cell.name);
+        return try checks.run(shell, "varuna with qBittorrent", &list, .{
+            .log_dir = try checks.newLogDir(shell, "qbittorrent"),
+            .jobs = try shell.envInt(usize, "JOBS", 6),
+        });
+    }
+    for (args) |arg| {
+        for (cells) |cell| {
+            if (!std.mem.eql(u8, arg, cell.name)) continue;
+            try runCell(shell, cell);
+            break;
+        } else {
+            std.debug.print("unknown qBittorrent cell: {s}\n", .{arg});
+            return error.InvalidArgument;
+        }
+    }
+}
+
+fn cellCheck(shell: *Shell, name: []const u8) !checks.Check {
+    const argv = try shell.arena.allocator().dupe([]const u8, &.{ try checks.selfPath(shell), "qbittorrent", name });
+    return .{ .name = name, .argv = argv };
+}
+
+fn runCell(shell: *Shell, cell: Cell) !void {
+    const dir = try shell.createTempDir("varuna-qbittorrent");
+    if (cell.known_bug) |bug| {
+        try checks.expectKnownBug(cell.name, bug, transfer(shell, dir, cell));
+        shell.removeTree(dir);
+        return;
+    }
+    transfer(shell, dir, cell) catch |err| {
+        std.debug.print("cell {s} FAILED: {t}; work dir: {s}\n", .{ cell.name, err, dir });
+        return err;
+    };
+    try shell.checkFaults();
+    shell.removeTree(dir);
+}
+
+fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
+    var qbt = try Client.start(shell, dir, cell);
+    defer qbt.process.stop();
+    const tracker_port = try shell.portOrFree(null);
+    const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
+    const payload = try Fixture.writePayload(shell, dir, 11);
+    const torrent = try qbt.createTorrent(payload, tracker_url, @tagName(cell.version));
+    const hashes = try torrentHashes(shell, torrent);
+    var tracker = try harness.startTrackerFor(shell, dir, tracker_port, hashes.announced);
+    defer tracker.stop();
+    const fixture: Fixture = .{ .root = payload, .torrent = torrent, .info_hash = hashes.announced[0] };
+
+    var node: Node = try .create(shell, dir, "varuna", fixture, .{
+        .has = if (cell.varuna == .seeds) .everything else .nothing,
+        .encryption = if (cell.encryption == .required) "forced" else "disabled",
+        .transport = if (cell.transport == .tcp) "tcp_only" else "utp_only",
+    });
+    defer node.stop();
+    try node.start();
+    const magnet = try shell.fmt("magnet:?xt={s}&dn={s}&tr={s}", .{ hashes.magnet_topic, try harness.urlEncode(shell, Fixture.name), try harness.urlEncode(shell, tracker_url) });
+
+    // The seeder first, so that its announce is there for the leecher.
+    switch (cell.varuna) {
+        .seeds => {
+            try node.addAndCheck(fixture, 1);
+            if (cell.source == .magnet) try qbt.addMagnet(magnet) else try qbt.addTorrent(torrent);
+        },
+        .leeches => {
+            try fixture.copyTo(shell, qbt.data_dir);
+            try qbt.addTorrent(torrent);
+            try qbt.waitUntilSeeding();
+            try qbt.waitUntilAnnounced();
+            if (cell.source == .magnet) {
+                try node.post("/api/v2/torrents/add", try shell.fmt("urls={s}&savepath={s}", .{
+                    try harness.urlEncode(shell, magnet), try harness.urlEncode(shell, node.data_dir),
+                }));
+            } else try node.add(fixture);
+        },
+    }
+
+    const begin = Shell.nowSeconds();
+    var restarted = false;
+    var next_report: f64 = 0;
+    var best_progress: f64 = 0;
+    var last_change = begin;
+    while (true) {
+        const progress = switch (cell.varuna) {
+            .seeds => (try qbt.torrent()).progress,
+            .leeches => try node.progress(),
+        };
+        const elapsed = Shell.nowSeconds() - begin;
+        if (elapsed >= next_report) {
+            std.debug.print("{d:>3.0} s: {d:.3}\n", .{ elapsed, progress });
+            next_report = @max(elapsed * 1.5, elapsed + 0.5);
+        }
+        try qbt.observePeers(cell);
+        if (progress >= 1) break;
+        if (cell.restart and !restarted and progress > 0.3) {
+            std.debug.print("restarting varuna with the leecher at {d:.2}\n", .{progress});
+            node.stop();
+            try node.startAgain();
+            if (cell.varuna == .seeds) try node.waitForProgress(1, 30);
+            restarted = true;
+            last_change = Shell.nowSeconds();
+            best_progress = 0;
+        }
+        const now = Shell.nowSeconds();
+        if (progress > best_progress) {
+            best_progress = progress;
+            last_change = now;
+        }
+        if (now - last_change > stall_seconds or now - begin > transfer_timeout_seconds) {
+            std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
+            node.process.?.printLogs();
+            return if (now - last_change > stall_seconds) error.Stalled else error.Timeout;
+        }
+        thread.sleep(20 * std.time.ns_per_ms);
+    }
+    std.debug.print("transferred in {d:.1} s\n", .{Shell.nowSeconds() - begin});
+
+    try fixture.expectIn(shell, if (cell.varuna == .seeds) qbt.data_dir else node.data_dir);
+    if (!qbt.saw_expected_peer) return error.ProtocolNotObserved;
+    if (cell.restart and !restarted) return error.FinishedBeforeRestart;
+    try expectCounts(&qbt, &node, cell);
+}
+
+/// Each side's count of the bytes must be the payload, with some room for blocks
+/// that were sent twice. A leecher that forgot its pieces in a restart downloads
+/// a third again.
+fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
+    const size = Fixture.total_size;
+    // Both clients publish their counts a moment after the last block. A count
+    // that still rises passes through the right value, so wait until it stands.
+    const deadline = Shell.nowSeconds() + 30;
+    var before: [2]u64 = .{ 0, 0 };
+    while (true) {
+        const theirs = try qbt.torrent();
+        const theirs_moved = if (cell.varuna == .seeds) theirs.downloaded else theirs.uploaded;
+        const ours_moved = try node.property(if (cell.varuna == .seeds) "total_uploaded" else "total_downloaded");
+        const now: [2]u64 = .{ theirs_moved, ours_moved };
+        const stands = std.mem.eql(u64, &now, &before);
+        before = now;
+        if (stands and isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or cell.restart)) return;
+        const is_late = Shell.nowSeconds() > deadline;
+        if (is_late or (stands and theirs_moved > size)) {
+            std.debug.print("bytes moved: payload {d}, qBittorrent counted {d}, varuna counted {d}\n", .{ size, theirs_moved, ours_moved });
+            return error.WrongByteCount;
+        }
+        thread.sleep(2 * std.time.ns_per_s);
+    }
+}
+
+fn isAbout(count: u64, size: u64) bool {
+    return count >= size and count <= size + size / 10;
+}
+
+const Hashes = struct {
+    /// What peers and trackers see: 20 bytes each, in hex.
+    announced: []const []const u8,
+    magnet_topic: []const u8,
+};
+
+fn torrentHashes(shell: *Shell, torrent: []const u8) !Hashes {
+    const inspect = try shell.execCapture(&.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "inspect", torrent }, .{});
+    defer inspect.deinit(shell.allocator);
+    const v1 = try harness.parseField(shell, inspect.stdout, "info_hash") orelse return error.MissingInfoHash;
+    const v2 = try harness.parseField(shell, inspect.stdout, "info_hash_v2");
+    const version = try harness.parseField(shell, inspect.stdout, "version") orelse return error.MissingVersion;
+    const arena = shell.arena.allocator();
+    if (std.mem.eql(u8, version, "v1")) return .{
+        .announced = try arena.dupe([]const u8, &.{v1}),
+        .magnet_topic = try shell.fmt("urn:btih:{s}", .{v1}),
+    };
+    const v2_hash = v2 orelse return error.MissingInfoHash;
+    if (std.mem.eql(u8, version, "v2")) return .{
+        .announced = try arena.dupe([]const u8, &.{v2_hash[0..40]}),
+        .magnet_topic = try shell.fmt("urn:btmh:1220{s}", .{v2_hash}),
+    };
+    return .{
+        .announced = try arena.dupe([]const u8, &.{ v1, v2_hash[0..40] }),
+        .magnet_topic = try shell.fmt("urn:btih:{s}", .{v1}),
+    };
+}
+
+/// A qBittorrent with one torrent.
+const Client = struct {
+    shell: *Shell,
+    dir: []const u8,
+    data_dir: []const u8,
+    port: u16,
+    process: Shell.ManagedProcess,
+    saw_expected_peer: bool = false,
+
+    fn start(shell: *Shell, parent: []const u8, cell: Cell) !Client {
+        const dir = try shell.path(&.{ parent, "qbittorrent" });
+        const data_dir = try shell.path(&.{ dir, "data" });
+        const config_dir = try shell.path(&.{ dir, "profile/qBittorrent/config" });
+        try shell.makePath(data_dir);
+        try shell.makePath(config_dir);
+        const port = try shell.portOrFree(null);
+        // Written before the start, because it would use the network at once.
+        try shell.writeFile(try shell.path(&.{ config_dir, "qBittorrent.conf" }), try shell.fmt(
+            \\[LegalNotice]
+            \\Accepted=true
+            \\[Network]
+            \\PortForwardingEnabled=false
+            \\[Preferences]
+            \\Connection\ResolvePeerCountries=false
+            \\WebUI\Address=127.0.0.1
+            \\WebUI\Port={d}
+            \\WebUI\LocalHostAuth=false
+            \\WebUI\UseUPnP=false
+            \\[BitTorrent]
+            \\Session\DHTEnabled=false
+            \\Session\PeXEnabled=false
+            \\Session\LSDEnabled=false
+            \\Session\QueueingSystemEnabled=false
+            \\Session\Interface=lo
+            \\Session\InterfaceName=lo
+            \\Session\InterfaceAddress=127.0.0.1
+            \\Session\MultiConnectionsPerIp=true
+            \\Session\Port={d}
+            \\Session\DefaultSavePath={s}
+            \\Session\Encryption={d}
+            \\Session\BTProtocol={s}
+            \\Session\GlobalDLSpeedLimit={d}
+            \\Session\GlobalUPSpeedLimit={d}
+            \\
+        , .{
+            port,
+            try shell.portOrFree(null),
+            data_dir,
+            @as(u8, if (cell.encryption == .required) 1 else 2),
+            if (cell.transport == .tcp) "TCP" else "UTP",
+            speed_limit_kib,
+            speed_limit_kib,
+        }));
+        const bin = try harness.findExecutable(shell, "qbittorrent-nox") orelse {
+            std.debug.print("qbittorrent-nox not found; use nix develop .#performance-tools\n", .{});
+            return error.MissingQbittorrent;
+        };
+        var process = try shell.spawnLogged(&.{ bin, try shell.fmt("--profile={s}/profile", .{dir}) }, .{
+            .cwd = dir,
+            .home = dir,
+            .stdout_log = try shell.path(&.{ dir, "stdout.log" }),
+            .stderr_log = try shell.path(&.{ dir, "stderr.log" }),
+        });
+        errdefer process.stop();
+        try shell.waitForService(&process, port, 30_000);
+        return .{ .shell = shell, .dir = dir, .data_dir = data_dir, .port = port, .process = process };
+    }
+
+    fn get(self: *Client, path: []const u8) !std.json.Value {
+        const body = try harness.apiGet(self.shell, self.port, "", path);
+        defer self.shell.allocator.free(body);
+        // Kept until the end of the run, like other small strings here.
+        return std.json.parseFromSliceLeaky(std.json.Value, self.shell.arena.allocator(), body, .{ .allocate = .alloc_always }) catch |err| {
+            std.debug.print("qBittorrent answered {s} with: {s}\n", .{ path, body });
+            return err;
+        };
+    }
+
+    /// Lets qBittorrent make the torrent, so that varuna does not read only its own.
+    fn createTorrent(self: *Client, payload: []const u8, tracker_url: []const u8, format: []const u8) ![]const u8 {
+        const shell = self.shell;
+        const torrent_path = try shell.path(&.{ self.dir, "payload.torrent" });
+        try harness.apiPostForm(shell, self.port, "", "/api/v2/torrentcreator/addTask", try shell.fmt(
+            "sourcePath={s}&torrentFilePath={s}&trackers={s}&format={s}&pieceSize={d}&startSeeding=false&private=false",
+            .{
+                try harness.urlEncode(shell, try shell.path(&.{ payload, Fixture.name })),
+                try harness.urlEncode(shell, torrent_path),
+                try harness.urlEncode(shell, tracker_url),
+                format,
+                Fixture.piece_length,
+            },
+        ));
+        const deadline = Shell.nowSeconds() + 20;
+        while (Shell.nowSeconds() < deadline) {
+            const tasks = try self.get("/api/v2/torrentcreator/status");
+            if (tasks == .array and tasks.array.items.len == 1) {
+                const status = tasks.array.items[0].object.get("status").?.string;
+                if (std.mem.eql(u8, status, "Finished")) return torrent_path;
+                if (std.mem.eql(u8, status, "Failed")) return error.TorrentCreationFailed;
+            }
+            thread.sleep(50 * std.time.ns_per_ms);
+        }
+        return error.Timeout;
+    }
+
+    fn addTorrent(self: *Client, torrent_path: []const u8) !void {
+        try harness.apiPostTorrentMultipart(self.shell, "127.0.0.1", self.port, "", torrent_path, self.data_dir);
+    }
+
+    fn addMagnet(self: *Client, magnet: []const u8) !void {
+        const body = try self.shell.fmt("urls={s}", .{try harness.urlEncode(self.shell, magnet)});
+        try harness.apiPostForm(self.shell, self.port, "", "/api/v2/torrents/add", body);
+    }
+
+    const Torrent = struct { hash: []const u8 = "", state: []const u8 = "", progress: f64 = 0, downloaded: u64 = 0, uploaded: u64 = 0 };
+
+    /// Empty until the torrent is in the list.
+    fn torrent(self: *Client) !Torrent {
+        const list = try self.get("/api/v2/torrents/info");
+        if (list != .array or list.array.items.len == 0) return .{};
+        const object = list.array.items[0].object;
+        return .{
+            .hash = object.get("hash").?.string,
+            .state = object.get("state").?.string,
+            .progress = harness.jsonFloat(object.get("progress")),
+            .downloaded = harness.jsonU64(object.get("downloaded")),
+            .uploaded = harness.jsonU64(object.get("uploaded")),
+        };
+    }
+
+    fn waitUntilSeeding(self: *Client) !void {
+        const deadline = Shell.nowSeconds() + 30;
+        while (Shell.nowSeconds() < deadline) {
+            const state = (try self.torrent()).state;
+            if (std.mem.eql(u8, state, "stalledUP") or std.mem.eql(u8, state, "uploading")) return;
+            thread.sleep(50 * std.time.ns_per_ms);
+        }
+        return error.Timeout;
+    }
+
+    /// Waits until the tracker knows this client, so that the next announce by
+    /// another peer returns it.
+    fn waitUntilAnnounced(self: *Client) !void {
+        const deadline = Shell.nowSeconds() + 30;
+        var last: []const u8 = "";
+        while (Shell.nowSeconds() < deadline) {
+            const list = try self.get(try self.shell.fmt("/api/v2/torrents/trackers?hash={s}", .{(try self.torrent()).hash}));
+            if (list == .array) for (list.array.items) |tracker| {
+                const url = tracker.object.get("url").?.string;
+                if (!std.mem.startsWith(u8, url, "http")) continue;
+                // The status 2 is "working". A next announce may already be on
+                // its way, and then only the number of peers tells of the first.
+                const peers = tracker.object.get("num_peers").?.integer;
+                if (harness.jsonU64(tracker.object.get("status")) == 2 or peers > 0) return;
+                last = try self.shell.fmt("{f}", .{std.json.fmt(tracker, .{})});
+            };
+            thread.sleep(50 * std.time.ns_per_ms);
+        }
+        std.debug.print("qBittorrent has not announced in 30 s: {s}\n", .{last});
+        return error.Timeout;
+    }
+
+    /// Checks how the peers that moved data are connected.
+    fn observePeers(self: *Client, cell: Cell) !void {
+        const hash = (try self.torrent()).hash;
+        if (hash.len == 0) return;
+        const response = try self.get(try self.shell.fmt("/api/v2/sync/torrentPeers?rid=0&hash={s}", .{hash}));
+        if (response != .object) return;
+        const peers = response.object.get("peers") orelse return;
+        for (peers.object.values()) |peer| {
+            const object = peer.object;
+            if (harness.jsonU64(object.get("downloaded")) + harness.jsonU64(object.get("uploaded")) == 0) continue;
+            const connection = object.get("connection").?.string;
+            const flags = object.get("flags").?.string;
+            const is_utp = std.mem.indexOf(u8, flags, "P") != null;
+            // E is an encrypted stream, e only an encrypted handshake.
+            const is_encrypted = std.mem.indexOfScalar(u8, flags, 'E') != null;
+            const has_handshake_only = std.mem.indexOfScalar(u8, flags, 'e') != null;
+            if (is_utp != (cell.transport == .utp) or is_encrypted != (cell.encryption == .required) or has_handshake_only) {
+                std.debug.print("a peer moved data over {s} with flags {s}\n", .{ connection, flags });
+                return error.WrongProtocolUsed;
+            }
+            if (!self.saw_expected_peer) std.debug.print("peer: {s}, flags {s}\n", .{ connection, flags });
+            self.saw_expected_peer = true;
+        }
+    }
+};

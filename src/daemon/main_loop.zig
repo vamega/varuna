@@ -43,16 +43,7 @@ pub fn MainLoopOf(comptime IO: type) type {
 
         /// Save the state of all running torrents, before the process exits.
         pub fn persistAll(self: *Self) void {
-            self.session_manager.mutex.lock();
-            defer self.session_manager.mutex.unlock();
-            var iter = self.session_manager.sessions.iterator();
-            while (iter.next()) |entry| {
-                const sess = entry.value_ptr.*;
-                if (sess.state == .downloading or sess.state == .seeding) {
-                    sess.persistNewCompletions();
-                    sess.flushResume();
-                }
-            }
+            self.session_manager.saveProgress();
         }
 
         pub fn tick(self: *Self) void {
@@ -68,7 +59,9 @@ pub fn MainLoopOf(comptime IO: type) type {
             if (has_io) {
                 self.session_manager.tickMoveJobs();
                 self.session_manager.tickDeleteJobs();
-                self.event_loop.submitTimeout(100 * std.time.ns_per_ms) catch {};
+                // Torrents that come back wait for this loop, not for I/O.
+                const timeout_ms: u64 = if (self.session_manager.isBusyStarting()) 5 else 100;
+                self.event_loop.submitTimeout(timeout_ms * std.time.ns_per_ms) catch {};
                 self.event_loop.tick() catch {};
             } else {
                 thread.sleep(10 * std.time.ns_per_ms);
@@ -76,37 +69,13 @@ pub fn MainLoopOf(comptime IO: type) type {
         }
 
         fn advanceSessions(self: *Self) void {
-            {
-                self.session_manager.mutex.lock();
-                defer self.session_manager.mutex.unlock();
-                var iter = self.session_manager.sessions.iterator();
-                while (iter.next()) |entry| entry.value_ptr.*.advance();
-            }
-
-            // Check if any sessions need seed mode setup (completed download or 100% recheck)
-            {
-                self.session_manager.mutex.lock();
-                var iter = self.session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-
-                    // Check for download-to-seed transition
-                    _ = sess.checkSeedTransition();
-
-                    // Set up seed mode if flagged by background thread or transition
-                    if (sess.pending_seed_setup) {
-                        if (sess.integrateSeedIntoEventLoop()) {
-                            // Create listen socket once for the first seeding torrent
-                            if (self.listen_fd.* < 0 and self.event_loop.transport_disposition.incoming_tcp) {
-                                self.event_loop.startTcpListener() catch {};
-                                if (self.event_loop.listen_fd >= 0) {
-                                    self.listen_fd.* = self.event_loop.listen_fd;
-                                }
-                            }
-                        }
-                    }
-                }
-                self.session_manager.mutex.unlock();
+            self.session_manager.tickRestore();
+            self.session_manager.tickStarts();
+            const new_seed = self.session_manager.tickSessions();
+            // Create the listen socket once for the first seeding torrent.
+            if (new_seed and self.listen_fd.* < 0 and self.event_loop.transport_disposition.incoming_tcp) {
+                self.event_loop.startTcpListener() catch {};
+                if (self.event_loop.listen_fd >= 0) self.listen_fd.* = self.event_loop.listen_fd;
             }
 
             // Periodically run queue enforcement (~every 5s at 100ms tick).
@@ -120,28 +89,7 @@ pub fn MainLoopOf(comptime IO: type) type {
             // refresh tracker announces when due, and trigger tracker scrapes for swarm
             // health stats.
             if (self.tick_count % 50 == 0) {
-                self.session_manager.mutex.lock();
-                var iter = self.session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-                    if (sess.state == .downloading or sess.state == .seeding) {
-                        sess.persistNewCompletions();
-                        sess.flushResume();
-                        sess.maybeAnnounce();
-                        sess.maybeScrape();
-                        sess.noteActivity();
-                        // Persist completion_on if it was set but not yet saved
-                        if (sess.completion_on > 0) {
-                            self.session_manager.persistCompletionOn(
-                                sess.info_hash,
-                                sess.ratio_limit,
-                                sess.seeding_time_limit,
-                                sess.completion_on,
-                            );
-                        }
-                    }
-                }
-                self.session_manager.mutex.unlock();
+                self.session_manager.tickActiveSessions();
             }
 
             // Check share ratio / seeding time limits (~every 30s at 100ms tick)

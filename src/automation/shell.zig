@@ -22,6 +22,8 @@ io: std.Io,
 root: []const u8,
 env: std.process.Environ.Map,
 ports: PortAllocator,
+/// Faults found when stopping processes spawned with `must_stop_cleanly`.
+faults: usize = 0,
 
 pub const RunResult = struct {
     stdout: []u8,
@@ -36,6 +38,8 @@ pub const RunResult = struct {
 pub const RunOptions = struct {
     cwd: ?[]const u8 = null,
     max_output_bytes: usize = 16 * 1024 * 1024,
+    /// Leaves the command out of the log. For polling.
+    quiet: bool = false,
 };
 
 pub fn init(allocator: std.mem.Allocator, process_init: std.process.Init.Minimal, io: std.Io) !Shell {
@@ -155,7 +159,7 @@ pub fn exec(self: *Shell, argv: []const []const u8, options: RunOptions) !void {
 }
 
 pub fn execCapture(self: *Shell, argv: []const []const u8, options: RunOptions) !RunResult {
-    printCommand(argv);
+    if (!options.quiet) printCommand(argv);
     const result = try std.process.run(self.allocator, self.io, .{
         .argv = argv,
         .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
@@ -181,7 +185,20 @@ pub const SpawnOptions = struct {
     home: ?[]const u8 = null,
     stdout_log: []const u8,
     stderr_log: []const u8,
+    /// Counts a fault in `faults` if the process ends by itself, exits with an
+    /// error, does not stop when told to, panics, or leaks memory.
+    must_stop_cleanly: bool = false,
+    /// The daemon itself needs up to 10 s to finish transfers in flight.
+    stop_timeout_seconds: u32 = 30,
 };
+
+/// Fails if a process that had to stop cleanly did not. Call it when every
+/// process has been stopped.
+pub fn checkFaults(self: *const Shell) !void {
+    if (self.faults == 0) return;
+    std.debug.print("{d} fault(s) in the processes of this run, see FAULT above\n", .{self.faults});
+    return error.ProcessFault;
+}
 
 pub fn spawnLogged(self: *Shell, argv: []const []const u8, options: SpawnOptions) !ManagedProcess {
     printCommand(argv);
@@ -225,6 +242,8 @@ pub fn spawnLogged(self: *Shell, argv: []const []const u8, options: SpawnOptions
         .open_outputs = open_outputs,
         .stdout_thread = stdout_thread,
         .stderr_thread = stderr_thread,
+        .faults = if (options.must_stop_cleanly) &self.faults else null,
+        .stop_timeout_seconds = options.stop_timeout_seconds,
         .alive = true,
         .joined = false,
     };
@@ -284,6 +303,9 @@ pub const ManagedProcess = struct {
     open_outputs: *const std.atomic.Value(u8),
     stdout_thread: std.Thread,
     stderr_thread: std.Thread,
+    /// Where to count faults, or null if the process may end in any way.
+    faults: ?*usize,
+    stop_timeout_seconds: u32,
     alive: bool,
     joined: bool,
 
@@ -297,11 +319,80 @@ pub const ManagedProcess = struct {
         printTail(self.stderr_log, 20);
     }
 
+    /// Sends SIGTERM and waits for the process to end.
     pub fn stop(self: *ManagedProcess) void {
         if (self.alive) {
+            if (self.faults) |faults| return self.stopChecked(faults);
             self.child.kill(self.io);
             self.alive = false;
         }
+        self.joinOutputs();
+    }
+
+    /// Kills the process without warning, like a crash or a power cut. A leak
+    /// report cannot be expected, but an earlier panic still counts.
+    pub fn crash(self: *ManagedProcess) void {
+        if (!self.alive) return;
+        const died_before = self.hasExited();
+        std.posix.kill(self.child.id.?, .KILL) catch {};
+        _ = self.wait() catch {};
+        const faults = self.faults orelse return;
+        if (died_before) self.reportFault(faults, "ended by itself", .{});
+        self.reportLogFaults(faults);
+    }
+
+    /// Stops the process from running until `thaw`. Its sockets stay open.
+    pub fn freeze(self: *ManagedProcess) !void {
+        try std.posix.kill(self.child.id.?, .STOP);
+    }
+
+    pub fn thaw(self: *ManagedProcess) !void {
+        try std.posix.kill(self.child.id.?, .CONT);
+    }
+
+    fn stopChecked(self: *ManagedProcess, faults: *usize) void {
+        const begin = nowSeconds();
+        defer {
+            const seconds = nowSeconds() - begin;
+            if (seconds > 3) std.debug.print("{s} took {d:.1} s to stop\n  log: {s}\n", .{ self.name, seconds, self.stderr_log });
+        }
+        if (self.hasExited()) {
+            self.reportFault(faults, "ended by itself", .{});
+        } else {
+            self.thaw() catch {};
+            std.posix.kill(self.child.id.?, .TERM) catch {};
+            const deadline = wallMilliTimestampFor(self.io) + @as(i64, self.stop_timeout_seconds) * std.time.ms_per_s;
+            while (!self.hasExited()) {
+                if (wallMilliTimestampFor(self.io) > deadline) {
+                    self.reportFault(faults, "still running {d} s after SIGTERM", .{self.stop_timeout_seconds});
+                    std.posix.kill(self.child.id.?, .KILL) catch {};
+                    break;
+                }
+                thread.sleep(10 * std.time.ns_per_ms);
+            }
+        }
+        if (self.wait()) |term| {
+            if (term != .exited or term.exited != 0) self.reportFault(faults, "ended with {any}", .{term});
+        } else |err| self.reportFault(faults, "could not be waited for: {t}", .{err});
+        self.reportLogFaults(faults);
+    }
+
+    fn reportFault(self: *ManagedProcess, faults: *usize, comptime format: []const u8, args: anytype) void {
+        faults.* += 1;
+        std.debug.print("FAULT: {s} " ++ format ++ "\n  log: {s}\n", .{self.name} ++ args ++ .{self.stderr_log});
+    }
+
+    fn reportLogFaults(self: *ManagedProcess, faults: *usize) void {
+        const log = fs.cwd().readFileAlloc(std.heap.page_allocator, self.stderr_log, 256 * 1024 * 1024) catch |err| {
+            return self.reportFault(faults, "left a log that cannot be read: {t}", .{err});
+        };
+        defer std.heap.page_allocator.free(log);
+        const found = findLogFaults(log);
+        const first = found.first orelse return;
+        self.reportFault(faults, "logged {d} fault(s), the first being:\n{s}", .{ found.count, first });
+    }
+
+    fn joinOutputs(self: *ManagedProcess) void {
         if (!self.joined) {
             self.stdout_thread.join();
             self.stderr_thread.join();
@@ -312,14 +403,38 @@ pub const ManagedProcess = struct {
     pub fn wait(self: *ManagedProcess) !std.process.Child.Term {
         const term = try self.child.wait(self.io);
         self.alive = false;
-        if (!self.joined) {
-            self.stdout_thread.join();
-            self.stderr_thread.join();
-            self.joined = true;
-        }
+        self.joinOutputs();
         return term;
     }
 };
+
+const LogFaults = struct {
+    count: usize = 0,
+    /// The first report, with the start of its stack trace.
+    first: ?[]const u8 = null,
+};
+
+/// Finds panics, crashes and the reports of the debug allocator in a log.
+fn findLogFaults(log: []const u8) LogFaults {
+    // The allocator reports leaks, double frees and invalid frees as errors.
+    const marks = [_][]const u8{ "error(DebugAllocator)", "panic: ", "Segmentation fault", "General protection", "Bus error", "Illegal instruction" };
+    var result: LogFaults = .{};
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        for (marks) |mark| {
+            if (std.mem.indexOf(u8, line, mark) == null) continue;
+            result.count += 1;
+            if (result.first == null) {
+                const start = @intFromPtr(line.ptr) - @intFromPtr(log.ptr);
+                var end = start;
+                for (0..14) |_| end = std.mem.indexOfScalarPos(u8, log, @min(end + 1, log.len), '\n') orelse log.len;
+                result.first = log[start..end];
+            }
+            break;
+        }
+    }
+    return result;
+}
 
 fn randomInt(io: std.Io) u64 {
     var bytes: [8]u8 = undefined;
@@ -397,13 +512,18 @@ const testing = std.testing;
 const posix = @import("posix_compat");
 
 fn testShell() !Shell {
+    return initForTest(testing.allocator, testing.io);
+}
+
+/// A shell without the user's environment.
+pub fn initForTest(allocator: std.mem.Allocator, io: std.Io) !Shell {
     return .{
-        .allocator = testing.allocator,
-        .arena = .init(testing.allocator),
-        .io = testing.io,
+        .allocator = allocator,
+        .arena = .init(allocator),
+        .io = io,
         .root = ".",
-        .env = .init(testing.allocator),
-        .ports = .init(PortAllocator.systemRange(), randomInt(testing.io)),
+        .env = .init(allocator),
+        .ports = .init(PortAllocator.systemRange(), randomInt(io)),
     };
 }
 
@@ -448,4 +568,47 @@ test "createTempDir never returns a directory twice" {
     const second = try shell.createTempDir("varuna-test");
     defer shell.removeTree(second);
     try testing.expect(!std.mem.eql(u8, first, second));
+}
+
+/// Runs a shell script as a process that must stop cleanly, and counts faults.
+fn testFaults(script: []const u8, end: enum { stop, crash }) !usize {
+    var shell = try testShell();
+    defer shell.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try shell.fmt(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var process = try shell.spawnLogged(&.{ "/bin/sh", "-c", script }, .{
+        .stdout_log = try shell.path(&.{ dir, "stdout.log" }),
+        .stderr_log = try shell.path(&.{ dir, "stderr.log" }),
+        .must_stop_cleanly = true,
+    });
+    // The script says when it has set its signal handler.
+    while (!process.hasExited()) {
+        const stdout = fs.cwd().readFileAlloc(testing.allocator, process.stdout_log, 1024) catch "";
+        defer testing.allocator.free(stdout);
+        if (stdout.len > 0) break;
+        thread.sleep(std.time.ns_per_ms);
+    }
+    switch (end) {
+        .stop => process.stop(),
+        .crash => process.crash(),
+    }
+    if (shell.faults > 0) try testing.expectError(error.ProcessFault, shell.checkFaults());
+    return shell.faults;
+}
+
+const test_loop = " echo ready; while :; do :; done";
+
+test "a process that leaks, panics, fails or ends by itself is a fault" {
+    try testing.expectEqual(0, try testFaults("trap 'exit 0' TERM;" ++ test_loop, .stop));
+    try testing.expectEqual(1, try testFaults("trap 'echo \"error(DebugAllocator): memory address 0x1 leaked:\" >&2; exit 0' TERM;" ++ test_loop, .stop));
+    try testing.expectEqual(1, try testFaults("trap 'exit 3' TERM;" ++ test_loop, .stop));
+    // Without a handler, SIGTERM itself ends it.
+    try testing.expectEqual(1, try testFaults(test_loop, .stop));
+    try testing.expectEqual(1, try testFaults("exit 0", .stop));
+}
+
+test "crashing a process on purpose is not a fault, but an earlier panic is" {
+    try testing.expectEqual(0, try testFaults(test_loop, .crash));
+    try testing.expectEqual(1, try testFaults("echo 'thread 1 panic: oops' >&2;" ++ test_loop, .crash));
 }
