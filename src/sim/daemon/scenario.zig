@@ -52,6 +52,10 @@ const Entry = struct {
     moved_at: u64 = 0,
     /// How often the daemon loaded it.
     loads: u32 = 0,
+    /// Bytes of blocks that seeds sent for it.
+    received: u64 = 0,
+    /// Whether anything happened that can make a download start over.
+    disturbed: bool = false,
 };
 
 const OpKind = enum {
@@ -431,6 +435,7 @@ pub const Run = struct {
         for (self.entries[di], 0..) |*e, k| {
             if (!e.present or !(all or k == ti)) continue;
             e.changed = self.world.now;
+            if (what != .reannounce and !(what == .@"resume" and !e.paused)) e.disturbed = true;
             e.announces.clearRetainingCapacity();
             switch (what) {
                 .pause => {
@@ -477,6 +482,7 @@ pub const Run = struct {
         e.path = path;
         e.changed = self.world.now;
         e.complete = false;
+        e.disturbed = e.loads > 0;
         e.loads += 1;
         e.progress = 0;
         e.announces.clearRetainingCapacity();
@@ -535,6 +541,10 @@ pub const Run = struct {
     fn onObserved(ip: [4]u8, torrent: *Torrent, what: seed_mod.Observed) void {
         const self = run_state;
         const e, const d, const t = self.entryOf(ip, &torrent.hash) orelse return;
+        if (what == .block) {
+            e.received += what.block;
+            return;
+        }
         if (self.mustBeQuiet(e, 60 * sec)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
         switch (what) {
             .request => |piece| if (e.present and e.kept[piece])
@@ -699,6 +709,13 @@ pub const Run = struct {
         for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| {
             if (!e.present) continue;
             w.count(.downloads_completed);
+            if (self.quiet and !e.disturbed) {
+                w.count(.clean_downloads);
+                // The last blocks may come from several peers at once.
+                const allowed = t.data.len + t.data.len / 10 + 4 * @as(usize, t.piece_length);
+                if (e.received > allowed and self.options.known.repeated_requests)
+                    w.fail("downloaded-too-much", "{s} received {d} bytes from seeds for the {d} bytes of torrent {d}, though nothing went wrong", .{ d.host.name, e.received, t.data.len, t.index });
+            }
             for (t.files) |f| {
                 const path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, f.path }) catch @panic("OOM");
                 const got = d.disk.contents(path) orelse {

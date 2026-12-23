@@ -13,7 +13,7 @@ const ms = World.ms;
 pub const port = 6881;
 
 /// What a daemon did on a connection to a seed.
-pub const Observed = union(enum) { handshake, request: u32, metadata };
+pub const Observed = union(enum) { handshake, request: u32, block: u32, metadata };
 
 pub const Seed = struct {
     world: *World.World,
@@ -117,6 +117,7 @@ const Connection = struct {
                 defer gpa.free(block);
                 self.message(7, block);
                 w.count(.pieces_served);
+                if (self.seed.observe) |f| f(self.tcp.remote_ip, self.torrent.?, .{ .block = b.len });
                 if (w.faults and w.chance(self.seed.moody)) {
                     if (w.rng().boolean()) {
                         w.count(.peer_disconnects);

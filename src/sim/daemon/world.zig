@@ -53,6 +53,9 @@ pub const Counter = enum {
     magnets_added,
     completions,
     downloads_completed,
+    /// Of these: with no fault, restart or change on the way. Only these are
+    /// checked for wasted bytes.
+    clean_downloads,
     pieces_served,
     deletes,
     pauses,
