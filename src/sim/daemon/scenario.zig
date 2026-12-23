@@ -707,7 +707,7 @@ pub const Run = struct {
             if (p.sessions.sessions.count() != 0) w.fail("not-given-back", "{s}: a session remains", .{name});
             if (p.event_loop.peer_count != 0) w.fail("not-given-back", "{s}: {d} peers remain", .{ name, p.event_loop.peer_count });
             if (p.event_loop.active_torrent_ids.items.len != 0) w.fail("not-given-back", "{s}: the event loop has a torrent", .{name});
-            if (p.sessions.tracker_executor) |x| for (x.http.slots) |*slot| {
+            if (p.sessions.tracker_executor) |x| for (x.slots) |*slot| {
                 if (slot.state != .free) w.fail("not-given-back", "{s}: an HTTP request slot is {s}", .{ name, @tagName(slot.state) });
             };
             if (p.sessions.udp_tracker_executor) |x| for (x.slots) |*slot| {

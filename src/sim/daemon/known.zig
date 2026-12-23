@@ -21,9 +21,4 @@ pub const Known = struct {
     magnets: bool = false,
     /// A speed limit above 2^63 - 1 ends the daemon with a panic.
     huge_limits: bool = false,
-    /// Send buffers are freed or used again while the kernel may still read
-    /// them: when a peer is removed, and when the API server stops.
-    send_buffers: bool = false,
-    /// At exit, memory is freed although receives were only asked to end.
-    exit_drain: bool = false,
 };

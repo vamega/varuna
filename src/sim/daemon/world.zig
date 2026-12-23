@@ -119,8 +119,6 @@ const OpRecord = struct {
     canceled: bool = false,
     ready: bool = false,
     result: ifc.Result = undefined,
-    /// The daemon freed the data of a send too early, and that is a known bug.
-    copy: ?[]u8 = null,
 };
 
 /// What `Completion._backend_state` holds for this backend.
@@ -907,23 +905,11 @@ pub const World = struct {
 
     /// An operation of `host` that refers to memory in this range.
     pub fn borrower(self: *World, host: *Host, start: usize, len: usize) ?*const OpRecord {
-        var i: usize = 0;
-        next: while (i < self.ops.count()) : (i += 1) {
-            const rec = self.ops.values()[i];
+        for (self.ops.values()) |rec| {
             if (rec.handle.host != host) continue;
             var it: Borrowed = .{ .rec = rec };
             while (it.next()) |range| {
-                if (range[0] >= start + len or start >= range[0] + range[1]) continue;
-                if (!self.known.exit_drain and std.mem.eql(u8, self.task.?.turn_name, "shutdown")) {
-                    self.drop(rec);
-                    i -%= 1;
-                    continue :next;
-                }
-                if (!self.known.send_buffers and it.i > 1 and (rec.op == .send or rec.op == .sendmsg)) {
-                    rec.copy = sendData(rec);
-                    continue :next;
-                }
-                return rec;
+                if (range[0] < start + len and start < range[0] + range[1]) return rec;
             }
         }
         return null;
@@ -943,7 +929,6 @@ pub const World = struct {
 
     /// All bytes of a send, in one piece. Caller frees.
     fn sendData(rec: *const OpRecord) []u8 {
-        if (rec.copy) |c| return gpa.dupe(u8, c) catch @panic("OOM");
         var bytes: std.ArrayList(u8) = .empty;
         switch (rec.op) {
             .send => |o| bytes.appendSlice(gpa, o.buf) catch @panic("OOM"),
@@ -961,7 +946,7 @@ pub const World = struct {
             defer self.i += 1;
             if (self.i == 0) return .{ @intFromPtr(self.rec.completion), @sizeOf(ifc.Completion) };
             // The result is known already: the kernel is done with the rest.
-            if (self.rec.ready or self.rec.copy != null) return null;
+            if (self.rec.ready) return null;
             const k = self.i - 1;
             switch (self.rec.op) {
                 .recv => |o| if (k == 0) return .{ @intFromPtr(o.buf.ptr), o.buf.len },
