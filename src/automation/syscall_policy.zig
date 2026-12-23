@@ -46,10 +46,9 @@ pub fn straceArgv(shell: *Shell, dir: []const u8, label: []const u8) ![]const []
 
 const Thread = enum { event_loop, other };
 
-/// A reason why a call is fine, or a known violation.
+/// A reason why a call is fine.
 const Rule = struct {
     reason: []const u8,
-    is_violation: bool = false,
     /// Any call, any target, any function and any thread, unless given.
     calls: []const []const u8 = &.{},
     targets: []const []const u8 = &.{},
@@ -77,24 +76,12 @@ const rules = [_]Rule{
     .{ .reason = "stdout and stderr", .targets = &.{"<output>"} },
     .{ .reason = "wakes a thread or takes a signal: no file and no network", .calls = &.{ "read", "write" }, .targets = &.{ "eventfd", "signalfd" } },
     .{ .reason = "sets up or ends a socket, and never waits", .calls = &.{ "bind", "listen", "shutdown" } },
-    .{ .reason = "before the event loop starts", .thread = .event_loop, .in = &.{ "config.load", "main.resolveDbPath", "main.initSessionManager", "main.initDht" } },
+    .{ .reason = "before the event loop starts", .thread = .event_loop, .in = &.{ "config.load", "main.resolveDbPath", "main.initSessionManager", "main.initDht", "main.restoreState" } },
     .{ .reason = "after the event loop ends", .thread = .event_loop, .in = &.{ "SessionManagerOf(io.real_io.RealIO).deinit", "main.DhtState.deinit" } },
-    .{ .reason = "SQLite on a background thread", .thread = .other, .in = &.{"storage.sqlite_backend."} },
+    .{ .reason = "SQLite on a background thread", .thread = .other, .in = &.{ "storage.sqlite_backend.", "storage.torrent_store.", "storage.schema." } },
     .{ .reason = "creates the files of a torrent once", .thread = .other, .in = &.{"storage.writer.PieceStoreOf(io.real_io.RealIO).init"}, .calls = &.{ "openat", "mkdirat", "statx", "newfstatat", "ftruncate" } },
+    .{ .reason = "looks for the files of a torrent once, before they are created", .thread = .other, .in = &.{"TorrentSessionOf(io.real_io.RealIO).checkFiles"}, .calls = &.{ "statx", "newfstatat" } },
     .{ .reason = "io_uring cannot list a directory", .thread = .other, .in = &.{"io.posix_file_pool."}, .calls = &.{"getdents64"} },
-    .{
-        .reason = "SQLite on the event-loop thread, which AGENTS.md forbids: each write waits for the disk while no peer is served",
-        .is_violation = true,
-        .thread = .event_loop,
-        .in = &.{
-            "TorrentSessionOf(io.real_io.RealIO).flushResume",
-            "TorrentSessionOf(io.real_io.RealIO).onRecheckComplete",
-            "storage.state_db.ResumeWriter.deinit",
-            "SessionManagerOf(io.real_io.RealIO).persistQueuePositionsLocked",
-            "SessionManagerOf(io.real_io.RealIO).persistCompletionOn",
-            "SessionManagerOf(io.real_io.RealIO).removeTorrentEx",
-        },
-    },
 };
 
 /// Stands in the stack of calls before the first one of the daemon.
@@ -279,40 +266,29 @@ fn judge(arena: std.mem.Allocator, calls: []const Call) !void {
     // An empty or cut trace would pass every rule.
     var counts: [rules.len]usize = @splat(0);
     var violations: std.StringArrayHashMapUnmanaged(struct { count: usize, example: Call }) = .empty;
-    var known: std.StringArrayHashMapUnmanaged(usize) = .empty;
     for (calls) |call| {
-        const rule = for (&rules, &counts) |*rule, *count| {
+        for (&rules, &counts) |*rule, *count| {
             if (!rule.matches(call)) continue;
             count.* += 1;
-            break rule;
+            break;
         } else {
             const key = try std.fmt.allocPrint(arena, "{s} in {s} on the {s} thread", .{ call.name, nearest(call), @tagName(call.thread) });
             const entry = try violations.getOrPut(arena, key);
             if (!entry.found_existing) entry.value_ptr.* = .{ .count = 0, .example = call };
             entry.value_ptr.count += 1;
-            continue;
-        };
-        if (!rule.is_violation) continue;
-        for (rule.in) |function| if (call.isIn(function)) {
-            (try known.getOrPutValue(arena, try std.fmt.allocPrint(arena, "{s} in {s}", .{ call.name, function }), 0)).value_ptr.* += 1;
-            break;
-        };
+        }
     }
     if (counts[ruleAbout("eventfd")] == 0 or counts[ruleAbout("storage.sqlite_backend.")] == 0) {
         std.debug.print("the trace has {d} calls and lacks those of every daemon; is this a debug build under strace -k?\n", .{calls.len});
         return error.TraceIsIncomplete;
     }
 
-    for (rules, counts) |rule, count| if (!rule.is_violation) std.debug.print("{d:>7} calls: {s}\n", .{ count, rule.reason });
-    for (known.keys(), known.values()) |key, count| std.debug.print("{d:>7} calls against the policy: {s}\n", .{ count, key });
+    for (rules, counts) |rule, count| std.debug.print("{d:>7} calls: {s}\n", .{ count, rule.reason });
     for (violations.keys(), violations.values()) |key, group| {
         std.debug.print("error: {d} calls outside io_uring: {s}, for example\n  {s}\n", .{ group.count, key, group.example.line });
         for (group.example.stack) |function| std.debug.print("    {s}\n", .{function});
     }
     if (violations.count() > 0) return error.IoPolicyViolation;
-    for (rules, counts) |rule, count| if (rule.is_violation) {
-        try checks.expectKnownBug("the io_uring policy", .{ .err = error.IoPolicyViolation, .reason = rule.reason }, if (count > 0) error.IoPolicyViolation else {});
-    };
 }
 
 fn ruleAbout(comptime word: []const u8) usize {
@@ -339,7 +315,6 @@ test "a call without a rule breaks the policy" {
     const usual = [_]Call{
         .{ .name = "read", .target = "{eventfd-count=0}", .line = "", .stack = &.{}, .thread = .event_loop },
         .{ .name = "pread64", .target = "/resume.db", .line = "", .stack = &.{sqlite}, .thread = .other },
-        .{ .name = "fdatasync", .target = "/resume.db", .line = "", .stack = &.{ sqlite, "storage.state_db.ResumeWriter.deinit" }, .thread = .event_loop },
     };
     try judge(arena.allocator(), &usual);
     // The same function on the wrong thread, and a socket on any thread.
@@ -347,6 +322,5 @@ test "a call without a rule breaks the policy" {
         .{ .name = "pread64", .target = "/resume.db", .line = "", .stack = &.{sqlite}, .thread = .event_loop },
         .{ .name = "sendto", .target = "TCP:[1->2]", .line = "", .stack = &.{"io.peer_handler.send"}, .thread = .other },
     }) |bad| try std.testing.expectError(error.IoPolicyViolation, judge(arena.allocator(), &(usual ++ .{bad})));
-    try std.testing.expectError(error.KnownBugIsFixed, judge(arena.allocator(), usual[0..2]));
     try std.testing.expectError(error.TraceIsIncomplete, judge(arena.allocator(), usual[0..1]));
 }

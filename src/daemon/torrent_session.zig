@@ -1,8 +1,8 @@
 const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
-const session_mod = @import("../torrent/session.zig");
 const fs = @import("fs_compat");
+const session_mod = @import("../torrent/session.zig");
 const storage = @import("../storage/root.zig");
 const tracker = @import("../tracker/root.zig");
 const event_loop_mod = @import("../io/event_loop.zig");
@@ -18,8 +18,9 @@ const file_priority = @import("../torrent/file_priority.zig");
 const FilePriority = file_priority.FilePriority;
 const peer_id_mod = @import("../torrent/peer_id.zig");
 const magnet_mod = @import("../torrent/magnet.zig");
-const ResumeWriter = storage.resume_state.ResumeWriter;
 const ResumeDb = storage.resume_state.ResumeDb;
+const torrent_store = storage.torrent_store;
+const TorrentStoreWriter = storage.torrent_store_writer.TorrentStoreWriter;
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
 const http_executor_mod = @import("../io/http_executor.zig");
 const Url = @import("../net/url.zig").Url;
@@ -75,6 +76,48 @@ pub const TrackerOverrides = struct {
             if (std.mem.eql(u8, edit.orig_url, orig_url)) return edit.new_url;
         }
         return null;
+    }
+
+    /// The form in which the resume DB keeps them. The strings are borrowed.
+    pub fn toList(self: *const TrackerOverrides, allocator: std.mem.Allocator) ![]torrent_store.TrackerOverride {
+        const list = try allocator.alloc(
+            torrent_store.TrackerOverride,
+            self.added.items.len + self.removed.items.len + self.edits.items.len,
+        );
+        var filled: usize = 0;
+        for (self.added.items) |entry| {
+            list[filled] = .{ .url = entry.url, .tier = entry.tier, .action = "add", .orig_url = null };
+            filled += 1;
+        }
+        for (self.removed.items) |url| {
+            list[filled] = .{ .url = url, .tier = 0, .action = "remove", .orig_url = null };
+            filled += 1;
+        }
+        for (self.edits.items) |edit| {
+            list[filled] = .{ .url = edit.new_url, .tier = 0, .action = "edit", .orig_url = edit.orig_url };
+            filled += 1;
+        }
+        return list;
+    }
+
+    /// Copies the strings. An unknown action is left out.
+    pub fn fromList(allocator: std.mem.Allocator, list: []const torrent_store.TrackerOverride) !TrackerOverrides {
+        var result: TrackerOverrides = .{};
+        errdefer result.deinit(allocator);
+        for (list) |override| {
+            const url = try allocator.dupe(u8, override.url);
+            errdefer allocator.free(url);
+            if (std.mem.eql(u8, override.action, "add")) {
+                try result.added.append(allocator, .{ .url = url, .tier = override.tier });
+            } else if (std.mem.eql(u8, override.action, "remove")) {
+                try result.removed.append(allocator, url);
+            } else if (std.mem.eql(u8, override.action, "edit") and override.orig_url != null) {
+                const orig_url = try allocator.dupe(u8, override.orig_url.?);
+                errdefer allocator.free(orig_url);
+                try result.edits.append(allocator, .{ .orig_url = orig_url, .new_url = url });
+            } else allocator.free(url);
+        }
+        return result;
     }
 
     /// Get the highest tier number across metainfo + added trackers.
@@ -266,7 +309,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Set with `started` if that is an error and it came from the disk.
         start_failure: ?disk_failure.Failure = null,
         background_init_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // signals main thread that background init finished
-        resume_pieces: ?Bitfield = null, // known-complete pieces from resume DB, consumed by async recheck
+        /// The finished pieces while there is no piece tracker: before the first
+        /// start, and between a stop and the next start.
+        resume_pieces: ?Bitfield = null,
         dht_registered: bool = false, // whether DHT requestPeers has been called
         thread: ?std.Thread = null,
         /// Requests that this session has with a tracker executor. Their
@@ -292,9 +337,25 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         unverified_pieces: ?Bitfield = null,
         /// The next recheck must see the disk, not the page cache.
         bypass_page_cache: bool = false,
+        /// The files were created once. A start does not create them again,
+        /// because the disk may only be missing.
+        files_created: bool = false,
+        /// One-shot request to create missing files after all.
+        recreate_files: bool = false,
 
-        // Resume state persistence (runs on background thread)
-        resume_writer: ?ResumeWriter = null,
+        /// Writes this torrent to the resume DB. SQLite must not run on the
+        /// event-loop thread.
+        store_writer: ?*TorrentStoreWriter = null,
+        /// The resume DB has this torrent. Until then nothing is saved.
+        stored: bool = false,
+        /// What the resume DB knew has been taken over. From now on this
+        /// session is newer.
+        resume_loaded: bool = false,
+        /// Finished pieces that the writer has not taken yet.
+        unsaved_pieces: std.ArrayList(u32) = .empty,
+        saved_totals: torrent_store.TransferStats = .{},
+        /// The resume DB lists pieces in doubt.
+        doubt_saved: bool = false,
 
         // Lifetime transfer stats baseline loaded from DB on startup.
         // Current session totals (from event loop peers) are added on top.
@@ -354,6 +415,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Apply the running move without waiting for a commit request.
         commit_move: bool = false,
+        /// The resume DB has a target for a move, and the next start would do
+        /// the move.
+        move_saved: bool = false,
 
         /// Last time that any data moved. 0 until then.
         last_activity: i64 = 0,
@@ -395,6 +459,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         // Magnet link state (BEP 9)
         is_magnet: bool = false,
+        /// The link itself. Empty for a .torrent file.
+        magnet_uri: []const u8 = "",
         magnet_trackers: ?[]const []const u8 = null,
         /// Everyone who may have the metadata. They stay after a failed try,
         /// because the seeder may be back later.
@@ -444,6 +510,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const owned_save_path = try allocator.dupe(u8, save_path);
             errdefer allocator.free(owned_save_path);
 
+            const owned_uri = try allocator.dupe(u8, magnet_uri);
+            errdefer allocator.free(owned_uri);
+
             const link_name = parsed.display_name orelse "";
             const has_name = link_name.len > 0;
             const owned_name = if (has_name)
@@ -473,6 +542,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .peer_id = try peer_id_mod.generate(random, masquerade_as),
                 .tracker_key = tracker.announce.Request.generateKey(random),
                 .is_magnet = true,
+                .magnet_uri = owned_uri,
                 .keep_name = has_name,
                 .magnet_trackers = if (trackers.len > 0) trackers else null,
             };
@@ -518,6 +588,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.stop();
             if (self.resume_pieces) |*rp| rp.deinit(self.allocator);
             if (self.unverified_pieces) |*up| up.deinit(self.allocator);
+            self.unsaved_pieces.deinit(self.allocator);
+            self.allocator.free(self.magnet_uri);
             if (self.pending_peers) |pp| self.allocator.free(pp);
             if (self.torrent_bytes.len > 0) self.allocator.free(self.torrent_bytes);
             self.allocator.free(self.save_path);
@@ -549,6 +621,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn startLocked(self: *Self) void {
             if (self.state == .downloading or self.state == .seeding or self.state == .checking or self.state == .metadata_fetching) return;
+            if (self.error_message != null) self.savePatch(.{ .error_message = "" });
             self.clearErrorMessage();
             if (self.shared_event_loop == null) {
                 self.state = .@"error";
@@ -628,16 +701,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             if (self.state == .seeding) {
                 self.stopped_seeding_time = self.secondsSinceCompletion();
+                self.savePatch(.{ .seeding_time = self.stopped_seeding_time });
             }
             self.state = .paused;
-            self.detachFromSharedEventLoop();
+            self.detachFromSharedEventLoop(.sync_pieces);
             // Wait for background thread to exit
             if (self.thread) |t| {
                 t.join();
                 self.thread = null;
             }
-            // Flush resume state after thread has exited
-            self.flushResume();
         }
 
         /// Whether nothing is left to download, as far as is known. A torrent that
@@ -740,9 +812,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (self.state == .seeding) self.stopped_seeding_time = self.secondsSinceCompletion();
                 self.enterDiskError(failure);
             }
-            // What detaching queues for the resume DB is flushed on resume or
-            // shutdown: SQLite must not run on this thread.
-            self.detachFromSharedEventLoop();
+            self.detachFromSharedEventLoop(.drop_pieces);
             return true;
         }
 
@@ -760,6 +830,30 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.bypass_page_cache = true;
         }
 
+        /// Remember the finished pieces beyond the life of the piece tracker,
+        /// except those in doubt.
+        fn keepFinishedPieces(self: *Self) void {
+            const tracker_now = &(self.piece_tracker orelse return);
+            var pieces = Bitfield.init(self.allocator, self.piece_count) catch {
+                self.startup_recheck_requested = true;
+                return;
+            };
+            for (0..self.piece_count) |i| {
+                const piece: u32 = @intCast(i);
+                const in_doubt = if (self.unverified_pieces) |doubt| doubt.has(piece) else false;
+                if (!in_doubt and tracker_now.isPieceComplete(piece)) pieces.set(piece) catch unreachable;
+            }
+            if (self.resume_pieces) |*old| old.deinit(self.allocator);
+            self.resume_pieces = pieces;
+        }
+
+        fn describeFileOutsideFolder(self: *Self, path: []const u8) ?[]const u8 {
+            const loaded = if (self.session) |*s| s else return null;
+            const old_path = (storage.manifest.pathWithoutFolder(self.allocator, loaded.manifest, loaded.metainfo) catch return null) orelse return null;
+            defer self.allocator.free(old_path);
+            return std.fmt.allocPrint(self.allocator, "the file belongs at {s} but is at {s}, where an older version put it. Move it, and start the torrent again", .{ path, old_path }) catch null;
+        }
+
         /// Show `failure` as the reason this torrent stopped. Caller must
         /// hold `self.mutex` and detach the torrent if it is attached.
         fn enterDiskError(self: *Self, failure: disk_failure.Failure) void {
@@ -768,7 +862,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 self.save_path;
             self.clearErrorMessage();
-            self.error_message = std.fmt.allocPrint(self.allocator, "{f}", .{failure.report(path)}) catch null;
+            self.error_message = if (failure.err == error.FileOutsideFolder)
+                self.describeFileOutsideFolder(path)
+            else
+                std.fmt.allocPrint(self.allocator, "{f}", .{failure.report(path)}) catch null;
             self.state = .@"error";
             std.log.warn("torrent {s} stopped: {s}", .{
                 self.info_hash_hex, self.error_message orelse @errorName(failure.err),
@@ -782,6 +879,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.pending_peers) |peers| self.allocator.free(peers);
             self.pending_peers = null;
             self.pending_seed_setup = false;
+
+            // A file that did not open is tried again after a restart of the
+            // daemon, because the disk may be there by then. After the other
+            // errors the user must look first.
+            if (failure.operation != .open) self.savePatch(.{ .error_message = self.error_message orelse @errorName(failure.err) });
+            self.saveDoubt();
         }
 
         pub fn stop(self: *Self) void {
@@ -789,7 +892,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 t.join();
                 self.thread = null;
             }
-            self.detachFromSharedEventLoop();
+            self.detachFromSharedEventLoop(.drop_pieces);
             self.stopInternal();
             self.state = .stopped;
         }
@@ -831,10 +934,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                         // A v2 file is verified as a whole.
                         if (self.session.?.layout.version != .v2) candidates = pieces;
                     } else {
-                        // Normal startup trusts Varuna's resume DB as the
-                        // source of truth. If there is no resume bitfield, start
-                        // with an empty PieceTracker even if files already exist;
-                        // explicit force-recheck/import workflows verify bytes.
+                        // The resume DB is right about files that this torrent
+                        // created, and a new torrent without files has no piece.
                         action = .skip_recheck;
                     }
                     self.background_init_done.store(false, .release);
@@ -877,12 +978,21 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
-        /// Create the PieceTracker without reading data from disk. Caller must
-        /// hold `self.mutex`. Used for trusted fast-resume state and normal
-        /// fresh/startup downloads.
-        fn finishStartupWithoutRecheckLocked(self: *Self) bool {
-            const session = &(self.session orelse return false);
+        /// For a torrent of the last run: take the pieces it had finished, so
+        /// that its progress shows before it starts. The caller holds the only
+        /// reference to this session. Takes over `pieces`.
+        pub fn setFinishedPieces(self: *Self, pieces: Bitfield) !void {
+            std.debug.assert(self.resume_pieces == null);
+            self.resume_pieces = pieces;
+            _ = try self.trackKnownPieces();
+            if (self.piece_tracker.?.isFullComplete()) self.session.?.freePieces();
+            _ = self.applyFilePriorities();
+        }
 
+        /// Make a PieceTracker from `resume_pieces`, which it replaces. Returns the
+        /// size of the finished pieces.
+        fn trackKnownPieces(self: *Self) !u64 {
+            const session = &self.session.?;
             var bytes_complete: u64 = 0;
             var empty_bf: Bitfield = undefined;
             var empty_bf_active = false;
@@ -897,19 +1007,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
                 break :blk rp;
             } else blk: {
-                empty_bf = Bitfield.init(self.allocator, session.pieceCount()) catch return false;
+                empty_bf = try Bitfield.init(self.allocator, session.pieceCount());
                 empty_bf_active = true;
                 break :blk &empty_bf;
             };
 
-            const pt = PieceTracker.init(
+            const pt = try PieceTracker.init(
                 self.allocator,
                 session.pieceCount(),
                 session.layout.piece_length,
                 session.totalSize(),
                 initial_bf,
                 bytes_complete,
-            ) catch return false;
+            );
             self.piece_tracker = pt;
 
             if (self.resume_pieces) |*rp| {
@@ -917,11 +1027,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.resume_pieces = null;
             }
 
+            return bytes_complete;
+        }
+
+        /// Create the PieceTracker without reading data from disk. Caller must
+        /// hold `self.mutex`. Used for trusted fast-resume state and normal
+        /// fresh/startup downloads.
+        fn finishStartupWithoutRecheckLocked(self: *Self) bool {
+            const session = &(self.session orelse return false);
+
+            const bytes_complete = self.trackKnownPieces() catch return false;
             if (bytes_complete == session.totalSize()) {
                 self.state = .seeding;
-                if (self.completion_on == 0) {
-                    self.completion_on = Clock.realClock().now();
-                }
+                self.noteCompletion();
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: skip-recheck with
                 // full bitfield means we trust resume DB the torrent is
@@ -1020,11 +1138,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             // Schedule initial announce now that the torrent is registered.
-            if (self.state == .seeding) {
-                self.scheduleWantedCompletionAnnounce() catch |err| {
-                    std.log.warn("scheduleWantedCompletionAnnounce failed: {s}", .{@errorName(err)});
-                };
-            } else if (self.state == .downloading) {
+            // A torrent that is complete already says "started" too: BEP 3
+            // allows "completed" only when a download ends. Otherwise each
+            // restart of the daemon would count as a download of every seed.
+            if (self.state == .seeding or self.state == .downloading) {
                 self.scheduleStartedAnnounce() catch |err| {
                     std.log.warn("scheduleStartedAnnounce failed: {s}", .{@errorName(err)});
                 };
@@ -1057,23 +1174,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 return;
             }
 
-            // Persist recheck results to resume DB for next startup. Use the
-            // atomic replace so stale entries (pieces that were marked complete
-            // pre-recheck but the recheck found incomplete) are dropped in the
-            // same transaction that commits the new set — without it, the
-            // additive `markCompleteBatch` would leave the rejected pieces
-            // marked complete and corrupt the next daemon-restart's fast-resume.
-            if (self.resume_writer) |*rw| {
-                var completed_pieces = std.ArrayList(u32).empty;
-                defer completed_pieces.deinit(self.allocator);
-                var idx: u32 = 0;
-                while (idx < session.pieceCount()) : (idx += 1) {
-                    if (recheck.complete_pieces.has(idx)) {
-                        completed_pieces.append(self.allocator, idx) catch {};
-                    }
-                }
-                rw.db.replaceCompletePieces(session.metainfo.info_hash, completed_pieces.items) catch {};
-            }
+            self.saveCheckedPieces(&recheck.complete_pieces, &.{});
 
             // Create PieceTracker from recheck results
             // Snapshot recheck results before destroying it
@@ -1114,9 +1215,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             if (recheck_bytes_complete == session.totalSize()) {
                 self.state = .seeding;
-                if (self.completion_on == 0) {
-                    self.completion_on = Clock.realClock().now();
-                }
+                self.noteCompletion();
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: recheck just verified
                 // every piece — drop the SHA-1 hash table for the lifetime of
@@ -1186,6 +1285,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.state = .downloading;
                 return err;
             };
+            self.savePatch(.{ .needs_recheck = true });
 
             return true;
         }
@@ -1223,23 +1323,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 &.{};
 
-            // Persist recheck results to resume DB. The atomic
-            // `replaceCompletePieces` (delete-then-insert in one transaction)
-            // ensures stale rows from the pre-recheck state are dropped at the
-            // same time the new completed set lands — additive
-            // `markCompleteBatch` would leak entries for pieces the recheck
-            // reclassified as incomplete and break fast-resume on next start.
-            if (self.resume_writer) |*rw| {
-                var completed_pieces = std.ArrayList(u32).empty;
-                defer completed_pieces.deinit(self.allocator);
-                var idx: u32 = 0;
-                while (idx < session.pieceCount()) : (idx += 1) {
-                    if (recheck.complete_pieces.has(idx) and std.mem.findScalar(u32, unsynced, idx) == null) {
-                        completed_pieces.append(self.allocator, idx) catch {};
-                    }
-                }
-                rw.db.replaceCompletePieces(session.metainfo.info_hash, completed_pieces.items) catch {};
-            }
+            self.saveCheckedPieces(&recheck.complete_pieces, unsynced);
 
             const recheck_bytes_complete = recheck.bytes_complete;
             const recheck_pieces_count = recheck.complete_pieces.count;
@@ -1268,9 +1352,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     return;
                 }
                 self.state = .seeding;
-                if (self.completion_on == 0) {
-                    self.completion_on = Clock.realClock().now();
-                }
+                self.noteCompletion();
                 log.info("force-recheck (live): all pieces valid, entering seed mode", .{});
             } else {
                 self.state = .downloading;
@@ -1696,21 +1778,20 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             session: session_mod.Session,
             store: ?PieceStore = null,
             shared_fds: ?[]posix.fd_t = null,
-            resume_writer: ?ResumeWriter = null,
-            resume_pieces: ?Bitfield = null,
-            transfer_stats: ?ResumeDb.TransferStats = null,
+            /// Files were there before this torrent created any.
+            found_files: bool = false,
+            /// Whether the fields below come from the resume DB.
+            resume_loaded: bool = false,
+            transfer_stats: ResumeDb.TransferStats = .{},
             rate_limits: ResumeDb.RateLimits = .{},
             share_limits: ResumeDb.ShareLimits = .{},
             category: ?[]const u8 = null,
             tags: []const []const u8 = &.{},
             tracker_overrides: TrackerOverrides = .{},
-            info_hash_v2: ?[32]u8 = null,
 
             fn deinit(self: *Started, allocator: std.mem.Allocator) void {
                 if (self.shared_fds) |fds| allocator.free(fds);
                 if (self.store) |*store| store.deinit();
-                if (self.resume_pieces) |*pieces| pieces.deinit(allocator);
-                if (self.resume_writer) |*writer| writer.deinit();
                 self.session.deinit(allocator);
                 self.deinitSettings(allocator);
             }
@@ -1759,13 +1840,25 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.store = started.store;
             self.store.?.session = &self.session.?;
             self.shared_fds = started.shared_fds;
-            self.resume_writer = started.resume_writer;
-            self.resume_pieces = started.resume_pieces;
-            if (started.transfer_stats) |stats| {
-                self.baseline_uploaded = stats.total_uploaded;
-                self.baseline_downloaded = stats.total_downloaded;
-                self.baseline_wasted = stats.total_wasted;
+            self.recreate_files = false;
+            if (!self.files_created) {
+                self.files_created = true;
+                // A torrent that is new, or whose first start did not get this
+                // far, has no pieces until a check finds them in the files. If
+                // the daemon dies before the end of the check, the next one
+                // must check too.
+                if (started.found_files) {
+                    self.startup_recheck_requested = true;
+                    self.doubt_saved = true;
+                }
+                self.savePatch(.{ .files_created = true, .needs_recheck = if (started.found_files) true else null });
             }
+            if (!started.resume_loaded or self.resume_loaded) return;
+            self.resume_loaded = true;
+
+            self.baseline_uploaded = started.transfer_stats.total_uploaded;
+            self.baseline_downloaded = started.transfer_stats.total_downloaded;
+            self.baseline_wasted = started.transfer_stats.total_wasted;
 
             // A setting that has a value by now is newer than the resume DB.
             if (self.dl_limit == 0) self.dl_limit = started.rate_limits.dl_limit;
@@ -1773,7 +1866,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.ratio_limit == -2) self.ratio_limit = started.share_limits.ratio_limit;
             if (self.seeding_time_limit == -2) self.seeding_time_limit = started.share_limits.seeding_time_limit;
             if (self.completion_on == 0) self.completion_on = started.share_limits.completion_on;
-            if (self.info_hash_v2 == null) self.info_hash_v2 = started.info_hash_v2;
             if (self.category == null) std.mem.swap(?[]const u8, &self.category, &started.category);
             if (self.tags.items.len == 0) {
                 try self.tags.appendSlice(self.allocator, started.tags);
@@ -1797,24 +1889,24 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         /// Versions before 2026-12-23 left out the folder of a torrent whose
-        /// `files` list has one entry. If its file is still there and not where it
-        /// belongs, say so, and forget its pieces: they are not in the new file.
-        fn checkFileWithoutFolder(self: *const Self, session: *const session_mod.Session) !void {
-            const old_path = try storage.manifest.pathWithoutFolder(self.allocator, session.manifest, session.metainfo) orelse return;
+        /// `files` list has one entry. Returns whether its file is still there and
+        /// not where it belongs. A torrent that is new here starts without pieces
+        /// anyway. One of the last run must stop: its pieces are not in a new file.
+        fn isFileOutsideFolder(self: *const Self, session: *const session_mod.Session) !bool {
+            const old_path = try storage.manifest.pathWithoutFolder(self.allocator, session.manifest, session.metainfo) orelse return false;
             defer self.allocator.free(old_path);
             const file = session.manifest.files[0];
-            if (fs.cwd().access(file.full_path, .{})) |_| return else |_| {}
-            const old = fs.cwd().statFile(old_path) catch return;
-            if (old.kind != .file or old.size != file.length) return;
+            if (fs.cwd().access(file.full_path, .{})) |_| return false else |_| {}
+            const old = fs.cwd().statFile(old_path) catch return false;
+            if (old.kind != .file or old.size != file.length) return false;
             std.log.warn("torrent {s}: its file belongs at {s} but is at {s}, where an older version put it. " ++
                 "It is not used there. Stop the torrent, move the file, and recheck.", .{ self.info_hash_hex, file.full_path, old_path });
-            var db = try ResumeDb.open(self.resume_db_path orelse return);
-            defer db.close();
-            try db.replaceCompletePieces(self.info_hash, &.{});
+            return true;
         }
 
-        /// Background thread phase: parse torrent, create PieceStore, load resume DB.
-        /// Does NOT do piece verification (that moves to the event loop via AsyncRecheck)
+        /// Background thread phase: parse the torrent, open its files, and for a
+        /// new torrent see what the resume DB knows. Does NOT do piece
+        /// verification (that moves to the event loop via AsyncRecheck)
         /// and does NOT do blocking tracker announces (those use the ring-based executors).
         fn doStartBackground(self: *const Self, failure: *?disk_failure.Failure) !Started {
             var started: Started = .{
@@ -1823,7 +1915,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             errdefer started.deinit(self.allocator);
             const session = &started.session;
 
-            try self.checkFileWithoutFolder(session);
+            const is_outside_folder = try self.isFileOutsideFolder(session);
+            if (is_outside_folder and self.files_created and !self.recreate_files) {
+                failure.* = .{ .operation = .open, .err = error.FileOutsideFolder, .file_index = 0 };
+                return error.FileOutsideFolder;
+            }
+            if (!self.resume_loaded) self.loadResumeState(&started);
+            if (!self.recreate_files) try self.checkFiles(&started, failure);
 
             // PieceStore.init now routes its file pre-allocation (fallocate)
             // through the IO contract. The background worker has no
@@ -1846,47 +1944,81 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 failure.* = .{ .operation = .sync, .err = err };
                 return err;
             };
-
-            // Open resume DB and load known-complete pieces (fast path: skip rehash)
-            const db_path = self.resume_db_path orelse return started;
-            const info_hash = session.metainfo.info_hash;
-            started.resume_writer = ResumeWriter.init(self.allocator, db_path, info_hash) catch return started;
-            const db = &started.resume_writer.?.db;
-
-            if (Bitfield.init(self.allocator, session.pieceCount())) |bitfield| {
-                var pieces = bitfield;
-                const count = db.loadCompletePieces(info_hash, &pieces) catch 0;
-                if (count > 0) started.resume_pieces = pieces else pieces.deinit(self.allocator);
-            } else |_| {}
-            // Lifetime transfer stats, so share ratio survives restarts.
-            started.transfer_stats = started.resume_writer.?.loadTransferStats();
-            started.rate_limits = db.loadRateLimits(info_hash);
-            started.share_limits = db.loadShareLimits(info_hash);
-            started.category = db.loadTorrentCategory(self.allocator, info_hash) catch null;
-            started.tags = db.loadTorrentTags(self.allocator, info_hash) catch &.{};
-            started.tracker_overrides = loadTrackerOverrides(self.allocator, db, info_hash);
-
-            // BEP 52: persist the v2 info-hash of a hybrid/v2 torrent.
-            started.info_hash_v2 = session.metainfo.info_hash_v2;
-            if (started.info_hash_v2) |v2_hash| {
-                db.saveInfoHashV2(info_hash, v2_hash) catch {};
-            } else {
-                started.info_hash_v2 = db.loadInfoHashV2(info_hash);
-            }
             return started;
         }
 
-        fn stopInternal(self: *Self) void {
-            self.flushResume();
-            if (self.resume_writer) |*rw| {
-                rw.deinit();
-                self.resume_writer = null;
-            }
+        /// For a torrent that is new in this process. An older varuna kept these
+        /// values after a restart but not the torrent itself, so the user had to
+        /// add it again. Its pieces do not count: see `adoptStarted`.
+        fn loadResumeState(self: *const Self, started: *Started) void {
+            const db_path = self.resume_db_path orelse return;
+            var db = ResumeDb.open(db_path) catch return;
+            defer db.close();
+            started.resume_loaded = true;
+            // Lifetime transfer stats, so share ratio survives restarts.
+            started.transfer_stats = db.loadTransferStats(self.info_hash);
+            started.rate_limits = db.loadRateLimits(self.info_hash);
+            started.share_limits = db.loadShareLimits(self.info_hash);
+            started.category = db.loadTorrentCategory(self.allocator, self.info_hash) catch null;
+            started.tags = db.loadTorrentTags(self.allocator, self.info_hash) catch &.{};
+            const overrides = db.loadTrackerOverrides(self.allocator, self.info_hash) catch return;
+            defer ResumeDb.freeTrackerOverrides(self.allocator, overrides);
+            started.tracker_overrides = TrackerOverrides.fromList(self.allocator, overrides) catch .{};
+        }
 
-            if (self.resume_pieces) |*rp| {
-                rp.deinit(self.allocator);
-                self.resume_pieces = null;
+        /// Opening the files would create the missing ones, and the torrent
+        /// would start again from nothing. If they were there before, their disk
+        /// is probably missing, so stop instead.
+        fn checkFiles(self: *const Self, started: *Started, failure: *?disk_failure.Failure) !void {
+            const session = &started.session;
+            const pieces = if (self.resume_pieces) |*pieces| pieces else null;
+            var some_exist = false;
+            for (session.manifest.files, session.layout.files, 0..) |file, extent, file_index| {
+                const found: ?anyerror = if (fs.cwd().statFile(file.full_path)) |stat| blk: {
+                    if (stat.size > 0) started.found_files = true;
+                    break :blk if (stat.size < file.length) error.UnexpectedEndOfFile else null;
+                } else |err| err;
+                if (found == null) {
+                    some_exist = true;
+                    continue;
+                }
+                if (file.length == 0 or !self.files_created) continue;
+                if (countPieces(pieces, extent.first_piece, extent.end_piece_exclusive) == 0) continue;
+                failure.* = .{ .operation = .open, .err = found.?, .file_index = @intCast(file_index) };
+                return found.?;
             }
+            if (self.files_created and !some_exist) {
+                failure.* = .{ .operation = .open, .err = error.FileNotFound };
+                return error.FileNotFound;
+            }
+        }
+
+        /// Whether the file must exist: it has a piece that is finished, or that
+        /// was before the last stop and is still to be verified. `extent` is a
+        /// file of the layout.
+        pub fn hasFinishedPieceIn(self: *Self, extent: anytype) bool {
+            if (self.piece_tracker) |*pt| {
+                if (pt.countCompleteInRange(extent.first_piece, extent.end_piece_exclusive) > 0) return true;
+            }
+            const pieces = if (self.resume_pieces) |*finished| finished else null;
+            const unverified = if (self.unverified_pieces) |*doubtful| doubtful else null;
+            for ([_]?*const Bitfield{ pieces, unverified }) |some| {
+                if (countPieces(some, extent.first_piece, extent.end_piece_exclusive) > 0) return true;
+            }
+            return false;
+        }
+
+        fn countPieces(pieces: ?*const Bitfield, first: u32, end: u32) u32 {
+            const bitfield = pieces orelse return 0;
+            var count: u32 = 0;
+            for (first..end) |piece| count += @intFromBool(bitfield.has(@intCast(piece)));
+            return count;
+        }
+
+        fn stopInternal(self: *Self) void {
+            // The next start reads the pieces in doubt, whatever the sync says.
+            if (self.shared_event_loop) |sel| sel.cancelLastSync(self);
+            self.keepFinishedPieces();
             if (self.shared_fds) |fds| {
                 self.allocator.free(fds);
                 self.shared_fds = null;
@@ -1969,9 +2101,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             // Transition to seeding
             self.state = .seeding;
-            if (self.completion_on == 0) {
-                self.completion_on = Clock.realClock().now();
-            }
+            self.noteCompletion();
             self.persistNewCompletions();
             self.flushResume();
 
@@ -2504,6 +2634,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // too, and for nothing if the torrent is private.
             self.stopDhtSearch();
             self.info_hash_v2 = meta.info_hash_v2;
+            // There is nothing about this torrent in the resume DB but the link.
+            self.resume_loaded = true;
+            // From the next start on it needs no peer for this. If the daemon dies
+            // before this is saved, it asks for the metadata again. Later changes,
+            // such as finished pieces, are saved after this one.
+            self.savePatch(.{ .metainfo = torrent_bytes, .name = self.name });
             std.log.info("magnet {s}: got the metadata of {s} ({d} bytes)", .{ self.info_hash_hex, self.name, self.total_size });
 
             // Whoever had the metadata has the data too.
@@ -2595,8 +2731,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // ── Tracker override operations ─────────────────────────
 
         /// Add one or more tracker URLs (each goes into a new tier).
-        /// Persists to SQLite and triggers a re-announce.
         pub fn addTrackerUrls(self: *Self, urls: []const []const u8) !void {
+            defer self.saveTrackers();
             // Determine next tier number
             var next_tier: u32 = 0;
             if (self.session) |*s| {
@@ -2626,9 +2762,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     .tier = next_tier,
                 });
                 next_tier += 1;
-
-                // Persist to SQLite
-                self.persistTrackerOverride(owned_url, next_tier - 1, "add", null);
             }
         }
 
@@ -2636,6 +2769,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// If the URL is user-added, removes it from the added list.
         /// If the URL is from metainfo, adds a 'remove' override.
         pub fn removeTrackerUrls(self: *Self, urls: []const []const u8) !void {
+            defer self.saveTrackers();
             for (urls) |url| {
                 if (url.len == 0) continue;
 
@@ -2647,8 +2781,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                         self.allocator.free(self.tracker_overrides.added.items[i].url);
                         _ = self.tracker_overrides.added.orderedRemove(i);
                         removed_added = true;
-                        // Remove from SQLite
-                        self.unpersistTrackerOverride(url);
                         break;
                     }
                     i += 1;
@@ -2665,7 +2797,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                         const edit = self.tracker_overrides.edits.items[i];
                         orig_url = edit.orig_url;
                         metainfo_url = edit.orig_url;
-                        self.unpersistTrackerOverride(url);
                         self.allocator.free(edit.new_url);
                         _ = self.tracker_overrides.edits.orderedRemove(i);
                         break;
@@ -2686,7 +2817,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     const owned_url = try self.allocator.dupe(u8, metainfo_url);
                     errdefer self.allocator.free(owned_url);
                     try self.tracker_overrides.removed.append(self.allocator, owned_url);
-                    self.persistTrackerOverride(owned_url, 0, "remove", null);
                 }
             }
         }
@@ -2696,16 +2826,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn editTrackerUrl(self: *Self, orig_url: []const u8, new_url: []const u8) !void {
             if (orig_url.len == 0 or new_url.len == 0) return error.InvalidUrl;
             if (std.mem.eql(u8, orig_url, new_url)) return; // no-op
+            defer self.saveTrackers();
 
             // Check if orig_url is a user-added tracker
             for (self.tracker_overrides.added.items) |*entry| {
                 if (std.mem.eql(u8, entry.url, orig_url)) {
                     // Replace in-place
                     const owned_new = try self.allocator.dupe(u8, new_url);
-                    self.unpersistTrackerOverride(orig_url);
                     self.allocator.free(entry.url);
                     entry.url = owned_new;
-                    self.persistTrackerOverride(owned_new, entry.tier, "add", null);
                     return;
                 }
             }
@@ -2715,10 +2844,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (std.mem.eql(u8, edit.new_url, orig_url)) {
                     // Update the replacement
                     const owned_new = try self.allocator.dupe(u8, new_url);
-                    self.unpersistTrackerOverride(orig_url);
                     self.allocator.free(edit.new_url);
                     edit.new_url = owned_new;
-                    self.persistTrackerOverride(owned_new, 0, "edit", edit.orig_url);
                     return;
                 }
             }
@@ -2732,106 +2859,178 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .orig_url = owned_orig,
                 .new_url = owned_new,
             });
-            self.persistTrackerOverride(owned_new, 0, "edit", owned_orig);
         }
 
-        /// Read tracker overrides from SQLite.
-        fn loadTrackerOverrides(allocator: std.mem.Allocator, db: *ResumeDb, info_hash: [20]u8) TrackerOverrides {
-            var result: TrackerOverrides = .{};
-            const overrides = db.loadTrackerOverrides(allocator, info_hash) catch return result;
-            defer ResumeDb.freeTrackerOverrides(allocator, overrides);
+        // ── Saving ────────────────────────────────────────────
 
-            for (overrides) |ov| {
-                if (std.mem.eql(u8, ov.action, "add")) {
-                    const owned = allocator.dupe(u8, ov.url) catch continue;
-                    result.added.append(allocator, .{
-                        .url = owned,
-                        .tier = ov.tier,
-                    }) catch {
-                        allocator.free(owned);
-                    };
-                } else if (std.mem.eql(u8, ov.action, "remove")) {
-                    const owned = allocator.dupe(u8, ov.url) catch continue;
-                    result.removed.append(allocator, owned) catch {
-                        allocator.free(owned);
-                    };
-                } else if (std.mem.eql(u8, ov.action, "edit")) {
-                    if (ov.orig_url) |orig| {
-                        const owned_new = allocator.dupe(u8, ov.url) catch continue;
-                        const owned_orig = allocator.dupe(u8, orig) catch {
-                            allocator.free(owned_new);
-                            continue;
-                        };
-                        result.edits.append(allocator, .{
-                            .orig_url = owned_orig,
-                            .new_url = owned_new,
-                        }) catch {
-                            allocator.free(owned_new);
-                            allocator.free(owned_orig);
-                        };
-                    }
-                }
+        /// All that must come back after a restart. `arena` owns the lists; the
+        /// strings are borrowed.
+        pub fn toStored(self: *Self, arena: std.mem.Allocator, run_state: torrent_store.RunState) !torrent_store.Torrent {
+            return .{
+                .info_hash = self.info_hash,
+                .source = if (self.torrent_bytes.len > 0) .{ .metainfo = self.torrent_bytes } else .{ .magnet = self.magnet_uri },
+                .name = self.name,
+                .save_path = self.save_path,
+                .added_on = self.added_on,
+                .completed_on = self.completion_on,
+                .run_state = run_state,
+                .needs_recheck = self.startup_recheck_requested,
+                .files_created = self.files_created,
+                .sequential_download = self.sequential_download,
+                .first_last_piece_prio = self.first_last_piece_prio,
+                .super_seeding = self.super_seeding,
+                .file_priorities = self.file_priorities orelse "",
+                .seeding_time = self.stopped_seeding_time,
+                .last_activity = self.last_activity,
+                .category = self.category orelse "",
+                .tags = self.tags.items,
+                .dl_limit = self.dl_limit,
+                .ul_limit = self.ul_limit,
+                .ratio_limit = self.ratio_limit,
+                .seeding_time_limit = self.seeding_time_limit,
+                .trackers = try self.tracker_overrides.toList(arena),
+            };
+        }
+
+        /// Returns false if the change is lost. That is logged.
+        fn save(self: *Self, change: torrent_store.Change) bool {
+            const writer = self.store_writer orelse return true;
+            if (!self.stored) return true;
+            _ = writer.submit(change) catch |err| {
+                std.log.err("a change to torrent {s} is not saved: {t}", .{ self.info_hash_hex, err });
+                return false;
+            };
+            return true;
+        }
+
+        pub fn savePatch(self: *Self, patch: torrent_store.Patch) void {
+            _ = self.save(.{ .update = .{ .info_hash = self.info_hash, .patch = patch } });
+        }
+
+        /// The files stay where they are, also after a restart.
+        pub fn forgetMove(self: *Self) void {
+            if (!self.move_saved) return;
+            self.move_saved = false;
+            self.savePatch(.{ .move_target = "" });
+        }
+
+        fn saveTrackers(self: *Self) void {
+            const list = self.tracker_overrides.toList(self.allocator) catch return;
+            defer self.allocator.free(list);
+            self.savePatch(.{ .trackers = list });
+        }
+
+        fn noteCompletion(self: *Self) void {
+            if (self.completion_on != 0) return;
+            self.completion_on = Clock.realClock().now();
+            self.savePatch(.{ .completed_on = self.completion_on });
+        }
+
+        /// A check found exactly these pieces. Those in `unsynced` may have been
+        /// read from the page cache and are saved once an fsync covers them.
+        fn saveCheckedPieces(self: *Self, found: *const Bitfield, unsynced: []const u32) void {
+            self.doubt_saved = false;
+            self.unsaved_pieces.clearRetainingCapacity();
+            var pieces: std.ArrayList(u32) = .empty;
+            defer pieces.deinit(self.allocator);
+            for (0..found.piece_count) |i| {
+                const piece: u32 = @intCast(i);
+                if (!found.has(piece) or std.mem.findScalar(u32, unsynced, piece) != null) continue;
+                pieces.append(self.allocator, piece) catch return;
             }
-            return result;
+            _ = self.save(.{ .pieces_checked = .{ .info_hash = self.info_hash, .pieces = pieces.items } });
         }
 
-        /// Persist a single tracker override to SQLite (best-effort, ignores errors).
-        fn persistTrackerOverride(self: *Self, url: []const u8, tier: u32, action: []const u8, orig_url: ?[]const u8) void {
-            const db_path = self.resume_db_path orelse return;
-            var db = ResumeDb.open(db_path) catch return;
-            defer db.close();
-            db.saveTrackerOverride(self.info_hash, url, tier, action, orig_url) catch {};
+        /// Save what a restart must not trust: a check that is due, and pieces
+        /// that were written but that no fsync has covered. The next start reads
+        /// those pieces back, which is cheaper than downloading them again.
+        pub fn saveDoubt(self: *Self) void {
+            const pending: []const u32 = blk: {
+                const sel = self.shared_event_loop orelse break :blk &.{};
+                const tc = sel.getTorrentContext(self.torrent_id_in_shared orelse break :blk &.{}) orelse break :blk &.{};
+                break :blk tc.pending_resume_durability.items;
+            };
+            const doubt = pending.len > 0 or self.unverified_pieces != null or self.startup_recheck_requested;
+            if (!doubt and !self.doubt_saved) return;
+            if (!doubt) {
+                self.doubt_saved = false;
+                self.savePatch(.{ .unverified_pieces = "" });
+                return;
+            }
+            self.doubt_saved = true;
+            // A live check that runs was saved when it began.
+            const needs_recheck: ?bool = if (self.startup_recheck_requested) true else null;
+            var pieces = Bitfield.init(self.allocator, self.piece_count) catch {
+                self.savePatch(.{ .needs_recheck = true });
+                return;
+            };
+            defer pieces.deinit(self.allocator);
+            if (self.unverified_pieces) |old| @memcpy(pieces.bits, old.bits);
+            for (pending) |piece| pieces.set(piece) catch {};
+            self.savePatch(.{ .needs_recheck = needs_recheck, .unverified_pieces = pieces.bits });
         }
 
-        /// Remove a tracker override from SQLite (best-effort, ignores errors).
-        fn unpersistTrackerOverride(self: *Self, url: []const u8) void {
-            const db_path = self.resume_db_path orelse return;
-            var db = ResumeDb.open(db_path) catch return;
-            defer db.close();
-            db.removeTrackerOverride(self.info_hash, url) catch {};
+        /// A recheck may have found a piece broken since it was written.
+        fn dropBrokenPieces(self: *Self, pieces: *std.ArrayList(u32)) void {
+            const pt = &(self.piece_tracker orelse return);
+            var i: usize = 0;
+            while (i < pieces.items.len) {
+                if (pt.isPieceComplete(pieces.items[i])) i += 1 else _ = pieces.swapRemove(i);
+            }
         }
 
-        // ── Resume persistence helpers ────────────────────────
-
-        /// Queue the pieces that an fsync has covered since the last call in
-        /// the resume writer. A torrent that is not attached to the event
-        /// loop writes nothing, and detaching queues what is left.
+        /// Save the pieces that an fsync has covered since the last call. A
+        /// torrent that is not attached to the event loop has none, and
+        /// detaching saves what is left.
         pub fn persistNewCompletions(self: *Self) void {
-            const rw = &(self.resume_writer orelse return);
             const sel = self.shared_event_loop orelse return;
             const tid = self.torrent_id_in_shared orelse return;
-
-            var durable_pieces = std.ArrayList(u32).empty;
-            defer durable_pieces.deinit(self.allocator);
-            sel.drainDurableResumePieces(tid, self.allocator, &durable_pieces) catch return;
-            const pt = &(self.piece_tracker orelse return);
-            for (durable_pieces.items) |piece_index| {
-                // A recheck may have found it broken since it was written.
-                if (!pt.isPieceComplete(piece_index)) continue;
-                rw.recordPiece(piece_index) catch {};
+            sel.drainDurableResumePieces(tid, self.allocator, &self.unsaved_pieces) catch return;
+            self.dropBrokenPieces(&self.unsaved_pieces);
+            if (self.unsaved_pieces.items.len > 0) {
+                if (self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = self.unsaved_pieces.items } })) {
+                    self.unsaved_pieces.clearRetainingCapacity();
+                }
             }
+            self.saveDoubt();
         }
 
-        /// Flush pending resume writes to SQLite, including lifetime
-        /// transfer stats. Safe to call from any thread -- the actual
-        /// SQLite I/O is blocking, which is fine because this is never
-        /// called from the io_uring event loop thread.
+        /// Save the lifetime transfer totals if they changed.
         pub fn flushResume(self: *Self) void {
-            if (self.resume_writer) |*rw| {
-                rw.flush() catch {};
+            const speed_stats = if (self.shared_event_loop) |sel|
+                if (self.torrent_id_in_shared) |tid| sel.getSpeedStats(tid) else @import("../io/event_loop.zig").SpeedStats{}
+            else
+                @import("../io/event_loop.zig").SpeedStats{};
+            const totals: torrent_store.TransferStats = .{
+                .total_uploaded = self.baseline_uploaded + speed_stats.ul_total,
+                .total_downloaded = self.baseline_downloaded + speed_stats.dl_total,
+                .total_wasted = self.baseline_wasted + speed_stats.wasted_total,
+            };
+            if (std.meta.eql(totals, self.saved_totals)) return;
+            if (!self.save(.{ .transfer_stats = .{ .info_hash = self.info_hash, .totals = totals } })) return;
+            self.saved_totals = totals;
+            if (self.last_activity > 0) self.savePatch(.{ .last_activity = self.last_activity });
+        }
 
-                // Persist lifetime transfer stats (baseline + current session)
-                const speed_stats = if (self.shared_event_loop) |sel|
-                    if (self.torrent_id_in_shared) |tid| sel.getSpeedStats(tid) else @import("../io/event_loop.zig").SpeedStats{}
-                else
-                    @import("../io/event_loop.zig").SpeedStats{};
-
-                rw.saveTransferStats(.{
-                    .total_uploaded = self.baseline_uploaded + speed_stats.ul_total,
-                    .total_downloaded = self.baseline_downloaded + speed_stats.dl_total,
-                    .total_wasted = self.baseline_wasted + speed_stats.wasted_total,
-                });
+        /// The pieces that finished shortly before a pause are on the disk now.
+        fn noteSynced(owner: *anyopaque, pieces: []const u32) void {
+            const self: *Self = @ptrCast(@alignCast(owner));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            // If this cannot be saved, the pieces stay in doubt.
+            var finished: std.ArrayList(u32) = .empty;
+            defer finished.deinit(self.allocator);
+            finished.appendSlice(self.allocator, pieces) catch return;
+            self.dropBrokenPieces(&finished);
+            if (!self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = finished.items } })) return;
+            const doubt = if (self.unverified_pieces) |*doubt| doubt else return;
+            for (pieces) |piece| doubt.clear(piece);
+            if (doubt.count == 0) {
+                doubt.deinit(self.allocator);
+                self.unverified_pieces = null;
+                self.bypass_page_cache = self.startup_recheck_requested;
             }
+            self.saveDoubt();
         }
 
         fn stopDhtSearch(self: *Self) void {
@@ -2841,8 +3040,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             engine.cancelPeers(self.info_hash, self.dhtV2HashTruncated());
         }
 
-        /// Leave the event loop. Nothing on it calls this session afterwards.
-        fn detachFromSharedEventLoop(self: *Self) void {
+        /// Pieces that finished since the last sync are saved as unverified.
+        /// `sync_pieces` syncs them after that, and then calls `noteSynced`.
+        const DetachMode = enum { sync_pieces, drop_pieces };
+
+        /// Leave the event loop. Nothing on it calls this session afterwards,
+        /// except as `DetachMode` says and until `stopInternal`.
+        fn detachFromSharedEventLoop(self: *Self, mode: DetachMode) void {
             self.mutex.lock();
             defer self.mutex.unlock();
             self.cancelTrackerRequests();
@@ -2853,13 +3057,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             _ = sel.cancelRechecksOf(self);
             if (self.torrent_id_in_shared) |tid| {
                 self.persistNewCompletions();
+                self.flushResume();
                 if (sel.getTorrentContext(tid)) |tc| self.noteUnverified(tc.pending_resume_durability.items);
                 const totals = sel.getSpeedStats(tid);
                 self.baseline_uploaded += totals.ul_total;
                 self.baseline_downloaded += totals.dl_total;
                 self.baseline_wasted += totals.wasted_total;
+                if (mode == .sync_pieces) sel.startLastSync(tid, self, noteSynced) catch |err| {
+                    std.log.warn("torrent {s}: last sync: {s}", .{ self.info_hash_hex, @errorName(err) });
+                };
                 sel.removeTorrent(tid);
                 self.torrent_id_in_shared = null;
+                self.saveDoubt();
             }
             self.pending_seed_setup = false;
         }

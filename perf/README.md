@@ -147,6 +147,7 @@ Use `varuna-perf` when you need deterministic allocator and cache comparisons wi
 - `zig build -Doptimize=ReleaseFast perf-workload -- api_get_burst --iterations=4000 --clients=8`
 - `zig build -Doptimize=ReleaseFast perf-workload -- api_upload_burst --iterations=1000 --clients=8 --body-bytes=65536`
 - `zig build -Doptimize=ReleaseFast perf-workload -- sync_delta --iterations=200 --torrents=64`
+- `zig build -Doptimize=ReleaseFast perf-workload -- restore_torrents --torrents=5000 --scale=1500`
 
 Current scenarios:
 
@@ -162,6 +163,7 @@ Current scenarios:
 - `ut_metadata_decode`
 - `session_load`
 - `sync_delta`
+- `restore_torrents`
 
 Scenario-specific notes:
 
@@ -171,6 +173,7 @@ Scenario-specific notes:
 - `http_response`: models the API response assembly path, including header formatting and body ownership.
 - `api_get_burst`: drives the real RPC server over loopback with one short request per connection. `--clients` controls concurrent client threads.
 - `api_upload_burst`: drives the real RPC server with upload-sized POST bodies. `--clients` controls concurrent client threads and `--body-bytes` controls request size.
+- `restore_torrents`: reads torrents back from the torrent store as a starting daemon does. `--scale` is the number of pieces of each. It drops the database from the page cache first, and prints a second pass from the cache. Saving 5,000 takes minutes and is not part of the result.
 - `session_load`: measures immutable torrent-session metadata setup and teardown.
 
 High-count active-torrent validation currently lives in unit tests rather than `varuna-perf`:

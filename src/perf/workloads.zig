@@ -94,6 +94,7 @@ pub const Scenario = enum {
     tick_sparse_torrents,
     peer_churn,
     utp_outbound_burst,
+    restore_torrents,
 
     pub fn parse(name: []const u8) ?Scenario {
         inline for (@typeInfo(Scenario).@"enum".field_names) |field_name| {
@@ -138,6 +139,7 @@ pub fn run(
         .tick_sparse_torrents => runTickSparseTorrents(allocator, alloc_counter, iterations, config),
         .peer_churn => runPeerChurn(allocator, alloc_counter, iterations, config),
         .utp_outbound_burst => runUtpOutboundBurst(allocator, alloc_counter, iterations, config),
+        .restore_torrents => runRestoreTorrents(alloc_counter, config),
     };
 }
 
@@ -1955,4 +1957,110 @@ fn makeTorrentBytes(allocator: std.mem.Allocator, seed: usize) ![]u8 {
             pieces,
         },
     );
+}
+
+/// Read `--torrents` torrents with `--scale` pieces each back from the torrent
+/// store, as a starting daemon does. The result is the time to list, load and
+/// parse all of them from the disk. Other phases go to stderr.
+fn runRestoreTorrents(alloc_counter: *CountingAllocator, config: Config) !Result {
+    const db_path = ".zig-cache/perf-restore.db";
+    const files = [_][]const u8{ db_path, db_path ++ "-wal", db_path ++ "-shm" };
+    for (files) |path| fs.cwd().deleteFile(path) catch {};
+    defer for (files) |path| fs.cwd().deleteFile(path) catch {};
+
+    var timer = try BenchTimer.start();
+    try fillTorrentStore(db_path, config.torrents, @intCast(config.scale));
+    std.debug.print("save: {d} ms\n", .{timer.read() / 1_000_000});
+
+    if (@import("builtin").os.tag == .linux) {
+        const file = try fs.cwd().openFile(db_path, .{});
+        defer file.close();
+        _ = linux.fadvise(file.handle, 0, 0, linux.POSIX_FADV.DONTNEED);
+        const stat = try file.stat();
+        std.debug.print("database: {d} MiB\n", .{stat.size >> 20});
+    }
+    timer = try BenchTimer.start();
+    const checksum = try restoreTorrents(db_path, config.torrents, @intCast(config.scale));
+    const result = makeResult("restore_torrents", config.torrents, &timer, checksum, alloc_counter);
+    std.debug.print("again, from the page cache:\n", .{});
+    _ = try restoreTorrents(db_path, config.torrents, @intCast(config.scale));
+    return result;
+}
+
+fn fillTorrentStore(db_path: [*:0]const u8, torrent_count: usize, piece_count: u32) !void {
+    const Change = varuna.storage.torrent_store.Change;
+    var store = try varuna.storage.torrent_store.TorrentStore.open(db_path);
+    defer store.close();
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena_state.deinit();
+    var batch_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer batch_state.deinit();
+    const pieces = try arena_state.allocator().alloc(u32, piece_count);
+    for (pieces, 0..) |*piece, index| piece.* = @intCast(index);
+    const hashes = try arena_state.allocator().alloc(u8, pieces.len * 20);
+    @memset(hashes, 0x5a);
+
+    var index: usize = 0;
+    while (index < torrent_count) {
+        _ = batch_state.reset(.retain_capacity);
+        const arena = batch_state.allocator();
+        var changes: std.ArrayList(Change) = .empty;
+        while (index < torrent_count and changes.items.len < 200) : (index += 1) {
+            const bytes = try std.fmt.allocPrint(arena, "d4:infod6:lengthi{d}e4:name12:torrent-{d:0>4}12:piece lengthi1024e6:pieces{d}:{s}ee", .{
+                @as(u64, piece_count) << 10, index, hashes.len, hashes,
+            });
+            const meta = try varuna.torrent.metainfo.parse(arena, bytes);
+            try changes.append(arena, .{ .add = .{ .torrent = .{
+                .info_hash = meta.info_hash,
+                .source = .{ .metainfo = bytes },
+                .name = meta.name,
+                .save_path = "/data/torrents",
+                .added_on = 1,
+                .run_state = .running,
+                .category = "films",
+                .tags = &.{ "a", "b" },
+                .ul_limit = 1000,
+            } } });
+            try changes.append(arena, .{ .pieces_added = .{ .info_hash = meta.info_hash, .pieces = pieces } });
+        }
+        try store.apply(changes.items);
+    }
+}
+
+fn restoreTorrents(db_path: [*:0]const u8, torrent_count: usize, piece_count: u32) !u64 {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var checksum: u64 = 0;
+    var parse_ns: u64 = 0;
+
+    var timer = try BenchTimer.start();
+    var store = try varuna.storage.torrent_store.TorrentStore.open(db_path);
+    defer store.close();
+    const all = try store.list(std.heap.smp_allocator);
+    defer std.heap.smp_allocator.free(all);
+    if (all.len != torrent_count) return error.TorrentsLost;
+    for (all) |info_hash| {
+        _ = arena_state.reset(.retain_capacity);
+        const torrent = try store.load(arena, info_hash);
+        var parse_timer = try BenchTimer.start();
+        const meta = try varuna.torrent.metainfo.parse(arena, torrent.source.metainfo);
+        parse_ns += parse_timer.read();
+        if (!std.mem.eql(u8, &meta.info_hash, &info_hash)) return error.WrongInfoHash;
+        checksum +%= meta.info_hash[0] +% torrent.tags.len;
+    }
+    const restore_ns = timer.read();
+
+    timer = try BenchTimer.start();
+    var db = try varuna.storage.resume_state.ResumeDb.open(db_path);
+    defer db.close();
+    for (all) |info_hash| {
+        _ = arena_state.reset(.retain_capacity);
+        var finished = try Bitfield.init(arena, piece_count);
+        if (try db.loadCompletePieces(info_hash, &finished) != piece_count) return error.PiecesLost;
+    }
+    std.debug.print("  list, load and parse: {d} ms, of which parse {d} ms; finished pieces: {d} ms\n", .{
+        restore_ns / 1_000_000, parse_ns / 1_000_000, timer.read() / 1_000_000,
+    });
+    return checksum;
 }
