@@ -1144,11 +1144,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                 tc.peer_slots.deinit(self.allocator);
                 tc.peer_slots = std.ArrayList(u16).empty;
                 tc.torrent_peer_list_index = null;
-                if (tc.web_seed_manager) |wsm| {
-                    wsm.deinit();
-                    self.allocator.destroy(wsm);
-                    tc.web_seed_manager = null;
-                }
                 // Clean up BEP 16 super-seed state
                 if (tc.super_seed) |ss| {
                     ss.deinit();
