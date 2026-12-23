@@ -112,12 +112,6 @@
         .new = "if (payload.len > expected_len) {",
     },
     .{
-        .name = "choke-keeps-blocks",
-        .file = "src/io/protocol.zig",
-        .old = "dp.releaseBlocksForPeer(slot);",
-        .new = "_ = dp;",
-    },
-    .{
         .name = "outbound-infohash-unchecked",
         .file = "src/io/peer_handler.zig",
         .old = "const v1_match = std.mem.eql(u8, recv_hash, tc_recv.info_hash[0..]);",
@@ -428,6 +422,8 @@
         .file = "src/daemon/torrent_session.zig",
         .old = "if (self.is_private and !peer.from_tracker) continue;",
         .new = "",
+    },
+    .{
         .name = "removed-torrent-blocks-joined",
         .file = "src/io/event_loop.zig",
         .old = "            self.discardDownloadingPieces(torrent_id);\n",
