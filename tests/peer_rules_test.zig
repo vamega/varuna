@@ -34,6 +34,8 @@ const Remote = struct {
     recv: ifc.Completion = .{},
     buf: [64 * 1024]u8 = undefined,
     inbox: std.ArrayList(u8) = .empty,
+    /// Number of requests that `Swarm.answerOne` has answered.
+    answered: usize = 0,
 
     fn onRecv(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
         const self: *Remote = @ptrCast(@alignCast(ud.?));
@@ -93,6 +95,7 @@ const Swarm = struct {
         private: bool = false,
         /// The torrent holds only this byte.
         fill: ?u8 = null,
+        seed: u64 = 0,
     };
 
     fn create(opts: Options) !*Swarm {
@@ -137,6 +140,7 @@ const Swarm = struct {
             .socket_capacity = 16,
             .recv_queue_capacity_bytes = 256 * 1024,
             .pending_capacity = 1024,
+            .seed = opts.seed,
         }), 0);
         self.el.hasher = try Hasher.simInit(a, 0);
         self.el.encryption_mode = .disabled;
@@ -225,6 +229,16 @@ const Swarm = struct {
         try self.say(r, .piece, &.{ &be(piece), &be(block * block_size), bytes });
     }
 
+    /// Answers the oldest request that has no answer yet.
+    fn answerOne(self: *Swarm, r: *Remote) !bool {
+        const msg = r.heard(.request, r.answered) orelse return false;
+        r.answered += 1;
+        const piece = std.mem.readInt(u32, msg[0..4], .big);
+        const offset = std.mem.readInt(u32, msg[4..8], .big);
+        try self.deliver(r, piece, offset / block_size, .good);
+        return true;
+    }
+
     fn hangUp(self: *Swarm, r: *Remote) !void {
         self.el.io.closeSocket(r.far);
         try self.run();
@@ -294,6 +308,31 @@ test "a REQUEST past the end of a piece is not served" {
 
 // ── Peer exchange ────────────────────────────────────────────
 
+test "answers to one peer do not mix when a send stops half way" {
+    const count = 6;
+    for (0..32) |seed| {
+        const s = try Swarm.create(.{ .pieces = count, .have = &.{ 0, 1, 2, 3, 4, 5 }, .seed = seed });
+        defer s.destroy();
+        const r = try s.connect(.they_dialed);
+        try s.say(r, .interested, &.{});
+        // One at a time, so that each answer is a send of its own.
+        for (0..count) |piece| {
+            const msg = be(13) ++ [_]u8{@backingInt(Id.request)} ++ be(@intCast(piece)) ++ be(0) ++ be(block_size);
+            try s.el.io.pushSocketRecvBytes(r.local, &msg);
+            try s.el.tick();
+        }
+        for (0..10) |_| try s.run();
+        var seen: [count]bool = @splat(false);
+        for (0..count) |i| {
+            const msg = r.heard(.piece, i) orelse return error.StreamBroken;
+            const piece = std.mem.readInt(u32, msg[0..4], .big);
+            try testing.expect(piece < count and !seen[piece]);
+            seen[piece] = true;
+            try testing.expectEqualSlices(u8, s.data[piece * block_size ..][0..block_size], msg[8..]);
+        }
+    }
+}
+
 test "a private torrent neither offers PEX nor learns peers from it" {
     const added = "\x02d5:added6:\x01\x02\x03\x04\x1a\xe17:added.f1:\x00e";
     for ([_]bool{ false, true }) |private| {
@@ -338,40 +377,166 @@ test "an encrypted connection from libtorrent is answered" {
     try testing.expectEqual(.active_recv_header, s.el.peers[r.slot].state);
 }
 
+/// A remote that dialed us with encryption, and has sent its handshake.
+const EncryptedRemote = struct {
+    r: *Remote,
+    crypto: varuna.crypto.mse.PeerCrypto,
+    read: usize,
+
+    fn connect(s: *Swarm) !EncryptedRemote {
+        const r = try s.open(.they_dialed);
+        var rng = varuna.runtime.Random.simRandom(1);
+        const info_hash = s.session.metainfo.info_hash;
+        // Unlike libtorrent, some clients leave the initial payload empty.
+        var remote = varuna.crypto.mse.MseInitiatorHandshake.init(&rng, info_hash, .forced);
+        var read: usize = 0;
+        var action = remote.start();
+        while (true) switch (action) {
+            .send => |bytes| {
+                try s.el.io.pushSocketRecvBytes(r.local, bytes);
+                try s.run();
+                action = remote.feedSend();
+            },
+            .recv => |buf| {
+                const n = @min(buf.len, r.inbox.items.len - read);
+                if (n == 0) return error.NoAnswer;
+                @memcpy(buf[0..n], r.inbox.items[read..][0..n]);
+                read += n;
+                action = remote.feedRecv(n);
+            },
+            .complete => break,
+            .failed => return error.EncryptionHandshakeFailed,
+        };
+        var self: EncryptedRemote = .{ .r = r, .crypto = remote.result(), .read = read };
+        var hs = handshakeFor(info_hash);
+        self.crypto.encryptBuf(&hs);
+        try s.el.io.pushSocketRecvBytes(r.local, &hs);
+        try s.run();
+        return self;
+    }
+
+    /// Decrypts everything that has arrived since the last call.
+    fn hear(self: *EncryptedRemote) []const u8 {
+        const news = self.r.inbox.items[self.read..];
+        self.read += news.len;
+        self.crypto.decryptBuf(news);
+        return news;
+    }
+};
+
 test "a handshake that follows the encryption handshake is answered" {
-    // Unlike libtorrent, some clients leave the initial payload empty.
     const s = try Swarm.create(.{ .pieces = 1 });
     defer s.destroy();
     s.el.encryption_mode = .forced;
-    const r = try s.open(.they_dialed);
-    var rng = varuna.runtime.Random.simRandom(1);
-    const info_hash = s.session.metainfo.info_hash;
-    var remote = varuna.crypto.mse.MseInitiatorHandshake.init(&rng, info_hash, .forced);
-    var read: usize = 0;
-    var action = remote.start();
-    while (true) switch (action) {
-        .send => |bytes| {
-            try s.el.io.pushSocketRecvBytes(r.local, bytes);
-            try s.run();
-            action = remote.feedSend();
-        },
-        .recv => |buf| {
-            const n = @min(buf.len, r.inbox.items.len - read);
-            if (n == 0) return error.NoAnswer;
-            @memcpy(buf[0..n], r.inbox.items[read..][0..n]);
-            read += n;
-            action = remote.feedRecv(n);
-        },
-        .complete => break,
-        .failed => return error.EncryptionHandshakeFailed,
-    };
-    var crypto = remote.result();
-    var hs = handshakeFor(info_hash);
-    crypto.encryptBuf(&hs);
-    try s.el.io.pushSocketRecvBytes(r.local, &hs);
+    const remote = try EncryptedRemote.connect(s);
+    try testing.expect(s.isConnected(remote.r));
+    try testing.expectEqual(.active_recv_header, s.el.peers[remote.r.slot].state);
+}
+
+test "an encrypted stream stays intact when a message cannot be sent at once" {
+    const submitMessage = varuna.io.protocol.submitMessage;
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    s.el.encryption_mode = .forced;
+    var remote = try EncryptedRemote.connect(s);
+    const slot = remote.r.slot;
+    for (0..3) |_| try s.run();
+    try testing.expect(std.mem.startsWith(u8, remote.hear()[1..], "BitTorrent protocol"));
+
+    // No room for the bookkeeping of the message. It is lost as a whole.
+    var claimed: std.ArrayList(@typeInfo(@TypeOf(s.el.pending_send_pool.claim())).optional.child) = .empty;
+    defer claimed.deinit(testing.allocator);
+    while (s.el.pending_send_pool.claim()) |send| try claimed.append(testing.allocator, send);
+    try testing.expectError(error.OutOfMemory, submitMessage(&s.el, slot, 4, &be(1)));
+    for (claimed.items) |send| s.el.pending_send_pool.release(send);
+
+    // No room in the queue of the kernel. These go out later, in order.
+    s.el.io.config.hostility.submit_failure = 1;
+    submitMessage(&s.el, slot, 4, &be(2)) catch {};
+    s.el.io.config.hostility.submit_failure = 0;
+    submitMessage(&s.el, slot, 4, &be(3)) catch {};
+    // Large messages have a buffer of their own.
+    const large: [2000]u8 = @splat(7);
+    s.el.io.config.hostility.submit_failure = 1;
+    submitMessage(&s.el, slot, 20, &large) catch {};
+    s.el.io.config.hostility.submit_failure = 0;
+    for (0..5) |_| try s.run();
+
+    const have = be(5) ++ [_]u8{4};
+    try testing.expectEqualSlices(u8, &(have ++ be(2) ++ have ++ be(3) ++ be(2001) ++ [_]u8{20} ++ large), remote.hear());
+    try testing.expect(s.isConnected(remote.r));
+}
+
+test "a peer whose message cannot be sent for long is dropped" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
     try s.run();
-    try testing.expect(s.isConnected(r));
-    try testing.expectEqual(.active_recv_header, s.el.peers[r.slot].state);
+    s.el.io.config.hostility.submit_failure = 1;
+    varuna.io.protocol.submitMessage(&s.el, r.slot, 4, &be(0)) catch {};
+    try s.el.tick();
+    s.el.io.config.hostility.submit_failure = 0;
+    try testing.expect(!s.isConnected(r));
+}
+
+// ── Listening ────────────────────────────────────────────────
+
+const Dialer = struct {
+    fd: ?posix.fd_t = null,
+    connected: bool = false,
+
+    fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *Dialer = @ptrCast(@alignCast(ud.?));
+        switch (result) {
+            .socket => |r| self.fd = r catch unreachable,
+            .connect => |r| self.connected = if (r) true else |_| false,
+            else => unreachable,
+        }
+        return .disarm;
+    }
+};
+
+test "a listener that was restarted at once accepts connections" {
+    for (0..32) |seed| {
+        const s = try Swarm.create(.{ .pieces = 1, .seed = seed });
+        defer s.destroy();
+        s.el.port = 6881;
+        // Opening the new socket takes a few ticks. The end of the old accept
+        // has to come after that.
+        s.el.io.config.hostility.max_delay_ticks = 30;
+        try s.el.startTcpListener();
+        for (0..seed % 3) |_| try s.el.tick();
+        s.el.stopTcpListener();
+        try s.el.startTcpListener();
+
+        var dialer: Dialer = .{};
+        var c: ifc.Completion = .{};
+        try s.el.io.socket(.{ .domain = posix.AF.INET, .sock_type = posix.SOCK.STREAM, .protocol = 0 }, &c, &dialer, Dialer.done);
+        for (0..5) |_| try s.run();
+        try s.el.io.connect(.{ .fd = dialer.fd.?, .addr = .initIp4(.{ 127, 0, 0, 1 }, 6881) }, &c, &dialer, Dialer.done);
+        for (0..10) |_| try s.run();
+        try testing.expect(dialer.connected);
+        try testing.expectEqual(1, s.el.peer_count);
+        s.el.io.closeSocket(dialer.fd.?);
+        s.el.stopTcpListener();
+        for (0..5) |_| try s.run();
+    }
+}
+
+test "a failed connect is no longer half-open, but the others still are" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    const faults = &s.el.io.config.faults;
+    faults.connect_stall_probability = 1;
+    _ = try s.el.addPeerForTorrent(.initIp4(.{ 10, 0, 1, 1 }, 6881), s.tid);
+    try s.run();
+    try testing.expectEqual(1, s.el.half_open_count);
+    faults.* = .{ .connect_error_probability = 1 };
+    _ = try s.el.addPeerForTorrent(.initIp4(.{ 10, 0, 1, 2 }, 6881), s.tid);
+    try testing.expectEqual(2, s.el.half_open_count);
+    try s.run();
+    try testing.expectEqual(1, s.el.peer_count);
+    try testing.expectEqual(1, s.el.half_open_count);
 }
 
 // ── Availability ─────────────────────────────────────────────
@@ -504,6 +669,39 @@ test "a piece that fails its hash is downloaded again" {
     try testing.expectEqual(@as(usize, 2), r.requestsFor(0));
     try s.deliver(r, 0, 0, .good);
     try testing.expect(s.tracker.isPieceComplete(0));
+}
+
+test "a piece is finished with its last block, also when another piece is still open" {
+    const s = try Swarm.create(.{ .pieces = 2 });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{0xc0}});
+    try s.say(r, .unchoke, &.{});
+    try testing.expectEqual(1, r.requestsFor(0));
+    try testing.expectEqual(1, r.requestsFor(1));
+    try s.deliver(r, 1, 0, .good);
+    try testing.expect(s.tracker.isPieceComplete(1));
+    try s.deliver(r, 0, 0, .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+}
+
+test "a peer goes on with its next piece when another peer finished the current one" {
+    // A piece has more blocks than a peer is asked for at once. Nobody has
+    // the third piece, so this is not the endgame, which would ask again anyway.
+    const s = try Swarm.create(.{ .pieces = 3, .piece_size = 80 * block_size, .last_piece = block_size });
+    defer s.destroy();
+    const a = try s.connect(.they_dialed);
+    try s.say(a, .bitfield, &.{&.{0xc0}});
+    try s.say(a, .unchoke, &.{});
+    while (a.requestsFor(1) == 0) try testing.expect(try s.answerOne(a));
+
+    const b = try s.connect(.they_dialed);
+    try s.say(b, .bitfield, &.{&.{0x80}});
+    try s.say(b, .unchoke, &.{});
+    while (!s.tracker.isPieceComplete(0)) try testing.expect(try s.answerOne(b));
+
+    while (try s.answerOne(a)) {}
+    try testing.expect(s.tracker.isPieceComplete(1));
 }
 
 test "a downloaded piece is recorded for resume only after it was synced" {

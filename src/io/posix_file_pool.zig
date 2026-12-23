@@ -433,6 +433,11 @@ pub const BlockingOpPool = struct {
     /// Needs `pending_mutex`. Keeps the order of the others.
     fn cancelPendingAt(self: *BlockingOpPool, index: usize) void {
         const entry = self.pending.orderedRemove(index);
+        // The operation took the mapping over, and will not unmap it now.
+        switch (entry.op) {
+            inline .mmap_close, .mmap_fallocate, .mmap_truncate, .mmap_setup => |op| executeUnmap(op.mapping),
+            else => {},
+        }
         self.completed_mutex.lock();
         self.completed.appendAssumeCapacity(.{
             .completion = entry.completion.?,
