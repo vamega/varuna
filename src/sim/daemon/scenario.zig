@@ -49,7 +49,8 @@ const Entry = struct {
     kept: []bool = &.{},
     announces: std.ArrayList(u64) = .empty,
     moving: bool = false,
-    waited: bool = false,
+    /// How often the daemon loaded it.
+    loads: u32 = 0,
 };
 
 const OpKind = enum {
@@ -178,7 +179,7 @@ pub const Run = struct {
                 2 => .text,
                 else => if (known.odd_names) .bytes else .text,
             };
-            t.* = content.generate(w, i, urls.items, names);
+            t.* = content.generate(w, i, urls.items, names, known);
             for (self.seeds, 0..) |s, k| if (k == i % self.seeds.len or r.boolean()) {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
                 for (self.trackers) |tr| tr.join(t.*.hash, .{ .ip = s.host.ip, .port = seed_mod.port, .seen = 0, .left = 0 });
@@ -312,7 +313,10 @@ pub const Run = struct {
         }
         if (d.program == null or d.stopping) return;
         switch (kind) {
-            .pause, .@"resume", .delete, .restart, .recheck => self.awaitTrackers(),
+            .pause, .@"resume", .delete, .restart, .recheck => {
+                self.awaitTrackers();
+                if (!known.lost_pause) _ = self.spin(60 * sec, loaded);
+            },
             else => {},
         }
         if (d.program == null or d.stopping) return;
@@ -349,6 +353,10 @@ pub const Run = struct {
             },
             .recheck => {
                 if (!e.present) return;
+                for (self.entries[di], 0..) |*x, k| if (x.present and (all or k == ti)) {
+                    if (x.paused and !known.recheck_resumes) return;
+                    if (!x.paused and !x.complete and !known.live_recheck) return;
+                };
                 self.said(i, "{s} rechecks {s}", .{ d.host.name, if (all) "all" else t.name });
                 self.change(di, ti, all, .recheck);
                 client.post("/api/v2/torrents/recheck", "hashes={s}", .{hash});
@@ -422,6 +430,16 @@ pub const Run = struct {
         return true;
     }
 
+    fn loaded(self: *Run) bool {
+        for (self.clients, self.daemons) |c, d| {
+            const p = d.program orelse continue;
+            if (c.busy or c.queue.items.len > 0) return false;
+            var it = p.sessions.sessions.valueIterator();
+            while (it.next()) |s| if (s.*.state == .checking) return false;
+        }
+        return true;
+    }
+
     fn awaitTrackers(self: *Run) void {
         if (!self.options.known.busy_tracker) _ = self.spin(300 * sec, trackersIdle);
     }
@@ -439,7 +457,10 @@ pub const Run = struct {
             e.announces.clearRetainingCapacity();
             switch (what) {
                 .pause => e.paused = true,
-                .@"resume" => e.paused = false,
+                .@"resume" => {
+                    e.loads += @intFromBool(e.paused);
+                    e.paused = false;
+                },
                 .delete => {
                     e.present = false;
                     e.paused = false;
@@ -474,7 +495,7 @@ pub const Run = struct {
         e.path = path;
         e.changed = self.world.now;
         e.complete = false;
-        e.waited = false;
+        e.loads += 1;
         e.progress = 0;
         e.announces.clearRetainingCapacity();
         if (magnet) {
@@ -508,7 +529,8 @@ pub const Run = struct {
 
     fn keepPieces(self: *Run, di: usize, age: u64) void {
         for (self.entries[di]) |*e| {
-            for (e.kept, e.have_since) |*kept, since| kept.* = since != 0 and since + age <= self.world.now;
+            for (e.kept, e.have_since) |*kept, since| kept.* = since != 0 and since + age <= self.world.now and
+                (e.loads <= 1 or self.options.known.unsaved_pieces);
             @memset(e.have_since, 0);
         }
     }
@@ -556,7 +578,10 @@ pub const Run = struct {
         if (!self.polling) return;
         const w = self.world;
         for (self.clients, self.daemons) |c, d| {
-            if (d.program == null or d.stopping) continue;
+            const p = d.program orelse continue;
+            if (p.sessions.ban_list) |bans| if (bans.ruleCount() > 0)
+                w.fail("honest-peer-banned", "{s} banned a peer, but no peer ever sends wrong data", .{d.host.name});
+            if (d.stopping) continue;
             c.call(.{ .method = "GET", .path = "/api/v2/torrents/info", .ctx = self, .done = listed });
         }
         w.after(5 * sec, self, poll);
@@ -624,6 +649,26 @@ pub const Run = struct {
         return true;
     }
 
+    /// What the daemon thinks of its peers, for the report of a stall.
+    fn describePeers(d: *Daemon) void {
+        const el = d.program.?.event_loop;
+        for (el.peers, 0..) |*p, i| if (p.state != .free) {
+            std.debug.print("  slot {d}: torrent {d}, {f}, {s}, {s}choking us, we are {s}interested, piece {?d}, {d} requests open, {d}/{d} blocks, next piece {?d}, last block {d} s ago\n", .{
+                i,                                  p.torrent_id,       p.address, @tagName(p.state), if (p.peer_choking) "" else "not ",
+                if (p.am_interested) "" else "not ", p.current_piece, p.inflight_requests, p.blocks_received, p.blocks_expected, p.next_piece,
+                @as(i64, @intCast(el.clock.now())) - p.last_piece_received_at,
+            });
+        };
+        for (el.torrents.items, 0..) |maybe, i| if (maybe) |tc| if (tc.piece_tracker) |pt| {
+            std.debug.print("  torrent {d}: pieces", .{i});
+            for (0..pt.piece_count) |k| {
+                const piece: u32 = @intCast(k);
+                std.debug.print("{s}", .{if (pt.isPieceComplete(piece)) " have" else if (pt.in_progress.has(piece)) " BUSY" else " none"});
+            }
+            std.debug.print("\n", .{});
+        };
+    }
+
     fn allRun(self: *Run) bool {
         for (self.daemons, self.restart_at) |d, at| if (d.program == null or at != null) return false;
         return true;
@@ -646,7 +691,6 @@ pub const Run = struct {
         for (self.clients, 0..) |c, i| {
             for (self.entries[i], 0..) |*e, k| {
                 if (!e.present and w.rng().boolean()) self.add(i, k, daemon_mod.save_root, false);
-                e.waited = e.present;
             }
             const any = for (self.entries[i]) |*e| {
                 if (e.present) break true;
@@ -661,6 +705,7 @@ pub const Run = struct {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;
                 for (self.seeds) |s| connected += @intFromBool(s.connectedTo(d.host.ip, t));
+                describePeers(d);
                 w.fail("not-completed", "{s}: torrent {d} is at {d:.4}, state {s}, {d} s after all trouble ended; connected to {d} seeds", .{
                     d.host.name, t.index, e.progress, std.mem.trim(u8, &e.state, " "), limit, connected,
                 });
@@ -674,7 +719,8 @@ pub const Run = struct {
                 const path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, f.path }) catch @panic("OOM");
                 const got = d.disk.contents(path) orelse {
                     if (e.moving) continue; // A failed move is reported by the API.
-                    std.debug.print("length {d}\n", .{f.length});
+                    std.debug.print("it should have {d} bytes; the files are:\n", .{f.length});
+                    for (d.disk.files.keys(), d.disk.files.values()) |name, inode| std.debug.print("  {s} ({d} bytes)\n", .{ name, inode.data.items.len });
                     w.fail("file-missing", "{s}: torrent {d} is complete, but {s} does not exist", .{ d.host.name, t.index, path });
                 };
                 if (!std.mem.eql(u8, got, t.data[f.offset..][0..f.length]))

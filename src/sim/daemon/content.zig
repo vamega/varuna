@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const World = @import("world.zig");
+const Known = @import("known.zig").Known;
 const gpa = World.gpa;
 
 pub const Torrent = struct {
@@ -67,7 +68,7 @@ pub fn percent(out: *std.ArrayList(u8), s: []const u8) void {
     }
 }
 
-pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, names: Names) *Torrent {
+pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, names: Names, known: Known) *Torrent {
     const r = w.rng();
     const t = gpa.create(Torrent) catch @panic("OOM");
     const piece_length = @as(u32, 16 * 1024) << r.uintLessThan(u5, 3);
@@ -79,16 +80,27 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
     var info: std.ArrayList(u8) = .empty;
     const name = randomName(w, names, index);
     var files: std.ArrayList(Torrent.File) = .empty;
-    const multi = r.boolean();
+    var lengths: std.ArrayList(usize) = .empty;
+    if (r.boolean()) {
+        const count = r.intRangeAtMost(usize, 1, 5);
+        var left = data.len;
+        for (1..count) |_| {
+            const length = if (r.uintLessThan(u8, 5) == 0) 0 else r.uintAtMost(usize, left);
+            if (length == 0 and !known.empty_files) continue;
+            lengths.append(gpa, length) catch @panic("OOM");
+            left -= length;
+        }
+        if (left > 0 or known.empty_files) lengths.append(gpa, left) catch @panic("OOM");
+        // A folder with one file.
+        if (lengths.items.len == 1 and !known.lone_file) lengths.clearRetainingCapacity();
+    }
+    const multi = lengths.items.len > 0;
     info.append(gpa, 'd') catch @panic("OOM");
     if (multi) {
         string(&info, "files");
         info.append(gpa, 'l') catch @panic("OOM");
-        const count = r.intRangeAtMost(usize, 1, 5);
         var at: usize = 0;
-        for (0..count) |i| {
-            const left = data.len - at;
-            const length = if (i + 1 == count) left else if (r.uintLessThan(u8, 5) == 0) 0 else r.uintAtMost(usize, left);
+        for (lengths.items, 0..) |length, i| {
             const file = randomName(w, names, i);
             info.print(gpa, "d6:lengthi{d}e4:pathl", .{length}) catch @panic("OOM");
             var path: std.ArrayList(u8) = .empty;

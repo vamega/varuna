@@ -227,6 +227,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
     var next = args.from;
     var passed: u64 = 0;
     var failures: u64 = 0;
+    var stopped: u64 = 0;
     var virtual: u64 = 0;
     var total: [counters.len]u64 = @splat(0);
     var signatures: std.StringArrayHashMapUnmanaged(std.ArrayList(u64)) = .empty;
@@ -246,6 +247,10 @@ fn runMany(args: Args, dir: []const u8) u8 {
         const child = children.swapRemove(at);
         const outcome: Outcome = .of(child, status);
         removeTree(child.dir);
+        if (args.known.isKnown(outcome.signature)) {
+            stopped += 1;
+            continue;
+        }
         if (outcome.signature.len > 0) {
             const gop = signatures.getOrPut(gpa, outcome.signature) catch @panic("OOM");
             if (!gop.found_existing) {
@@ -277,7 +282,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
         for (&total) |*n| n.* += std.fmt.parseInt(u64, words.next().?, 10) catch unreachable;
     }
     const elapsed = seconds() - started;
-    std.debug.print("\n{d} seeds passed, {d} failed; {d} h of virtual time in {d} s\n", .{ passed, failures, virtual / 3600, elapsed });
+    std.debug.print("\n{d} seeds passed, {d} failed, {d} stopped by a known bug; {d} h of virtual time in {d} s\n", .{ passed, failures, stopped, virtual / 3600, elapsed });
     var missing = false;
     for (counters, total) |name, n| {
         std.debug.print("{s}={d} ", .{ name, n });

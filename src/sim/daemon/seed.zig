@@ -129,6 +129,7 @@ const Connection = struct {
     }
 
     fn message(self: *Connection, id: u8, payload: []const u8) void {
+        self.seed.world.log("{s}: sends message {d}: {x}", .{ self.seed.host.name, id, payload[0..@min(12, payload.len)] });
         var head: [5]u8 = undefined;
         std.mem.writeInt(u32, head[0..4], @intCast(payload.len + 1), .big);
         head[4] = id;
@@ -199,6 +200,7 @@ const Connection = struct {
             },
             3 => self.interested = false,
             6 => {
+                w.log("{s}: gets a request of torrent {d}: {x}", .{ self.seed.host.name, t.index, body });
                 if (body.len != 12) self.broken("request with {d} bytes", .{body.len});
                 const index = std.mem.readInt(u32, body[0..4], .big);
                 const begin = std.mem.readInt(u32, body[4..8], .big);
