@@ -1667,6 +1667,15 @@ pub fn build(b: *std.Build) void {
     docker_conformance_cmd.addPassthruArgs();
     docker_conformance_step.dependOn(&docker_conformance_cmd.step);
 
+    // Skips itself, with a message, when qBittorrent or its client library is
+    // missing. The Nix shell `performance-tools` has both.
+    const api_compat_step = b.step("test-api-compat", "Compare the WebAPI with qBittorrent's, using a real client library");
+    const api_compat_cmd = b.addRunArtifact(automation_exe);
+    api_compat_cmd.addArg("api-compat");
+    api_compat_cmd.step.dependOn(b.getInstallStep());
+    api_compat_cmd.addPassthruArgs();
+    api_compat_step.dependOn(&api_compat_cmd.step);
+
     // ── Benchmarks ────────────────────────────────────────
     const bench_exe = b.addExecutable(.{
         .name = "varuna-bench",

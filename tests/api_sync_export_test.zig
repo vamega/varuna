@@ -129,9 +129,7 @@ test "rename updates session.name in place" {
     try std.testing.expectEqualStrings("renamed-display", session.name);
 }
 
-test "rename rejects empty name with 400" {
-    // Negative companion to the happy-path test above. Both `hash` and
-    // `name` are required and non-empty.
+test "rename rejects empty name with 409" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
 
@@ -142,7 +140,7 @@ test "rename rejects empty name with 400" {
     const body = try std.fmt.bufPrint(&body_buf, "hash={s}&name=", .{inserted.hash});
     const resp = ctx.handle("POST", "/api/v2/torrents/rename", body);
     defer freeBody(resp);
-    try std.testing.expectEqual(@as(u16, 400), resp.status);
+    try std.testing.expectEqual(@as(u16, 409), resp.status);
 }
 
 // ── export happy path ─────────────────────────────────────────
@@ -269,14 +267,18 @@ test "sync/maindata first call (rid=0) returns full_update=true with rid=1" {
     try std.testing.expect(std.mem.indexOf(u8, resp.body, &inserted.hash) != null);
 }
 
-test "sync/maindata server_state includes qBittorrent placeholder disk space" {
+test "sync/maindata server_state has the free space of the default save path" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
 
     const resp = ctx.handle("GET", "/api/v2/sync/maindata?rid=0", "");
     defer freeBody(resp);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"free_space_on_disk\":107374182400") != null);
+    const ServerState = struct { free_space_on_disk: u64 };
+    const parsed = try std.json.parseFromSlice(struct { server_state: ServerState }, std.testing.allocator, resp.body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    // 100 GiB stands for "unknown".
+    try std.testing.expect(parsed.value.server_state.free_space_on_disk != 100 << 30);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"total_peer_connections\":0") != null);
 }
 

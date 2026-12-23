@@ -471,6 +471,12 @@ pub const MoveJob = struct {
                             self.event_stage = .stat_src_file;
                             return;
                         },
+                        // A torrent that never started has no files, and a
+                        // skipped file may be missing. The rest still move.
+                        error.FileNotFound => {
+                            self.event_stage = .finish_file;
+                            return;
+                        },
                         else => return err,
                     },
                     else => return error.UnexpectedMoveJobCompletion,
@@ -609,7 +615,10 @@ pub const MoveJob = struct {
             },
             .stat_dir_metadata => {
                 switch (result) {
-                    .statx => |r| try r,
+                    .statx => |r| r catch |err| switch (err) {
+                        error.FileNotFound => return self.nextDirMetadata(),
+                        else => return err,
+                    },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
                 self.event_stage = .open_dir_metadata;
@@ -642,13 +651,7 @@ pub const MoveJob = struct {
                 };
                 self.currentDirMetadata().fd = -1;
                 try r;
-                self.dir_metadata_index += 1;
-                if (self.dir_metadata_index >= self.dir_metadata.len) {
-                    self.freeDirMetadataRuntimePaths();
-                    self.event_stage = if (self.copy_session_open) .close_copy_session else .done;
-                } else {
-                    self.event_stage = .stat_dir_metadata;
-                }
+                self.nextDirMetadata();
             },
             .close_copy_session => {
                 switch (result) {
@@ -709,6 +712,16 @@ pub const MoveJob = struct {
                 self.event_stage = .cleanup_dir;
             },
             else => return error.UnexpectedMoveJobCompletion,
+        }
+    }
+
+    fn nextDirMetadata(self: *MoveJob) void {
+        self.dir_metadata_index += 1;
+        if (self.dir_metadata_index >= self.dir_metadata.len) {
+            self.freeDirMetadataRuntimePaths();
+            self.event_stage = if (self.copy_session_open) .close_copy_session else .done;
+        } else {
+            self.event_stage = .stat_dir_metadata;
         }
     }
 
@@ -1906,4 +1919,27 @@ test "MoveJob: scheduler policy submits one operation per active job tick" {
     job_a.tickOnEventLoop(&io);
     job_b.tickOnEventLoop(&io);
     try testing.expectEqual(@as(u32, 2), io.submitted);
+}
+
+test "MoveJob: a missing file does not stop the others" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+
+    try simMkdir(&io, "/src");
+    try simMkdir(&io, "/src/torrent");
+    try simSeedFile(&io, "/src/torrent/b.bin", "payload");
+
+    var files = [_]MoveJob.File{
+        .{ .relative_path = "missing/a.bin", .length = 7 },
+        .{ .relative_path = "torrent/b.bin", .length = 7 },
+    };
+    var job = try MoveJob.createForFiles(testing.allocator, 15, "/src", "/dst", &files);
+    defer job.destroy();
+
+    try job.startOnEventLoop(null, null);
+    try expectSimEventLoopEventuallyState(job, &io, .succeeded, 200);
+
+    var buf: [16]u8 = undefined;
+    const n = try simReadPath(&io, "/dst/torrent/b.bin", &buf);
+    try testing.expectEqualStrings("payload", buf[0..n]);
 }

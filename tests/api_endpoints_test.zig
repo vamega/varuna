@@ -149,6 +149,16 @@ test "torrents/setAutoManagement returns 501 Not Implemented" {
     try std.testing.expectEqual(@as(u16, 501), resp.status);
 }
 
+test "a GET cannot change torrents" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    for ([_][]const u8{ "delete", "stop", "pause", "add", "setLocation" }) |action| {
+        var path_buf: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "/api/v2/torrents/{s}", .{action});
+        try std.testing.expectEqual(@as(u16, 405), ctx.handle("GET", path, "").status);
+    }
+}
+
 test "torrents/setForceStart requires hashes" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
@@ -250,16 +260,6 @@ test "parseIpPort returns null for garbage" {
 }
 
 // ── Async file-move endpoint tests ──────────────────────────────
-
-test "deprecated setLocation returns 400 with pointer to async endpoint" {
-    var ctx = TestCtx.init();
-    defer ctx.deinit();
-    const resp = ctx.handle("POST", "/api/v2/torrents/setLocation", "hashes=0000000000000000000000000000000000000000&location=/tmp/foo");
-    defer if (resp.owned_body) |b| std.testing.allocator.free(b);
-    try std.testing.expectEqual(@as(u16, 400), resp.status);
-    // The body must mention the new endpoint so clients can pivot.
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "/api/v2/varuna/torrents/move") != null);
-}
 
 test "varuna/torrents/move requires hashes" {
     var ctx = TestCtx.init();

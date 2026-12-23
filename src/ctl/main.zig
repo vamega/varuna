@@ -73,6 +73,11 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
             return 1;
         },
         .ok => |response| {
+            // An add that added nothing has status 200, as in qBittorrent.
+            if (std.mem.eql(u8, response.body, "Fails.")) {
+                try stderr.print("error: the daemon added nothing; is the torrent there already?\n", .{});
+                return 1;
+            }
             try printBody(arena, stdout, response.body, options.format);
             if (command.done) |text| try stdout.print("{s}\n", .{text});
             return 0;
