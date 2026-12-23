@@ -324,6 +324,15 @@ pub const SqliteBackend = struct {
         return stmt.?;
     }
 
+    /// False at the end. A list that ends early because of an error must not
+    /// look complete.
+    fn nextRow(stmt: *sqlite.Stmt) sqlite.Error!bool {
+        const code = sqlite.sqlite3_step(stmt);
+        if (code == sqlite.SQLITE_ROW) return true;
+        if (code == sqlite.SQLITE_DONE) return false;
+        return sqlite.errorOf(code);
+    }
+
     fn stepAndFinalize(stmt: *sqlite.Stmt) !void {
         const rc = sqlite.sqlite3_step(stmt);
         _ = sqlite.sqlite3_finalize(stmt);
@@ -362,7 +371,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const name_ptr = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const name_len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const path_ptr = sqlite.sqlite3_column_text(stmt, 1) orelse continue;
@@ -491,7 +500,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const text = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const tag = try allocator.dupe(u8, text[0..len]);
@@ -663,7 +672,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const addr_ptr = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const addr_len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const source: u8 = @intCast(sqlite.sqlite3_column_int(stmt, 1));
@@ -714,7 +723,7 @@ pub const SqliteBackend = struct {
             result.deinit(allocator);
         }
 
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+        while (try nextRow(stmt)) {
             const start_ptr = sqlite.sqlite3_column_text(stmt, 0) orelse continue;
             const start_len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 0));
             const end_ptr = sqlite.sqlite3_column_text(stmt, 1) orelse continue;

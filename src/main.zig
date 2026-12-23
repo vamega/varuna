@@ -173,7 +173,11 @@ fn runDaemonWithBackend(
 
     // Resolve resume DB path (config override or default XDG location)
     var resume_db_buf: [1024]u8 = undefined;
-    const resume_db_path = resolveDbPath(&resume_db_buf, cfg.storage.resume_db, "resume.db");
+    const resume_db_path = resolveDbPath(&resume_db_buf, cfg.storage.resume_db, "resume.db") catch |err| {
+        // Without it every torrent would be gone after the next restart.
+        std.log.err("no place for the resume DB: {t}. Set storage.resume_db, or set it to \":memory:\" to keep nothing", .{err});
+        return err;
+    };
 
     // Apply bind configuration to event loop for outbound peer sockets
     shared_el.bind_device = cfg.network.bind_device;
@@ -255,11 +259,11 @@ fn runDaemonWithBackend(
     // Session manager
     var session_manager = initSessionManager(IO, allocator, shared_el, cfg, resume_db_path);
     defer session_manager.deinit();
-    session_manager.restoreTorrents() catch |err| {
+    restoreState(&session_manager) catch |err| {
         // Without the database the torrents would seem to be gone, and adding
         // them again would download them again.
         std.log.err("cannot use the resume DB {s}: {s}", .{
-            if (resume_db_path) |path| std.mem.span(path) else "",
+            std.mem.span(resume_db_path),
             if (err == error.SqliteSchemaTooNew) "a newer varuna has written it" else @errorName(err),
         });
         return err;
@@ -367,30 +371,10 @@ fn runDaemonWithBackend(
 
 const sqlite = varuna.storage.sqlite3;
 
-/// Resolve a database path from an explicit config value or the default XDG
-/// data directory (~/.local/share/varuna/<filename>). Returns a sentinel-
-/// terminated pointer into `buf`, or null if the path cannot be determined.
-fn resolveDbPath(buf: *[1024]u8, config_path: ?[]const u8, filename: []const u8) ?[*:0]const u8 {
-    if (config_path) |p| {
-        const z = std.fmt.bufPrintSentinel(buf, "{s}", .{p}, 0) catch return null;
-        _ = z;
-        // SQLite supports ":memory:" as a special path for in-memory databases.
-        // Skip directory creation for it.
-        if (std.mem.eql(u8, p, ":memory:")) return @ptrCast(buf);
-        return @ptrCast(buf);
-    }
-    // Default: ~/.local/share/varuna/<filename>
-    const home = posix.getenv("HOME") orelse return null;
-    const z = std.fmt.bufPrintSentinel(buf, "{s}/.local/share/varuna/{s}", .{ home, filename }, 0) catch return null;
-    _ = z;
-    // Ensure parent directory exists (e.g. ~/.local/share/varuna/)
-    const path_str = std.mem.span(@as([*:0]const u8, @ptrCast(buf)));
-    const dir_end = std.mem.lastIndexOfScalar(u8, path_str, '/') orelse return null;
-    fs.makeDirAbsolute(buf[0..dir_end]) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return null,
-    };
-    return @ptrCast(buf);
+/// Return the path of a database: `config_path`, or the default place.
+fn resolveDbPath(buf: *[1024]u8, config_path: ?[]const u8, filename: []const u8) ![*:0]const u8 {
+    if (config_path) |path| return try std.fmt.bufPrintSentinel(buf, "{s}", .{path}, 0);
+    return try varuna.storage.db_path.default(buf, posix.getenv("HOME"), filename);
 }
 
 /// Bundled DHT state: persistence DB, persistence layer, and engine.
@@ -454,7 +438,7 @@ fn initDht(
                 _ = sqlite.sqlite3_exec(d, "PRAGMA synchronous = OFF", null, null, null);
                 _ = sqlite.sqlite3_exec(d, "PRAGMA journal_mode = MEMORY", null, null, null);
             }
-        }
+        } else |_| {}
     }
 
     if (state.db) |db| {
@@ -505,7 +489,7 @@ fn initSessionManager(
     allocator: std.mem.Allocator,
     shared_el: *varuna.io.event_loop.EventLoopOf(IO),
     cfg: varuna.config.Config,
-    resume_db_path: ?[*:0]const u8,
+    resume_db_path: [*:0]const u8,
 ) varuna.daemon.session_manager.SessionManagerOf(IO) {
     var sm = varuna.daemon.session_manager.SessionManagerOf(IO).init(allocator);
     sm.shared_event_loop = shared_el;
@@ -541,9 +525,12 @@ fn initSessionManager(
     sm.max_ratio_act = cfg.daemon.max_ratio_act;
     sm.max_seeding_time_enabled = cfg.daemon.max_seeding_time_enabled;
     sm.max_seeding_time = cfg.daemon.max_seeding_time;
-    // Load persisted categories and tags from the resume DB
-    sm.loadCategoriesAndTags();
     return sm;
+}
+
+fn restoreState(session_manager: anytype) !void {
+    try session_manager.loadCategoriesAndTags();
+    try session_manager.restoreTorrents();
 }
 
 /// Create the HTTP API server, using systemd socket activation if available,

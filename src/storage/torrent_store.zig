@@ -191,7 +191,7 @@ pub const TorrentStore = struct {
     /// After `error.TorrentDamaged`: the field that was wrong.
     damaged_field: []const u8 = "",
     /// See `failureText`.
-    failure: struct { buffer: [160]u8 = undefined, len: usize = 0 } = .{},
+    failure: struct { buffer: [160]u8 = undefined, len: usize = 0, disk_full: bool = false } = .{},
 
     /// Creates or upgrades the database if necessary.
     pub fn open(path: [*:0]const u8) !TorrentStore {
@@ -415,11 +415,13 @@ pub const TorrentStore = struct {
     /// later.
     pub fn apply(self: *TorrentStore, changes: []const Change) sqlite.Error!void {
         self.failure.len = 0;
+        self.failure.disk_full = false;
         self.applyAll(changes) catch |err| {
             // The rollback replaces the message, so keep it.
             const message = std.mem.span(sqlite.sqlite3_errmsg(self.db));
             self.failure.len = @min(message.len, self.failure.buffer.len);
             @memcpy(self.failure.buffer[0..self.failure.len], message[0..self.failure.len]);
+            self.failure.disk_full = sqlite.sqlite3_errcode(self.db) & 0xff == sqlite.SQLITE_FULL;
             // SQLite may have rolled back already; then this fails harmlessly.
             sqlite.exec(self.db, "ROLLBACK") catch {};
             return err;
@@ -475,6 +477,9 @@ pub const TorrentStore = struct {
         assert(torrent.save_path.len > 0);
         try self.run(.delete_torrent, .{torrent.info_hash});
         try self.run(.delete_metainfo, .{torrent.info_hash});
+        // Pieces of an earlier life of this torrent. Its files may be gone or
+        // elsewhere, so only a check can say what is there.
+        try self.run(.clear_pieces, .{torrent.info_hash});
         // The files belong to this torrent now.
         try self.run(.delete_deletion, .{torrent.info_hash});
 

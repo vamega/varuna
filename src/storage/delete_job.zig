@@ -29,6 +29,8 @@ pub const Progress = struct {
     state: State,
     files_done: u32,
     total_files: u32,
+    /// Of `files_done`, those that did not exist.
+    files_missing: u32,
     dirs_removed: u32,
     errors_seen: u32,
     error_message: ?[]const u8,
@@ -97,6 +99,7 @@ pub const DeleteJob = struct {
 
     files_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     total_files: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    files_missing: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     dirs_removed: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     errors_seen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     state_atomic: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.created)),
@@ -243,7 +246,10 @@ pub const DeleteJob = struct {
         switch (self.event_stage) {
             .unlink_file => {
                 switch (result) {
-                    .unlinkat => |r| r catch |err| self.recordBestEffortError(err),
+                    .unlinkat => |r| r catch |err| {
+                        if (err == error.FileNotFound) _ = self.files_missing.fetchAdd(1, .acq_rel);
+                        self.recordBestEffortError(err);
+                    },
                     else => return error.UnexpectedDeleteJobCompletion,
                 }
                 self.freeCurrentPath();
@@ -509,6 +515,7 @@ pub const DeleteJob = struct {
             .state = @fromBackingInt(@intCast(self.state_atomic.load(.acquire))),
             .files_done = self.files_done.load(.acquire),
             .total_files = self.total_files.load(.acquire),
+            .files_missing = self.files_missing.load(.acquire),
             .dirs_removed = self.dirs_removed.load(.acquire),
             .errors_seen = self.errors_seen.load(.acquire),
             .error_message = self.error_message,

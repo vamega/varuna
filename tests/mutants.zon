@@ -210,8 +210,8 @@
     .{
         .name = "sqlite-replace-no-delete",
         .file = "src/storage/sqlite_backend.zig",
-        .old = "        // the new set hasn't landed yet.\n        _ = sqlite.sqlite3_reset(self.delete_stmt);\n        _ = sqlite.sqlite3_bind_blob(self.delete_stmt, 1, &info_hash, 20,",
-        .new = "        // the new set hasn't landed yet.\n        _ = sqlite.sqlite3_reset(self.delete_stmt);\n        _ = sqlite.sqlite3_bind_blob(self.delete_stmt, 1, &info_hash, 19,",
+        .old = "        // the new set hasn't landed yet.\n        _ = begin(self.delete_stmt, &info_hash);",
+        .new = "        // the new set hasn't landed yet.\n        _ = begin(self.delete_stmt, &@as([20]u8, @splat(1)));",
     },
     .{
         .name = "pendingsend-early-release-07f4093",
@@ -348,8 +348,8 @@
     .{
         .name = "delete-files-before-saved",
         .file = "src/daemon/session_manager.zig",
-        .old = ".waiting => return, // `tickDeleteJobs` tries again.",
-        .new = ".waiting => {},",
+        .old = "if (!self.store_writer.?.isDiskFull()) return; // `tickDeleteJobs` tries again.",
+        .new = "",
     },
     .{
         .name = "move-files-before-saved",
@@ -366,8 +366,8 @@
     .{
         .name = "missing-file-ignored",
         .file = "src/daemon/torrent_session.zig",
-        .old = "                if (self.files_created) {\n                    failure.*",
-        .new = "                if (self.files_created and finished == 0) {\n                    failure.*",
+        .old = "extent.end_piece_exclusive) == 0) continue;\n                failure.*",
+        .new = "extent.end_piece_exclusive) != 0) continue;\n                failure.*",
     },
     .{
         .name = "saved-doubt-ignored",
@@ -397,6 +397,72 @@
         .name = "private-magnet-keeps-other-peers",
         .file = "src/daemon/torrent_session.zig",
         .old = "if (self.is_private and !peer.from_tracker) continue;",
+        .new = "",
+    },
+    .{
+        .name = "restored-magnet-name-lost",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "session.keep_name = !std.mem.eql(u8, name, &session.info_hash_hex);",
+        .new = "",
+    },
+    .{
+        .name = "restored-magnet-without-dht",
+        .file = "src/daemon/session_manager.zig",
+        .old = "el.magnet_peers = .{ .context = self, .found = foundMagnetPeers };",
+        .new = "if (session.stored) el.magnet_peers = null;",
+    },
+    .{
+        .name = "magnet-metainfo-not-saved",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.savePatch(.{ .metainfo = torrent_bytes, .name = self.name });",
+        .new = "",
+    },
+    .{
+        .name = "existing-files-not-checked",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (stat.size > 0) started.found_files = true;",
+        .new = "",
+    },
+    .{
+        .name = "existing-files-check-forgotten",
+        .file = "src/daemon/torrent_session.zig",
+        .old = ".needs_recheck = if (started.found_files) true else null",
+        .new = ".needs_recheck = null",
+    },
+    .{
+        .name = "move-without-looking-for-files",
+        .file = "src/daemon/session_manager.zig",
+        .old = ".needed = session.files_created and",
+        .new = ".needed = false and",
+    },
+    .{
+        .name = "given-up-move-repeated",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "            if (!self.move_saved) return;\n",
+        .new = "            if (self.move_saved) return;\n",
+    },
+    .{
+        .name = "deletion-takes-shared-files",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "if (self.doomed.getPtr(path)) |claimed| claimed.* = true;",
+        .new = "_ = self.doomed.getPtr(path);",
+    },
+    .{
+        .name = "deletion-gives-up-without-disk",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "if (!some_exist and try isEmpty(deletion.save_path)) return error.DiskMissing;",
+        .new = "",
+    },
+    .{
+        .name = "incomplete-list-accepted",
+        .file = "src/storage/sqlite_backend.zig",
+        .old = "        if (code == sqlite.SQLITE_DONE) return false;\n        return sqlite.errorOf(code);",
+        .new = "        return false;",
+    },
+    .{
+        .name = "full-disk-not-noticed",
+        .file = "src/storage/torrent_store_writer.zig",
+        .old = "self.setDiskFull(self.store.failure.disk_full);",
         .new = "",
     },
 }

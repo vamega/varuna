@@ -110,9 +110,14 @@ const Paths = struct {
 fn runUntilCrash(paths: Paths, ending: crash_vfs.Ending, after: u32, prepare: ?[:0]const u8) !struct { confirmed: usize, crashed: bool } {
     defer crash_vfs.disarm();
     for ([_][]const u8{ "live.db", "live.db-wal", "live.db-shm" }) |name| paths.tmp.dir.deleteFile(name) catch {};
-    if (prepare) |sql| try execute(paths.live, sql);
-
-    crash_vfs.arm(after);
+    if (prepare) |sql| {
+        try execute(paths.live, sql);
+        const bytes = try paths.tmp.dir.readFileAlloc(testing.allocator, "live.db", 1 << 20);
+        defer testing.allocator.free(bytes);
+        crash_vfs.arm(after);
+        // The old daemon ended long ago, so its file is on the disk.
+        try crash_vfs.noteSynced("live.db", bytes);
+    } else crash_vfs.arm(after);
     var confirmed: usize = 0;
     if (TorrentStore.open(paths.live)) |opened| {
         var store = opened;
@@ -191,7 +196,11 @@ test "a power failure at any write leaves each torrent whole or absent" {
     try crashEverywhere(.power_failed);
 }
 
-test "a crash during the upgrade of an old database keeps its data" {
+test "a kill or a power failure during the upgrade of an old database keeps its data" {
+    for (std.enums.values(crash_vfs.Ending)) |ending| try crashDuringUpgrade(ending);
+}
+
+fn crashDuringUpgrade(ending: crash_vfs.Ending) !void {
     const old =
         \\PRAGMA journal_mode=wal;
         \\CREATE TABLE transfer_stats (info_hash BLOB NOT NULL PRIMARY KEY,
@@ -202,7 +211,8 @@ test "a crash during the upgrade of an old database keeps its data" {
     defer paths.deinit();
     var after: u32 = 0;
     while (true) : (after += 1) {
-        const run = try runUntilCrash(paths, .killed, after, old);
+        errdefer std.debug.print("{t} at change {d}\n", .{ ending, after });
+        const run = try runUntilCrash(paths, ending, after, old);
         if (run.confirmed > 0) break;
         var db = try ResumeDb.open(paths.found);
         defer db.close();

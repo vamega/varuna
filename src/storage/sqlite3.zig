@@ -88,6 +88,7 @@ pub extern "sqlite3" fn sqlite3_column_type(stmt: *Stmt, col: c_int) c_int;
 pub extern "sqlite3" fn sqlite3_clear_bindings(stmt: *Stmt) c_int;
 pub extern "sqlite3" fn sqlite3_busy_timeout(db: *Db, ms: c_int) c_int;
 
+pub extern "sqlite3" fn sqlite3_errcode(db: *Db) c_int;
 pub extern "sqlite3" fn sqlite3_errmsg(db: *Db) [*:0]const u8;
 pub extern "sqlite3" fn sqlite3_free(ptr: ?*anyopaque) void;
 

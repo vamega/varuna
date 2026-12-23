@@ -413,6 +413,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Apply the running move without waiting for a commit request.
         commit_move: bool = false,
+        /// The resume DB has a target for a move, and the next start would do
+        /// the move.
+        move_saved: bool = false,
 
         /// Last time that any data moved. 0 until then.
         last_activity: i64 = 0,
@@ -918,10 +921,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                         // A v2 file is verified as a whole.
                         if (self.session.?.layout.version != .v2) candidates = pieces;
                     } else {
-                        // Normal startup trusts Varuna's resume DB as the
-                        // source of truth. If there is no resume bitfield, start
-                        // with an empty PieceTracker even if files already exist;
-                        // explicit force-recheck/import workflows verify bytes.
+                        // The resume DB is right about files that this torrent
+                        // created, and a new torrent without files has no piece.
                         action = .skip_recheck;
                     }
                     self.background_init_done.store(false, .release);
@@ -1756,11 +1757,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             session: session_mod.Session,
             store: ?PieceStore = null,
             shared_fds: ?[]posix.fd_t = null,
+            /// Files were there before this torrent created any.
+            found_files: bool = false,
             /// Whether the fields below come from the resume DB.
             resume_loaded: bool = false,
-            resume_pieces: ?Bitfield = null,
-            /// Some of these pieces had no file any more and were taken out.
-            pieces_missing: bool = false,
             transfer_stats: ResumeDb.TransferStats = .{},
             rate_limits: ResumeDb.RateLimits = .{},
             share_limits: ResumeDb.ShareLimits = .{},
@@ -1771,7 +1771,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             fn deinit(self: *Started, allocator: std.mem.Allocator) void {
                 if (self.shared_fds) |fds| allocator.free(fds);
                 if (self.store) |*store| store.deinit();
-                if (self.resume_pieces) |*pieces| pieces.deinit(allocator);
                 self.session.deinit(allocator);
                 self.deinitSettings(allocator);
             }
@@ -1827,13 +1826,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.recreate_files = false;
             if (!self.files_created) {
                 self.files_created = true;
-                self.savePatch(.{ .files_created = true });
+                // A torrent that is new, or whose first start did not get this
+                // far, has no pieces until a check finds them in the files. If
+                // the daemon dies before the end of the check, the next one
+                // must check too.
+                if (started.found_files) {
+                    self.startup_recheck_requested = true;
+                    self.doubt_saved = true;
+                }
+                self.savePatch(.{ .files_created = true, .needs_recheck = if (started.found_files) true else null });
             }
             if (!started.resume_loaded or self.resume_loaded) return;
             self.resume_loaded = true;
 
-            self.resume_pieces = started.resume_pieces;
-            if (started.pieces_missing) self.saveCheckedPieces(&self.resume_pieces.?, &.{});
             self.baseline_uploaded = started.transfer_stats.total_uploaded;
             self.baseline_downloaded = started.transfer_stats.total_downloaded;
             self.baseline_wasted = started.transfer_stats.total_wasted;
@@ -1906,17 +1911,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// For a torrent that is new in this process. An older varuna kept these
         /// values after a restart but not the torrent itself, so the user had to
-        /// add it again.
+        /// add it again. Its pieces do not count: see `adoptStarted`.
         fn loadResumeState(self: *const Self, started: *Started) void {
             const db_path = self.resume_db_path orelse return;
             var db = ResumeDb.open(db_path) catch return;
             defer db.close();
             started.resume_loaded = true;
-            if (Bitfield.init(self.allocator, started.session.pieceCount())) |bitfield| {
-                var pieces = bitfield;
-                const count = db.loadCompletePieces(self.info_hash, &pieces) catch 0;
-                if (count > 0) started.resume_pieces = pieces else pieces.deinit(self.allocator);
-            } else |_| {}
             // Lifetime transfer stats, so share ratio survives restarts.
             started.transfer_stats = db.loadTransferStats(self.info_hash);
             started.rate_limits = db.loadRateLimits(self.info_hash);
@@ -1933,28 +1933,21 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// is probably missing, so stop instead.
         fn checkFiles(self: *const Self, started: *Started, failure: *?disk_failure.Failure) !void {
             const session = &started.session;
-            const own_pieces = if (self.resume_pieces) |*pieces| pieces else null;
-            const pieces = own_pieces orelse if (started.resume_pieces) |*pieces| pieces else null;
+            const pieces = if (self.resume_pieces) |*pieces| pieces else null;
             var some_exist = false;
             for (session.manifest.files, session.layout.files, 0..) |file, extent, file_index| {
-                const found: ?anyerror = if (fs.cwd().statFile(file.full_path)) |stat|
-                    if (stat.size < file.length) error.UnexpectedEndOfFile else null
-                else |err|
-                    err;
+                const found: ?anyerror = if (fs.cwd().statFile(file.full_path)) |stat| blk: {
+                    if (stat.size > 0) started.found_files = true;
+                    break :blk if (stat.size < file.length) error.UnexpectedEndOfFile else null;
+                } else |err| err;
                 if (found == null) {
                     some_exist = true;
                     continue;
                 }
-                if (file.length == 0) continue;
-                const finished = countPieces(pieces, extent.first_piece, extent.end_piece_exclusive);
-                if (finished == 0) continue;
-                if (self.files_created) {
-                    failure.* = .{ .operation = .open, .err = found.?, .file_index = @intCast(file_index) };
-                    return found.?;
-                }
-                // The user added a torrent again whose files were deleted.
-                for (extent.first_piece..extent.end_piece_exclusive) |piece| started.resume_pieces.?.clear(@intCast(piece));
-                started.pieces_missing = true;
+                if (file.length == 0 or !self.files_created) continue;
+                if (countPieces(pieces, extent.first_piece, extent.end_piece_exclusive) == 0) continue;
+                failure.* = .{ .operation = .open, .err = found.?, .file_index = @intCast(file_index) };
+                return found.?;
             }
             if (self.files_created and !some_exist) {
                 failure.* = .{ .operation = .open, .err = error.FileNotFound };
@@ -1962,11 +1955,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
-        /// `extent` is a file of the layout.
+        /// Whether the file must exist: it has a piece that is finished, or that
+        /// was before the last stop and is still to be verified. `extent` is a
+        /// file of the layout.
         pub fn hasFinishedPieceIn(self: *Self, extent: anytype) bool {
-            if (self.piece_tracker) |*pt| return pt.countCompleteInRange(extent.first_piece, extent.end_piece_exclusive) > 0;
-            const pieces = if (self.resume_pieces) |*pieces| pieces else null;
-            return countPieces(pieces, extent.first_piece, extent.end_piece_exclusive) > 0;
+            if (self.piece_tracker) |*pt| {
+                if (pt.countCompleteInRange(extent.first_piece, extent.end_piece_exclusive) > 0) return true;
+            }
+            const pieces = if (self.resume_pieces) |*finished| finished else null;
+            const unverified = if (self.unverified_pieces) |*doubtful| doubtful else null;
+            for ([_]?*const Bitfield{ pieces, unverified }) |some| {
+                if (countPieces(some, extent.first_piece, extent.end_piece_exclusive) > 0) return true;
+            }
+            return false;
         }
 
         fn countPieces(pieces: ?*const Bitfield, first: u32, end: u32) u32 {
@@ -2863,6 +2864,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         pub fn savePatch(self: *Self, patch: torrent_store.Patch) void {
             _ = self.save(.{ .update = .{ .info_hash = self.info_hash, .patch = patch } });
+        }
+
+        /// The files stay where they are, also after a restart.
+        pub fn forgetMove(self: *Self) void {
+            if (!self.move_saved) return;
+            self.move_saved = false;
+            self.savePatch(.{ .move_target = "" });
         }
 
         fn saveTrackers(self: *Self) void {

@@ -360,13 +360,14 @@ test "a database from before torrents were kept opens with its data" {
     try testing.expectEqual(1, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
-    // That version forgot the torrents, so the user adds them again.
+    // That version forgot the torrents, so the user adds them again. Their
+    // files may be gone, so the pieces do not count before a check.
     try store.apply(&.{add(simple(1))});
     try testing.expectEqualStrings("old", (try store.load(arena, hash(1))).category);
     var db = try ResumeDb.open(fixture.path);
     defer db.close();
     var pieces = try Bitfield.init(arena, 8);
-    try testing.expectEqual(1, try db.loadCompletePieces(hash(1), &pieces));
+    try testing.expectEqual(0, try db.loadCompletePieces(hash(1), &pieces));
     try testing.expectEqual(20, db.loadTransferStats(hash(1)).total_downloaded);
 }
 

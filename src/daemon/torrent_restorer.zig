@@ -1,7 +1,8 @@
 //! A thread that loads the torrents of the last run, because reading the
 //! database and parsing metainfo take too long for the event-loop thread.
 //!
-//! It hands over finished sessions one by one, and unfinished deletions first.
+//! It hands over finished sessions one by one, and then unfinished deletions,
+//! because those must spare files that a torrent has now.
 //! A torrent that cannot be used is reported and left in the database; the
 //! others come back all the same.
 
@@ -56,13 +57,19 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             deletion: struct { info_hash: InfoHash, job: *DeleteJob },
             /// The disk is missing. The next run tries again.
             deletion_postponed: InfoHash,
+            /// Other torrents have all of the files.
+            deletion_void: InfoHash,
         };
 
         allocator: std.mem.Allocator,
         /// Owns the lists in `options`.
         arena: std.heap.ArenaAllocator,
         options: Options,
+        /// Only for `thread`, which also closes it: SQLite blocks.
         store: TorrentStore,
+        /// The files that `options.deletions` names, by full path, and whether a
+        /// torrent has them too.
+        doomed: std.StringHashMapUnmanaged(bool) = .empty,
         thread: std.Thread,
 
         mutex: sync.Mutex = .{},
@@ -109,7 +116,6 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             self.thread.join();
             for (self.ready.items[self.taken..]) |item| self.discard(item);
             self.ready.deinit(self.allocator);
-            self.store.close();
             self.arena.deinit();
             self.allocator.destroy(self);
         }
@@ -122,7 +128,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                     self.allocator.destroy(restored.session);
                 },
                 .deletion => |deletion| deletion.job.destroy(),
-                .unusable, .deletion_postponed => {},
+                .unusable, .deletion_postponed, .deletion_void => {},
             }
         }
 
@@ -149,22 +155,70 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
         }
 
         fn work(self: *Self) void {
-            for (self.options.deletions) |deletion| {
-                if (!self.put(self.prepareDeletion(deletion))) return;
-            }
+            self.loadAll();
+            self.store.close();
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.finished = true;
+        }
+
+        fn loadAll(self: *Self) void {
+            // Without the files of every torrent, nothing may be deleted.
+            var deletions_safe = true;
+            self.listDoomed() catch {
+                deletions_safe = false;
+            };
             for (self.options.hashes) |info_hash| {
-                const item: Item = if (self.restore(info_hash)) |restored|
-                    .{ .torrent = restored }
-                else |err| blk: {
+                const item: Item = if (self.restore(info_hash)) |restored| blk: {
+                    self.spareFilesOf(restored) catch {
+                        deletions_safe = false;
+                    };
+                    break :blk .{ .torrent = restored };
+                } else |err| blk: {
+                    deletions_safe = false;
                     const field = if (err == error.TorrentDamaged) self.store.damaged_field else "";
                     log.warn("torrent {x} is not restored: {t} {s}. It is still in the resume DB", .{ info_hash, err, field });
                     break :blk .{ .unusable = info_hash };
                 };
                 if (!self.put(item)) return;
             }
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.finished = true;
+            for (self.options.deletions) |deletion| {
+                const item: Item = if (deletions_safe) self.prepareDeletion(deletion) else blk: {
+                    log.warn("the files of removed torrent {x} in {s} are not deleted now, because a torrent that may have them too is not restored", .{
+                        deletion.info_hash, deletion.save_path,
+                    });
+                    break :blk .{ .deletion_postponed = deletion.info_hash };
+                };
+                if (!self.put(item)) return;
+            }
+        }
+
+        fn listDoomed(self: *Self) !void {
+            const arena = self.arena.allocator();
+            for (self.options.deletions) |deletion| {
+                // A damaged row is reported when its turn comes.
+                const loaded = Session.loadForSeeding(self.allocator, deletion.metainfo, deletion.save_path) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    continue;
+                };
+                defer loaded.deinit(self.allocator);
+                for (loaded.manifest.files) |file| {
+                    try self.doomed.put(arena, try fs.path.resolve(arena, &.{ deletion.save_path, file.relative_path }), false);
+                }
+            }
+        }
+
+        fn spareFilesOf(self: *Self, restored: Restored) !void {
+            if (self.doomed.count() == 0) return;
+            const loaded = &(restored.session.session orelse return);
+            for ([_][]const u8{ restored.session.save_path, restored.move_target }) |root| {
+                if (root.len == 0) continue;
+                for (loaded.manifest.files) |file| {
+                    const path = try fs.path.resolve(self.allocator, &.{ root, file.relative_path });
+                    defer self.allocator.free(path);
+                    if (self.doomed.getPtr(path)) |claimed| claimed.* = true;
+                }
+            }
         }
 
         /// Returns false if the thread must end.
@@ -181,24 +235,52 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
         }
 
         fn prepareDeletion(self: *Self, deletion: store_mod.PendingDeletion) Item {
-            const job = self.makeDeleteJob(deletion) catch |err| {
+            const made = self.makeDeleteJob(deletion) catch |err| {
                 log.warn("the files of removed torrent {x} in {s} are not deleted now: {t}", .{
                     deletion.info_hash, deletion.save_path, err,
                 });
                 return .{ .deletion_postponed = deletion.info_hash };
             };
+            const job = made orelse {
+                log.info("other torrents have the files of removed torrent {x} in {s}, so they stay", .{ deletion.info_hash, deletion.save_path });
+                return .{ .deletion_void = deletion.info_hash };
+            };
             log.info("deleting the files of removed torrent {x} in {s}", .{ deletion.info_hash, deletion.save_path });
             return .{ .deletion = .{ .info_hash = deletion.info_hash, .job = job } };
         }
 
-        fn makeDeleteJob(self: *Self, deletion: store_mod.PendingDeletion) !*DeleteJob {
+        /// Returns null if there is no file to delete.
+        fn makeDeleteJob(self: *Self, deletion: store_mod.PendingDeletion) !?*DeleteJob {
             try fs.cwd().access(deletion.save_path, .{});
             const loaded = try Session.loadForSeeding(self.allocator, deletion.metainfo, deletion.save_path);
             defer loaded.deinit(self.allocator);
             const files = try self.allocator.alloc(DeleteJob.File, loaded.manifest.files.len);
             defer self.allocator.free(files);
-            for (files, loaded.manifest.files) |*file, entry| file.* = .{ .relative_path = entry.relative_path };
-            return DeleteJob.createForFiles(self.allocator, 0, deletion.save_path, files);
+            var count: usize = 0;
+            var some_exist = false;
+            for (loaded.manifest.files) |entry| {
+                const path = try fs.path.resolve(self.allocator, &.{ deletion.save_path, entry.relative_path });
+                defer self.allocator.free(path);
+                if (self.doomed.get(path) orelse true) continue;
+                files[count] = .{ .relative_path = entry.relative_path };
+                count += 1;
+                if (fs.cwd().access(path, .{})) |_| {
+                    some_exist = true;
+                } else |_| {}
+            }
+            if (count == 0) return null;
+            // An empty directory may be the place of a disk that is missing.
+            // Otherwise the last run died just after it deleted the files, and
+            // their directories may be left.
+            if (!some_exist and try isEmpty(deletion.save_path)) return error.DiskMissing;
+            return try DeleteJob.createForFiles(self.allocator, 0, deletion.save_path, files[0..count]);
+        }
+
+        fn isEmpty(path: []const u8) !bool {
+            var dir = try fs.cwd().openDir(path, .{ .iterate = true });
+            defer dir.close();
+            var entries = dir.iterate();
+            return try entries.next() == null;
         }
 
         fn restore(self: *Self, info_hash: InfoHash) !Restored {
@@ -296,6 +378,8 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             session.baseline_wasted = stats.total_wasted;
             session.saved_totals = stats;
 
+            // Before that no piece can have been written.
+            if (!saved.files_created) return;
             var pieces = try Bitfield.init(self.allocator, session.piece_count);
             _ = self.store.loadPieces(saved.info_hash, &pieces) catch |err| {
                 pieces.deinit(self.allocator);

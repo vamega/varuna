@@ -98,7 +98,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// A file job of this process, and the change that must be on the disk
         /// before it touches a file. null for none.
         const SavedFirst = ?writer_mod.Ticket;
-        const Deletion = struct { job: *DeleteJob, info_hash: [20]u8, saved_first: SavedFirst };
+        const Deletion = struct {
+            job: *DeleteJob,
+            info_hash: [20]u8,
+            saved_first: SavedFirst,
+            /// The torrent had created its files. If the job finds none of them,
+            /// their disk is probably missing, and the next run tries again.
+            files_expected: bool,
+        };
 
         pub const TorrentAddUrlKind = enum {
             magnet,
@@ -317,11 +324,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     .job = deletion.job,
                     .info_hash = deletion.info_hash,
                     .saved_first = null,
+                    // The restorer has looked for the disk.
+                    .files_expected = false,
                 }) catch {
                     deletion.job.destroy();
                     _ = self.deleting.remove(deletion.info_hash);
                 },
                 .deletion_postponed => |info_hash| _ = self.deleting.remove(info_hash),
+                .deletion_void => |info_hash| {
+                    _ = self.deleting.remove(info_hash);
+                    self.saveShared(.{ .deletion_done = info_hash });
+                },
             }
         }
 
@@ -329,6 +342,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = restored.session;
             try self.configureManagedSession(session);
             session.stored = true;
+            session.move_saved = restored.move_target.len > 0;
             try self.dropRemovedLabels(session);
             session.force_start = restored.run_state == .forced;
             try self.sessions.put(&session.info_hash_hex, session);
@@ -379,36 +393,26 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return self.restorer != null or self.starts_waiting;
         }
 
-        /// Open the resume DB and load persisted categories and tags into
-        /// the in-memory stores. Call after setting resume_db_path and before
-        /// accepting API requests.
-        pub fn loadCategoriesAndTags(self: *Self) void {
+        /// Open the resume DB and load persisted categories, tags and bans. Call
+        /// after setting resume_db_path and before accepting API requests. An
+        /// error must stop the start: a list that is not complete would be saved
+        /// as if the user had removed the rest.
+        pub fn loadCategoriesAndTags(self: *Self) !void {
             const db_path = self.resume_db_path orelse return;
-            var db = ResumeDb.open(db_path) catch return;
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var db = try ResumeDb.open(db_path);
             defer db.close();
 
-            // Load categories
-            if (db.loadCategories(self.allocator)) |cats| {
-                for (cats) |cat| {
-                    self.category_store.create(cat.name, cat.save_path) catch {};
-                    // create() dupes the strings, so free the DB copies
-                    self.allocator.free(cat.name);
-                    self.allocator.free(cat.save_path);
-                }
-                self.allocator.free(cats);
-            } else |_| {}
-
-            // Load global tags
-            if (db.loadGlobalTags(self.allocator)) |tags| {
-                for (tags) |tag| {
-                    self.tag_store.create(tag) catch {};
-                    self.allocator.free(tag);
-                }
-                self.allocator.free(tags);
-            } else |_| {}
-
-            // Load ban list from SQLite
-            self.loadBanList(&db);
+            for (try db.loadCategories(arena)) |saved| {
+                self.category_store.create(saved.name, saved.save_path) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.InvalidCategoryName, error.CategoryAlreadyExists => {},
+                };
+            }
+            for (try db.loadGlobalTags(arena)) |tag| try self.tag_store.create(tag);
+            try self.loadBanList(arena, &db);
 
             // Initialize smart ban (per-block peer attribution for hash failures)
             self.initSmartBan();
@@ -1024,7 +1028,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// The point of no return of a removal. Returns the job that deletes the
         /// files, if there are any; it starts when the removal is on the disk, so
-        /// that no torrent without its files comes back after a crash.
+        /// that no torrent without its files comes back after a crash. A full disk
+        /// cannot take the removal before files are gone, so then it does not wait.
+        /// If the daemon dies in that moment, the torrent comes back and says that
+        /// its files are missing.
         fn saveRemovalLocked(self: *Self, session: *TorrentSession, delete_files: bool) !?DeleteJobId {
             const job_id = if (delete_files) try self.prepareDeleteFilesJobLocked(session) else null;
             errdefer if (job_id) |id| self.dropDeletionLocked(id);
@@ -1066,7 +1073,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             errdefer job.destroy();
             try self.deleting.put(session.info_hash, {});
             errdefer _ = self.deleting.remove(session.info_hash);
-            try self.delete_jobs.put(id, .{ .job = job, .info_hash = session.info_hash, .saved_first = null });
+            try self.delete_jobs.put(id, .{
+                .job = job,
+                .info_hash = session.info_hash,
+                .saved_first = null,
+                .files_expected = session.files_created,
+            });
             return id;
         }
 
@@ -1095,7 +1107,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
         fn startDeletionLocked(self: *Self, id: DeleteJobId) void {
             const deletion = self.delete_jobs.get(id) orelse return;
             if (deletion.saved_first) |ticket| switch (self.store_writer.?.status(ticket)) {
-                .waiting => return, // `tickDeleteJobs` tries again.
+                .waiting => {
+                    if (!self.store_writer.?.isDiskFull()) return; // `tickDeleteJobs` tries again.
+                    log.warn("the disk of the resume DB is full. The files of removed torrent {x} are deleted before the removal is saved", .{deletion.info_hash});
+                },
                 .saved => {},
                 .rejected => {
                     log.err("the resume DB still has torrent {x}, so its files stay", .{deletion.info_hash});
@@ -1112,46 +1127,24 @@ pub fn SessionManagerOf(comptime IO: type) type {
         // ── Ban list management ──────────────────────────────
 
         /// Initialize the ban list and load persisted bans from SQLite.
-        fn loadBanList(self: *Self, db: *ResumeDb) void {
-            const bl = self.allocator.create(BanList) catch return;
+        fn loadBanList(self: *Self, arena: std.mem.Allocator, db: *ResumeDb) !void {
+            const addresses = try db.loadBannedIps(arena);
+            const ranges = try db.loadBannedRanges(arena);
+            const bl = try self.allocator.create(BanList);
             bl.* = BanList.init(self.allocator);
 
-            // Load individual bans
-            if (db.loadBannedIps(self.allocator)) |bans| {
-                defer {
-                    for (bans) |item| {
-                        self.allocator.free(item.address);
-                        if (item.reason) |r| self.allocator.free(r);
-                    }
-                    self.allocator.free(bans);
+            for (addresses) |item| {
+                const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
+                _ = bl.banIpStr(item.address, item.reason, source, item.created_at) catch continue;
+            }
+            for (ranges) |item| {
+                const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
+                const text = try std.fmt.allocPrint(arena, "{s}-{s}", .{ item.start_addr, item.end_addr });
+                switch (BanList.parseRange(text) orelse continue) {
+                    .v4 => |r| bl.banRangeV4(r.start, r.end, source) catch {},
+                    .v6 => |r| bl.banRangeV6(r.start, r.end, source) catch {},
                 }
-                for (bans) |item| {
-                    const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
-                    _ = bl.banIpStr(item.address, item.reason, source, item.created_at) catch continue;
-                }
-            } else |_| {}
-
-            // Load ranges
-            if (db.loadBannedRanges(self.allocator)) |ranges| {
-                defer {
-                    for (ranges) |item| {
-                        self.allocator.free(item.start_addr);
-                        self.allocator.free(item.end_addr);
-                    }
-                    self.allocator.free(ranges);
-                }
-                for (ranges) |item| {
-                    const source: BanList.BanSource = if (item.source == 1) .ipfilter else .manual;
-                    const range_str_buf = std.fmt.allocPrint(self.allocator, "{s}-{s}", .{ item.start_addr, item.end_addr }) catch continue;
-                    defer self.allocator.free(range_str_buf);
-                    if (BanList.parseRange(range_str_buf)) |range| {
-                        switch (range) {
-                            .v4 => |r| bl.banRangeV4(r.start, r.end, source) catch {},
-                            .v6 => |r| bl.banRangeV6(r.start, r.end, source) catch {},
-                        }
-                    }
-                }
-            } else |_| {}
+            }
 
             self.ban_list = bl;
 
@@ -1211,6 +1204,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.savePatch(.{ .run_state = .running });
+            if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
             self.startSessionLocked(session, false);
         }
 
@@ -1473,6 +1467,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.stop();
             session.startup_recheck_requested = true;
             session.recreate_files = true;
+            session.move_saved = false;
             session.savePatch(.{
                 .needs_recheck = true,
                 .move_target = "",
@@ -1748,10 +1743,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const manifest_files = try self.allocator.alloc(MoveJob.File, manifest_files_src.len);
             defer self.allocator.free(manifest_files);
+            const extents = if (session.session) |*loaded| loaded.layout.files else &.{};
             for (manifest_files_src, 0..) |file, index| {
                 manifest_files[index] = .{
                     .relative_path = file.relative_path,
                     .length = file.length,
+                    .needed = session.files_created and index < extents.len and session.hasFinishedPieceIn(extents[index]),
                 };
             }
 
@@ -1779,6 +1776,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (was_active) session.pause();
             session.resume_after_move = was_active;
             session.commit_move = false;
+            session.move_saved = true;
 
             // Start on the shared event loop. No completion callback —
             // clients poll for the terminal state and then call commitMoveJob
@@ -1803,7 +1801,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
                 if (!fs.path.isAbsolute(new_path)) return error.DstPathNotAbsolute;
-                if (std.mem.eql(u8, session.save_path, new_path)) return;
+                if (std.mem.eql(u8, session.save_path, new_path)) {
+                    if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
+                    return;
+                }
                 if (session.torrent_bytes.len == 0) {
                     // A magnet link without metadata has no files yet.
                     const path = try self.allocator.dupe(u8, new_path);
@@ -1875,6 +1876,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
                     _ = self.torrent_move_jobs.remove(hash);
                     session.commit_move = false;
+                    session.move_saved = false;
                     if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
                     session.resume_after_move = false;
                     return;
@@ -1912,7 +1914,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var iter = self.torrent_move_jobs.iterator();
             while (iter.next()) |entry| {
                 if (entry.value_ptr.* == id) {
-                    _ = self.torrent_move_jobs.remove(entry.key_ptr.*);
+                    const hash = entry.key_ptr.*;
+                    _ = self.torrent_move_jobs.remove(hash);
+                    if (self.sessions.get(&hash)) |session| session.forgetMove();
                     break;
                 }
             }
@@ -1962,16 +1966,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const session = self.sessions.get(&hash) orelse return;
                 const job = self.move_jobs.get(id) orelse return;
                 const p = job.progress();
-                if (p.state == .succeeded) {
-                    // Nothing is saved: the next run repeats the move, and the
-                    // disk may be there by then.
+                if (countMissingFiles(session, job) > 0) {
+                    // The target stays saved: the next run repeats the move, and
+                    // the disk may be there by then. If the user starts the
+                    // torrent where it is, that ends.
                     session.resume_after_move = false;
                     session.setError("{d} files are neither in {s} nor in {s}. If a disk is missing, connect it and move the torrent again", .{
                         countMissingFiles(session, job), job.src_root, job.dst_root,
                     });
                     return;
                 }
-                session.savePatch(.{ .move_target = "" });
+                session.forgetMove();
                 if (p.files_done > 0) {
                     session.resume_after_move = false;
                     session.startup_recheck_requested = true;
@@ -2020,6 +2025,21 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (iter.next()) |entry| {
                 self.startSavedMove(entry.key_ptr.*, entry.value_ptr.*);
                 entry.value_ptr.*.tickOnEventLoop(&el.io);
+            }
+
+            // A client that started a job itself sees how it ended. The next
+            // start must not repeat it. `endMoveJob` handles the others.
+            var hashes = self.torrent_move_jobs.iterator();
+            while (hashes.next()) |entry| {
+                const session = self.sessions.get(entry.key_ptr) orelse continue;
+                if (session.commit_move or !session.move_saved) continue;
+                const p = self.move_jobs.get(entry.value_ptr.*).?.progress();
+                if (p.state != .failed and p.state != .canceled) continue;
+                session.forgetMove();
+                if (p.files_done == 0) continue;
+                // Some files are at the new place.
+                session.startup_recheck_requested = true;
+                session.savePatch(.{ .needs_recheck = true });
             }
         }
 
@@ -2081,8 +2101,15 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 } else if (p.state != .succeeded) {
                     std.log.warn("delete job {d} completed with state {s}", .{ id, @tagName(p.state) });
                 }
-                // A file that could not be deleted now would not be later either.
-                self.saveShared(.{ .deletion_done = self.delete_jobs.get(id).?.info_hash });
+                const deletion = self.delete_jobs.get(id).?;
+                if (deletion.files_expected and p.files_missing == p.total_files) {
+                    log.warn("the files of removed torrent {x} are not in {s}. If their disk is missing, they are deleted at the next start with it", .{
+                        deletion.info_hash, deletion.job.root,
+                    });
+                } else {
+                    // A file that could not be deleted now would not be later either.
+                    self.saveShared(.{ .deletion_done = deletion.info_hash });
+                }
                 self.dropDeletionLocked(id);
             }
         }
@@ -2741,6 +2768,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.savePatch(.{ .run_state = if (enabled) .forced else .running });
+            if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
             self.startSessionLocked(session, enabled);
         }
 

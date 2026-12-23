@@ -52,6 +52,7 @@ pub const TorrentStoreWriter = struct {
     settled: Ticket = 0,
     rejected: std.ArrayList(Ticket) = .empty,
     stopping: bool = false,
+    disk_full: bool = false,
 
     const Batch = struct {
         arena: std.heap.ArenaAllocator,
@@ -114,6 +115,13 @@ pub const TorrentStoreWriter = struct {
         assert(ticket <= self.submitted);
         if (ticket > self.settled) return .waiting;
         return if (std.mem.findScalar(Ticket, self.rejected.items, ticket) == null) .saved else .rejected;
+    }
+
+    /// Whether changes wait because the disk with the database is full.
+    pub fn isDiskFull(self: *TorrentStoreWriter) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.disk_full;
     }
 
     /// Whether every change is saved or rejected.
@@ -184,6 +192,7 @@ pub const TorrentStoreWriter = struct {
             self.store.apply(changes) catch |err| switch (err) {
                 error.SqliteRejected => return error.SqliteRejected,
                 error.SqliteUnavailable => {
+                    self.setDiskFull(self.store.failure.disk_full);
                     if (failures % failures_per_warning == 0) {
                         log.warn("cannot save torrents to the database: {s}. {d} changes wait, and are lost if the daemon ends now", .{
                             self.store.failureText(), self.countWaiting(),
@@ -196,9 +205,18 @@ pub const TorrentStoreWriter = struct {
                     return error.GivenUp;
                 },
             };
-            if (failures > 0) log.info("torrents are saved again", .{});
+            if (failures > 0) {
+                self.setDiskFull(false);
+                log.info("torrents are saved again", .{});
+            }
             return;
         }
+    }
+
+    fn setDiskFull(self: *TorrentStoreWriter, is_full: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.disk_full = is_full;
     }
 
     fn countWaiting(self: *TorrentStoreWriter) u64 {

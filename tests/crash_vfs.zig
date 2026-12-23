@@ -45,6 +45,15 @@ pub fn arm(after: u32) void {
     changes_seen = 0;
 }
 
+/// `bytes` of the file `name` are on the disk already. Call after `arm`.
+pub fn noteSynced(name: []const u8, bytes: []const u8) !void {
+    const copy = try allocator.dupe(u8, bytes);
+    errdefer allocator.free(copy);
+    const key = try allocator.dupe(u8, name);
+    errdefer allocator.free(key);
+    try synced.putNoClobber(allocator, key, copy);
+}
+
 /// Crash before the next change.
 pub fn crashNow() void {
     mutex.lock();
