@@ -206,6 +206,10 @@ fn crashDuringUpgrade(ending: crash_vfs.Ending) !void {
         \\CREATE TABLE transfer_stats (info_hash BLOB NOT NULL PRIMARY KEY,
         \\  total_uploaded INTEGER NOT NULL DEFAULT 0, total_downloaded INTEGER NOT NULL DEFAULT 0);
         \\INSERT INTO transfer_stats VALUES (x'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 10, 20);
+        \\CREATE TABLE pieces (info_hash BLOB NOT NULL, piece_index INTEGER NOT NULL,
+        \\  completed_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (info_hash, piece_index));
+        \\WITH RECURSIVE p(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM p WHERE i < 999)
+        \\  INSERT INTO pieces (info_hash, piece_index) SELECT x'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', i FROM p;
     ;
     var paths = try Paths.init();
     defer paths.deinit();
@@ -220,6 +224,10 @@ fn crashDuringUpgrade(ending: crash_vfs.Ending) !void {
         try testing.expectEqual(10, stats.total_uploaded);
         try testing.expectEqual(20, stats.total_downloaded);
         try testing.expectEqual(0, stats.total_wasted);
+        var pieces = try Bitfield.init(testing.allocator, 1000);
+        defer pieces.deinit(testing.allocator);
+        // Not of `a`: the first step may be saved, and a torrent starts without pieces.
+        try testing.expectEqual(1000, try db.loadCompletePieces(b, &pieces));
         var store = try TorrentStore.open(paths.found);
         defer store.close();
         try store.apply(steps[0]);

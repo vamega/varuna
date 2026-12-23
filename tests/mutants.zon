@@ -204,8 +204,8 @@
     .{
         .name = "sqlite-replace-no-delete",
         .file = "src/storage/sqlite_backend.zig",
-        .old = "        // the new set hasn't landed yet.\n        _ = begin(self.delete_stmt, &info_hash);",
-        .new = "        // the new set hasn't landed yet.\n        _ = begin(self.delete_stmt, &@as([20]u8, @splat(1)));",
+        .old = "        // the new set hasn't landed yet.\n        self.pieces.clear(&info_hash)",
+        .new = "        // the new set hasn't landed yet.\n        self.pieces.clear(&@as([20]u8, @splat(1)))",
     },
     .{
         .name = "pendingsend-early-release-07f4093",
@@ -835,6 +835,36 @@
         .name = "utp-reset-answers-reset",
         .file = "src/net/utp_manager.zig",
         .old = "if (hdr.packet_type == .st_reset) return null;",
+        .new = "",
+    },
+    .{
+        .name = "many-torrents-added-in-one-pass",
+        .file = "src/rpc/torrent_add.zig",
+        .old = "const part_torrents = 16;",
+        .new = "const part_torrents = 1 << 20;",
+    },
+    .{
+        .name = "upgrade-loses-pieces",
+        .file = "src/storage/piece_sets.zig",
+        .old = "                try sets.save(&row, &info_hash);\n                row = .{};",
+        .new = "                row = .{};",
+    },
+    .{
+        .name = "piece-row-not-read-first",
+        .file = "src/storage/piece_sets.zig",
+        .old = "try self.read(row, info_hash, first);",
+        .new = "row.* = .{ .first_piece = first };",
+    },
+    .{
+        .name = "queue-off-keeps-waiting",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (config.enabled and !enabled) self.starts_waiting = true;",
+        .new = "",
+    },
+    .{
+        .name = "completion-lost-behind-announce",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (event == .completed) self.completion_unconfirmed = true;",
         .new = "",
     },
 }

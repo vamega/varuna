@@ -15,6 +15,7 @@
 const std = @import("std");
 const sqlite = @import("sqlite3.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
+const PieceSets = @import("piece_sets.zig").PieceSets;
 const schema = @import("schema.zig");
 const state_db = @import("state_db.zig");
 
@@ -35,103 +36,31 @@ pub const SqliteBackend = struct {
     pub const QueuePosition = state_db.QueuePosition;
 
     db: *sqlite.Db,
-    insert_stmt: *sqlite.Stmt,
-    query_stmt: *sqlite.Stmt,
-    delete_stmt: *sqlite.Stmt,
+    pieces: PieceSets,
     save_stats_stmt: *sqlite.Stmt,
     load_stats_stmt: *sqlite.Stmt,
 
     pub fn open(path: [*:0]const u8) !SqliteBackend {
         const d = try schema.open(path);
-
-        // Prepare statements
-        var insert_stmt: ?*sqlite.Stmt = null;
-        if (sqlite.sqlite3_prepare_v2(
-            d,
-            "INSERT OR IGNORE INTO pieces (info_hash, piece_index) VALUES (?1, ?2)",
-            -1,
-            &insert_stmt,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_close(d);
-            return error.SqlitePrepareFailed;
-        }
-
-        var query_stmt: ?*sqlite.Stmt = null;
-        if (sqlite.sqlite3_prepare_v2(
-            d,
-            "SELECT piece_index FROM pieces WHERE info_hash = ?1",
-            -1,
-            &query_stmt,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_finalize(insert_stmt.?);
-            _ = sqlite.sqlite3_close(d);
-            return error.SqlitePrepareFailed;
-        }
-
-        var delete_stmt: ?*sqlite.Stmt = null;
-        if (sqlite.sqlite3_prepare_v2(
-            d,
-            "DELETE FROM pieces WHERE info_hash = ?1",
-            -1,
-            &delete_stmt,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_finalize(insert_stmt.?);
-            _ = sqlite.sqlite3_finalize(query_stmt.?);
-            _ = sqlite.sqlite3_close(d);
-            return error.SqlitePrepareFailed;
-        }
-
-        var save_stats_stmt: ?*sqlite.Stmt = null;
-        if (sqlite.sqlite3_prepare_v2(
-            d,
-            "INSERT INTO transfer_stats (info_hash, total_uploaded, total_downloaded, total_wasted) " ++
-                "VALUES (?1, ?2, ?3, ?4) " ++
-                "ON CONFLICT(info_hash) DO UPDATE SET " ++
-                "total_uploaded = ?2, total_downloaded = ?3, total_wasted = ?4",
-            -1,
-            &save_stats_stmt,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_finalize(insert_stmt.?);
-            _ = sqlite.sqlite3_finalize(query_stmt.?);
-            _ = sqlite.sqlite3_finalize(delete_stmt.?);
-            _ = sqlite.sqlite3_close(d);
-            return error.SqlitePrepareFailed;
-        }
-
-        var load_stats_stmt: ?*sqlite.Stmt = null;
-        if (sqlite.sqlite3_prepare_v2(
-            d,
-            "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1",
-            -1,
-            &load_stats_stmt,
-            null,
-        ) != sqlite.SQLITE_OK) {
-            _ = sqlite.sqlite3_finalize(insert_stmt.?);
-            _ = sqlite.sqlite3_finalize(query_stmt.?);
-            _ = sqlite.sqlite3_finalize(delete_stmt.?);
-            _ = sqlite.sqlite3_finalize(save_stats_stmt.?);
-            _ = sqlite.sqlite3_close(d);
-            return error.SqlitePrepareFailed;
-        }
+        errdefer _ = sqlite.sqlite3_close(d);
+        const save_stats_stmt = try sqlite.prepare(d, "INSERT INTO transfer_stats (info_hash, total_uploaded, total_downloaded, total_wasted) " ++
+            "VALUES (?1, ?2, ?3, ?4) " ++
+            "ON CONFLICT(info_hash) DO UPDATE SET " ++
+            "total_uploaded = ?2, total_downloaded = ?3, total_wasted = ?4");
+        errdefer _ = sqlite.sqlite3_finalize(save_stats_stmt);
+        const load_stats_stmt = try sqlite.prepare(d, "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1");
+        errdefer _ = sqlite.sqlite3_finalize(load_stats_stmt);
 
         return .{
             .db = d,
-            .insert_stmt = insert_stmt.?,
-            .query_stmt = query_stmt.?,
-            .delete_stmt = delete_stmt.?,
-            .save_stats_stmt = save_stats_stmt.?,
-            .load_stats_stmt = load_stats_stmt.?,
+            .pieces = try .init(d),
+            .save_stats_stmt = save_stats_stmt,
+            .load_stats_stmt = load_stats_stmt,
         };
     }
 
     pub fn close(self: *SqliteBackend) void {
-        _ = sqlite.sqlite3_finalize(self.insert_stmt);
-        _ = sqlite.sqlite3_finalize(self.query_stmt);
-        _ = sqlite.sqlite3_finalize(self.delete_stmt);
+        self.pieces.deinit();
         _ = sqlite.sqlite3_finalize(self.save_stats_stmt);
         _ = sqlite.sqlite3_finalize(self.load_stats_stmt);
         _ = sqlite.sqlite3_close(self.db);
@@ -159,12 +88,7 @@ pub const SqliteBackend = struct {
 
     /// Record a completed piece.
     pub fn markComplete(self: *SqliteBackend, info_hash: [20]u8, piece_index: u32) !void {
-        _ = begin(self.insert_stmt, &info_hash);
-        _ = sqlite.sqlite3_bind_int(self.insert_stmt, 2, @intCast(piece_index));
-
-        if (!finish(self.insert_stmt)) {
-            return error.SqliteInsertFailed;
-        }
+        try self.markCompleteBatch(info_hash, &.{piece_index});
     }
 
     /// Batch-record multiple completed pieces in a single transaction.
@@ -173,9 +97,7 @@ pub const SqliteBackend = struct {
             return error.SqliteTransactionFailed;
         }
         errdefer _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
-        for (piece_indices) |piece_index| {
-            self.markComplete(info_hash, piece_index) catch return error.SqliteBatchFailed;
-        }
+        self.pieces.add(&info_hash, piece_indices) catch return error.SqliteBatchFailed;
         if (sqlite.sqlite3_exec(self.db, "COMMIT", null, null, null) != sqlite.SQLITE_OK) {
             return error.SqliteCommitFailed;
         }
@@ -193,7 +115,7 @@ pub const SqliteBackend = struct {
     /// would survive in the resume DB and cause incorrect resume state
     /// on the next daemon restart.
     ///
-    /// Empty `piece_indices` clears the pieces table for `info_hash`
+    /// Empty `piece_indices` clears the pieces of `info_hash`
     /// entirely (the post-recheck state of a torrent that lost every
     /// piece on disk). Auxiliary state for the torrent (rate_limits,
     /// share_limits, transfer_stats, etc.) is NOT touched — recheck only
@@ -213,16 +135,8 @@ pub const SqliteBackend = struct {
         // delete and insert share a transaction so a concurrent reader
         // never observes a partial state where stale entries are gone but
         // the new set hasn't landed yet.
-        _ = begin(self.delete_stmt, &info_hash);
-        if (!finish(self.delete_stmt)) {
-            return error.SqliteDeleteFailed;
-        }
-
-        for (piece_indices) |piece_index| {
-            self.markComplete(info_hash, piece_index) catch {
-                return error.SqliteBatchFailed;
-            };
-        }
+        self.pieces.clear(&info_hash) catch return error.SqliteDeleteFailed;
+        self.pieces.add(&info_hash, piece_indices) catch return error.SqliteBatchFailed;
 
         if (sqlite.sqlite3_exec(self.db, "COMMIT", null, null, null) != sqlite.SQLITE_OK) {
             return error.SqliteCommitFailed;
@@ -232,16 +146,9 @@ pub const SqliteBackend = struct {
     /// Load completed pieces into a Bitfield.
     /// Returns the count of pieces loaded.
     pub fn loadCompletePieces(self: *SqliteBackend, info_hash: [20]u8, bitfield: *Bitfield) !u32 {
-        const stmt = begin(self.query_stmt, &info_hash);
-        defer end(stmt);
-
-        var count: u32 = 0;
-        while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
-            const piece_index: u32 = @intCast(sqlite.sqlite3_column_int(stmt, 0));
-            bitfield.set(piece_index) catch continue;
-            count += 1;
-        }
-        return count;
+        const before = bitfield.count;
+        try self.pieces.load(&info_hash, bitfield);
+        return bitfield.count - before;
     }
 
     /// Clear all resume state for a torrent.
@@ -253,11 +160,7 @@ pub const SqliteBackend = struct {
         }
         errdefer _ = sqlite.sqlite3_exec(self.db, "ROLLBACK", null, null, null);
 
-        _ = begin(self.delete_stmt, &info_hash);
-
-        if (!finish(self.delete_stmt)) {
-            return error.SqliteDeleteFailed;
-        }
+        self.pieces.clear(&info_hash) catch return error.SqliteDeleteFailed;
 
         inline for ([_][*:0]const u8{
             "DELETE FROM transfer_stats WHERE info_hash = ?1",

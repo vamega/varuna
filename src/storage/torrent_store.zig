@@ -13,6 +13,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const sqlite = @import("sqlite3.zig");
+const PieceSets = @import("piece_sets.zig").PieceSets;
 const schema = @import("schema.zig");
 const state_db = @import("state_db.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
@@ -188,6 +189,7 @@ pub const LoadError = error{ TorrentNotFound, TorrentDamaged, OutOfMemory } || s
 pub const TorrentStore = struct {
     db: *sqlite.Db,
     statements: std.EnumArray(Query, *sqlite.Stmt),
+    finished: PieceSets,
     /// After `error.TorrentDamaged`: the field that was wrong.
     damaged_field: []const u8 = "",
     /// See `failureText`.
@@ -210,11 +212,12 @@ pub const TorrentStore = struct {
             statements.set(query, try sqlite.prepare(db, query.sql()));
             prepared += 1;
         }
-        return .{ .db = db, .statements = statements };
+        return .{ .db = db, .statements = statements, .finished = try .init(db) };
     }
 
     pub fn close(self: *TorrentStore) void {
         for (self.statements.values) |stmt| _ = sqlite.sqlite3_finalize(stmt);
+        self.finished.deinit();
         _ = sqlite.sqlite3_close(self.db);
         self.* = undefined;
     }
@@ -334,13 +337,7 @@ pub const TorrentStore = struct {
 
     /// Set the finished pieces of a torrent in `pieces`. Returns their number.
     pub fn loadPieces(self: *TorrentStore, info_hash: InfoHash, pieces: *Bitfield) sqlite.Error!u32 {
-        const rows = self.begin(.load_pieces, .{info_hash});
-        defer rows.end();
-        while (try rows.next()) {
-            const piece = std.math.cast(u32, rows.int(0)) orelse continue;
-            // One beyond the end is damage. A piece less is only downloaded again.
-            pieces.set(piece) catch {};
-        }
+        try self.finished.load(&info_hash, pieces);
         return pieces.count;
     }
 
@@ -450,10 +447,10 @@ pub const TorrentStore = struct {
                 .bottom => .queue_bottom,
             }, .{m.info_hash}),
             .swap_in_queue => |pair| try self.swapInQueue(pair[0], pair[1]),
-            .pieces_added => |p| if (try self.exists(p.info_hash)) try self.addPieces(p),
+            .pieces_added => |p| if (try self.exists(p.info_hash)) try self.finished.add(&p.info_hash, p.pieces),
             .pieces_checked => |p| if (try self.exists(p.info_hash)) {
-                try self.run(.clear_pieces, .{p.info_hash});
-                try self.addPieces(p);
+                try self.finished.clear(&p.info_hash);
+                try self.finished.add(&p.info_hash, p.pieces);
                 try self.patchTorrent(p.info_hash, .{ .needs_recheck = false, .unverified_pieces = "" });
             },
             .transfer_stats => |s| if (try self.exists(s.info_hash)) try self.run(.set_stats, .{
@@ -479,7 +476,7 @@ pub const TorrentStore = struct {
         try self.run(.delete_metainfo, .{torrent.info_hash});
         // Pieces of an earlier life of this torrent. Its files may be gone or
         // elsewhere, so only a check can say what is there.
-        try self.run(.clear_pieces, .{torrent.info_hash});
+        try self.finished.clear(&torrent.info_hash);
         // The files belong to this torrent now.
         try self.run(.delete_deletion, .{torrent.info_hash});
 
@@ -557,10 +554,10 @@ pub const TorrentStore = struct {
         // A magnet link without metadata has no files, and no row to copy.
         if (delete_files) try self.run(.add_deletion, .{info_hash});
         inline for (.{
-            .delete_torrent, .delete_metainfo, .clear_pieces,       .delete_stats,
-            .delete_tags,    .delete_category, .delete_rate_limits, .delete_share_limits,
-            .delete_v2_hash, .delete_trackers,
+            .delete_torrent,     .delete_metainfo,     .delete_stats,   .delete_tags,     .delete_category,
+            .delete_rate_limits, .delete_share_limits, .delete_v2_hash, .delete_trackers,
         }) |query| try self.run(query, .{info_hash});
+        try self.finished.clear(&info_hash);
         const hex = std.fmt.bytesToHex(info_hash, .lower);
         try self.run(.delete_queue_position, .{Text{ .bytes = &hex }});
     }
@@ -594,10 +591,6 @@ pub const TorrentStore = struct {
 
     fn exists(self: *TorrentStore, info_hash: InfoHash) sqlite.Error!bool {
         return try self.queueRank(info_hash) != null;
-    }
-
-    fn addPieces(self: *TorrentStore, change: Change.Pieces) sqlite.Error!void {
-        for (change.pieces) |piece| try self.run(.add_piece, .{ change.info_hash, @as(i64, piece) });
     }
 
     // ── Statements ────────────────────────────────────────
@@ -705,7 +698,6 @@ const Query = enum {
     load_rate_limits,
     load_share_limits,
     load_trackers,
-    load_pieces,
     load_stats,
     pending_deletions,
     rank,
@@ -722,7 +714,6 @@ const Query = enum {
     set_rate_limits,
     set_share_limits,
     add_tracker,
-    add_piece,
     set_stats,
     add_deletion,
     delete_deletion,
@@ -736,7 +727,6 @@ const Query = enum {
     delete_v2_hash,
     delete_trackers,
     delete_queue_position,
-    clear_pieces,
     save_category,
     remove_category,
     clear_category,
@@ -758,7 +748,6 @@ const Query = enum {
             .load_rate_limits => "SELECT dl_limit, ul_limit FROM rate_limits WHERE info_hash = ?1",
             .load_share_limits => "SELECT ratio_limit, seeding_time_limit, completion_on FROM share_limits WHERE info_hash = ?1",
             .load_trackers => "SELECT url, tier, action, orig_url FROM tracker_overrides WHERE info_hash = ?1 ORDER BY tier, url",
-            .load_pieces => "SELECT piece_index FROM pieces WHERE info_hash = ?1",
             .load_stats => "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1",
             .pending_deletions => "SELECT id, info_hash, save_path, metainfo FROM pending_deletions ORDER BY id",
             .rank => "SELECT queue_rank FROM torrents WHERE info_hash = ?1",
@@ -784,7 +773,6 @@ const Query = enum {
                 "ratio_limit = COALESCE(?2, ratio_limit), seeding_time_limit = COALESCE(?3, seeding_time_limit), " ++
                 "completion_on = COALESCE(?4, completion_on)",
             .add_tracker => "INSERT OR REPLACE INTO tracker_overrides (info_hash, url, tier, action, orig_url) VALUES (?1, ?2, ?3, ?4, ?5)",
-            .add_piece => "INSERT OR IGNORE INTO pieces (info_hash, piece_index) VALUES (?1, ?2)",
             .save_category => "INSERT OR REPLACE INTO categories (name, save_path) VALUES (?1, ?2)",
             .remove_category => "DELETE FROM categories WHERE name = ?1",
             .clear_category => "DELETE FROM torrent_categories WHERE category = ?1",
@@ -810,7 +798,6 @@ const Query = enum {
             .delete_v2_hash => "DELETE FROM info_hash_v2 WHERE info_hash = ?1",
             .delete_trackers => "DELETE FROM tracker_overrides WHERE info_hash = ?1",
             .delete_queue_position => "DELETE FROM queue_positions WHERE info_hash_hex = ?1",
-            .clear_pieces => "DELETE FROM pieces WHERE info_hash = ?1",
         };
     }
 
