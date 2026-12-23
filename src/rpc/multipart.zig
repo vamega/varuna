@@ -106,9 +106,9 @@ pub fn parse(allocator: std.mem.Allocator, content_type: []const u8, body: []con
         const data_start = pos;
         const next_boundary = findBoundaryInData(body, pos, delim_prefix, boundary) orelse body.len;
 
-        // Strip trailing \r\n before boundary
+        // Strip trailing \r\n before boundary, but not the one that ends the headers
         var data_end = next_boundary;
-        if (data_end >= 2 and body[data_end - 2] == '\r' and body[data_end - 1] == '\n') {
+        if (data_end >= data_start + 2 and body[data_end - 2] == '\r' and body[data_end - 1] == '\n') {
             data_end -= 2;
         }
 
@@ -325,6 +325,15 @@ test "parse rejects missing boundary" {
 test "parse rejects body with no parts" {
     const result = parse(std.testing.allocator, "multipart/form-data; boundary=xxx", "no boundary here");
     try std.testing.expectError(ParseError.NoParts, result);
+}
+
+test "a part that ends with its headers is empty" {
+    const headers = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n";
+    for ([_][]const u8{ headers, headers ++ "--x--", headers ++ "\r\n--x--" }) |body| {
+        const parts = try parse(std.testing.allocator, "multipart/form-data; boundary=x", body);
+        defer freeParts(std.testing.allocator, parts);
+        try std.testing.expectEqualStrings("", parts[0].data);
+    }
 }
 
 test "isMultipart detects content type" {
