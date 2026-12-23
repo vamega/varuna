@@ -558,8 +558,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             _: io_interface.Result,
         ) io_interface.CallbackAction {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
-            // `deinit` has closed the descriptor, which ends the poll.
-            if (self.signal_fd < 0) return .disarm;
             const signal = @import("signal.zig");
             self.signal_pending = false;
             if (self.signal_fd < 0) return .disarm; // closed by `deinit`
