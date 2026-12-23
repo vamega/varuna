@@ -55,9 +55,16 @@ pub const Metainfo = struct {
     /// There is one file, and it is in a folder. See `isMultiFile`.
     lone_file_has_folder: bool = false,
 
+    /// The zero bytes after the last file.
+    padding_at_end: u64 = 0,
+
     pub const File = struct {
         length: u64,
         path: []const []const u8,
+        /// The zero bytes between the file before this one and this one. They
+        /// come from the padding files (BEP 47), which are not in `files`: the
+        /// pieces have these bytes, but the disk does not.
+        padding_before: u64 = 0,
     };
 
     pub fn pieceCount(self: Metainfo) !u32 {
@@ -118,9 +125,9 @@ pub const Metainfo = struct {
     }
 
     pub fn totalSize(self: Metainfo) u64 {
-        var total: u64 = 0;
+        var total = self.padding_at_end;
         for (self.files) |file| {
-            total += file.length;
+            total += file.padding_before + file.length;
         }
         return total;
     }
@@ -214,9 +221,10 @@ pub fn parseWithOptions(
 
     // v1 file list: required for v1, populated from v1 fields for hybrid
     var files: []Metainfo.File = &.{};
+    var padding_at_end: u64 = 0;
     if (version == .v1 or version == .hybrid) {
         files = if (bencode.dictGet(info, "files")) |value|
-            try parseMultiFileList(allocator, try expectList(value))
+            try parseMultiFileList(allocator, try expectList(value), &padding_at_end)
         else
             try parseSingleFileList(allocator, try expectU64(try getRequired(info, "length")), name);
     }
@@ -248,10 +256,12 @@ pub fn parseWithOptions(
 
     // Offsets in a file are signed 64-bit numbers, and rounding the size up to a
     // piece must not overflow either. Two such numbers always fit in 64 bits.
-    var total: u64 = 0;
+    var total = padding_at_end;
     for (files) |file| {
-        total += file.length;
-        if (total > std.math.maxInt(i64)) return error.TorrentTooLarge;
+        for ([_]u64{ file.padding_before, file.length }) |part| {
+            if (total > std.math.maxInt(i64) - part) return error.TorrentTooLarge;
+            total += part;
+        }
     }
 
     // v2 info-hash (SHA-256)
@@ -299,6 +309,7 @@ pub fn parseWithOptions(
         .pieces = pieces,
         .private = if (bencode.dictGet(info, "private")) |v| (try expectU64(v)) == 1 else false,
         .files = files,
+        .padding_at_end = padding_at_end,
         .version = version,
         .info_hash_v2 = info_hash_v2,
         .file_tree_v2 = file_tree_v2,
@@ -444,28 +455,44 @@ fn parseSingleFileList(
 fn parseMultiFileList(
     allocator: std.mem.Allocator,
     values: []const bencode.Value,
+    padding_at_end: *u64,
 ) ![]Metainfo.File {
-    var files = try allocator.alloc(Metainfo.File, values.len);
-    var initialized: usize = 0;
+    var files: std.ArrayList(Metainfo.File) = try .initCapacity(allocator, values.len);
     errdefer {
-        for (files[0..initialized]) |file| {
-            allocator.free(file.path);
-        }
-        allocator.free(files);
+        for (files.items) |file| allocator.free(file.path);
+        files.deinit(allocator);
     }
 
-    for (values, 0..) |value, index| {
+    var padding: u64 = 0;
+    for (values) |value| {
         const entry = try expectDict(value);
         const length = try expectU64(try getRequired(entry, "length"));
-        const path = try parsePath(allocator, try expectList(try getRequired(entry, "path")));
-        files[index] = .{
+        if (isPadding(entry)) {
+            padding = std.math.add(u64, padding, length) catch return error.TorrentTooLarge;
+            continue;
+        }
+        files.appendAssumeCapacity(.{
             .length = length,
-            .path = path,
-        };
-        initialized += 1;
+            .path = try parsePath(allocator, try expectList(try getRequired(entry, "path"))),
+            .padding_before = padding,
+        });
+        padding = 0;
     }
+    if (values.len > 0 and files.items.len == 0) return error.EmptyTorrentData;
+    if (padding > std.math.maxInt(i64)) return error.TorrentTooLarge;
 
-    return files;
+    padding_at_end.* = padding;
+    return files.toOwnedSlice(allocator);
+}
+
+/// BEP 47. BitComet marks its padding files only by their name.
+fn isPadding(file: []const bencode.Value.Entry) bool {
+    if (bencode.dictGet(file, "attr")) |attr| {
+        if (attr == .bytes and std.mem.findScalar(u8, attr.bytes, 'p') != null) return true;
+    }
+    const path = expectList(bencode.dictGet(file, "path") orelse return false) catch return false;
+    return path.len > 0 and path[path.len - 1] == .bytes and
+        std.mem.startsWith(u8, path[path.len - 1].bytes, "_____padding_file_");
 }
 
 fn parsePath(
@@ -821,4 +848,41 @@ test "no url-list or httpseeds produces empty slices" {
 
     try std.testing.expectEqual(@as(usize, 0), meta.url_list.len);
     try std.testing.expectEqual(@as(usize, 0), meta.http_seeds.len);
+}
+
+test "padding files are not files" {
+    const torrent = "d4:infod5:filesl" ++
+        "d4:attr1:p6:lengthi2ee" ++ // needs no path
+        "d6:lengthi3e4:pathl5:alphaee" ++
+        "d4:attr2:hp6:lengthi4e4:pathl4:.pad1:4ee" ++
+        "d6:lengthi5e4:pathl6:folder23:_____padding_file_0_abcee" ++
+        "d4:attr1:x6:lengthi6e4:pathl1:peee" ++
+        "4:name4:root12:piece lengthi16e6:pieces40:" ++ @as([40]u8, @splat('h')) ++ "ee";
+    const meta = try parse(std.testing.allocator, torrent);
+    defer freeMetainfo(std.testing.allocator, meta);
+    try std.testing.expectEqual(2, meta.files.len);
+    try std.testing.expectEqualStrings("alpha", meta.files[0].path[0]);
+    try std.testing.expectEqualStrings("p", meta.files[1].path[0]);
+    try std.testing.expectEqual(2, meta.files[0].padding_before);
+    try std.testing.expectEqual(9, meta.files[1].padding_before);
+    try std.testing.expectEqual(0, meta.padding_at_end);
+    try std.testing.expectEqual(20, meta.totalSize());
+}
+
+test "one file with padding after it has a folder" {
+    const head = "d4:infod5:filesl";
+    const tail = "e4:name4:root12:piece lengthi16e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee";
+    const meta = try parse(std.testing.allocator, head ++ "d6:lengthi3e4:pathl1:aeed4:attr1:p6:lengthi13ee" ++ tail);
+    defer freeMetainfo(std.testing.allocator, meta);
+    try std.testing.expect(meta.isMultiFile());
+    try std.testing.expectEqual(13, meta.padding_at_end);
+
+    // Nothing but padding, and more of it than fits.
+    const largest = "9223372036854775807";
+    const padding = "d4:attr1:p6:lengthi" ++ largest ++ "ee";
+    for ([_]struct { []const u8, anyerror }{
+        .{ head ++ "d4:attr1:p6:lengthi13ee" ++ tail, error.EmptyTorrentData },
+        .{ head ++ "d6:lengthi1e4:pathl1:aeed4:attr1:p6:lengthi" ++ largest ++ "ee" ++ tail, error.TorrentTooLarge },
+        .{ head ++ padding ++ padding ++ padding ++ "d6:lengthi1e4:pathl1:aee" ++ tail, error.TorrentTooLarge },
+    }) |case| try std.testing.expectError(case[1], parse(std.testing.allocator, case[0]));
 }

@@ -465,56 +465,10 @@ pub const RealHasher = struct {
         var success = true;
         for (0..job.piece_count) |i| {
             const global_piece = job.first_piece + @as(u32, @intCast(i));
-            const piece_size = job.layout.pieceSize(global_piece) catch {
+            hashes[i] = hashFilePiece(self.allocator, job, global_piece) catch {
                 success = false;
                 break;
             };
-            const leaf_count = job.layout.v2LeafCount(global_piece) catch unreachable; // it has a size
-
-            const buf = self.allocator.alloc(u8, piece_size) catch {
-                success = false;
-                break;
-            };
-            defer self.allocator.free(buf);
-
-            // v2 pieces are file-aligned: always exactly 1 span
-            var span_buf: [8]Layout.Span = undefined;
-            const spans = job.layout.mapPiece(global_piece, &span_buf) catch {
-                success = false;
-                break;
-            };
-
-            var total_read: usize = 0;
-            for (spans) |span| {
-                if (span.file_index >= job.shared_fds.len) {
-                    success = false;
-                    break;
-                }
-                const fd = job.shared_fds[span.file_index];
-                if (fd < 0) {
-                    success = false;
-                    break;
-                }
-
-                const dest = buf[span.piece_offset..][0..span.length];
-                const n = posix.pread(fd, dest, span.file_offset) catch {
-                    success = false;
-                    break;
-                };
-                if (n != span.length) {
-                    success = false;
-                    break;
-                }
-                total_read += n;
-            }
-
-            if (!success) break;
-            if (total_read != piece_size) {
-                success = false;
-                break;
-            }
-
-            hashes[i] = merkle.pieceHash(buf, leaf_count);
         }
 
         if (!success) {
@@ -532,6 +486,19 @@ pub const RealHasher = struct {
             .file_index = job.file_index,
             .piece_hashes = hashes,
         });
+    }
+
+    /// The v2 hash of a piece on the disk. It covers one file, without the
+    /// padding that the piece of a hybrid torrent has after its end.
+    fn hashFilePiece(allocator: std.mem.Allocator, job: MerkleJob, piece_index: u32) ![32]u8 {
+        var span_buf: [8]Layout.Span = undefined;
+        const spans = try job.layout.mapPiece(piece_index, &span_buf);
+        if (spans.len != 1 or spans[0].file_index >= job.shared_fds.len) return error.NotOneFile;
+        const span = spans[0];
+        const buf = try allocator.alloc(u8, span.length);
+        defer allocator.free(buf);
+        if (try posix.pread(job.shared_fds[span.file_index], buf, span.file_offset) != buf.len) return error.EndOfFile;
+        return merkle.pieceHash(buf, try job.layout.v2LeafCount(piece_index));
     }
 
     /// Push a Merkle result onto the result queue (called from worker thread).
@@ -776,64 +743,14 @@ pub const SimHasher = struct {
         var success = true;
         for (0..job.piece_count) |i| {
             const global_piece = job.first_piece + @as(u32, @intCast(i));
-            const piece_size = job.layout.pieceSize(global_piece) catch {
-                success = false;
-                break;
-            };
-            const leaf_count = job.layout.v2LeafCount(global_piece) catch unreachable; // it has a size
-
-            const buf = self.allocator.alloc(u8, piece_size) catch {
-                success = false;
-                break;
-            };
-            defer self.allocator.free(buf);
-
-            var span_buf: [8]Layout.Span = undefined;
-            const spans = job.layout.mapPiece(global_piece, &span_buf) catch {
-                success = false;
-                break;
-            };
-
-            var total_read: usize = 0;
-            var span_failed = false;
-            for (spans) |span| {
-                if (span.file_index >= job.shared_fds.len) {
-                    span_failed = true;
-                    break;
-                }
-                const fd = job.shared_fds[span.file_index];
-                if (fd < 0) {
-                    span_failed = true;
-                    break;
-                }
-
-                if (self.shouldInjectMerklePreadFault()) {
-                    span_failed = true;
-                    break;
-                }
-
-                const dest = buf[span.piece_offset..][0..span.length];
-                const n = posix.pread(fd, dest, span.file_offset) catch {
-                    span_failed = true;
-                    break;
-                };
-                if (n != span.length) {
-                    span_failed = true;
-                    break;
-                }
-                total_read += n;
-            }
-
-            if (span_failed) {
+            if (self.shouldInjectMerklePreadFault()) {
                 success = false;
                 break;
             }
-            if (total_read != piece_size) {
+            hashes[i] = RealHasher.hashFilePiece(self.allocator, job, global_piece) catch {
                 success = false;
                 break;
-            }
-
-            hashes[i] = merkle.pieceHash(buf, leaf_count);
+            };
         }
 
         if (!success) {
@@ -1277,6 +1194,32 @@ test "merkle job hashes file pieces from disk" {
         swap_buf.clearRetainingCapacity();
     }
     try std.testing.expect(got_result);
+}
+
+test "the v2 hash of a hybrid torrent does not cover the padding" {
+    var tmp_dir = fs.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const file = try tmp_dir.dir.createFile("a", .{ .read = true });
+    defer file.close();
+    const block = 16 * 1024;
+    const content: [2 * block + 10]u8 = @splat('A');
+    try file.writeAll(&content);
+    var files = [_]Layout.File{.{ .length = content.len, .torrent_offset = 0, .first_piece = 0, .end_piece_exclusive = 1, .path = &.{} }};
+    const layout = Layout{ .piece_length = 4 * block, .piece_count = 1, .total_size = 4 * block, .files = &files, .version = .hybrid };
+    const hash = try RealHasher.hashFilePiece(std.testing.allocator, .{
+        .torrent_id = 0,
+        .file_index = 0,
+        .first_piece = 0,
+        .piece_count = 1,
+        .layout = &layout,
+        .shared_fds = &.{file.handle},
+    }, 0);
+    // BEP 52: the leaves after the end of the file are zero, not hashes of zeros.
+    var leaves: [4][32]u8 = @splat(@splat(0));
+    for (leaves[0..3], 0..) |*leaf, i| leaf.* = merkle.hashLeaf(content[i * block .. @min((i + 1) * block, content.len)]);
+    var tree = try merkle.MerkleTree.fromPieceHashes(std.testing.allocator, &leaves);
+    defer tree.deinit();
+    try std.testing.expectEqual(tree.root(), hash);
 }
 
 test "merkle job returns null hashes on bad fd" {

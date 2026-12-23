@@ -15,5 +15,6 @@ test {
     _ = queue_manager;
     _ = session_manager;
     _ = systemd;
+    _ = torrent_restorer;
     _ = torrent_session;
 }

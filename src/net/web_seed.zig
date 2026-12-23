@@ -234,7 +234,7 @@ pub const WebSeedManager = struct {
         var next: usize = 0;
 
         for (self.files, 0..) |file, file_idx| {
-            const file_start = running_offset;
+            const file_start = running_offset + file.padding_before;
             const file_end = file_start + file.length;
             running_offset = file_end;
 
@@ -263,7 +263,8 @@ pub const WebSeedManager = struct {
     /// Compute the byte ranges for a contiguous run of pieces starting at
     /// `first_piece` with `piece_count` pieces. For single-file torrents this
     /// produces a single range. For multi-file torrents it produces one range
-    /// per file that the run spans.
+    /// per file that the run spans. The parts of a run without a range are
+    /// padding (BEP 47), which is zero and which no server has.
     ///
     /// The returned `MultiPieceRange.length` and `buf_offset` are u32 to match
     /// the rest of the web-seed handler pipeline (the `run_buf` allocation is
@@ -312,10 +313,9 @@ pub const WebSeedManager = struct {
         // Multi-file: the piece run may span multiple files.
         var running_offset: u64 = 0;
         var next: usize = 0;
-        var buf_offset: u32 = 0;
 
         for (self.files, 0..) |file, file_idx| {
-            const file_start = running_offset;
+            const file_start = running_offset + file.padding_before;
             const file_end = file_start + file.length;
             running_offset = file_end;
 
@@ -335,10 +335,9 @@ pub const WebSeedManager = struct {
                 .file_index = @intCast(file_idx),
                 .range_start = overlap_start - file_start,
                 .range_end = overlap_end - file_start - 1,
-                .buf_offset = buf_offset,
+                .buf_offset = @intCast(overlap_start - run_start),
                 .length = length,
             };
-            buf_offset += length;
             next += 1;
         }
 

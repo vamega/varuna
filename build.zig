@@ -1108,6 +1108,17 @@ pub fn build(b: *std.Build) void {
     const test_transfer_step = b.step("test-transfer", "Run single-process piece transfer integration test");
     test_transfer_step.dependOn(&run_transfer_tests.step);
 
+    const padding_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/padding_files_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &varuna_import,
+        }),
+    });
+    const run_padding_tests = b.addRunArtifact(padding_tests);
+    b.step("test-padding", "Transfer and check torrents with padding files (BEP 47)").dependOn(&run_padding_tests.step);
+
     // ── Seed-serve-after-freePieces regression test ─────────
     // Reproduces the freePieces() bug from commit a4579e9: a seeder that
     // has called Session.freePieces() must still serve REQUESTs. Without
