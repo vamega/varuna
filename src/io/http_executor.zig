@@ -1414,6 +1414,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .slots = slots,
                 .max_concurrent = 1,
                 .max_per_host = 1,
+                .max_response_size = 1024,
                 .dns_resolver = try DnsResolver.init(allocator, .{}),
                 .deferred_jobs = std.ArrayList(Job).empty,
             };
@@ -1649,6 +1650,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .slots = slots,
                 .max_concurrent = 1,
                 .max_per_host = 1,
+                .max_response_size = 1024,
                 .dns_resolver = try initDnsResolver(allocator, &io, .{}),
                 .deferred_jobs = std.ArrayList(Job).empty,
             };
