@@ -21,6 +21,6 @@
 
 ## Remaining Issues
 
-- Two bugs are open; see Known Issues in `STATUS.md`.
+- Three bugs are open; see Known Issues in `STATUS.md`.
 - Hostile requests, disk errors, bad peers, v2 torrents, uTP, DHT and web seeds are not simulated yet.
 - When a change moves the timing, a fixed seed of `test-sim-daemon` may lose an event. `--pick` names new ones.

@@ -439,6 +439,7 @@ pub const Run = struct {
                 const value = values[r.uintLessThan(usize, values.len)];
                 const which = r.uintLessThan(u8, 3);
                 if (r.boolean()) {
+                    if (e.tag != null and e.progress == 0 and !self.options.known.cleared_settings) return;
                     e.up_limit = r.intRangeAtMost(u64, 100_000, 10_000_000);
                     if (e.tag) |old| client.post("/api/v2/torrents/removeTags", "hashes={s}&tags=t{d}", .{ &t.hex, old });
                     e.tag = r.uintLessThan(u32, 1000);
