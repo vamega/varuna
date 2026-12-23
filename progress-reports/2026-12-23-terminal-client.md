@@ -18,9 +18,29 @@ libvaxis, pinned by commit and hash. Five libraries were built and tested with Z
 | First frame, one cursor move | 1097, 255 bytes | 1304, 411 bytes |
 | Contributors | more than 75 | 8 |
 
-zigtui, tui.zig and tui-zig are younger and smaller. libvaxis can draw into memory without a terminal, which the snapshot tests use.
+zigtui, tui.zig and tui-zig are younger. libvaxis can draw into memory without a terminal, which the snapshot tests use.
 
 Ghostty's emulator reads the output in the harness. It shares no code with libvaxis except the Unicode tables.
+
+### tui.zig
+
+The main screen and the remove dialog were later written a second time with muhammad-fiaz/tui.zig 0.1.0 (commit bf8b75e), on the same `model.State`. The code was an experiment and is not in the repository. ReleaseSafe, same torrents:
+
+| | libvaxis | tui.zig |
+|---|---|---|
+| First frame, one cursor move, 120x36 | 11857, 1282 bytes | 12788, 1340 bytes |
+| Building one frame, 120x36 | about 0.35 ms | 1.2 to 2.9 ms |
+| Program without the network part | 6.9 MB | 6.4 MB |
+| ESC in a name | passed on; `text.zig` removes it | dropped |
+| Invalid byte such as 0x9b, direction override after a letter | passed on; `text.zig` replaces them | passed on |
+| Width of characters | Unicode tables, asks the terminal for its method | ranges written by hand |
+| Events from other threads | `Loop.postEvent` | none, `pollEvent` waits for the keyboard only |
+| Terminal after a signal or panic | needs `terminal.zig` | not restored, needs the same code |
+
+- tui.zig has the better widgets: table, tabs, key and value list, sparkline and popup worked as they are. Its cells own their text, so frames need no second arena.
+- Its table wants a row for every item. A jump to the end of 10,000 rows took 82 ms, so the experiment passed only the rows in view.
+- It reads only the first 4 KiB of the environment on Linux without libc. With a larger one, such as in a Nix shell, it missed `COLORTERM` and fell back to 16 colours.
+- We stay with libvaxis: the widgets save little code here, and the event loop and the character widths would be ours to repair.
 
 ## Design
 
