@@ -5,7 +5,7 @@ info:
     for compatibility with WebUI clients (qui, Flood, VueTorrent).
     Includes Varuna-specific extensions marked with [Varuna extension].
   title: Varuna WebAPI
-  version: '2.9.3'
+  version: '2.11.4'
   contact:
     name: Varuna
 servers:
@@ -496,8 +496,7 @@ components:
           const: 1500
         free_space_on_disk:
           type: integer
-          const: 107374182400
-          description: Temporary 100 GiB placeholder while statfs-style support is considered
+          description: Free space of the default save path; 100 GiB if unknown
         total_peer_connections:
           type: integer
           description: Current global peer connection count
@@ -629,7 +628,7 @@ paths:
       summary: Get WebAPI version
       responses:
         '200':
-          description: Returns "2.9.3"
+          description: Returns 2.11.4
           content:
             text/plain:
               schema:
@@ -640,7 +639,7 @@ paths:
       summary: Get application version
       responses:
         '200':
-          description: Returns "v5.0.0"
+          description: Returns v5.1.4
           content:
             text/plain:
               schema:

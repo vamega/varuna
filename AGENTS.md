@@ -102,7 +102,7 @@ Reference repos under `reference-codebases/`:
 - `libxev` - mitchellh/libxev
 - `zio` - lalinsky/zio
 
-Before you hand over a change, run `zig build verify` (about 1 to 3 minutes; `-- --full` runs every check). It prints one line for each check with its result, time and log, and exits non-zero if one fails. It also compiles what `zig build` and `zig build test` leave out: the terminal client, the soak test, and the epoll and macOS code. A new build step must be added to `src/automation/verify.zig`, either to run or to leave out with a reason. A `known bug` is a check that a daemon bug fails today; it turns into a failure when the bug is fixed, and then its `known_bug` mark must go.
+Before you hand over a change, run `zig build verify` (about 1 to 3 minutes on 12 cores; `-- --full` runs every check, and a machine with fewer than 4 cores gets the smaller `-- --small` set). It prints one line for each check with its result, time and log, and exits non-zero if one fails. It also compiles what `zig build` and `zig build test` leave out: the terminal client, the soak test, and the epoll and macOS code. A new build step must be added to `src/automation/verify.zig`, either to run or to leave out with a reason. A `known bug` is a check that a daemon bug fails today; it turns into a failure when the bug is fixed, and then its `known_bug` mark must go.
 
 Core commands:
 - `zig build verify`
@@ -220,5 +220,7 @@ Linux + io_uring is the design focus. Private-tracker BEPs come before public-tr
 Alternate IO backends exist for narrow reasons:
 - `epoll` (`src/io/epoll_posix_io.zig`, `src/io/epoll_mmap_io.zig`) — for users who want to run varuna inside a container or sandbox that blocks the `io_uring` syscalls.
 - `kqueue` (`src/io/kqueue_*.zig`) — for development on macOS only.
+
+The mmap variants (`epoll_mmap`, `kqueue_mmap`) do not isolate disk failures. A failed page read, a full disk behind a sparse file, or a file truncated by another program raises SIGBUS in the `memcpy`, and that kills the whole daemon. The other backends get an error code and stop only the affected torrent. Use `epoll_posix` when `io_uring` is not available.
 
 These are not the primary deployment target. New daemon I/O code must still use the ring (see io_uring Policy); the alternate backends ride on the same `EventLoopOf(...)` contract surface so they pick up new behavior automatically when the contract is implemented correctly.

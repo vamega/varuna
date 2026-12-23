@@ -12,7 +12,9 @@ const checks = @import("checks.zig");
 const swarm_scenarios = @import("swarm_scenarios.zig");
 const harness = @import("harness.zig");
 
-const Mode = enum { quick, full };
+/// `small` is for a machine with few cores. It takes no swarms with many daemons
+/// and only type-checks the programs that it does not run.
+const Mode = enum { small, quick, full };
 
 /// Steps that `verify` runs under another name.
 const run_otherwise = [_][]const u8{ "install", "test-scenarios", "test-automation", "test-ctl", "check-all", "compile-all", "build-tui", "install-tui-screen" };
@@ -104,32 +106,44 @@ const left_out = [_]LeftOut{
 };
 
 pub fn run(shell: *Shell, args: []const []const u8) !void {
-    var mode: Mode = .quick;
+    const cores = std.Thread.getCpuCount() catch 1;
+    var mode: Mode = if (cores < 4) .small else .quick;
     var zig_exe: []const u8 = "zig";
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--full")) {
             mode = .full;
+        } else if (std.mem.eql(u8, args[i], "--quick")) {
+            mode = .quick;
+        } else if (std.mem.eql(u8, args[i], "--small")) {
+            mode = .small;
         } else if (std.mem.eql(u8, args[i], "--zig-exe") and i + 1 < args.len) {
             i += 1;
             zig_exe = args[i];
         } else if (std.mem.eql(u8, args[i], "--check-steps")) {
             return try checkSteps(shell, zig_exe);
         } else {
-            std.debug.print("unknown argument: {s}\nusage: zig build verify [-- --full]\n", .{args[i]});
+            std.debug.print("unknown argument: {s}\nusage: zig build verify [-- --small | --quick | --full]\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
-    const title = if (mode == .full) "verify, full" else "verify, quick (-- --full runs every check)";
+    const title = switch (mode) {
+        .small => "verify, small, the default below 4 cores (-- --quick and -- --full run more)",
+        .quick => "verify, quick (-- --full runs every check)",
+        .full => "verify, full",
+    };
     try checks.run(shell, title, try checksFor(shell, zig_exe, mode), .{
         .log_dir = try checks.newLogDir(shell, "verify"),
-        .jobs = try shell.envInt(usize, "JOBS", 6),
+        .jobs = try shell.envInt(usize, "JOBS", if (mode == .small) 1 else @min(6, @max(1, cores / 2))),
+        .timeout_seconds = if (mode == .small) 3600 else 900,
     });
 }
 
 const List = struct {
     shell: *Shell,
     zig_exe: []const u8,
+    /// Compile one program at a time, for the memory that it takes.
+    one_job: bool,
     items: std.ArrayList(checks.Check) = .empty,
 
     fn command(self: *List, name: []const u8, argv: []const []const u8) !void {
@@ -139,7 +153,11 @@ const List = struct {
 
     fn zigBuild(self: *List, name: []const u8, args: []const []const u8) !void {
         const arena = self.shell.arena.allocator();
-        try self.command(name, try std.mem.concat(arena, []const u8, &.{ &.{ self.zig_exe, "build" }, args }));
+        try self.command(name, try std.mem.concat(arena, []const u8, &.{ &.{ self.zig_exe, "build" }, if (self.one_job) &.{"-j1"} else &.{}, args }));
+    }
+
+    fn last(self: *List) *checks.Check {
+        return &self.items.items[self.items.items.len - 1];
     }
 
     fn step(self: *List, name: []const u8) !void {
@@ -148,42 +166,49 @@ const List = struct {
 };
 
 fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Check {
-    var list: List = .{ .shell = shell, .zig_exe = zig_exe };
-
-    // Without these programs, no other check means anything.
-    try list.zigBuild("programs", &.{ "install", "compile-all", "-Dtui=harness" });
-    list.items.items[0].needed = true;
+    var list: List = .{ .shell = shell, .zig_exe = zig_exe, .one_job = mode == .small };
+    if (mode == .small) {
+        try list.zigBuild("programs", &.{"install"});
+        list.items.items[0].needed = true;
+        try list.zigBuild("types", &.{ "check-all", "-Dtui=harness" });
+    } else {
+        // Without these programs, no other check means anything.
+        try list.zigBuild("programs", &.{ "install", "compile-all", "-Dtui=harness" });
+        list.items.items[0].needed = true;
+    }
 
     try list.command("format", &.{ zig_exe, "fmt", "--check", "build.zig", "build", "src", "tests" });
     try list.command("steps", &.{ try checks.selfPath(shell), "verify", "--zig-exe", zig_exe, "--check-steps" });
+
+    try list.step("test");
+    try list.step("test-tui");
+    try list.step("test-ctl-e2e");
+    // Each of these fails if a daemon leaks, panics or exits with an error.
+    try list.step("test-swarm");
+    try list.step("test-daemon-seed");
+    try list.step("test-web-seed-e2e");
+    try list.step("test-api-compat");
+    list.last().programs = &.{"qbittorrent-nox"};
+    list.last().alone = true;
+    if (mode == .small) return list.items.items;
 
     // Code that the default options leave out of the build.
     try list.zigBuild("macos-types", &.{ "check-all", "-Dtarget=aarch64-macos", "-Dtls=none" });
     try list.zigBuild("epoll-posix-types", &.{ "check-all", "-Dio=epoll_posix" });
     try list.zigBuild("epoll-mmap-types", &.{ "check-all", "-Dio=epoll_mmap" });
     try list.zigBuild("options-types", &.{ "check-all", "-Ddns=custom", "-Dcrypto=stdlib", "-Dtls=none" });
-
-    try list.step("test");
     try list.zigBuild("test-dns-cares", &.{ "test-dns-cares", "-Ddns=c_ares", "-Dcares=system" });
-    try list.step("test-tui");
     try list.step("test-tui-pty");
-    try list.step("test-ctl-e2e");
-
-    // Each ends with a failure if a daemon leaks, panics or exits with an error.
-    try list.step("test-swarm");
     try list.step("test-daemon-swarm");
-    try list.step("test-daemon-seed");
     try list.step("test-selective-download");
-    try list.step("test-web-seed-e2e");
     try list.items.appendSlice(shell.arena.allocator(), try swarm_scenarios.checkList(shell));
-    // Add `test-api-compat` here.
+    if (mode == .quick) return list.items.items;
 
-    if (mode == .full) {
-        try list.step("test-swarm-backends");
-        try list.step("test-large-transfer");
-        try list.step("soak-test");
-        try list.step("test-qbittorrent");
-    }
+    try list.step("test-swarm-backends");
+    try list.step("test-large-transfer");
+    try list.step("soak-test");
+    try list.step("test-qbittorrent");
+    list.last().programs = &.{"qbittorrent-nox"};
     return list.items.items;
 }
 

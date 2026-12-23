@@ -4,6 +4,36 @@ Varuna implements a subset of the [qBittorrent WebAPI v2](https://github.com/qbi
 
 This document tracks which endpoints are implemented, which return placeholder data, and which are explicitly unsupported.
 
+## What Was Tested
+
+`zig build test-api-compat` starts varuna and `qbittorrent-nox`, drives both with the same client, and compares what the client sees. Run it in `nix develop .#performance-tools`; without `qbittorrent-nox` or the Python library it prints `SKIPPED`. Nothing leaves the loopback interface.
+
+- Last run against qBittorrent 5.1.4 (WebAPI 2.11.4) with `qbittorrent-api` 2025.11.1. varuna reports the same two versions.
+- The client is `scripts/api_compat_client.py`. It uses the library, plus plain requests in the form that Sonarr, Radarr and qui send. Those three programs themselves were not run.
+- No torrent has peers in this check, so it does not compare speeds, peer lists, or the change from download to seed. `zig build test-swarm` moves real data.
+
+### Accepted differences
+
+The list is in `src/automation/api_compat.zig`. Any other difference fails the check, except fields that only varuna has. In short:
+
+- Preferences for features that varuna lacks are missing. Some defaults differ.
+- Alternative speed limits give 501.
+- `connection_status` is `connected` whenever the event loop runs. varuna does not test whether peers can reach it.
+- `priority` is 0 while queueing is off, and seeds have a place in the queue.
+- `downloaded`, and `ratio` with it, includes data that was on disk already.
+- `time_active` includes the time that a torrent was stopped.
+- The `eta` of a seed does not predict its share limit.
+- There is no limit on inactive seeding.
+- `setLocation` to a directory that cannot be created gives 200, and the daemon logs the error.
+- If a move ends halfway, the torrent gets the state `error`, and `error_msg` says how many files moved. Only varuna has this field, so the check ignores it.
+
+### Not in the check
+
+- `skip_checking`, `contentLayout`, `autoTMM`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored. Existing files are not checked on add, so start a recheck to use them.
+- `torrents/delete` gives 409 while the files of the torrent are moving.
+- A magnet link is added and listed, but it never fetches its metadata. This is a known bug outside `src/rpc/`.
+- qBittorrent 5.3.1 (WebAPI 2.16) was compared once. It differs further: a login gives 204, a wrong password 401, a duplicate torrent 409, and there are new fields for tracker errors and share limit actions.
+
 ## Implemented Endpoints
 
 ### Auth
@@ -15,8 +45,8 @@ This document tracks which endpoints are implemented, which return placeholder d
 ### App
 | Endpoint | Status |
 |---|---|
-| `GET /api/v2/app/webapiVersion` | Full (returns "2.9.3") |
-| `GET /api/v2/app/version` | Full (returns "v5.0.0") |
+| `GET /api/v2/app/webapiVersion` | Full (returns `2.11.4` as plain text) |
+| `GET /api/v2/app/version` | Full (returns `v5.1.4`) |
 | `GET /api/v2/app/buildInfo` | Full |
 | `GET /api/v2/app/preferences` | Full (40+ fields) |
 | `POST /api/v2/app/setPreferences` | Full (form + JSON) |
@@ -41,11 +71,12 @@ This document tracks which endpoints are implemented, which return placeholder d
 ### Torrents
 | Endpoint | Status |
 |---|---|
-| `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data) |
+| `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data). Varuna extension: `error_msg` says why a torrent is in the `error` state (empty otherwise); also in `/sync/maindata` |
 | `POST /api/v2/torrents/add` | Full (multipart + raw, newline-separated magnet and HTTP(S) `.torrent` URLs via `urls`) |
 | `POST /api/v2/torrents/delete` | Full (with --delete-files) |
-| `POST /api/v2/torrents/pause` | Full |
-| `POST /api/v2/torrents/resume` | Full |
+| `POST /api/v2/torrents/stop`, `pause` | Full |
+| `POST /api/v2/torrents/start`, `resume` | Full; also retries a torrent in the `error` state |
+| `GET /api/v2/torrents/count` | Full |
 | `GET /api/v2/torrents/properties` | Full (scrape-based peers/seeds totals, v2 info-hash, creation_date, qBittorrent-style derived stats) |
 | `GET /api/v2/torrents/files` | Full (index, availability, piece_range) |
 | `GET /api/v2/torrents/trackers` | Full (with msg field) |
@@ -53,11 +84,13 @@ This document tracks which endpoints are implemented, which return placeholder d
 | `POST /api/v2/torrents/setSequentialDownload` | Full |
 | `POST /api/v2/torrents/setDownloadLimit` | Full |
 | `POST /api/v2/torrents/setUploadLimit` | Full |
-| `GET /api/v2/torrents/downloadLimit` | Full |
-| `GET /api/v2/torrents/uploadLimit` | Full |
-| `POST /api/v2/torrents/forceReannounce` | Full |
+| `GET /api/v2/torrents/downloadLimit` | Full (object from hash to limit) |
+| `GET /api/v2/torrents/uploadLimit` | Full (object from hash to limit) |
+| `POST /api/v2/torrents/reannounce`, `forceReannounce` | Full |
+| `GET /api/v2/torrents/webseeds` | Full |
+| `POST /api/v2/torrents/toggleFirstLastPiecePrio` | Full |
 | `POST /api/v2/torrents/recheck` | Full |
-| `POST /api/v2/torrents/setLocation` | **Deprecated, returns 400.** qBittorrent's contract returns synchronously after the move completes — that holds the RPC handler thread for arbitrary time on cross-filesystem moves of multi-GB torrent data, and the original implementation issued userspace `posix.read` / `posix.write` in a copy loop. Varuna refuses to honour the sync contract; clients should use `POST /api/v2/varuna/torrents/move` (see [Varuna Extensions](#varuna-extensions) below). |
+| `POST /api/v2/torrents/setLocation` | Full. Starts the move and returns, as in qBittorrent. The path changes when the move is done. For progress and cancellation use `POST /api/v2/varuna/torrents/move` (see [Varuna Extensions](#varuna-extensions) below). |
 | `POST /api/v2/torrents/setSuperSeeding` | Full |
 | `POST /api/v2/torrents/addTrackers` | Full |
 | `POST /api/v2/torrents/removeTrackers` | Full |
@@ -65,7 +98,7 @@ This document tracks which endpoints are implemented, which return placeholder d
 | `GET /api/v2/torrents/connDiagnostics` | Full (Varuna extension) |
 | `POST /api/v2/torrents/rename` | Full |
 | `POST /api/v2/torrents/toggleSequentialDownload` | Full |
-| `POST /api/v2/torrents/setAutoManagement` | 501 — auto-management requires per-category save paths, post-completion move hooks (io_uring), and PieceStore mapping updates. Use `POST /api/v2/varuna/torrents/move` manually or automate via `varuna-ctl move`. |
+| `POST /api/v2/torrents/setAutoManagement` | `enable=false` does nothing. `enable=true` gives 501 — auto-management requires per-category save paths, post-completion move hooks (io_uring), and PieceStore mapping updates. Use `POST /api/v2/varuna/torrents/move` manually or automate via `varuna-ctl move`. |
 | `POST /api/v2/torrents/setForceStart` | Full (bypasses queue limits) |
 | `GET /api/v2/torrents/pieceStates` | Full |
 | `GET /api/v2/torrents/pieceHashes` | Full (v1 only) |
@@ -99,6 +132,7 @@ either path affect the same underlying file.
 | `POST /api/v2/torrents/deleteTags` | Full |
 | `POST /api/v2/torrents/addTags` | Full |
 | `POST /api/v2/torrents/removeTags` | Full |
+| `POST /api/v2/torrents/setTags` | Full |
 
 Selective-download completion uses qBittorrent/libtorrent-compatible
 accounting. When all wanted pieces are complete but some unwanted pieces
@@ -123,13 +157,9 @@ for the design rationale.
 
 ### Async file-move
 
-The async file-move endpoint replaces the qBittorrent-compatible
-`POST /api/v2/torrents/setLocation` path, which has been deprecated
-because its synchronous semantics are incompatible with the daemon's
-performance guarantees. Cross-filesystem moves of multi-GB torrent data
-can hold the calling thread for arbitrary time; the new endpoint
-returns immediately with a job id, copies on a worker thread, and
-exposes progress via polling.
+`setLocation` starts the same job and commits it by itself. This endpoint
+returns a job id, so a client can follow the progress, cancel, and decide when
+to commit.
 
 | Endpoint | Status |
 |---|---|
@@ -153,11 +183,10 @@ on the io_uring backend today because Linux exposes no native io_uring
 opcode for it; a backend-owned threadpool version is only a future
 profiling-driven option.
 
-## Remaining Placeholder Values
+## Derived Values
 
-| Field | Location | Status |
-|---|---|---|
-| `free_space_on_disk` | sync/maindata server_state | Temporary placeholder: reports 100 GiB. Real filesystem free-space reporting is still being considered. A future implementation should refer to qBittorrent PR [#8217](https://github.com/qbittorrent/qBittorrent/pull/8217): keep a cached value with an expiry, refresh it from a background/blocking operation when a WebAPI request observes stale data, and debounce concurrent requests so they do not submit duplicate free-space lookups. |
+`free_space_on_disk` is the free space of the default save path, read at most
+every 10 seconds. It is 100 GiB if the filesystem does not answer.
 
 Implemented derived fields: `total_wasted`, `dl_speed_avg`, `up_speed_avg`,
 `total_peer_connections`, `availability`, and `popularity`.
@@ -174,13 +203,16 @@ These endpoints are explicitly out of scope for Varuna.
 
 ## Unsupported -- Could Be Added Later
 
-These endpoints are not implemented but could be added if there is demand.
+These endpoints do nothing useful yet but could be added if there is demand.
 
 | Endpoint | Notes |
 |---|---|
-| `POST /api/v2/torrents/toggleFirstLastPiecePrio` | First/last piece priority for streaming. Sequential mode covers the main use case. |
-| `/api/v2/log/*` | Log retrieval endpoints. |
+| `/api/v2/log/*` | Always an empty list. varuna logs to stderr. |
+| `/api/v2/torrentcreator/*`, `/api/v2/app/getDirectoryContent`, `/api/v2/app/sendTestEmail` | 404. |
 
 ## Error Handling for Unknown Paths
 
 Varuna returns HTTP 404 with `{"error":"not found"}` for any API path that does not match a known endpoint. This applies to all unsupported endpoints listed above. Unauthenticated requests to any endpoint (except login) receive HTTP 403.
+
+A GET request to an endpoint that changes torrents receives HTTP 405.
+Unknown torrents in a list of hashes are skipped, as in qBittorrent.

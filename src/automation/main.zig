@@ -37,6 +37,7 @@ const wallNow = harness.wallNow;
 const wallTimestamp = harness.wallTimestamp;
 const writeDaemonConfig = harness.writeDaemonConfig;
 const writeTrackerConfig = harness.writeTrackerConfig;
+const api_compat = @import("api_compat.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
@@ -304,6 +305,8 @@ pub fn main(init: std.process.Init) !void {
         try runE2eDownloads(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "docker-conformance")) {
         try runDockerConformance(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "api-compat")) {
+        try api_compat.run(&shell, args[2..]);
     } else {
         std.debug.print("unknown automation command: {s}\n", .{args[1]});
         printUsage();
@@ -344,6 +347,7 @@ fn printUsage() void {
         \\  selective-download run selective file priority integration scenario
         \\  e2e-downloads  run public-torrent daemon e2e checks
         \\  docker-conformance run Docker qBittorrent cross-client tests
+        \\  api-compat     compare the WebAPI with qBittorrent's
         \\
         \\real-torrents useful options:
         \\  --duration <seconds>      default 600
@@ -1638,7 +1642,8 @@ fn runCtl(shell: *Shell) !void {
 
     const hash = "0102030405060708091011121314151617181920";
     const save_path = try shell.path(&.{ work_dir, "a&b+c" });
-    try ctlExpect(shell, work_dir, &.{ "add", "--magnet", "magnet:?xt=urn:btih:" ++ hash ++ "&dn=AT%26T&tr=http%3A%2F%2F127.0.0.1%3A1%2Fa", "--save-path", save_path }, "ok");
+    const magnet = "magnet:?xt=urn:btih:" ++ hash ++ "&dn=AT%26T&tr=http%3A%2F%2F127.0.0.1%3A1%2Fa";
+    try ctlExpect(shell, work_dir, &.{ "add", "--magnet", magnet, "--save-path", save_path }, "Ok.");
     try ctlExpect(shell, work_dir, &.{ "status", hash }, "\"name\":\"AT&T\"");
     try ctlExpect(shell, work_dir, &.{ "status", hash }, save_path);
 
@@ -1647,7 +1652,8 @@ fn runCtl(shell: *Shell) !void {
     try ctlExpect(shell, work_dir, &.{ "import-banlist", list }, "\"imported\":2");
 
     for ([_][]const []const u8{
-        &.{ "pause", "0000000000000000000000000000000000000000" },
+        &.{ "properties", "0000000000000000000000000000000000000000" },
+        &.{ "add", "--magnet", magnet },
         &.{ "--password", "a b&c=%41", "version" },
         &.{ "version", "extra" },
         &.{ "shutdown", "--timeout", "soon" },
@@ -2063,6 +2069,7 @@ test {
     _ = @import("checks.zig");
     _ = @import("verify.zig");
     _ = @import("harness.zig");
+    _ = api_compat;
 }
 
 test "swarm ports follow the port base only when one is set" {

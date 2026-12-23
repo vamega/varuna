@@ -339,13 +339,15 @@ pub const RealHasher = struct {
     /// Returns true if there are pending jobs, in-flight hashes, or unread results.
     /// Called from the event loop thread to decide whether draining is complete.
     pub fn hasPendingWork(self: *RealHasher) bool {
-        if (self.in_flight.load(.acquire) > 0) return true;
+        // In the order in which a job moves, so that none is missed while a
+        // worker takes it from the queue or hands in its result.
         {
             self.queue_mutex.lock();
             defer self.queue_mutex.unlock();
             if (self.pending_jobs.items.len > 0) return true;
             if (self.merkle_jobs.items.len > 0) return true;
         }
+        if (self.in_flight.load(.acquire) > 0) return true;
         {
             self.result_mutex.lock();
             defer self.result_mutex.unlock();

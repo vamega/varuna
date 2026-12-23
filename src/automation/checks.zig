@@ -10,7 +10,14 @@ pub const Check = struct {
     argv: []const []const u8,
     /// Runs before the others. They are skipped if it fails.
     needed: bool = false,
+    /// Runs after the others, by itself, because its result depends on timing.
+    alone: bool = false,
+    /// Programs that must be on PATH. Without them the check is not run.
+    programs: []const []const u8 = &.{},
 };
+
+/// A check that cannot do its work prints this at the start of a line.
+pub const skipped_mark = "SKIPPED";
 
 pub const Options = struct {
     log_dir: []const u8,
@@ -24,6 +31,7 @@ pub const known_bug_mark = "KNOWN BUG";
 const Outcome = struct {
     status: enum { passed, known_bug, failed, timed_out, skipped } = .failed,
     seconds: f64 = 0,
+    missing: ?[]const u8 = null,
 };
 
 /// Fails if any check fails. A known bug does not count as a failure.
@@ -50,6 +58,9 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
             slot.* = try std.Thread.spawn(.{}, work, .{ shell, checks, logs, outcomes, &next, options.timeout_seconds });
         }
         for (threads[0..jobs]) |slot| slot.join();
+        for (checks, logs, outcomes) |check, log, *outcome| {
+            if (check.alone) outcome.* = tryOne(shell, check, log, options.timeout_seconds);
+        }
     } else for (checks, outcomes) |check, *outcome| {
         if (!check.needed) outcome.status = .skipped;
     }
@@ -67,6 +78,7 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
         }
         std.debug.print("  {s:<9} {s:<34} {d:>6.1} s  {s}\n", .{ statusName(outcome.status), check.name, outcome.seconds, log });
         printReasons(log, outcome.status);
+        if (outcome.missing) |program| std.debug.print("            needs {s}, which is not on PATH; use `nix develop .#performance-tools`\n", .{program});
     }
     std.debug.print("{s}: {d} passed, {d} failed, {d} with a known bug, {d} not run, in {d:.0} s\n", .{
         if (failed == 0) "OK" else "FAILED", checks.len - failed - known - skipped, failed, known, skipped, Shell.nowSeconds() - begin,
@@ -95,11 +107,14 @@ fn work(
     while (true) {
         const i = next.fetchAdd(1, .monotonic);
         if (i >= checks.len) return;
-        if (!checks[i].needed) outcomes[i] = tryOne(shell, checks[i], logs[i], timeout_seconds);
+        if (!checks[i].needed and !checks[i].alone) outcomes[i] = tryOne(shell, checks[i], logs[i], timeout_seconds);
     }
 }
 
 fn tryOne(shell: *Shell, check: Check, log: []const u8, timeout_seconds: u32) Outcome {
+    for (check.programs) |program| {
+        if (!isOnPath(shell, program)) return .{ .status = .skipped, .missing = program };
+    }
     return runOne(shell, check, log, timeout_seconds) catch |err| {
         std.debug.print("{s} could not run: {t}\n", .{ check.name, err });
         return .{};
@@ -132,12 +147,27 @@ fn runOne(shell: *Shell, check: Check, log_path: []const u8, timeout_seconds: u3
     return .{
         .seconds = seconds,
         .status = switch (term.exited) {
-            0 => if (hasLine(log_path, isKnownBug)) .known_bug else .passed,
+            0 => if (hasLine(log_path, isKnownBug)) .known_bug else if (hasLine(log_path, isSkipped)) .skipped else .passed,
             // The exit codes of `timeout` for TERM and for KILL.
             124, 137 => .timed_out,
             else => .failed,
         },
     };
+}
+
+fn isOnPath(shell: *Shell, program: []const u8) bool {
+    var dirs = std.mem.tokenizeScalar(u8, shell.env.get("PATH") orelse "", ':');
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    while (dirs.next()) |dir| {
+        const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, program }) catch continue;
+        fs.cwd().access(path, .{}) catch continue;
+        return true;
+    }
+    return false;
+}
+
+fn isSkipped(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, skipped_mark);
 }
 
 fn isKnownBug(line: []const u8) bool {
@@ -162,7 +192,8 @@ fn hasLine(path: []const u8, matches: *const fn ([]const u8) bool) bool {
 
 fn printReasons(path: []const u8, status: @FieldType(Outcome, "status")) void {
     const matches: *const fn ([]const u8) bool = switch (status) {
-        .passed, .timed_out, .skipped => return,
+        .passed, .timed_out => return,
+        .skipped => isSkipped,
         .known_bug => isKnownBug,
         // Some programs only print what is wrong, such as `zig fmt --check`.
         .failed => if (hasLine(path, isReason)) isReason else isText,
@@ -225,4 +256,17 @@ test "a needed check that fails stops the others" {
         .{ .name = "build", .argv = &.{ "/bin/sh", "-c", "exit 1" }, .needed = true },
     }, .{ .log_dir = dir, .jobs = 2 }));
     try testing.expectError(error.FileNotFound, fs.cwd().access(marker, .{}));
+}
+
+test "a check that cannot run does not count as passed" {
+    var shell = try Shell.initForTest(testing.allocator, testing.io);
+    defer shell.deinit();
+    try shell.env.put("PATH", "/nonexistent");
+    var log: [128]u8 = undefined;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.bufPrint(&log, ".zig-cache/tmp/{s}/log", .{tmp.sub_path});
+    const outcome = tryOne(&shell, .{ .name = "x", .argv = &.{"/bin/true"}, .programs = &.{"qbittorrent-nox"} }, path, 5);
+    try testing.expectEqual(.skipped, outcome.status);
+    try testing.expectEqualStrings("qbittorrent-nox", outcome.missing.?);
 }

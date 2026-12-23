@@ -7,26 +7,26 @@ const Clock = @import("../runtime/clock.zig").Clock;
 const TorrentState = @import("../daemon/torrent_session.zig").State;
 const TorrentStats = @import("../daemon/torrent_session.zig").Stats;
 const json_body = @import("json_body.zig");
+const http_text = @import("../net/http_text.zig");
 
 pub const seconds_per_month: i64 = 2_629_746;
 
-/// Map Varuna's internal torrent state to qBittorrent-compatible state strings.
-/// qui and Flood read these values to determine torrent status, icon, and label.
-///
-/// qBittorrent state reference (from qui's torrent-state-utils.ts):
-///   downloading, metaDL, allocating, stalledDL, queuedDL, checkingDL, forcedDL,
-///   uploading, stalledUP, queuedUP, checkingUP, forcedUP,
-///   pausedDL, pausedUP, stoppedDL, stoppedUP,
-///   error, missingFiles, checkingResumeData, moving
-pub fn torrentStateString(state: TorrentState, progress: f64) []const u8 {
-    return switch (state) {
-        .downloading => if (progress >= 1.0) "uploading" else "downloading",
-        .seeding => "uploading",
-        .paused => if (progress >= 1.0) "pausedUP" else "pausedDL",
-        .stopped => if (progress >= 1.0) "stoppedUP" else "stoppedDL",
-        .queued => if (progress >= 1.0) "queuedUP" else "queuedDL",
-        .checking => if (progress >= 1.0) "checkingUP" else "checkingDL",
-        .metadata_fetching => "metaDL",
+/// qBittorrent's value for an unknown time: 100 days in seconds.
+pub const unknown_eta: u64 = 8_640_000;
+
+/// The state name in qBittorrent 5. Clients choose the status, icon and label
+/// from it. A torrent that is ready but moves no data is "stalled".
+pub fn torrentStateString(stat: TorrentStats) []const u8 {
+    const complete = stat.progress >= 1.0;
+    if (stat.moving) return "moving";
+    return switch (stat.state) {
+        .downloading, .seeding => if (complete or stat.state == .seeding)
+            if (stat.force_start) "forcedUP" else if (stat.upload_speed > 0) "uploading" else "stalledUP"
+        else if (stat.force_start) "forcedDL" else if (stat.download_speed > 0) "downloading" else "stalledDL",
+        .paused, .stopped => if (complete) "stoppedUP" else "stoppedDL",
+        .queued => if (complete) "queuedUP" else "queuedDL",
+        .checking => if (complete) "checkingUP" else "checkingDL",
+        .metadata_fetching => if (stat.force_start) "forcedMetaDL" else "metaDL",
         .@"error" => "error",
     };
 }
@@ -43,11 +43,9 @@ pub fn popularity(ratio: f64, active_seconds: i64) f64 {
     return ratio / active_months;
 }
 
-/// Build content_path: save_path/torrent_name.
-/// For single-file torrents this is the full file path; for multi-file
-/// torrents this is the directory path (torrent name is the directory name).
+/// Join the save path and the name of a file or folder. Empty without a name.
 pub fn buildContentPath(allocator: std.mem.Allocator, save_path: []const u8, name: []const u8) ![]const u8 {
-    if (name.len == 0) return try allocator.dupe(u8, save_path);
+    if (name.len == 0) return allocator.dupe(u8, "");
 
     const needs_sep = save_path.len > 0 and save_path[save_path.len - 1] != '/';
     const sep: []const u8 = if (needs_sep) "/" else "";
@@ -55,36 +53,30 @@ pub fn buildContentPath(allocator: std.mem.Allocator, save_path: []const u8, nam
     return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ save_path, sep, name });
 }
 
-/// Build a magnet URI from info-hash hex, display name, and primary tracker URL.
-pub fn buildMagnetUri(allocator: std.mem.Allocator, info_hash_hex: []const u8, name: []const u8, tracker: []const u8) ![]const u8 {
-    var uri = std.ArrayList(u8).empty;
-    errdefer uri.deinit(allocator);
+/// Build a magnet URI. `size` is left out if it is null.
+pub fn buildMagnetUri(
+    allocator: std.mem.Allocator,
+    info_hash_hex: []const u8,
+    name: []const u8,
+    size: ?u64,
+    trackers: []const []const u8,
+) ![]const u8 {
+    var uri: std.Io.Writer.Allocating = .init(allocator);
+    errdefer uri.deinit();
+    const w = &uri.writer;
 
-    try uri.appendSlice(allocator, "magnet:?xt=urn:btih:");
-    try uri.appendSlice(allocator, info_hash_hex);
-
+    try w.print("magnet:?xt=urn:btih:{s}", .{info_hash_hex});
     if (name.len > 0) {
-        try uri.appendSlice(allocator, "&dn=");
-        try percentEncode(allocator, &uri, name);
+        try w.writeAll("&dn=");
+        try http_text.percentEncode(w, name);
+    }
+    if (size) |bytes| try w.print("&xl={d}", .{bytes});
+    for (trackers) |tracker| {
+        try w.writeAll("&tr=");
+        try http_text.percentEncode(w, tracker);
     }
 
-    if (tracker.len > 0) {
-        try uri.appendSlice(allocator, "&tr=");
-        try percentEncode(allocator, &uri, tracker);
-    }
-
-    return uri.toOwnedSlice(allocator);
-}
-
-/// Percent-encode a string for use in a magnet URI.
-pub fn percentEncode(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), input: []const u8) !void {
-    for (input) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
-            try buf.append(allocator, c);
-        } else {
-            try buf.print(allocator, "%{X:0>2}", .{c});
-        }
-    }
+    return uri.toOwnedSlice();
 }
 
 /// Format a BEP 52 v2 info-hash (32-byte SHA-256) as a 64-character lowercase
@@ -104,11 +96,10 @@ fn writeField(writer: anytype, key: []const u8, value: anytype) !void {
 const TorrentJsonBody = struct {
     stat: TorrentStats,
     include_partial_seed: bool,
-    qbt_state: []const u8,
     content_path: []const u8,
+    root_path: []const u8,
     magnet_uri: []const u8,
     infohash_v2: []const u8,
-    now: i64,
     time_active: i64,
     wanted_size: u64,
     amount_left: u64,
@@ -118,13 +109,15 @@ const TorrentJsonBody = struct {
         const stat = self.stat;
 
         try writer.beginObject();
-        try writeField(writer, "name", stat.name);
+        try writeField(writer, "name", json_body.text(stat.name));
         try writeField(writer, "hash", stat.info_hash_hex[0..]);
         try writeField(writer, "infohash_v1", stat.info_hash_hex[0..]);
         try writeField(writer, "infohash_v2", self.infohash_v2);
-        try writeField(writer, "state", self.qbt_state);
+        try writeField(writer, "state", torrentStateString(stat));
+        // Varuna extension: why the torrent is in the "error" state.
+        try writeField(writer, "error_msg", stat.error_msg orelse "");
         try writeField(writer, "size", self.wanted_size);
-        try writeField(writer, "total_size", stat.total_size);
+        try writeField(writer, "total_size", if (stat.has_metadata) @as(i64, @intCast(stat.total_size)) else -1);
         try writeField(writer, "progress", json_body.Fixed4{ .value = stat.progress });
         try writeField(writer, "dlspeed", stat.download_speed);
         try writeField(writer, "upspeed", stat.upload_speed);
@@ -134,28 +127,37 @@ const TorrentJsonBody = struct {
         try writeField(writer, "num_incomplete", stat.scrape_incomplete);
         try writeField(writer, "added_on", stat.added_on);
         try writeField(writer, "completion_on", self.completion_on);
-        try writeField(writer, "save_path", stat.save_path);
-        try writeField(writer, "content_path", self.content_path);
+        try writeField(writer, "save_path", json_body.text(stat.save_path));
+        try writeField(writer, "content_path", json_body.text(self.content_path));
+        try writeField(writer, "root_path", json_body.text(self.root_path));
         try writeField(writer, "download_path", "");
         try writeField(writer, "pieces_have", stat.pieces_have);
         try writeField(writer, "pieces_num", stat.pieces_total);
         try writeField(writer, "dl_limit", stat.dl_limit);
         try writeField(writer, "up_limit", stat.ul_limit);
-        try writeField(writer, "eta", stat.eta);
+        try writeField(writer, "eta", stat.eta orelse unknown_eta);
         try writeField(writer, "ratio", json_body.Fixed4{ .value = stat.ratio });
         try writeField(writer, "seq_dl", stat.sequential_download);
-        try writeField(writer, "private", stat.is_private);
-        try writeField(writer, "f_l_piece_prio", false);
-        try writeField(writer, "force_start", false);
+        try writeField(writer, "private", if (stat.has_metadata) stat.is_private else null);
+        try writeField(writer, "f_l_piece_prio", stat.first_last_piece_prio);
+        try writeField(writer, "force_start", stat.force_start);
+        try writeField(writer, "has_metadata", stat.has_metadata);
+        try writeField(writer, "comment", json_body.text(stat.comment));
+        try writeField(writer, "created_by", json_body.text(stat.created_by));
+        try writeField(writer, "creation_date", stat.creation_date orelse -1);
+        try writeField(writer, "piece_size", if (stat.has_metadata) @as(i64, stat.piece_size) else -1);
+        try writeField(writer, "total_wasted", stat.total_wasted);
+        try writeField(writer, "connections_count", stat.peers_connected);
+        try writeField(writer, "connections_limit", stat.connections_limit);
         try writeField(writer, "super_seeding", stat.super_seeding);
         if (self.include_partial_seed) {
             try writeField(writer, "partial_seed", stat.partial_seed);
         }
         try writeField(writer, "auto_tmm", false);
-        try writeField(writer, "category", stat.category);
-        try writeField(writer, "tags", stat.tags);
-        try writeField(writer, "tracker", stat.tracker);
-        try writeField(writer, "trackers_count", stat.trackers_count);
+        try writeField(writer, "category", json_body.text(stat.category));
+        try writeField(writer, "tags", json_body.text(stat.tags));
+        try writeField(writer, "tracker", json_body.text(if (stat.trackers.len > 0) stat.trackers[0] else ""));
+        try writeField(writer, "trackers_count", stat.trackers.len);
         try writeField(writer, "amount_left", self.amount_left);
         try writeField(writer, "completed", stat.bytes_downloaded);
         try writeField(writer, "downloaded", stat.total_downloaded);
@@ -164,17 +166,21 @@ const TorrentJsonBody = struct {
         try writeField(writer, "uploaded_session", stat.total_uploaded);
         try writeField(writer, "time_active", self.time_active);
         try writeField(writer, "seeding_time", stat.seeding_time);
-        try writeField(writer, "last_activity", self.now);
+        try writeField(writer, "last_activity", stat.last_activity);
         try writeField(writer, "seen_complete", -1);
         try writeField(writer, "priority", stat.queue_position);
         try writeField(writer, "availability", json_body.Fixed4{ .value = stat.availability });
-        try writeField(writer, "max_ratio", -1);
-        try writeField(writer, "max_seeding_time", -1);
+        try writeField(writer, "max_ratio", json_body.Fixed4{ .value = stat.max_ratio });
+        try writeField(writer, "max_seeding_time", stat.max_seeding_time);
+        try writeField(writer, "max_inactive_seeding_time", -1);
         try writeField(writer, "ratio_limit", json_body.Fixed4{ .value = stat.ratio_limit });
         try writeField(writer, "seeding_time_limit", stat.seeding_time_limit);
+        try writeField(writer, "inactive_seeding_time_limit", -2);
         try writeField(writer, "popularity", json_body.Fixed4{ .value = stat.popularity });
         try writeField(writer, "magnet_uri", self.magnet_uri);
-        try writeField(writer, "reannounce", 0);
+        // /torrents/info has one name for this, /sync/maindata the other.
+        try writeField(writer, "reannounce", stat.reannounce_in);
+        try writeField(writer, "reannounce_in", stat.reannounce_in);
         try writer.endObject();
     }
 };
@@ -189,19 +195,20 @@ pub fn wantedSize(stat: TorrentStats) u64 {
 /// When `include_partial_seed` is true, the "partial_seed" field is included
 /// in the output (required by /torrents/info but not by /sync/maindata).
 pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u8), stat: TorrentStats, include_partial_seed: bool) !void {
-    const qbt_state = torrentStateString(stat.state, stat.progress);
     const now = Clock.realClock().now();
     const time_active: i64 = now - stat.added_on;
     const size = wantedSize(stat);
     const amount_left: u64 = if (size > stat.bytes_downloaded) size - stat.bytes_downloaded else 0;
     const completion_on: i64 = if (stat.completion_on > 0) stat.completion_on else if (stat.progress >= 1.0) stat.added_on else -1;
 
-    // Build content_path and magnet_uri
-    const content_path = buildContentPath(allocator, stat.save_path, stat.name) catch stat.save_path;
-    defer if (content_path.ptr != stat.save_path.ptr) allocator.free(content_path);
+    const content_path = try buildContentPath(allocator, stat.save_path, stat.content_name);
+    defer allocator.free(content_path);
+    const root_path = try buildContentPath(allocator, stat.save_path, stat.root_name);
+    defer allocator.free(root_path);
 
-    const magnet_uri = buildMagnetUri(allocator, &stat.info_hash_hex, stat.name, stat.tracker) catch "";
-    defer if (magnet_uri.len > 0) allocator.free(magnet_uri);
+    const magnet_size = if (stat.has_metadata) stat.total_size else null;
+    const magnet_uri = try buildMagnetUri(allocator, &stat.info_hash_hex, stat.name, magnet_size, stat.trackers);
+    defer allocator.free(magnet_uri);
 
     const v2_hex = formatInfoHashV2(stat.info_hash_v2);
     const v2_str: []const u8 = if (v2_hex) |*hex| hex else "";
@@ -209,11 +216,10 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
     try json_body.append(allocator, json, TorrentJsonBody{
         .stat = stat,
         .include_partial_seed = include_partial_seed,
-        .qbt_state = qbt_state,
         .content_path = content_path,
+        .root_path = root_path,
         .magnet_uri = magnet_uri,
         .infohash_v2 = v2_str,
-        .now = now,
         .time_active = time_active,
         .wanted_size = size,
         .amount_left = amount_left,
@@ -223,38 +229,26 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
 
 // ── Tests ─────────────────────────────────────────────────
 
-test "downloading state maps correctly" {
-    try std.testing.expectEqualStrings("downloading", torrentStateString(.downloading, 0.5));
-    try std.testing.expectEqualStrings("uploading", torrentStateString(.downloading, 1.0));
-}
-
-test "seeding always maps to uploading" {
-    try std.testing.expectEqualStrings("uploading", torrentStateString(.seeding, 1.0));
-    try std.testing.expectEqualStrings("uploading", torrentStateString(.seeding, 0.5));
-}
-
-test "paused maps based on progress" {
-    try std.testing.expectEqualStrings("pausedDL", torrentStateString(.paused, 0.5));
-    try std.testing.expectEqualStrings("pausedUP", torrentStateString(.paused, 1.0));
-}
-
-test "stopped maps based on progress" {
-    try std.testing.expectEqualStrings("stoppedDL", torrentStateString(.stopped, 0.0));
-    try std.testing.expectEqualStrings("stoppedUP", torrentStateString(.stopped, 1.0));
-}
-
-test "checking maps based on progress" {
-    try std.testing.expectEqualStrings("checkingDL", torrentStateString(.checking, 0.3));
-    try std.testing.expectEqualStrings("checkingUP", torrentStateString(.checking, 1.0));
-}
-
-test "queued maps based on progress" {
-    try std.testing.expectEqualStrings("queuedDL", torrentStateString(.queued, 0.3));
-    try std.testing.expectEqualStrings("queuedUP", torrentStateString(.queued, 1.0));
-}
-
-test "error state maps to error" {
-    try std.testing.expectEqualStrings("error", torrentStateString(.@"error", 0.0));
+test "a torrent has the state name of qBittorrent 5" {
+    const cases = [_]struct { TorrentStats, []const u8 }{
+        .{ .{ .state = .downloading, .progress = 0.5, .download_speed = 1 }, "downloading" },
+        .{ .{ .state = .downloading, .progress = 0.5 }, "stalledDL" },
+        .{ .{ .state = .downloading, .progress = 1 }, "stalledUP" },
+        .{ .{ .state = .downloading, .progress = 0.5, .force_start = true }, "forcedDL" },
+        .{ .{ .state = .seeding, .progress = 1, .upload_speed = 1 }, "uploading" },
+        .{ .{ .state = .seeding, .progress = 1 }, "stalledUP" },
+        .{ .{ .state = .seeding, .progress = 1, .force_start = true }, "forcedUP" },
+        .{ .{ .state = .paused, .progress = 0.5 }, "stoppedDL" },
+        .{ .{ .state = .paused, .progress = 1 }, "stoppedUP" },
+        .{ .{ .state = .paused, .progress = 1, .moving = true }, "moving" },
+        .{ .{ .state = .checking, .progress = 0.3 }, "checkingDL" },
+        .{ .{ .state = .checking, .progress = 1 }, "checkingUP" },
+        .{ .{ .state = .queued, .progress = 0.3 }, "queuedDL" },
+        .{ .{ .state = .queued, .progress = 1 }, "queuedUP" },
+        .{ .{ .state = .metadata_fetching, .progress = 0 }, "metaDL" },
+        .{ .{ .state = .@"error", .progress = 0 }, "error" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case[1], torrentStateString(case[0]));
 }
 
 test "averageSpeed matches qBittorrent duration semantics" {
@@ -281,6 +275,7 @@ test "serializeTorrentJson uses wanted size and completion separately from total
         .name = "partial",
         .info_hash_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*,
         .save_path = "/tmp",
+        .has_metadata = true,
         .partial_seed = true,
     };
 
@@ -309,28 +304,28 @@ test "buildContentPath handles trailing slash" {
     try std.testing.expectEqualStrings("/downloads/my_torrent", path);
 }
 
-test "buildContentPath returns save_path when name is empty" {
+test "buildContentPath is empty without a name" {
     const allocator = std.testing.allocator;
     const path = try buildContentPath(allocator, "/downloads", "");
     defer allocator.free(path);
-    try std.testing.expectEqualStrings("/downloads", path);
+    try std.testing.expectEqualStrings("", path);
 }
 
 test "buildMagnetUri generates valid magnet link" {
     const allocator = std.testing.allocator;
     const hash_hex = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
-    const uri = try buildMagnetUri(allocator, hash_hex, "Test File", "http://tracker.example.com/announce");
+    const uri = try buildMagnetUri(allocator, hash_hex, "Test File", 5, &.{ "http://tracker.example.com/announce", "udp://b" });
     defer allocator.free(uri);
 
     try std.testing.expect(std.mem.startsWith(u8, uri, "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709"));
     try std.testing.expect(std.mem.indexOf(u8, uri, "&dn=Test%20File") != null);
-    try std.testing.expect(std.mem.indexOf(u8, uri, "&tr=http%3A%2F%2Ftracker.example.com%2Fannounce") != null);
+    try std.testing.expect(std.mem.endsWith(u8, uri, "&xl=5&tr=http%3A%2F%2Ftracker.example.com%2Fannounce&tr=udp%3A%2F%2Fb"));
 }
 
 test "buildMagnetUri without tracker" {
     const allocator = std.testing.allocator;
     const hash_hex = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
-    const uri = try buildMagnetUri(allocator, hash_hex, "Test", "");
+    const uri = try buildMagnetUri(allocator, hash_hex, "Test", null, &.{});
     defer allocator.free(uri);
 
     try std.testing.expectEqualStrings("magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709&dn=Test", uri);
@@ -348,13 +343,4 @@ test "formatInfoHashV2 returns 64-char hex for non-null hash" {
 test "formatInfoHashV2 returns null for null hash" {
     const hex = formatInfoHashV2(null);
     try std.testing.expect(hex == null);
-}
-
-test "percentEncode encodes special characters" {
-    const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-
-    try percentEncode(allocator, &buf, "hello world/foo:bar");
-    try std.testing.expectEqualStrings("hello%20world%2Ffoo%3Abar", buf.items);
 }

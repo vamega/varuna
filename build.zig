@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     const io_backend = b.option(
         IoBackend,
         "io",
-        "IO backend: 'io_uring' (default, except on macOS; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O), 'kqueue_posix' (default on macOS) / 'kqueue_mmap' (macOS/BSD), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
+        "IO backend: 'io_uring' (default, except on macOS; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O; a disk error can kill the whole daemon with SIGBUS), 'kqueue_posix' (default on macOS) / 'kqueue_mmap' (macOS/BSD; the mmap one has the same SIGBUS risk), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
     ) orelse if (target.result.os.tag == .macos) IoBackend.kqueue_posix else IoBackend.io_uring;
 
     const cares_mode = b.option(
@@ -1681,6 +1681,15 @@ pub fn build(b: *std.Build) void {
     docker_conformance_cmd.step.dependOn(b.getInstallStep());
     docker_conformance_cmd.addPassthruArgs();
     docker_conformance_step.dependOn(&docker_conformance_cmd.step);
+
+    // Skips itself, with a message, when qBittorrent or its client library is
+    // missing. The Nix shell `performance-tools` has both.
+    const api_compat_step = b.step("test-api-compat", "Compare the WebAPI with qBittorrent's, using a real client library");
+    const api_compat_cmd = b.addRunArtifact(automation_exe);
+    api_compat_cmd.addArg("api-compat");
+    api_compat_cmd.step.dependOn(b.getInstallStep());
+    api_compat_cmd.addPassthruArgs();
+    api_compat_step.dependOn(&api_compat_cmd.step);
 
     // ── Benchmarks ────────────────────────────────────────
     const bench_exe = b.addExecutable(.{

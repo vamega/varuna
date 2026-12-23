@@ -7,7 +7,7 @@
 //! it bypassed the production gate. This harness drives the actual
 //! production code path:
 //!
-//!   write CQE → `handleDiskWriteResult` → `markPieceAwaitingDurability`
+//!   write CQE → `disk_io.finishWriteSpan` → `markPieceAwaitingDurability`
 //!     → `submitTorrentSync` → fsync CQE → `drainDurableResumePieces`
 //!     → `markCompleteBatch` (resume DB)
 //!
@@ -45,16 +45,14 @@ const SimResumeBackend = varuna.storage.resume_state.SimResumeBackend;
 const event_loop_mod = varuna.io.event_loop;
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
-const peer_handler = varuna.io.peer_handler;
 const ifc = varuna.io.io_interface;
 
 const EL_SimIO = event_loop_mod.EventLoopOf(SimIO);
-const DiskWriteOp = peer_handler.DiskWriteOpOf(EL_SimIO);
 
 /// Single-file v1 torrent: 5 pieces × 4 bytes = 20 bytes total. Piece
 /// length 4 keeps every piece a single span (one fd, one offset, one
 /// write). Piece hashes are placeholders — the test drives
-/// `handleDiskWriteResult` directly so hash verification is bypassed.
+/// `disk_io.startPieceWrite` directly so hash verification is bypassed.
 /// We only care about the durability flow from write CQE through the
 /// fsync sweep into the resume DB.
 const piece_count: u32 = 5;
@@ -67,7 +65,7 @@ const torrent_5piece_single =
     "4:name3:abc" ++
     "12:piece lengthi4e" ++
     // 5 × 20-byte placeholder hashes = 100 bytes. Hash content
-    // doesn't matter — `handleDiskWriteResult` doesn't verify here.
+    // doesn't matter — `disk_io.startPieceWrite` doesn't verify here.
     "6:pieces100:" ++
     "AAAAAAAAAAAAAAAAAAAA" ++
     "BBBBBBBBBBBBBBBBBBBB" ++
@@ -154,7 +152,7 @@ const SeedOutcome = struct {
     seed: u64,
     crash_when: CrashWhen,
     crash_at_tick: u32,
-    /// Pieces that finished `handleDiskWriteResult` (queued into
+    /// Pieces that finished the write (queued into
     /// `pending_resume_durability`). Doesn't imply durability.
     write_completions_observed: u32,
     /// Pieces the resume DB claimed complete on post-crash load.
@@ -187,7 +185,7 @@ fn runOneSeed(seed: u64) !SeedOutcome {
     // ── EventLoopOf(SimIO) + bare-bones torrent context ────────────
     //
     // `initBareWithIO` with `hasher_threads = 0` skips the hasher
-    // thread pool — we drive `handleDiskWriteResult` directly so no
+    // thread pool — we drive `disk_io.startPieceWrite` directly so no
     // hash jobs are submitted. A SimHasher would be fine too but
     // unnecessary for this gate-focused test.
     const sim = try SimIO.init(allocator, .{ .seed = seed });
@@ -277,10 +275,8 @@ fn runOneSeed(seed: u64) !SeedOutcome {
     //
     // Per-piece flow (one piece per "tick" in the schedule below):
     //   1. allocate the piece's canonical 4-byte content
-    //   2. createPendingWrite(piece) + io.write(...) with the
-    //      production `diskWriteCompleteFor(EL)` callback
-    //   3. tick the EL once: SimIO's 0-latency write CQE fires
-    //      `handleDiskWriteResult` which calls
+    //   2. `disk_io.startPieceWrite`
+    //   3. tick the EL once: SimIO's 0-latency write CQE calls
     //      `markPieceAwaitingDurability` → piece lands in
     //      `tc.pending_resume_durability`.
     //
@@ -413,50 +409,11 @@ fn runOneSeed(seed: u64) !SeedOutcome {
     };
 }
 
-/// Submit a piece write through the production `diskWriteCompleteFor`
-/// callback — same shape `peer_policy.processHashResults` uses. The
-/// callback drives `handleDiskWriteResult` which calls
-/// `markPieceAwaitingDurability` after `pt.completePiece`.
+/// Submit a piece write the way production does for a verified piece.
 fn submitPieceWrite(el: *EL_SimIO, tid: u32, piece_index: u32) !void {
-    const buf = try el.allocator.alloc(u8, piece_length);
     const bytes = pieceBytes(piece_index);
-    @memcpy(buf, &bytes);
-
-    const write_id = try el.createPendingWrite(.{
-        .piece_index = piece_index,
-        .torrent_id = tid,
-    }, .{
-        .write_id = 0,
-        .piece_index = piece_index,
-        .torrent_id = tid,
-        .slot = 0,
-        .buf = buf,
-        .spans_remaining = 1,
-    });
-
-    const wop = try el.allocator.create(DiskWriteOp);
-    wop.* = .{ .el = el, .write_id = write_id };
-
-    el.io.write(
-        .{
-            .fd = data_fd,
-            .buf = buf,
-            .offset = piece_index * piece_length,
-        },
-        &wop.completion,
-        wop,
-        peer_handler.diskWriteCompleteFor(EL_SimIO),
-    ) catch |err| {
-        // Submit failed before the SimIO heap accepted it — clean up
-        // and surface so the test fails loudly. The production-side
-        // path here logs and marks the pending_w as `write_failed`,
-        // but for the test we want any non-crash submit failure to
-        // be visible.
-        el.allocator.destroy(wop);
-        _ = el.removePendingWriteById(write_id);
-        el.allocator.free(buf);
-        return err;
-    };
+    const buf = try el.allocator.dupe(u8, &bytes);
+    varuna.io.disk_io.startPieceWrite(el, tid, piece_index, 0, buf);
 }
 
 /// Drain the durable resume queue and flush to the DB. Mirrors

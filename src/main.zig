@@ -369,10 +369,14 @@ fn runDaemonWithBackend(
                 var iter = session_manager.sessions.iterator();
                 while (iter.next()) |entry| {
                     const sess = entry.value_ptr.*;
+                    if (sess.checkDiskFailure()) continue;
                     // Phase 1: background init done, start async recheck on event loop
                     if (sess.background_init_done.load(.acquire) and sess.state == .checking) {
                         _ = sess.integrateIntoEventLoop();
                     }
+                    // A stop that came during the check: apply it before
+                    // the torrent gets peers or announces.
+                    sess.applyPauseRequest();
                     // Phase 2: recheck done, register torrent and add peers
                     if (sess.pending_peers != null) {
                         if (shared_el.peer_count < shared_el.max_connections) {
@@ -441,6 +445,7 @@ fn runDaemonWithBackend(
                         sess.flushResume();
                         sess.maybeAnnounce();
                         sess.maybeScrape();
+                        sess.noteActivity();
                         // Persist completion_on if it was set but not yet saved
                         if (sess.completion_on > 0) {
                             session_manager.persistCompletionOn(
@@ -465,7 +470,7 @@ fn runDaemonWithBackend(
         // Also tick when the DHT/uTP UDP socket is open so DHT bootstrap
         // messages and incoming datagrams are processed even without TCP peers.
         // Always tick during drain so the drain timeout and completion checks run.
-        const has_io = is_draining or session_manager.hasActiveMoveJobs() or session_manager.hasActiveDeleteJobs() or shared_el.peer_count > 0 or shared_el.listen_fd >= 0 or shared_el.udp_fd >= 0 or shared_el.rechecks.items.len > 0 or shared_el.metadata_fetch != null or shared_el.timer_pending;
+        const has_io = is_draining or session_manager.hasActiveMoveJobs() or session_manager.hasActiveDeleteJobs() or shared_el.peer_count > 0 or shared_el.listen_fd >= 0 or shared_el.udp_fd >= 0 or shared_el.rechecks.items.len > 0 or shared_el.retired_stores.items.len > 0 or shared_el.metadata_fetch != null or shared_el.timer_pending;
         if (has_io) {
             session_manager.tickMoveJobs();
             session_manager.tickDeleteJobs();

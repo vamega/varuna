@@ -12,6 +12,7 @@ const types = @import("types.zig");
 const backend = @import("backend.zig");
 const RealIO = backend.RealIO;
 const io_interface = @import("io_interface.zig");
+const disk_failure = @import("disk_failure.zig");
 
 /// Asynchronous piece recheck state machine, parameterised over the IO
 /// backend.
@@ -29,9 +30,11 @@ const io_interface = @import("io_interface.zig");
 ///   1. `create()` — allocates the state machine (heap-allocated because
 ///      the event loop holds a pointer to it).
 ///   2. `start()` — submits the initial batch of reads to fill the pipeline.
-///   3. Event loop calls `handleReadCqe()` for each completed read, and
-///      `handleHashResult()` for each completed hash verification.
+///   3. Read callbacks hand full pieces to the hasher, and the event loop
+///      calls `handleHashResult()` for each completed hash verification.
 ///   4. When all pieces are processed, the `on_complete` callback fires.
+///      It must check `failure` first: a recheck that could not read the
+///      disk stops early, and its result says nothing about the pieces.
 ///   5. Caller calls `destroy()` to free all resources.
 pub fn AsyncRecheckOf(comptime IO: type) type {
     return struct {
@@ -43,13 +46,20 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         io: *IO,
         hasher: *Hasher,
         torrent_id: u32,
+        /// Routes hash results back here; see `EventLoop.startRecheckOf`.
+        id: u32 = 0,
 
         // Results
+        /// The read error that ended the recheck. `complete_pieces` is then
+        /// incomplete and must not be used.
+        failure: ?disk_failure.Failure = null,
         complete_pieces: Bitfield,
         bytes_complete: u64 = 0,
 
         // Resume fast path
         known_complete: ?*const Bitfield,
+        /// When set, exactly these pieces are read from disk.
+        candidates: ?*const Bitfield = null,
         v2_files: ?[]V2FileRecheck = null,
 
         // Pipeline state
@@ -66,6 +76,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         done: bool = false,
         destroy_requested: bool = false,
         lifecycle_depth: u32 = 0,
+        /// Decremented when the last read is done and this is freed.
+        open_count: ?*u32 = null,
         on_complete: ?*const fn (*Self) void = null,
         /// Opaque context pointer passed to the caller (e.g. TorrentSession).
         /// The on_complete callback can use this to find its parent object.
@@ -152,14 +164,30 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             cancel_completion: io_interface.Completion = .{},
             parent: *Self,
             slot_idx: u16,
+            file_index: u32,
+            fd: posix.fd_t,
+            /// `buf` and `offset` advance as the span is read.
+            buf: []u8,
+            offset: u64,
+            retries: u8 = 0,
+            /// Also set while the op waits for a retry.
             read_in_flight: bool = false,
             cancel_in_flight: bool = false,
             attached: bool = false,
         };
 
-        /// Callback bound to a `ReadOp.completion`. Translates the async
-        /// result into the legacy cqe.res shape and feeds `handleReadCqe`,
-        /// then frees the ReadOp.
+        fn submitRead(op: *ReadOp) !void {
+            op.completion = .{};
+            try op.parent.io.read(
+                .{ .fd = op.fd, .buf = op.buf, .offset = op.offset },
+                &op.completion,
+                op,
+                recheckReadComplete,
+            );
+        }
+
+        /// Callback for `ReadOp.completion`, which carries both the reads and
+        /// the delays between retries.
         fn recheckReadComplete(
             userdata: ?*anyopaque,
             _: *io_interface.Completion,
@@ -180,16 +208,60 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 return .disarm;
             }
 
-            const res: i32 = switch (result) {
-                .read => |r| if (r) |n|
-                    std.math.cast(i32, n) orelse std.math.maxInt(i32)
-                else |_|
-                    -1,
-                else => -1,
+            const outcome = parent.advanceReadOp(op, result) catch |err| blk: {
+                parent.fail(op, err);
+                break :blk .missing;
             };
+            if (outcome == .pending) {
+                op.read_in_flight = true;
+                return .disarm;
+            }
             parent.finishReadOp(op);
-            parent.handleReadCqe(slot_idx, res);
+            parent.finishRead(slot_idx, outcome == .read);
             return .disarm;
+        }
+
+        /// End the recheck: read nothing more, and complete once the pieces
+        /// in flight have drained.
+        fn fail(self: *Self, op: *const ReadOp, err: anyerror) void {
+            self.next_piece = self.piece_count;
+            if (self.failure != null) return;
+            self.failure = .{
+                .operation = .read,
+                .err = err,
+                .file_index = op.file_index,
+                .piece_index = self.slots[op.slot_idx].piece_index,
+                .retries = op.retries,
+            };
+        }
+
+        const ReadOutcome = enum { pending, read, missing };
+
+        /// Returns `.pending` when the op was submitted again.
+        fn advanceReadOp(self: *Self, op: *ReadOp, result: io_interface.Result) !ReadOutcome {
+            const n = switch (result) {
+                .timeout => {
+                    if (self.failure != null) return .missing;
+                    try submitRead(op);
+                    return .pending;
+                },
+                .read => |r| r catch |err| {
+                    if (self.failure != null) return .missing;
+                    const delay_ns = disk_failure.retryDelayNs(err, op.retries) orelse return err;
+                    op.retries += 1;
+                    op.completion = .{};
+                    try self.io.timeout(.{ .ns = delay_ns }, &op.completion, op, recheckReadComplete);
+                    return .pending;
+                },
+                else => unreachable,
+            };
+            // The file is shorter than it should be: the data is not there.
+            if (n == 0) return .missing;
+            op.buf = op.buf[n..];
+            op.offset += n;
+            if (op.buf.len == 0) return .read;
+            try submitRead(op);
+            return .pending;
         }
 
         fn recheckReadCancelComplete(
@@ -211,6 +283,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         /// Start the recheck by filling the pipeline with initial reads.
         pub fn start(self: *Self) void {
+            // `on_complete` may destroy the recheck.
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+
             if (self.piece_count == 0) {
                 self.done = true;
                 if (self.on_complete) |cb| cb(self);
@@ -225,27 +301,19 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             }
 
             // If all pieces were known-complete, we may already be done
-            if (self.pieces_done == self.piece_count) {
+            if (!self.done and self.pieces_done == self.piece_count) {
                 self.done = true;
                 if (self.on_complete) |cb| cb(self);
             }
         }
 
-        /// Called from the event loop's CQE dispatch when a `.recheck_read`
-        /// completion arrives. Decrements the outstanding read count for the
-        /// slot and, when all reads for a piece complete, submits to the hasher.
-        pub fn handleReadCqe(self: *Self, slot_idx: u16, res: i32) void {
-            if (self.destroy_requested) return;
-            if (slot_idx >= max_in_flight) return;
+        /// One span of the slot's piece is done. When all of them are,
+        /// submits the piece to the hasher.
+        fn finishRead(self: *Self, slot_idx: u16, ok: bool) void {
             const slot = &self.slots[slot_idx];
-            if (slot.state != .reading) return;
-
+            std.debug.assert(slot.state == .reading);
             self.in_flight_reads -= 1;
-
-            if (res < 0) {
-                log.warn("recheck read failed for piece {d}: errno {d}", .{ slot.piece_index, -res });
-                slot.read_failed = true;
-            }
+            if (!ok) slot.read_failed = true;
 
             if (slot.reads_remaining > 0) {
                 slot.reads_remaining -= 1;
@@ -254,7 +322,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
             // All reads for this piece are done
             if (slot.read_failed) {
-                // Read error: mark piece as incomplete and advance
+                // Data not there: mark piece as incomplete and advance
                 self.finishSlot(slot_idx, false);
                 return;
             }
@@ -277,7 +345,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 slot.piece_index,
                 buf,
                 plan.expected_hash,
-                self.torrent_id,
+                self.id,
                 .{
                     .hash_type = plan.hash_type,
                     .expected_hash_v2 = plan.expected_hash_v2,
@@ -366,7 +434,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         /// `slot.buf` is freed only for slots in `.reading` state (and on
         /// the OOM path before the read submit) — for `.hashing` slots the
         /// buffer is owned by the hasher (cleared to null in
-        /// `handleReadCqe` on successful submit), and the hasher's own
+        /// `finishRead` on successful submit), and the hasher's own
         /// teardown / `handleHashResult` defer is responsible for freeing
         /// it. Freeing it here would double-free against `hasher.deinit`'s
         /// pending-job sweep during `EventLoop.deinit`.
@@ -423,6 +491,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 self.v2_files = null;
             }
             self.complete_pieces.deinit(self.allocator);
+            if (self.open_count) |n| n.* -= 1;
             self.allocator.destroy(self);
         }
 
@@ -545,8 +614,17 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             // Skip known-complete pieces
             while (self.next_piece < self.piece_count) {
                 if (self.known_complete) |kc| {
-                    if (kc.has(self.next_piece) and self.canTrustKnownCompletePiece(kc, self.next_piece)) {
+                    const reread = if (self.candidates) |c| c.has(self.next_piece) else false;
+                    if (!reread and kc.has(self.next_piece) and self.canTrustKnownCompletePiece(kc, self.next_piece)) {
                         self.markPieceComplete(self.next_piece);
+                        self.pieces_done += 1;
+                        self.next_piece += 1;
+                        continue;
+                    }
+                }
+                if (self.candidates) |candidates| {
+                    if (!candidates.has(self.next_piece)) {
+                        self.recordV2PieceFailure(self.next_piece);
                         self.pieces_done += 1;
                         self.next_piece += 1;
                         continue;
@@ -610,7 +688,14 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     slot.read_failed = true;
                     continue;
                 };
-                op.* = .{ .parent = self, .slot_idx = slot_idx };
+                op.* = .{
+                    .parent = self,
+                    .slot_idx = slot_idx,
+                    .file_index = span.file_index,
+                    .fd = fd,
+                    .buf = target,
+                    .offset = span.file_offset,
+                };
                 slot.read_ops.append(self.allocator, op) catch |err| {
                     log.warn("recheck: ReadOp track for piece {d}: {s}", .{ piece_index, @errorName(err) });
                     self.allocator.destroy(op);
@@ -619,13 +704,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 };
                 op.attached = true;
                 op.read_in_flight = true;
-                self.io.read(
-                    .{ .fd = fd, .buf = target, .offset = span.file_offset },
-                    &op.completion,
-                    op,
-                    recheckReadComplete,
-                ) catch |err| {
-                    log.warn("recheck: io read submit for piece {d}: {s}", .{ piece_index, @errorName(err) });
+                submitRead(op) catch |err| {
+                    self.fail(op, err);
                     op.read_in_flight = false;
                     self.finishReadOp(op);
                     slot.read_failed = true;
@@ -801,7 +881,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     self.pieces_done += 1;
                 }
                 self.done = true;
-                log.info("recheck complete: {d}/{d} pieces valid, {d} bytes", .{
+                if (self.failure == null) log.info("recheck complete: {d}/{d} pieces valid, {d} bytes", .{
                     self.complete_pieces.count,
                     self.piece_count,
                     self.bytes_complete,
