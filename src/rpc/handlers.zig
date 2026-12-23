@@ -7,7 +7,6 @@ const Params = params_mod.Params;
 const sync_mod = @import("sync.zig");
 const json_response = @import("json_body.zig");
 const compat = @import("compat.zig");
-const config_mod = @import("../config.zig");
 const mse = @import("../crypto/mse.zig");
 const session_manager_mod = @import("../daemon/session_manager.zig");
 const TorrentSession = @import("../daemon/torrent_session.zig");
@@ -638,193 +637,69 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const el = self.session_manager.shared_event_loop orelse
                 return .{ .status = 500, .body = "{\"error\":\"no event loop\"}" };
 
-            const trimmed_body = std.mem.trim(u8, params.body, " \t\r\n");
-            const json_param = params.get("json");
-            const expects_json = json_param != null or params_mod.looksLikeJson(trimmed_body);
-
-            if (expects_json) {
-                const json_str = json_param orelse trimmed_body;
-                const parsed = std.json.parseFromSlice(PreferencesUpdate, allocator, json_str, .{ .ignore_unknown_fields = true }) catch
-                    return .{ .status = 400, .body = "{\"error\":\"invalid preferences json\"}" };
-                defer parsed.deinit();
-                const prefs = parsed.value;
-
-                // Speed limits
-                if (prefs.dl_limit) |dl| el.setGlobalDlLimit(dl);
-                if (prefs.up_limit) |ul| el.setGlobalUlLimit(ul);
-
-                // Share ratio and seeding time limits
-                {
-                    const sm = self.session_manager;
-                    if (prefs.max_ratio_enabled) |v| sm.max_ratio_enabled = v;
-                    if (prefs.max_ratio) |v| sm.max_ratio = v;
-                    if (prefs.max_ratio_act) |v| sm.max_ratio_act = @min(v, 1);
-                    if (prefs.max_seeding_time_enabled) |v| sm.max_seeding_time_enabled = v;
-                    if (prefs.max_seeding_time) |v| sm.max_seeding_time = v;
-                }
-
-                // Queue settings
-                var queue_changed = false;
-                if (prefs.queueing_enabled) |v| {
-                    self.session_manager.queue_manager.config.enabled = v;
-                    queue_changed = true;
-                }
-                if (prefs.max_active_downloads) |v| {
-                    self.session_manager.queue_manager.config.max_active_downloads = v;
-                    queue_changed = true;
-                }
-                if (prefs.max_active_uploads) |v| {
-                    self.session_manager.queue_manager.config.max_active_uploads = v;
-                    queue_changed = true;
-                }
-                if (prefs.max_active_torrents) |v| {
-                    self.session_manager.queue_manager.config.max_active_torrents = v;
-                    queue_changed = true;
-                }
-                if (queue_changed) self.session_manager.runQueueEnforcement();
-
-                // DHT / PEX / uTP toggles
-                if (prefs.dht) |v| self.session_manager.setDhtEnabled(v);
-                if (prefs.pex) |v| el.pex_enabled = v;
-
-                // Granular transport disposition fields take precedence
-                if (prefs.outgoing_tcp) |v| el.transport_disposition.outgoing_tcp = v;
-                if (prefs.outgoing_utp) |v| el.transport_disposition.outgoing_utp = v;
-                if (prefs.incoming_tcp) |v| el.transport_disposition.incoming_tcp = v;
-                if (prefs.incoming_utp) |v| el.transport_disposition.incoming_utp = v;
-                if (prefs.transport_disposition) |v| el.transport_disposition = config_mod.TransportDisposition.fromBitfield(v);
-
-                // Legacy enable_utp: only apply if no granular fields were set
-                if (prefs.enable_utp) |v| {
-                    if (prefs.outgoing_tcp == null and prefs.outgoing_utp == null and
-                        prefs.incoming_tcp == null and prefs.incoming_utp == null and
-                        prefs.transport_disposition == null)
-                    {
-                        el.transport_disposition = config_mod.TransportDisposition.fromEnableUtp(v);
-                    }
-                }
-
-                // Web seed batching limit
-                if (prefs.web_seed_max_request_bytes) |v| el.web_seed_max_request_bytes = v;
-
-                // Reconcile listeners: start/stop UDP listener as needed
-                el.reconcileListeners();
-            } else {
-                if (params.get("dl_limit")) |dl_str| {
-                    const dl = std.fmt.parseInt(u64, dl_str, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid dl_limit\"}" };
-                    el.setGlobalDlLimit(dl);
-                }
-                if (params.get("up_limit")) |ul_str| {
-                    const ul = std.fmt.parseInt(u64, ul_str, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid up_limit\"}" };
-                    el.setGlobalUlLimit(ul);
-                }
-
-                {
-                    const sm = self.session_manager;
-                    if (params.get("max_ratio_enabled")) |v| sm.max_ratio_enabled = parseBoolPreference(v) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_ratio_enabled\"}" };
-                    if (params.get("max_ratio")) |v| sm.max_ratio = std.fmt.parseFloat(f64, v) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_ratio\"}" };
-                    if (params.get("max_ratio_act")) |v| sm.max_ratio_act = std.fmt.parseInt(u8, v, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_ratio_act\"}" };
-                    if (params.get("max_seeding_time_enabled")) |v| sm.max_seeding_time_enabled = parseBoolPreference(v) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_seeding_time_enabled\"}" };
-                    if (params.get("max_seeding_time")) |v| sm.max_seeding_time = std.fmt.parseInt(i64, v, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_seeding_time\"}" };
-                }
-
-                var queue_changed = false;
-                if (params.get("queueing_enabled")) |val| {
-                    self.session_manager.queue_manager.config.enabled = parseBoolPreference(val) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid queueing_enabled\"}" };
-                    queue_changed = true;
-                }
-                if (params.get("max_active_downloads")) |val| {
-                    const v = std.fmt.parseInt(i32, val, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_active_downloads\"}" };
-                    self.session_manager.queue_manager.config.max_active_downloads = v;
-                    queue_changed = true;
-                }
-                if (params.get("max_active_uploads")) |val| {
-                    const v = std.fmt.parseInt(i32, val, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_active_uploads\"}" };
-                    self.session_manager.queue_manager.config.max_active_uploads = v;
-                    queue_changed = true;
-                }
-                if (params.get("max_active_torrents")) |val| {
-                    const v = std.fmt.parseInt(i32, val, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid max_active_torrents\"}" };
-                    self.session_manager.queue_manager.config.max_active_torrents = v;
-                    queue_changed = true;
-                }
-                if (queue_changed) self.session_manager.runQueueEnforcement();
-
-                if (params.get("dht")) |v| self.session_manager.setDhtEnabled(parseBoolPreference(v) catch
-                    return .{ .status = 400, .body = "{\"error\":\"invalid dht\"}" });
-                if (params.get("pex")) |v| el.pex_enabled = parseBoolPreference(v) catch
-                    return .{ .status = 400, .body = "{\"error\":\"invalid pex\"}" };
-
-                // Granular transport disposition fields
-                var has_granular_transport = false;
-                if (params.get("outgoing_tcp")) |v| {
-                    el.transport_disposition.outgoing_tcp = parseBoolPreference(v) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid outgoing_tcp\"}" };
-                    has_granular_transport = true;
-                }
-                if (params.get("outgoing_utp")) |v| {
-                    el.transport_disposition.outgoing_utp = parseBoolPreference(v) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid outgoing_utp\"}" };
-                    has_granular_transport = true;
-                }
-                if (params.get("incoming_tcp")) |v| {
-                    el.transport_disposition.incoming_tcp = parseBoolPreference(v) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid incoming_tcp\"}" };
-                    has_granular_transport = true;
-                }
-                if (params.get("incoming_utp")) |v| {
-                    el.transport_disposition.incoming_utp = parseBoolPreference(v) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid incoming_utp\"}" };
-                    has_granular_transport = true;
-                }
-                if (params.get("transport_disposition")) |v| {
-                    const bitfield = std.fmt.parseInt(u8, v, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid transport_disposition\"}" };
-                    el.transport_disposition = config_mod.TransportDisposition.fromBitfield(bitfield);
-                    has_granular_transport = true;
-                }
-
-                // Legacy enable_utp: only apply if no granular fields were set
-                if (!has_granular_transport) {
-                    if (params.get("enable_utp")) |v| {
-                        const enable = parseBoolPreference(v) catch
-                            return .{ .status = 400, .body = "{\"error\":\"invalid enable_utp\"}" };
-                        el.transport_disposition = config_mod.TransportDisposition.fromEnableUtp(enable);
-                    }
-                }
-
-                // Web seed batching limit
-                if (params.get("web_seed_max_request_bytes")) |v| {
-                    el.web_seed_max_request_bytes = std.fmt.parseInt(u32, v, 10) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid web_seed_max_request_bytes\"}" };
-                }
-
-                // Reconcile listeners: start/stop UDP listener as needed
-                el.reconcileListeners();
-            }
-
-            // Handle banned_IPs: newline-separated list of IPs and CIDRs (form-encoded only)
-            if (params.get("banned_IPs")) |banned_str| {
-                if (self.session_manager.ban_list) |bl| {
-                    bl.setBannedIpsFromString(banned_str) catch
-                        return .{ .status = 400, .body = "{\"error\":\"invalid banned_IPs\"}" };
-                    el.ban_list_dirty.store(true, .release);
-                    self.session_manager.persistBanList();
-                }
-            }
-
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            var problem: []const u8 = "json";
+            const update = PreferencesUpdate.parse(arena.allocator(), params, &problem) catch
+                return json_response.errorMessage(
+                    allocator,
+                    400,
+                    std.fmt.allocPrint(arena.allocator(), "invalid {s}", .{problem}) catch "invalid preferences",
+                );
+            if (update.banned_IPs) |banned| if (self.session_manager.ban_list) |bl| {
+                bl.setBannedIpsFromString(banned) catch
+                    return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+                el.ban_list_dirty.store(true, .release);
+                self.session_manager.persistBanList();
+            };
+            self.applyPreferences(el, update);
             return .{ .body = "{\"status\":\"ok\"}" };
+        }
+
+        fn applyPreferences(self: *const Self, el: anytype, update: PreferencesUpdate) void {
+            const sm = self.session_manager;
+            if (update.dl_limit) |v| el.setGlobalDlLimit(v);
+            if (update.up_limit) |v| el.setGlobalUlLimit(v);
+
+            if (update.max_ratio_enabled) |v| sm.max_ratio_enabled = v;
+            if (update.max_ratio) |v| sm.max_ratio = v;
+            // qBittorrent also has 2, super seeding, and 3, remove with files.
+            // Do what is closest without deleting anything.
+            if (update.max_ratio_act) |v| sm.max_ratio_act = if (v == 1 or v == 3) 1 else 0;
+            if (update.max_seeding_time_enabled) |v| sm.max_seeding_time_enabled = v;
+            if (update.max_seeding_time) |v| sm.max_seeding_time = v;
+
+            const queue = &sm.queue_manager.config;
+            if (update.queueing_enabled) |v| queue.enabled = v;
+            if (update.max_active_downloads) |v| queue.max_active_downloads = v;
+            if (update.max_active_uploads) |v| queue.max_active_uploads = v;
+            if (update.max_active_torrents) |v| queue.max_active_torrents = v;
+            if (update.queueing_enabled != null or update.max_active_downloads != null or
+                update.max_active_uploads != null or update.max_active_torrents != null)
+            {
+                sm.runQueueEnforcement();
+            }
+
+            if (update.dht) |v| sm.setDhtEnabled(v);
+            if (update.pex) |v| el.pex_enabled = v;
+
+            // The older `enable_utp` counts only when no finer field is given.
+            const transport = &el.transport_disposition;
+            if (update.enable_utp) |v| {
+                if (update.outgoing_tcp == null and update.outgoing_utp == null and
+                    update.incoming_tcp == null and update.incoming_utp == null)
+                {
+                    transport.* = .fromEnableUtp(v);
+                }
+            }
+            if (update.outgoing_tcp) |v| transport.outgoing_tcp = v;
+            if (update.outgoing_utp) |v| transport.outgoing_utp = v;
+            if (update.incoming_tcp) |v| transport.incoming_tcp = v;
+            if (update.incoming_utp) |v| transport.incoming_utp = v;
+            if (update.transport_disposition) |v| transport.* = .fromBitfield(v);
+
+            if (update.web_seed_max_request_bytes) |v| el.web_seed_max_request_bytes = v;
+            el.reconcileListeners();
         }
 
         fn handleSpeedLimitsMode(_: *const Self, _: std.mem.Allocator) server.Response {
@@ -2422,9 +2297,7 @@ fn serializeTorrentInfo(allocator: std.mem.Allocator, json: *std.ArrayList(u8), 
     return compat.serializeTorrentJson(allocator, json, stat, true);
 }
 
-/// Structured JSON body for POST /api/v2/app/setPreferences.
-/// All fields are optional; only the fields present in the JSON body are applied.
-/// Parsed with `std.json.parseFromSlice` and `ignore_unknown_fields = true`.
+/// The preferences that a request sets. Clients may send others, which are ignored.
 const PreferencesUpdate = struct {
     dl_limit: ?u64 = null,
     up_limit: ?u64 = null,
@@ -2446,6 +2319,31 @@ const PreferencesUpdate = struct {
     incoming_utp: ?bool = null,
     transport_disposition: ?u8 = null,
     web_seed_max_request_bytes: ?u32 = null,
+    /// Addresses and ranges, one per line.
+    banned_IPs: ?[]const u8 = null,
+
+    /// Reads JSON, sent in the field `json` or as the whole body, or form fields.
+    /// On failure `problem` names the field.
+    fn parse(arena: std.mem.Allocator, params: *const Params, problem: *[]const u8) !PreferencesUpdate {
+        const body = std.mem.trim(u8, params.body, " \t\r\n");
+        if (params.get("json") orelse if (params_mod.looksLikeJson(body)) body else null) |json| {
+            return std.json.parseFromSliceLeaky(PreferencesUpdate, arena, json, .{ .ignore_unknown_fields = true });
+        }
+        var update: PreferencesUpdate = .{};
+        inline for (comptime std.meta.fieldNames(PreferencesUpdate)) |name| {
+            if (params.get(name)) |text| {
+                problem.* = name;
+                const Value = @typeInfo(@FieldType(PreferencesUpdate, name)).optional.child;
+                @field(update, name) = switch (Value) {
+                    bool => try parseBoolPreference(text),
+                    f64 => try std.fmt.parseFloat(f64, text),
+                    []const u8 => text,
+                    else => try std.fmt.parseInt(Value, text, 10),
+                };
+            }
+        }
+        return update;
+    }
 };
 
 /// Build a `server.Response` carrying a JSON error body.
@@ -2649,125 +2547,38 @@ test "parseBoolPreference accepts booleans and rejects garbage" {
     try std.testing.expectError(error.InvalidBoolean, parseBoolPreference("maybe"));
 }
 
-// ── PreferencesUpdate JSON parsing tests ────────────────
-
-test "parsePreferencesJson parses integer fields" {
-    const json_body = "{\"dl_limit\":1024,\"up_limit\":512}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch |err| {
-        std.debug.print("JSON parse error: {}\n", .{err});
-        return error.TestUnexpectedResult;
-    };
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u64, 1024), parsed.value.dl_limit);
-    try std.testing.expectEqual(@as(?u64, 512), parsed.value.up_limit);
+fn expectPreferences(body: []const u8, expected: PreferencesUpdate) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var params = try Params.parse(std.testing.allocator, .{ .method = "POST", .path = "/", .body = body });
+    defer params.deinit();
+    var problem: []const u8 = "";
+    try std.testing.expectEqualDeep(expected, try PreferencesUpdate.parse(arena.allocator(), &params, &problem));
 }
 
-test "parsePreferencesJson parses boolean fields" {
-    const json_body = "{\"max_ratio_enabled\":true,\"max_seeding_time_enabled\":false,\"queueing_enabled\":true}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.max_ratio_enabled);
-    try std.testing.expectEqual(@as(?bool, false), parsed.value.max_seeding_time_enabled);
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.queueing_enabled);
+test "every preference can be set by JSON and by form" {
+    inline for (comptime std.meta.fieldNames(PreferencesUpdate)) |name| {
+        const text, const json, const value = switch (@typeInfo(@FieldType(PreferencesUpdate, name)).optional.child) {
+            bool => .{ "true", "true", true },
+            f64 => .{ "2.5", "2.5", 2.5 },
+            []const u8 => .{ "1.2.3.4", "\"1.2.3.4\"", "1.2.3.4" },
+            else => .{ "3", "3", 3 },
+        };
+        var expected: PreferencesUpdate = .{};
+        @field(expected, name) = value;
+        const object = "{\"" ++ name ++ "\":" ++ json ++ ",\"unknown\":[1]}";
+        try expectPreferences(name ++ "=" ++ text ++ "&unknown=1", expected);
+        try expectPreferences(object, expected);
+        try expectPreferences("json=" ++ object, expected);
+    }
 }
 
-test "parsePreferencesJson parses float fields" {
-    const eps = 0.0001;
-    const json_body = "{\"max_ratio\":2.5}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    const v = parsed.value.max_ratio orelse return error.TestUnexpectedResult;
-    try std.testing.expect(@abs(v - 2.5) < eps);
-}
-
-test "parsePreferencesJson parses queue config fields" {
-    const json_body = "{\"queueing_enabled\":true,\"max_active_downloads\":5,\"max_active_uploads\":3,\"max_active_torrents\":10}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.queueing_enabled);
-    try std.testing.expectEqual(@as(?i32, 5), parsed.value.max_active_downloads);
-    try std.testing.expectEqual(@as(?i32, 3), parsed.value.max_active_uploads);
-    try std.testing.expectEqual(@as(?i32, 10), parsed.value.max_active_torrents);
-}
-
-test "parsePreferencesJson parses seeding time as signed int" {
-    const json_body = "{\"max_seeding_time\":-1}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?i64, -1), parsed.value.max_seeding_time);
-}
-
-test "parsePreferencesJson parses multiple fields in one request" {
-    const json_body = "{\"dl_limit\":2048,\"up_limit\":1024,\"max_ratio_enabled\":true,\"max_ratio\":3.0,\"dht\":false,\"pex\":true}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u64, 2048), parsed.value.dl_limit);
-    try std.testing.expectEqual(@as(?u64, 1024), parsed.value.up_limit);
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.max_ratio_enabled);
-    try std.testing.expectEqual(@as(?bool, false), parsed.value.dht);
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.pex);
-}
-
-test "parsePreferencesJson missing fields are null" {
-    const json_body = "{\"dl_limit\":100}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u64, 100), parsed.value.dl_limit);
-    try std.testing.expect(parsed.value.up_limit == null);
-    try std.testing.expect(parsed.value.max_ratio_enabled == null);
-    try std.testing.expect(parsed.value.max_ratio == null);
-    try std.testing.expect(parsed.value.queueing_enabled == null);
-    try std.testing.expect(parsed.value.dht == null);
-    try std.testing.expect(parsed.value.pex == null);
-}
-
-test "parsePreferencesJson ignores unknown fields" {
-    const json_body = "{\"dl_limit\":100,\"totally_unknown_field\":42,\"another_unknown\":\"value\"}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u64, 100), parsed.value.dl_limit);
-}
-
-test "parsePreferencesJson handles empty object" {
-    const json_body = "{}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value.dl_limit == null);
-    try std.testing.expect(parsed.value.up_limit == null);
-}
-
-test "parsePreferencesJson parses dht and pex toggles" {
-    const json_body = "{\"dht\":true,\"pex\":false}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.dht);
-    try std.testing.expectEqual(@as(?bool, false), parsed.value.pex);
-}
-
-test "parsePreferencesJson parses max_ratio_act" {
-    const json_body = "{\"max_ratio_act\":1}";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u8, 1), parsed.value.max_ratio_act);
-}
-
-test "parsePreferencesJson handles whitespace" {
-    const json_body = "{ \"dl_limit\" : 100 , \"up_limit\" : 200 }";
-    const parsed = std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, json_body, .{ .ignore_unknown_fields = true }) catch
-        return error.TestUnexpectedResult;
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u64, 100), parsed.value.dl_limit);
-    try std.testing.expectEqual(@as(?u64, 200), parsed.value.up_limit);
+test "a bad preference is named" {
+    var params = try Params.parse(std.testing.allocator, .{ .method = "POST", .path = "/", .body = "dl_limit=1&dht=perhaps" });
+    defer params.deinit();
+    var problem: []const u8 = "";
+    try std.testing.expectError(error.InvalidBoolean, PreferencesUpdate.parse(std.testing.allocator, &params, &problem));
+    try std.testing.expectEqualStrings("dht", problem);
 }
 
 // ── requireHashes helper tests ──────────────────────────
@@ -3107,39 +2918,4 @@ test "serializeTorrentInfo handles zero-size torrent" {
     // amount_left should be 0 when total_size is 0
     try std.testing.expect(std.mem.indexOf(u8, body, "\"amount_left\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"total_size\":0") != null);
-}
-
-test "enable_utp json parsing via PreferencesUpdate" {
-    const parsed = try std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, "{\"enable_utp\":true}", .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.enable_utp);
-
-    const parsed2 = try std.json.parseFromSlice(PreferencesUpdate, std.testing.allocator, "{\"dht\":false,\"enable_utp\":false,\"pex\":true}", .{ .ignore_unknown_fields = true });
-    defer parsed2.deinit();
-    try std.testing.expectEqual(@as(?bool, false), parsed2.value.enable_utp);
-}
-
-test "transport disposition json parsing via PreferencesUpdate" {
-    const parsed = try std.json.parseFromSlice(
-        PreferencesUpdate,
-        std.testing.allocator,
-        "{\"outgoing_tcp\":true,\"outgoing_utp\":false,\"incoming_tcp\":true,\"incoming_utp\":false}",
-        .{ .ignore_unknown_fields = true },
-    );
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.outgoing_tcp);
-    try std.testing.expectEqual(@as(?bool, false), parsed.value.outgoing_utp);
-    try std.testing.expectEqual(@as(?bool, true), parsed.value.incoming_tcp);
-    try std.testing.expectEqual(@as(?bool, false), parsed.value.incoming_utp);
-}
-
-test "transport disposition bitfield json parsing via PreferencesUpdate" {
-    const parsed = try std.json.parseFromSlice(
-        PreferencesUpdate,
-        std.testing.allocator,
-        "{\"transport_disposition\":5}",
-        .{ .ignore_unknown_fields = true },
-    );
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u8, 5), parsed.value.transport_disposition);
 }
