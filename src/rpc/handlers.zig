@@ -2458,21 +2458,33 @@ const PageWindow = struct {
     end: usize,
 };
 
+/// A negative offset counts from the end. An offset outside the list means 0,
+/// and a limit of 0 or less means no limit, as in qBittorrent.
 fn pagedWindow(len: usize, offset: i64, limit: i64) PageWindow {
+    const distance = @abs(offset);
     var start: usize = 0;
-    if (offset > 0) {
-        start = @min(len, @as(usize, @intCast(offset)));
-    } else if (offset < 0) {
-        const from_end: usize = @intCast(-offset);
-        start = if (from_end >= len) 0 else len - from_end;
-    }
+    if (offset > 0 and distance < len) start = @intCast(distance);
+    if (offset < 0 and distance <= len) start = len - @as(usize, @intCast(distance));
+    const count: usize = if (limit > 0) @intCast(@min(@abs(limit), len - start)) else len - start;
+    return .{ .start = start, .end = start + count };
+}
 
-    var end = len;
-    if (limit >= 0) {
-        end = @min(len, start + @as(usize, @intCast(limit)));
+test "a page stays inside the list" {
+    const limits = std.math.maxInt(i64);
+    const cases = [_]struct { i64, i64, usize, usize }{
+        .{ 0, 0, 0, 5 },
+        .{ 1, 2, 1, 3 },
+        .{ -2, -1, 3, 5 },
+        .{ 5, 1, 0, 1 },
+        .{ -6, 9, 0, 5 },
+        .{ limits, limits, 0, 5 },
+        .{ std.math.minInt(i64), std.math.minInt(i64), 0, 5 },
+    };
+    for (cases) |case| {
+        const offset, const limit, const start, const end = case;
+        try std.testing.expectEqual(PageWindow{ .start = start, .end = end }, pagedWindow(5, offset, limit));
     }
-    if (end < start) end = start;
-    return .{ .start = start, .end = end };
+    try std.testing.expectEqual(PageWindow{ .start = 0, .end = 0 }, pagedWindow(0, -1, 1));
 }
 
 fn sortTorrentStats(items: []TorrentSession.Stats, key: []const u8, reverse: bool) void {
