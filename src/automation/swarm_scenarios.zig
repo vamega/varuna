@@ -48,7 +48,6 @@ const scenarios = [_]Scenario{
     .{
         .name = "limits",
         .run = runLimits,
-        .known_bug = .{ .err = error.SpeedLimitIgnored, .reason = "speed limits do not slow a transfer: a full pipeline may start while any token is left" },
     },
     .{
         .name = "empty-file",

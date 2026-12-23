@@ -306,6 +306,37 @@ test "a REQUEST past the end of a piece is not served" {
     try testing.expectEqualSlices(u8, s.data[s.data.len - 1 ..], r.heard(.piece, 0).?[8..]);
 }
 
+test "the upload limit delays answers, and peers take turns" {
+    const blocks = 12;
+    for ([_]bool{ true, false }) |global| {
+        const s = try Swarm.create(.{ .pieces = 1, .piece_size = blocks * block_size, .have = &.{0} });
+        defer s.destroy();
+        if (global) s.el.setGlobalUlLimit(2 * block_size) else s.el.setTorrentUlLimit(s.tid, 2 * block_size);
+        const peers = [_]*Remote{ try s.connect(.they_dialed), try s.connect(.they_dialed) };
+        for (peers) |r| try s.say(r, .interested, &.{});
+        for (peers) |r| for (0..blocks) |b| try s.request(r, 0, @intCast(b * block_size), block_size);
+        // The first one asked for everything before the other one came.
+        try testing.expectEqual(2, countAll(peers[0], .piece));
+        try testing.expectEqual(0, countAll(peers[1], .piece));
+        // One of the blocks is not needed any more.
+        try s.say(peers[1], .cancel, &.{ &be(0), &be(5 * block_size), &be(block_size) });
+        for (1..6) |second| {
+            s.el.clock.advance(1);
+            try s.run();
+            try testing.expectEqual(2 + second, countAll(peers[0], .piece));
+            try testing.expectEqual(second, countAll(peers[1], .piece));
+        }
+        for (0..20) |_| {
+            s.el.clock.advance(1);
+            try s.run();
+        }
+        for (0..blocks) |b| {
+            try testing.expectEqual(1, countBlock(peers[0], .piece, @intCast(b)));
+            try testing.expectEqual(@intFromBool(b != 5), countBlock(peers[1], .piece, @intCast(b)));
+        }
+    }
+}
+
 // ── Peer exchange ────────────────────────────────────────────
 
 test "answers to one peer do not mix when a send stops half way" {
@@ -614,6 +645,12 @@ fn answerRequests(s: *Swarm, r: *Remote, next: *usize) !void {
     }
 }
 
+fn countAll(r: *const Remote, id: Id) usize {
+    var n: usize = 0;
+    while (r.heard(id, n) != null) n += 1;
+    return n;
+}
+
 /// How often a message about this block of piece 0 was sent to the peer.
 fn countBlock(r: *const Remote, id: Id, block: u32) usize {
     var count: usize = 0;
@@ -660,6 +697,45 @@ test "in the endgame a block is asked of two peers at most, and once of each" {
     next = 0;
     try answerRequests(s, third, &next);
     try testing.expect(s.tracker.isPieceComplete(0));
+}
+
+test "the download limit holds requests back" {
+    const blocks = 32;
+    for ([_]bool{ true, false }) |global| {
+        const s = try Swarm.create(.{ .pieces = 8, .piece_size = blocks / 8 * block_size });
+        defer s.destroy();
+        if (global) s.el.setGlobalDlLimit(4 * block_size) else s.el.setTorrentDlLimit(s.tid, 4 * block_size);
+        const r = try seederOfAll(s);
+        try testing.expectEqual(4, countAll(r, .request));
+        // What a peer will not send does not count.
+        try s.say(r, .choke, &.{});
+        try s.say(r, .unchoke, &.{});
+        try testing.expectEqual(8, countAll(r, .request));
+        var next: usize = 4;
+        for (1..blocks / 4) |second| {
+            try answerRequests(s, r, &next);
+            try testing.expectEqual(4 * (second + 1), countAll(r, .request));
+            s.el.clock.advance(1);
+            try s.run();
+        }
+        try answerRequests(s, r, &next);
+        try testing.expect(s.tracker.isComplete());
+    }
+}
+
+test "a download limit below one block per second is kept" {
+    const s = try Swarm.create(.{ .pieces = 4 });
+    defer s.destroy();
+    s.el.setGlobalDlLimit(block_size / 16);
+    const r = try seederOfAll(s);
+    var next: usize = 0;
+    try answerRequests(s, r, &next);
+    s.el.clock.advance(14);
+    try s.run();
+    try testing.expectEqual(1, countAll(r, .request));
+    s.el.clock.advance(2);
+    try s.run();
+    try testing.expectEqual(2, countAll(r, .request));
 }
 
 test "a block of a prefetched piece answers one request" {

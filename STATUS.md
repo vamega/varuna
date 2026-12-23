@@ -97,7 +97,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 ### Configuration
 - TOML config file with daemon, storage, network, performance sections. XDG config path support. Malformed discovered config now aborts startup instead of silently falling back to defaults.
 - Bind interface (SO_BINDTODEVICE), bind address, port ranges (port_min/port_max).
-- Download/upload speed limits (per-torrent + global), connection limits, hasher threads, piece cache sizing.
+- **Speed limits hold** (per torrent and global, TCP and uTP, web seeds too): a request pays for its block when it is sent, and a peer's request over the upload limit waits instead of being dropped. The daemon simulator checks download limits. Code: `src/io/rate_limiter.zig`, `src/io/peer_policy.zig`, `src/io/seed_handler.zig`. Report: `progress-reports/2026-12-23-speed-limits.md`.
+- Connection limits, hasher threads, piece cache sizing.
 - API credentials (api_username, api_password).
 - Build options: `-Dsqlite=system|bundled`, `-Ddns=threadpool|c-ares|custom`, `-Dtls=boringssl|system_boringssl|none`, `-Dcrypto=varuna|stdlib|boringssl`.
 - Configurable crypto backend (`-Dcrypto`): `varuna` (default, SHA-1 with runtime SHA-NI/AArch64 hardware detection), `stdlib` (Zig std.crypto), `boringssl` (vendored BoringSSL SHA/RC4). Unified dispatch via `src/crypto/backend.zig`. Build-time validation prevents `-Dcrypto=boringssl` when `-Dtls=none`.

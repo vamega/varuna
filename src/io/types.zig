@@ -87,6 +87,8 @@ pub const PeerState = enum {
     disconnecting,
 };
 
+pub const BlockRequest = struct { piece_index: u32, block_offset: u32, block_length: u32 };
+
 pub const Peer = struct {
     fd: posix.fd_t = -1,
     state: PeerState = .free,
@@ -158,6 +160,8 @@ pub const Peer = struct {
     blocks_expected: u32 = 0,
     pipeline_sent: u32 = 0,
     inflight_requests: u32 = 0,
+    /// What the peer asked for and the upload limit holds back.
+    waiting_requests: std.ArrayList(BlockRequest) = .empty,
     /// Last request queue target used by the peer policy. Exposed in diagnostics
     /// so real-swarm runs can tell whether uTP is request-starved.
     request_target_depth: u32 = 0,
