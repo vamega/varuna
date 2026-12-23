@@ -31,6 +31,7 @@ pub fn MainLoopOf(comptime IO: type) type {
             var iter = self.session_manager.sessions.iterator();
             while (iter.next()) |entry| {
                 const sess = entry.value_ptr.*;
+                if (sess.state == .metadata_fetching) sess.scheduleStoppedAnnounce();
                 if (sess.state == .downloading or sess.state == .seeding) {
                     sess.scheduleStoppedAnnounce();
                     sess.persistNewCompletions();
@@ -63,7 +64,7 @@ pub fn MainLoopOf(comptime IO: type) type {
             // Also tick when the DHT/uTP UDP socket is open so DHT bootstrap
             // messages and incoming datagrams are processed even without TCP peers.
             // Always tick during drain so the drain timeout and completion checks run.
-            const has_io = self.event_loop.draining or self.session_manager.hasActiveMoveJobs() or self.session_manager.hasActiveDeleteJobs() or self.event_loop.peer_count > 0 or self.event_loop.listen_fd >= 0 or self.event_loop.udp_fd >= 0 or self.event_loop.rechecks.items.len > 0 or self.event_loop.retired_stores.items.len > 0 or self.event_loop.metadata_fetch != null or self.event_loop.timer_pending;
+            const has_io = self.event_loop.draining or self.session_manager.hasActiveMoveJobs() or self.session_manager.hasActiveDeleteJobs() or self.event_loop.peer_count > 0 or self.event_loop.listen_fd >= 0 or self.event_loop.udp_fd >= 0 or self.event_loop.rechecks.items.len > 0 or self.event_loop.retired_stores.items.len > 0 or self.event_loop.metadata_fetches.items.len > 0 or self.event_loop.timer_pending;
             if (has_io) {
                 self.session_manager.tickMoveJobs();
                 self.session_manager.tickDeleteJobs();
@@ -75,42 +76,11 @@ pub fn MainLoopOf(comptime IO: type) type {
         }
 
         fn advanceSessions(self: *Self) void {
-            // Check if any sessions need event loop integration:
-            // 1. Sessions in .checking with background_init_done -> start async recheck
-            // 2. Sessions with pending_peers -> register torrent and add peers
             {
                 self.session_manager.mutex.lock();
+                defer self.session_manager.mutex.unlock();
                 var iter = self.session_manager.sessions.iterator();
-                while (iter.next()) |entry| {
-                    const sess = entry.value_ptr.*;
-                    if (sess.checkDiskFailure()) continue;
-                    // Phase 1: background init done, start async recheck on event loop
-                    if (sess.background_init_done.load(.acquire) and sess.state == .checking) {
-                        _ = sess.integrateIntoEventLoop();
-                    }
-                    // A stop that came during the check: apply it before
-                    // the torrent gets peers or announces.
-                    sess.applyPauseRequest();
-                    // Phase 2: recheck done, register torrent and add peers
-                    if (sess.pending_peers != null) {
-                        if (self.event_loop.peer_count < self.event_loop.max_connections) {
-                            _ = sess.addPeersToEventLoop();
-                        }
-                    }
-                    // Start DHT search immediately -- don't wait for tracker to finish.
-                    // The tracker may take minutes (UDP timeouts), but DHT can find
-                    // peers in parallel once bootstrapped. The is_private gate
-                    // (BEP 27) is enforced inside `TorrentSession.dhtRegisterPeers`.
-                    if (!sess.dht_registered) {
-                        if (self.event_loop.dht_engine) |engine| {
-                            if (sess.dhtRegisterPeers(engine)) {
-                                sess.dht_registered = true;
-                                std.log.info("DHT: registered {x} for peer search", .{sess.info_hash[0..4].*});
-                            }
-                        }
-                    }
-                }
-                self.session_manager.mutex.unlock();
+                while (iter.next()) |entry| entry.value_ptr.*.advance();
             }
 
             // Check if any sessions need seed mode setup (completed download or 100% recheck)

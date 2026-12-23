@@ -25,9 +25,9 @@ test {
     _ = @import("io_random_test.zig");
     _ = @import("kqueue_mmap_io_test.zig");
     _ = @import("kqueue_posix_io_test.zig");
+    _ = @import("magnet_test.zig");
     _ = @import("memory_safety_validation_test.zig");
     _ = @import("metadata_fetch_live_buggify_test.zig");
-    _ = @import("metadata_fetch_shared_test.zig");
     _ = @import("metadata_fetch_test.zig");
     _ = @import("peer_mode_regression_test.zig");
     _ = @import("peer_rules_test.zig");
@@ -42,6 +42,7 @@ test {
     _ = @import("recheck_test.zig");
     _ = @import("rpc_arena_buggify_test.zig");
     _ = @import("rpc_arena_test.zig");
+    _ = @import("rpc_server_sim_test.zig");
     _ = @import("rpc_server_stress_test.zig");
     _ = @import("safety_test.zig");
     _ = @import("seed_serve_after_free_pieces_test.zig");
@@ -56,6 +57,7 @@ test {
     _ = @import("sim_hostility_test.zig");
     _ = @import("sim_socketpair_test.zig");
     _ = @import("sim_swarm_test.zig");
+    _ = @import("skipped_files_test.zig");
     _ = @import("storage_writer_live_buggify_test.zig");
     _ = @import("storage_writer_test.zig");
     _ = @import("torrent_session_test.zig");

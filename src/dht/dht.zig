@@ -568,6 +568,27 @@ pub const DhtEngine = struct {
         if (info_hash_v2_truncated) |v2| self.requerySearch(v2);
     }
 
+    /// Forget the searches of `requestPeers`, and stop the lookups that run for
+    /// them. A lookup also announces us, so a torrent that stops needs this.
+    pub fn cancelPeers(self: *DhtEngine, info_hash: [20]u8, info_hash_v2_truncated: ?[20]u8) void {
+        self.cancelSearch(info_hash);
+        if (info_hash_v2_truncated) |v2| self.cancelSearch(v2);
+    }
+
+    fn cancelSearch(self: *DhtEngine, hash: [20]u8) void {
+        for (self.pending_searches.items, 0..) |search, i| {
+            if (!std.mem.eql(u8, &search.hash, &hash)) continue;
+            _ = self.pending_searches.orderedRemove(i);
+            break;
+        }
+        for (&self.active_lookups) |*slot| {
+            const lk = slot.* orelse continue;
+            if (lk.kind != .get_peers or !std.mem.eql(u8, &lk.target, &hash)) continue;
+            self.allocator.destroy(lk);
+            slot.* = null;
+        }
+    }
+
     /// Append a single hash to the pending-search slate. Idempotent.
     fn registerSearch(self: *DhtEngine, hash: [20]u8) void {
         for (self.pending_searches.items) |search| {

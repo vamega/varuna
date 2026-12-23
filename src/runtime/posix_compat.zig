@@ -166,6 +166,24 @@ pub fn observeClose(fd: fd_t) bool {
     return observer(fd);
 }
 
+/// Make later reads of `fd` come from the disk. The kernel keeps pages that
+/// still have to be written, so sync first.
+pub fn dropCleanPages(fd: fd_t) void {
+    if (comptime sim != null) return;
+    if (builtin.os.tag != .linux or fd < 0) return;
+    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+    if (builtin.is_test and fd < page_drops.len) page_drops[@intCast(fd)].store(true, .release);
+}
+
+/// The daemon drops pages of real files on a worker thread, while a test keeps
+/// their content in `SimIO`.
+var page_drops: [if (builtin.is_test) 4096 else 0]std.atomic.Value(bool) = @splat(.init(false));
+
+/// For tests: whether `dropCleanPages` was called for `fd` since the last time.
+pub fn takePageDrop(fd: fd_t) bool {
+    return page_drops[@intCast(fd)].swap(false, .acq_rel);
+}
+
 pub fn close(fd: fd_t) void {
     if (comptime sim) |s| if (s.closeFile(fd)) return;
     if (observeClose(fd)) return;

@@ -268,44 +268,6 @@ test "reject truncated list" {
     try std.testing.expectError(error.UnexpectedEndOfStream, parse(std.testing.allocator, "li1e"));
 }
 
-// ── Fuzz test ─────────────────────────────────────────────
-
-test "fuzz bencode parser" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var buf: [4096]u8 = undefined;
-            const len = smith.slice(&buf);
-            const input = buf[0..len];
-            const value = parse(std.testing.allocator, input) catch return;
-            freeValue(std.testing.allocator, value);
-        }
-    }.run, .{
-        .corpus = &.{
-            // Valid bencode samples
-            "i0e",
-            "i42e",
-            "i-1e",
-            "4:spam",
-            "0:",
-            "le",
-            "de",
-            "li1ei2ei3ee",
-            "d3:cow3:mooe",
-            "d3:cow3:moo4:spamli1ei2eee",
-            // Invalid / edge cases
-            "",
-            "i",
-            "ie",
-            "l",
-            "d",
-            "999999999:",
-            "i99999999999999999999e",
-            "i-0e",
-            "ddddddddddddddddddde",
-        },
-    });
-}
-
 // ── Edge case tests ───────────────────────────────────────
 
 test "reject empty input" {

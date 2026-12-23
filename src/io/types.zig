@@ -19,7 +19,14 @@ const disk_failure = @import("disk_failure.zig");
 // ── Constants ────────────────────────────────────────────
 
 pub const max_peers: u16 = 4096;
+/// Names a torrent in the event loop. An id is never given out twice, so work
+/// that outlives its torrent finds nothing, and never another torrent. The low
+/// bits are the index of a slot in `EventLoop.torrents`, and the high bits count
+/// how often the slot was used before.
 pub const TorrentId = u32;
+pub const TorrentIndex = u20;
+/// Added to an id to get the next one for the same slot.
+pub const torrent_generation_step: TorrentId = 1 << @bitSizeOf(TorrentIndex);
 
 // ── Peer ──────────────────────────────────────────────────
 
@@ -102,8 +109,12 @@ pub const Peer = struct {
 
     // Peer wire state
     send_pending: bool = false,
+    /// The backend refused the next send. `retryStalledSends` tries once more.
+    send_stalled: bool = false,
     recv_pending: bool = false,
     connect_pending: bool = false,
+    /// `half_open_count` counts this peer.
+    half_open: bool = false,
     socket_setup_stage: SocketSetupStage = .none,
     socket_setup_after: SocketSetupAfter = .none,
     socket_setup_optval: [16]u8 = undefined,
@@ -232,6 +243,8 @@ pub const SpeedStats = struct {
 };
 
 pub const TorrentContext = struct {
+    /// Set by `EventLoop.addTorrentContext`.
+    id: TorrentId = 0,
     session: ?*const session_mod.Session = null,
     piece_tracker: ?*PieceTracker = null,
     shared_fds: []const posix.fd_t,

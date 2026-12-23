@@ -488,7 +488,7 @@ pub const SimFile = struct {
     pending_dirty: std.DynamicBitSetUnmanaged = .{},
     lost: std.DynamicBitSetUnmanaged = .{},
 
-    fn deinit(self: *SimFile, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *SimFile, allocator: std.mem.Allocator) void {
         self.lost.deinit(allocator);
         self.durable.deinit(allocator);
         self.pending.deinit(allocator);
@@ -591,7 +591,7 @@ pub const SimFile = struct {
     /// pread behaviour against a sparse file (we treat unwritten
     /// regions as zero-filled, matching what mmap or a fresh
     /// fallocate'd file would expose).
-    fn readUnion(self: *const SimFile, off: usize, dst: []u8) usize {
+    pub fn readUnion(self: *const SimFile, off: usize, dst: []u8) usize {
         const visible = self.visibleLen();
         if (off >= visible) return 0;
         const available: usize = visible - off;
@@ -1030,7 +1030,8 @@ pub const SimIO = struct {
     }
 
     /// What `fadvise(DONTNEED)` does: reads of clean pages go to the disk
-    /// again. The daemon calls it on the real file, so a test has to call this.
+    /// again. The daemon does it to the real file, so a test has to call this
+    /// when `posix_compat.takePageDrop` says so.
     pub fn dropPageCache(self: *SimIO, fd: posix.fd_t) void {
         if (self.file_state.getPtr(fd)) |file| file.dropLost();
     }
@@ -1158,6 +1159,12 @@ pub const SimIO = struct {
             .rearm => {
                 if (self.isInFlight(c)) loan.fail("its callback submitted a new operation and also returned .rearm", .{});
                 if (isCanceled(result)) loan.fail("it was canceled, and its callback returned .rearm", .{});
+                if (self.chance(self.config.hostility.submit_failure)) {
+                    self.resubmitting = true;
+                    defer self.resubmitting = false;
+                    try self.armCompletion(c, c.op, c.userdata, c.callback.?);
+                    return self.schedule(c, ifc.failedResult(c.op, error.SubmissionQueueFull), 0);
+                }
                 try self.resubmit(c);
             },
         }

@@ -26,12 +26,17 @@ pub const Hooks = struct {
         return Disk.readAt(fd, buf, offset);
     }
 
-    pub fn createFile(path: []const u8, truncate: bool) !posix.fd_t {
-        return World.world.task.?.host.disk.?.openFile(path, truncate);
+    pub fn createFile(path: []const u8, options: std.Io.Dir.CreateFileOptions) !posix.fd_t {
+        return World.world.task.?.host.disk.?.openFile(path, options.truncate, options.exclusive);
     }
 
     pub fn makePath(path: []const u8) !void {
         return World.world.task.?.host.disk.?.makePath(path);
+    }
+
+    /// Not that of the machine: a seed has to give the same run everywhere.
+    pub fn freeSpace() u64 {
+        return 1 << 40;
     }
 
     pub fn randomBytes(buf: []u8) void {

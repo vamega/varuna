@@ -76,6 +76,9 @@ pub const Counter = enum {
     slow_disk_ops,
     files_verified,
     shutdowns,
+    /// Exits with no operation of a tracker request in flight. Only these are
+    /// checked for leaks.
+    clean_exits,
 };
 
 const Event = struct {

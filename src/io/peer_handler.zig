@@ -445,9 +445,8 @@ fn handleConnectResult(self: anytype, slot: u16, res: i32) void {
     }
 
     // Connection attempt completed (success or failure) -- no longer half-open
-    const was_connect_pending = peer.connect_pending;
     peer.connect_pending = false;
-    if (was_connect_pending and self.half_open_count > 0) self.half_open_count -= 1;
+    self.endHalfOpen(peer);
 
     // Guard: stale CQE for an already-freed slot
     if (peer.state == .free) return;
@@ -1248,6 +1247,7 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
     // Submit async socket creation — peerSocketComplete will configure
     // the fd and chain the connect.
     peer.connect_pending = true;
+    self.startHalfOpen(peer);
     const family = address.any.family;
     self.io.socket(
         .{ .domain = family, .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, .protocol = posix.IPPROTO.TCP },
@@ -1259,9 +1259,6 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
         self.removePeer(slot);
         return;
     };
-    if (self.half_open_count < self.max_half_open) {
-        self.half_open_count += 1;
-    }
     peer.torrent_id = torrent_id;
 }
 

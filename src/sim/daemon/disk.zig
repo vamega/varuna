@@ -95,10 +95,11 @@ pub const Disk = struct {
         return self.host.openFd(.{ .file = of });
     }
 
-    pub fn openFile(self: *Disk, path: []const u8, truncating: bool) !posix.fd_t {
+    pub fn openFile(self: *Disk, path: []const u8, truncating: bool, exclusive: bool) !posix.fd_t {
         const full = try self.resolve(posix.AT.FDCWD, path);
         defer gpa.free(full);
         if (self.dirs.contains(full)) return error.IsDir;
+        if (exclusive and self.files.contains(full)) return error.PathAlreadyExists;
         const inode = self.files.get(full) orelse try self.create(full);
         if (truncating) inode.data.clearRetainingCapacity();
         return self.openInode(inode);

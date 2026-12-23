@@ -40,17 +40,16 @@ pub fn processMessage(self: anytype, slot: u16) void {
     switch (id) {
         0 => { // choke
             peer.peer_choking = true;
-            // Release requested blocks back to the DownloadingPiece
-            if (peer.downloading_piece) |dp| {
-                dp.releaseBlocksForPeer(slot);
-            }
-            // Clear pipeline state
+            // Without the fast extension, a choke drops all our requests.
             peer.inflight_requests = 0;
             peer.request_target_depth = 0;
             peer.request_started_at = 0;
             peer.pipeline_sent = peer.blocks_received;
-            // Release queued prefetch pieces back to the tracker.
             policy.detachPeerFromPrefetchPieces(self, peer);
+            // The peer may stay choked for ever, so it leaves its piece to
+            // others: it would count there as one that does a share of the
+            // work, and take one of the few places.
+            policy.leaveCurrentPiece(self, peer);
             self.unmarkIdle(slot);
         },
         1 => {
@@ -397,19 +396,12 @@ pub fn handleUtMetadata(self: anytype, slot: u16, ext_payload: []const u8) void 
                 defer self.allocator.free(frame);
                 utp_handler.utpSendData(self, slot, frame) catch return;
             } else {
-                // MSE/PE: encrypt in-place before sending
-                peer.crypto.encryptBuf(frame);
-
                 const send_id = self.nextSendId();
                 const ps = self.trackPendingSendOwned(slot, send_id, frame) catch {
                     self.allocator.free(frame);
                     return;
                 };
-
-                self.submitPendingSend(ps) catch {
-                    self.freeOnePendingSend(slot, send_id);
-                    return;
-                };
+                self.submitPendingSend(ps);
             }
         },
         .data, .reject => {
@@ -438,19 +430,12 @@ fn sendUtMetadataReject(self: anytype, slot: u16, peer: *Peer, piece: u32) void 
         defer self.allocator.free(frame);
         utp_handler.utpSendData(self, slot, frame) catch return;
     } else {
-        // MSE/PE: encrypt in-place before sending
-        peer.crypto.encryptBuf(frame);
-
         const send_id = self.nextSendId();
         const ps = self.trackPendingSendOwned(slot, send_id, frame) catch {
             self.allocator.free(frame);
             return;
         };
-
-        self.submitPendingSend(ps) catch {
-            self.freeOnePendingSend(slot, send_id);
-            return;
-        };
+        self.submitPendingSend(ps);
     }
 }
 
@@ -493,11 +478,9 @@ pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !voi
         std.mem.writeInt(u32, stack_buf[0..4], msg_len, .big);
         stack_buf[4] = id;
         @memcpy(stack_buf[5..total_len], payload);
-        peer.crypto.encryptBuf(stack_buf[0..total_len]);
 
         const ps = try self.trackPendingSendCopy(slot, send_id, stack_buf[0..total_len]);
-        errdefer self.freeOnePendingSend(slot, send_id);
-        try self.submitPendingSend(ps);
+        self.submitPendingSend(ps);
     } else {
         var send_buf_owned: ?[]u8 = try self.allocator.alloc(u8, total_len);
         errdefer if (send_buf_owned) |send_buf| self.allocator.free(send_buf);
@@ -505,12 +488,10 @@ pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !voi
         std.mem.writeInt(u32, send_buf[0..4], msg_len, .big);
         send_buf[4] = id;
         @memcpy(send_buf[5..total_len], payload);
-        peer.crypto.encryptBuf(send_buf);
 
         const ps = try self.trackPendingSendOwned(slot, send_id, send_buf);
         send_buf_owned = null;
-        errdefer self.freeOnePendingSend(slot, send_id);
-        try self.submitPendingSend(ps);
+        self.submitPendingSend(ps);
     }
 }
 
@@ -548,16 +529,12 @@ pub fn submitExtensionHandshake(self: anytype, slot: u16) !void {
         return;
     }
 
-    // MSE/PE: encrypt in-place before sending
-    peer.crypto.encryptBuf(frame);
-
     // Track for cleanup with unique send_id
     errdefer if (frame_owned) |owned_frame| self.allocator.free(owned_frame);
     const send_id = self.nextSendId();
     const ps = try self.trackPendingSendOwned(slot, send_id, frame);
     frame_owned = null;
-    errdefer self.freeOnePendingSend(slot, send_id);
-    try self.submitPendingSend(ps);
+    self.submitPendingSend(ps);
 }
 
 // ── BEP 11: PEX message handling ────────────────────────
@@ -629,15 +606,11 @@ pub fn submitPexMessage(self: anytype, slot: u16) !void {
         return;
     }
 
-    // MSE/PE: encrypt in-place before sending
-    peer.crypto.encryptBuf(frame);
-
     errdefer if (frame_owned) |owned_frame| self.allocator.free(owned_frame);
     const send_id = self.nextSendId();
     const ps = try self.trackPendingSendOwned(slot, send_id, frame);
     frame_owned = null;
-    errdefer self.freeOnePendingSend(slot, send_id);
-    try self.submitPendingSend(ps);
+    self.submitPendingSend(ps);
     peer_pex.last_pex_time = self.clock.now();
 
     log.debug("slot {d}: sent PEX message", .{slot});

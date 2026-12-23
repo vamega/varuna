@@ -234,20 +234,12 @@ fn seconds() u64 {
 
 const counters = std.meta.fieldNames(World.Counter);
 
-/// Whether this kind of event has to happen in a batch of runs.
-fn expected(known: Known, name: []const u8) bool {
-    if (!known.magnets and std.mem.eql(u8, name, "magnets_added")) return false;
-    if (!known.idle_close and std.mem.eql(u8, name, "idle_closes")) return false;
-    return true;
-}
-
 fn runMany(args: Args, dir: []const u8) u8 {
     const started = seconds();
     var children: std.ArrayList(Child) = .empty;
     var next = args.from;
     var passed: u64 = 0;
     var failures: u64 = 0;
-    var stopped: u64 = 0;
     var virtual: u64 = 0;
     var total: [counters.len]u64 = @splat(0);
     var signatures: std.StringArrayHashMapUnmanaged(std.ArrayList(u64)) = .empty;
@@ -281,10 +273,6 @@ fn runMany(args: Args, dir: []const u8) u8 {
             }
             gop.value_ptr.* = result;
         }
-        if (args.known.isKnown(outcome.signature)) {
-            stopped += 1;
-            continue;
-        }
         if (outcome.signature.len > 0) {
             const gop = signatures.getOrPut(gpa, outcome.signature) catch @panic("OOM");
             if (!gop.found_existing) {
@@ -305,11 +293,11 @@ fn runMany(args: Args, dir: []const u8) u8 {
         for (&total) |*n| n.* += std.fmt.parseInt(u64, words.next().?, 10) catch unreachable;
     }
     const elapsed = seconds() - started;
-    std.debug.print("\n{d} seeds passed, {d} failed, {d} stopped by a known bug; {d} h of virtual time in {d} s\n", .{ passed, failures, stopped, virtual / 3600, elapsed });
+    std.debug.print("\n{d} seeds passed, {d} failed; {d} h of virtual time in {d} s\n", .{ passed, failures, virtual / 3600, elapsed });
     var missing = false;
     for (counters, total) |name, n| {
         std.debug.print("{s}={d} ", .{ name, n });
-        if (n == 0 and expected(args.known, name)) missing = true;
+        if (n == 0) missing = true;
     }
     std.debug.print("\n", .{});
     for (signatures.keys(), signatures.values()) |name, list| {
@@ -320,7 +308,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
     if (failures > 0) std.debug.print("Repeat one with --seed N, or make it shorter with --shrink N.\n", .{});
     if (args.require and missing) {
         std.debug.print("FAIL: these never happened, so the run proves nothing about them:", .{});
-        for (counters, total) |name, n| if (n == 0 and expected(args.known, name)) std.debug.print(" {s}", .{name});
+        for (counters, total) |name, n| if (n == 0) std.debug.print(" {s}", .{name});
         std.debug.print("\n", .{});
         return 1;
     }

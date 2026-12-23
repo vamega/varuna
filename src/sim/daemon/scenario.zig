@@ -314,30 +314,17 @@ pub const Run = struct {
             else => {},
         }
         if (d.program == null or d.stopping) return;
-        switch (kind) {
-            .pause, .@"resume", .delete, .restart, .recheck => {
-                self.awaitTrackers();
-                if (!known.lost_pause) _ = self.spin(60 * sec, loaded);
-            },
-            else => {},
-        }
-        if (d.program == null or d.stopping) return;
         const hash: []const u8 = if (e.present and r.uintLessThan(u8, 8) == 0) "all" else &t.hex;
         const all = hash.len == 3;
         for (self.entries[di], 0..) |*x, k| if (x.present and (all or k == ti)) switch (kind) {
-            .move => if (!known.stale_pieces and !x.complete) return,
-            .delete, .pause, .recheck => {
-                // The API refuses these during a move.
-                if (x.moved_at + 60 * sec > w.now) return;
-                if (kind == .recheck and !known.live_recheck and !x.complete) return;
-                if (kind != .recheck and !known.stale_pieces and !x.complete) return;
-            },
+            // The API refuses these during a move.
+            .delete, .pause, .recheck => if (x.moved_at + 60 * sec > w.now) return,
             else => {},
         };
         switch (kind) {
             .add, .add_magnet => {
                 if (e.present) return;
-                const magnet = kind == .add_magnet and known.magnets;
+                const magnet = kind == .add_magnet;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
                 self.add(di, ti, daemon_mod.save_root, magnet);
             },
@@ -432,34 +419,6 @@ pub const Run = struct {
             },
             .silence_tracker, .silence_seed, .wait => unreachable,
         }
-    }
-
-    fn trackersIdle(self: *Run) bool {
-        for (self.daemons) |d| {
-            const p = d.program orelse continue;
-            if (d.stopping) continue;
-            // The daemon may be in the middle of a change.
-            if (self.clients[d.index].busy or p.sessions.mutex.inner.state.load(.monotonic) != .unlocked) return false;
-            var it = p.sessions.sessions.valueIterator();
-            while (it.next()) |s| if (s.*.hasBackgroundNetworkJobs()) return false;
-        }
-        return true;
-    }
-
-    fn loaded(self: *Run) bool {
-        for (self.clients, self.daemons) |c, d| {
-            const p = d.program orelse continue;
-            if (d.stopping) continue;
-            if (c.busy or c.queue.items.len > 0) return false;
-            if (p.sessions.mutex.inner.state.load(.monotonic) != .unlocked) return false;
-            var it = p.sessions.sessions.valueIterator();
-            while (it.next()) |s| if (s.*.state == .checking) return false;
-        }
-        return true;
-    }
-
-    fn awaitTrackers(self: *Run) void {
-        if (!self.options.known.busy_tracker) _ = self.spin(300 * sec, trackersIdle);
     }
 
     fn speakAgain(host: *World.Host) void {
@@ -713,7 +672,6 @@ pub const Run = struct {
         for (w.hosts.items) |h| h.silent = false;
         _ = self.spin(60 * sec, allRun);
         w.log("no more faults", .{});
-        self.awaitTrackers();
         for (self.clients, 0..) |c, i| {
             for (self.entries[i], 0..) |*e, k| {
                 if (!e.present and w.rng().boolean()) self.add(i, k, daemon_mod.save_root, false);
@@ -726,7 +684,7 @@ pub const Run = struct {
                 c.post("/api/v2/torrents/resume", "hashes=all", .{});
             }
         }
-        const limit: u64 = if (self.quiet) 300 else if (self.options.known.slow_retry) 900 else 2400;
+        const limit: u64 = if (self.quiet) 300 else 900;
         if (!self.spin(limit * sec, allComplete)) {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;
@@ -759,7 +717,6 @@ pub const Run = struct {
     /// Delete everything. The daemon has to give back all that it took.
     fn clean(self: *Run) void {
         const w = self.world;
-        self.awaitTrackers();
         for (self.clients, 0..) |c, i| {
             const any = for (self.entries[i]) |*e| {
                 if (e.present) break true;
@@ -797,7 +754,6 @@ pub const Run = struct {
     }
 
     fn stop(self: *Run) void {
-        self.awaitTrackers();
         for (self.daemons) |d| d.askToStop();
         if (!self.spin(60 * sec, noneRuns)) self.world.fail("exit-late", "a daemon was asked to stop and still runs", .{});
     }

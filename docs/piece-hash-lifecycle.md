@@ -47,6 +47,11 @@ peer verifies with their own copy.
 
 ### Phase 1 — free hashes piece-by-piece as download completes
 
+> Changed on 2026-12-23: hashes are not overwritten one by one any more. The table was freed
+> only at the end anyway, so it saved nothing, and a recheck in the middle of a download
+> needs the hash of every piece. The table is freed when every piece is on disk, skipped
+> files included, and no recheck runs.
+
 After `completePieceDownload` marks piece `i` as verified, the 20-byte hash at
 `pieces[i*20 .. i*20+20]` is no longer needed for normal operation. We can zero it
 immediately and track a `verified_pieces: Bitfield` alongside `complete_pieces`.

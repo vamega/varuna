@@ -220,9 +220,9 @@ pub const Tracker = struct {
         out.print(gpa, "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\n", .{status}) catch @panic("OOM");
         var closing = false;
         const framing = w.rng().uintLessThan(u8, 4);
-        switch (if (framing == 2 and !w.known.chunked) 0 else framing) {
+        switch (framing) {
             0, 1 => {
-                closing = !w.known.idle_close or w.chance(20);
+                closing = w.chance(20);
                 if (closing) out.appendSlice(gpa, "Connection: close\r\n") catch @panic("OOM");
                 out.print(gpa, "Content-Length: {d}\r\n\r\n", .{body.len}) catch @panic("OOM");
                 out.appendSlice(gpa, body) catch @panic("OOM");

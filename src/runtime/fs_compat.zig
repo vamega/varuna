@@ -134,7 +134,7 @@ pub const Dir = struct {
     }
 
     pub fn createFile(self: Dir, sub_path: []const u8, options: CreateFileOptions) !File {
-        if (comptime posix_compat.sim) |s| return .{ .handle = try s.createFile(sub_path, options.truncate) };
+        if (comptime posix_compat.sim) |s| return .{ .handle = try s.createFile(sub_path, options) };
         return File.fromIo(try self.toIo().createFile(io(), sub_path, options));
     }
 
