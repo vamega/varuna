@@ -216,7 +216,6 @@ pub const Tcp = struct {
     refs: u32 = 0,
     tag: u64 = 0,
 
-
     pub fn received(self: *const Tcp) []const u8 {
         return self.rx.items[self.rx_off..];
     }
@@ -1291,7 +1290,7 @@ pub const WorldIO = struct {
     fn dispatch(_: *WorldIO, rec: *OpRecord) void {
         const w = world;
         w.checkCompletion(rec);
-        w.note('o', @intFromEnum(rec.op), rec.id);
+        w.note('o', @backingInt(rec.op), rec.id);
         const c = rec.completion;
         _ = w.ops.swapRemove(rec.id);
         _ = w.completions.swapRemove(@intFromPtr(c));

@@ -27,7 +27,7 @@ const usage =
     \\Run whole varuna daemons in a simulated world.
     \\
     \\  --seed N              run one seed
-    \\  --seeds FROM..TO      run many seeds, each in its own process
+    \\  --seeds FROM..TO      run many seeds, each in its own process; also a list: 3,5,8
     \\  --minutes N           with --seeds: start no new runs after this time
     \\  --jobs N              with --seeds: how many at the same time (default 4)
     \\  --require             with --seeds: fail if a kind of event never happened
@@ -37,6 +37,8 @@ const usage =
     \\  --with a,b            include what is known to fail; the names are in
     \\                        src/sim/daemon/known.zig
     \\  --all                 include everything that is known to fail
+    \\  --pick                with --seeds: name few and short seeds in which every
+    \\                        kind of event happens at least twice
     \\  --twice               run each seed twice and compare the runs
     \\  --hashes              with --seeds: print the trace hash of each seed, to
     \\                        compare two machines or two builds
@@ -51,6 +53,8 @@ const Args = struct {
     seed: ?u64 = null,
     from: u64 = 1,
     to: u64 = 0,
+    list: ?[]const u64 = null,
+    pick: bool = false,
     minutes: ?u64 = null,
     jobs: usize = 4,
     require: bool = false,
@@ -82,9 +86,17 @@ fn parse(init: std.process.Init.Minimal) Args {
                 return std.fmt.parseInt(u64, text, 0) catch bad("{s}: not a number: {s}", .{ name, text });
             }
         };
-        if (std.mem.eql(u8, arg, "--seed")) out.seed = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--shrink")) out.shrink = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--minutes")) out.minutes = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--jobs")) out.jobs = @max(1, value.int(&it, arg)) else if (std.mem.eql(u8, arg, "--require")) out.require = true else if (std.mem.eql(u8, arg, "--keep-going")) out.keep_going = true else if (std.mem.eql(u8, arg, "--twice")) out.twice = true else if (std.mem.eql(u8, arg, "--hashes")) out.hashes = true else if (std.mem.eql(u8, arg, "--verbose")) out.verbose = true else if (std.mem.eql(u8, arg, "--seeds")) {
+        if (std.mem.eql(u8, arg, "--seed")) out.seed = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--shrink")) out.shrink = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--minutes")) out.minutes = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--jobs")) out.jobs = @max(1, value.int(&it, arg)) else if (std.mem.eql(u8, arg, "--require")) out.require = true else if (std.mem.eql(u8, arg, "--keep-going")) out.keep_going = true else if (std.mem.eql(u8, arg, "--pick")) out.pick = true else if (std.mem.eql(u8, arg, "--twice")) out.twice = true else if (std.mem.eql(u8, arg, "--hashes")) out.hashes = true else if (std.mem.eql(u8, arg, "--verbose")) out.verbose = true else if (std.mem.eql(u8, arg, "--seeds")) {
             const text = value.get(&it, arg);
-            const dots = std.mem.indexOf(u8, text, "..") orelse bad("--seeds wants FROM..TO", .{});
+            const dots = std.mem.indexOf(u8, text, "..") orelse {
+                var list: std.ArrayList(u64) = .empty;
+                var parts = std.mem.splitScalar(u8, text, ',');
+                while (parts.next()) |p| list.append(gpa, std.fmt.parseInt(u64, p, 10) catch bad("--seeds {s}", .{text})) catch @panic("OOM");
+                out.list = list.items;
+                out.from = 0;
+                out.to = list.items.len - 1;
+                continue;
+            };
             out.from = std.fmt.parseInt(u64, text[0..dots], 10) catch bad("--seeds {s}", .{text});
             out.to = std.fmt.parseInt(u64, text[dots + 2 ..], 10) catch bad("--seeds {s}", .{text});
         } else if (std.mem.eql(u8, arg, "--only")) {
@@ -178,8 +190,8 @@ const Outcome = struct {
             return .{ .signature = withPlace(rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], text), .output = text };
         }
         if (std.posix.W.IFSIGNALED(s)) {
-            const signal = @intFromEnum(std.posix.W.TERMSIG(s));
-            if (signal == @intFromEnum(std.posix.SIG.ALRM)) return .{ .signature = "hang", .output = text };
+            const signal = @backingInt(std.posix.W.TERMSIG(s));
+            if (signal == @backingInt(std.posix.SIG.ALRM)) return .{ .signature = "hang", .output = text };
             return .{ .signature = withPlace(if (std.mem.indexOf(u8, text, "Segmentation fault") != null) "segfault" else "crash", text), .output = text };
         }
         return .{ .signature = withPlace("crash", text), .output = text };
@@ -208,7 +220,7 @@ const Outcome = struct {
         for ([_][]const u8{ "RUN ", "HISTORY " }) |word| {
             const at = std.mem.lastIndexOf(u8, self.output, word) orelse continue;
             const rest = self.output[at + word.len ..];
-            return rest[0..std.mem.indexOfAny(u8, rest, " \n") orelse rest.len];
+            return rest[0 .. std.mem.indexOfAny(u8, rest, " \n") orelse rest.len];
         }
         return "none";
     }
@@ -234,6 +246,36 @@ fn seconds() u64 {
 
 const counters = std.meta.fieldNames(World.Counter);
 
+/// What one run was good for. The cost is its number of events.
+const Covered = struct { seed: u64, cost: u64, happened: [counters.len]bool = undefined };
+
+/// Take the seed with the most missing kinds of events for its cost, until
+/// each kind happens in two seeds.
+fn pick(runs: []Covered) void {
+    var missing: [counters.len]u8 = @splat(2);
+    std.debug.print("--seeds ", .{});
+    var first = true;
+    while (true) {
+        var best: ?*Covered = null;
+        var best_worth: f64 = 0;
+        for (runs) |*run| {
+            var new: f64 = 0;
+            for (missing, run.happened) |m, h| new += @floatFromInt(@intFromBool(m > 0 and h));
+            const worth = new / @as(f64, @floatFromInt(run.cost + 1000));
+            if (worth > best_worth) {
+                best = run;
+                best_worth = worth;
+            }
+        }
+        const run = best orelse break;
+        for (&missing, run.happened) |*m, h| m.* -|= @intFromBool(h);
+        run.happened = @splat(false);
+        std.debug.print("{s}{d}", .{ if (first) "" else ",", run.seed });
+        first = false;
+    }
+    std.debug.print("\n", .{});
+}
+
 fn runMany(args: Args, dir: []const u8) u8 {
     const started = seconds();
     var children: std.ArrayList(Child) = .empty;
@@ -241,6 +283,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
     var passed: u64 = 0;
     var failures: u64 = 0;
     var virtual: u64 = 0;
+    var covered: std.ArrayList(Covered) = .empty;
     var total: [counters.len]u64 = @splat(0);
     var signatures: std.StringArrayHashMapUnmanaged(std.ArrayList(u64)) = .empty;
     var histories: std.AutoArrayHashMapUnmanaged(u64, []const u8) = .empty;
@@ -248,8 +291,9 @@ fn runMany(args: Args, dir: []const u8) u8 {
         const late = if (args.minutes) |m| seconds() - started >= m * 60 else false;
         const enough = late or (failures > 0 and !args.keep_going);
         while (!enough and children.items.len < args.jobs and next <= args.to) : (next += 1) {
-            children.append(gpa, .start(args, next, args.only, false, dir)) catch @panic("OOM");
-            if (args.twice) children.append(gpa, .start(args, next, args.only, true, dir)) catch @panic("OOM");
+            const seed = if (args.list) |list| list[next] else next;
+            children.append(gpa, .start(args, seed, args.only, false, dir)) catch @panic("OOM");
+            if (args.twice) children.append(gpa, .start(args, seed, args.only, true, dir)) catch @panic("OOM");
         }
         if (children.items.len == 0) break;
         const pid, const status = wait(-1);
@@ -283,14 +327,19 @@ fn runMany(args: Args, dir: []const u8) u8 {
             failures += 1;
             continue;
         }
-        const line = outcome.output[std.mem.lastIndexOf(u8, outcome.output, "RUN ") orelse @panic("no result")..];
+        const line = outcome.output[std.mem.lastIndexOf(u8, outcome.output, "RUN ") orelse @panic("no result") ..];
         passed += 1;
         var words = std.mem.tokenizeAny(u8, line, " \n");
         _ = words.next();
         _ = words.next();
-        _ = words.next();
+        var run: Covered = .{ .seed = child.seed, .cost = std.fmt.parseInt(u64, words.next().?, 10) catch unreachable };
         virtual += std.fmt.parseInt(u64, words.next().?, 10) catch unreachable;
-        for (&total) |*n| n.* += std.fmt.parseInt(u64, words.next().?, 10) catch unreachable;
+        for (&total, &run.happened) |*n, *happened| {
+            const count = std.fmt.parseInt(u64, words.next().?, 10) catch unreachable;
+            n.* += count;
+            happened.* = count > 0;
+        }
+        covered.append(gpa, run) catch @panic("OOM");
     }
     const elapsed = seconds() - started;
     std.debug.print("\n{d} seeds passed, {d} failed; {d} h of virtual time in {d} s\n", .{ passed, failures, virtual / 3600, elapsed });
@@ -306,10 +355,11 @@ fn runMany(args: Args, dir: []const u8) u8 {
         std.debug.print("\n", .{});
     }
     if (failures > 0) std.debug.print("Repeat one with --seed N, or make it shorter with --shrink N.\n", .{});
+    if (args.pick) pick(covered.items);
     if (args.require and missing) {
         std.debug.print("FAIL: these never happened, so the run proves nothing about them:", .{});
         for (counters, total) |name, n| if (n == 0) std.debug.print(" {s}", .{name});
-        std.debug.print("\n", .{});
+        std.debug.print("\nIf only the timing of the daemon changed, other seeds will do. `--seeds 1..400 --pick` names some.\n", .{});
         return 1;
     }
     return @intFromBool(failures > 0 or passed == 0);

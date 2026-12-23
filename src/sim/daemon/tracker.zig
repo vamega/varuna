@@ -156,9 +156,9 @@ pub const Tracker = struct {
 
         const fate_now = self.fate();
         w.log("{s}: {s} from {d}.{d}.{d}.{d}: {s}", .{
-            self.host.name,                                                                               target[0..std.mem.indexOfScalar(u8, target, '?') orelse target.len],
-            tcp.remote_ip[0],                                                                             tcp.remote_ip[1],
-            tcp.remote_ip[2],                                                                             tcp.remote_ip[3],
+            self.host.name,   target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len],
+            tcp.remote_ip[0], tcp.remote_ip[1],
+            tcp.remote_ip[2], tcp.remote_ip[3],
             switch (fate_now) {
                 .ignore => "no answer",
                 .refuse => "an error",

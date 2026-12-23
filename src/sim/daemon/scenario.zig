@@ -181,7 +181,7 @@ pub const Run = struct {
                 const host = self.trackers[(first + k) % self.trackers.len].host;
                 const udp = r.uintLessThan(u8, 3) == 0;
                 urls.append(gpa, std.fmt.allocPrint(gpa, "{s}://{d}.{d}.{d}.{d}:{d}/announce", .{
-                    if (udp) "udp" else "http", host.ip[0], host.ip[1], host.ip[2], host.ip[3],
+                    if (udp) "udp" else "http",                               host.ip[0], host.ip[1], host.ip[2], host.ip[3],
                     if (udp) tracker_mod.udp_port else tracker_mod.http_port,
                 }) catch @panic("OOM")) catch @panic("OOM");
             }
@@ -297,8 +297,8 @@ pub const Run = struct {
         const e = &self.entries[di][ti];
         const client = self.clients[di];
         const weights = [_]struct { OpKind, u8 }{
-            .{ .add, 28 },    .{ .add_magnet, 12 }, .{ .pause, 6 },         .{ .@"resume", 6 },  .{ .delete, 10 },
-            .{ .recheck, 5 }, .{ .reannounce, 5 },  .{ .move, 4 },          .{ .limits, 3 },     .{ .query, 8 },
+            .{ .add, 28 },    .{ .add_magnet, 12 }, .{ .pause, 6 },           .{ .@"resume", 6 },    .{ .delete, 10 },
+            .{ .recheck, 5 }, .{ .reannounce, 5 },  .{ .move, 4 },            .{ .limits, 3 },       .{ .query, 8 },
             .{ .restart, 3 }, .{ .kill, 2 },        .{ .silence_tracker, 4 }, .{ .silence_seed, 3 }, .{ .wait, 3 },
         };
         var total: u32 = 0;
@@ -684,9 +684,9 @@ pub const Run = struct {
         const el = d.program.?.event_loop;
         for (el.peers, 0..) |*p, i| if (p.state != .free) {
             std.debug.print("  slot {d}: torrent {d}, {f}, {s}, {s}choking us, we are {s}interested, piece {?d}, {d} requests open, {d}/{d} blocks, next piece {?d}, last block {d} s ago\n", .{
-                i,                                  p.torrent_id,       p.address, @tagName(p.state), if (p.peer_choking) "" else "not ",
-                if (p.am_interested) "" else "not ", p.current_piece, p.inflight_requests, p.blocks_received, p.blocks_expected, p.next_piece,
-                @as(i64, @intCast(el.clock.now())) - p.last_piece_received_at,
+                i,                                   p.torrent_id,                                                  p.address,           @tagName(p.state), if (p.peer_choking) "" else "not ",
+                if (p.am_interested) "" else "not ", p.current_piece,                                               p.inflight_requests, p.blocks_received, p.blocks_expected,
+                p.next_piece,                        @as(i64, @intCast(el.clock.now())) - p.last_piece_received_at,
             });
         };
         for (el.torrents.items, 0..) |maybe, i| if (maybe) |tc| if (tc.piece_tracker) |pt| {
