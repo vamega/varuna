@@ -1,0 +1,36 @@
+size 50x12
+--- text
+ ◆ varuna  ● online    ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
+╭ Remove a torrent ──────────────────────────────╮
+│   archlinux-2026.12.01-x86_64.iso              │
+│                                                │
+│   ( ) Remove from the list, keep the files     │
+│   (•) Remove from the list and delete the files│
+│                                                │
+│   Up to 1.2 GiB on disk WILL BE DELETED. This… │
+│                                                │
+│   enter remove and delete files   ↑↓ choose   …│
+╰────────────────────────────────────────────────╯
+
+--- styles
+.aaaaaaaa..bbcccccc....d.dddddddddd..e.eeeeeeeee
+ffggggggggggggggggffffffffffffffffffffffffffffffff
+f...hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh..............f
+f................................................f
+f...ccc..........................................f
+f...aaa.hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhf
+f................................................f
+f...gggggggggggggggggggggggggggggggggggggggggggg.f
+f................................................f
+f...aaaaa.ccccccccccccccccccccccc...aa.cccccc...af
+ffffffffffffffffffffffffffffffffffffffffffffffffff
+
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#f7768e
+g fg=#f7768e bold
+h bold

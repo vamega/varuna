@@ -1,0 +1,39 @@
+size 60x14
+--- text
+ ◆ varuna  ● online              ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
+╭ Keys ────────────────────────────────────────────────────╮
+│   ctrl-d ctrl-u   half a page                            │
+│   tab h l 1 2 3   change the pane                        ┃
+│   [ ]             change the details tab                 ┃
+│ List                                                     ┃
+│   /               search in name, category, tags, track… │
+│   s S             next sort order, reverse               │
+│   m M             mark, mark all shown                   │
+│   esc             drop the marks, then the filter        │
+│ Torrent, or all marked ones                              │
+│   space           pause or resume                        │
+╰──────────────────────────────────────────────────────────╯
+
+--- styles
+.aaaaaaaa..bbcccccc..............d.dddddddddd..e.eeeeeeeee
+ffaaaaffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f...ggggggggggggg...ccccccccccc............................f
+f...ggggggggggggg...ccccccccccccccc........................f
+f...ggg.............cccccccccccccccccccccc.................f
+f.aaaa.....................................................f
+f...g...............cccccccccccccccccccccccccccccccccccccc.f
+f...ggg.............cccccccccccccccccccccccc...............f
+f...ggg.............cccccccccccccccccccc...................f
+f...ggg.............ccccccccccccccccccccccccccccccc........f
+f.aaaaaaaaaaaaaaaaaaaaaaaaaaa..............................f
+f...ggggg...........ccccccccccccccc........................f
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#7aa2f7
+g bold
