@@ -728,18 +728,10 @@ fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
                     self.removePeer(peer_slot);
                     return;
                 }
-                if (msg_len <= peer.small_body_buf.len) {
-                    peer.body_buf = peer.small_body_buf[0..msg_len];
-                    peer.body_is_heap = false;
-                } else {
-                    peer.body_buf = self.allocator.alloc(u8, msg_len) catch {
-                        self.removePeer(peer_slot);
-                        return;
-                    };
-                    peer.body_is_heap = true;
-                }
-                peer.body_offset = 0;
-                peer.body_expected = msg_len;
+                self.acquireBody(peer, msg_len) catch {
+                    self.removePeer(peer_slot);
+                    return;
+                };
                 peer.state = .active_recv_body;
 
                 // Feed any remaining data into the body
@@ -761,11 +753,7 @@ fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
                 // Full message received
                 protocol.processMessage(self, peer_slot);
                 if (peer.state != .active_recv_body) return;
-                if (peer.body_is_heap) {
-                    if (peer.body_buf) |buf| self.allocator.free(buf);
-                }
-                peer.body_buf = null;
-                peer.body_is_heap = false;
+                self.releaseBody(peer);
                 peer.state = .active_recv_header;
                 peer.header_offset = 0;
 
