@@ -1150,11 +1150,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                     self.allocator.destroy(ss);
                     tc.super_seed = null;
                 }
-                if (tc.web_seed_manager) |wsm| {
-                    wsm.deinit();
-                    self.allocator.destroy(wsm);
-                    tc.web_seed_manager = null;
-                }
                 // Clean up BEP 52 Merkle tree cache
                 if (tc.merkle_cache) |mc| {
                     mc.deinit();
