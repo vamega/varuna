@@ -17,6 +17,8 @@ const Cell = struct {
     encryption: enum { required, off } = .required,
     transport: enum { tcp, utp } = .tcp,
     version: enum { v1, v2, hybrid } = .v1,
+    /// Who makes the torrent. One from varuna has padding files.
+    maker: enum { qbittorrent, varuna } = .qbittorrent,
     /// How the leecher gets the torrent.
     source: enum { file, magnet } = .file,
     /// Restarts varuna when the leecher has part of the payload.
@@ -37,6 +39,8 @@ const cells = [_]Cell{
     .{ .name = "seed-utp-plain", .varuna = .seeds, .transport = .utp, .encryption = .off },
     // The other properties one at a time, in both directions.
     .{ .name = "leech-hybrid", .varuna = .leeches, .version = .hybrid },
+    .{ .name = "leech-our-hybrid", .varuna = .leeches, .version = .hybrid, .maker = .varuna },
+    .{ .name = "leech-our-padded-v1", .varuna = .leeches, .maker = .varuna },
     .{ .name = "leech-v2", .varuna = .leeches, .version = .v2 },
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
@@ -104,7 +108,8 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     const tracker_port = try shell.portOrFree(null);
     const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
     const payload = try Fixture.writePayload(shell, dir, 11);
-    const torrent = try qbt.createTorrent(payload, tracker_url, @tagName(cell.version));
+    const theirs = try qbt.createTorrent(payload, tracker_url, @tagName(cell.version));
+    const torrent = if (cell.maker == .varuna) try createOurs(shell, dir, payload, tracker_url, cell) else theirs;
     const hashes = try torrentHashes(shell, torrent);
     var tracker = try harness.startTrackerFor(shell, dir, tracker_port, hashes.announced);
     defer tracker.stop();
@@ -183,6 +188,13 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     }
     std.debug.print("transferred in {d:.1} s\n", .{Shell.nowSeconds() - begin});
 
+    try qbt.expectHashes(hashes);
+    // qBittorrent makes no v1 torrent with padding.
+    if (cell.maker == .varuna and cell.version == .hybrid) {
+        const other = try torrentHashes(shell, theirs);
+        std.debug.print("hashes of the torrent from varuna {s} {s}, from qBittorrent {s} {s}\n", .{ hashes.v1, hashes.v2, other.v1, other.v2 });
+        if (!std.mem.eql(u8, hashes.v1, other.v1) or !std.mem.eql(u8, hashes.v2, other.v2)) return error.TorrentsDiffer;
+    }
     try fixture.expectIn(shell, if (cell.varuna == .seeds) qbt.data_dir else node.data_dir);
     if (!qbt.saw_expected_peer) return error.ProtocolNotObserved;
     if (cell.restart and !restarted) return error.FinishedBeforeRestart;
@@ -224,7 +236,22 @@ const Hashes = struct {
     /// What peers and trackers see: 20 bytes each, in hex.
     announced: []const []const u8,
     magnet_topic: []const u8,
+    /// Each is empty if the torrent does not have it.
+    v1: []const u8 = "",
+    v2: []const u8 = "",
 };
+
+fn createOurs(shell: *Shell, dir: []const u8, payload: []const u8, tracker_url: []const u8, cell: Cell) ![]const u8 {
+    const path = try shell.path(&.{ dir, "ours.torrent" });
+    try shell.exec(&.{
+        try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "create",
+        "-a",                                                         tracker_url,
+        "-l",                                                         try shell.fmt("{d}", .{Fixture.piece_length}),
+        "-o",                                                         path,
+        if (cell.version == .hybrid) "--hybrid" else "--pad-files",   try shell.path(&.{ payload, Fixture.name }),
+    }, .{});
+    return path;
+}
 
 fn torrentHashes(shell: *Shell, torrent: []const u8) !Hashes {
     const inspect = try shell.execCapture(&.{ try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "inspect", torrent }, .{});
@@ -236,15 +263,19 @@ fn torrentHashes(shell: *Shell, torrent: []const u8) !Hashes {
     if (std.mem.eql(u8, version, "v1")) return .{
         .announced = try arena.dupe([]const u8, &.{v1}),
         .magnet_topic = try shell.fmt("urn:btih:{s}", .{v1}),
+        .v1 = v1,
     };
     const v2_hash = v2 orelse return error.MissingInfoHash;
     if (std.mem.eql(u8, version, "v2")) return .{
         .announced = try arena.dupe([]const u8, &.{v2_hash[0..40]}),
         .magnet_topic = try shell.fmt("urn:btmh:1220{s}", .{v2_hash}),
+        .v2 = v2_hash,
     };
     return .{
         .announced = try arena.dupe([]const u8, &.{ v1, v2_hash[0..40] }),
         .magnet_topic = try shell.fmt("urn:btih:{s}", .{v1}),
+        .v1 = v1,
+        .v2 = v2_hash,
     };
 }
 
@@ -376,6 +407,16 @@ const Client = struct {
             .downloaded = harness.jsonU64(object.get("downloaded")),
             .uploaded = harness.jsonU64(object.get("uploaded")),
         };
+    }
+
+    /// qBittorrent shows the hashes that the torrent file has.
+    fn expectHashes(self: *Client, hashes: Hashes) !void {
+        const object = (try self.get("/api/v2/torrents/info")).array.items[0].object;
+        const v1 = object.get("infohash_v1").?.string;
+        const v2 = object.get("infohash_v2").?.string;
+        if (std.mem.eql(u8, v1, hashes.v1) and std.mem.eql(u8, v2, hashes.v2)) return;
+        std.debug.print("qBittorrent shows the hashes {s} {s}, expected {s} {s}\n", .{ v1, v2, hashes.v1, hashes.v2 });
+        return error.WrongHashes;
     }
 
     fn waitUntilSeeding(self: *Client) !void {

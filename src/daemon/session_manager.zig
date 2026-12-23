@@ -1356,27 +1356,19 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.savePatch(.{ .super_seeding = enabled });
         }
 
-        /// Add tracker URLs to a torrent (user override). Triggers re-announce.
+        /// Add tracker URLs to a torrent (user override), and announce to them.
         pub fn addTrackers(self: *Self, hash: []const u8, urls: []const []const u8) !void {
             self.mutex.lock();
-            const session = self.sessions.get(hash) orelse {
-                self.mutex.unlock();
-                return error.TorrentNotFound;
-            };
+            defer self.mutex.unlock();
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             for (urls) |url| {
-                if (session.hasTracker(url)) continue;
-                session.addTrackerUrls(&.{url}) catch |err| {
-                    self.mutex.unlock();
-                    return err;
-                };
+                if (!session.hasTracker(url)) try session.addTrackerUrls(&.{url});
             }
-            self.mutex.unlock();
-
-            // Trigger a re-announce on the background thread
-            self.forceReannounce(hash) catch {};
+            announceToNewTrackers(session);
         }
 
         /// Remove tracker URLs from a torrent (user override). Persists removal.
+        /// A tracker that knows the torrent hears that it leaves.
         pub fn removeTrackers(self: *Self, hash: []const u8, urls: []const []const u8) !void {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -1387,33 +1379,32 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
-        /// Replace one tracker URL with another (user override). Triggers re-announce.
+        /// Replace one tracker URL with another (user override). The old one hears
+        /// that the torrent leaves, and only the new one gets an announce.
         pub fn editTracker(self: *Self, hash: []const u8, orig_url: []const u8, new_url: []const u8) !void {
             self.mutex.lock();
-            const session = self.sessions.get(hash) orelse {
-                self.mutex.unlock();
-                return error.TorrentNotFound;
-            };
-            if (std.mem.eql(u8, orig_url, new_url)) {
-                self.mutex.unlock();
-                return;
-            }
-            if (!session.hasTracker(orig_url)) {
-                self.mutex.unlock();
-                return error.TrackerNotFound;
-            }
-            if (session.hasTracker(new_url)) {
-                self.mutex.unlock();
-                return error.TrackerAlreadyExists;
-            }
-            session.editTrackerUrl(orig_url, new_url) catch |err| {
-                self.mutex.unlock();
-                return err;
-            };
-            self.mutex.unlock();
+            defer self.mutex.unlock();
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            if (std.mem.eql(u8, orig_url, new_url)) return;
+            if (!session.hasTracker(orig_url)) return error.TrackerNotFound;
+            if (session.hasTracker(new_url)) return error.TrackerAlreadyExists;
+            try session.editTrackerUrl(orig_url, new_url);
+            announceToNewTrackers(session);
+        }
 
-            // Trigger a re-announce on the background thread
-            self.forceReannounce(hash) catch {};
+        /// Whether it is time for a tracker to hear of this torrent.
+        fn mayAnnounce(session: *const TorrentSession) bool {
+            return switch (session.state) {
+                .downloading, .seeding, .metadata_fetching => true,
+                .checking, .paused, .stopped, .queued, .@"error" => false,
+            };
+        }
+
+        fn announceToNewTrackers(session: *TorrentSession) void {
+            if (!mayAnnounce(session)) return;
+            session.announceToNewTrackers() catch |err| switch (err) {
+                error.NoTrackers => {},
+            };
         }
 
         /// Force re-announce to tracker for a torrent.
@@ -1422,11 +1413,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            // A stopped torrent does not announce.
-            switch (session.state) {
-                .downloading, .seeding, .metadata_fetching => {},
-                .checking, .paused, .stopped, .queued, .@"error" => return,
-            }
+            if (!mayAnnounce(session)) return;
             session.scheduleReannounce() catch |err| switch (err) {
                 error.NoTrackers => {},
             };
