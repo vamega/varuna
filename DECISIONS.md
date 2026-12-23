@@ -31,6 +31,25 @@ Reasoning:
 Follow-up triggers:
 - `zig build test` does not cover the client. A change to the WebAPI needs `zig build test-tui-pty` as well.
 
+### 2026-12-23: Stop One Torrent On A Disk Error
+
+Context:
+Disk errors were logged and dropped. A failed write was downloaded and written again without limit, a failed fsync was retried at the next interval, and a recheck counted unreadable pieces as missing.
+
+Decision:
+- One classification function (`disk_failure.classify`) and one failure path (`disk_io.failTorrent`, then `TorrentSession.checkDiskFailure`) serve every read, write, sync, and recheck.
+- Retries belong to the single operation: 250 ms, 1 s, 4 s, then the torrent stops. While any operation is waiting to retry, the torrent claims no new pieces, so the operations in flight bound the total.
+- A failed fsync is never retried. Linux may drop the dirty pages and report success the next time.
+- A torrent id is not reused while any write, read, sync, hash, or web-seed transfer that could carry it is in flight. This replaces a generation number in every key.
+- Only an fsync makes a piece eligible for the resume DB. A pause keeps the list of unsynced pieces, and resume verifies them.
+
+Reasoning:
+- Counting retries for each operation needs no reset rule: an operation that succeeds is gone. A torrent-wide counter must decide which success clears it.
+- A generation would have to pass through the pending-write map, the read list, the hasher queue, and the sync context. Checking for in-flight work is one function, and the only cost is an extra slot in the torrent list.
+
+Follow-up triggers:
+- Hung I/O or many torrents on one disk in practice: add per-operation deadlines, then group torrents by `st_dev`.
+
 ### 2026-04-02: Simplify TorrentSession To The Daemon Runtime Path
 
 Context:

@@ -41,11 +41,11 @@ This document tracks which endpoints are implemented, which return placeholder d
 ### Torrents
 | Endpoint | Status |
 |---|---|
-| `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data) |
+| `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data). Varuna extension: `error_msg` says why a torrent is in the `error` state (empty otherwise); also in `/sync/maindata` |
 | `POST /api/v2/torrents/add` | Full (multipart + raw, newline-separated magnet and HTTP(S) `.torrent` URLs via `urls`) |
 | `POST /api/v2/torrents/delete` | Full (with --delete-files) |
 | `POST /api/v2/torrents/pause` | Full |
-| `POST /api/v2/torrents/resume` | Full |
+| `POST /api/v2/torrents/resume` | Full; also retries a torrent in the `error` state |
 | `GET /api/v2/torrents/properties` | Full (scrape-based peers/seeds totals, v2 info-hash, creation_date, qBittorrent-style derived stats) |
 | `GET /api/v2/torrents/files` | Full (index, availability, piece_range) |
 | `GET /api/v2/torrents/trackers` | Full (with msg field) |

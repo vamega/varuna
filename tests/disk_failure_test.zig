@@ -1,0 +1,414 @@
+//! A disk error on one torrent stops that torrent, with a reason, while the
+//! others keep working. Drives `TorrentSessionOf(SimIO)` on a shared
+//! `EventLoopOf(SimIO)` the way the daemon's main loop does.
+
+const std = @import("std");
+const fs = @import("fs_compat");
+const posix = @import("posix_compat");
+const net = @import("net_compat");
+const thread = @import("thread_compat");
+const testing = std.testing;
+const varuna = @import("varuna");
+const sim_io_mod = varuna.io.sim_io;
+const SimIO = sim_io_mod.SimIO;
+const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
+const TorrentSession = varuna.daemon.torrent_session.TorrentSessionOf(SimIO);
+const Hasher = varuna.io.hasher.Hasher;
+const SimPeer = varuna.sim.SimPeer;
+const Bitfield = varuna.bitfield.Bitfield;
+const ResumeDb = varuna.storage.resume_state.ResumeDb;
+const Sha1 = varuna.crypto.Sha1;
+
+const piece_count = 4;
+const piece_size = 32;
+const all_pieces = [_]u8{0xf0};
+
+const Torrent = struct {
+    session: TorrentSession,
+    data: [piece_count * piece_size]u8,
+    /// The fd whose contents SimIO holds; reopening the file may change it.
+    fd: posix.fd_t = -1,
+
+    fn stats(self: *Torrent) varuna.daemon.torrent_session.Stats {
+        return self.session.getStats();
+    }
+};
+
+const World = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: fs.TmpDir,
+    random: varuna.runtime.random.Random,
+    rng: std.Random.DefaultPrng,
+    db_path: [:0]const u8,
+    el: EventLoop,
+    torrents: std.ArrayList(*Torrent) = .empty,
+    seeders: std.ArrayList(*SimPeer) = .empty,
+
+    fn init(self: *World) !void {
+        self.* = .{
+            .arena = .init(testing.allocator),
+            .tmp = fs.tmpDir(.{}),
+            .random = varuna.runtime.random.Random.simRandom(1),
+            .rng = std.Random.DefaultPrng.init(1),
+            .db_path = undefined,
+            .el = undefined,
+        };
+        self.db_path = try std.fmt.allocPrintSentinel(
+            self.arena.allocator(),
+            ".zig-cache/tmp/{s}/resume.db",
+            .{self.tmp.sub_path},
+            0,
+        );
+        self.el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{
+            .socket_capacity = 32,
+            // In endgame a peer downloads pieces again while they are being
+            // written, without limit when the network takes no time.
+            .max_ops_per_tick = 128,
+        }), 0);
+        self.el.hasher = try Hasher.simInit(testing.allocator, 1);
+        self.el.encryption_mode = .disabled;
+        self.el.clock = varuna.runtime.Clock.simAtSecs(1_000_000);
+    }
+
+    fn deinit(self: *World) void {
+        for (self.torrents.items) |t| t.session.deinit();
+        self.el.deinit();
+        self.tmp.cleanup();
+        self.arena.deinit();
+    }
+
+    /// Add and start a torrent, and wait until it is attached.
+    fn add(self: *World, name: []const u8) !*Torrent {
+        const arena = self.arena.allocator();
+        const t = try arena.create(Torrent);
+        t.* = .{ .session = undefined, .data = undefined };
+        for (&t.data, 0..) |*b, i| b.* = @truncate(i *% 7 +% name[0]);
+
+        var bytes = std.ArrayList(u8).empty;
+        try bytes.print(arena, "d4:infod6:lengthi{d}e4:name{d}:{s}12:piece lengthi{d}e6:pieces{d}:", .{
+            t.data.len, name.len, name, piece_size, piece_count * 20,
+        });
+        for (0..piece_count) |i| {
+            var hash: [20]u8 = undefined;
+            Sha1.hash(t.data[i * piece_size ..][0..piece_size], &hash, .{});
+            try bytes.appendSlice(arena, &hash);
+        }
+        try bytes.appendSlice(arena, "ee");
+
+        const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/{s}", .{ self.tmp.sub_path, name });
+        t.session = try TorrentSession.create(testing.allocator, &self.random, bytes.items, root, null);
+        t.session.shared_event_loop = &self.el;
+        t.session.resume_db_path = self.db_path;
+        try self.torrents.append(arena, t);
+        t.session.start();
+        try self.waitAttached(t);
+        return t;
+    }
+
+    fn waitAttached(self: *World, t: *Torrent) !void {
+        for (0..2000) |_| {
+            try self.pump(1);
+            if (t.session.torrent_id_in_shared != null) return;
+        }
+        return error.TorrentDidNotAttach;
+    }
+
+    /// Connect a peer that has every piece. Returns its slot.
+    fn connectSeeder(self: *World, t: *Torrent) !u16 {
+        return self.connectPeerWith(t, &all_pieces);
+    }
+
+    fn connectPeerWith(self: *World, t: *Torrent, pieces: *const [1]u8) !u16 {
+        const arena = self.arena.allocator();
+        const fds = try self.el.io.createSocketpair();
+        const peer = try arena.create(SimPeer);
+        try peer.init(.{
+            .io = &self.el.io,
+            .fd = fds[0],
+            .role = .seeder,
+            .behavior = .honest,
+            .info_hash = t.session.info_hash,
+            .peer_id = @splat(7),
+            .piece_count = piece_count,
+            .piece_size = piece_size,
+            .bitfield = pieces,
+            .piece_data = &t.data,
+            .rng = &self.rng,
+        });
+        try self.seeders.append(arena, peer);
+        const address = net.Address.initIp4(.{ 10, 0, 0, @intCast(self.seeders.items.len) }, 0);
+        return self.el.addConnectedPeerWithAddress(fds[1], t.session.torrent_id_in_shared.?, address);
+    }
+
+    /// Run the main loop for `n` passes of 250 simulated milliseconds.
+    fn pump(self: *World, n: usize) !void {
+        for (0..n) |_| {
+            var waiting = false;
+            for (self.torrents.items) |t| {
+                const s = &t.session;
+                _ = s.checkDiskFailure();
+                if (s.background_init_done.load(.acquire) and s.state == .checking) {
+                    try self.keepDiskContents(t);
+                    _ = s.integrateIntoEventLoop();
+                } else if (s.state == .checking) waiting = true;
+                if (s.pending_peers != null) _ = s.addPeersToEventLoop();
+                _ = s.checkSeedTransition();
+                if (s.pending_seed_setup) _ = s.integrateSeedIntoEventLoop();
+                if (s.state == .downloading or s.state == .seeding) {
+                    s.persistNewCompletions();
+                    s.flushResume();
+                }
+            }
+            try self.el.tick();
+            const step_ns = 250 * std.time.ns_per_ms;
+            self.el.clock.advanceNs(step_ns);
+            try self.el.io.advance(step_ns);
+            if (waiting) thread.sleep(std.time.ns_per_ms);
+        }
+    }
+
+    /// SimIO keeps file contents and faults by fd; move them along when the
+    /// session has reopened its file.
+    fn keepDiskContents(self: *World, t: *Torrent) !void {
+        const fd = t.session.shared_fds.?[0];
+        defer t.fd = fd;
+        if (t.fd == -1 or t.fd == fd) return;
+        if (self.el.io.file_state.fetchRemove(t.fd)) |kv| try self.el.io.file_state.put(fd, kv.value);
+        if (self.el.io.fd_faults.fetchRemove(t.fd)) |kv| try self.el.io.setFdFault(fd, kv.value);
+    }
+
+    fn piecesInResumeDb(self: *World, t: *Torrent) !u32 {
+        var db = try ResumeDb.open(self.db_path);
+        defer db.close();
+        var pieces = try Bitfield.init(testing.allocator, piece_count);
+        defer pieces.deinit(testing.allocator);
+        return db.loadCompletePieces(t.session.info_hash, &pieces);
+    }
+
+    /// The torrent is stopped, says why, and does no more disk or peer work.
+    fn expectStopped(self: *World, t: *Torrent, reason: []const u8, op_and_cause: []const u8) !void {
+        const stats = t.stats();
+        try testing.expectEqual(.@"error", stats.state);
+        const msg = stats.error_msg orelse return error.NoReason;
+        if (std.mem.indexOf(u8, msg, reason) == null or
+            std.mem.indexOf(u8, msg, op_and_cause) == null or
+            std.mem.indexOf(u8, msg, t.session.name) == null)
+        {
+            std.debug.print("unexpected reason: {s}\n", .{msg});
+            return error.UnexpectedReason;
+        }
+        try testing.expectEqual(0, stats.peers_connected);
+        try testing.expectEqual(null, t.session.torrent_id_in_shared);
+
+        const hits = self.el.io.fdFaultHits(t.fd);
+        try self.pump(40);
+        try testing.expectEqual(.@"error", t.stats().state);
+        try testing.expectEqual(hits, self.el.io.fdFaultHits(t.fd));
+    }
+};
+
+test "EIO on one torrent is retried a few times, then stops only that torrent" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const bad = try w.add("bad.bin");
+    const good = try w.add("good.bin");
+    const flaky = try w.add("flaky.bin");
+    try w.el.io.setFdFault(bad.fd, .{ .write = error.InputOutput });
+    try w.el.io.setFdFault(flaky.fd, .{ .write = error.InputOutput, .remaining = 2 });
+    for ([_]*Torrent{ bad, good, flaky }) |t| _ = try w.connectSeeder(t);
+
+    try w.pump(80);
+    try testing.expectEqual(.seeding, good.stats().state);
+    try testing.expectEqual(.seeding, flaky.stats().state);
+    try testing.expectEqual(null, flaky.stats().error_msg);
+    // One try and three retries for each piece that was in flight.
+    const hits = w.el.io.fdFaultHits(bad.fd);
+    try testing.expect(hits >= 4 and hits <= 4 * piece_count);
+    try w.expectStopped(bad, "disk I/O error", "InputOutput after 3 retries");
+
+    // The disk is repaired and the user resumes the torrent.
+    try w.el.io.setFdFault(bad.fd, .{});
+    bad.session.unpause();
+    try w.waitAttached(bad);
+    try testing.expectEqual(null, bad.stats().error_msg);
+    _ = try w.connectSeeder(bad);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, bad.stats().state);
+    try testing.expectEqual(piece_count, try w.piecesInResumeDb(bad));
+}
+
+test "a full disk stops the torrent without retries" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const full = try w.add("full.bin");
+    try w.el.io.setFdFault(full.fd, .{ .write = error.NoSpaceLeft });
+    _ = try w.connectSeeder(full);
+
+    try w.pump(20);
+    try testing.expect(w.el.io.fdFaultHits(full.fd) <= piece_count);
+    try w.expectStopped(full, "disk full", "NoSpaceLeft");
+}
+
+test "pieces covered by a failed fsync are not trusted after resume" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("sync.bin");
+    // Only the first fsync fails, as on Linux: a second one would succeed
+    // although the data is lost.
+    try w.el.io.setFdFault(t.fd, .{ .fsync = error.InputOutput, .remaining = 1 });
+    _ = try w.connectSeeder(t);
+
+    try w.pump(20);
+    try testing.expectEqual(piece_count, t.stats().pieces_have);
+    try w.expectStopped(t, "disk I/O error", "could not sync");
+    try testing.expectEqual(1, w.el.io.fdFaultHits(t.fd));
+    try testing.expectEqual(0, try w.piecesInResumeDb(t));
+
+    // The write-back lost the data, so nothing on disk passes the check and
+    // the pieces are downloaded again.
+    t.session.unpause();
+    try w.waitAttached(t);
+    try testing.expectEqual(0, t.stats().pieces_have);
+    _ = try w.connectSeeder(t);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, t.stats().state);
+    try testing.expectEqual(piece_count, try w.piecesInResumeDb(t));
+    // And they are on disk, not just in the page cache.
+    w.el.io.crash();
+    try testing.expect(try t.session.forceRecheckLive());
+    try w.pump(20);
+    try testing.expectEqual(piece_count, t.stats().pieces_have);
+}
+
+test "a seeding torrent that cannot read its data stops while another keeps serving" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const bad = try w.add("bad.bin");
+    const good = try w.add("good.bin");
+    const bad_slot = try w.connectSeeder(bad);
+    const good_slot = try w.connectSeeder(good);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, bad.stats().state);
+    try testing.expectEqual(.seeding, good.stats().state);
+
+    try w.el.io.setFdFault(bad.fd, .{ .read = error.InputOutput });
+    // The same piece of both torrents: they must not share a cache entry.
+    const request = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, piece_size };
+    varuna.io.seed_handler.servePieceRequest(&w.el, good_slot, &request);
+    try w.pump(1);
+    varuna.io.seed_handler.servePieceRequest(&w.el, bad_slot, &request);
+    try w.pump(30);
+    try testing.expectEqual(0, bad.stats().total_uploaded);
+    try testing.expectEqual(piece_size, good.stats().total_uploaded);
+    try testing.expectEqual(4, w.el.io.fdFaultHits(bad.fd));
+    try w.expectStopped(bad, "disk I/O error", "could not read");
+    try testing.expectEqual(.seeding, good.stats().state);
+}
+
+test "a recheck that cannot read the disk stops the torrent and forgets no piece" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("check.bin");
+    _ = try w.connectSeeder(t);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, t.stats().state);
+
+    try w.el.io.setFdFault(t.fd, .{ .read = error.InputOutput });
+    try testing.expect(try t.session.forceRecheckLive());
+    try w.pump(30);
+    try w.expectStopped(t, "disk I/O error", "could not read");
+    try testing.expectEqual(piece_count, try w.piecesInResumeDb(t));
+
+    // Resuming runs the recheck again; no peer is needed.
+    try w.el.io.setFdFault(t.fd, .{});
+    t.session.unpause();
+    try w.waitAttached(t);
+    try testing.expectEqual(.seeding, t.stats().state);
+}
+
+test "pausing records only pieces that were synced, and loses none" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("pause.bin");
+    // Two pieces do not complete the torrent, so nothing has synced them yet.
+    _ = try w.connectPeerWith(t, &.{0xc0});
+    try w.pump(20);
+    try testing.expectEqual(2, t.stats().pieces_have);
+
+    t.session.pause();
+    try testing.expectEqual(0, try w.piecesInResumeDb(t));
+
+    t.session.unpause();
+    try w.waitAttached(t);
+    try testing.expectEqual(2, t.stats().pieces_have);
+    try testing.expectEqual(2, try w.piecesInResumeDb(t));
+}
+
+test "a write that outlives its torrent does not count for the next one" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    w.el.io.config.faults.write_latency_ns = 10 * std.time.ns_per_s;
+    const removed = try w.add("removed.bin");
+    _ = try w.connectSeeder(removed);
+    try w.pump(5);
+    try testing.expect(w.el.pending_writes.count() > 0);
+    removed.session.stop();
+
+    const next = try w.add("next.bin");
+    try testing.expect(w.el.pending_writes.count() > 0);
+    // An op that has not reached the kernel yet would write to whichever file
+    // has the fd number by then, so the number must not be free.
+    try testing.expect(next.fd != removed.fd);
+    try w.pump(50);
+    try testing.expectEqual(0, w.el.pending_writes.count());
+    try testing.expectEqual(0, w.el.retired_stores.items.len);
+    try testing.expectEqual(0, next.stats().pieces_have);
+}
+
+test "a write cut short is not continued after its torrent is gone" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    w.el.io.config.faults.write_latency_ns = 10 * std.time.ns_per_s;
+    const t = try w.add("short.bin");
+    try w.el.io.setFdFault(t.fd, .{ .max_write = piece_size / 4 });
+    _ = try w.connectSeeder(t);
+    try w.pump(5);
+    const written = w.el.io.file_state.get(t.fd).?.pending_dirty.count();
+    try testing.expect(written > 0 and written < t.data.len);
+
+    t.session.stop();
+    try w.pump(200);
+    try testing.expectEqual(0, w.el.pending_writes.count());
+    try testing.expectEqual(written, w.el.io.file_state.get(t.fd).?.pending_dirty.count());
+}
+
+test "a torrent can be removed while it is rechecked" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("check.bin");
+    _ = try w.connectSeeder(t);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, t.stats().state);
+
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    try testing.expect(try t.session.forceRecheckLive());
+    try w.pump(1);
+    try testing.expectEqual(1, w.el.rechecks.items.len);
+
+    // The reads are still in flight, and the session is about to be freed.
+    t.session.stop();
+    try testing.expectEqual(0, w.el.rechecks.items.len);
+    try testing.expectEqual(1, w.el.retired_stores.items.len);
+    try w.pump(50);
+    try testing.expectEqual(0, w.el.open_rechecks);
+    try testing.expectEqual(0, w.el.retired_stores.items.len);
+}

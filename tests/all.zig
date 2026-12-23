@@ -19,6 +19,7 @@ test {
     _ = @import("clock_random_determinism_test.zig");
     _ = @import("csprng_determinism_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
+    _ = @import("disk_failure_test.zig");
     _ = @import("dns_custom_integration_test.zig");
     _ = @import("event_loop_health_test.zig");
     _ = @import("executor_lifetime_test.zig");

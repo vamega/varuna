@@ -31,6 +31,8 @@ pub const DownloadingPiece = dp_mod.DownloadingPiece;
 pub const DownloadingPieceKey = dp_mod.DownloadingPieceKey;
 pub const DownloadingPieceMap = dp_mod.DownloadingPieceMap;
 
+const disk_failure = @import("disk_failure.zig");
+const disk_io = @import("disk_io.zig");
 const recheck_mod = @import("recheck.zig");
 const http_executor_mod = @import("http_executor.zig");
 const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
@@ -87,6 +89,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const small_send_capacity: usize = 256;
         const small_send_slots: usize = max_peers * 2;
         const default_torrent_capacity: usize = 64;
+        const PieceStore = @import("../storage/writer.zig").PieceStoreOf(IO);
 
         // Per-IO instantiation of the recheck state machine. The daemon
         // sees `AsyncRecheck = AsyncRecheckOf(RealIO)`; sim tests see
@@ -114,6 +117,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             buf: []u8,
             spans_remaining: u32,
             write_failed: bool = false,
+            /// False when every file the piece touches is skipped.
+            on_disk: bool = false,
         };
 
         // ── Re-exported buffer pool types (moved to buffer_pools.zig) ──
@@ -188,14 +193,13 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// When all reads complete, the piece response is sent.
         pub const PendingPieceRead = struct {
             read_id: u32,
+            torrent_id: TorrentId,
             slot: u16,
             piece_index: u32,
             block_offset: u32,
             block_length: u32,
             piece_buffer: *PieceBuffer,
-            reads_remaining: usize, // number of successfully submitted read CQEs still pending
-            submitted_span_count: usize = 0,
-            expected_read_lengths: []u32 = &.{},
+            spans_remaining: u32,
             read_failed: bool = false,
         };
 
@@ -355,7 +359,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         next_seed_read_id: u32 = 1,
 
         // Piece read cache for seed mode (avoid re-reading from disk per block)
-        cached_piece_index: ?u32 = null,
+        cached_piece: ?DownloadingPieceKey = null,
         cached_piece_buffer: ?*PieceBuffer = null,
 
         // Huge page piece cache buffer pool (optional, configured at init time).
@@ -445,6 +449,13 @@ pub fn EventLoopOf(comptime IO: type) type {
         // pagecache rather than relying on the OS's eventual writeback.
         sync_timer_interval_ms: u64 = 30_000,
         sync_timer_armed: bool = false,
+        /// Sync sweeps in flight, including those of removed torrents.
+        syncs_in_flight: u32 = 0,
+        next_recheck_id: u32 = 1,
+        /// Rechecks not yet freed, including cancelled ones that still read.
+        open_rechecks: u32 = 0,
+        /// Files of removed torrents, see `closeStore`.
+        retired_stores: std.ArrayList(PieceStore) = .empty,
 
         // ── Lifecycle ──────────────────────────────────────────
 
@@ -721,6 +732,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                 ws.* = .{};
             }
 
+            for (self.retired_stores.items) |*s| s.deinit();
+            self.retired_stores.deinit(self.allocator);
+
             // ── Phase 3: Free all buffers ────────────────────────────
             // Now that the kernel has completed all pending operations,
             // it is safe to free the buffers they referenced.
@@ -745,7 +759,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.vectored_send_pool.deinit(self.allocator);
             self.small_send_pool.deinit(self.allocator);
             for (self.pending_reads.items) |pr| {
-                self.allocator.free(pr.expected_read_lengths);
                 self.releasePieceBuffer(pr.piece_buffer);
             }
             self.pending_reads.deinit(self.allocator);
@@ -914,9 +927,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn addTorrentContext(self: *Self, tc: TorrentContext) !TorrentId {
-            const torrent_id = if (self.free_torrent_ids.pop()) |free_id|
-                free_id
-            else blk: {
+            const torrent_id = self.takeFreeTorrentId() orelse blk: {
                 const new_id: TorrentId = @intCast(self.torrents.items.len);
                 try self.torrents.append(self.allocator, null);
                 break :blk new_id;
@@ -931,6 +942,44 @@ pub fn EventLoopOf(comptime IO: type) type {
             try self.active_torrent_ids.append(self.allocator, torrent_id);
             self.torrent_count += 1;
             return torrent_id;
+        }
+
+        /// Reuse a removed torrent's id, but only once no work started for the
+        /// old torrent can still complete: it would be charged to the new one.
+        fn takeFreeTorrentId(self: *Self) ?TorrentId {
+            const id = self.free_torrent_ids.getLastOrNull() orelse return null;
+            if (self.syncs_in_flight > 0) return null;
+            if (self.hasher) |h| if (h.hasPendingWork()) return null;
+            var writes = self.pending_writes.valueIterator();
+            while (writes.next()) |w| if (w.torrent_id == id) return null;
+            for (self.pending_reads.items) |r| if (r.torrent_id == id) return null;
+            for (&self.web_seed_slots) |*s| if (s.state != .free and s.torrent_id == id) return null;
+            return self.free_torrent_ids.pop();
+        }
+
+        /// Close the files of a torrent that was removed from the event loop. An
+        /// op that is prepared but has not reached the kernel names its file
+        /// only by fd, and would hit another file that got the same number. So
+        /// the files stay open until no op of a removed torrent is left.
+        pub fn closeStore(self: *Self, store: PieceStore) void {
+            var s = store;
+            if (!self.hasOrphanedDiskOps()) return s.deinit();
+            self.retired_stores.append(self.allocator, s) catch s.deinit();
+        }
+
+        fn closeRetiredStores(self: *Self) void {
+            if (self.retired_stores.items.len == 0 or self.hasOrphanedDiskOps()) return;
+            for (self.retired_stores.items) |*s| s.deinit();
+            self.retired_stores.clearRetainingCapacity();
+        }
+
+        fn hasOrphanedDiskOps(self: *Self) bool {
+            if (self.syncs_in_flight > 0) return true;
+            if (self.open_rechecks > self.rechecks.items.len) return true;
+            var writes = self.pending_writes.valueIterator();
+            while (writes.next()) |w| if (self.getTorrentContext(w.torrent_id) == null) return true;
+            for (self.pending_reads.items) |r| if (self.getTorrentContext(r.torrent_id) == null) return true;
+            return false;
         }
 
         /// Check whether peer discovery (DHT, PEX, LSD) is allowed for a torrent.
@@ -1079,6 +1128,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                 tc.peer_candidates.deinit(self.allocator);
                 tc.peer_candidates = .{};
                 self.unregisterTorrentHashes(tc.info_hash, tc.info_hash_v2);
+            }
+            if (self.cached_piece) |cached| {
+                if (cached.torrent_id == torrent_id) self.cached_piece = null;
             }
             self.torrents.items[torrent_id] = null;
             self.removeActiveTorrentId(torrent_id);
@@ -2095,6 +2147,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.enforceBans();
             }
 
+            self.closeRetiredStores();
             peer_policy.processHashResults(self);
             peer_policy.processMerkleResults(self);
             peer_policy.checkPeerTimeouts(self);
@@ -2309,11 +2362,27 @@ pub fn EventLoopOf(comptime IO: type) type {
             /// Number of pending resume-completion pieces covered by this
             /// sweep. Pieces appended after submission remain pending.
             pending_resume_snapshot_len: usize,
-            /// First fsync error seen across the sweep, surfaced via
-            /// log only — the daemon has no good recovery path beyond
-            /// "try again next sync interval".
+            /// First fsync error seen across the sweep, and its file.
             first_error: ?anyerror = null,
+            failed_file: ?u32 = null,
             completions: []io_interface.Completion,
+
+            /// `open_index` counts only the files with an open fd.
+            fn noteError(ctx: *TorrentSyncCtx, err: anyerror, open_index: usize) void {
+                // A sweep cut short by a full queue may still hit a real error.
+                if (ctx.first_error) |first| if (disk_failure.classify(first) != .busy) return;
+                ctx.first_error = err;
+                const tc = ctx.el.getTorrentContext(ctx.torrent_id) orelse return;
+                var seen: usize = 0;
+                for (tc.shared_fds, 0..) |fd, file_index| {
+                    if (fd < 0) continue;
+                    if (seen == open_index) {
+                        ctx.failed_file = @intCast(file_index);
+                        return;
+                    }
+                    seen += 1;
+                }
+            }
         };
 
         /// Submit one async fsync per open file in `tc.shared_fds` for
@@ -2339,7 +2408,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             force_even_if_clean: bool,
         ) void {
             const tc = self.getTorrentContext(torrent_id) orelse return;
-            if (tc.sync_in_flight) return;
+            if (tc.sync_in_flight or tc.disk.failure != null) return;
             if (!force_even_if_clean and tc.dirty_writes_since_sync == 0) return;
 
             // Count non-skipped fds (do_not_download files have fd == -1).
@@ -2373,6 +2442,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .completions = completions,
             };
             tc.sync_in_flight = true;
+            self.syncs_in_flight += 1;
 
             var i: usize = 0;
             for (tc.shared_fds) |fd| {
@@ -2384,7 +2454,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     torrentSyncCallback,
                 ) catch |err| {
                     log.warn("torrent {d} fsync submit fd={d}: {s}", .{ torrent_id, fd, @errorName(err) });
-                    if (ctx.first_error == null) ctx.first_error = err;
+                    ctx.noteError(err, i);
                     ctx.pending -= 1;
                 };
                 i += 1;
@@ -2393,16 +2463,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             // If every submit failed before arming any completion, the
             // pending counter is already at 0 — clean up here since the
             // callback will never fire.
-            if (ctx.pending == 0) {
-                tc.sync_in_flight = false;
-                self.allocator.free(ctx.completions);
-                self.allocator.destroy(ctx);
-            }
+            if (ctx.pending == 0) finishTorrentSync(ctx);
         }
 
         fn torrentSyncCallback(
             userdata: ?*anyopaque,
-            _: *io_interface.Completion,
+            completion: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
             const ctx: *TorrentSyncCtx = @ptrCast(@alignCast(userdata.?));
@@ -2410,7 +2476,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             ctx.pending -= 1;
             switch (result) {
                 .fsync => |r| _ = r catch |err| {
-                    if (ctx.first_error == null) ctx.first_error = err;
+                    ctx.noteError(err, completion - ctx.completions.ptr);
                     log.warn("torrent {d} fsync CQE: {s}", .{ ctx.torrent_id, @errorName(err) });
                 },
                 else => {
@@ -2422,47 +2488,44 @@ pub fn EventLoopOf(comptime IO: type) type {
                 },
             }
 
-            if (ctx.pending == 0) {
-                if (ctx.el.getTorrentContext(ctx.torrent_id)) |tc| {
-                    tc.sync_in_flight = false;
-                    if (ctx.first_error == null) {
-                        if (ctx.pending_resume_snapshot_len > 0) {
-                            const ready_count = @min(
-                                ctx.pending_resume_snapshot_len,
-                                tc.pending_resume_durability.items.len,
-                            );
-                            const ready = tc.pending_resume_durability.items[0..ready_count];
-                            tc.durable_resume_pieces.appendSlice(ctx.el.allocator, ready) catch |err| {
-                                ctx.first_error = err;
-                                log.warn("torrent {d} durable resume queue append: {s}", .{
-                                    ctx.torrent_id,
-                                    @errorName(err),
-                                });
-                            };
-                            if (ctx.first_error == null) {
-                                std.mem.copyForwards(
-                                    u32,
-                                    tc.pending_resume_durability.items[0 .. tc.pending_resume_durability.items.len - ready_count],
-                                    tc.pending_resume_durability.items[ready_count..],
-                                );
-                                tc.pending_resume_durability.shrinkRetainingCapacity(
-                                    tc.pending_resume_durability.items.len - ready_count,
-                                );
-                            }
-                        }
-                    }
-                    if (ctx.first_error == null) {
-                        // Saturating subtract: any writes that completed
-                        // during the sweep stay dirty for the next pass.
-                        tc.dirty_writes_since_sync -|= ctx.dirty_snapshot;
-                    }
-                    // On error: leave dirty count untouched so the next
-                    // periodic sync retries.
-                }
-                ctx.el.allocator.free(ctx.completions);
-                ctx.el.allocator.destroy(ctx);
-            }
+            if (ctx.pending == 0) finishTorrentSync(ctx);
             return .disarm;
+        }
+
+        fn finishTorrentSync(ctx: *TorrentSyncCtx) void {
+            const self = ctx.el;
+            defer {
+                self.syncs_in_flight -= 1;
+                self.allocator.free(ctx.completions);
+                self.allocator.destroy(ctx);
+            }
+            const tc = self.getTorrentContext(ctx.torrent_id) orelse return;
+            tc.sync_in_flight = false;
+
+            if (ctx.first_error) |err| {
+                // The sweep never reached the disk: the next one covers the
+                // same pieces.
+                if (disk_failure.classify(err) == .busy) return;
+                // Any other error may have lost writes that no later fsync
+                // will report. The pieces stay in `pending_resume_durability`,
+                // so the session knows which ones to verify.
+                disk_io.failTorrent(self, ctx.torrent_id, .{
+                    .operation = .sync,
+                    .err = err,
+                    .file_index = ctx.failed_file,
+                });
+                return;
+            }
+
+            const pending = &tc.pending_resume_durability;
+            const ready_count = @min(ctx.pending_resume_snapshot_len, pending.items.len);
+            tc.durable_resume_pieces.appendSlice(self.allocator, pending.items[0..ready_count]) catch |err| {
+                log.warn("torrent {d} durable resume queue append: {s}", .{ ctx.torrent_id, @errorName(err) });
+                return;
+            };
+            pending.replaceRangeAssumeCapacity(0, ready_count, &.{});
+            // Writes that completed during the sweep stay dirty.
+            tc.dirty_writes_since_sync -|= ctx.dirty_snapshot;
         }
 
         pub fn markPieceAwaitingDurability(
@@ -2562,12 +2625,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// True iff any torrent has an in-flight sync sweep. Used by
         /// `deinit` to drain shutdown syncs before closing fds.
         pub fn anySyncInFlight(self: *const Self) bool {
-            for (self.torrents.items) |maybe_tc| {
-                if (maybe_tc) |tc| {
-                    if (tc.sync_in_flight) return true;
-                }
-            }
-            return false;
+            return self.syncs_in_flight > 0;
         }
 
         /// Process completed hash results from the background hasher.
@@ -2593,6 +2651,21 @@ pub fn EventLoopOf(comptime IO: type) type {
             on_complete: ?*const fn (*AsyncRecheck) void,
             caller_ctx: ?*anyopaque,
         ) !void {
+            return self.startRecheckOf(session, fds, torrent_id, known_complete, null, on_complete, caller_ctx);
+        }
+
+        /// Like `startRecheck`, but read exactly the pieces in `candidates`,
+        /// even known ones. Pieces in neither set are reported as missing.
+        pub fn startRecheckOf(
+            self: *Self,
+            session: *const @import("../torrent/session.zig").Session,
+            fds: []const posix.fd_t,
+            torrent_id: TorrentId,
+            known_complete: ?*const Bitfield,
+            candidates: ?*const Bitfield,
+            on_complete: ?*const fn (*AsyncRecheck) void,
+            caller_ctx: ?*anyopaque,
+        ) !void {
             const h = self.hasher orelse return error.NoHasher;
 
             const rc = try AsyncRecheck.create(
@@ -2606,8 +2679,34 @@ pub fn EventLoopOf(comptime IO: type) type {
                 on_complete,
                 caller_ctx,
             );
-            try self.rechecks.append(self.allocator, rc);
+            // Rechecks at startup run before the torrent has an id, so hash
+            // results are routed by this one.
+            rc.id = self.next_recheck_id;
+            self.next_recheck_id +%= 1;
+            rc.candidates = candidates;
+            rc.open_count = &self.open_rechecks;
+            self.open_rechecks += 1;
+            self.rechecks.append(self.allocator, rc) catch |err| {
+                rc.destroy();
+                return err;
+            };
             rc.start();
+        }
+
+        /// Cancel the rechecks started with `caller_ctx`. Returns whether
+        /// there were any.
+        pub fn cancelRechecksOf(self: *Self, caller_ctx: *anyopaque) bool {
+            var cancelled = false;
+            var i: usize = 0;
+            while (i < self.rechecks.items.len) {
+                if (self.rechecks.items[i].caller_ctx == caller_ctx) {
+                    self.rechecks.swapRemove(i).destroy();
+                    cancelled = true;
+                } else {
+                    i += 1;
+                }
+            }
+            return cancelled;
         }
 
         /// Cancel and destroy the recheck for a specific torrent. Safe to call
@@ -2899,7 +2998,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // waiting for the next tick's processIdlePeers pass.
             const policy = @import("peer_policy.zig");
             if (self.getTorrentContext(peer.torrent_id)) |tc| {
-                if (!tc.upload_only and !self.isDownloadThrottled(peer.torrent_id)) {
+                if (!tc.upload_only and tc.disk.acceptsDownloads() and !self.isDownloadThrottled(peer.torrent_id)) {
                     if (tc.piece_tracker) |pt| {
                         const peer_bf: ?*const Bitfield = if (peer.availability) |*bf| bf else null;
                         if (pt.claimPiece(peer_bf)) |piece_index| {

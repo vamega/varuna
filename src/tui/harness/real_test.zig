@@ -314,8 +314,6 @@ const Test = struct {
         const p = self.p.?;
         const sh = self.shell;
         const big = try sh.path(&.{ d.data, "big file 日本語.bin" });
-        // Removing a torrent during its recheck crashes the daemon (see STATUS.md).
-        try p.run("wait:\"Checking        0\"");
         self.step("remove a torrent and keep its files");
         try p.run("/ \"big file\" wait:\"1 of 3\" enter d wait:\"No data will be deleted\" enter wait:\"Removed, files kept\" wait:\"0 of 2\" esc");
         if (!sh.fileExists(big)) return error.FileIsGone;

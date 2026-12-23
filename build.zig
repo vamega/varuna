@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const io_backend = b.option(
         IoBackend,
         "io",
-        "IO backend: 'io_uring' (default, except on macOS; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O), 'kqueue_posix' (default on macOS) / 'kqueue_mmap' (macOS/BSD), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
+        "IO backend: 'io_uring' (default, except on macOS; full daemon), 'epoll_posix' (Linux readiness + POSIX file ops thread pool), 'epoll_mmap' (Linux readiness + mmap file I/O; a disk error can kill the whole daemon with SIGBUS), 'kqueue_posix' (default on macOS) / 'kqueue_mmap' (macOS/BSD; the mmap one has the same SIGBUS risk), 'sim' (in-process SimIO for test builds — daemon install skipped). All non-sim backends produce a working daemon binary backed by the chosen IO implementation.",
     ) orelse if (target.result.os.tag == .macos) IoBackend.kqueue_posix else IoBackend.io_uring;
 
     const cares_mode = b.option(
