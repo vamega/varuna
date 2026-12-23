@@ -101,7 +101,10 @@ fn expectPeers(head: []const u8, body: []const u8) !void {
 
     var torrents: [3]Torrent = undefined;
     var ready: usize = 0;
-    defer for (torrents[0..ready]) |*t| t.loaded.deinit(allocator);
+    defer for (torrents[0..ready]) |*t| {
+        t.session.effective_trackers.deinit(allocator);
+        t.loaded.deinit(allocator);
+    };
     var trackers: [3]Remote = @splat(.{ .io = &el.io });
     var peers: [3]Remote = @splat(.{ .io = &el.io });
     for (&torrents, &trackers, &peers, 0..) |*torrent, *tracker, *peer, i| {
