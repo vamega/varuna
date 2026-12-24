@@ -1020,7 +1020,7 @@
     .{
         .name = "utp-peer-outlives-connection",
         .file = "src/io/utp_handler.zig",
-        .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);",
+        .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| peerClosedUtp(self, peer_slot);",
         .new = "",
     },
     .{
@@ -2198,5 +2198,23 @@
         .file = "src/io/peer_policy.zig",
         .old = "break :peer if (stayed) p else null;",
         .new = "break :peer if (stayed or true) p else null;",
+    },
+    .{
+        .name = "utp-banned-peer-accepted",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (bl.isBanned(remote_addr)) {",
+        .new = "if (false and bl.isBanned(remote_addr)) {",
+    },
+    .{
+        .name = "utp-no-plaintext-retry",
+        .file = "src/io/utp_handler.zig",
+        .old = "|peer_slot| peerClosedUtp(self, peer_slot);",
+        .new = "|peer_slot| self.removePeer(peer_slot);",
+    },
+    .{
+        .name = "utp-plaintext-retry-although-forced",
+        .file = "src/io/utp_handler.zig",
+        .old = "self.encryption_mode == .preferred and !peer.mse_fallback;",
+        .new = "!peer.mse_fallback;",
     },
 }
