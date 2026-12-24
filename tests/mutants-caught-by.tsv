@@ -57,6 +57,7 @@ disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the 
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
 edit-without-goodbye	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 empty-part-sent-alone	src.root	io.buffer_pools.test.an empty part at the end is not left to send alone
+encrypted-handshake-read-as-plaintext	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 endgame-asks-again-and-again	tests.all	peer_rules_test.test.in the endgame a block is asked of two peers at most, and once of each
 endgame-before-free-blocks	tests.all	peer_rules_test.test.a quick peer gets the free blocks of a piece before one that is owed
 endgame-block-lost-with-its-first-peer	src.root	io.downloading_piece.test.a block is asked of two peers at most, and stays requested until both are gone
@@ -184,6 +185,7 @@ piece-claimed-without-its-hash	src.root	io.hash_messages.test.no piece is asked 
 piece-layer-checked-per-file	src.root	torrent.metainfo.test.the piece layer of many files with one root is checked once
 piece-read-for-each-request	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
 piece-row-not-read-first	src.root	storage.piece_sets.test.pieces come back from any row, in any order
+plaintext-though-forced	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 prefetched-block-counted-twice	tests.all	peer_rules_test.test.a block of a prefetched piece answers one request
 prefetched-piece-not-finished	tests.all	peer_rules_test.test.a piece is finished with its last block, also when another piece is still open
 prefetched-pieces-stranded	tests.all	peer_rules_test.test.a peer goes on with its next piece when another peer finished the current one
@@ -267,7 +269,6 @@ undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fa
 unsent-request-keeps-block	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 upgrade-loses-pieces	tests.all	torrent_store_test.test.the upgrade keeps the finished pieces and makes the file small
 ut-metadata-negative-piece	tests.all	ut_metadata_buggify_test.test.ut_metadata.decode rejects negative piece
-utp-encrypted-handshake-read-as-plaintext	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 utp-end-not-told	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-end-of-one-hides-another	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-fin-before-data	tests.all	utp_property_test.test.uTP delivers every byte in order over a bad network
@@ -275,9 +276,9 @@ utp-first-byte-of-a-key-lost	src.root	io.utp_handler.test.a uTP peer that starts
 utp-foreign-reset-ignored	src.root	net.utp_manager.test.a connection ends when the other side has forgotten it
 utp-late-ack-overflow	src.root	net.utp.test.an ACK that is an hour late does not overflow the RTT estimate
 utp-peer-outlives-connection	src.root	io.utp_handler.test.one uTP peer after the other gets our metadata size and bitfield
-utp-plaintext-though-forced	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 utp-reorder-index-9ed7200	src.root	net.utp.test.reorder buffer delivers buffered packets when gap is filled
 utp-reset-answers-reset	src.root	net.utp_manager.test.manager does not answer a reset of an unknown connection
+utp-rest-of-packet-lost	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 utp-sack-off1	src.root	net.utp.test.incoming selective ACK frees non-contiguous outbound packets
 utp-sack-too-long	tests.all	ut_metadata_buggify_test.test.BUGGIFY: SelectiveAck.decode rejects every out-of-cap len
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound

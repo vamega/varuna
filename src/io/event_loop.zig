@@ -40,6 +40,7 @@ const rpc_server_mod = @import("../rpc/server.zig");
 
 // Sub-modules: focused implementations that operate on *EventLoop
 const peer_handler = @import("peer_handler.zig");
+const peer_steps = @import("peer_steps.zig");
 const protocol = @import("protocol.zig");
 const seed_handler = @import("seed_handler.zig");
 const peer_policy = @import("peer_policy.zig");
@@ -1645,7 +1646,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.peer_count += 1;
             self.markActivePeer(slot);
             self.attachPeerToTorrent(torrent_id, slot);
-            peer_handler.sendBtHandshake(self, slot);
+            peer_steps.sendOutboundHandshake(self, slot);
             return slot;
         }
 
@@ -1687,7 +1688,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             // Start receiving the peer's handshake. On submission failure,
             // unwind the slot so the caller doesn't see a half-formed peer.
-            protocol.submitHandshakeRecv(self, slot) catch |err| {
+            peer_handler.submitPeerRecv(self, slot, peer_steps.receiveRoom(peer)) catch |err| {
                 self.removePeer(slot);
                 return err;
             };
@@ -2310,7 +2311,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             seed_handler.flushQueuedResponses(self);
 
             // Drain any io_interface CQEs that were produced by callbacks
-            // re-arming during the dispatch above (e.g. submitHeaderRecv
+            // re-arming during the dispatch above (e.g. peer_steps.receiveMore
             // chained from a body-recv callback).
             self.io.flush() catch |err| {
                 log.warn("io tick (post-flush): {s}", .{@errorName(err)});

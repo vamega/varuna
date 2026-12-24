@@ -3,12 +3,11 @@ const posix = @import("posix_compat");
 const net = @import("net_compat");
 const log = std.log.scoped(.event_loop);
 const pw = @import("../net/peer_wire.zig");
-const ext = @import("../net/extensions.zig");
 const utp_mod = @import("../net/utp.zig");
 const utp_mgr = @import("../net/utp_manager.zig");
 const mse = @import("../crypto/mse.zig");
 const Peer = @import("event_loop.zig").Peer;
-const protocol = @import("protocol.zig");
+const peer_steps = @import("peer_steps.zig");
 const io_interface = @import("io_interface.zig");
 const enetunreach_errno: i32 = 101;
 
@@ -455,10 +454,7 @@ fn checkOutboundUtpConnect(self: anytype, utp_slot: u16, mgr: *utp_mgr.UtpManage
         return;
     }
 
-    sendUtpBtHandshake(self, peer_slot) catch {
-        self.removePeer(peer_slot);
-        return;
-    };
+    peer_steps.sendOutboundHandshake(self, peer_slot);
 }
 
 fn shouldInitiateUtpMse(self: anytype, peer: *const Peer) bool {
@@ -474,32 +470,18 @@ fn startUtpMseInitiator(self: anytype, peer_slot: u16) !void {
     executeUtpMseAction(self, peer_slot, mi.start(), true);
 }
 
-fn startUtpMseResponder(self: anytype, peer_slot: u16) !void {
-    const mr = try self.allocator.create(mse.MseResponderHandshake);
-    mr.* = .initWithLookup(&self.random, &self.mse_req2_to_hash, self.encryption_mode);
-    self.peers[peer_slot].mse_responder = mr;
-    executeUtpMseAction(self, peer_slot, mr.start(), false);
-}
-
-fn sendUtpBtHandshake(self: anytype, peer_slot: u16) !void {
+/// The first `received` bytes of the key are in `handshake_buf`.
+pub fn startMseResponder(self: anytype, peer_slot: u16, received: usize) void {
     const peer = &self.peers[peer_slot];
-    const tc = self.getTorrentContext(peer.torrent_id) orelse return error.TorrentNotFound;
-    const swarm_hash = self.selectedPeerSwarmHash(peer);
-    var buf: [68]u8 = undefined;
-    buf[0] = pw.protocol_length;
-    @memcpy(buf[1 .. 1 + pw.protocol_string.len], pw.protocol_string);
-    @memset(buf[20..28], 0);
-    buf[20 + ext.reserved_byte] |= ext.reserved_mask;
-    // BEP 52: advertise v2 protocol support for v2/hybrid torrents
-    if (tc.info_hash_v2 != null) {
-        buf[20 + pw.v2_reserved_byte] |= pw.v2_reserved_mask;
-    }
-    @memcpy(buf[28..48], &swarm_hash);
-    @memcpy(buf[48..68], &tc.peer_id);
-
-    try utpSendData(self, peer_slot, &buf);
-    peer.state = .handshake_recv;
-    peer.handshake_offset = 0;
+    const mr = self.allocator.create(mse.MseResponderHandshake) catch {
+        self.removePeer(peer_slot);
+        return;
+    };
+    mr.* = .initWithLookup(&self.random, &self.mse_req2_to_hash, self.encryption_mode);
+    peer.mse_responder = mr;
+    executeUtpMseAction(self, peer_slot, mr.start(), false);
+    // The key alone is longer than this buffer.
+    _ = receiveMseData(self, peer_slot, peer.handshake_buf[0..received]);
 }
 
 fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_initiator: bool) void {
@@ -542,9 +524,7 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
                     peer_slot,
                     if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
                 });
-                sendUtpBtHandshake(self, peer_slot) catch {
-                    self.removePeer(peer_slot);
-                };
+                peer_steps.sendOutboundHandshake(self, peer_slot);
             } else {
                 const mr = peer.mse_responder.?;
                 peer.crypto = mr.result();
@@ -559,7 +539,7 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
                     if (peer.crypto.isEncrypted()) "RC4" else "plaintext",
                 });
                 peer.state = .inbound_handshake_recv;
-                if (peer.handshake_offset >= 68) processUtpInboundHandshake(self, peer_slot);
+                peer_steps.continueInboundHandshake(self, peer_slot);
             }
         },
         .failed => |err| {
@@ -642,263 +622,44 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
     }
 }
 
-/// Deliver ordered byte-stream data from a uTP socket to the peer wire layer.
-/// This maps uTP slot -> peer slot and feeds data as if it came from a TCP recv.
+/// Hands the bytes that a uTP socket got in order to the steps that TCP takes, too.
 fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
-    // Find the peer associated with this uTP slot
     const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse return;
     const peer = &self.peers[peer_slot];
-
-    if (peer.state == .free) return;
+    const generation = self.slot_generations[peer_slot];
     peer.last_activity = self.clock.now();
 
-    switch (peer.state) {
-        .mse_handshake_recv, .mse_resp_recv => {
-            deliverUtpMseData(self, utp_slot, data);
-        },
-        .handshake_recv => {
-            // Outbound uTP peer: receiving the peer's handshake response.
-            const remaining = 68 - peer.handshake_offset;
-            const to_copy = @min(data.len, remaining);
-            @memcpy(peer.handshake_buf[peer.handshake_offset .. peer.handshake_offset + to_copy], data[0..to_copy]);
-            peer.crypto.decryptBuf(peer.handshake_buf[peer.handshake_offset .. peer.handshake_offset + to_copy]);
-            peer.handshake_offset += to_copy;
-
-            if (peer.handshake_offset >= 68) {
-                processUtpOutboundHandshake(self, peer_slot);
-                if (peer.state == .free) return;
-                // Feed any remaining data.
-                if (to_copy < data.len) {
-                    deliverUtpData(self, utp_slot, data[to_copy..]);
-                }
-            }
-        },
-        .inbound_handshake_recv => {
-            // Feed data into handshake buffer
-            const remaining = 68 - peer.handshake_offset;
-            const to_copy = @min(data.len, remaining);
-            @memcpy(peer.handshake_buf[peer.handshake_offset .. peer.handshake_offset + to_copy], data[0..to_copy]);
-            if (!peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {
-                switch (mse.classifyFirstBytes(peer.handshake_buf[0 .. peer.handshake_offset + to_copy])) {
-                    .encrypted => {
-                        startUtpMseResponder(self, peer_slot) catch {
-                            self.removePeer(peer_slot);
-                            return;
-                        };
-                        if (peer.handshake_offset > 0) deliverUtpMseData(self, utp_slot, peer.handshake_buf[0..peer.handshake_offset]);
-                        deliverUtpMseData(self, utp_slot, data);
-                        return;
-                    },
-                    .undecided => {},
-                    .plaintext => if (self.encryption_mode == .forced) {
-                        log.debug("slot {d}: rejecting plaintext inbound uTP (encryption=forced)", .{peer_slot});
-                        self.removePeer(peer_slot);
-                        return;
-                    },
-                }
-            }
-            peer.crypto.decryptBuf(peer.handshake_buf[peer.handshake_offset .. peer.handshake_offset + to_copy]);
-            peer.handshake_offset += to_copy;
-
-            if (peer.handshake_offset >= 68) {
-                // Process the completed handshake
-                processUtpInboundHandshake(self, peer_slot);
-                if (peer.state == .free) return;
-                // Feed any remaining data.
-                if (to_copy < data.len) {
-                    deliverUtpData(self, utp_slot, data[to_copy..]);
-                }
-            }
-        },
-        .active_recv_header => {
-            // Feed data into header buffer
-            const remaining = 4 - peer.header_offset;
-            const to_copy = @min(data.len, remaining);
-            @memcpy(peer.header_buf[peer.header_offset .. peer.header_offset + to_copy], data[0..to_copy]);
-            peer.crypto.decryptBuf(peer.header_buf[peer.header_offset .. peer.header_offset + to_copy]);
-            peer.header_offset += to_copy;
-
-            if (peer.header_offset >= 4) {
-                const msg_len = std.mem.readInt(u32, &peer.header_buf, .big);
-                if (msg_len == 0) {
-                    // Keep-alive
-                    peer.last_activity = self.clock.now();
-                    peer.header_offset = 0;
-                    if (to_copy < data.len) deliverUtpData(self, utp_slot, data[to_copy..]);
-                    return;
-                }
-                if (msg_len > pw.max_message_length) {
-                    self.removePeer(peer_slot);
-                    return;
-                }
-                self.acquireBody(peer, msg_len) catch {
-                    self.removePeer(peer_slot);
-                    return;
-                };
-                peer.state = .active_recv_body;
-
-                // Feed any remaining data into the body
-                if (to_copy < data.len) {
-                    deliverUtpData(self, utp_slot, data[to_copy..]);
-                }
-            }
-        },
-        .active_recv_body => {
-            const remaining = peer.body_expected - peer.body_offset;
-            const to_copy = @min(data.len, remaining);
-            if (peer.body_buf) |buf| {
-                @memcpy(buf[peer.body_offset .. peer.body_offset + to_copy], data[0..to_copy]);
-                peer.crypto.decryptBuf(buf[peer.body_offset .. peer.body_offset + to_copy]);
-            }
-            peer.body_offset += to_copy;
-
-            if (peer.body_offset >= peer.body_expected) {
-                // Full message received
-                protocol.processMessage(self, peer_slot);
-                if (peer.state != .active_recv_body) return;
-                self.releaseBody(peer);
-                peer.state = .active_recv_header;
-                peer.header_offset = 0;
-
-                // Feed remaining data
-                if (to_copy < data.len) {
-                    deliverUtpData(self, utp_slot, data[to_copy..]);
-                }
-            }
-        },
-        else => {},
+    var rest = data;
+    // A message may end the connection.
+    while (rest.len > 0 and self.slot_generations[peer_slot] == generation) {
+        if (peer.state == .mse_handshake_recv or peer.state == .mse_resp_recv) {
+            rest = rest[receiveMseData(self, peer_slot, rest)..];
+            continue;
+        }
+        const room = peer_steps.receiveRoom(peer);
+        if (room.len == 0) return;
+        const n = @min(room.len, rest.len);
+        @memcpy(room[0..n], rest[0..n]);
+        rest = rest[n..];
+        peer_steps.received(self, peer_slot, n);
     }
 }
 
-fn deliverUtpMseData(self: anytype, utp_slot: u16, data: []const u8) void {
-    const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse return;
+/// Returns how many bytes it took.
+fn receiveMseData(self: anytype, peer_slot: u16, data: []const u8) usize {
     const peer = &self.peers[peer_slot];
-    if (peer.mse_recv_remaining.len == 0) {
+    const n = @min(data.len, peer.mse_recv_remaining.len);
+    if (n == 0) {
         self.removePeer(peer_slot);
-        return;
+        return 0;
     }
-
-    const to_copy = @min(data.len, peer.mse_recv_remaining.len);
-    @memcpy(peer.mse_recv_remaining[0..to_copy], data[0..to_copy]);
-    peer.mse_recv_remaining = peer.mse_recv_remaining[to_copy..];
+    @memcpy(peer.mse_recv_remaining[0..n], data[0..n]);
+    peer.mse_recv_remaining = peer.mse_recv_remaining[n..];
 
     const is_initiator = peer.state == .mse_handshake_recv;
-    const action = if (is_initiator)
-        (peer.mse_initiator orelse {
-            self.removePeer(peer_slot);
-            return;
-        }).feedRecv(to_copy)
-    else
-        (peer.mse_responder orelse {
-            self.removePeer(peer_slot);
-            return;
-        }).feedRecv(to_copy);
+    const action = if (is_initiator) peer.mse_initiator.?.feedRecv(n) else peer.mse_responder.?.feedRecv(n);
     executeUtpMseAction(self, peer_slot, action, is_initiator);
-
-    if (self.peers[peer_slot].state == .free) return;
-    if (to_copy < data.len) {
-        deliverUtpData(self, utp_slot, data[to_copy..]);
-    }
-}
-
-/// Process a completed outbound handshake response from a uTP peer.
-/// This is the uTP equivalent of the TCP handshake_recv path.
-fn processUtpOutboundHandshake(self: anytype, peer_slot: u16) void {
-    const peer = &self.peers[peer_slot];
-    const tc = self.getTorrentContext(peer.torrent_id) orelse {
-        self.removePeer(peer_slot);
-        return;
-    };
-
-    pw.validateHandshakePrefix(peer.handshake_buf[0..68]) catch {
-        self.removePeer(peer_slot);
-        return;
-    };
-
-    // Validate info_hash matches what we expected (v1 or v2 for BEP 52).
-    const recv_hash = peer.handshake_buf[28..48];
-    const v1_match = std.mem.eql(u8, recv_hash, tc.info_hash[0..]);
-    const v2_match = if (tc.info_hash_v2) |v2| std.mem.eql(u8, recv_hash, v2[0..]) else false;
-    if (!v1_match and !v2_match) {
-        self.removePeer(peer_slot);
-        return;
-    }
-    // Store remote peer ID for client identification
-    @memcpy(&peer.remote_peer_id, peer.handshake_buf[48..68]);
-    peer.has_peer_id = true;
-
-    // BEP 10: check if peer supports extensions.
-    const recv_reserved = peer.handshake_buf[20..28];
-    peer.extensions_supported = ext.supportsExtensions(recv_reserved[0..8].*);
-
-    if (peer.extensions_supported) {
-        // Send extension handshake over uTP.
-        peer.state = .extension_handshake_send;
-        protocol.submitExtensionHandshake(self, peer_slot) catch {
-            // Extension handshake failed; fall through to interested.
-            sendUtpInterestedAndGoActive(self, peer_slot);
-            return;
-        };
-        handleUtpSendComplete(self, peer_slot);
-    } else {
-        sendUtpInterestedAndGoActive(self, peer_slot);
-    }
-}
-
-/// Process a completed inbound handshake from a uTP peer.
-fn processUtpInboundHandshake(self: anytype, peer_slot: u16) void {
-    const peer = &self.peers[peer_slot];
-
-    pw.validateHandshakePrefix(peer.handshake_buf[0..68]) catch {
-        self.removePeer(peer_slot);
-        return;
-    };
-
-    const inbound_hash = peer.handshake_buf[28..48];
-    var response_hash: [20]u8 = undefined;
-    @memcpy(&response_hash, inbound_hash);
-
-    // Match info_hash against all registered torrents.
-    // BEP 52: also match on the truncated v2 info-hash for hybrid torrents.
-    const resp_tid = self.findTorrentIdByInfoHash(inbound_hash) orelse {
-        self.removePeer(peer_slot);
-        return;
-    };
-    peer.torrent_id = resp_tid;
-    self.attachPeerToTorrent(resp_tid, peer_slot);
-    // Store remote peer ID for client identification
-    @memcpy(&peer.remote_peer_id, peer.handshake_buf[48..68]);
-    peer.has_peer_id = true;
-
-    // BEP 10: check if inbound peer supports extensions
-    const inbound_reserved = peer.handshake_buf[20..28];
-    peer.extensions_supported = ext.supportsExtensions(inbound_reserved[0..8].*);
-
-    // Send our handshake back via uTP
-    const tc = self.getTorrentContext(resp_tid) orelse {
-        self.removePeer(peer_slot);
-        return;
-    };
-    var buf: [68]u8 = undefined;
-    buf[0] = pw.protocol_length;
-    @memcpy(buf[1 .. 1 + pw.protocol_string.len], pw.protocol_string);
-    @memset(buf[20..28], 0);
-    buf[20 + ext.reserved_byte] |= ext.reserved_mask;
-    // BEP 52: advertise v2 protocol support for v2/hybrid torrents
-    if (tc.info_hash_v2 != null) {
-        buf[20 + pw.v2_reserved_byte] |= pw.v2_reserved_mask;
-    }
-    @memcpy(buf[28..48], &response_hash);
-    @memcpy(buf[48..68], &tc.peer_id);
-
-    utpSendData(self, peer_slot, &buf) catch {
-        self.removePeer(peer_slot);
-        return;
-    };
-    peer.state = .inbound_handshake_send;
-    // For uTP, the send completion is immediate from our perspective --
-    // transition to the next state directly since there's no send CQE to wait for.
-    handleUtpSendComplete(self, peer_slot);
+    return n;
 }
 
 /// Send data over a uTP connection (wraps it in uTP DATA packets).
@@ -950,103 +711,6 @@ fn flushUtpPendingData(self: anytype, utp_slot: u16) !void {
 
         utpSendPacket(self, send_buf[0..total], remote);
         sock.consumePendingSend(chunk_len);
-    }
-}
-
-/// Handle the completion of a uTP send for a peer. Since uTP sends don't
-/// have per-peer CQEs, this drives the peer state machine forward.
-fn handleUtpSendComplete(self: anytype, peer_slot: u16) void {
-    const peer = &self.peers[peer_slot];
-
-    switch (peer.state) {
-        // ── Outbound connection flow ──
-        .extension_handshake_send => {
-            // BEP 10: extension handshake sent. Now the bitfield and interested.
-            sendUtpInterestedAndGoActive(self, peer_slot);
-        },
-        // ── Inbound connection flow ──
-        .inbound_handshake_send => {
-            if (peer.extensions_supported) {
-                peer.state = .inbound_extension_handshake_send;
-                protocol.submitExtensionHandshake(self, peer_slot) catch {
-                    sendUtpInboundBitfieldOrUnchoke(self, peer_slot);
-                    return;
-                };
-                // Drive the state machine forward — without this, the peer
-                // stays in .inbound_extension_handshake_send and deliverUtpData
-                // drops all incoming data in the `else => {}` branch.
-                handleUtpSendComplete(self, peer_slot);
-            } else {
-                sendUtpInboundBitfieldOrUnchoke(self, peer_slot);
-            }
-        },
-        .inbound_extension_handshake_send => {
-            sendUtpInboundBitfieldOrUnchoke(self, peer_slot);
-        },
-        .inbound_bitfield_send => {
-            peer.state = .inbound_unchoke_send;
-            peer.am_choking = false;
-            utpSendMessage(self, peer_slot, 1, &.{}) catch {
-                self.removePeer(peer_slot);
-                return;
-            };
-            handleUtpSendComplete(self, peer_slot);
-        },
-        .inbound_unchoke_send => {
-            peer.state = .active_recv_header;
-            peer.header_offset = 0;
-            // uTP peers don't need a recv SQE -- data arrives via deliverUtpData
-        },
-        .active_recv_header, .active_recv_body => {
-            // Outbound data (piece request, etc.) sent. Nothing to do here
-            // for uTP -- pipeline filling is handled by the policy layer.
-        },
-        else => {},
-    }
-}
-
-/// Send our bitfield and interested, and transition an outbound uTP peer to active
-/// download mode. This is the uTP equivalent of protocol.sendInterestedAndGoActive.
-fn sendUtpInterestedAndGoActive(self: anytype, peer_slot: u16) void {
-    const peer = &self.peers[peer_slot];
-    // The other side may want something from us, too.
-    const pieces = if (self.getTorrentContext(peer.torrent_id)) |tc| tc.complete_pieces else null;
-    if (pieces orelse self.complete_pieces) |ours| if (ours.count > 0) {
-        utpSendMessage(self, peer_slot, 5, ours.bits) catch {
-            self.removePeer(peer_slot);
-            return;
-        };
-    };
-    peer.am_interested = true;
-    // Message ID 2 = interested
-    utpSendMessage(self, peer_slot, 2, &.{}) catch {
-        self.removePeer(peer_slot);
-        return;
-    };
-    peer.state = .active_recv_header;
-    peer.header_offset = 0;
-    // uTP peers don't need a recv SQE -- data arrives via deliverUtpData
-}
-
-/// Send bitfield or unchoke for an inbound uTP peer.
-fn sendUtpInboundBitfieldOrUnchoke(self: anytype, peer_slot: u16) void {
-    const peer = &self.peers[peer_slot];
-    const tc_bp = self.getTorrentContext(peer.torrent_id);
-    if ((if (tc_bp) |t| t.complete_pieces else null) orelse self.complete_pieces) |cp| {
-        peer.state = .inbound_bitfield_send;
-        utpSendMessage(self, peer_slot, 5, cp.bits) catch {
-            self.removePeer(peer_slot);
-            return;
-        };
-        handleUtpSendComplete(self, peer_slot);
-    } else {
-        peer.state = .inbound_unchoke_send;
-        peer.am_choking = false;
-        utpSendMessage(self, peer_slot, 1, &.{}) catch {
-            self.removePeer(peer_slot);
-            return;
-        };
-        handleUtpSendComplete(self, peer_slot);
     }
 }
 
