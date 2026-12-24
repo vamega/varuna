@@ -99,7 +99,7 @@ const AnyChange = struct {
         const info_hash = try tc.draw(Hash{});
         switch (try tc.draw(gen.sampledFrom(std.meta.Tag(Change), &.{
             .add,          .add,            .update,         .update,         .remove,         .deletion_done,    .move_in_queue, .swap_in_queue,
-            .pieces_added, .pieces_checked, .transfer_stats, .transfer_stats, .transfer_stats, .category_removed, .tag_removed,
+            .pieces_added, .pieces_checked, .transfer_stats, .transfer_stats, .transfer_stats, .category_removed, .tag_removed,   .dht_searches,
         }))) {
             .add => {
                 var torrent: Torrent = .{ .info_hash = info_hash, .source = undefined, .name = "", .save_path = "", .added_on = 0 };
@@ -129,6 +129,11 @@ const AnyChange = struct {
                 .total_downloaded = try drawField(tc, "", u64),
                 .total_wasted = try drawField(tc, "", u64),
             } } },
+            .dht_searches => {
+                const searches = inputs.oom(tc.allocator().alloc(Change.Search, 2));
+                for (searches) |*search| search.* = .{ .info_hash = try tc.draw(Hash{}), .time = try drawField(tc, "", i64) };
+                return .{ .dht_searches = searches };
+            },
             .category_removed => return .{ .category_removed = try tc.draw(Name{}) },
             .tag_removed => return .{ .tag_removed = try tc.draw(Name{}) },
             .category_saved, .tag_saved, .bans => unreachable,
@@ -214,6 +219,9 @@ const Model = struct {
                 entry.torrent.unverified_pieces = "";
             },
             .transfer_stats => |stats| self.torrents.items[self.find(stats.info_hash) orelse return].stats = stats.totals,
+            .dht_searches => |searches| for (searches) |search| {
+                self.torrents.items[self.find(search.info_hash) orelse continue].torrent.dht_searched_on = search.time;
+            },
             .category_removed => |name| for (self.torrents.items) |*entry| {
                 if (std.mem.eql(u8, entry.torrent.category, name)) entry.torrent.category = "";
             },
