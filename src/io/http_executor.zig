@@ -128,6 +128,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             order: u64 = 0,
             url: [max_url_len]u8 = undefined,
             url_len: u16 = 0,
+            /// Instead of `url`. See `initKeepingUrl`.
+            kept_url: ?[]const u8 = null,
             /// `submit` takes the host from the URL. Callers do not set it.
             host: [max_host_len]u8 = undefined,
             host_len: u8 = 0,
@@ -163,8 +165,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return job;
             }
 
+            /// For a URL of any length. Like `body`, it belongs to the caller,
+            /// who keeps it until the request is over.
+            pub fn initKeepingUrl(context: *anyopaque, on_complete: CompletionFn, url: Url) Job {
+                return .{ .context = context, .on_complete = on_complete, .kept_url = url.text };
+            }
+
             pub fn urlSlice(self: *const Job) []const u8 {
-                return self.url[0..self.url_len];
+                return self.kept_url orelse self.url[0..self.url_len];
             }
 
             pub fn hostSlice(self: *const Job) []const u8 {

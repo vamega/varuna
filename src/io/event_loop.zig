@@ -792,11 +792,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.cancelAllRechecks();
             self.drainRemainingCqes();
 
-            // Free web seed slot buffers (in-flight downloads that didn't complete)
-            for (&self.web_seed_slots) |*ws| {
-                if (ws.buf) |buf| self.allocator.free(buf);
-                ws.* = .{};
-            }
+            web_seed_handler.deinit(self);
 
             for (self.retired_stores.items) |*s| s.deinit();
             self.retired_stores.deinit(self.allocator);
