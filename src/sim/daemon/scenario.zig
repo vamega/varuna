@@ -1043,10 +1043,11 @@ pub const Run = struct {
         if (self.liarOf(seed)) |i| {
             const wrong = &self.wrong_blocks[d.index][i];
             if (what == .wrong_block and what.wrong_block) wrong.* += 1;
-            if (wrong.* > 40) self.world.fail("liar-not-banned", "{s} took {d} wrong blocks from {s}", .{ d.host.name, wrong.*, seed.host.name });
             // The user may have lifted the ban since the last look.
             const bans = if (d.program) |p| (if (d.stopping) null else p.sessions.ban_list) else null;
             const banned = if (bans) |list| list.isBanned(.initIp4(seed.host.ip, 0)) else false;
+            // What was on its way at the time of the ban still comes.
+            if (!banned and wrong.* > 40) self.world.fail("liar-not-banned", "{s} took {d} wrong blocks from {s}", .{ d.host.name, wrong.*, seed.host.name });
             const since = if (banned) self.banned_since[d.index][i] else 0;
             if ((what == .handshake or what == .request) and since != 0 and since + 30 * sec < self.world.now)
                 self.world.fail("banned-peer-used", "{s} sends a {s} to {s}, which it banned {d} s ago", .{ d.host.name, @tagName(what), seed.host.name, (self.world.now - since) / sec });
