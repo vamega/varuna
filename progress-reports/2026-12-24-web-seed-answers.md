@@ -35,7 +35,7 @@ A 404, 410 or 416 costs only the pieces of that file on that seed (`WebSeed.has`
 - `tests/web_seed_files_test.zig`: mirrors with the same and with other names, a mirror without some files, whole files only, one missing file, all files missing.
 - `tests/tracker_announce_test.zig`: an announce follows a redirect.
 - `test-web-seed-e2e` has a server that redirects and one that ignores `Range`.
-- 23 new entries in `tests/mutants.zon`.
+- 23 new entries in `tests/mutants.zon`, all caught.
 
 Thirteen of these tests failed on 5d15b7e.
 

@@ -57,6 +57,7 @@ broken-pipe-ends-epoll-posix	tests.all	io_backend_parity_test.test.a send to a p
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
 cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
+carrier-network-is-public	src.root	net.address.test.local addresses are known in every form
 checking-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 choking-peer-keeps-piece	tests.all	peer_rules_test.test.a peer that waits gets the block of one that leaves or chokes us
 chunk-ends-with-its-piece	src.root	io.http_chunked.test.chunked bodies decode the same however they are split
@@ -121,6 +122,7 @@ endgame-asks-again-and-again	tests.all	peer_rules_test.test.in the endgame a blo
 endgame-before-free-blocks	tests.all	peer_rules_test.test.a quick peer gets the free blocks of a piece before one that is owed
 endgame-block-lost-with-its-first-peer	src.root	io.downloading_piece.test.a block is asked of two peers at most, and stays requested until both are gone
 endgame-block-not-cancelled	tests.all	peer_rules_test.test.in the endgame a block is asked of two peers at most, and once of each
+error-page-stored-as-the-file	tests.all	redirects_test.test.a large page around a redirect or an error is not read
 existing-files-check-forgotten	tests.all	restore_test.test.a kill during an add leaves the torrent there completely or not at all
 existing-files-not-checked	tests.all	restore_test.test.a torrent added again at another path has only the pieces that are there
 exit-asks-for-more-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
@@ -265,7 +267,14 @@ ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
 recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop while the hasher holds a recheck piece
 recheck-forgets-written-pieces	tests.all	disk_failure_test.test.a recheck keeps what was downloaded before it and during it
+redirect-gives-cookie-to-others	tests.all	redirects_test.test.a redirected request keeps its headers, but not its cookie on another server
+redirect-home-over-an-open-connection	tests.all	redirects_test.test.a public server cannot send us to the home network
+redirect-into-the-home-network	tests.all	redirects_test.test.a public server cannot send us to the home network
+redirect-leaks-when-cancelled	tests.all	redirects_test.test.redirected requests wait for their turn, and can be cancelled there
+redirect-leaks-with-the-executor	tests.all	redirects_test.test.a redirected request that waits ends with the executor
 redirect-loses-its-server	src.root	net.url.test.Url.resolve follows Location forms
+redirected-post-sent-again	tests.all	redirects_test.test.a redirected POST is sent again only where that is meant
+redirects-without-end	tests.all	redirects_test.test.redirects that go on and on end
 refused-hashes-forgotten	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
 remove-without-goodbye	tests.all	magnet_test.test.removing a torrent whose tracker does not answer returns at once
 removed-added-tracker-without-goodbye	tests.all	magnet_test.test.a tracker that is removed hears that the torrent leaves, and the others hear nothing
@@ -356,6 +365,7 @@ udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request witho
 unchoke-slowest	src.root	io.peer_policy.test.recalculateUnchokes unchokes top peers by download speed
 undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 unsent-request-keeps-block	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
+unwanted-body-read-to-its-end	tests.all	redirects_test.test.a large page around a redirect or an error is not read
 upgrade-loses-pieces	tests.all	torrent_store_test.test.the upgrade keeps the finished pieces and makes the file small
 ut-metadata-negative-piece	tests.all	ut_metadata_buggify_test.test.ut_metadata.decode rejects negative piece
 utp-64-timeouts	tests.all	utp_link_test.test.each of many silent peers loses its connection
@@ -408,16 +418,29 @@ v2-root-of-a-short-tree	tests.properties.all	torrents.test.the v2 hashes of a to
 v2-torrent-named-by-sha1	src.root	torrent.metainfo.test.parse pure v2 torrent
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
+web-seed-asks-through-each-redirect	tests.all	web_seed_files_test.test.files that a web seed has on a mirror are asked for there
 web-seed-bytes-count-as-right	src.root	net.web_seed.test.requests that fail side by side are one failure
 web-seed-failures-side-by-side-add-up	src.root	net.web_seed.test.requests that fail side by side are one failure
+web-seed-guesses-mirror-again	src.root	net.web_seed.test.a move holds for the files that it is right for
 web-seed-ignores-limit	tests.all	received_once_test.test.a web seed keeps to the download limit
+web-seed-missing-file-is-a-failure	tests.all	web_seed_files_test.test.a web seed that lacks a file gives the others
+web-seed-missing-files-without-a-break	tests.all	web_seed_files_test.test.a web seed that has nothing is left alone
+web-seed-missing-on-one-mirror	tests.all	web_seed_files_test.test.files that a web seed has on a mirror are asked for there
+web-seed-missing-piece-claimed	tests.all	web_seed_files_test.test.a web seed that lacks a file gives the others
+web-seed-missing-piece-in-a-run	tests.all	web_seed_files_test.test.a web seed that sends only whole files gives those that are wanted whole
 web-seed-never-forgiven	tests.all	web_seed_files_test.test.a web seed with wrong bytes is asked less and less
+web-seed-one-missing-file-is-all	tests.all	web_seed_files_test.test.a web seed that lacks a file gives the others
+web-seed-one-refusal-is-final	tests.all	web_seed_files_test.test.a web seed that sends only whole files gives those that are wanted whole
 web-seed-outlives-torrent	tests.all	executor_lifetime_test.test.the web seed requests of a removed torrent end at once
+web-seed-part-from-a-whole-file	src.root	io.web_seed_handler.test.web seed range response rejects 200 OK for nonzero range
 web-seed-range-ignores-padding	src.root	net.web_seed.test.the ranges of a run of pieces, file by file
+web-seed-reads-unwanted-files	tests.all	web_seed_files_test.test.a web seed that sends only whole files gives those that are wanted whole
+web-seed-refused-file-asked-again	tests.all	web_seed_files_test.test.a web seed that sends only whole files gives those that are wanted whole
 web-seed-refused-piece-kept	src.root	io.web_seed_handler.test.a web seed piece that the hasher refuses is released, and the next one keeps its data
 web-seed-repeats-the-work-of-peers	tests.all	received_once_test.test.a web seed takes the pieces that peers are slow with or have left
 web-seed-run-ends-early	src.root	io.web_seed_handler.test.web seed fake server validates requested Range header through handler flow
 web-seed-v2-pieces-as-v1	tests.all	received_once_test.test.a web seed gives the files of a v2 torrent, each from its first piece on
+web-seed-whole-file-refused	src.root	io.web_seed_handler.test.web seed fake server may ignore the Range of a whole file
 webseed-skip-hash	src.root	io.web_seed_handler.test.a corrupt piece from a web seed is not written
 wrong-piece-shared-again	src.root	io.peer_policy.test.a piece that was wrong is not shared the next time
 wrong-web-seed-asked-at-once	tests.all	web_seed_files_test.test.a web seed with wrong bytes is asked less and less
