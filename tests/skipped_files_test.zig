@@ -9,6 +9,7 @@ const posix = @import("posix_compat");
 const thread = @import("thread_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
+const crash_vfs = @import("crash_vfs.zig");
 const SimIO = varuna.io.sim_io.SimIO;
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
 const TorrentSession = varuna.daemon.torrent_session.TorrentSessionOf(SimIO);
@@ -52,6 +53,7 @@ const World = struct {
     damaged: bool = false,
 
     fn init(self: *World) !void {
+        crash_vfs.install();
         self.* = .{
             .arena = .init(testing.allocator),
             .tmp = fs.tmpDir(.{}),

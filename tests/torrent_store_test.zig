@@ -21,6 +21,7 @@ const Fixture = struct {
     arena: std.heap.ArenaAllocator,
 
     fn init() !Fixture {
+        crash_vfs.install();
         const tmp = fs.tmpDir(.{});
         return .{
             .tmp = tmp,

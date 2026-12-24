@@ -1,7 +1,7 @@
 //! Torrents come back after the daemon ends, however it ends.
 //!
 //! `Daemon` is the session manager on a real event loop, driven as the main
-//! loop does it. Files and database are real. A kill is simulated by
+//! loop does it. Files and database are real, but mostly in memory. A kill is simulated by
 //! `crash_vfs`: no database write happens after it, and because files are only
 //! moved or deleted after a write, those stop as well.
 
@@ -37,7 +37,12 @@ const World = struct {
     db_path: [:0]const u8,
 
     fn init() !World {
-        var world: World = .{ .tmp = fs.tmpDir(.{}), .arena = .init(testing.allocator), .root = undefined, .db_path = undefined };
+        return initIn(fs.memoryTmpDir(.{}));
+    }
+
+    fn initIn(tmp: fs.TmpDir) !World {
+        crash_vfs.install();
+        var world: World = .{ .tmp = tmp, .arena = .init(testing.allocator), .root = undefined, .db_path = undefined };
         const arena = world.arena.allocator();
         world.root = try world.tmp.dir.realpathAlloc(arena, ".");
         world.db_path = try std.fmt.allocPrintSentinel(arena, "{s}/resume.db", .{world.root}, 0);
@@ -1775,7 +1780,8 @@ test "a recheck starts over if files stay missing after a move" {
 }
 
 test "a file that is skipped takes its space when it is wanted, and moves without its holes" {
-    var world = try World.init();
+    // The file system of a disk decides where the holes are.
+    var world = try World.initIn(fs.tmpDir(.{}));
     defer world.deinit();
     const content = try Content.init(world.arena.allocator(), "part");
     const hash = &content.hex;
