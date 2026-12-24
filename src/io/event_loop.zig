@@ -3733,7 +3733,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn acquireBody(self: *Self, peer: *Peer, len: u32) !void {
             peer.body_is_heap = len > types.small_body_len;
             const room: []u8 = if (peer.body_is_heap) try self.message_buffers.acquire(self.allocator, @as(usize, len) + types.next_header_len) else &peer.small_body_buf;
-            peer.body_buf = room[0..len];
+            // The first slice checks that there is room.
+            peer.body_buf = room[0 .. @as(usize, len) + types.next_header_len][0..len];
             peer.body_offset = 0;
             peer.body_expected = len;
         }
