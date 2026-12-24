@@ -5,6 +5,8 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 ///
 /// In super-seed mode, the seeder sends individual HAVE messages instead
 /// of a full bitfield, and only advertises pieces that the peer is missing.
+/// Only peers that connect while the torrent is complete are treated so
+/// (`io/have.zig`). The others know our pieces already.
 /// Each piece is tracked to see which peers have received it. The goal is
 /// to ensure each piece is sent to exactly one peer during initial seeding,
 /// maximizing piece diversity in the swarm.
@@ -22,6 +24,10 @@ pub const SuperSeedState = struct {
 
     /// Round-robin hint for picking the next piece to advertise.
     next_piece_hint: u32 = 0,
+
+    /// Pieces that a peer may see and not have. Two, as in libtorrent, so that it
+    /// can ask for the next one while the first is on its way.
+    const shown_at_once = 2;
 
     pub fn init(allocator: std.mem.Allocator, piece_count: u32) !SuperSeedState {
         const dist = try allocator.alloc(u16, piece_count);
@@ -44,12 +50,14 @@ pub const SuperSeedState = struct {
         self.* = undefined;
     }
 
-    /// Register a new peer. Called when an inbound peer completes handshake.
-    pub fn addPeer(self: *SuperSeedState, slot: u16) void {
-        var bf = Bitfield.init(self.allocator, self.piece_count) catch return;
-        self.advertised.put(self.allocator, slot, bf) catch {
-            bf.deinit(self.allocator);
-        };
+    /// Register a new peer. From now on it learns only what `nextPieceFor` returns.
+    pub fn addPeer(self: *SuperSeedState, slot: u16) !void {
+        try self.advertised.ensureUnusedCapacity(self.allocator, 1);
+        self.advertised.putAssumeCapacityNoClobber(slot, try .init(self.allocator, self.piece_count));
+    }
+
+    pub fn hasPeer(self: *const SuperSeedState, slot: u16) bool {
+        return self.advertised.contains(slot);
     }
 
     /// Remove a peer (disconnected).
@@ -58,6 +66,14 @@ pub const SuperSeedState = struct {
             var bf = entry.value;
             bf.deinit(self.allocator);
         }
+    }
+
+    /// The next piece to show to a peer, or null while it has enough to do.
+    pub fn nextPieceFor(self: *SuperSeedState, slot: u16, theirs: ?Bitfield) ?u32 {
+        const shown = self.advertised.getPtr(slot) orelse return null;
+        var open: u32 = 0;
+        for (shown.bits, 0..) |bits, i| open += @popCount(if (theirs) |t| bits & ~t.bits[i] else bits);
+        return if (open < shown_at_once) self.pickPieceForPeer(slot, theirs) else null;
     }
 
     /// Pick the best piece to advertise to a given peer. Returns null if
@@ -135,7 +151,7 @@ test "super seed picks least distributed piece" {
     var ss = try SuperSeedState.init(std.testing.allocator, 4);
     defer ss.deinit();
 
-    ss.addPeer(0);
+    try ss.addPeer(0);
 
     // Initially all distribution counts are 0, should pick piece 0 (hint starts there)
     const p1 = ss.pickPieceForPeer(0, null);
@@ -150,7 +166,7 @@ test "super seed avoids pieces peer already has" {
     var ss = try SuperSeedState.init(std.testing.allocator, 4);
     defer ss.deinit();
 
-    ss.addPeer(0);
+    try ss.addPeer(0);
 
     // Peer already has pieces 0 and 1
     var peer_bf = try Bitfield.init(std.testing.allocator, 4);
@@ -180,7 +196,7 @@ test "super seed remove peer cleans up" {
     var ss = try SuperSeedState.init(std.testing.allocator, 4);
     defer ss.deinit();
 
-    ss.addPeer(5);
+    try ss.addPeer(5);
     try std.testing.expect(ss.advertised.get(5) != null);
 
     ss.removePeer(5);
@@ -197,7 +213,7 @@ test "super seed prefers less distributed pieces" {
     ss.piece_distribution[2] = 1;
     ss.piece_distribution[3] = 0;
 
-    ss.addPeer(0);
+    try ss.addPeer(0);
 
     const p = ss.pickPieceForPeer(0, null);
     try std.testing.expectEqual(@as(?u32, 3), p);

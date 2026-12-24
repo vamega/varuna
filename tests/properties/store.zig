@@ -119,7 +119,7 @@ const AnyChange = struct {
                 return .{ .update = .{ .info_hash = info_hash, .patch = patch } };
             },
             .remove => return .{ .remove = .{ .info_hash = info_hash, .delete_files = try tc.draw(gen.booleans()) } },
-            .deletion_done => return .{ .deletion_done = info_hash },
+            .deletion_done => return .{ .deletion_done = .{ .info_hash = info_hash, .save_path = try drawField(tc, "save_path", []const u8) } },
             .move_in_queue => return .{ .move_in_queue = .{ .info_hash = info_hash, .to = if (try tc.draw(gen.booleans())) .top else .bottom } },
             .swap_in_queue => return .{ .swap_in_queue = .{ info_hash, try tc.draw(Hash{}) } },
             .pieces_added => return .{ .pieces_added = .{ .info_hash = info_hash, .pieces = try pieces(tc) } },
@@ -178,7 +178,7 @@ const Model = struct {
                         if (@field(add.torrent, name) == @field(default, name)) @field(entry.torrent, name) = @field(old.torrent, name);
                     }
                 }
-                self.forgetDeletion(add.torrent.info_hash);
+                self.forgetDeletions(add.torrent.info_hash, null);
                 inputs.oom(self.torrents.insert(self.a, if (add.top_of_queue) 0 else self.torrents.items.len, entry));
             },
             .update => |update| {
@@ -197,7 +197,7 @@ const Model = struct {
                     .metainfo = entry.torrent.source.metainfo,
                 }));
             },
-            .deletion_done => |info_hash| self.forgetDeletion(info_hash),
+            .deletion_done => |deletion| self.forgetDeletions(deletion.info_hash, deletion.save_path),
             .move_in_queue => |move| {
                 const entry = self.torrents.orderedRemove(self.find(move.info_hash) orelse return);
                 inputs.oom(self.torrents.insert(self.a, if (move.to == .top) 0 else self.torrents.items.len, entry));
@@ -239,11 +239,13 @@ const Model = struct {
         }
     }
 
-    fn forgetDeletion(self: *Model, info_hash: InfoHash) void {
+    fn forgetDeletions(self: *Model, info_hash: InfoHash, save_path: ?[]const u8) void {
         var i = self.deletions.items.len;
         while (i > 0) {
             i -= 1;
-            if (std.mem.eql(u8, &self.deletions.items[i].info_hash, &info_hash)) _ = self.deletions.orderedRemove(i);
+            const deletion = self.deletions.items[i];
+            if (save_path) |path| if (!std.mem.eql(u8, deletion.save_path, path)) continue;
+            if (std.mem.eql(u8, &deletion.info_hash, &info_hash)) _ = self.deletions.orderedRemove(i);
         }
     }
 

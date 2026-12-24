@@ -307,6 +307,85 @@ test "a REQUEST past the end of a piece is not served" {
     try testing.expectEqualSlices(u8, s.data[s.data.len - 1 ..], r.heard(.piece, 0).?[8..]);
 }
 
+fn showsPiece(r: *const Remote, piece: u32) bool {
+    var i: usize = 0;
+    while (r.heard(.have, i)) |shown| : (i += 1) if (std.mem.eql(u8, shown, &be(piece))) return true;
+    return false;
+}
+
+test "super-seeding shows two pieces at a time, whoever opened the connection" {
+    for ([_]Direction{ .we_dialed, .they_dialed }) |direction| {
+        const s = try Swarm.create(.{ .pieces = 8, .have = &.{ 0, 1, 2, 3, 4, 5, 6, 7 } });
+        defer s.destroy();
+        try s.el.enableSuperSeed(s.tid);
+        const a = try s.connect(direction);
+        try testing.expectEqual(null, a.heard(.bitfield, 0));
+        try testing.expectEqual(2, countAll(a, .have));
+        try testing.expect(showsPiece(a, 0) and showsPiece(a, 1));
+        // The next peer is shown others.
+        const b = try s.connect(direction);
+        try testing.expect(showsPiece(b, 2) and showsPiece(b, 3));
+
+        // Each piece that it gets shows it one more.
+        try s.say(a, .have, &.{&be(1)});
+        try testing.expectEqual(3, countAll(a, .have));
+        // It says so again, or has one that it got from someone else.
+        try s.say(a, .have, &.{&be(1)});
+        try s.say(a, .have, &.{&be(7)});
+        try testing.expectEqual(3, countAll(a, .have));
+        try s.say(a, .have, &.{&be(0)});
+        try testing.expectEqual(4, countAll(a, .have));
+
+        // The end of it shows the rest: once, and not what the peer was shown.
+        s.el.disableSuperSeed(s.tid);
+        try s.run();
+        try testing.expectEqual(8, countAll(a, .have));
+        for (0..8) |piece| try testing.expect(showsPiece(b, @intCast(piece)));
+        try testing.expectEqual(8, countAll(b, .have));
+    }
+}
+
+test "super-seeding goes on with a peer that has the pieces that it was shown" {
+    const s = try Swarm.create(.{ .pieces = 8, .have = &.{ 0, 1, 2, 3, 4, 5, 6, 7 } });
+    defer s.destroy();
+    try s.el.enableSuperSeed(s.tid);
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{"\xf0"});
+    try testing.expectEqual(4, countAll(r, .have));
+    try testing.expect(showsPiece(r, 4) and showsPiece(r, 5));
+}
+
+test "a torrent that is not complete does not super-seed" {
+    const s = try Swarm.create(.{ .pieces = 3, .have = &.{ 0, 1 } });
+    defer s.destroy();
+    try s.el.enableSuperSeed(s.tid);
+    const r = try s.connect(.they_dialed);
+    try testing.expectEqualStrings("\xc0", r.heard(.bitfield, 0).?);
+    const seeder_of_last = try s.connect(.we_dialed);
+    try s.say(seeder_of_last, .bitfield, &.{"\x20"});
+    try s.say(seeder_of_last, .unchoke, &.{});
+    while (try s.answerOne(seeder_of_last)) {}
+    try testing.expect(s.tracker.isComplete());
+    // It knows the others, so it has to learn this one.
+    try s.run();
+    try testing.expect(showsPiece(r, 2));
+}
+
+test "a peer that has a piece hears that we got it, unless it has everything" {
+    const s = try Swarm.create(.{ .pieces = 2 });
+    defer s.destroy();
+    const part = try s.connect(.we_dialed);
+    try s.say(part, .bitfield, &.{"\x80"});
+    const all = try s.connect(.we_dialed);
+    try s.say(all, .bitfield, &.{"\xc0"});
+    try s.say(all, .unchoke, &.{});
+    while (try s.answerOne(all)) {}
+    try s.run();
+    // One that super-seeds waits for this before it shows another piece.
+    try testing.expect(showsPiece(part, 0));
+    try testing.expectEqual(0, countAll(all, .have));
+}
+
 test "the upload limit delays answers, and peers take turns" {
     const blocks = 12;
     for ([_]bool{ true, false }) |global| {
@@ -1153,6 +1232,19 @@ test "a hash result does not count for or against the next peer in the slot" {
         try testing.expectEqual(0, s.el.peers[heir.slot].hashfails);
         try testing.expectEqual(-2, s.el.peers[heir.slot].trust_points);
     }
+}
+
+test "a peer that sent all of a bad piece may leave before its hash is known" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 400, .verify_result_delay_ticks_max = 400 });
+    const gone = try seeder(s);
+    try s.deliver(gone, 0, 0, .corrupt);
+    try s.deliver(gone, 0, 1, .good);
+    try s.hangUp(gone);
+    try testing.expectEqual(.free, s.el.peers[gone.slot].state);
+    for (0..50) |_| try s.run();
+    try testing.expect(s.el.getTorrentContext(s.tid).?.wasted_bytes > 0);
 }
 
 test "a block read for a peer is not sent to the next one in its slot" {

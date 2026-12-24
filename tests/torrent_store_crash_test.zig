@@ -57,7 +57,7 @@ const steps = [_][]const Change{
     &.{.{ .update = .{ .info_hash = a, .patch = .{ .move_target = "", .save_path = "/new", .error_message = "" } } }},
     &.{.{ .swap_in_queue = .{ a, b } }},
     &.{.{ .remove = .{ .info_hash = b, .delete_files = true } }},
-    &.{.{ .deletion_done = b }},
+    &.{.{ .deletion_done = .{ .info_hash = b, .save_path = torrent(b).save_path } }},
     &.{.{ .remove = .{ .info_hash = a } }},
     &.{.{ .add = .{ .torrent = torrent(b) } }},
 };

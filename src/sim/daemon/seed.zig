@@ -8,11 +8,12 @@ const std = @import("std");
 const varuna = @import("varuna");
 const World = @import("world.zig");
 const Torrent = @import("content.zig").Torrent;
+const utp = @import("utp.zig");
 const gpa = World.gpa;
 const sec = World.sec;
 const ms = World.ms;
 
-pub const port = 6881;
+pub const port = World.peer_port;
 
 /// What happened on a connection between a daemon and a seed.
 pub const Observed = union(enum) {
@@ -48,6 +49,7 @@ pub const Rumour = [6]u8;
 pub const Seed = struct {
     world: *World.World,
     host: *World.Host,
+    utp: *utp.Port = undefined,
     torrents: std.ArrayList(*Torrent) = .empty,
     connections: std.ArrayList(*Connection) = .empty,
     /// Percent chance per served block to disconnect or to choke.
@@ -67,15 +69,20 @@ pub const Seed = struct {
     pub fn create(w: *World.World, name: []const u8, ip: [4]u8, moody: u8, delay: u64) *Seed {
         const self = gpa.create(Seed) catch @panic("OOM");
         self.* = .{ .world = w, .host = w.addHost(name, ip), .moody = moody, .delay = delay };
-        _ = w.listen(self.host, port, .{ .ctx = self, .onOpen = onOpen, .onData = onData, .onClose = onClose });
+        const handler: World.Handler = .{ .ctx = self, .onOpen = onOpen, .onData = onData, .onClose = onClose };
+        _ = w.listen(self.host, port, handler);
+        self.utp = .open(w, self.host, port, handler);
         return self;
     }
 
     /// Connect to a daemon, instead of waiting for it.
-    pub fn dial(self: *Seed, ip: [4]u8, to: u16, torrent: *Torrent) void {
+    pub fn dial(self: *Seed, ip: [4]u8, to: u16, torrent: *Torrent, over: enum { tcp, utp }) void {
         const c = gpa.create(Connection) catch @panic("OOM");
         c.* = .{ .seed = self, .tcp = undefined, .opened = self.world.now, .dialed = torrent };
-        c.tcp = self.world.dial(self.host, ip, to, .{ .ctx = self, .onOpen = onOpen, .onData = onData, .onClose = onClose });
+        c.tcp = switch (over) {
+            .tcp => self.world.dial(self.host, ip, to, .{ .ctx = self, .onOpen = onOpen, .onData = onData, .onClose = onClose }),
+            .utp => self.utp.dial(ip, to),
+        };
         self.connections.append(gpa, c) catch @panic("OOM");
     }
 
@@ -173,6 +180,7 @@ const Connection = struct {
                 const wrong = w.chance(self.seed.wrong);
                 self.sendBlock(b.index, b.begin, b.len, wrong);
                 if (wrong) w.count(.wrong_blocks) else w.count(.pieces_served);
+                if (self.tcp.stream != null) w.count(.utp_blocks);
                 self.seed.tell(self, if (wrong) .{ .wrong_block = true } else .{ .block = b.len });
                 if (w.faults and w.chance(self.seed.moody)) {
                     if (w.rng().boolean()) {

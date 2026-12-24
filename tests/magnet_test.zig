@@ -47,6 +47,8 @@ const World = struct {
         const self = try allocator.create(World);
         errdefer allocator.destroy(self);
         self.el = EventLoop.initBare(allocator, 1) catch |err| return if (err == error.SystemResources) error.SkipZigTest else err;
+        // Else one key in 256 makes a peer that needs encryption be dialed twice.
+        self.el.random = .simRandom(1);
         self.el.port = 1;
         self.el.encryption_mode = .disabled;
         self.el.transport_disposition = .tcp_only;

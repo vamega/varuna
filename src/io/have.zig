@@ -84,7 +84,8 @@ fn tellPeer(el: anytype, tc: *types.TorrentContext, slot: u16) bool {
     const batch = pieces[0..@min(pieces.len, max_per_pass)];
     peer.new_pieces_told += @intCast(batch.len);
     // Super-seeding shows each peer only what it should fetch.
-    if (tc.super_seed == null) sendHaves(el, slot, batch) catch {
+    const chosen = if (tc.super_seed) |ss| ss.hasPeer(slot) else false;
+    if (!chosen) sendHaves(el, slot, batch) catch {
         el.removePeer(slot);
         return true;
     };
@@ -92,14 +93,54 @@ fn tellPeer(el: anytype, tc: *types.TorrentContext, slot: u16) bool {
 }
 
 fn sendHaves(el: anytype, slot: u16, pieces: []const u32) !void {
-    const peer = &el.peers[slot];
+    // It needs nothing. One that super-seeds hides that it is complete, and waits for
+    // our HAVE of a piece that it has itself before it shows another one.
+    if (el.peers[slot].availability) |theirs| if (theirs.count == theirs.piece_count) return;
     var buf: [max_per_pass * message_size]u8 = undefined;
     var len: usize = 0;
     for (pieces) |piece| {
-        // It has the piece itself.
-        if (peer.availability) |*theirs| if (theirs.has(piece)) continue;
         buf[len..][0..message_size].* = pw.serializeHave(piece);
         len += message_size;
     }
     if (len > 0) try protocol.submitFrames(el, slot, try el.allocator.dupe(u8, buf[0..len]));
+}
+
+/// BEP 16: whether this peer, which knows nothing about our pieces yet, is to see
+/// them one by one instead of the bitfield.
+pub fn startSuperSeeding(el: anytype, slot: u16) bool {
+    const tc = el.getTorrentContext(el.peers[slot].torrent_id) orelse return false;
+    const ss = tc.super_seed orelse return false;
+    const pieces = tc.complete_pieces orelse return false;
+    if (pieces.count < pieces.piece_count) return false;
+    ss.addPeer(slot) catch return false;
+    return true;
+}
+
+/// Shows the peer its next pieces, if we super-seed to it and it has too few open.
+/// Returns whether anything was sent.
+pub fn showNextPieces(el: anytype, slot: u16) !bool {
+    const peer = &el.peers[slot];
+    const tc = el.getTorrentContext(peer.torrent_id) orelse return false;
+    const ss = tc.super_seed orelse return false;
+    var pieces: [8]u32 = undefined;
+    var n: usize = 0;
+    while (n < pieces.len) : (n += 1) pieces[n] = ss.nextPieceFor(slot, peer.availability) orelse break;
+    try sendHaves(el, slot, pieces[0..n]);
+    return n > 0;
+}
+
+/// Super-seeding of the torrent ends: the peer learns what it was not shown.
+pub fn tellTheRest(el: anytype, slot: u16, pieces: *const Bitfield, shown: *const Bitfield) !void {
+    var batch: [max_per_pass]u32 = undefined;
+    var n: usize = 0;
+    for (0..pieces.piece_count) |i| {
+        const piece: u32 = @intCast(i);
+        if (!pieces.has(piece) or shown.has(piece)) continue;
+        batch[n] = piece;
+        n += 1;
+        if (n < batch.len) continue;
+        try sendHaves(el, slot, &batch);
+        n = 0;
+    }
+    try sendHaves(el, slot, batch[0..n]);
 }

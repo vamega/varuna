@@ -26,6 +26,8 @@ const Cell = struct {
     piece_length: u32 = Fixture.piece_length,
     /// Restarts varuna when the leecher has part of the payload.
     restart: bool = false,
+    /// varuna shows its pieces one by one.
+    super_seeding: bool = false,
     /// Why the cell fails today.
     known_bug: ?checks.KnownBug = null,
 };
@@ -60,6 +62,8 @@ const cells = [_]Cell{
     .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
     .{ .name = "seed-restart", .varuna = .seeds, .restart = true },
     .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off },
+    .{ .name = "seed-super", .varuna = .seeds, .super_seeding = true, .restart = true },
+    .{ .name = "seed-super-utp", .varuna = .seeds, .super_seeding = true, .restart = true, .transport = .utp },
 };
 
 /// A transfer without a problem takes about 4 s at qBittorrent's speed limit. The
@@ -158,6 +162,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     switch (cell.varuna) {
         .seeds => {
             try node.addAndCheck(fixture, 1);
+            if (cell.super_seeding) try node.post("/api/v2/torrents/setSuperSeeding", try shell.fmt("hashes={s}&value=true", .{node.info_hash}));
             if (cell.source == .magnet) try qbt.addMagnet(magnet) else try qbt.addTorrent(torrent);
         },
         .leeches => {
@@ -533,6 +538,8 @@ const Client = struct {
             if (harness.jsonU64(object.get("downloaded")) + harness.jsonU64(object.get("uploaded")) == 0) continue;
             const connection = object.get("connection").?.string;
             const flags = object.get("flags").?.string;
+            // Not at the end: then it has seen everything.
+            if (cell.super_seeding and (try self.torrent()).progress < 0.9 and harness.jsonFloat(object.get("progress")) > 0.95) return error.PeerLooksComplete;
             const is_utp = std.mem.indexOf(u8, flags, "P") != null;
             // E is an encrypted stream, e only an encrypted handshake.
             const is_encrypted = std.mem.indexOfScalar(u8, flags, 'E') != null;
