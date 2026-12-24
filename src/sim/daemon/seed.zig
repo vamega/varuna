@@ -191,7 +191,7 @@ const Connection = struct {
                 const answer = self.torrent.?.answerHashes(&request) orelse self.broken("hash request {x}", .{&request});
                 defer gpa.free(answer);
                 if (w.faults and w.rng().uintLessThan(u8, 6) == 0) return self.message(23, &request);
-                if (w.chance(self.seed.wrong)) {
+                if (self.seed.wrong > 0 and w.rng().boolean()) {
                     answer[w.rng().intRangeLessThan(usize, 48, answer.len)] ^= 1;
                     w.count(.wrong_hashes);
                 }
