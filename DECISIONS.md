@@ -26,7 +26,7 @@ Decision:
 - A hybrid torrent from a link with only a v2 hash keeps the start of that hash as its `hash`. All other hybrid torrents have the v1 hash there. qBittorrent uses the v2 hash for all of them.
 
 Reasoning:
-- Both hashes cost CPU_COST.
+- Both hashes cost up to 56% of the speed of a core: 706 MB/s instead of 1619 MB/s for v1 alone on an i5-1235U, and 603 instead of 892 MB/s on the ARM machine. A download at 1 Gbit/s then takes 18% of a core instead of 8%, and 21% instead of 14% on ARM. Several threads hash, and in a recheck even one is faster than most disks.
 - A new `hash` when the metadata arrives would break API clients that hold the old one.
 
 ### 2026-12-24: The DHT Search Speed Follows The Number Of Torrents
