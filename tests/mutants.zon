@@ -2175,4 +2175,16 @@
         .old = "config.network.dht_max_packets_per_second == 0 or\n        ",
         .new = "",
     },
+    .{
+        .name = "broken-pipe-ends-epoll-posix",
+        .file = "src/io/epoll_posix_io.zig",
+        .old = "posix.ignoreBrokenPipes();",
+        .new = "",
+    },
+    .{
+        .name = "broken-pipe-ends-epoll-mmap",
+        .file = "src/io/epoll_mmap_io.zig",
+        .old = "posix.ignoreBrokenPipes();",
+        .new = "",
+    },
 }

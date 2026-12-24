@@ -297,6 +297,14 @@ pub fn send(fd: fd_t, bytes: []const u8, flags: u32) anyerror!usize {
     return @intCast(try check(sys.sendto(fd, bytes.ptr, bytes.len, flags, null, 0)));
 }
 
+/// From now on a send to a peer that is gone gives `error.BrokenPipe`. The
+/// default is that SIGPIPE ends the process. io_uring never raises it, so every
+/// other backend calls this first. Only Linux has a flag for each send.
+pub fn ignoreBrokenPipes() void {
+    const action: Sigaction = .{ .handler = .{ .handler = SIG.IGN }, .mask = sigemptyset(), .flags = 0 };
+    sigaction(SIG.PIPE, &action, null);
+}
+
 pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) anyerror!usize {
     return @intCast(try check(sys.fcntl(fd, cmd, arg)));
 }

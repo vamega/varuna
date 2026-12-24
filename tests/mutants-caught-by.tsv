@@ -20,6 +20,8 @@ block-gets-new-memory	src.root	io.buffer_pools.test.message buffers are used aga
 block-hashes-of-a-missing-piece	src.root	io.hash_messages.test.what cannot be answered is rejected with the same words
 block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a peer is not sent to the next one in its slot
 blocks-hashed-as-they-are	src.root	io.hash_messages.test.blocks that changed on the disk are not given as the right ones
+broken-pipe-ends-epoll-mmap	tests.all	io_backend_parity_test.test.a send to a peer that is gone does not end the process
+broken-pipe-ends-epoll-posix	tests.all	io_backend_parity_test.test.a send to a peer that is gone does not end the process
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
 cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
@@ -204,6 +206,7 @@ prefetched-pieces-stranded	tests.all	peer_rules_test.test.a peer goes on with it
 private-magnet-keeps-other-peers	tests.all	magnet_test.test.a private magnet link uses only the peers of its tracker for the download
 queue-off-keeps-waiting	tests.all	api_endpoints_test.test.turning the queue off lets go of what waits in it
 queued-seed-counts-as-download	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
+quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the configured rate
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
 recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop while the hasher holds a recheck piece

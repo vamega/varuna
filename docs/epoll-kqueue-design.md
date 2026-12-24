@@ -156,8 +156,9 @@ Mirrors EpollIO with three substitutions:
   needs follow-up `fcntl(O_NONBLOCK)`. Two extra syscalls per accepted peer.
   Acceptable for a dev backend.
 - **`sendmsg`/`recvmsg` cmsg differences.** The control-message format and
-  `MSG_NOSIGNAL` / `SO_NOSIGPIPE` differ (use `setsockopt(SO_NOSIGPIPE)` to
-  match `MSG_NOSIGNAL` semantics). varuna's hot path doesn't currently use
+  `MSG_NOSIGNAL` / `SO_NOSIGPIPE` differ. The epoll and kqueue
+  backends ignore SIGPIPE (`posix_compat.ignoreBrokenPipes`), as io_uring
+  never raises it. varuna's hot path doesn't currently use
   cmsgs but worth flagging.
 - **EV_RECEIPT vs blocking submission.** Kqueue submits and waits in one
   call; libxev and tigerbeetle both use the same `kevent` for both. Decide
