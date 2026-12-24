@@ -108,9 +108,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         // instantiation; sim tests instantiate `AsyncMetadataFetchOf(SimIO)`
         // through this alias.
         pub const AsyncMetadataFetch = metadata_handler.AsyncMetadataFetchOf(IO);
-        /// More magnet links than this have to wait for their turn.
         /// How long a VPN that came back stays unused at most.
         const source_check_interval_s: i64 = 10;
+        /// More magnet links than this have to wait for their turn.
         pub const max_metadata_fetches = 16;
 
         pub const MagnetPeers = struct {
