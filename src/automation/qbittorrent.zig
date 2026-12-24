@@ -10,6 +10,7 @@ const checks = @import("checks.zig");
 const Fixture = @import("fixture.zig");
 const Node = @import("Node.zig");
 const thread = @import("thread_compat");
+const fs = @import("fs_compat");
 
 const Cell = struct {
     name: []const u8,
@@ -19,8 +20,10 @@ const Cell = struct {
     version: enum { v1, v2, hybrid } = .v1,
     /// Who makes the torrent. One from varuna has padding files.
     maker: enum { qbittorrent, varuna } = .qbittorrent,
-    /// How the leecher gets the torrent.
-    source: enum { file, magnet } = .file,
+    /// How the leecher gets the torrent. The last way is a file without the
+    /// hashes of the pieces, which a v2 leecher then has to ask its peer for.
+    source: enum { file, magnet, file_without_hashes } = .file,
+    piece_length: u32 = Fixture.piece_length,
     /// Restarts varuna when the leecher has part of the payload.
     restart: bool = false,
     /// Why the cell fails today.
@@ -42,12 +45,18 @@ const cells = [_]Cell{
     .{ .name = "leech-our-hybrid", .varuna = .leeches, .version = .hybrid, .maker = .varuna },
     .{ .name = "leech-our-padded-v1", .varuna = .leeches, .maker = .varuna },
     .{ .name = "leech-v2", .varuna = .leeches, .version = .v2 },
+    // A v2 magnet has no hashes of pieces either. The largest file has more
+    // pieces than one message may have hashes.
+    .{ .name = "leech-v2-hashes-from-peer", .varuna = .leeches, .version = .v2, .source = .file_without_hashes, .piece_length = 32 * 1024 },
+    .{ .name = "leech-v2-hashes-restart", .varuna = .leeches, .version = .v2, .source = .file_without_hashes, .piece_length = 32 * 1024, .restart = true },
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
     .{ .name = "leech-restart", .varuna = .leeches, .restart = true },
     .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off },
     .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid },
     .{ .name = "seed-v2", .varuna = .seeds, .version = .v2 },
+    .{ .name = "seed-v2-magnet", .varuna = .seeds, .version = .v2, .source = .magnet, .piece_length = 32 * 1024 },
+    .{ .name = "seed-hybrid-magnet", .varuna = .seeds, .version = .hybrid, .source = .magnet, .piece_length = 32 * 1024 },
     .{ .name = "seed-magnet", .varuna = .seeds, .source = .magnet },
     .{ .name = "seed-restart", .varuna = .seeds, .restart = true },
     .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off },
@@ -102,13 +111,34 @@ fn runCell(shell: *Shell, cell: Cell) !void {
     shell.removeTree(dir);
 }
 
+/// Prints what both sides know of the tracker and of each other. The logs do not
+/// tell why two peers never met.
+fn printConnections(shell: *Shell, qbt: *Client, node: *Node) void {
+    const qbt_hash = if (qbt.torrent()) |torrent| torrent.hash else |_| "";
+    const sides = [_]struct { name: []const u8, port: u16, sid: []const u8, hash: []const u8 }{
+        .{ .name = "varuna", .port = node.config.ports.api, .sid = node.sid, .hash = node.info_hash },
+        .{ .name = "qBittorrent", .port = qbt.port, .sid = "", .hash = qbt_hash },
+    };
+    for (sides) |side| {
+        for ([_][]const u8{ "torrents/trackers?", "sync/torrentPeers?rid=0&" }) |what| {
+            const path = shell.fmt("/api/v2/{s}hash={s}", .{ what, side.hash }) catch return;
+            const answer = harness.apiGet(shell, side.port, side.sid, path) catch |err| {
+                std.debug.print("{s} {s}: {t}\n", .{ side.name, path, err });
+                continue;
+            };
+            defer shell.allocator.free(answer);
+            std.debug.print("{s} {s}: {s}\n", .{ side.name, path, answer });
+        }
+    }
+}
+
 fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     var qbt = try Client.start(shell, dir, cell);
     defer qbt.process.stop();
     const tracker_port = try shell.portOrFree(null);
     const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
     const payload = try Fixture.writePayload(shell, dir, 11);
-    const theirs = try qbt.createTorrent(payload, tracker_url, @tagName(cell.version));
+    const theirs = try qbt.createTorrent(payload, tracker_url, cell);
     const torrent = if (cell.maker == .varuna) try createOurs(shell, dir, payload, tracker_url, cell) else theirs;
     const hashes = try torrentHashes(shell, torrent);
     var tracker = try harness.startTrackerFor(shell, dir, tracker_port, hashes.announced);
@@ -139,6 +169,10 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
                 try node.post("/api/v2/torrents/add", try shell.fmt("urls={s}&savepath={s}", .{
                     try harness.urlEncode(shell, magnet), try harness.urlEncode(shell, node.data_dir),
                 }));
+            } else if (cell.source == .file_without_hashes) {
+                var stripped = fixture;
+                stripped.torrent = try withoutHashes(shell, dir, torrent);
+                try node.add(stripped);
             } else try node.add(fixture);
         },
     }
@@ -182,6 +216,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         if (now - last_change > stall_seconds or now - begin > transfer_timeout_seconds) {
             std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
             node.process.?.printLogs();
+            printConnections(shell, &qbt, &node);
             return if (now - last_change > stall_seconds) error.Stalled else error.Timeout;
         }
         thread.sleep(20 * std.time.ns_per_ms);
@@ -246,10 +281,26 @@ fn createOurs(shell: *Shell, dir: []const u8, payload: []const u8, tracker_url: 
     try shell.exec(&.{
         try shell.path(&.{ shell.root, "zig-out/bin/varuna-tools" }), "create",
         "-a",                                                         tracker_url,
-        "-l",                                                         try shell.fmt("{d}", .{Fixture.piece_length}),
+        "-l",                                                         try shell.fmt("{d}", .{cell.piece_length}),
         "-o",                                                         path,
         if (cell.version == .hybrid) "--hybrid" else "--pad-files",   try shell.path(&.{ payload, Fixture.name }),
     }, .{});
+    return path;
+}
+
+/// Writes a copy of a torrent without its "piece layers", which are not part of
+/// the info dictionary.
+fn withoutHashes(shell: *Shell, dir: []const u8, torrent: []const u8) ![]const u8 {
+    const bytes = try fs.cwd().readFileAlloc(shell.arena.allocator(), torrent, 16 * 1024 * 1024);
+    const start = std.mem.lastIndexOf(u8, bytes, "12:piece layersd") orelse return error.NoPieceLayers;
+    var end = start + "12:piece layersd".len;
+    // Strings: a root, its hashes, the next root.
+    while (bytes[end] != 'e') {
+        const colon = std.mem.indexOfScalarPos(u8, bytes, end, ':') orelse return error.InvalidTorrent;
+        end = colon + 1 + try std.fmt.parseInt(usize, bytes[end..colon], 10);
+    }
+    const path = try shell.path(&.{ dir, "without-hashes.torrent" });
+    try shell.writeFile(path, try std.mem.concat(shell.arena.allocator(), u8, &.{ bytes[0..start], bytes[end + 1 ..] }));
     return path;
 }
 
@@ -358,7 +409,7 @@ const Client = struct {
     }
 
     /// Lets qBittorrent make the torrent, so that varuna does not read only its own.
-    fn createTorrent(self: *Client, payload: []const u8, tracker_url: []const u8, format: []const u8) ![]const u8 {
+    fn createTorrent(self: *Client, payload: []const u8, tracker_url: []const u8, cell: Cell) ![]const u8 {
         const shell = self.shell;
         const torrent_path = try shell.path(&.{ self.dir, "payload.torrent" });
         try harness.apiPostForm(shell, self.port, "", "/api/v2/torrentcreator/addTask", try shell.fmt(
@@ -367,8 +418,8 @@ const Client = struct {
                 try harness.urlEncode(shell, try shell.path(&.{ payload, Fixture.name })),
                 try harness.urlEncode(shell, torrent_path),
                 try harness.urlEncode(shell, tracker_url),
-                format,
-                Fixture.piece_length,
+                @tagName(cell.version),
+                cell.piece_length,
             },
         ));
         const deadline = Shell.nowSeconds() + 20;

@@ -997,6 +997,27 @@ test "a block read for a peer is not sent to the next one in its slot" {
     try testing.expectEqual(null, heir.heard(.piece, 0));
 }
 
+test "a piece is read once for all requests that wait for it" {
+    const blocks = 4;
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = blocks * block_size, .have = &.{0} });
+    defer s.destroy();
+    const peers = [_]*Remote{ try s.connect(.they_dialed), try s.connect(.they_dialed), try s.connect(.they_dialed) };
+    for (peers) |r| try s.say(r, .interested, &.{});
+    s.el.io.config.faults.read_latency_ns = std.time.ns_per_s;
+    for (0..blocks) |b| for (peers) |r| try s.request(r, 0, @intCast(b * block_size), block_size);
+    try testing.expectEqual(1, s.el.pending_reads.items.len);
+    // The first one asked first, but it does not wait for the answer.
+    try s.hangUp(peers[0]);
+    try s.el.io.advance(2 * std.time.ns_per_s);
+    try s.run();
+    for (peers[1..]) |r| for (0..blocks) |b| {
+        const answer = r.heard(.piece, b) orelse return error.RequestIgnored;
+        try testing.expectEqualSlices(u8, &be(@intCast(b * block_size)), answer[4..8]);
+        try testing.expectEqualSlices(u8, s.data[b * block_size ..][0..block_size], answer[8..]);
+    };
+    try testing.expectEqual(0, s.el.read_followers.items.len);
+}
+
 // ── Smart ban ────────────────────────────────────────────────
 
 /// Connects a peer that has the only piece and lets us download.

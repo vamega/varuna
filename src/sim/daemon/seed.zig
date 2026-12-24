@@ -148,7 +148,7 @@ const Connection = struct {
 
     const Later = struct {
         c: *Connection,
-        what: union(enum) { unchoke, block: Block, unasked: u32, noise: u32, rumour },
+        what: union(enum) { unchoke, block: Block, hashes: [48]u8, unasked: u32, noise: u32, rumour },
     };
     const Block = struct { index: u32, begin: u32, len: u32, round: u32 };
 
@@ -186,6 +186,16 @@ const Connection = struct {
                         self.later(w.between(sec, 20 * sec), .unchoke);
                     }
                 }
+            },
+            .hashes => |request| {
+                const answer = self.torrent.?.answerHashes(&request) orelse self.broken("hash request {x}", .{&request});
+                defer gpa.free(answer);
+                if (w.faults and w.rng().uintLessThan(u8, 6) == 0) return self.message(23, &request);
+                if (self.seed.wrong > 0 and w.rng().boolean()) {
+                    answer[w.rng().intRangeLessThan(usize, 48, answer.len)] ^= 1;
+                    w.count(.wrong_hashes);
+                }
+                self.message(22, answer);
             },
             .unasked => |left| {
                 const t = self.torrent.?;
@@ -371,7 +381,11 @@ const Connection = struct {
                 if (!self.choking) self.later(w.between(ms, self.seed.delay), .{ .block = .{ .index = index, .begin = begin, .len = want, .round = self.round } });
             },
             20 => if (body.len > 0) self.extended(t, body[0], body[1..]),
-            0, 1, 4, 5, 7, 8, 9, 14, 15, 16, 17, 21, 22, 23 => {},
+            21 => {
+                if (body.len != 48) self.broken("hash request with {d} bytes", .{body.len});
+                if (self.seed.lie != .promises) self.later(w.between(ms, self.seed.delay), .{ .hashes = body[0..48].* });
+            },
+            0, 1, 4, 5, 7, 8, 9, 14, 15, 16, 17, 22, 23 => {},
             else => |id| self.broken("message with id {d}", .{id}),
         }
         return 4 + len;

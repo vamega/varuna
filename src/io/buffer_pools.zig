@@ -162,6 +162,60 @@ pub const PieceBufferPool = struct {
     }
 };
 
+/// Buffers for messages from and to peers. One is in use only while a message is
+/// on its way, and nearly every long message is a block, so one size will do.
+pub const MessageBufferPool = struct {
+    /// A PIECE message with a block of the usual size, and its length.
+    pub const capacity = 4 + 1 + 8 + 16 * 1024;
+    const max_spare = 32;
+
+    spare: [max_spare]*[capacity]u8 = undefined,
+    spare_len: usize = 0,
+
+    /// Give the buffer back with `release`. A long message gets its own memory.
+    pub fn acquire(self: *MessageBufferPool, allocator: std.mem.Allocator, len: usize) ![]u8 {
+        if (len > capacity) return allocator.alloc(u8, len);
+        if (self.spare_len == 0) return (try allocator.create([capacity]u8))[0..len];
+        self.spare_len -= 1;
+        return self.spare[self.spare_len][0..len];
+    }
+
+    pub fn release(self: *MessageBufferPool, allocator: std.mem.Allocator, buf: []u8) void {
+        if (buf.len > capacity) return allocator.free(buf);
+        const whole = buf.ptr[0..capacity];
+        if (self.spare_len == max_spare) return allocator.destroy(whole);
+        // A late use is easier to find this way.
+        @memset(whole, undefined);
+        self.spare[self.spare_len] = whole;
+        self.spare_len += 1;
+    }
+
+    pub fn deinit(self: *MessageBufferPool, allocator: std.mem.Allocator) void {
+        for (self.spare[0..self.spare_len]) |buf| allocator.destroy(buf);
+        self.* = .{};
+    }
+};
+
+test "message buffers are used again, and long messages get their own" {
+    const a = std.testing.allocator;
+    var pool: MessageBufferPool = .{};
+    defer pool.deinit(a);
+    const first = try pool.acquire(a, MessageBufferPool.capacity);
+    pool.release(a, first);
+    const second = try pool.acquire(a, 100);
+    try std.testing.expectEqual(first.ptr, second.ptr);
+    try std.testing.expectEqual(100, second.len);
+    const long = try pool.acquire(a, MessageBufferPool.capacity + 1);
+    pool.release(a, long);
+    pool.release(a, second);
+    try std.testing.expectEqual(1, pool.spare_len);
+
+    var held: [MessageBufferPool.max_spare + 2][]u8 = undefined;
+    for (&held) |*buf| buf.* = try pool.acquire(a, 17);
+    for (held) |buf| pool.release(a, buf);
+    try std.testing.expectEqual(MessageBufferPool.max_spare, pool.spare_len);
+}
+
 pub const VectoredSendState = struct {
     backing: []align(@alignOf(posix.iovec_const)) u8,
     backing_capacity: usize = 0,
@@ -330,6 +384,8 @@ pub const PendingSend = struct {
         owned: struct {
             buf: []u8,
             small_slot: ?u16 = null,
+            /// From `message_buffers`.
+            pooled: bool = false,
         },
         vectored: *VectoredSendState,
     } = .{ .free = 0 },

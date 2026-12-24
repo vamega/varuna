@@ -116,6 +116,9 @@ pub const Counter = enum {
     strangers_asked,
     private_downloads,
     v2_downloads,
+    /// Of torrents that came without the hashes of their pieces.
+    hashless_downloads,
+    wrong_hashes,
     hybrid_downloads,
     hybrid_magnet_downloads,
     files_verified,
@@ -342,7 +345,7 @@ pub const Task = struct {
     fn ready(self: *const Task) bool {
         if (self.state != .waiting) return false;
         if (self.late or world.now >= self.until) return true;
-        return if (self.handle) |h| h.ready.items.len > 0 else false;
+        return if (self.handle) |h| h.ready.items.len > 0 or h.woken else false;
     }
 
     fn main(self: *Task) void {
@@ -1311,6 +1314,8 @@ const Handle = struct {
     host: *Host,
     ready: std.ArrayList(*OpRecord) = .empty,
     in_flight: usize = 0,
+    /// See `ifc.Waker`.
+    woken: bool = false,
 };
 
 pub const WorldIO = struct {
@@ -1358,8 +1363,25 @@ pub const WorldIO = struct {
             done += batch;
             while (batch > 0) : (batch -= 1) self.dispatch(self.handle.ready.orderedRemove(0));
             if (done >= wait_at_least) return;
+            if (self.handle.woken) {
+                self.handle.woken = false;
+                return;
+            }
             w.block(self.handle, std.math.maxInt(u64));
         }
+    }
+
+    pub fn flush(self: *WorldIO) !void {
+        return self.tick(0);
+    }
+
+    pub fn waker(self: *WorldIO) ifc.Waker {
+        return .{ .ctx = self.handle, .wake_fn = struct {
+            fn wake(ctx: ?*anyopaque) void {
+                const handle: *Handle = @ptrCast(@alignCast(ctx.?));
+                handle.woken = true;
+            }
+        }.wake };
     }
 
     fn dispatch(_: *WorldIO, rec: *OpRecord) void {

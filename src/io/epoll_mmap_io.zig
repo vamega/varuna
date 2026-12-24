@@ -61,6 +61,7 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const Wakeup = @import("wakeup.zig").Wakeup;
 const FailedRearms = @import("failed_rearms.zig").FailedRearms;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
@@ -265,7 +266,7 @@ const TimerHeap = struct {
 pub const EpollMmapIO = struct {
     allocator: std.mem.Allocator,
     epoll_fd: posix.fd_t,
-    wakeup_ctx: *posix.fd_t,
+    wakeup: *Wakeup,
     /// Cross-thread wakeup primitive (mirrors EpollPosixIO).
     wakeup_fd: posix.fd_t,
     /// Active in-flight count (for `tick(wait_at_least)` semantics).
@@ -313,9 +314,9 @@ pub const EpollMmapIO = struct {
         const wakeup_fd: posix.fd_t = @intCast(efd_rc);
         errdefer posix.close(wakeup_fd);
 
-        const wakeup_ctx = try allocator.create(posix.fd_t);
-        errdefer allocator.destroy(wakeup_ctx);
-        wakeup_ctx.* = wakeup_fd;
+        const wakeup = try allocator.create(Wakeup);
+        errdefer allocator.destroy(wakeup);
+        wakeup.* = .{ .fd = wakeup_fd };
 
         var ev: linux.epoll_event = .{
             .events = linux.EPOLL.IN,
@@ -332,12 +333,12 @@ pub const EpollMmapIO = struct {
             .pending_capacity = config.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
-        pool.setWakeup(wakeup_ctx, wakeFromPool);
+        pool.setWakeup(wakeup, Wakeup.notify);
 
         return .{
             .allocator = allocator,
             .epoll_fd = epoll_fd,
-            .wakeup_ctx = wakeup_ctx,
+            .wakeup = wakeup,
             .wakeup_fd = wakeup_fd,
             .timers = try TimerHeap.init(allocator, config.max_completions),
             .file_mappings = std.AutoHashMap(posix.fd_t, MmapEntry).init(allocator),
@@ -359,16 +360,18 @@ pub const EpollMmapIO = struct {
         self.mmap_completed_swap.deinit(self.allocator);
         self.fd_registrations.deinit();
         self.timers.deinit();
-        self.allocator.destroy(self.wakeup_ctx);
+        self.allocator.destroy(self.wakeup);
         posix.close(self.wakeup_fd);
         posix.close(self.epoll_fd);
         self.* = undefined;
     }
 
-    fn wakeFromPool(ctx: ?*anyopaque) void {
-        const wakeup_fd: *const posix.fd_t = @ptrCast(@alignCast(ctx.?));
-        const val: u64 = 1;
-        _ = posix.write(wakeup_fd.*, std.mem.asBytes(&val)) catch {};
+    pub fn waker(self: *EpollMmapIO) ifc.Waker {
+        return self.wakeup.waker();
+    }
+
+    pub fn flush(self: *EpollMmapIO) !void {
+        return self.tick(0);
     }
 
     /// Fire-and-forget fd close. Used for both sockets and regular files
@@ -402,6 +405,7 @@ pub const EpollMmapIO = struct {
             try self.fireExpiredTimers(&fired);
             try self.drainMmapCompletions(&fired);
             try self.drainPool(&fired);
+            if (wait_at_least != 0 and self.wakeup.take()) fired += 1;
 
             if (self.active == 0) return;
             if (wait_at_least != 0 and fired >= wait_at_least) return;

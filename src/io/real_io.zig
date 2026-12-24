@@ -21,6 +21,7 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const Wakeup = @import("wakeup.zig").Wakeup;
 const FailedRearms = @import("failed_rearms.zig").FailedRearms;
 const Completion = ifc.Completion;
 const Operation = ifc.Operation;
@@ -75,7 +76,7 @@ inline fn realState(c: *Completion) *RealState {
 /// Marks the user_data of the link_timeout that belongs to a connect. The
 /// rest is the address of the completion, whose lowest bit is always 0.
 const deadline_tag: u64 = 1;
-const pool_wakeup_sentinel: u64 = std.math.maxInt(u64) - 1;
+const wakeup_sentinel: u64 = std.math.maxInt(u64) - 1;
 const detached_close_sentinel: u64 = std.math.maxInt(u64) - 2;
 const detached_cancel_sentinel: u64 = std.math.maxInt(u64) - 3;
 
@@ -146,9 +147,9 @@ pub const RealIO = struct {
     ready_len: u8 = 0,
     pool: *BlockingOpPool,
     pool_swap: std.ArrayListUnmanaged(PoolCompleted) = .empty,
-    pool_wakeup_ctx: *posix.fd_t,
-    pool_wakeup_fd: posix.fd_t,
-    pool_wakeup_armed: bool = false,
+    wakeup: *Wakeup,
+    /// The ring reads the eventfd of `wakeup`.
+    wakeup_armed: bool = false,
     failed_rearms: FailedRearms(RealState) = .{},
 
     pub fn init(config: Config) !RealIO {
@@ -161,12 +162,13 @@ pub const RealIO = struct {
         errdefer ring.deinit();
         const features = ring_mod.probeFeatures(&ring);
 
-        const efd = try posix.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+        // Without NONBLOCK, or else a read in the ring ends at once.
+        const efd = try posix.eventfd(0, linux.EFD.CLOEXEC);
         errdefer posix.close(efd);
 
-        const wakeup_ctx = try config.allocator.create(posix.fd_t);
-        errdefer config.allocator.destroy(wakeup_ctx);
-        wakeup_ctx.* = efd;
+        const wakeup = try config.allocator.create(Wakeup);
+        errdefer config.allocator.destroy(wakeup);
+        wakeup.* = .{ .fd = efd };
 
         const pool = try BlockingOpPool.create(config.allocator, .{
             .worker_count = config.file_pool_workers,
@@ -174,26 +176,26 @@ pub const RealIO = struct {
             .copy_scratch_bytes = config.file_pool_copy_scratch_bytes,
         });
         errdefer pool.deinit();
-        pool.setWakeup(wakeup_ctx, wakeFromPool);
+        pool.setWakeup(wakeup, Wakeup.notify);
 
         var self = RealIO{
             .allocator = config.allocator,
             .ring = ring,
             .feature_support = features,
             .pool = pool,
-            .pool_wakeup_ctx = wakeup_ctx,
-            .pool_wakeup_fd = efd,
+            .wakeup = wakeup,
         };
-        try self.armPoolWakeup();
+        try self.armWakeup();
         return self;
     }
 
     pub fn deinit(self: *RealIO) void {
         self.pool.deinit();
         self.pool_swap.deinit(self.allocator);
-        self.allocator.destroy(self.pool_wakeup_ctx);
-        posix.close(self.pool_wakeup_fd);
+        // The ring may still write to `wakeup`.
         self.ring.deinit();
+        posix.close(self.wakeup.fd);
+        self.allocator.destroy(self.wakeup);
         self.* = undefined;
     }
 
@@ -252,9 +254,10 @@ pub const RealIO = struct {
             fired += self.drainFailedRearms();
             fired += self.drainReadyCount();
             fired += try self.drainPoolCount();
+            if (wait_at_least != 0 and self.wakeup.take()) fired += 1;
             if (wait_at_least != 0 and fired > 0) return;
 
-            try self.armPoolWakeup();
+            try self.armWakeup();
             _ = try self.ring.submit_and_wait(if (wait_at_least == 0) 0 else 1);
 
             var cqes: [32]linux.io_uring_cqe = undefined;
@@ -273,12 +276,22 @@ pub const RealIO = struct {
         }
     }
 
+    /// `io_uring_enter` is needed only if something is queued: `submit_and_wait`
+    /// makes the call in any case. What has not reached the completion queue yet
+    /// waits for the next `tick`, which always enters the kernel.
+    pub fn flush(self: *RealIO) !void {
+        if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0) try self.tick(0);
+    }
+
+    pub fn waker(self: *RealIO) ifc.Waker {
+        return self.wakeup.waker();
+    }
+
     fn dispatchCqe(self: *RealIO, cqe: linux.io_uring_cqe) !u32 {
         if (cqe.user_data == detached_close_sentinel) return 0;
         if (cqe.user_data == detached_cancel_sentinel) return 0;
-        if (cqe.user_data == pool_wakeup_sentinel) {
-            self.pool_wakeup_armed = false;
-            self.drainPoolWakeup();
+        if (cqe.user_data == wakeup_sentinel) {
+            self.wakeup_armed = false;
             // `tick` listens again before it waits.
             return self.drainPoolCount();
         }
@@ -414,22 +427,11 @@ pub const RealIO = struct {
         }
     }
 
-    fn armPoolWakeup(self: *RealIO) !void {
-        if (self.pool_wakeup_armed) return;
+    fn armWakeup(self: *RealIO) !void {
+        if (self.wakeup_armed) return;
         try self.reserveSqe();
-        const sqe = try self.ring.poll_add(pool_wakeup_sentinel, self.pool_wakeup_fd, linux.POLL.IN);
-        _ = sqe;
-        self.pool_wakeup_armed = true;
-    }
-
-    fn drainPoolWakeup(self: *RealIO) void {
-        var value: u64 = 0;
-        while (true) {
-            _ = posix.read(self.pool_wakeup_fd, std.mem.asBytes(&value)) catch |err| switch (err) {
-                error.WouldBlock => return,
-                else => return,
-            };
-        }
+        _ = try self.ring.read(wakeup_sentinel, self.wakeup.fd, .{ .buffer = std.mem.asBytes(&self.wakeup.count) }, 0);
+        self.wakeup_armed = true;
     }
 
     fn drainPoolCount(self: *RealIO) !u32 {
@@ -459,12 +461,6 @@ pub const RealIO = struct {
             realState(c).in_flight = false;
             return err;
         };
-    }
-
-    fn wakeFromPool(ctx: ?*anyopaque) void {
-        const wakeup_fd: *const posix.fd_t = @ptrCast(@alignCast(ctx.?));
-        const value: u64 = 1;
-        _ = posix.write(wakeup_fd.*, std.mem.asBytes(&value)) catch {};
     }
 
     fn resubmit(self: *RealIO, c: *Completion) !void {
