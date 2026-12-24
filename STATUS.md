@@ -86,6 +86,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 ### Storage & Resume
 - SQLite resume state: WAL mode, prepared statements, background thread. Daemon persists completions every ~5s.
 - **Torrents survive a restart**: `src/storage/torrent_store.zig` holds everything the user set, `torrent_store_writer.zig` writes it on one thread, and `src/daemon/torrent_restorer.zig` reads it back. Files are moved or deleted only after the database knows. A pause and an exit sync the last pieces first. Disk errors and unsynced pieces are saved too, and only those pieces are read again. `zig build test-torrent-store` kills the daemon at every database write; `zig build test-restart-e2e` does it with real processes. See [the report](progress-reports/2026-12-23-restore-torrents.md).
+- **A torrent can be added again right after a delete with files**: it waits in the state "checking" until the old files are gone, so the deletion never takes files of the new one. Another torrent in the same folder waits too. Code: `areOldFilesInWay` in `src/daemon/session_manager.zig`. Report: `progress-reports/2026-12-24-add-after-delete.md`.
 - Bundled SQLite option: `-Dsqlite=bundled` or `-Dsqlite=system`.
 - Resume fast path: loads known-complete pieces from SQLite, skips SHA-1 rehashing. Now integrated with `AsyncRecheck` — known-complete pieces are skipped without io_uring reads.
 - Session-owned metadata arena: `Session.load` now allocates torrent bytes, metainfo, layout, and manifest from one arena and frees them as a unit on session teardown.

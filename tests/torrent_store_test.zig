@@ -260,8 +260,12 @@ test "the files of a removed torrent are remembered until they are deleted" {
     try testing.expectEqualStrings(full.save_path, pending[0].save_path);
     try testing.expectEqualStrings(full.source.metainfo, pending[0].metainfo);
 
+    // It was removed in another folder too.
+    try store.apply(&.{.{ .deletion_done = .{ .info_hash = full.info_hash, .save_path = "/elsewhere" } }});
+    try testing.expectEqual(2, (try store.pendingDeletions(arena)).len);
+
     // The third torrent is added again. Its files are wanted now.
-    try store.apply(&.{ .{ .deletion_done = full.info_hash }, add(simple(3)) });
+    try store.apply(&.{ .{ .deletion_done = .{ .info_hash = full.info_hash, .save_path = full.save_path } }, add(simple(3)) });
     try testing.expectEqual(0, (try store.pendingDeletions(arena)).len);
 }
 

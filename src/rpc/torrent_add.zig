@@ -92,8 +92,6 @@ pub fn AddWalk(comptime Manager: type) type {
                         self.added += 1;
                     } else |err| switch (err) {
                         error.TorrentAlreadyExists => {},
-                        // The files of the same torrent, removed before, are being deleted.
-                        error.TorrentBusy => return self.reject(409, err),
                         error.OutOfMemory, error.StoreBacklogFull, error.SharedEventLoopNotConfigured => return self.reject(500, err),
                         else => return self.reject(415, err),
                     }

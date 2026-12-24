@@ -73,7 +73,8 @@ pub const Counter = enum {
     kills,
     torrents_restored,
     unsure_restarts,
-    adds_refused,
+    /// Of torrents whose old files were not deleted yet.
+    adds_during_deletion,
     announces,
     announces_ignored,
     announces_failed,
