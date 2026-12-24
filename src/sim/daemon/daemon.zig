@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const varuna = @import("varuna");
-const posix = @import("posix_compat");
 const net = @import("net_compat");
 const World = @import("world.zig");
 const Disk = @import("disk.zig").Disk;
@@ -46,7 +45,6 @@ const Program = struct {
     handler: ApiHandler,
     server: ApiServer,
     main_loop: MainLoop,
-    listen_fd: posix.fd_t,
     dht_engine: ?*varuna.dht.DhtEngine,
 };
 
@@ -174,12 +172,8 @@ pub const Daemon = struct {
         try p.server.submitAccept();
         try el.submitTimeout(100 * World.ms);
         el.startPeriodicSync();
-        p.listen_fd = -1;
-        if (self.settings.listen_for_peers) {
-            try el.startTcpListener();
-            p.listen_fd = el.listen_fd;
-        }
-        p.main_loop = .{ .event_loop = el, .session_manager = &p.sessions, .listen_fd = &p.listen_fd };
+        if (self.settings.listen_for_peers) try el.startTcpListener();
+        p.main_loop = .{ .event_loop = el, .session_manager = &p.sessions };
         self.program = p;
         w.log("{s}: started", .{self.host.name});
     }
@@ -204,7 +198,7 @@ pub const Daemon = struct {
         const p = self.program.?;
         // The same order as the `defer`s of `runDaemonWithBackend`.
         p.main_loop.persistAll();
-        if (p.listen_fd >= 0) posix.close(p.listen_fd);
+        p.event_loop.stopTcpListener();
         p.server.deinit();
         p.handler.peer_sync_state.deinit();
         p.handler.sync_state.deinit();

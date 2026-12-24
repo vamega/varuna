@@ -18,6 +18,11 @@ pub fn handleDhtRecv(self: anytype, data: []const u8, sender: net.Address) void 
 /// Periodic DHT tick. Called from the event loop's main tick().
 pub fn dhtTick(self: anytype) void {
     const engine = self.dht_engine orelse return;
+    if (self.source.trouble != null) {
+        // The nodes would only seem to be silent. Ask as soon as we can.
+        engine.ask_bootstrap_at = 0;
+        return;
+    }
     const now = self.clock.now();
     engine.tick(now);
     askBootstrapNodes(self, engine, now);

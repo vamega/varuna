@@ -21,8 +21,7 @@
 //! `query.zig`, `resolv_conf.zig`, `resolver.zig`) landed in commit
 //! `86d8fc3`. The resolver now has a real `DnsResolverOf(IO).resolveAsync`
 //! production path for A/AAAA hostname lookup through `QueryOf(IO)`, with
-//! `bind_device` applied via the IO `setsockopt` contract before DNS UDP
-//! connect/send.
+//! its sockets bound by `bound_socket.zig` before they connect.
 //!
 //! `HttpExecutorOf(IO)` and `UdpTrackerExecutorOf(IO)` now select this custom
 //! resolver at comptime when built with `-Ddns=custom`, using
@@ -32,6 +31,8 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const net = @import("net_compat");
+const bound_socket = @import("bound_socket.zig");
 
 /// Active DNS backend selected by `-Ddns=...`. Exposed so focused tests can
 /// compile-time skip backend-specific assertions without importing the private
@@ -85,28 +86,28 @@ pub const resolveOnce = backend.resolveOnce;
 /// caller that constructs a `DnsResolver` (HttpExecutor
 /// / UdpTrackerExecutor → SessionManager → main).
 ///
-/// **`bind_device`**: when non-null (e.g. "wg0"), the c-ares backend
-/// registers an `ares_set_socket_callback` that applies `SO_BINDTODEVICE`
-/// to every UDP/TCP socket the channel creates, so DNS queries egress
-/// through the configured interface like peer / tracker / RPC traffic.
-/// The threadpool backend (`-Ddns=threadpool`, the build default)
-/// stores the value but cannot apply it — `getaddrinfo` owns its own
-/// UDP socket internally with no caller hook. The custom DNS executor path
-/// applies bind_device through `DnsResolverOf(IO)` and the IO contract. See
-/// `docs/custom-dns-design-round2.md` §1 and STATUS.md "Known Issues".
-///
-/// **Lifetime contract**: when set, the slice must outlive the
-/// `DnsResolver`. The daemon's caller chain borrows it from
-/// `cfg.network.bind_device`, which lives in the config arena for the
-/// daemon's lifetime, so this is naturally satisfied.
+/// **`source`**: `network.bind_device` and `network.bind_address`. The c-ares
+/// and the custom backend bind all their sockets to it. The threadpool backend
+/// (the build default) cannot: `getaddrinfo` makes its own sockets. All of them
+/// prefer addresses of the family that `source` can reach. Borrowed.
 ///
 /// **`ttl_bounds`**: floor/cap applied to authoritative DNS TTLs (c-ares
 /// only — the threadpool backend uses `cap_s` as a fixed lifetime since
 /// `getaddrinfo` doesn't expose TTL).
 pub const Config = struct {
-    bind_device: ?[]const u8 = null,
+    source: ?*bound_socket.Source = null,
     ttl_bounds: TtlBounds = TtlBounds.default,
 };
+
+/// Which of the addresses of a name to use.
+pub fn choose(source: ?*const bound_socket.Source, addresses: []const net.Address) ?net.Address {
+    if (addresses.len == 0) return null;
+    if (source) |from| for (addresses) |address| {
+        if (from.mayReach(address)) return address;
+    };
+    // If this one cannot be reached, the attempt says why.
+    return addresses[0];
+}
 
 /// Cache TTL bounds applied to every backend.
 ///
@@ -208,19 +209,16 @@ test "DnsResolver resolves numeric ipv6 without caching" {
     try std.testing.expectEqual(@as(u16, 9090), addr.getPort());
 }
 
-test "DnsResolver captures bind_device from Config" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{ .bind_device = "wg0" });
-    defer resolver.deinit(std.testing.allocator);
-
-    try std.testing.expect(resolver.bind_device != null);
-    try std.testing.expectEqualStrings("wg0", resolver.bind_device.?);
-}
-
-test "DnsResolver default Config has null bind_device" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    try std.testing.expect(resolver.bind_device == null);
+test "choose prefers an address that the bind address can reach" {
+    const v4 = try net.Address.parseIp4("192.0.2.1", 80);
+    const v6 = try net.Address.parseIp6("2001:db8::1", 80);
+    const from_v4: bound_socket.Source = try .init(null, "127.0.0.2");
+    const from_v6: bound_socket.Source = try .init(null, "::1");
+    try std.testing.expect(choose(&from_v4, &.{ v6, v4 }).?.eql(v4));
+    try std.testing.expect(choose(&from_v6, &.{ v4, v6 }).?.eql(v6));
+    try std.testing.expect(choose(&from_v4, &.{v6}).?.eql(v6));
+    try std.testing.expect(choose(null, &.{ v6, v4 }).?.eql(v6));
+    try std.testing.expect(choose(null, &.{}) == null);
 }
 
 test "resolveOnce parses numeric addresses" {

@@ -4,7 +4,6 @@
 //! the daemon belongs here and not in `main.zig`.
 
 const std = @import("std");
-const posix = @import("posix_compat");
 const thread = @import("thread_compat");
 const event_loop_mod = @import("../io/event_loop.zig");
 const session_manager_mod = @import("session_manager.zig");
@@ -15,8 +14,6 @@ pub fn MainLoopOf(comptime IO: type) type {
 
         event_loop: *event_loop_mod.EventLoopOf(IO),
         session_manager: *session_manager_mod.SessionManagerOf(IO),
-        /// Listen socket for inbound peers, or -1. The caller closes it.
-        listen_fd: *posix.fd_t,
         /// When the queue was last looked at.
         queue_checked_ms: i64 = 0,
         /// Whether the stopped announces have been sent.
@@ -71,13 +68,7 @@ pub fn MainLoopOf(comptime IO: type) type {
         fn advanceSessions(self: *Self) void {
             self.session_manager.tickRestore();
             self.session_manager.tickStarts();
-            const new_seed = self.session_manager.tickSessions();
-            // Create the listen socket once for the first seeding torrent.
-            if (new_seed and self.listen_fd.* < 0 and self.event_loop.transport_disposition.incoming_tcp) {
-                self.event_loop.startTcpListener() catch {};
-                if (self.event_loop.listen_fd >= 0) self.listen_fd.* = self.event_loop.listen_fd;
-            }
-
+            _ = self.session_manager.tickSessions();
             // A download that became a seed frees a place in the queue.
             const now_ms = self.event_loop.clock.nowMs();
             if (@abs(now_ms - self.queue_checked_ms) >= 5 * std.time.ms_per_s) {

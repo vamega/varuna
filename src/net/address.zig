@@ -26,13 +26,12 @@ pub fn addressEql(a: *const net.Address, b: *const net.Address) bool {
 /// listen endpoint. A wildcard bind means "any local interface"; for that
 /// case we only suppress loopback/unspecified endpoints with our exact port
 /// so a remote peer that happens to use the same port is still accepted.
-pub fn isSelfAnnounceEndpoint(bind_address: ?[]const u8, listen_port: u16, candidate: *const net.Address) bool {
+pub fn isSelfAnnounceEndpoint(bind_address: ?net.Address, listen_port: u16, candidate: *const net.Address) bool {
     const candidate_port = addressPort(candidate) orelse return false;
     if (candidate_port != listen_port) return false;
 
-    const bind = parseBindAddress(bind_address, listen_port) orelse {
-        return bind_address == null and (isLoopback(candidate) or isUnspecified(candidate));
-    };
+    var bind = bind_address orelse return isLoopback(candidate) or isUnspecified(candidate);
+    bind.setPort(listen_port);
 
     if (isUnspecified(&bind)) {
         return isLoopback(candidate) or isUnspecified(candidate);
@@ -55,13 +54,6 @@ pub fn isUnspecified(addr: *const net.Address) bool {
 
     const unspecified = @as([16]u8, @splat(0));
     return std.mem.eql(u8, &addr.in6.sa.addr, &unspecified);
-}
-
-fn parseBindAddress(bind_address: ?[]const u8, port: u16) ?net.Address {
-    const bind_str = bind_address orelse "0.0.0.0";
-    if (net.Address.parseIp4(bind_str, port)) |addr| return addr else |_| {}
-    if (net.Address.parseIp6(bind_str, port)) |addr| return addr else |_| {}
-    return null;
 }
 
 fn addressPort(addr: *const net.Address) ?u16 {
@@ -109,7 +101,8 @@ test "isSelfAnnounceEndpoint skips wildcard-bound loopback on own port only" {
 test "isSelfAnnounceEndpoint compares configured bind address with IPv4-mapped peers" {
     const mapped = try net.Address.parseIp6("::ffff:127.0.0.1", 6881);
     const remote = try net.Address.parseIp4("127.0.0.2", 6881);
+    const own = try net.Address.parseIp4("127.0.0.1", 0);
 
-    try std.testing.expect(isSelfAnnounceEndpoint("127.0.0.1", 6881, &mapped));
-    try std.testing.expect(!isSelfAnnounceEndpoint("127.0.0.1", 6881, &remote));
+    try std.testing.expect(isSelfAnnounceEndpoint(own, 6881, &mapped));
+    try std.testing.expect(!isSelfAnnounceEndpoint(own, 6881, &remote));
 }

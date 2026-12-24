@@ -16,6 +16,7 @@ const RateLimiter = @import("rate_limiter.zig").RateLimiter;
 const TokenBucket = @import("rate_limiter.zig").TokenBucket;
 const pex_mod = @import("../net/pex.zig");
 const addr_mod = @import("../net/address.zig");
+const bound_socket = @import("bound_socket.zig");
 const utp_mod = @import("../net/utp.zig");
 const utp_mgr = @import("../net/utp_manager.zig");
 const mse = @import("../crypto/mse.zig");
@@ -108,6 +109,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         // through this alias.
         pub const AsyncMetadataFetch = metadata_handler.AsyncMetadataFetchOf(IO);
         /// More magnet links than this have to wait for their turn.
+        /// How long a VPN that came back stays unused at most.
+        const source_check_interval_s: i64 = 10;
         pub const max_metadata_fetches = 16;
 
         pub const MagnetPeers = struct {
@@ -291,9 +294,13 @@ pub fn EventLoopOf(comptime IO: type) type {
         // Listening port for tracker announces
         port: u16 = 6881,
 
-        // Bind configuration for outbound sockets
-        bind_device: ?[]const u8 = null,
-        bind_address: ?[]const u8 = null,
+        /// The interface and the address of all sockets that are not of the
+        /// WebAPI. The executors borrow it.
+        source: bound_socket.Source = .{},
+        source_checked_at: i64 = 0,
+        /// It could not be started. `checkSource` tries it again.
+        tcp_listener_failed: bool = false,
+        udp_listener_failed: bool = false,
 
         // MSE/PE (BEP 6) encryption mode
         encryption_mode: mse.EncryptionMode = .preferred,
@@ -1396,7 +1403,11 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (family != posix.AF.INET and family != posix.AF.INET6) {
                 return error.InvalidAddressFamily;
             }
-            if (addr_mod.isSelfAnnounceEndpoint(self.bind_address, self.port, &address)) return false;
+            if (!self.source.mayReach(address)) {
+                log.debug("{f} is not used as a peer: {f} is of the other family", .{ address, self.source });
+                return error.BindAddressFamily;
+            }
+            if (addr_mod.isSelfAnnounceEndpoint(self.source.address, self.port, &address)) return false;
             if (self.isPeerAddressKnown(torrent_id, address)) return false;
             if (self.ban_list) |bl| {
                 if (bl.isBanned(address)) return false;
@@ -1425,6 +1436,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn processPeerCandidates(self: *Self) void {
+            // They would all fail, and then wait longer than the VPN is down.
+            if (self.source.trouble != null) return;
             // The times to try again are whole seconds.
             const now = self.clock.now();
             if (self.candidates_checked_at != now) {
@@ -1456,7 +1469,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     while (idx_opt) |idx| {
                         const entry = tc.peer_candidates.entries.items[idx];
                         if (self.isPeerAddressKnown(torrent_id, entry.address) or
-                            addr_mod.isSelfAnnounceEndpoint(self.bind_address, self.port, &entry.address) or
+                            addr_mod.isSelfAnnounceEndpoint(self.source.address, self.port, &entry.address) or
                             (self.ban_list != null and self.ban_list.?.isBanned(entry.address)))
                         {
                             tc.peer_candidates.markAttempt(idx, now);
@@ -1549,6 +1562,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (family != posix.AF.INET and family != posix.AF.INET6) {
                 return error.InvalidAddressFamily;
             }
+            if (!self.source.mayReach(address)) return error.BindAddressFamily;
 
             // Check ban list before creating socket
             if (self.ban_list) |bl| {
@@ -1605,8 +1619,11 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Submit async socket creation via io_interface. The callback
             // (peer_handler.peerSocketCompleteFor(Self)) configures the fd
             // and chains the connect.
-            self.io.socket(
-                .{ .domain = family, .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, .protocol = posix.IPPROTO.TCP },
+            bound_socket.open(
+                &self.io,
+                &self.source,
+                &peer.opening,
+                .{ .connect_tcp = address },
                 &peer.connect_completion,
                 self,
                 peer_handler.peerSocketCompleteFor(Self),
@@ -1816,6 +1833,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Reject new outbound connections during graceful shutdown drain
             if (self.draining) return error.ShuttingDown;
             const selected_hash = try self.normalizeOutboundSwarmHash(torrent_id, swarm_hash);
+            if (!self.source.mayReach(address)) return error.BindAddressFamily;
 
             // Check ban list before allocating uTP socket
             if (self.ban_list) |bl| {
@@ -1915,21 +1933,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (ctx.err) |err| return err;
         }
 
-        fn socketForStartup(self: *Self, op: io_interface.SocketOp) !posix.fd_t {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try self.io.socket(op, &completion, &ctx, startupWaitComplete);
-            try self.waitStartupOp(&ctx);
-            return ctx.fd;
-        }
-
-        fn bindForStartup(self: *Self, op: io_interface.BindOp) !void {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try self.io.bind(op, &completion, &ctx, startupWaitComplete);
-            try self.waitStartupOp(&ctx);
-        }
-
         fn listenForStartup(self: *Self, op: io_interface.ListenOp) !void {
             var ctx = StartupWaitCtx{};
             var completion = io_interface.Completion{};
@@ -1944,63 +1947,15 @@ pub fn EventLoopOf(comptime IO: type) type {
             try self.waitStartupOp(&ctx);
         }
 
-        fn bindDeviceForStartup(self: *Self, fd: posix.fd_t, device: []const u8) !void {
-            const IFNAMSIZ = 16;
-            if (device.len == 0 or device.len >= IFNAMSIZ) return error.InvalidInterfaceName;
-
-            var buf: [IFNAMSIZ]u8 = undefined;
-            @memcpy(buf[0..device.len], device);
-            buf[device.len] = 0;
-
-            self.setsockoptForStartup(.{
-                .fd = fd,
-                .level = posix.SOL.SOCKET,
-                .optname = posix.bind_to_device,
-                .optval = buf[0 .. device.len + 1],
-            }) catch |err| switch (err) {
-                error.PermissionDenied => return error.BindDevicePermissionDenied,
-                error.NoDevice => return error.BindDeviceNotFound,
-                else => return err,
-            };
-        }
-
         /// Start listening for inbound uTP/DHT connections on a UDP socket.
-        /// Creates a dual-stack IPv6 UDP socket (handles IPv4-mapped addresses too),
-        /// binds to the daemon's listen port, initializes the UtpManager, and
-        /// submits the first RECVMSG.
+        /// Without `bind_address` it serves IPv4 and IPv6. If this fails, it is
+        /// tried again later.
         pub fn startUtpListener(self: *Self) !void {
             if (self.udp_fd >= 0) return; // already listening
 
-            // Create a dual-stack IPv6 UDP socket. When IPV6_V6ONLY is 0, the
-            // kernel also accepts IPv4 connections via IPv4-mapped addresses.
-            const fd = try self.socketForStartup(.{
-                .domain = posix.AF.INET6,
-                .sock_type = posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-                .protocol = posix.IPPROTO.UDP,
-            });
+            self.udp_listener_failed = true;
+            const fd = try bound_socket.openAndWait(&self.io, &self.source, .{ .listen_udp = self.port });
             errdefer self.io.closeSocket(fd);
-
-            // Allow address reuse. Routes through `IORING_OP_URING_CMD`
-            // + `SOCKET_URING_OP_SETSOCKOPT` on kernel ≥6.7
-            // (`feature_support.supports_setsockopt == true`); sync
-            // `posix.setsockopt(2)` fallback otherwise. Best-effort —
-            // log on failure but proceed (matching prior behaviour).
-            const reuse_one = std.mem.toBytes(@as(c_int, 1));
-            self.setsockoptForStartup(.{
-                .fd = fd,
-                .level = posix.SOL.SOCKET,
-                .optname = posix.SO.REUSEADDR,
-                .optval = &reuse_one,
-            }) catch {};
-
-            // Disable IPV6_V6ONLY so IPv4 connections arrive as IPv4-mapped addresses.
-            const v6only_zero = std.mem.toBytes(@as(c_int, 0));
-            self.setsockoptForStartup(.{
-                .fd = fd,
-                .level = posix.IPPROTO.IPV6,
-                .optname = posix.ipv6_v6only,
-                .optval = &v6only_zero,
-            }) catch {};
 
             // uTP and DHT share this UDP socket. The Linux default receive
             // buffer (~208 KiB on many systems) drops packets under public
@@ -2016,41 +1971,23 @@ pub fn EventLoopOf(comptime IO: type) type {
                 log.warn("UDP socket SO_RCVBUF failed: {s}", .{@errorName(err)});
             };
 
-            // Apply SO_BINDTODEVICE if configured (keeps traffic on a specific interface).
-            if (self.bind_device) |device| {
-                self.bindDeviceForStartup(fd, device) catch |err| {
-                    log.warn("UDP socket SO_BINDTODEVICE({s}) failed: {s}", .{ device, @errorName(err) });
-                };
-            }
-
-            // Bind to :: (all interfaces) on the configured port.
-            const bind_addr = net.Address.initIp6(
-                std.mem.zeroes([16]u8), // ::
-                self.port,
-                0, // flowinfo
-                0, // scope_id
-            );
-            // Routes through `IORING_OP_BIND` on kernel ≥6.11
-            // (`feature_support.supports_bind == true`); on older
-            // kernels the contract method falls back to `posix.bind(2)`
-            // inline.
-            try self.bindForStartup(.{ .fd = fd, .addr = bind_addr });
-
-            self.udp_fd = fd;
-
-            // Initialize UtpManager
             const mgr = try self.allocator.create(utp_mgr.UtpManager);
+            errdefer self.allocator.destroy(mgr);
             mgr.* = try utp_mgr.UtpManager.initWithSettings(
                 self.allocator,
                 self.utp_settings,
                 self.utp_preallocate_packet_pool,
             );
-            self.utp_manager = mgr;
+            errdefer mgr.deinit();
+            self.udp_fd = fd;
+            errdefer self.udp_fd = -1;
 
             // Keep multiple RECVMSG SQEs posted so the shared DHT/uTP UDP
             // socket can drain public-swarm bursts without serializing each
             // datagram on a fresh submit/complete cycle.
             try utp_handler.submitInitialUtpRecvs(self);
+            self.utp_manager = mgr;
+            self.udp_listener_failed = false;
             log.info("uTP listener started on UDP port {d}", .{self.port});
         }
 
@@ -2058,7 +1995,13 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// RECVMSG/SENDMSG SQEs with errors; setting udp_fd = -1 immediately
         /// ensures callbacks do not re-arm receives.
         pub fn stopUtpListener(self: *Self) void {
+            self.udp_listener_failed = false;
             if (self.udp_fd < 0) return;
+            // The next connections get the same slots of the next manager.
+            for (self.peers, 0..) |*peer, slot| {
+                if (peer.state != .free and peer.transport == .utp) self.removePeer(@intCast(slot));
+            }
+            self.utp_send_queue.clearRetainingCapacity();
             const fd = self.udp_fd;
             self.udp_fd = -1;
 
@@ -2072,49 +2015,27 @@ pub fn EventLoopOf(comptime IO: type) type {
             log.info("uTP listener stopped", .{});
         }
 
-        /// Create and bind a TCP listen socket on the configured port.
-        /// Tries each port in [port, port] (single port for now).
-        /// Submits the first ACCEPT to the ring.
+        /// Accept peers over TCP. If this fails, it is tried again later.
         pub fn startTcpListener(self: *Self) !void {
             if (self.listen_fd >= 0) return; // already listening
 
-            const bind_addr_str = self.bind_address orelse "0.0.0.0";
-            const addr = net.Address.parseIp4(bind_addr_str, self.port) catch
-                net.Address.parseIp6(bind_addr_str, self.port) catch
-                return error.InvalidBindAddress;
-
-            const fd = try self.socketForStartup(.{
-                .domain = addr.any.family,
-                .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-                .protocol = posix.IPPROTO.TCP,
-            });
+            self.tcp_listener_failed = true;
+            const fd = try bound_socket.openAndWait(&self.io, &self.source, .{ .listen_tcp = self.port });
             errdefer self.io.closeSocket(fd);
 
-            const one: u32 = 1;
-            self.setsockoptForStartup(.{
-                .fd = fd,
-                .level = posix.SOL.SOCKET,
-                .optname = posix.SO.REUSEADDR,
-                .optval = std.mem.asBytes(&one),
-            }) catch {};
-
-            if (self.bind_device) |device| {
-                try self.bindDeviceForStartup(fd, device);
-            }
-
-            // Routes through io_uring on kernel ≥6.11; sync fallback
-            // otherwise.
-            try self.bindForStartup(.{ .fd = fd, .addr = addr });
             try self.listenForStartup(.{ .fd = fd, .backlog = 128 });
 
             self.listen_fd = fd;
+            errdefer self.listen_fd = -1;
             try self.submitAccept();
+            self.tcp_listener_failed = false;
             log.info("TCP listener started on port {d}", .{self.port});
         }
 
         /// Stop the TCP listener. Closing the socket also ends the accept.
         /// `listen_fd` is -1 before that, so its callback knows to stop.
         pub fn stopTcpListener(self: *Self) void {
+            self.tcp_listener_failed = false;
             if (self.listen_fd < 0) return;
             const fd = self.listen_fd;
             self.listen_fd = -1;
@@ -2136,7 +2057,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (self.listen_fd < 0) {
                     self.startTcpListener() catch |err| {
                         log.warn("failed to start TCP listener on transport change: {s}", .{@errorName(err)});
-                        self.transport_disposition.incoming_tcp = false;
                     };
                 }
             } else {
@@ -2148,8 +2068,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (self.udp_fd < 0) {
                     self.startUtpListener() catch |err| {
                         log.warn("failed to start UDP listener on transport change: {s}", .{@errorName(err)});
-                        self.transport_disposition.incoming_utp = false;
-                        self.transport_disposition.outgoing_utp = false;
                     };
                 } else if (disp.toEnableUtp()) {
                     if (self.utp_manager) |mgr| {
@@ -2161,6 +2079,28 @@ pub fn EventLoopOf(comptime IO: type) type {
             } else {
                 self.stopUtpListener();
             }
+        }
+
+        /// Notice when `bind_device` or `bind_address` stops working or works
+        /// again, and start the listeners that are missing.
+        fn checkSource(self: *Self) void {
+            const now = self.clock.now();
+            if (self.draining or now - self.source_checked_at < source_check_interval_s) return;
+            self.source_checked_at = now;
+
+            if (self.source.isSet()) {
+                const lost_tcp = self.listen_fd >= 0 and self.source.hasLostDevice(self.listen_fd);
+                const lost_udp = self.udp_fd >= 0 and self.source.hasLostDevice(self.udp_fd);
+                if (lost_tcp) self.stopTcpListener();
+                if (lost_udp) self.stopUtpListener();
+                self.tcp_listener_failed = self.tcp_listener_failed or lost_tcp;
+                self.udp_listener_failed = self.udp_listener_failed or lost_udp;
+                // This tells `source` how it went.
+                const probe = bound_socket.openAndWait(&self.io, &self.source, .probe) catch return;
+                self.io.closeSocket(probe);
+            }
+            if (self.tcp_listener_failed) self.startTcpListener() catch |err| log.debug("still no TCP listener: {t}", .{err});
+            if (self.udp_listener_failed) self.startUtpListener() catch |err| log.debug("still no UDP listener: {t}", .{err});
         }
 
         pub fn startHalfOpen(self: *Self, peer: *Peer) void {
@@ -2315,6 +2255,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             peer_policy.checkPartialSeed(self);
             utp_handler.utpTick(self);
             dht_handler.dhtTick(self);
+            self.checkSource();
             self.processPeerCandidates();
             if (self.http_executor) |he| he.tick();
             if (self.udp_tracker_executor) |ute| ute.tick();
@@ -3055,8 +2996,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 on_complete,
                 caller_ctx,
             );
-            fetch.bind_device = self.bind_device;
-            fetch.bind_address = self.bind_address;
+            fetch.source = &self.source;
             fetch.encryption_mode = self.encryption_mode;
             fetch.random = &self.random;
             self.metadata_fetches.appendAssumeCapacity(fetch);

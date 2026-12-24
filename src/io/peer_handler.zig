@@ -11,6 +11,7 @@ const PeerState = @import("event_loop.zig").PeerState;
 const SocketSetupAfter = @import("event_loop.zig").SocketSetupAfter;
 const SocketSetupStage = @import("event_loop.zig").SocketSetupStage;
 const io_interface = @import("io_interface.zig");
+const bound_socket = @import("bound_socket.zig");
 const peer_policy = @import("peer_policy.zig");
 const peer_steps = @import("peer_steps.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
@@ -18,7 +19,6 @@ const BanList = @import("../net/ban_list.zig").BanList;
 /// Default peer TCP connect timeout. Keep this short so stale half-open
 /// connects don't delay useful peer attempts in DHT-heavy swarms.
 pub const default_peer_connect_timeout_ns: u64 = 3 * std.time.ns_per_s;
-const IFNAMSIZ = 16;
 
 // ── Generic callback shape ────────────────────────────────
 //
@@ -141,7 +141,7 @@ fn beginPeerSocketSetup(self: anytype, slot: u16, after: SocketSetupAfter) !void
 
 fn submitNextPeerSocketSetup(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
-    const next = nextSocketSetupStage(self, peer);
+    const next = nextSocketSetupStage(peer);
     if (next == null) {
         finishPeerSocketSetup(self, slot);
         return;
@@ -179,44 +179,16 @@ fn submitNextPeerSocketSetup(self: anytype, slot: u16) !void {
                 .optval = bytes,
             }, &peer.connect_completion, self, peerSocketSetupCompleteFor(@TypeOf(self.*)));
         },
-        .bind_device => {
-            const device = self.bind_device orelse return error.InvalidSocketSetupStage;
-            const optval = try writeBindDeviceOptval(peer, device);
-            try self.io.setsockopt(.{
-                .fd = peer.fd,
-                .level = posix.SOL.SOCKET,
-                .optname = posix.bind_to_device,
-                .optval = optval,
-            }, &peer.connect_completion, self, peerSocketSetupCompleteFor(@TypeOf(self.*)));
-        },
-        .bind_address => {
-            const address_str = self.bind_address orelse return error.InvalidSocketSetupStage;
-            const bind_addr = try parseBindAddress(address_str, 0);
-            try self.io.bind(.{
-                .fd = peer.fd,
-                .addr = bind_addr,
-            }, &peer.connect_completion, self, peerSocketSetupCompleteFor(@TypeOf(self.*)));
-        },
         .none => return error.InvalidSocketSetupStage,
     }
 }
 
-fn nextSocketSetupStage(self: anytype, peer: *const Peer) ?SocketSetupStage {
+fn nextSocketSetupStage(peer: *const Peer) ?SocketSetupStage {
     return switch (peer.socket_setup_stage) {
         .none => .tcp_nodelay,
         .tcp_nodelay => .rcvbuf,
         .rcvbuf => .sndbuf,
-        .sndbuf => if (peer.socket_setup_after == .outbound_connect and self.bind_device != null)
-            .bind_device
-        else if (peer.socket_setup_after == .outbound_connect and self.bind_address != null)
-            .bind_address
-        else
-            null,
-        .bind_device => if (peer.socket_setup_after == .outbound_connect and self.bind_address != null)
-            .bind_address
-        else
-            null,
-        .bind_address => null,
+        .sndbuf => null,
     };
 }
 
@@ -257,9 +229,6 @@ fn handlePeerSocketSetupResult(self: anytype, slot: u16, result: io_interface.Re
         .setsockopt => |r| r catch |err| {
             failed = err;
         },
-        .bind => |r| r catch |err| {
-            failed = err;
-        },
         else => failed = error.UnexpectedSocketSetupCompletion,
     }
 
@@ -269,11 +238,6 @@ fn handlePeerSocketSetupResult(self: anytype, slot: u16, result: io_interface.Re
                 "peer socket tuning {s} failed: {s}",
                 .{ @tagName(stage), @errorName(err) },
             ),
-            .bind_device, .bind_address => {
-                log.warn("peer socket setup {s} failed: {s}", .{ @tagName(stage), @errorName(err) });
-                self.removePeer(slot);
-                return;
-            },
             .none => {},
         }
     }
@@ -318,19 +282,6 @@ fn writeSetupInt(peer: *Peer, value: c_int) []const u8 {
     const bytes = std.mem.toBytes(value);
     @memcpy(peer.socket_setup_optval[0..bytes.len], &bytes);
     return peer.socket_setup_optval[0..bytes.len];
-}
-
-fn writeBindDeviceOptval(peer: *Peer, device: []const u8) ![]const u8 {
-    if (device.len == 0 or device.len >= IFNAMSIZ) return error.InvalidInterfaceName;
-    @memcpy(peer.socket_setup_optval[0..device.len], device);
-    peer.socket_setup_optval[device.len] = 0;
-    return peer.socket_setup_optval[0 .. device.len + 1];
-}
-
-fn parseBindAddress(address_str: []const u8, port: u16) !net.Address {
-    return net.Address.parseIp4(address_str, port) catch
-        net.Address.parseIp6(address_str, port) catch
-        error.InvalidBindAddress;
 }
 
 test "a connection accepted during shutdown does not touch the ban list" {
@@ -381,20 +332,18 @@ pub fn peerSocketCompleteFor(comptime EL: type) io_interface.Callback {
             const peer: *Peer = @fieldParentPtr("connect_completion", completion);
             const offset = @intFromPtr(peer) - @intFromPtr(self.peers.ptr);
             const slot: u16 = @intCast(offset / @sizeOf(Peer));
-            handleSocketResult(self, slot, switch (result) {
-                .socket => |r| if (r) |fd| @intCast(fd) else |_| -1,
-                else => -1,
-            });
+            handleSocketResult(self, slot, result.socket);
             return .disarm;
         }
     }.cb;
 }
 
-fn handleSocketResult(self: anytype, slot: u16, res: i32) void {
+fn handleSocketResult(self: anytype, slot: u16, result: anyerror!posix.fd_t) void {
     const peer = &self.peers[slot];
+    const res = result catch -1;
     if (peer.state == .disconnecting) {
         peer.connect_pending = false;
-        if (res >= 0) self.io.closeSocket(@intCast(res));
+        if (res >= 0) self.io.closeSocket(res);
         self.completeDisconnectingPeerCompletion(slot);
         return;
     }
@@ -402,7 +351,7 @@ fn handleSocketResult(self: anytype, slot: u16, res: i32) void {
         // Route through the IO contract (RealIO -> posix.close;
         // SimIO -> mark synthetic slot closed). Raw posix.close on
         // a SimIO synthetic fd panics with BADF.
-        if (res >= 0) self.io.closeSocket(@intCast(res));
+        if (res >= 0) self.io.closeSocket(res);
         return;
     }
 
@@ -411,19 +360,18 @@ fn handleSocketResult(self: anytype, slot: u16, res: i32) void {
         log.debug("slot {d}: ignoring stale socket CQE (state={s})", .{
             slot, @tagName(peer.state),
         });
-        if (res >= 0) self.io.closeSocket(@intCast(res));
+        if (res >= 0) self.io.closeSocket(res);
         return;
     }
 
     peer.connect_pending = false;
     if (res < 0) {
-        log.warn("async socket creation failed for slot {d}: res={d}", .{ slot, res });
+        // `bound_socket` has logged what is wrong with the settings.
+        if (result) |_| unreachable else |err| if (!bound_socket.isOurSide(err)) log.warn("no socket for slot {d}: {t}", .{ slot, err });
         self.removePeer(slot);
         return;
     }
-
-    const fd: posix.fd_t = @intCast(res);
-    peer.fd = fd;
+    peer.fd = res;
 
     beginPeerSocketSetup(self, slot, .outbound_connect) catch {
         self.removePeer(slot);
@@ -968,9 +916,11 @@ pub fn redial(self: anytype, slot: u16) void {
     // the fd and chain the connect.
     peer.connect_pending = true;
     self.startHalfOpen(peer);
-    const family = address.any.family;
-    self.io.socket(
-        .{ .domain = family, .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, .protocol = posix.IPPROTO.TCP },
+    bound_socket.open(
+        &self.io,
+        &self.source,
+        &peer.opening,
+        .{ .connect_tcp = address },
         &peer.connect_completion,
         self,
         peerSocketCompleteFor(@TypeOf(self.*)),

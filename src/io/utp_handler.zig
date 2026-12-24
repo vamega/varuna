@@ -134,10 +134,8 @@ pub fn submitUtpSend(self: anytype, data: []const u8, remote: net.Address) !void
 
     slot.original_family = remote.any.family;
 
-    // Set up destination address. If the UDP socket is AF.INET6 (dual-stack)
-    // and the remote is an IPv4 address, convert to IPv4-mapped IPv6 so the
-    // kernel can route it correctly.
-    slot.addr = toSendAddr(remote);
+    // A socket without `bind_address` is one for IPv6 that also serves IPv4.
+    slot.addr = if (self.source.address == null) toSendAddr(remote) else remote;
 
     // Set up msghdr_const
     slot.msg = .{
@@ -416,7 +414,8 @@ fn handleUtpSendError(self: anytype, maybe_slot_idx: ?u16, err: anyerror) void {
 }
 
 fn shouldDropUdpPacket(self: anytype, remote: net.Address) bool {
-    return self.udp_ipv6_unreachable and remote.any.family == posix.AF.INET6;
+    return (self.udp_ipv6_unreachable and remote.any.family == posix.AF.INET6) or
+        self.source.trouble != null or !self.source.mayReach(remote);
 }
 
 fn rememberUdpSendError(self: anytype, err: anyerror, original_family: posix.sa_family_t) void {

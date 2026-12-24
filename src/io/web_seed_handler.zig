@@ -79,6 +79,8 @@ pub fn cancelTorrent(el: anytype, torrent_id: TorrentId) void {
 pub fn tryAssignWebSeedPieces(el: anytype) void {
     // During graceful shutdown drain, don't start new web seed requests
     if (el.draining) return;
+    // They would all fail, and then wait longer than the VPN is down.
+    if (el.source.trouble != null) return;
 
     const he = el.http_executor orelse return;
 

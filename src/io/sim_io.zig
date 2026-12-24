@@ -48,6 +48,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
+const address_mod = @import("../net/address.zig");
 const net = @import("net_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
@@ -914,10 +915,15 @@ pub const SimIO = struct {
     /// `self.pending_len`, but MUST NOT call `tick` recursively.
     pre_tick_hook: ?*const fn (sim: *SimIO, ctx: ?*anyopaque) void = null,
     pre_tick_ctx: ?*anyopaque = null,
+    /// This machine has no other addresses and interfaces than those of
+    /// loopback, as when a VPN is down.
+    vpn_down: bool = false,
 
     const OpenFd = struct {
         made_by: std.meta.Tag(Operation),
         datagram: bool = false,
+        /// SO_BINDTODEVICE was set.
+        device: bool = false,
     };
 
     const loan_allocator = std.heap.page_allocator;
@@ -2039,8 +2045,24 @@ pub const SimIO = struct {
         const fd = kernel_loans.fdsOf(op)[0] orelse return;
         const slot = self.slotForFd(fd) orelse return;
         const sock = &self.sockets[slot];
-        if (sock.receiver == c) sock.receiver = null;
+        if (sock.receiver == c) {
+            sock.receiver = null;
+            if (sock.datagram) self.nextReceiver(slot, c);
+        }
         if (sock.acceptor == c) sock.acceptor = null;
+    }
+
+    /// Datagrams go to the receives in the order in which those came.
+    fn nextReceiver(self: *SimIO, slot: u32, ended: *Completion) void {
+        const sock = &self.sockets[slot];
+        var first: ?*Loan = null;
+        for (self.loans.items) |*loan| {
+            if (loan.op != .recv and loan.op != .recvmsg) continue;
+            if (loan.completion == ended or loan.heap_index != null or !usesFd(loan.op, sock.fd)) continue;
+            if (first == null or loan.serial < first.?.serial) first = loan;
+        }
+        sock.receiver = (first orelse return).completion;
+        self.wakeReceiver(slot);
     }
 
     fn isReadable(self: *SimIO, slot: u32) bool {
@@ -2277,6 +2299,7 @@ pub const SimIO = struct {
         if (self.failsSpuriously(c)) return;
         const sock = &self.sockets[slot];
         if (sock.receiver) |other| {
+            if (sock.datagram) return; // `nextReceiver` finds it
             self.loanOf(other).?.fail("a second receive was submitted on its socket, and either could get the data", .{});
         }
         sock.receiver = c;
@@ -2997,6 +3020,7 @@ pub const SimIO = struct {
     fn doBind(self: *SimIO, op: ifc.BindOp) !void {
         const info = self.open_fds.get(op.fd) orelse return;
         var address = op.addr;
+        if (self.vpn_down and !isAnyAddress(address) and !address_mod.isLoopback(&address)) return error.AddressNotAvailable;
         if (address.getPort() == 0) address.setPort(self.ephemeralAddress().getPort());
         for (self.sockets) |*sock| {
             if (!sock.in_use or sock.closed or sock.datagram != info.datagram) continue;
@@ -3027,7 +3051,13 @@ pub const SimIO = struct {
     pub fn setsockopt(self: *SimIO, op: ifc.SetsockoptOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .setsockopt = op }, ud, cb);
         if (self.failsSpuriously(c)) return;
-        self.schedule(c, .{ .setsockopt = {} }, 0);
+        self.schedule(c, .{ .setsockopt = self.setOption(op) }, 0);
+    }
+
+    fn setOption(self: *SimIO, op: ifc.SetsockoptOp) !void {
+        if (op.level != posix.SOL.SOCKET or op.optname != posix.bind_to_device) return;
+        if (self.vpn_down) return error.NoDevice;
+        if (self.open_fds.getPtr(op.fd)) |info| info.device = true;
     }
 
     pub fn timeout(self: *SimIO, op: ifc.TimeoutOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {

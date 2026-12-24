@@ -10,6 +10,7 @@ const ThreadpoolDnsJob = @import("../io/dns_threadpool.zig").DnsJob;
 const Random = @import("../runtime/random.zig").Random;
 const build_options = @import("build_options");
 
+const bound_socket = @import("../io/bound_socket.zig");
 const io_interface = @import("../io/io_interface.zig");
 const backend = @import("../io/backend.zig");
 const RequestQueueOf = @import("../io/request_queue.zig").RequestQueueOf;
@@ -78,6 +79,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // Connection ID cache (BEP 15: valid for ~2 minutes).
         conn_cache: udp.ConnectionCache = .{},
 
+        source: ?*bound_socket.Source = null,
         dns_resolver: DnsResolver,
 
         const max_response_size: usize = udp.max_response_size;
@@ -146,12 +148,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             /// A tracker that is down keeps a slot for two minutes.
             max_slots: u16 = 32,
             max_per_host: u16 = 8,
-            /// Optional `SO_BINDTODEVICE` interface name applied to DNS
-            /// sockets created by the underlying `DnsResolver` (c-ares
-            /// backend only — the threadpool backend stores it but cannot
-            /// apply it; see `src/io/dns_threadpool.zig`). The slice
-            /// lifetime must outlive the executor.
-            bind_device: ?[]const u8 = null,
+            /// Where all sockets are bound, also those for DNS as far as the
+            /// backend can. Borrowed.
+            source: ?*bound_socket.Source = null,
             /// Custom-DNS-only resolver override used by deterministic tests.
             /// Production callers leave this null to read `/etc/resolv.conf`.
             dns_servers: ?[]const net.Address = null,
@@ -196,6 +195,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             deadline: i64 = 0,
 
             socket_completion: io_interface.Completion = .{},
+            opening: bound_socket.Opening = .{},
             connect_completion: io_interface.Completion = .{},
             send_completion: io_interface.Completion = .{},
             recv_completion: io_interface.Completion = .{},
@@ -225,6 +225,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 if (server.answers != self.answers_before) return false;
                 return switch (err) {
                     error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory => false,
+                    error.BindAddressFamily, error.BindAddressUnavailable, error.BindDeviceUnavailable, error.BindDevicePermissionDenied => false,
                     else => switch (self.state) {
                         // It gave a connection id to an earlier request.
                         .announcing, .scraping => server.notAnswered(),
@@ -259,6 +260,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 .pending_jobs = std.ArrayList(Job).empty,
                 .queue = .{ .limit = config.max_per_host },
                 .max_slots = config.max_slots,
+                .source = config.source,
                 .dns_resolver = try initDnsResolver(allocator, io, config),
                 .slots = undefined,
             };
@@ -279,11 +281,11 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             if (comptime use_custom_dns) {
                 return DnsResolver.init(allocator, io, .{
                     .servers = config.dns_servers,
-                    .bind_device = config.bind_device,
+                    .source = config.source,
                     .test_txid_override = config.dns_test_txid_override,
                 });
             }
-            return DnsResolver.init(allocator, .{ .bind_device = config.bind_device });
+            return DnsResolver.init(allocator, .{ .source = config.source });
         }
 
         /// Stop the executor and give up ownership. Unfinished requests are
@@ -448,11 +450,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
             if (!self.stillActive(slot)) return .disarm;
             const slot_idx = self.slotIdxFor(slot);
-            const fake_cqe = makeFakeCqe(switch (result) {
-                .socket => |r| if (r) |fd| @intCast(fd) else |_| -1,
-                else => -1,
-            });
-            self.handleSocketCreated(slot, slot_idx, fake_cqe);
+            self.handleSocketCreated(slot, slot_idx, result.socket);
             return .disarm;
         }
 
@@ -664,29 +662,35 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             if (slot.job.kind == .resolve) return self.completeSlot(slot_idx, .{ .address = slot.address });
             // Submit async socket creation via io_interface — udpSocketComplete
             // will set the destination and start the BEP 15 flow.
-            const family: u32 = slot.address.any.family;
             slot.state = .connecting;
             slot.socket_in_flight = true;
-            self.io.socket(
-                .{ .domain = family, .sock_type = posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, .protocol = posix.IPPROTO.UDP },
+            bound_socket.open(
+                self.io,
+                self.source,
+                &slot.opening,
+                .{ .connect_udp = slot.address },
                 &slot.socket_completion,
                 self,
                 udpSocketComplete,
-            ) catch {
+            ) catch |err| {
                 slot.socket_in_flight = false;
-                self.completeSlot(slot_idx, .{ .err = error.SocketCreateFailed });
+                self.completeSlot(slot_idx, .{ .err = noSocket(slot, err) });
                 return;
             };
         }
 
-        /// Handle async UDP socket creation CQE — set destination and start BEP 15 flow.
-        fn handleSocketCreated(self: *Self, slot: *RequestSlot, slot_idx: u16, cqe: linux.io_uring_cqe) void {
-            if (cqe.res < 0) {
-                self.completeSlot(slot_idx, .{ .err = error.SocketCreateFailed });
-                return;
-            }
+        fn noSocket(slot: *const RequestSlot, err: anyerror) anyerror {
+            if (!bound_socket.isOurSide(err)) return error.SocketCreateFailed;
+            log.warn("{s} is not contacted: {t}", .{ slot.job.hostSlice(), err });
+            return err;
+        }
 
-            const fd: posix.fd_t = @intCast(cqe.res);
+        /// Handle async UDP socket creation CQE — set destination and start BEP 15 flow.
+        fn handleSocketCreated(self: *Self, slot: *RequestSlot, slot_idx: u16, result: anyerror!posix.fd_t) void {
+            const fd = result catch |err| {
+                self.completeSlot(slot_idx, .{ .err = noSocket(slot, err) });
+                return;
+            };
             slot.fd = fd;
 
             // UDP connect just sets the destination address, but route it through
