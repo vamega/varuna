@@ -388,25 +388,28 @@ test "few torrents need little memory for their searches" {
 }
 
 test "many downloads without peers do not keep the others from their turn" {
-    const network = try Network.create();
-    defer network.destroy();
-    const count = 320;
-    const wanting = 300;
-    for (0..count) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
-    for (0..wanting) |i| network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
-    try network.run(90 * 60);
-    var turns: u32 = 0;
-    for (0..count) |i| {
-        const search = network.searches.get(Network.hashOf(@intCast(i))).?;
-        if (i < wanting) turns += search.count;
-        // Every 15 minutes, although those that want peers have more turns.
-        if (i >= wanting) try testing.expect(search.count >= 5);
-        try testing.expect(search.count >= 2);
-        // No search stops halfway for a minute. The last one may still run.
-        try testing.expect(search.announced + 1 >= search.count);
+    // Too little for one turn every 15 minutes, and enough.
+    for ([_]u32{ 20, 200 }) |max| {
+        const network = try Network.create();
+        defer network.destroy();
+        network.engine.max_packets_per_second = max;
+        const count = 320;
+        const wanting = 300;
+        for (0..count) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+        for (0..wanting) |i| network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
+        try network.run(90 * 60);
+        var turns: u32 = 0;
+        for (0..count) |i| {
+            const search = network.searches.get(Network.hashOf(@intCast(i))).?;
+            if (i < wanting) turns += search.count;
+            try testing.expect(search.count >= 2);
+            if (i >= wanting and max == 200) try testing.expect(search.count >= 5);
+            // No search stops halfway for a minute. The last one may still run.
+            try testing.expect(search.announced + 1 >= search.count);
+        }
+        // They ask only the closest nodes while others wait.
+        try testing.expect(turns >= 5 * wanting);
     }
-    // They ask only the closest nodes while others wait.
-    try testing.expect(turns >= 5 * wanting);
 }
 
 test "new torrents do not keep the others from their turn" {
