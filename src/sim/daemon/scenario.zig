@@ -1480,8 +1480,11 @@ pub const Run = struct {
             const name = d.host.name;
             if (p.sessions.sessions.count() != 0) w.fail("not-given-back", "{s}: a session remains", .{name});
             // A hostile peer may have dialed just now.
-            for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free and p.event_loop.clock.now() - peer.last_activity > 120)
-                w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
+            var just_dialed: usize = 0;
+            for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free) {
+                just_dialed += @intFromBool(peer.mode == .inbound and peer.transport == .tcp);
+                if (p.event_loop.clock.now() - peer.last_activity > 120) w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
+            };
             if (p.event_loop.utp_manager) |m| for (0..m.connections.len) |i| {
                 const socket = m.getSocket(@intCast(i)) orelse continue;
                 if (varuna.io.utp_handler.findPeerByUtpSlot(p.event_loop, @intCast(i)) == null)
@@ -1504,7 +1507,7 @@ pub const Run = struct {
                 else => {},
             };
             const others = d.host.openFdCount() - kept;
-            if (others > 3 or kept > 3 * self.trackers.len)
+            if (others > 3 + just_dialed or kept > 3 * self.trackers.len)
                 w.fail("not-given-back", "{s}: {d} descriptors are open, and {d} connections to trackers", .{ name, others, kept });
         }
     }
