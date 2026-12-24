@@ -175,7 +175,7 @@ fn runExample(how: []const u8) !Run {
     var env = try std.testing.environ.createMap(arena);
     try env.put(example_env, how);
     const binary: TestBinary = .{
-        .path = try fs.cwd().realpathAlloc(arena, "/proc/self/exe"),
+        .path = try std.process.executablePathAlloc(io, arena),
         .cwd = ".",
         .env = &env,
         .seed = 1,

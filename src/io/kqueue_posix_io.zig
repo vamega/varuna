@@ -273,6 +273,7 @@ pub const KqueuePosixIO = struct {
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !KqueuePosixIO {
         if (comptime !is_kqueue_platform) return error.UnsupportedPlatform;
         if (cfg.file_pool_workers == 0) return error.NoFilePoolWorkers;
+        posix.ignoreBrokenPipes();
 
         const kq = try posix.kqueue();
         errdefer posix.close(kq);

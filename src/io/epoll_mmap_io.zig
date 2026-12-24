@@ -291,6 +291,7 @@ pub const EpollMmapIO = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !EpollMmapIO {
         if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
+        posix.ignoreBrokenPipes();
         const epoll_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
         switch (linux.errno(epoll_rc)) {
             .SUCCESS => {},
