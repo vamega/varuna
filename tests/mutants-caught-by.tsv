@@ -32,6 +32,7 @@ directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and 
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
+edit-without-goodbye	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 empty-part-sent-alone	src.root	io.buffer_pools.test.an empty part at the end is not left to send alone
 endgame-asks-again-and-again	tests.all	peer_rules_test.test.in the endgame a block is asked of two peers at most, and once of each
 endgame-before-free-blocks	tests.all	peer_rules_test.test.a quick peer gets the free blocks of a piece before one that is owed
@@ -47,6 +48,7 @@ failed-rearm-lost	tests.all	io_backend_parity_test.test.an operation whose rearm
 failed-unlink-deletes-the-copy	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fails to send does not count against the download limit
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
+files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 form-plus-not-encoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes
 full-disk-not-noticed	tests.all	restore_test.test.files are deleted although the full disk cannot take the removal
 full-pipeline-for-one-token	tests.all	peer_rules_test.test.the download limit holds requests back
@@ -84,8 +86,14 @@ metainfo-seeds-of-one-kind	src.root	torrent.metainfo.test.parse httpseeds
 misplaced-file-trusted	tests.all	restore_test.test.a torrent whose file is outside its folder stops and names both paths
 missing-disk-ignored	tests.all	restore_test.test.a missing disk stops a download that has no finished piece yet
 missing-file-ignored	tests.all	restore_test.test.a torrent stops if one file with finished pieces is gone
+mmap-write-without-space	src.root	io.epoll_mmap_io.test.EpollMmapIO writes to a file without space by a call and not through the mapping
 mode-role-confusion-3af560a	tests.all	peer_rules_test.test.REQUEST is answered whichever side opened the connection
+move-cuts-hole-at-end	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 move-files-before-saved	tests.all	restore_test.test.files stay where they are until the database knows about their move
+move-forgets-pieces-in-doubt	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
+move-forgets-pieces-on-their-way	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
+move-ignores-unknown-content	src.root	storage.move_job.test.MoveJob: a copy leaves out what the file does not hold
+move-trusts-pieces-before-check	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
 move-without-looking-for-files	tests.all	restore_test.test.a move whose disk went missing waits for the disk
 moving-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent holds its slot while its files move
 mse-forced-downgrade	src.root	crypto.mse.test.crypto_provide and crypto_select for forced mode
@@ -98,12 +106,17 @@ mse-rc4-discard-768	tests.all	peer_rules_test.test.an encrypted connection from 
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
 multipart-end-not-bounded	src.root	rpc.multipart.test.multipart parser handles truncated valid input
+new-tracker-disturbs-the-others	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
+new-tracker-moves-the-round	tests.all	magnet_test.test.a new tracker that fails does not change when the others are asked
 next-request-over-this-one	tests.properties.all	fragments.test.requests to the API are answered the same in any pieces
 no-completed-after-recheck	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
+no-padding-at-the-end	src.root	torrent.create.test.a torrent has padding only when it was asked for and has several files
 no-sync-at-exit	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 no-sync-at-pause	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
+one-tracker-takes-all-announces	tests.all	magnet_test.test.removing a tracker leaves the announce to another one alone
 outbound-infohash-unchecked	tests.all	peer_rules_test.test.a peer we dialed must answer with our info-hash
 padding-is-a-file	src.root	torrent.metainfo.test.padding files are not files
+padding-is-not-hashed	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 padding-not-zeroed	tests.all	padding_files_test.test.a peer gets pieces with padding, and does not write the padding
 page-cache-kept-after-disk-failure	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 pause-without-goodbye	tests.all	magnet_test.test.a tracker hears that a torrent was paused, before it hears that it runs again
@@ -136,7 +149,10 @@ recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop 
 recheck-forgets-written-pieces	tests.all	disk_failure_test.test.a recheck keeps what was downloaded before it and during it
 redirect-loses-its-server	src.root	net.url.test.Url.resolve follows Location forms
 remove-without-goodbye	tests.all	magnet_test.test.removing a torrent whose tracker does not answer returns at once
+removed-added-tracker-without-goodbye	tests.all	magnet_test.test.a tracker that is removed hears that the torrent leaves, and the others hear nothing
+removed-metainfo-tracker-without-goodbye	tests.all	magnet_test.test.a tracker from the metainfo that is removed hears that the torrent leaves
 removed-torrent-blocks-joined	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
+removed-tracker-leaves-its-round-open	tests.all	magnet_test.test.when the last tracker to answer is removed, the others are asked again soon
 rename-in-doubt-forgotten	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 repeated-copy-needs-every-source	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 request-timeout-dead	src.root	io.peer_policy.test.checkPeerTimeouts removes download peers with stalled requests
@@ -149,6 +165,8 @@ resume-before-fsync	tests.all	disk_failure_test.test.pieces covered by a failed 
 resume-durable-on-fsync-error	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 resume-forgets-a-move	tests.all	restore_test.test.the next start does not repeat a move that was given up
 rpc-auth-bypass	tests.all	api_endpoints_test.test.only the session cookie we issued is accepted
+rpc-failed-pause-drops-the-rest	tests.all	rpc_server_sim_test.test.all torrents of a request are added after the client has left
+same-file-twice-in-the-layers	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those
 scrape-entry-past-the-end	tests.properties.all	parsers.test.any answer of a UDP tracker is survived
 scrape-stats-type-trusted	src.root	tracker.scrape.test.fuzz tracker scrape response parser
@@ -166,6 +184,12 @@ smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad bl
 smartban-attr-missing-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-inverted	src.root	net.smart_ban.test.smart ban: records and matches block hashes for failed then passed piece
 source-goes-before-copy-is-safe	src.root	storage.move_job.test.MoveJob: a copied file is safe on disk before its source goes
+space-error-of-skipped-file-stops-torrent	tests.all	skipped_files_test.test.a file can be wanted, skipped and wanted while its space is taken
+space-files-closed-too-early	tests.all	skipped_files_test.test.a restart before the space is taken takes it again
+space-not-checked-before	tests.all	skipped_files_test.test.a wanted file that does not fit stops the torrent
+space-of-wanted-file-not-taken	tests.all	restore_test.test.a file that is skipped takes its space when it is wanted, and moves without its holes
+space-taken-twice	tests.all	restore_test.test.a file that is skipped takes its space when it is wanted, and moves without its holes
+space-unsupported-stops-torrent	tests.all	skipped_files_test.test.a file system that reserves no space does not stop a download
 speed-limit-forgets-debt	src.root	io.rate_limiter.test.what was spent beyond the tokens is paid back first
 sqlite-replace-no-delete	src.root	storage.state_db.test.resume db replaceCompletePieces drops stale entries (recheck pruning)
 stalled-send-forgotten	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
@@ -174,11 +198,12 @@ stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops say
 stop-without-waiting-for-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stopped-seed-counts-as-download	tests.all	disk_failure_test.test.a finished torrent counts as finished while it is loaded again
 storage-allocates-empty-files	src.root	storage.writer.test.a torrent with an empty file can be stored
-storage-failed-open-keeps-file	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
+storage-allocates-skipped-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-failed-start-deletes-old-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-failed-start-keeps-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-free-space-unchecked	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
-store-stats-lost-when-added-again	tests.properties.all	store.test.the torrent store keeps what a list of changes leads to
+storage-skipped-file-shrinks	src.root	storage.writer.test.a skipped file has its length, takes no space, and keeps what it has
+store-stats-lost-when-added-again	tests.all	torrent_store_test.test.a database from before torrents were kept opens with its data
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
 tracker-order-ignored	src.root	io.request_queue.test.requests with the same order go to a server one after the other
@@ -204,7 +229,7 @@ utp-sack-off1	src.root	net.utp.test.incoming selective ACK frees non-contiguous 
 utp-sack-too-long	tests.all	ut_metadata_buggify_test.test.BUGGIFY: SelectiveAck.decode rejects every out-of-cap len
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound
 utp-timeout-no-resend	src.root	net.utp.test.timeout marks oldest unacked packet for retransmission
-v2-empty-file-takes-a-piece	tests.properties.all	torrents.test.every byte of every file is in one piece, at one place
+v2-empty-file-takes-a-piece	src.root	torrent.layout.test.an empty file between two others takes no v2 piece
 v2-empty-piece-is-zero	src.root	torrent.merkle.test.piece hash is the root over its blocks
 v2-last-block-without-padding	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 v2-merkle-always-valid	src.root	storage.verify.test.verifyV2MerkleRoot matches correct piece hashes
