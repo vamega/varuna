@@ -24,7 +24,6 @@ pub const RealIO = backend.RealIO;
 pub const io_interface = @import("io_interface.zig");
 const SuperSeedState = @import("super_seed.zig").SuperSeedState;
 const HugePageCache = @import("../storage/huge_page_cache.zig").HugePageCache;
-const MerkleCache = @import("../torrent/merkle_cache.zig").MerkleCache;
 const BanList = @import("../net/ban_list.zig").BanList;
 const SmartBan = @import("../net/smart_ban.zig").SmartBan;
 const dp_mod = @import("downloading_piece.zig");
@@ -44,6 +43,7 @@ const peer_handler = @import("peer_handler.zig");
 const protocol = @import("protocol.zig");
 const seed_handler = @import("seed_handler.zig");
 const peer_policy = @import("peer_policy.zig");
+const hash_messages = @import("hash_messages.zig");
 const utp_handler = @import("utp_handler.zig");
 const dht_handler = @import("dht_handler.zig");
 const metadata_handler = @import("metadata_handler.zig");
@@ -456,6 +456,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         hasher: ?*Hasher = null,
         hash_result_swap: std.ArrayList(Hasher.Result) = std.ArrayList(Hasher.Result).empty,
         merkle_result_swap: std.ArrayList(Hasher.MerkleResult) = std.ArrayList(Hasher.MerkleResult).empty,
+        /// Jobs that read files of a torrent, which may be gone by now.
+        merkle_jobs_running: u32 = 0,
+        hashes_asked_at: i64 = 0,
 
         // Async piece recheck state machines (multiple rechecks can run in parallel)
         rechecks: std.ArrayList(*AsyncRecheck) = std.ArrayList(*AsyncRecheck).empty,
@@ -833,9 +836,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             self.torrents_with_peers.deinit(self.allocator);
             self.hash_result_swap.deinit(self.allocator);
-            // Free any unclaimed Merkle results (piece_hashes ownership)
+            // Free any unclaimed Merkle results
             for (self.merkle_result_swap.items) |mr| {
-                if (mr.piece_hashes) |h| self.allocator.free(h);
+                if (mr.hashes) |h| self.allocator.free(h);
             }
             self.merkle_result_swap.deinit(self.allocator);
             for (self.peers) |*peer| {
@@ -870,6 +873,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Clean up torrent PEX state and web seed managers
             for (self.active_torrent_ids.items) |torrent_id| {
                 if (self.getTorrentContext(torrent_id)) |tc| {
+                    tc.piece_tracker = null; // it may be gone
+                    hash_messages.forgetTorrent(self, tc);
                     if (tc.pex_state) |tps| {
                         tps.deinit(self.allocator);
                         self.allocator.destroy(tps);
@@ -1037,6 +1042,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             try self.registerTorrentHashes(torrent_id, tc.info_hash, tc.info_hash_v2);
             errdefer self.unregisterTorrentHashes(tc.info_hash, tc.info_hash_v2);
 
+            try hash_messages.addTorrent(self, &entry.*.?);
+            errdefer hash_messages.forgetTorrent(self, &entry.*.?);
+
             try self.active_torrent_ids.append(self.allocator, torrent_id);
             self.torrent_count += 1;
             return torrent_id;
@@ -1063,7 +1071,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         fn hasOrphanedDiskOps(self: *Self) bool {
-            if (self.syncs_in_flight > 0) return true;
+            if (self.syncs_in_flight > 0 or self.merkle_jobs_running > 0) return true;
             if (self.file_space.current) |file| if (self.getTorrentContext(file.torrent_id) == null) return true;
             if (self.open_rechecks > self.rechecks.items.len) return true;
             var writes = self.pending_writes.valueIterator();
@@ -1088,30 +1096,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             // Also set global complete_pieces for backwards compatibility with standalone mode
             self.complete_pieces = cp;
-        }
-
-        /// Initialize the BEP 52 Merkle tree cache for a v2/hybrid torrent.
-        /// Must be called after the torrent is added and has a valid session.
-        /// Safe to call for v1 torrents (no-op) or multiple times (idempotent).
-        pub fn initMerkleCache(self: *Self, torrent_id: TorrentId) void {
-            const tc = self.getTorrentContext(torrent_id) orelse return;
-            if (tc.merkle_cache != null) return; // already initialized
-
-            const session = tc.session orelse return;
-            if (!session.metainfo.hasV2()) return;
-            const v2_files = session.metainfo.file_tree_v2 orelse return;
-
-            const mc = self.allocator.create(MerkleCache) catch return;
-            mc.* = MerkleCache.init(
-                self.allocator,
-                &session.layout,
-                v2_files,
-                32, // cache up to 32 trees by default
-            ) catch {
-                self.allocator.destroy(mc);
-                return;
-            };
-            tc.merkle_cache = mc;
         }
 
         /// Ensure the event loop is accepting inbound connections.
@@ -1212,18 +1196,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     self.allocator.destroy(ss);
                     tc.super_seed = null;
                 }
-                // Clean up BEP 52 Merkle tree cache
-                if (tc.merkle_cache) |mc| {
-                    mc.deinit();
-                    self.allocator.destroy(mc);
-                    tc.merkle_cache = null;
-                }
-                // Clean up BEP 52 peer-provided leaf hash store.
-                if (tc.leaf_hashes) |lh| {
-                    lh.deinit();
-                    self.allocator.destroy(lh);
-                    tc.leaf_hashes = null;
-                }
+                hash_messages.forgetTorrent(self, tc);
                 tc.pending_resume_durability.deinit(self.allocator);
                 tc.pending_resume_durability = std.ArrayList(u32).empty;
                 tc.new_pieces.deinit(self.allocator);
@@ -2219,6 +2192,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (tc.super_seed) |ss| ss.removePeer(slot);
                 // BEP 52: discard pending Merkle hash requests for this peer
                 if (tc.merkle_cache) |mc| mc.removePendingRequestsForSlot(slot);
+                if (tc.missing_hashes) |missing| _ = missing.giveUp(slot, std.math.maxInt(i64));
             }
             self.detachPeerFromTorrent(peer.torrent_id, slot);
             self.unmarkIdle(slot);
@@ -2305,7 +2279,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             file_space_mod.step(self);
             self.retryStalledSends();
             peer_policy.processHashResults(self);
-            peer_policy.processMerkleResults(self);
+            hash_messages.tick(self);
             peer_policy.checkPeerTimeouts(self);
             peer_policy.checkReannounce(self);
             peer_policy.recalculateUnchokes(self);

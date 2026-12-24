@@ -27,6 +27,20 @@ pub const Bitfield = struct {
         return (self.bits[byte_index] & (@as(u8, 1) << bit_index)) != 0;
     }
 
+    /// Whether any piece from `first` to before `end` is there.
+    pub fn hasAny(self: Bitfield, first: u32, end: u32) bool {
+        var i = first;
+        while (i < @min(end, self.piece_count)) {
+            if (i % 8 == 0 and self.bits[i / 8] == 0) {
+                i += 8;
+                continue;
+            }
+            if (self.has(i)) return true;
+            i += 1;
+        }
+        return false;
+    }
+
     pub fn set(self: *Bitfield, piece_index: u32) !void {
         if (piece_index >= self.piece_count) {
             return error.InvalidPieceIndex;
@@ -78,6 +92,17 @@ pub const Bitfield = struct {
         return total;
     }
 };
+
+test "a range has a piece only if one is between its ends" {
+    var bf = try Bitfield.init(std.testing.allocator, 100);
+    defer bf.deinit(std.testing.allocator);
+    try bf.set(3);
+    try bf.set(90);
+    for (0..100) |first| for (first..110) |end| {
+        const expected = (first <= 3 and end > 3) or (first <= 90 and end > 90);
+        try std.testing.expectEqual(expected, bf.hasAny(@intCast(first), @intCast(end)));
+    };
+}
 
 test "set and query individual bits" {
     var bf = try Bitfield.init(std.testing.allocator, 16);

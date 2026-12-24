@@ -6,9 +6,6 @@ const ext = @import("../net/extensions.zig");
 const pex_mod = @import("../net/pex.zig");
 const ut_metadata = @import("../net/ut_metadata.zig");
 const hash_exchange = @import("../net/hash_exchange.zig");
-const merkle = @import("../torrent/merkle.zig");
-const merkle_cache = @import("../torrent/merkle_cache.zig");
-const leaf_hashes_mod = @import("../torrent/leaf_hashes.zig");
 const info_hash_mod = @import("../torrent/info_hash.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const EventLoop = @import("event_loop.zig").EventLoop;
@@ -17,6 +14,7 @@ const TorrentContext = @import("event_loop.zig").TorrentContext;
 const TorrentId = @import("event_loop.zig").TorrentId;
 const next_header_len = @import("types.zig").next_header_len;
 const policy = @import("peer_policy.zig");
+const hash_messages = @import("hash_messages.zig");
 const seed_handler = @import("seed_handler.zig");
 const utp_handler = @import("utp_handler.zig");
 const peer_handler = @import("peer_handler.zig");
@@ -147,6 +145,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
             peer.availability_known = true;
             maybeSendInterested(self, slot, tc_bf);
             self.markIdle(slot);
+            hash_messages.ask(self, slot);
         },
         6 => { // request
             // Serve any peer we've unchoked. peer.mode records who opened the
@@ -287,18 +286,9 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 seed_handler.cancelQueuedResponse(self, slot, payload);
             }
         },
-        hash_exchange.msg_hash_request => {
-            // BEP 52: hash request -- peer wants Merkle proof hashes
-            handleHashRequest(self, slot, payload);
-        },
-        hash_exchange.msg_hashes => {
-            // BEP 52: hashes response -- peer sent us Merkle proof hashes
-            handleHashesResponse(self, slot, payload);
-        },
-        hash_exchange.msg_hash_reject => {
-            // BEP 52: hash reject -- peer cannot provide requested hashes
-            handleHashReject(self, slot, payload);
-        },
+        hash_exchange.msg_hash_request => hash_messages.handleRequest(self, slot, payload),
+        hash_exchange.msg_hashes => hash_messages.handleHashes(self, slot, payload),
+        hash_exchange.msg_hash_reject => hash_messages.handleReject(self, slot, payload),
         ext.msg_id => {
             // BEP 10: extension message
             if (payload.len < 1) return;
@@ -766,274 +756,6 @@ pub fn sendInboundBitfieldOrUnchoke(self: anytype, slot: u16) void {
             self.removePeer(slot);
         };
     }
-}
-
-// ── BEP 52: Hash exchange handlers ────────────────────────
-
-/// Handle an incoming hash request (msg_type 21).
-/// If we have the Merkle tree for the requested file, build and send a hashes
-/// response. Otherwise, send a hash reject.
-fn handleHashRequest(self: anytype, slot: u16, payload: []const u8) void {
-    const peer = &self.peers[slot];
-
-    const req = hash_exchange.decodeHashRequest(payload) catch {
-        log.debug("slot {d}: invalid hash request message", .{slot});
-        return;
-    };
-
-    log.debug("slot {d}: hash request file={d} layer={d} index={d} len={d} proof={d}", .{
-        slot, req.file_index, req.base_layer, req.index, req.length, req.proof_layers,
-    });
-
-    // Look up the torrent's Merkle tree. If we don't have v2 metadata or the
-    // specific file tree, reject the request.
-    const tc = self.getTorrentContext(peer.torrent_id) orelse return;
-    const session = tc.session orelse {
-        sendHashReject(self, slot, req);
-        return;
-    };
-
-    // Check if this is a v2/hybrid torrent with file tree metadata
-    if (!session.metainfo.hasV2()) {
-        sendHashReject(self, slot, req);
-        return;
-    }
-
-    const file_tree_v2 = session.metainfo.file_tree_v2 orelse {
-        sendHashReject(self, slot, req);
-        return;
-    };
-
-    // Validate file index
-    if (req.file_index >= file_tree_v2.len) {
-        log.debug("slot {d}: hash request file_index {d} out of range (max {d})", .{
-            slot, req.file_index, file_tree_v2.len,
-        });
-        sendHashReject(self, slot, req);
-        return;
-    }
-
-    // Lazily initialize the Merkle cache if not yet created
-    if (tc.merkle_cache == null) {
-        self.initMerkleCache(peer.torrent_id);
-    }
-
-    const mc = tc.merkle_cache orelse {
-        sendHashReject(self, slot, req);
-        return;
-    };
-
-    // Check if we have a cached tree for this file
-    if (mc.getTree(req.file_index)) |tree| {
-        // Cache hit: build and send the hashes response
-        sendHashesFromTree(self, slot, tree, req);
-        return;
-    }
-
-    // Tree not cached yet. Check if all pieces for this file are complete.
-    const complete = tc.complete_pieces orelse {
-        sendHashReject(self, slot, req);
-        return;
-    };
-
-    if (!mc.isFileComplete(req.file_index, complete)) {
-        // File not complete -- cannot build tree
-        log.debug("slot {d}: hash request for incomplete file {d}", .{ slot, req.file_index });
-        sendHashReject(self, slot, req);
-        return;
-    }
-
-    // File is complete. Submit async Merkle tree building to the hasher
-    // threadpool so we don't block the event loop with disk reads + SHA-256.
-    const range = mc.filePieceRange(req.file_index) orelse {
-        sendHashReject(self, slot, req);
-        return;
-    };
-
-    // Queue the pending request. addPendingRequest returns true if we need
-    // to submit a new build job (first request for this file), false if a
-    // build is already in progress (coalesced with existing request).
-    const need_submit = mc.addPendingRequest(slot, req) catch {
-        sendHashReject(self, slot, req);
-        return;
-    };
-
-    if (need_submit) {
-        const hasher = self.hasher orelse {
-            // No hasher available -- cannot build async. Remove the pending
-            // request and reject.
-            mc.removePendingRequestsForSlot(slot);
-            sendHashReject(self, slot, req);
-            return;
-        };
-
-        hasher.submitMerkleJob(
-            peer.torrent_id,
-            req.file_index,
-            range.first,
-            range.count,
-            &session.layout,
-            tc.shared_fds,
-        ) catch {
-            // Failed to submit job -- clean up and reject
-            var discard_buf = std.ArrayList(merkle_cache.MerkleCache.PendingHashRequest).empty;
-            defer discard_buf.deinit(self.allocator);
-            mc.takePendingRequests(req.file_index, &discard_buf);
-            sendHashReject(self, slot, req);
-            return;
-        };
-
-        log.debug("slot {d}: submitted async Merkle build for file {d} ({d} pieces)", .{
-            slot, req.file_index, range.count,
-        });
-    } else {
-        log.debug("slot {d}: hash request for file {d} coalesced with in-progress build", .{
-            slot, req.file_index,
-        });
-    }
-}
-
-/// Build and send a hashes response from a cached Merkle tree.
-pub fn sendHashesFromTree(
-    self: anytype,
-    slot: u16,
-    tree: *const merkle.MerkleTree,
-    req: hash_exchange.HashRequest,
-) void {
-    const resp = hash_exchange.buildHashesFromTree(self.allocator, tree, req) catch {
-        sendHashReject(self, slot, req);
-        return;
-    } orelse {
-        sendHashReject(self, slot, req);
-        return;
-    };
-    defer hash_exchange.freeHashesResponse(self.allocator, resp);
-
-    // Encode and send the hashes response
-    const resp_payload = hash_exchange.encodeHashesResponse(self.allocator, resp) catch {
-        sendHashReject(self, slot, req);
-        return;
-    };
-    defer self.allocator.free(resp_payload);
-
-    log.debug("slot {d}: sending hashes file={d} layer={d} index={d} count={d} proof={d}", .{
-        slot, resp.file_index, resp.base_layer, resp.index, resp.length, resp.proof_layers,
-    });
-
-    submitMessage(self, slot, hash_exchange.msg_hashes, resp_payload) catch {
-        log.debug("slot {d}: failed to send hashes response", .{slot});
-    };
-}
-
-/// Handle an incoming hashes response (msg_type 22).
-///
-/// Decode the BEP 52 `hashes` message, verify its Merkle proof chains up to
-/// the file's authoritative `pieces_root`, and store the verified leaf
-/// hashes per-piece in the torrent's `LeafHashStore`. Stored leaves can
-/// later be consulted to validate downloaded v2 pieces (follow-up: wire
-/// the stored leaves into the piece-completion hot path so multi-piece
-/// pure-v2 torrents can verify pieces as they arrive instead of having to
-/// wait for the whole file).
-fn handleHashesResponse(self: anytype, slot: u16, payload: []const u8) void {
-    const peer = &self.peers[slot];
-
-    const resp = hash_exchange.decodeHashesResponse(self.allocator, payload) catch {
-        log.debug("slot {d}: invalid hashes response message", .{slot});
-        return;
-    };
-    defer hash_exchange.freeHashesResponse(self.allocator, resp);
-
-    log.debug("slot {d}: received hashes file={d} layer={d} index={d} count={d} proof_layers={d}", .{
-        slot, resp.file_index, resp.base_layer, resp.index, resp.length, resp.proof_layers,
-    });
-
-    // Look up the torrent to verify against known Merkle roots
-    const tc = self.getTorrentContext(peer.torrent_id) orelse return;
-    const session = tc.session orelse return;
-
-    if (!session.metainfo.hasV2()) return;
-
-    // Verify the hashes against the expected Merkle root for this file
-    const file_tree_v2 = session.metainfo.file_tree_v2 orelse return;
-    if (resp.file_index >= file_tree_v2.len) {
-        log.debug("slot {d}: hashes response file_index {d} out of range", .{ slot, resp.file_index });
-        return;
-    }
-
-    if (resp.base_layer != 0) {
-        // Higher layers (subtree roots, internal nodes) are decoded but
-        // not stored — only leaf-layer responses are useful for direct
-        // piece validation today. Treat as a no-op so the message is at
-        // least understood.
-        log.debug("slot {d}: ignoring non-leaf hashes (base_layer={d})", .{ slot, resp.base_layer });
-        return;
-    }
-
-    const piece_count = session.metainfo.pieceCount() catch {
-        log.debug("slot {d}: cannot determine piece count for hash storage", .{slot});
-        return;
-    };
-
-    // Find the file's first piece in the global piece-index space.
-    if (resp.file_index >= session.layout.files.len) return;
-    const file = session.layout.files[resp.file_index];
-    if (file.length == 0) return;
-    const file_first_piece: u32 = file.first_piece;
-    const file_piece_count: u32 = file.end_piece_exclusive - file.first_piece;
-
-    // Lazily create the leaf-hash store for this torrent.
-    if (tc.leaf_hashes == null) {
-        const lh = self.allocator.create(leaf_hashes_mod.LeafHashStore) catch return;
-        lh.* = leaf_hashes_mod.LeafHashStore.init(self.allocator, piece_count) catch {
-            self.allocator.destroy(lh);
-            return;
-        };
-        tc.leaf_hashes = lh;
-    }
-    const store = tc.leaf_hashes.?;
-
-    const expected_root = file_tree_v2[resp.file_index].pieces_root;
-    const ok = leaf_hashes_mod.verifyAndStoreHashesResponse(
-        store,
-        file_first_piece,
-        file_piece_count,
-        expected_root,
-        resp.base_layer,
-        resp.index,
-        resp.hashes,
-        resp.proof,
-    );
-    if (!ok) {
-        log.debug("slot {d}: hashes file {d} failed proof verification", .{ slot, resp.file_index });
-        return;
-    }
-
-    log.debug("slot {d}: stored {d} leaf hashes for file {d} (range [{d},{d}))", .{
-        slot,
-        resp.hashes.len,
-        resp.file_index,
-        resp.index,
-        resp.index + resp.length,
-    });
-}
-
-/// Handle an incoming hash reject (msg_type 23).
-fn handleHashReject(self: anytype, slot: u16, payload: []const u8) void {
-    const req = hash_exchange.decodeHashRequest(payload) catch {
-        log.debug("slot {d}: invalid hash reject message", .{slot});
-        return;
-    };
-    _ = self;
-
-    log.debug("slot {d}: peer rejected hash request file={d} layer={d} index={d} len={d}", .{
-        slot, req.file_index, req.base_layer, req.index, req.length,
-    });
-}
-
-/// Send a hash reject message (echo back the request parameters).
-pub fn sendHashReject(self: anytype, slot: u16, req: hash_exchange.HashRequest) void {
-    const reject_payload = hash_exchange.encodeHashRequest(req);
-    submitMessage(self, slot, hash_exchange.msg_hash_reject, &reject_payload) catch {};
 }
 
 // ── Tests ────────────────────────────────────────────────

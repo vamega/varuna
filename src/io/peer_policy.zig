@@ -10,7 +10,6 @@ const PeerState = @import("event_loop.zig").PeerState;
 const TorrentContext = @import("event_loop.zig").TorrentContext;
 const max_peers = @import("event_loop.zig").max_peers;
 const protocol = @import("protocol.zig");
-const MerkleCache = @import("../torrent/merkle_cache.zig").MerkleCache;
 const Hasher = @import("hasher.zig").Hasher;
 const utp_handler = @import("utp_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
@@ -974,7 +973,7 @@ pub fn expectedHash(tc: *const TorrentContext, piece_index: u32) ?struct { [20]u
     if (layout.version != .v2) return .{ (layout.pieceHash(piece_index) catch return null)[0..20].*, .{} };
     // A torrent from a magnet link has the hashes from the peers, if at all.
     const known = (layout.v2PieceHash(piece_index) catch null) orelse
-        if (tc.leaf_hashes) |leaf_hashes| leaf_hashes.get(piece_index) else null;
+        if (tc.missing_hashes) |missing| missing.get(piece_index) else null;
     return .{
         @splat(0),
         .{
@@ -1268,73 +1267,6 @@ pub fn processHashResults(self: anytype) void {
     }
     // Results are already swapped out of the hasher -- no clearResults needed.
     self.hash_result_swap.clearRetainingCapacity();
-}
-
-/// Process completed Merkle tree building results from the background hasher.
-/// Called each tick from the event loop, after processHashResults.
-pub fn processMerkleResults(self: anytype) void {
-    const h = self.hasher orelse return;
-    const merkle_results = h.drainMerkleResultsInto(&self.merkle_result_swap);
-
-    for (merkle_results) |result| {
-        const tc = self.getTorrentContext(result.torrent_id) orelse {
-            if (result.piece_hashes) |hashes| self.allocator.free(hashes);
-            continue;
-        };
-
-        const mc = tc.merkle_cache orelse {
-            if (result.piece_hashes) |hashes| self.allocator.free(hashes);
-            continue;
-        };
-
-        // Collect pending requests for this file
-        var pending_reqs = std.ArrayList(MerkleCache.PendingHashRequest).empty;
-        defer pending_reqs.deinit(self.allocator);
-        mc.takePendingRequests(result.file_index, &pending_reqs);
-
-        if (result.piece_hashes) |piece_hashes| {
-            defer self.allocator.free(piece_hashes);
-
-            // Build and cache the Merkle tree
-            const tree = mc.buildAndCache(result.file_index, piece_hashes) catch |err| {
-                log.debug("merkle: failed to build tree for file {d}: {s}", .{
-                    result.file_index, @errorName(err),
-                });
-                // Send hash reject to all pending requesters
-                for (pending_reqs.items) |pending| {
-                    // Check that the peer is still connected
-                    if (self.peers[pending.slot].state == .free) continue;
-                    if (self.peers[pending.slot].torrent_id != result.torrent_id) continue;
-                    protocol.sendHashReject(self, pending.slot, pending.request);
-                }
-                continue;
-            };
-
-            log.debug("merkle: built tree for file {d}, serving {d} pending request(s)", .{
-                result.file_index, pending_reqs.items.len,
-            });
-
-            // Serve all pending requests from the now-cached tree
-            for (pending_reqs.items) |pending| {
-                // Check that the peer is still connected and belongs to same torrent
-                if (self.peers[pending.slot].state == .free) continue;
-                if (self.peers[pending.slot].torrent_id != result.torrent_id) continue;
-                protocol.sendHashesFromTree(self, pending.slot, tree, pending.request);
-            }
-        } else {
-            // Build failed -- reject all pending requests
-            log.debug("merkle: async hash build failed for file {d}, rejecting {d} request(s)", .{
-                result.file_index, pending_reqs.items.len,
-            });
-            for (pending_reqs.items) |pending| {
-                if (self.peers[pending.slot].state == .free) continue;
-                if (self.peers[pending.slot].torrent_id != result.torrent_id) continue;
-                protocol.sendHashReject(self, pending.slot, pending.request);
-            }
-        }
-    }
-
-    self.merkle_result_swap.clearRetainingCapacity();
 }
 
 // ── Peer timeout ───────────────────────────────────────
@@ -2759,11 +2691,6 @@ const V2Fixture = struct {
     }
 
     fn deinit(self: *V2Fixture, allocator: std.mem.Allocator) void {
-        // removeTorrent frees `tc.leaf_hashes` (and merkle_cache, etc.)
-        // explicitly. EL.deinit's Phase 3 only cleans pex_state,
-        // web_seed_manager, peer_slots — not leaf_hashes — so removing
-        // first is the lowest-risk way to avoid a leak in the leaf-hash
-        // tests below without touching event_loop.zig deinit ordering.
         self.el.removeTorrent(0);
         self.el.deinit();
         allocator.destroy(self.el);
@@ -2780,7 +2707,6 @@ const V2Fixture = struct {
 test "a v2 piece is accepted only with its hash" {
     const allocator = std.testing.allocator;
     const merkle = @import("../torrent/merkle.zig");
-    const LeafHashStore = @import("../torrent/leaf_hashes.zig").LeafHashStore;
     const start = "d4:infod9:file treed1:ad0:d6:length";
     const end = "eee4:name1:a12:piece lengthi16384ee";
     const good = merkle.pieceHash("hello", 1);
@@ -2805,10 +2731,9 @@ test "a v2 piece is accepted only with its hash" {
         defer fx.deinit(allocator);
         const tc = fx.el.getTorrentContext(0).?;
         if (case.from_peer) |hash| {
-            const store = try allocator.create(LeafHashStore);
-            store.* = try .init(allocator, 2);
-            store.leaves[case.piece] = hash;
-            tc.leaf_hashes = store;
+            const missing = tc.missing_hashes.?;
+            missing.hashes[case.piece] = hash;
+            try missing.known.set(case.piece);
         }
 
         const peer = &fx.el.peers[0];
