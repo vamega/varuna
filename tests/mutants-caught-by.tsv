@@ -111,6 +111,7 @@ dht-searches-saved-at-exit-only	tests.all	restore_test.test.a restart goes on wi
 dht-speed-does-not-follow	src.root	dht.dht.test.DhtEngine announcePeer fans out to v1 and v2 hashes
 dht-speed-forgets-extra-turns	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-speed-without-maximum	tests.all	dht_many_torrents_test.test.the user limits the speed
+dht-token-in-a-copy	src.root	dht.lookup.test.the token of a node lies in the lookup
 dht-waiting-search-forgotten	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
 dht-without-packet-limit	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
