@@ -931,6 +931,21 @@ test "one uTP peer after the other gets our metadata size and bitfield" {
     }
 }
 
+test "a uTP peer is shown one piece after the other while we super-seed" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    try el.enableSuperSeed(seeder.torrent_id);
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    receiveTestPacket(el, TestClient.remote, .st_data, 101, 2, 0, &pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q')));
+    var sent: std.ArrayList(u8) = .empty;
+    defer sent.deinit(std.testing.allocator);
+    for (el.utp_send_queue.items) |*packet| try sent.appendSlice(std.testing.allocator, packet.data[utp_mod.Header.size..packet.len]);
+    // The only piece, then the unchoke.
+    try std.testing.expect(std.mem.endsWith(u8, sent.items, "\x00\x00\x00\x05\x04\x00\x00\x00\x00" ++ "\x00\x00\x00\x01\x01"));
+    try std.testing.expectEqual(null, std.mem.find(u8, sent.items, "\x00\x00\x00\x02\x05\x80"));
+}
+
 test "a uTP peer may send a keep-alive and a message in one packet" {
     const seeder = try TestSeeder.create();
     defer seeder.destroy();

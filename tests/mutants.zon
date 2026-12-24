@@ -1762,6 +1762,48 @@
         .new = "if (skipped == null and index > 99999) skipped = index;",
     },
     .{
+        .name = "super-seed-forgotten-over-utp",
+        .file = "src/io/peer_steps.zig",
+        .old = "if (have.startSuperSeeding(self, slot)) return showFirstPieces(self, slot, .inbound_bitfield_send);",
+        .new = "if (self.peers[slot].transport == .tcp and have.startSuperSeeding(self, slot)) return showFirstPieces(self, slot, .inbound_bitfield_send);",
+    },
+    .{
+        .name = "super-seed-dialed-peer-sees-all",
+        .file = "src/io/peer_steps.zig",
+        .old = "if (have.startSuperSeeding(self, slot)) return showFirstPieces(self, slot, .outbound_bitfield_send);",
+        .new = "",
+    },
+    .{
+        .name = "super-seed-with-missing-pieces",
+        .file = "src/io/have.zig",
+        .old = "if (pieces.count < pieces.piece_count) return false;",
+        .new = "",
+    },
+    .{
+        .name = "super-seed-ends-with-pause",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "                self.applyFirstLastPiecePrio();\n                self.applySuperSeeding();\n",
+        .new = "                self.applyFirstLastPiecePrio();\n",
+    },
+    .{
+        .name = "super-seed-end-not-told",
+        .file = "src/io/have.zig",
+        .old = "if (!pieces.has(piece) or shown.has(piece)) continue;",
+        .new = "if (pieces.has(piece)) continue;",
+    },
+    .{
+        .name = "super-seed-shown-what-it-has",
+        .file = "src/io/protocol.zig",
+        .old = "            // It may have what we chose to show to it.\n            _ = have.showNextPieces(self, slot) catch return self.removePeer(slot);\n",
+        .new = "",
+    },
+    .{
+        .name = "have-not-told-to-super-seeder",
+        .file = "src/io/have.zig",
+        .old = "    for (pieces) |piece| {\n        buf",
+        .new = "    for (pieces) |piece| {\n        if (el.peers[slot].availability) |theirs| if (theirs.has(piece)) continue;\n        buf",
+    },
+    .{
         .name = "utp-rest-of-packet-lost",
         .file = "src/io/utp_handler.zig",
         .old = "        rest = rest[n..];\n        peer_steps",

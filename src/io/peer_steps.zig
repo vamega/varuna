@@ -15,6 +15,7 @@ const mse = @import("../crypto/mse.zig");
 const types = @import("types.zig");
 const Peer = types.Peer;
 const PeerState = types.PeerState;
+const have = @import("have.zig");
 const protocol = @import("protocol.zig");
 const peer_handler = @import("peer_handler.zig");
 const utp_handler = @import("utp_handler.zig");
@@ -243,6 +244,7 @@ fn goActive(self: anytype, slot: u16) void {
 /// other side becomes interested only if it learns what we have. It gets no unchoke:
 /// the choker decides about that.
 fn sendOutboundBitfieldThenInterested(self: anytype, slot: u16) void {
+    if (have.startSuperSeeding(self, slot)) return showFirstPieces(self, slot, .outbound_bitfield_send);
     if (completePieces(self, slot)) |pieces| if (pieces.count > 0) {
         return sendInState(self, slot, .outbound_bitfield_send, 5, pieces.bits);
     };
@@ -258,19 +260,21 @@ fn sendInterestedAndGoActive(self: anytype, slot: u16) void {
     goActive(self, slot);
 }
 
-/// To an inbound peer. In super-seed mode (BEP 16) it gets a HAVE of one piece
-/// instead of the bitfield, so that we control which pieces each peer sees.
+/// To an inbound peer.
 fn sendInboundBitfieldOrUnchoke(self: anytype, slot: u16) void {
-    const peer = &self.peers[slot];
-    if (peer.transport == .tcp) if (self.getTorrentContext(peer.torrent_id)) |tc| if (tc.super_seed) |ss| {
-        ss.addPeer(slot);
-        const piece = ss.pickPieceForPeer(slot, peer.availability) orelse return sendFirstUnchoke(self, slot);
-        var payload: [4]u8 = undefined;
-        std.mem.writeInt(u32, &payload, piece, .big);
-        return sendInState(self, slot, .inbound_bitfield_send, 4, &payload);
-    };
+    if (have.startSuperSeeding(self, slot)) return showFirstPieces(self, slot, .inbound_bitfield_send);
     if (completePieces(self, slot)) |pieces| return sendInState(self, slot, .inbound_bitfield_send, 5, pieces.bits);
     sendFirstUnchoke(self, slot);
+}
+
+/// BEP 16: a few HAVEs take the place of the bitfield, so that we control which
+/// pieces each peer sees.
+fn showFirstPieces(self: anytype, slot: u16, state: PeerState) void {
+    self.peers[slot].state = state;
+    // A peer that knows nothing is always shown a piece.
+    const any = have.showNextPieces(self, slot) catch false;
+    if (!any) return self.removePeer(slot);
+    sentAtOnce(self, slot);
 }
 
 fn sendFirstUnchoke(self: anytype, slot: u16) void {

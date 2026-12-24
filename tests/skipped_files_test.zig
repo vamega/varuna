@@ -428,10 +428,10 @@ test "a recheck keeps the pieces that arrive after it looked for them" {
     try w.expectWholeTorrent();
     try testing.expectEqual(downloaded, w.session.getStats().total_downloaded);
     try testing.expectEqual(2, w.el.peer_count);
-    try testing.expectEqual(0b1111_1110, leecher.told.mask);
+    try testing.expectEqual(0b1111_1111, leecher.told.mask);
 }
 
-test "peers are told about each new piece that they do not have" {
+test "peers are told about each new piece, but not one that has everything" {
     var w: World = undefined;
     try w.init();
     try w.open(normal);
@@ -443,7 +443,7 @@ test "peers are told about each new piece that they do not have" {
     const seeder = w.last_peer;
     try w.pump(40);
     try w.expectWholeTorrent();
-    try testing.expectEqual(0b1110_1110, leecher.told.mask);
+    try testing.expectEqual(0b1111_1111, leecher.told.mask);
     try testing.expectEqual(0, seeder.told.mask);
 }
 
@@ -610,6 +610,28 @@ test "a full queue only delays the space" {
     try w.expectSpace(.allocating);
     try w.pump(2);
     try w.expectSpace(.allocated);
+}
+
+test "super-seeding goes on after a pause" {
+    var w: World = undefined;
+    try w.init();
+    try w.open(normal);
+    defer w.deinit();
+    try w.connect(&all_pieces);
+    try w.pump(40);
+    try w.expectWholeTorrent();
+    w.session.setSuperSeeding(true);
+    for (0..2) |i| {
+        if (i > 0) {
+            w.session.pause();
+            try w.pump(5);
+            try w.restart();
+            try w.pump(5);
+        }
+        try w.connect(&.{0});
+        try w.pump(10);
+        try testing.expectEqual(2, w.last_peer.told.count());
+    }
 }
 
 test "a file that is wanted during a pause has its space after the start" {

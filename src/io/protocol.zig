@@ -16,6 +16,7 @@ const policy = @import("peer_policy.zig");
 const hash_messages = @import("hash_messages.zig");
 const seed_handler = @import("seed_handler.zig");
 const utp_handler = @import("utp_handler.zig");
+const have = @import("have.zig");
 
 // ── Peer wire protocol message processing ─────────────────
 
@@ -99,13 +100,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     // BEP 16: track piece distribution for super-seeding
                     if (tc.super_seed) |ss| {
                         if (is_new) ss.recordPeerHave(piece_index);
-                        // After a peer reports having a piece, send them
-                        // the next piece they should download.
-                        if (ss.pickPieceForPeer(slot, peer.availability)) |next_piece| {
-                            var have_payload: [4]u8 = undefined;
-                            std.mem.writeInt(u32, &have_payload, next_piece, .big);
-                            submitMessage(self, slot, 4, &have_payload) catch {};
-                        }
+                        _ = have.showNextPieces(self, slot) catch return self.removePeer(slot);
                     }
                     maybeSendInterested(self, slot, tc);
                 }
@@ -141,6 +136,8 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 if (tc_bf.piece_tracker) |pt| pt.addBitfieldAvailability(bf);
             }
             peer.availability_known = true;
+            // It may have what we chose to show to it.
+            _ = have.showNextPieces(self, slot) catch return self.removePeer(slot);
             maybeSendInterested(self, slot, tc_bf);
             self.markIdle(slot);
             hash_messages.ask(self, slot);

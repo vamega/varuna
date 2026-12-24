@@ -886,6 +886,10 @@ pub fn EventLoopOf(comptime IO: type) type {
                     }
                     tc.pending_resume_durability.deinit(self.allocator);
                     tc.durable_resume_pieces.deinit(self.allocator);
+                    if (tc.super_seed) |ss| {
+                        ss.deinit();
+                        self.allocator.destroy(ss);
+                    }
                     tc.new_pieces.deinit(self.allocator);
                     tc.peer_candidates.deinit(self.allocator);
                     tc.peer_slots.deinit(self.allocator);
@@ -3158,6 +3162,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const sess = tc.session orelse return error.NoSession;
 
             const ss = try self.allocator.create(SuperSeedState);
+            errdefer self.allocator.destroy(ss);
             ss.* = try SuperSeedState.init(self.allocator, try sess.metainfo.pieceCount());
             tc.super_seed = ss;
         }
@@ -3165,11 +3170,15 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Disable BEP 16 super-seeding for a torrent.
         pub fn disableSuperSeed(self: *Self, torrent_id: TorrentId) void {
             const tc = self.getTorrentContext(torrent_id) orelse return;
-            if (tc.super_seed) |ss| {
-                ss.deinit();
-                self.allocator.destroy(ss);
-                tc.super_seed = null;
-            }
+            const ss = tc.super_seed orelse return;
+            // First, because a peer that cannot be told is removed.
+            tc.super_seed = null;
+            var peers = ss.advertised.iterator();
+            while (peers.next()) |peer| have.tellTheRest(self, peer.key_ptr.*, tc.complete_pieces.?, peer.value_ptr) catch {
+                self.removePeer(peer.key_ptr.*);
+            };
+            ss.deinit();
+            self.allocator.destroy(ss);
         }
 
         /// Check if super-seeding is enabled for a torrent.
