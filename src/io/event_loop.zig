@@ -2171,6 +2171,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn removePeer(self: *Self, slot: u16) void {
             const peer = &self.peers[slot];
             if (peer.state == .disconnecting) return;
+            // Tells how far a peer came that is in no list when somebody looks.
+            log.debug("slot {d}: closing the {t} {t} connection with {f} in {t}", .{ slot, peer.mode, peer.transport, peer.address, peer.state });
             self.slot_generations[slot] +%= 1;
             self.endHalfOpen(peer);
             // Detach from DownloadingPiece (releases requested blocks, manages lifecycle)

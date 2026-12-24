@@ -139,6 +139,9 @@ mse-initial-payload-ignored	tests.all	peer_rules_test.test.an encrypted connecti
 mse-key-in-pieces	src.root	crypto.mse.test.MseInitiator and MseResponder full async handshake completes
 mse-key-taken-for-plaintext	src.root	crypto.mse.test.only the whole protocol name is proof of a plaintext handshake
 mse-keyA-keyB-swapped	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
+mse-metadata-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
+mse-peer-dialed-for-ever-for-a-new-key	tests.all	magnet_test.test.a peer that spoils every key is not dialed for ever
+mse-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
 mse-rc4-discard-768	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input

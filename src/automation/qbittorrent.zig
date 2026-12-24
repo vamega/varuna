@@ -111,8 +111,8 @@ fn runCell(shell: *Shell, cell: Cell) !void {
     shell.removeTree(dir);
 }
 
-/// Prints what both sides know of the tracker and of each other. The logs do not
-/// tell why two peers never met.
+/// Prints what both sides know of the tracker and of each other. varuna logs at
+/// which step it closed a connection, but not what qBittorrent knows.
 fn printConnections(shell: *Shell, qbt: *Client, node: *Node) void {
     const qbt_hash = if (qbt.torrent()) |torrent| torrent.hash else |_| "";
     const sides = [_]struct { name: []const u8, port: u16, sid: []const u8, hash: []const u8 }{

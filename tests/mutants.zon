@@ -2019,4 +2019,22 @@
         .old = "if (piece < file.end_piece_exclusive and !complete.has(@intCast(piece))) return false;",
         .new = "_ = piece;",
     },
+    .{
+        .name = "mse-peer-not-dialed-again-for-a-new-key",
+        .file = "src/io/peer_handler.zig",
+        .old = "if (mi.needsNewKey() and !peer.mse_has_new_key) {",
+        .new = "if (mi.needsNewKey() and peer.mse_has_new_key) {",
+    },
+    .{
+        .name = "mse-metadata-peer-not-dialed-again-for-a-new-key",
+        .file = "src/io/metadata_handler.zig",
+        .old = "if (handshake.needsNewKey() and !slot.has_new_key)",
+        .new = "if (handshake.needsNewKey() and slot.has_new_key)",
+    },
+    .{
+        .name = "mse-peer-dialed-for-ever-for-a-new-key",
+        .file = "src/io/metadata_handler.zig",
+        .old = "slot.has_new_key = true;",
+        .new = "slot.has_new_key = false;",
+    },
 }

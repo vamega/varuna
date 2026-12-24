@@ -29,7 +29,7 @@ pub const Listener = struct {
 
 /// Connections that a test server has accepted, with what it has read.
 pub const Connections = struct {
-    const Conn = struct { fd: posix.fd_t = -1, buf: [4096]u8 = undefined, len: usize = 0, greeted: bool = false, answered: bool = false, responder: ?mse.MseResponderHandshake = null, wanted: []u8 = &.{}, crypto: ?mse.PeerCrypto = null };
+    const Conn = struct { fd: posix.fd_t = -1, number: u32 = 0, buf: [4096]u8 = undefined, len: usize = 0, greeted: bool = false, answered: bool = false, responder: ?mse.MseResponderHandshake = null, wanted: []u8 = &.{}, crypto: ?mse.PeerCrypto = null };
 
     listener: Listener,
     all: [16]Conn = @splat(.{}),
@@ -50,6 +50,7 @@ pub const Connections = struct {
         for (&self.all) |*conn| {
             if (conn.fd < 0) {
                 conn.fd = posix.accept(self.listener.fd, null, null, posix.SOCK.NONBLOCK) catch continue;
+                conn.number = self.accepted;
                 self.accepted += 1;
             }
             const n = posix.recv(conn.fd, conn.buf[conn.len..], 0) catch continue;
@@ -121,6 +122,20 @@ pub const Tracker = struct {
     }
 };
 
+/// Our public key for a shared secret with a zero byte in front.
+fn keyForShortSecret(other_public: [mse.dh_key_size]u8) [mse.dh_key_size]u8 {
+    const prime: mse.U768 = .fromBytes(mse.dh_prime_bytes);
+    const other: mse.U768 = .fromBytes(other_public);
+    // The private key is 1, 2, 3 and so on.
+    var public: mse.U768 = .fromU64(2);
+    var secret = other;
+    while (secret.toBytes()[0] != 0) {
+        public = mse.U768.mulMod(public, .fromU64(2), prime);
+        secret = mse.U768.mulMod(secret, other, prime);
+    }
+    return public.toBytes();
+}
+
 pub const Peer = struct {
     server: Connections,
     info: []const u8,
@@ -136,6 +151,10 @@ pub const Peer = struct {
     /// Those that it knows.
     hashes: [1][20]u8 = .{@splat(0)},
     random: varuna.runtime.Random = .simRandom(1),
+    /// The connections, from bit 0 on, that get a shared secret which starts with
+    /// a zero byte. Like libtorrent, the peer then finds no torrent and hangs up.
+    short_secrets: u16 = 0,
+    encrypted: u32 = 0,
 
     const Stage = enum { handshake, extension_handshake, piece, never };
     const their_id = 7;
@@ -181,6 +200,7 @@ pub const Peer = struct {
         if (conn.responder == null) {
             if (conn.len < 20) return false;
             if (isHandshake(conn)) return error.NotEncrypted;
+            if (self.short_secrets >> @intCast(conn.number) & 1 == 1) return sendKeyForShortSecret(conn);
             conn.responder = .init(&self.random, &self.hashes, .forced);
             conn.wanted = conn.responder.?.start().recv;
         }
@@ -196,6 +216,7 @@ pub const Peer = struct {
                     continue :next responder.feedSend();
                 },
                 .complete => {
+                    self.encrypted += 1;
                     conn.crypto = responder.result();
                     conn.crypto.?.decryptBuf(conn.buf[0..conn.len]);
                     return true;
@@ -203,6 +224,16 @@ pub const Peer = struct {
                 .failed => return error.MseFailed,
             }
         }
+        return false;
+    }
+
+    fn sendKeyForShortSecret(conn: *Connections.Conn) !bool {
+        if (conn.answered) return error.TorrentNotFound;
+        if (conn.len < mse.dh_key_size) return false;
+        const dialed: [mse.dh_key_size]u8 = conn.buf[0..mse.dh_key_size].*;
+        try send(conn, &keyForShortSecret(dialed));
+        conn.answered = true;
+        conn.len = 0;
         return false;
     }
 
