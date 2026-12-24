@@ -238,7 +238,10 @@ pub const Run = struct {
         if (r.boolean()) {
             self.stranger = seed_mod.Seed.create(w, "stranger", rumour[0..4].*, 0, w.between(5 * ms, 400 * ms));
             self.stranger.?.observe = onObserved;
-            if (r.boolean()) self.dht = Dht.create(w, rumour, onSearch);
+            if (r.boolean()) {
+                self.dht = Dht.create(w, rumour, onSearch);
+                if (!quiet and r.boolean()) self.dht.?.silence(w.between(sec, 200 * sec));
+            }
         }
         self.banned_since = alloc([]u64, self.daemons.len);
         self.wrong_blocks = alloc([]u32, self.daemons.len);
@@ -255,7 +258,7 @@ pub const Run = struct {
                 .listen_for_peers = r.uintLessThan(u8, 4) != 0,
                 .utp = false,
                 .queueing = r.uintLessThan(u8, 4) == 0,
-                .dht = if (self.dht) |dht| gpa.dupe(net.Address, &.{dht.first()}) catch @panic("OOM") else &.{},
+                .dht = if (self.dht != null) &Dht.first else &.{},
             }, options.db_dir);
             d.*.disk.onOutcome = onDisk;
             for (foreign_files) |path| d.*.disk.putFile(path, path);

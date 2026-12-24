@@ -113,6 +113,8 @@ pub const Counter = enum {
     gossip,
     dht_queries,
     dht_searches,
+    /// In runs in which the DHT was silent at first.
+    dht_late_searches,
     /// Requests to a peer that only PEX and the DHT know, for public torrents.
     strangers_asked,
     private_downloads,
