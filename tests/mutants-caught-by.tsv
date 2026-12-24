@@ -33,6 +33,7 @@ dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that st
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
+dht-engine-used-after-exit	tests.all	event_loop_health_test.test.a DHT message that arrives during the exit does not reach the engine
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
@@ -117,6 +118,7 @@ next-request-over-this-one	tests.properties.all	fragments.test.requests to the A
 no-completed-after-recheck	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 no-sync-at-exit	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 no-sync-at-pause	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
+one-silence-drops-all-requests	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 outbound-infohash-unchecked	tests.all	peer_rules_test.test.a peer we dialed must answer with our info-hash
 padding-is-a-file	src.root	torrent.metainfo.test.padding files are not files
 padding-not-zeroed	tests.all	padding_files_test.test.a peer gets pieces with padding, and does not write the padding
@@ -181,6 +183,8 @@ short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limi
 silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent tracker holds up nobody but itself
 silent-tracker-takes-all-slots	src.root	io.request_queue.test.servers take turns, and a silent one gets one request
 simultaneous-mappings-leak	tests.all	io_backend_parity_test.test.two first reads of a file leave one mapping
+small-dht-bootstraps-all-the-time	tests.all	dht_few_nodes_test.test.a DHT with less than eight nodes is searched, and is not asked for more all the time
+small-dht-never-searched	tests.all	dht_few_nodes_test.test.a DHT with less than eight nodes is searched, and is not asked for more all the time
 smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-attr-missing-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-inverted	src.root	net.smart_ban.test.smart ban: records and matches block hashes for failed then passed piece
@@ -202,6 +206,7 @@ torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does
 tracker-order-ignored	src.root	io.request_queue.test.requests with the same order go to a server one after the other
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
+udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 unchoke-slowest	src.root	io.peer_policy.test.recalculateUnchokes unchokes top peers by download speed
 undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 unsent-request-keeps-block	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
