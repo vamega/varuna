@@ -237,8 +237,9 @@ pub const Lookup = struct {
     }
 
     /// Get token for a specific node (saved from get_peers response).
+    /// It lies in the lookup.
     pub fn getToken(self: *const Lookup, id: NodeId) ?[]const u8 {
-        for (self.candidates[0..self.candidate_count]) |c| {
+        for (self.candidates[0..self.candidate_count]) |*c| {
             if (std.mem.eql(u8, &c.info.id, &id) and c.token_len > 0) {
                 return c.token.?[0..c.token_len];
             }
@@ -481,4 +482,16 @@ test "candidate deduplication" {
     lk.addCandidate(info);
     lk.addCandidate(info); // duplicate
     try std.testing.expectEqual(@as(usize, 1), lk.candidate_count);
+}
+
+test "the token of a node lies in the lookup" {
+    var lk = Lookup.init(@splat(0), .get_peers);
+    const id: NodeId = @splat(1);
+    lk.addCandidate(.{ .id = id, .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881) });
+    lk.handleResponse(id, null, null, "a token");
+
+    const token = lk.getToken(id).?;
+    // Not in a copy on the stack, which the next call overwrites.
+    try std.testing.expectEqual(@as([*]const u8, &lk.candidates[0].token.?), token.ptr);
+    try std.testing.expectEqualStrings("a token", token);
 }

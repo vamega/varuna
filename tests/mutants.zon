@@ -3063,4 +3063,10 @@
         .old = "all[1] else null",
         .new = "all[0] else null",
     },
+    .{
+        .name = "dht-token-in-a-copy",
+        .file = "src/dht/lookup.zig",
+        .old = ") |*c| {\n            if (std.mem.eql(u8, &c.info.id, &id) and c.token_len > 0)",
+        .new = ") |c| {\n            if (std.mem.eql(u8, &c.info.id, &id) and c.token_len > 0)",
+    },
 }

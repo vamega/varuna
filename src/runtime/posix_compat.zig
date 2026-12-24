@@ -499,6 +499,7 @@ pub fn sched_yield() void {
 }
 
 pub fn getenv(name: []const u8) ?[]const u8 {
+    if (comptime sim != null) return null;
     if (builtin.link_libc) {
         var i: usize = 0;
         while (std.c.environ[i]) |entry_z| : (i += 1) {

@@ -40,9 +40,14 @@ const usage =
     \\  --pick                with --seeds: name few and short seeds in which every
     \\                        kind of event happens at least twice
     \\  --twice               run each seed twice and compare the runs
-    \\  --hashes              with --seeds: print the trace hash of each seed, to
-    \\                        compare two machines or two builds
+    \\  --hashes              with --seeds: print the trace hash of each seed
+    \\  --against FILE        run the seeds of FILE, which holds what `--hashes` printed
+    \\                        on another machine or for another build, and name those
+    \\                        that run differently here
     \\  --verbose             print everything as it happens
+    \\  --events              print each event that the hash is made of: time, kind and
+    \\                        two numbers. The first line that differs between two
+    \\                        machines shows where they part.
     \\
 ;
 
@@ -64,7 +69,10 @@ const Args = struct {
     known: Known = .{},
     twice: bool = false,
     hashes: bool = false,
+    /// Hash and result of each seed elsewhere.
+    against: ?std.AutoArrayHashMapUnmanaged(u64, []const u8) = null,
     verbose: bool = false,
+    events: bool = false,
 };
 
 fn bad(comptime fmt: []const u8, args: anytype) noreturn {
@@ -86,7 +94,7 @@ fn parse(init: std.process.Init.Minimal) Args {
                 return std.fmt.parseInt(u64, text, 0) catch bad("{s}: not a number: {s}", .{ name, text });
             }
         };
-        if (std.mem.eql(u8, arg, "--seed")) out.seed = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--shrink")) out.shrink = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--minutes")) out.minutes = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--jobs")) out.jobs = @max(1, value.int(&it, arg)) else if (std.mem.eql(u8, arg, "--require")) out.require = true else if (std.mem.eql(u8, arg, "--keep-going")) out.keep_going = true else if (std.mem.eql(u8, arg, "--pick")) out.pick = true else if (std.mem.eql(u8, arg, "--twice")) out.twice = true else if (std.mem.eql(u8, arg, "--hashes")) out.hashes = true else if (std.mem.eql(u8, arg, "--verbose")) out.verbose = true else if (std.mem.eql(u8, arg, "--seeds")) {
+        if (std.mem.eql(u8, arg, "--seed")) out.seed = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--shrink")) out.shrink = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--minutes")) out.minutes = value.int(&it, arg) else if (std.mem.eql(u8, arg, "--jobs")) out.jobs = @max(1, value.int(&it, arg)) else if (std.mem.eql(u8, arg, "--require")) out.require = true else if (std.mem.eql(u8, arg, "--keep-going")) out.keep_going = true else if (std.mem.eql(u8, arg, "--pick")) out.pick = true else if (std.mem.eql(u8, arg, "--twice")) out.twice = true else if (std.mem.eql(u8, arg, "--hashes")) out.hashes = true else if (std.mem.eql(u8, arg, "--verbose")) out.verbose = true else if (std.mem.eql(u8, arg, "--events")) out.events = true else if (std.mem.eql(u8, arg, "--seeds")) {
             const text = value.get(&it, arg);
             const dots = std.mem.indexOf(u8, text, "..") orelse {
                 var list: std.ArrayList(u64) = .empty;
@@ -119,6 +127,12 @@ fn parse(init: std.process.Init.Minimal) Args {
             }
         } else if (std.mem.eql(u8, arg, "--all")) {
             inline for (comptime std.meta.fieldNames(Known)) |name| @field(out.known, name) = true;
+        } else if (std.mem.eql(u8, arg, "--against")) {
+            out.against = readHashes(value.get(&it, arg));
+            out.list = out.against.?.keys();
+            out.from = 0;
+            out.to = out.list.?.len - 1;
+            out.keep_going = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
             std.debug.print(usage, .{});
             std.process.exit(0);
@@ -127,9 +141,24 @@ fn parse(init: std.process.Init.Minimal) Args {
     return out;
 }
 
+fn readHashes(path: []const u8) std.AutoArrayHashMapUnmanaged(u64, []const u8) {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |err| bad("--against {s}: {t}", .{ path, err });
+    var out: std.AutoArrayHashMapUnmanaged(u64, []const u8) = .empty;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "HASH ")) continue;
+        const space = std.mem.indexOfScalarPos(u8, line, 5, ' ') orelse bad("--against {s}: {s}", .{ path, line });
+        const seed = std.fmt.parseInt(u64, line[5..space], 10) catch bad("--against {s}: {s}", .{ path, line });
+        out.put(gpa, seed, line[space + 1 ..]) catch @panic("OOM");
+    }
+    if (out.count() == 0) bad("--against {s}: no line of `--hashes`", .{path});
+    return out;
+}
+
 /// In the process of one run: simulate, and print what it covered.
 fn runOne(args: Args, seed: u64, only: ?[]const u32, db_dir: []const u8) void {
-    scenario.Run.execute(.{ .seed = seed, .only = only, .verbose = args.verbose, .db_dir = db_dir, .known = args.known });
+    scenario.Run.execute(.{ .seed = seed, .only = only, .verbose = args.verbose, .events = args.events, .db_dir = db_dir, .known = args.known });
     const w = World.world;
     std.debug.print("RUN {x:0>16} {d} {d}", .{ w.history.final(), w.history_events, (w.now - World.epoch_ns) / World.sec });
     for (w.counters.values) |n| std.debug.print(" {d}", .{n});
@@ -250,8 +279,13 @@ const counters = std.meta.fieldNames(World.Counter);
 const Covered = struct { seed: u64, cost: u64, happened: [counters.len]bool = undefined };
 
 /// Take the seed with the most missing kinds of events for its cost, until
-/// each kind happens in two seeds.
+/// each kind happens in two seeds. Rare kinds break the list most easily.
 fn pick(runs: []Covered) void {
+    for (counters, 0..) |name, i| {
+        var seeds: usize = 0;
+        for (runs) |run| seeds += @intFromBool(run.happened[i]);
+        if (seeds * 50 < runs.len) std.debug.print("rare: {s} in {d} of {d} seeds\n", .{ name, seeds, runs.len });
+    }
     var missing: [counters.len]u8 = @splat(2);
     std.debug.print("--seeds ", .{});
     var first = true;
@@ -297,6 +331,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
     var next = args.from;
     var passed: u64 = 0;
     var failures: u64 = 0;
+    var differ: u64 = 0;
     var virtual: u64 = 0;
     var covered: std.ArrayList(Covered) = .empty;
     var total: [counters.len]u64 = @splat(0);
@@ -318,10 +353,14 @@ fn runMany(args: Args, dir: []const u8) u8 {
         const child = children.swapRemove(at);
         const outcome: Outcome = .of(child, status);
         removeTree(child.dir);
-        if (args.hashes) std.debug.print("HASH {d} {s} {s}\n", .{ child.seed, outcome.hash(), if (outcome.signature.len > 0) outcome.signature else "passed" });
+        const result = std.fmt.allocPrint(gpa, "{s} {s}", .{ outcome.hash(), if (outcome.signature.len > 0) outcome.signature else "passed" }) catch @panic("OOM");
+        if (args.hashes) std.debug.print("HASH {d} {s}\n", .{ child.seed, result });
+        if (args.against) |others| if (!std.mem.eql(u8, others.get(child.seed).?, result)) {
+            differ += 1;
+            std.debug.print("DIFFERS: seed {d}: there {s}, here {s}\n", .{ child.seed, others.get(child.seed).?, result });
+        };
         if (args.twice) {
             // Runs that fail must be the same too, or a seed is no use.
-            const result = std.fmt.allocPrint(gpa, "{s} {s}", .{ outcome.hash(), outcome.signature }) catch @panic("OOM");
             const gop = histories.getOrPut(gpa, child.seed) catch @panic("OOM");
             if (gop.found_existing) {
                 if (!std.mem.eql(u8, gop.value_ptr.*, result)) {
@@ -374,6 +413,13 @@ fn runMany(args: Args, dir: []const u8) u8 {
         for (signatures.values()) |list| printCommand(args, list.items[0], args.only);
     }
     if (args.pick) pick(covered.items);
+    if (args.against != null) {
+        std.debug.print("{d} of {d} seeds run differently here.\n", .{ differ, args.list.?.len });
+        if (differ > 0) {
+            std.debug.print("Run one of them on both with `--seed N --verbose --events`. The first line that differs shows where they part.\n", .{});
+            return 1;
+        }
+    }
     if (args.require and missing) {
         std.debug.print("FAIL: these never happened, so the run proves nothing about them:", .{});
         for (counters, total) |name, n| if (n == 0) std.debug.print(" {s}", .{name});

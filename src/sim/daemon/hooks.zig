@@ -74,6 +74,18 @@ pub const Hooks = struct {
         return disk().free();
     }
 
+    /// The `/etc/resolv.conf` of every host, with one to three name servers.
+    pub fn resolvConf() []const u8 {
+        const all = "nameserver 10.0.7.1\nnameserver 10.0.7.2\nnameserver 10.0.7.3\n";
+        return all[0 .. all.len / 3 * (1 + World.world.seed % 3)];
+    }
+
+    /// The daemon must see nothing of the machine that the simulator runs on,
+    /// or a seed gives another run on another machine.
+    pub fn refuseRealPath(path: []const u8) void {
+        World.world.fail("real-path", "the daemon opens {s} of the real machine", .{path});
+    }
+
     pub fn dropCleanPages(fd: posix.fd_t) void {
         Disk.dropCleanPages(fd);
     }

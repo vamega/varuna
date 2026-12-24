@@ -130,6 +130,7 @@ pub const Dir = struct {
     }
 
     pub fn openDir(self: Dir, sub_path: []const u8, options: OpenOptions) !Dir {
+        if (comptime posix_compat.sim) |s| s.refuseRealPath(sub_path);
         return fromIo(try self.toIo().openDir(io(), sub_path, options));
     }
 
@@ -139,6 +140,7 @@ pub const Dir = struct {
     }
 
     pub fn openFile(self: Dir, sub_path: []const u8, options: OpenFileOptions) !File {
+        if (comptime posix_compat.sim) |s| s.refuseRealPath(sub_path);
         return File.fromIo(try self.toIo().openFile(io(), sub_path, options));
     }
 
@@ -147,6 +149,7 @@ pub const Dir = struct {
     }
 
     pub fn readFileAlloc(self: Dir, allocator: std.mem.Allocator, sub_path: []const u8, max_bytes: usize) ![]u8 {
+        if (comptime posix_compat.sim) |s| s.refuseRealPath(sub_path);
         return self.toIo().readFileAlloc(io(), sub_path, allocator, .limited(max_bytes));
     }
 
@@ -232,10 +235,12 @@ pub fn cwd() Dir {
 }
 
 pub fn openDirAbsolute(absolute_path: []const u8, options: OpenOptions) !Dir {
+    if (comptime posix_compat.sim) |s| s.refuseRealPath(absolute_path);
     return Dir.fromIo(try std.Io.Dir.openDirAbsolute(io(), absolute_path, options));
 }
 
 pub fn openFileAbsolute(absolute_path: []const u8, options: OpenFileOptions) !File {
+    if (comptime posix_compat.sim) |s| s.refuseRealPath(absolute_path);
     return File.fromIo(try std.Io.Dir.openFileAbsolute(io(), absolute_path, options));
 }
 

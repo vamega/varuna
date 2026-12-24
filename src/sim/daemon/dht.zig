@@ -14,7 +14,18 @@ pub const port: u16 = 6881;
 /// Fewer than a bucket of the daemon holds, so there are no others to find.
 pub const count = 3;
 
-const Node = struct { dht: *Dht, host: *World.Host, id: [20]u8 };
+const Node = struct {
+    dht: *Dht,
+    host: *World.Host,
+    id: [20]u8,
+
+    /// What a daemon at this address must announce itself with.
+    fn token(self: *const Node, ip: [4]u8) [8]u8 {
+        var out: [8]u8 = undefined;
+        std.mem.writeInt(u64, &out, std.hash.Wyhash.hash(std.mem.readInt(u32, &ip, .big), &self.id), .big);
+        return out;
+    }
+};
 
 pub const Dht = struct {
     world: *World.World,
@@ -75,9 +86,15 @@ pub const Dht = struct {
             out.print(gpa, "5:nodes{d}:", .{list.len * 26}) catch @panic("OOM");
             for (list) |*o| out.appendSlice(gpa, o) catch @panic("OOM");
         }
-        if (searches) out.print(gpa, "5:token4:abcd6:valuesl6:{s}e", .{&self.peer}) catch @panic("OOM");
+        if (searches) out.print(gpa, "5:token8:{s}6:valuesl6:{s}e", .{ &node.token(ip), &self.peer }) catch @panic("OOM");
         if (searches) w.count(if (self.silent_until > 0) .dht_late_searches else .dht_searches);
-        if (searches or std.mem.eql(u8, query, "announce_peer")) {
+        const announces = std.mem.eql(u8, query, "announce_peer");
+        if (announces) {
+            const token = bencode.dictGet(args, "token").?.bytes;
+            if (!std.mem.eql(u8, token, &node.token(ip))) w.fail("bad-dht-token", "a daemon announces with the token {x}, which this node did not give", .{token});
+            w.count(.dht_announces);
+        }
+        if (searches or announces) {
             const hash = bencode.dictGet(args, "info_hash").?.bytes;
             self.onSearch(ip, hash[0..20].*);
         }

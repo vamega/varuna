@@ -33,6 +33,7 @@ pub const Options = struct {
     /// Do only these operations.
     only: ?[]const u32 = null,
     verbose: bool = false,
+    events: bool = false,
     db_dir: []const u8,
     known: Known = .{},
 };
@@ -179,6 +180,7 @@ pub const Run = struct {
     pub fn execute(options: Options) void {
         const w = World.World.init(options.seed);
         w.verbose = options.verbose;
+        w.show_events = options.events;
         const r = w.rng();
         const known = options.known;
         w.known = known;
@@ -550,6 +552,11 @@ pub const Run = struct {
                 self.change(di, ti, all, .delete);
                 client.post("/api/v2/torrents/delete", "hashes={s}&deleteFiles={}", .{ hash, files });
                 w.count(.deletes);
+                // To start afresh. The daemon may still delete the old files.
+                if (files and r.boolean()) {
+                    self.said(i, "{s} adds {s} again", .{ d.host.name, t.name });
+                    self.add(di, ti, e.path, false);
+                }
             },
             .recheck => {
                 if (!e.present) return;

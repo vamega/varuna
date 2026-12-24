@@ -13,13 +13,15 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 22 short seeds, each twice, about 8 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 20 short seeds, each twice, about 4 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
 | `zig build sim-daemon -- --shrink 42` | Leaves out operations while the same check fails, then prints the short command |
 | `zig build sim-daemon -- --seed 42 --only 3,5 --verbose` | A short run with everything that happens |
 | `zig build sim-daemon -- --seeds 1..400 --pick` | Names few short seeds in which every kind of event happens |
+| `zig build sim-daemon -- --seeds 1..300 --hashes 2> FILE` | A hash of each run, to compare with another machine or build |
+| `zig build sim-daemon -- --against FILE` | Runs the seeds of `FILE` here and names those that run differently |
 
 A failure prints the check, the last events, the settings, the list of
 operations and the command that repeats it. A seed keeps its meaning only while the daemon does the same things
@@ -27,7 +29,17 @@ at the same times, so note the commit with the seed.
 
 **When `test-sim-daemon` says that something never happened**, and the change is
 right, the fixed seeds lost an event because the timing moved. Use `--pick` and
-put the new list into `build.zig`.
+put the new list into `build.zig`. It also names the kinds of events that are
+rare: make those more likely in the scenario, or the list breaks again soon.
+
+**When a seed runs differently on another machine**, the daemon or the simulator
+used something of the machine, or memory that it must not use. Compare the
+output of `--seed N --verbose --events` on both: the first line that differs
+shows where they part. Everything that goes into the hash is there, also the
+contents of segments and datagrams. No hashes are kept in the repository, because
+almost every change to the daemon changes them. Compare on aarch64 and x86_64
+after work on the simulator. The daemon cannot open files of the real machine
+(`refuseRealPath`) and sees no environment variables.
 
 **After a kill in the middle of a change** the daemon may have saved it or not.
 The torrent is then "unsure": what the first list after the restart shows
@@ -94,6 +106,7 @@ magnet links. Some dial the daemons, and they never get better.
 **Private torrents, PEX, DHT.** One torrent in three is private. With PEX and the
 DHT on, a stranger is known only from there: seeds and DHT nodes (`dht.zig`) tell
 about it for every torrent. The DHT has 3 nodes, fewer than a bucket holds.
+They accept an announce only with the token that they gave.
 
 **uTP** (`utp.zig`). Of 8 daemons, 4 use only TCP, 1 takes both, 1 uses only uTP and
 2 dial only over uTP. If all daemons of a run can dial over uTP, two of three seeds

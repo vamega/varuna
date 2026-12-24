@@ -19,6 +19,7 @@ const std = @import("std");
 
 const fs = @import("fs_compat");
 const net = @import("net_compat");
+const posix = @import("posix_compat");
 /// Maximum number of name-servers we will accept from resolv.conf.
 /// glibc itself caps at 3 (`MAXNS` in resolv.h). We allow a few more
 /// for hosts with multi-tunnel + per-link DNS configs without
@@ -100,6 +101,7 @@ pub fn parse(content: []const u8) ResolvConf {
 /// time path is treated like other one-time setup operations
 /// (matches how `PieceStore.init` opens files via `fs`).
 pub fn loadFromFile(path: []const u8) ResolvConf {
+    if (comptime posix.sim) |s| return parse(s.resolvConf());
     var file = fs.openFileAbsolute(path, .{}) catch return defaultFromFallback();
     defer file.close();
 
