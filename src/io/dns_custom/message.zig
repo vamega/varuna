@@ -34,9 +34,7 @@
 //!   answer's question section equals the query's question section
 //!   before accepting any RR — cache-poisoning defense.
 //!
-//! See `docs/custom-dns-design.md` §4 for the full threat model and
-//! `docs/custom-dns-design-round2.md` §6.1 for the bind_device
-//! refinement.
+//! See `docs/custom-dns-design.md` §4 for the full threat model.
 
 const std = @import("std");
 

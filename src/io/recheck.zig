@@ -62,7 +62,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         // Resume fast path
         known_complete: ?*const Bitfield,
-        /// When set, exactly these pieces are read from disk.
+        /// When set, only these pieces are read from disk, and `known_complete` is
+        /// right about the others. The exception is a v2 file without the hashes
+        /// of its pieces, see `reads_whole`.
         candidates: ?*const Bitfield = null,
         v2_files: ?[]V2FileRecheck = null,
 
@@ -112,6 +114,11 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             seen_count: u32 = 0,
             readable: bool = true,
             root_checked: bool = false,
+            is_good: bool = false,
+            /// Only the root is known, so all pieces are read, or none. If one is
+            /// missing for certain, nothing can tell whether those in doubt are
+            /// good, and they count as missing.
+            reads_whole: bool = true,
 
             fn deinit(self: *V2FileRecheck, allocator: std.mem.Allocator) void {
                 if (self.piece_hashes) |hashes| allocator.free(hashes);
@@ -303,6 +310,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 return;
             }
 
+            self.planV2Files();
+
             // Skip known-complete pieces at the front and fill pipeline
             var submitted: u32 = 0;
             while (submitted < max_in_flight and !self.done) {
@@ -315,6 +324,36 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 self.done = true;
                 if (self.on_complete) |cb| cb(self);
             }
+        }
+
+        fn planV2Files(self: *Self) void {
+            const candidates = self.candidates orelse return;
+            for (self.v2_files orelse return) |*file| {
+                if (!file.active) continue;
+                file.reads_whole = candidates.hasAny(file.first_piece, file.first_piece + file.piece_count);
+                for (file.first_piece..file.first_piece + file.piece_count) |i| {
+                    const piece: u32 = @intCast(i);
+                    if (!candidates.has(piece) and !self.isKnown(piece)) file.reads_whole = false;
+                }
+            }
+        }
+
+        fn isKnown(self: *const Self, piece_index: u32) bool {
+            return if (self.known_complete) |known| known.has(piece_index) else false;
+        }
+
+        const NextStep = enum { read, complete, missing };
+
+        fn nextStep(self: *const Self, piece_index: u32) NextStep {
+            const known = self.isKnown(piece_index);
+            const candidates = self.candidates orelse
+                return if (known and self.canTrustKnownCompletePiece(self.known_complete.?, piece_index)) .complete else .read;
+            if (self.v2FileStateIndexForPiece(piece_index)) |i| {
+                if (self.v2_files.?[i].reads_whole) return .read;
+                return if (known and !candidates.has(piece_index)) .complete else .missing;
+            }
+            if (candidates.has(piece_index)) return .read;
+            return if (known) .complete else .missing;
         }
 
         /// One span of the slot's piece is done. When all of them are,
@@ -634,26 +673,14 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             // Find a free slot
             const slot_idx = self.findFreeSlot() orelse return false;
 
-            // Skip known-complete pieces
             while (self.next_piece < self.piece_count) {
-                if (self.known_complete) |kc| {
-                    const reread = if (self.candidates) |c| c.has(self.next_piece) else false;
-                    if (!reread and kc.has(self.next_piece) and self.canTrustKnownCompletePiece(kc, self.next_piece)) {
-                        self.markPieceComplete(self.next_piece);
-                        self.pieces_done += 1;
-                        self.next_piece += 1;
-                        continue;
-                    }
+                switch (self.nextStep(self.next_piece)) {
+                    .read => break,
+                    .complete => self.markPieceComplete(self.next_piece),
+                    .missing => {},
                 }
-                if (self.candidates) |candidates| {
-                    if (!candidates.has(self.next_piece)) {
-                        self.recordV2PieceFailure(self.next_piece);
-                        self.pieces_done += 1;
-                        self.next_piece += 1;
-                        continue;
-                    }
-                }
-                break;
+                self.pieces_done += 1;
+                self.next_piece += 1;
             }
 
             if (self.next_piece >= self.piece_count) return false;
@@ -843,11 +870,24 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 return;
             };
             if (!valid) return;
+            state.is_good = true;
 
             var piece_index = state.first_piece;
             const end = state.first_piece + state.piece_count;
             while (piece_index < end) : (piece_index += 1) {
                 self.markPieceComplete(piece_index);
+            }
+        }
+
+        /// Of a file that is not good because of some piece in doubt.
+        fn keepKnownPieces(self: *Self) void {
+            const candidates = self.candidates orelse return;
+            for (self.v2_files orelse return) |file| {
+                if (!file.active or !file.reads_whole or file.is_good) continue;
+                for (file.first_piece..file.first_piece + file.piece_count) |i| {
+                    const piece: u32 = @intCast(i);
+                    if (self.isKnown(piece) and !candidates.has(piece)) self.markPieceComplete(piece);
+                }
             }
         }
 
@@ -904,6 +944,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     self.pieces_done += 1;
                 }
                 self.done = true;
+                self.keepKnownPieces();
                 for (0..self.piece_count) |i| {
                     const piece_index: u32 = @intCast(i);
                     if (self.written.has(piece_index) and !self.complete_pieces.has(piece_index))

@@ -189,9 +189,12 @@ fn runDaemonWithBackend(
         return err;
     };
 
-    // Apply bind configuration to event loop for outbound peer sockets
-    shared_el.bind_device = cfg.network.bind_device;
-    shared_el.bind_address = cfg.network.bind_address;
+    shared_el.source = varuna.io.bound_socket.Source.init(cfg.network.bind_device, cfg.network.bind_address) catch |err| {
+        // Without it, everything would go out of the default address.
+        std.log.err("{t}: check network.bind_device and network.bind_address", .{err});
+        return err;
+    };
+    logSource(&shared_el.source);
 
     // Apply MSE/PE encryption mode from config
     shared_el.encryption_mode = try varuna.config.parseEncryptionMode(cfg.network.encryption);
@@ -243,12 +246,6 @@ fn runDaemonWithBackend(
         shared_el.startUtpListener() catch |err| {
             try stdout.print("warning: failed to start UDP listener: {s}\n", .{@errorName(err)});
             try stdout.flush();
-            shared_el.dht_engine = null; // Disable DHT if UDP socket failed
-            if (utp_needed) {
-                // Disable uTP directions if UDP socket failed
-                shared_el.transport_disposition.outgoing_utp = false;
-                shared_el.transport_disposition.incoming_utp = false;
-            }
         };
     }
 
@@ -323,35 +320,26 @@ fn runDaemonWithBackend(
 
     // Listen socket for accepting inbound peer connections (created once, shared across torrents).
     // Created at startup so both downloading and seeding torrents can receive inbound connections.
-    var listen_fd: posix.fd_t = -1;
-    var peer_socket_activated = false;
-    if (systemd_fds) |fds| {
-        if (fds.len > 1) {
-            // Second fd is the peer listen socket
-            for (fds[1..]) |fd| {
-                listen_fd = fd;
-                peer_socket_activated = true;
-                break;
+    if (transport_disp.incoming_tcp) {
+        // The second socket from systemd is the one for peers.
+        if (systemd_fds) |fds| if (fds.len > 1) {
+            if (shared_el.source.isSet()) {
+                std.log.warn("the peer socket of systemd is not used, because network.bind_device or network.bind_address is set", .{});
+            } else {
+                try shared_el.ensureAccepting(fds[1]);
             }
-        }
-    }
-    if (listen_fd < 0 and transport_disp.incoming_tcp) {
+        };
         shared_el.startTcpListener() catch |err| {
             try stdout.print("warning: failed to start TCP listener: {s}\n", .{@errorName(err)});
             try stdout.flush();
-            shared_el.transport_disposition.incoming_tcp = false;
         };
-        if (shared_el.listen_fd >= 0) {
-            listen_fd = shared_el.listen_fd;
-        }
     }
-    defer if (listen_fd >= 0 and !peer_socket_activated) posix.close(listen_fd);
+    defer shared_el.stopTcpListener();
 
     // Main loop: tick shared event loop (API CQEs dispatched via shared ring)
     var main_loop = varuna.daemon.main_loop.MainLoopOf(IO){
         .event_loop = shared_el,
         .session_manager = &session_manager,
-        .listen_fd = &listen_fd,
     };
     while (!varuna.io.signal.isShutdownRequested()) {
         if (main_loop.beginDrain()) {
@@ -368,6 +356,17 @@ fn runDaemonWithBackend(
     }
     try stdout.print("\nshutting down...\n", .{});
     try stdout.flush();
+}
+
+fn logSource(source: *const varuna.io.bound_socket.Source) void {
+    if (!source.isSet()) return;
+    std.log.info("all traffic except the WebAPI is bound to {f}", .{source.*});
+    if (source.address) |address| std.log.info("{s} peers, trackers, web seeds and DHT nodes are not contacted, because network.bind_address is of the other family", .{
+        if (address.any.family == posix.AF.INET) "IPv6" else "IPv4",
+    });
+    if (varuna.io.dns.backend_tag == .threadpool) {
+        std.log.warn("the names of trackers and web seeds are looked up by the system, which ignores network.bind_device and network.bind_address. A build with -Ddns=c_ares binds them too", .{});
+    }
 }
 
 // ── Initialization helpers ──────────────────────────────────
@@ -505,15 +504,6 @@ fn initSessionManager(
     sm.disable_trackers = cfg.network.disable_trackers;
     sm.default_announce_interval = cfg.network.default_announce_interval;
     sm.min_announce_interval = cfg.network.min_announce_interval;
-    // Borrow the daemon-lifetime bind_device slice from the config
-    // arena. The HTTP and UDP tracker executors created lazily via
-    // `ensureTrackerExecutor` / `ensureUdpTrackerExecutor` forward
-    // this into their `DnsResolver`, so DNS queries egress through
-    // the configured interface alongside peer / tracker / RPC
-    // traffic. The c-ares DNS backend honors it via a socket
-    // callback; the threadpool backend stores it but cannot apply
-    // it (see `src/io/dns_threadpool.zig` "Known limitation").
-    sm.bind_device = cfg.network.bind_device;
     if (cfg.storage.data_dir) |dir| sm.default_save_path = dir;
     // Apply queue config from TOML
     sm.queue_manager.config = .{

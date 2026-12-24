@@ -1790,9 +1790,11 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
     const sid = try apiLogin(shell, api_port);
 
     // `at_root`: the URL is only the directory that holds the payload.
-    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64, at_root: bool = false, multi_file: bool = false }{
+    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64, at_root: bool = false, multi_file: bool = false, small_files: u32 = 0 }{
         .{ .name = "one file.bin", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true },
         .{ .name = "many files", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true, .multi_file = true },
+        // Over 100 files in each piece.
+        .{ .name = "small files", .bytes = 2048, .max_request = 16 * 1024 * 1024, .at_root = true, .multi_file = true, .small_files = 300 },
         .{ .name = "scenario1.bin", .bytes = 1 * 1024 * 1024, .max_request = 8 * 1024 * 1024 },
         .{ .name = "scenario2.bin", .bytes = 4 * 1024 * 1024, .max_request = 1 * 1024 * 1024 },
         .{ .name = "scenario3.bin", .bytes = 8 * 1024 * 1024, .max_request = 512 * 1024 },
@@ -1806,6 +1808,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
             try shell.makePath(try shell.path(&.{ payload, "sub dir" }));
             try createPatternFile(try shell.path(&.{ payload, "a b.bin" }), scenario.bytes);
             try createPatternFile(try shell.path(&.{ payload, "sub dir", "c&d.bin" }), scenario.bytes + 7);
+            for (0..scenario.small_files) |i| try createPatternFile(try shell.path(&.{ payload, "sub dir", try shell.fmt("{d}", .{i}) }), 1 + i * 7);
         } else try createPatternFile(payload, scenario.bytes);
         const torrent = try shell.path(&.{ work_dir, try shell.fmt("{s}.torrent", .{fs.path.stem(scenario.name)}) });
         const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}", .{ web_seed_port, if (scenario.at_root) "" else scenario.name });

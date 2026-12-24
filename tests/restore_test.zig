@@ -726,11 +726,9 @@ test "pieces that finished just before a pause or an exit are saved as finished"
         }
         if (ending == .exit or ending == .pause_and_exit) {
             defer varuna.io.signal.uninstallForTest();
-            var listen_fd: posix.fd_t = -1;
             var main_loop: varuna.daemon.main_loop.MainLoopOf(varuna.io.backend.RealIO) = .{
                 .event_loop = &daemon.el,
                 .session_manager = &daemon.sm,
-                .listen_fd = &listen_fd,
             };
             daemon.el.draining = true;
             daemon.el.drain_deadline = daemon.el.clock.now() + 20;
@@ -2283,4 +2281,166 @@ test "a link with only a v2 hash becomes a torrent that keeps this hash" {
         try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addMagnet(v1_link, second.path("data"), .{}));
         try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addMagnet(v2_link, second.path("data"), .{}));
     }
+}
+
+test "the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt" {
+    const merkle = varuna.torrent.merkle;
+    const size = 16 * 1024;
+    const file_pieces = 4;
+    for ([_]enum { kill, exit, pause }{ .kill, .exit, .pause }) |ending| {
+        errdefer std.debug.print("ending: {t}\n", .{ending});
+        var world = try World.init();
+        defer world.deinit();
+        const arena = world.arena.allocator();
+
+        const data = try arena.alloc(u8, 2 * file_pieces * size);
+        for (data, 0..) |*byte, i| byte.* = @truncate(i * 31 >> 3);
+        var hashes: [2][file_pieces][32]u8 = undefined;
+        var roots: [2][32]u8 = undefined;
+        for (&hashes, &roots, 0..) |*layer, *root, file| {
+            for (layer, 0..) |*hash, i| hash.* = merkle.hashLeaf(data[(file * file_pieces + i) * size ..][0..size]);
+            root.* = merkle.hashPair(merkle.hashPair(layer[0], layer[1]), merkle.hashPair(layer[2], layer[3]));
+        }
+        const info = try std.fmt.allocPrint(arena, "d9:file treed1:ad0:d6:lengthi65536e11:pieces root32:{s}ee1:bd0:d6:lengthi65536e11:pieces root32:{s}eee4:name2:v212:piece lengthi16384ee", .{ &roots[0], &roots[1] });
+        const metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info});
+        var hash_v2: [32]u8 = undefined;
+        varuna.crypto.Sha256.hash(info, &hash_v2, .{});
+        const info_hash = hash_v2[0..20].*;
+        const hex = std.fmt.bytesToHex(info_hash, .lower);
+        try world.tmp.dir.makePath("data/v2");
+        try world.tmp.dir.writeFile(.{ .sub_path = "data/v2/a", .data = data[0 .. file_pieces * size] });
+        try world.tmp.dir.writeFile(.{ .sub_path = "data/v2/b", .data = data[file_pieces * size ..] });
+        try world.apply(&.{ .{ .add = .{ .torrent = .{
+            .info_hash = info_hash,
+            .source = .{ .metainfo = metainfo },
+            .name = "v2",
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .run_state = .running,
+            .files_created = true,
+        } } }, .{ .pieces_added = .{ .info_hash = info_hash, .pieces = &.{0} } } });
+
+        var daemon = try Daemon.start(&world);
+        try daemon.settle();
+        var session = daemon.sm.sessions.get(&hex).?;
+        const id = session.torrent_id_in_shared.?;
+        const missing = daemon.el.getTorrentContext(id).?.missing_hashes.?;
+        missing.store(.{ .file_index = 0, .first = 0 }, &hashes[0]);
+        // After a kill, only what was saved during the download counts.
+        if (ending == .kill) missing.store(.{ .file_index = 1, .first = 0 }, &hashes[1]);
+        _ = session.piece_tracker.?.completePiece(1, size);
+        try daemon.el.markPieceAwaitingDurability(id, 1);
+        switch (ending) {
+            .kill => {
+                session.persistNewCompletions();
+                daemon.sm.store_writer.?.flush();
+                daemon.kill();
+            },
+            .exit => daemon.stop(),
+            .pause => {
+                try daemon.sm.pauseTorrent(&hex);
+                try daemon.sm.resumeTorrent(&hex);
+            },
+        }
+        if (ending != .pause) daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        session = daemon.sm.sessions.get(&hex).?;
+        try testing.expectEqual(.downloading, session.state);
+        const tracker = &session.piece_tracker.?;
+        try testing.expectEqual(2, tracker.completedCount());
+        try testing.expect(tracker.isPieceComplete(0) and tracker.isPieceComplete(1));
+        const still_missing = daemon.el.getTorrentContext(session.torrent_id_in_shared.?).?.missing_hashes;
+        if (ending == .kill) try testing.expectEqual(null, still_missing) else try testing.expectEqual(hashes[0][1], try session.session.?.layout.v2PieceHash(1));
+        try testing.expectEqual(info_hash, session.info_hash);
+    }
+}
+
+/// Adds a torrent and says whether its files were read past the page cache.
+fn readsPastCache(daemon: *Daemon, world: *World, content: *const Content, place: []const u8) !bool {
+    for (0..1024) |fd| _ = posix.takePageDrop(@intCast(fd));
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path(place), .{});
+    try daemon.settle();
+    const session = try daemon.get(content);
+    try testing.expectEqual(.seeding, session.state);
+    var count: usize = 0;
+    for (session.shared_fds.?) |fd| count += @intFromBool(posix.takePageDrop(fd));
+    try testing.expect(count == 0 or count == files_per_torrent);
+    return count > 0;
+}
+
+fn finishPieceWithoutSync(daemon: *Daemon, content: *const Content) !void {
+    try daemon.el.markPieceAwaitingDurability((try daemon.get(content)).torrent_id_in_shared.?, 0);
+}
+
+test "files that a removed torrent did not sync are read from the disk by the next one" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "suspect");
+    const twin = try Content.initVariant(arena, "suspect", "6:source1:x");
+    try content.write(world.tmp.dir, "data");
+    var daemon = try Daemon.start(&world);
+
+    // Nothing is known to be wrong.
+    try testing.expect(!try readsPastCache(daemon, &world, content, "data"));
+    try daemon.sm.removeTorrent(&content.hex);
+    try testing.expect(!try readsPastCache(daemon, &world, content, "data"));
+
+    try finishPieceWithoutSync(daemon, content);
+    try daemon.sm.removeTorrent(&content.hex);
+    // Another torrent has the same files. It checks only its own, so they stay
+    // suspect for the first one, and also after a restart.
+    try testing.expect(try readsPastCache(daemon, &world, twin, "data"));
+    try daemon.sm.removeTorrent(&twin.hex);
+    daemon.stop();
+    daemon = try Daemon.start(&world);
+    try testing.expect(try readsPastCache(daemon, &world, content, "data"));
+    // Now it has seen the disk.
+    try daemon.sm.removeTorrent(&content.hex);
+    try testing.expect(!try readsPastCache(daemon, &world, content, "data"));
+
+    // A failed sync counts at once, and a move takes the pages with it.
+    const session = try daemon.get(content);
+    daemon.el.getTorrentContext(session.torrent_id_in_shared.?).?.disk.failure = .{ .operation = .sync, .err = error.InputOutput };
+    try daemon.pass();
+    try testing.expectEqual(.@"error", session.state);
+    try testing.expectEqual(1, daemon.sm.suspect_files.entries.items.len);
+    try daemon.sm.setLocation(&content.hex, world.path("other"));
+    try daemon.settle();
+    try testing.expect(!daemon.sm.suspect_files.has(world.path("data"), "suspect/0"));
+    try daemon.sm.removeTorrent(&content.hex);
+    daemon.stop();
+
+    // The pages do not survive a reboot.
+    try world.sql("UPDATE suspect_files SET boot_id = 'before'");
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try testing.expect(!try readsPastCache(daemon, &world, content, "other"));
+    daemon.sm.store_writer.?.flush();
+    var store = try TorrentStore.open(world.db_path);
+    defer store.close();
+    try testing.expectEqual(0, (try store.suspects(arena)).len);
+}
+
+test "a suspect file is forgotten when it is deleted" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "gone");
+    try content.write(world.tmp.dir, "data");
+    var daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    _ = try readsPastCache(daemon, &world, content, "data");
+    daemon.sm.suspect_files.note(content.info_hash, world.path("data"), "gone/0");
+    // A recheck by the user looks at the disk, and that ends it too.
+    for (0..1024) |fd| _ = posix.takePageDrop(@intCast(fd));
+    try daemon.sm.forceRecheck(&content.hex);
+    try daemon.settle();
+    try testing.expect(posix.takePageDrop((try daemon.get(content)).shared_fds.?[0]));
+    try testing.expectEqual(0, daemon.sm.suspect_files.entries.items.len);
+
+    daemon.sm.suspect_files.note(content.info_hash, world.path("data"), "gone/0");
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    try daemon.settle();
+    try testing.expectEqual(0, daemon.sm.suspect_files.entries.items.len);
 }

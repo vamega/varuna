@@ -1294,3 +1294,61 @@ test "a recheck of a hybrid torrent checks both hashes" {
         try std.testing.expectEqual(@as(?anyerror, if (case.outcome == .contradiction) error.ContradictoryHashes else null), result.err);
     }
 }
+
+test "pieces in doubt of a v2 file without its hashes do not cost the others" {
+    const allocator = std.testing.allocator;
+    const size = 16 * 1024;
+    var data: [4 * size]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i * 31 >> 3);
+    var hashes: [4][32]u8 = undefined;
+    for (&hashes, 0..) |*hash, i| hash.* = merkle.hashLeaf(data[i * size ..][0..size]);
+    const root = merkle.hashPair(merkle.hashPair(hashes[0], hashes[1]), merkle.hashPair(hashes[2], hashes[3]));
+    const torrent = try buildSingleFileV2Torrent(allocator, root, "doubt.bin", data.len, size);
+    defer allocator.free(torrent);
+
+    const good = data;
+    var bad_in_doubt = data;
+    bad_in_doubt[2 * size] ^= 1;
+    const Case = struct { file: []const u8, known: []const u32, doubt: []const u32, expected: []const u32 };
+    for ([_]Case{
+        // The root cannot say anything, because piece 3 is missing.
+        .{ .file = &good, .known = &.{ 0, 1 }, .doubt = &.{2}, .expected = &.{ 0, 1 } },
+        .{ .file = &good, .known = &.{ 0, 1 }, .doubt = &.{ 2, 3 }, .expected = &.{ 0, 1, 2, 3 } },
+        .{ .file = &bad_in_doubt, .known = &.{ 0, 1 }, .doubt = &.{ 2, 3 }, .expected = &.{ 0, 1 } },
+        // The file is too short.
+        .{ .file = good[0 .. 3 * size], .known = &.{ 0, 1 }, .doubt = &.{ 2, 3 }, .expected = &.{ 0, 1 } },
+        // Known and in doubt.
+        .{ .file = &bad_in_doubt, .known = &.{ 0, 1, 2, 3 }, .doubt = &.{2}, .expected = &.{ 0, 1, 3 } },
+        // Nothing is in doubt, so nothing is read.
+        .{ .file = &.{}, .known = &.{ 0, 3 }, .doubt = &.{}, .expected = &.{ 0, 3 } },
+    }) |case| {
+        const session = try Session.load(allocator, torrent, "/srv");
+        defer session.deinit(allocator);
+        var sets: [3]Bitfield = undefined;
+        for (&sets, [_][]const u32{ case.known, case.doubt, case.expected }) |*set, pieces| {
+            set.* = try .init(allocator, 4);
+            for (pieces) |piece| try set.set(piece);
+        }
+        defer for (&sets) |*set| set.deinit(allocator);
+
+        const EL = event_loop_mod.EventLoopOf(SimIO);
+        var el = EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0) catch |err|
+            return if (err == error.SystemResources) error.SkipZigTest else err;
+        defer el.deinit();
+        el.hasher = try Hasher.simInit(allocator, 1);
+        try el.io.setFileBytes(50, case.file);
+
+        const Result = struct { pieces: ?u8 = null, bytes: u64 = 0 };
+        var result: Result = .{};
+        try el.startRecheckOf(&session, &.{50}, 0, &sets[0], &sets[1], struct {
+            fn done(recheck: *EL.AsyncRecheck) void {
+                const r: *Result = @ptrCast(@alignCast(recheck.caller_ctx.?));
+                r.* = .{ .pieces = recheck.complete_pieces.bits[0], .bytes = recheck.bytes_complete };
+            }
+        }.done, &result);
+        for (0..128) |_| if (result.pieces == null) try el.tick();
+        el.cancelAllRechecks();
+        try std.testing.expectEqual(sets[2].bits[0], result.pieces.?);
+        try std.testing.expectEqual(case.expected.len * size, result.bytes);
+    }
+}

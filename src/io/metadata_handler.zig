@@ -14,6 +14,7 @@ const mse = @import("../crypto/mse.zig");
 const Random = @import("../runtime/random.zig").Random;
 
 const io_interface = @import("io_interface.zig");
+const bound_socket = @import("bound_socket.zig");
 const backend = @import("backend.zig");
 const RealIO = backend.RealIO;
 const SocketSetupStage = @import("types.zig").SocketSetupStage;
@@ -55,10 +56,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         port: u16,
         is_private: bool,
 
-        /// Interface and local address for the connections, as for all other
-        /// peer connections. Borrowed.
-        bind_device: ?[]const u8 = null,
-        bind_address: ?[]const u8 = null,
+        /// Borrowed, as for all other peer connections.
+        source: ?*bound_socket.Source = null,
         /// As for all other peer connections. A mode that starts with an MSE
         /// handshake needs `random`, which is borrowed.
         encryption_mode: mse.EncryptionMode = .disabled,
@@ -149,6 +148,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             /// Only one op is in flight per slot at a time (the state
             /// machine is fully serial), so a single completion suffices.
             completion: io_interface.Completion = .{},
+            opening: bound_socket.Opening = .{},
             cancel_completion: io_interface.Completion = .{},
             op_in_flight: bool = false,
             cancel_in_flight: bool = false,
@@ -307,7 +307,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             var failed: ?anyerror = null;
             switch (result) {
-                inline .setsockopt, .bind => |r| r catch |err| {
+                .setsockopt => |r| r catch |err| {
                     failed = err;
                 },
                 else => failed = error.UnexpectedSocketSetupCompletion,
@@ -317,14 +317,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     @tagName(slot.socket_setup_stage),
                     @errorName(err),
                 });
-                switch (slot.socket_setup_stage) {
-                    .none, .tcp_nodelay, .rcvbuf, .sndbuf => {},
-                    // Never connect around the interface that the user chose.
-                    .bind_device, .bind_address => {
-                        self.releaseSlot(slot_idx);
-                        return .disarm;
-                    },
-                }
             }
 
             self.submitNextSocketSetup(slot) catch {
@@ -438,11 +430,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .none => .tcp_nodelay,
                 .tcp_nodelay => .rcvbuf,
                 .rcvbuf => .sndbuf,
-                .sndbuf => if (self.bind_device != null)
-                    .bind_device
-                else if (self.bind_address != null) .bind_address else null,
-                .bind_device => if (self.bind_address != null) .bind_address else null,
-                .bind_address => null,
+                .sndbuf => null,
             };
             if (next == null) {
                 try self.submitMetadataConnect(slot);
@@ -480,23 +468,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                         .optval = bytes,
                     }, &slot.completion, self, metadataSocketSetupComplete);
                 },
-                .bind_device => {
-                    const device = self.bind_device.?;
-                    if (device.len == 0 or device.len >= slot.socket_setup_optval.len) return error.InvalidInterfaceName;
-                    @memcpy(slot.socket_setup_optval[0..device.len], device);
-                    slot.socket_setup_optval[device.len] = 0;
-                    try self.io.setsockopt(.{
-                        .fd = slot.fd,
-                        .level = posix.SOL.SOCKET,
-                        .optname = posix.bind_to_device,
-                        .optval = slot.socket_setup_optval[0 .. device.len + 1],
-                    }, &slot.completion, self, metadataSocketSetupComplete);
-                },
-                .bind_address => {
-                    const text = self.bind_address.?;
-                    const addr = net.Address.parseIp4(text, 0) catch try net.Address.parseIp6(text, 0);
-                    try self.io.bind(.{ .fd = slot.fd, .addr = addr }, &slot.completion, self, metadataSocketSetupComplete);
-                },
                 .none => return error.InvalidSocketSetupStage,
             }
         }
@@ -524,7 +495,6 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn connectPeer(self: *Self, slot_idx: u8, peer_idx: u32, is_plaintext: bool) void {
             const addr = self.peers.items[peer_idx];
-            const family: u32 = addr.any.family;
 
             const slot = &self.slots[slot_idx];
             slot.* = Slot{
@@ -553,12 +523,11 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             // metadataSocketComplete chains the connect once the fd is
             // available.
             slot.op_in_flight = true;
-            self.io.socket(
-                .{
-                    .domain = family,
-                    .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-                    .protocol = posix.IPPROTO.TCP,
-                },
+            bound_socket.open(
+                self.io,
+                self.source,
+                &slot.opening,
+                .{ .connect_tcp = addr },
                 &slot.completion,
                 self,
                 metadataSocketComplete,

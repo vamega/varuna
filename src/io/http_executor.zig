@@ -15,6 +15,7 @@ const Url = url_mod.Url;
 const TlsStream = @import("tls.zig").TlsStream;
 const build_options = @import("build_options");
 
+const bound_socket = @import("bound_socket.zig");
 const io_interface = @import("io_interface.zig");
 const backend = @import("backend.zig");
 const RequestQueueOf = @import("request_queue.zig").RequestQueueOf;
@@ -82,6 +83,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         clock: Clock = .real,
         max_response_size: usize,
 
+        source: ?*bound_socket.Source = null,
         dns_resolver: DnsResolver,
         pool: ConnectionPool = .{},
 
@@ -128,6 +130,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             order: u64 = 0,
             url: [max_url_len]u8 = undefined,
             url_len: u16 = 0,
+            /// Instead of `url`. See `initKeepingUrl`.
+            kept_url: ?[]const u8 = null,
             /// `submit` takes the host from the URL. Callers do not set it.
             host: [max_host_len]u8 = undefined,
             host_len: u8 = 0,
@@ -163,8 +167,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return job;
             }
 
+            /// For a URL of any length. Like `body`, it belongs to the caller,
+            /// who keeps it until the request is over.
+            pub fn initKeepingUrl(context: *anyopaque, on_complete: CompletionFn, url: Url) Job {
+                return .{ .context = context, .on_complete = on_complete, .kept_url = url.text };
+            }
+
             pub fn urlSlice(self: *const Job) []const u8 {
-                return self.url[0..self.url_len];
+                return self.kept_url orelse self.url[0..self.url_len];
             }
 
             pub fn hostSlice(self: *const Job) []const u8 {
@@ -224,12 +234,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// Largest reply, headers included, that is held in memory. Trackers
             /// and web seeds are strangers, so it is small by default.
             max_response_size: usize = 8 * 1024 * 1024,
-            /// Optional `SO_BINDTODEVICE` interface name applied to DNS
-            /// sockets created by the underlying `DnsResolver` (c-ares
-            /// backend only — the threadpool backend stores it but cannot
-            /// apply it; see `src/io/dns_threadpool.zig`). The slice
-            /// lifetime must outlive the executor.
-            bind_device: ?[]const u8 = null,
+            /// Where all sockets are bound, also those for DNS as far as the
+            /// backend can. Borrowed.
+            source: ?*bound_socket.Source = null,
             /// Custom-DNS-only resolver override used by deterministic tests.
             /// Production callers leave this null to read `/etc/resolv.conf`.
             dns_servers: ?[]const net.Address = null,
@@ -275,11 +282,12 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// Only one io op is in flight per slot at a time, so a single
             /// completion is sufficient.
             completion: io_interface.Completion = .{},
+            opening: bound_socket.Opening = .{},
             /// The backend holds `completion` and the buffer of its operation.
             op_in_flight: bool = false,
 
             /// The server cannot be reached, or has not answered a few requests
-            /// now. Nothing is wrong with the request, or on this side.
+            /// now. Nothing is wrong with the request itself.
             fn showsServerDown(self: *const RequestSlot, err: anyerror) bool {
                 const server = self.server orelse return false;
                 if (server.answers != self.answers_before) return false;
@@ -446,6 +454,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .pending_jobs = std.ArrayList(Job).empty,
                 .queue = .{ .limit = config.max_per_host },
                 .max_response_size = config.max_response_size,
+                .source = config.source,
                 .dns_resolver = try initDnsResolver(allocator, io, config),
                 .slots = undefined,
             };
@@ -467,11 +476,11 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             if (comptime use_custom_dns) {
                 return DnsResolver.init(allocator, io, .{
                     .servers = config.dns_servers,
-                    .bind_device = config.bind_device,
+                    .source = config.source,
                     .test_txid_override = config.dns_test_txid_override,
                 });
             }
-            return DnsResolver.init(allocator, .{ .bind_device = config.bind_device });
+            return DnsResolver.init(allocator, .{ .source = config.source });
         }
 
         /// Stop the executor and give up ownership. Unfinished requests are
@@ -823,20 +832,28 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         // ── Connect ──────────────────────────────────────────────
 
         fn startConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
-            const family: u32 = slot.address.any.family;
             slot.state = .connecting;
             // Submit async socket creation -- httpSocketComplete will chain the connect.
             slot.op_in_flight = true;
-            self.io.socket(
-                .{ .domain = family, .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, .protocol = posix.IPPROTO.TCP },
+            bound_socket.open(
+                self.io,
+                self.source,
+                &slot.opening,
+                .{ .connect_tcp = slot.address },
                 &slot.completion,
                 self,
                 httpSocketComplete,
-            ) catch {
+            ) catch |err| {
                 slot.op_in_flight = false;
-                self.completeSlot(slot_idx, .{ .err = error.SocketCreateFailed });
+                self.completeSlot(slot_idx, .{ .err = noSocket(slot, err) });
                 return;
             };
+        }
+
+        fn noSocket(slot: *const RequestSlot, err: anyerror) anyerror {
+            if (!bound_socket.isOurSide(err)) return error.SocketCreateFailed;
+            log.warn("{s} is not contacted: {t}", .{ slot.job.hostSlice(), err });
+            return err;
         }
 
         /// Callback for the async socket creation. Stores the new fd on the
@@ -859,8 +876,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const slot_idx = self.slotIndex(slot);
 
             const fd = switch (result) {
-                .socket => |r| r catch {
-                    self.completeSlot(slot_idx, .{ .err = error.SocketCreateFailed });
+                .socket => |r| r catch |err| {
+                    self.completeSlot(slot_idx, .{ .err = noSocket(slot, err) });
                     return .disarm;
                 },
                 else => return .disarm,

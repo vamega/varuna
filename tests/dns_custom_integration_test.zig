@@ -83,6 +83,7 @@ const ScriptedIo = struct {
     const OperationKind = enum {
         socket,
         setsockopt,
+        bind,
         connect,
         send,
         sendmsg,
@@ -223,6 +224,14 @@ const ScriptedIo = struct {
             .completion = c,
             .result = .{ .setsockopt = {} },
         });
+    }
+
+    pub fn bind(self: *ScriptedIo, op: ifc.BindOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        _ = op;
+        try self.record(.bind);
+        c.userdata = ud;
+        c.callback = cb;
+        try self.pending.append(self.allocator, .{ .completion = c, .result = .{ .bind = {} } });
     }
 
     pub fn connect(self: *ScriptedIo, op: ifc.ConnectOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -559,11 +568,12 @@ test "QueryOf(ScriptedIo): bind_device is applied through IO before DNS connect"
         net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
     };
     var capture = Capture{};
+    var source: varuna.io.bound_socket.Source = try .init("wg0", null);
     try query.start(.{
         .host = host,
         .qtype = .a,
         .servers = &servers,
-        .bind_device = "wg0",
+        .source = &source,
         .txid = txid,
     }, &capture, captureCallback);
 

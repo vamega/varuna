@@ -1221,8 +1221,9 @@ pub fn processHashResults(self: anytype) void {
             self.allocator.free(result.piece_buf);
         } else if (result.valid) {
             // Smart Ban Phase 0: reward peer on successful hash verification.
-            // Skip web seed sentinel slots -- those use WebSeedManager.
-            if (!isWebSeedSentinelSlot(result.slot)) {
+            if (isWebSeedSentinelSlot(result.slot)) {
+                if (tc.web_seed_manager) |wsm| wsm.markVerified(0xFFFF - result.slot);
+            } else {
                 const contributor = &self.peers[result.slot];
                 if (contributor.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
                     rewardPeerTrust(contributor);
@@ -1268,13 +1269,16 @@ pub fn processHashResults(self: anytype) void {
                 sb.onPieceFailed(torrent_id, result.piece_index, result.piece_buf, block_size) catch {};
             }
 
+            // Without this a web seed would send the same again, as fast as it can.
+            if (isWebSeedSentinelSlot(result.slot)) {
+                if (tc.web_seed_manager) |wsm| wsm.markWrong(0xFFFF - result.slot, self.clock.now());
+            }
+
             // Hash mismatch -- release piece back to pool
             releaseArrived(self, torrent_id, result.piece_index);
             self.allocator.free(result.piece_buf);
 
             // Smart Ban Phase 0: penalize peer on hash failure.
-            // Skip web seed sentinel slots -- those are handled by
-            // WebSeedManager.markFailure with its own backoff.
             if (alone) {
                 const peer = contributor.?;
                 const should_ban = penalizePeerTrust(peer);
@@ -1666,6 +1670,12 @@ fn isWebSeedSentinelSlot(slot: u16) bool {
     return slot >= max_peers;
 }
 
+/// The sentinel slot of a web seed of the torrent. The seeds that are too many
+/// for that share the last one.
+pub fn slotOfWebSeed(seed_index: usize) u16 {
+    return @intCast(0xFFFF - @min(seed_index, 0xFFFF - max_peers));
+}
+
 /// Smart Ban Phase 1: snapshot per-block peer attribution before a
 /// DownloadingPiece is destroyed.  Builds a `[]?net.Address` indexed by
 /// block_index, translating `peer_slot` to the peer's network address.
@@ -2013,7 +2023,6 @@ test "checkReannounce skips loopback self peer when bound to wildcard" {
     });
 
     el.port = 6881;
-    el.bind_address = null;
 
     const peers = try std.testing.allocator.alloc(net.Address, 1);
     peers[0] = try net.Address.parseIp4("127.0.0.1", 6881);
@@ -2037,7 +2046,6 @@ test "checkReannounce keeps loopback peer on a different port" {
     });
 
     el.port = 6881;
-    el.bind_address = null;
 
     const peers = try std.testing.allocator.alloc(net.Address, 1);
     peers[0] = try net.Address.parseIp4("127.0.0.1", 6882);
@@ -2599,7 +2607,7 @@ test "successful pieces increment trust_points with slow recovery" {
 }
 
 test "web seed sentinel slots are correctly identified" {
-    // Web seed sentinels: 0xFFFF - slot_idx (for slot_idx 0..15)
+    // Web seed sentinels: 0xFFFF - seed_index
     try std.testing.expectEqual(true, isWebSeedSentinelSlot(0xFFFF));
     try std.testing.expectEqual(true, isWebSeedSentinelSlot(0xFFFF - 15));
     try std.testing.expectEqual(true, isWebSeedSentinelSlot(max_peers)); // boundary
