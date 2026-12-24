@@ -36,3 +36,4 @@ The event loop stood still for 20 to 30 ms at a time while many torrents started
 
 - A few pauses of 5 to 15 ms with 50,000 torrents. One part is the growth of the hash maps, which move all entries when they double (about 8 to 13 ms of CPU time at 50,000, a few times in all). The other part is wall time without CPU time: other threads and programs had the two cores.
 - The tests count work and not time: threads and rings, places of the queue in a pass, torrents that ask a tracker in a pass.
+- `test-qbittorrent -- seed-restart-utp-plain` stalled in `verify -- --full` and in 2 of the next 12 runs, at a load of 12 to 17. In 30 more runs it passed, and so did 30 runs without this change next to them. The log shows that varuna came back, connected again, and then got nothing, which fits the uTP connection that varuna does not end properly (see `2026-12-23-seed-restart-stall.md`), but the cause is not proven.
