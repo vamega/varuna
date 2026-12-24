@@ -8,6 +8,7 @@ const harness = @import("harness.zig");
 const checks = @import("checks.zig");
 const Fixture = @import("fixture.zig");
 const Node = @import("Node.zig");
+const bind_settings = @import("bind_settings.zig");
 const wire_probe = @import("wire_probe.zig");
 const thread = @import("thread_compat");
 const fs = @import("fs_compat");
@@ -54,6 +55,7 @@ const scenarios = [_]Scenario{
         .run = runEmptyFile,
     },
     .{ .name = "super-seed", .run = runSuperSeed },
+    .{ .name = "bind-settings", .run = bind_settings.run },
 };
 
 const mib = 1024 * 1024;
