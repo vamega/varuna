@@ -2,9 +2,14 @@
 # Copy to varuna.toml, ~/.config/varuna/config.toml, or /etc/varuna/config.toml
 
 [daemon]
-# qBittorrent-compatible WebAPI listen address.
-# Defaults to loopback only. Use "0.0.0.0" to listen on all IPv4 interfaces.
+# Where the qBittorrent-compatible WebAPI listens: one value or a list. The
+# default is only this machine. "0.0.0.0" is all IPv4 addresses, "::" all IPv6 ones.
 # api_bind = "127.0.0.1"
+# api_bind = ["127.0.0.1", "::1", "192.168.1.5"]
+
+# Only take connections that come in over these interfaces. Without api_bind, at
+# all of their addresses. "lo" is 127.0.0.1 and ::1, which varuna-ctl needs.
+# api_device = ["lo", "eth1"]
 
 # qBittorrent-compatible WebAPI listen port.
 # api_port = 8080
@@ -18,7 +23,7 @@
 # data_dir = "~/Downloads"
 
 [network]
-# Send all torrent traffic over this interface, or from this address, and nothing
+# Send all torrent traffic (but not the WebAPI) over this interface, or from this address, and nothing
 # without it. See docs/bind-settings.md for the names of trackers, which the system
 # looks up.
 # bind_device = "wg0"
