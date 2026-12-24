@@ -272,11 +272,11 @@ fn runSuperSeed(shell: *Shell, dir: []const u8) !void {
     for ([_][]const u8{ "tcp_only", "utp_only" }, 0..) |transport, i| {
         const run_dir = try shell.path(&.{ dir, transport });
         try shell.makePath(run_dir);
-        var seeder: Node = try .create(shell, run_dir, "seeder", fixture, .{ .has = .everything, .bind_address = "127.0.0.61", .disable_trackers = true, .transport = transport });
+        var seeder: Node = try .create(shell, run_dir, "seeder", fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true, .transport = transport });
         defer seeder.stop();
-        var a: Node = try .create(shell, run_dir, "a", fixture, .{ .bind_address = "127.0.0.62", .disable_trackers = true, .transport = transport });
+        var a: Node = try .create(shell, run_dir, "a", fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true, .transport = transport });
         defer a.stop();
-        var b: Node = try .create(shell, run_dir, "b", fixture, .{ .bind_address = "127.0.0.63", .disable_trackers = true, .transport = transport });
+        var b: Node = try .create(shell, run_dir, "b", fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true, .transport = transport });
         defer b.stop();
         try seeder.start();
         try seeder.addAndCheck(fixture, 1);
