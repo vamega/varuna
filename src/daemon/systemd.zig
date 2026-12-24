@@ -53,16 +53,71 @@ pub fn notifyStopping() void {
 /// The starting file descriptor for socket activation (SD_LISTEN_FDS_START).
 pub const listen_fds_start: posix.fd_t = 3;
 
-/// The socket for peers. The first one is that of the WebAPI.
-pub fn peerSocket(fds: ?[]const posix.fd_t) ?posix.fd_t {
-    const all = fds orelse return null;
-    return if (all.len > 1) all[1] else null;
+/// Which socket of systemd is for what.
+pub const Sockets = struct {
+    buf: [max_listen_fds]posix.fd_t = undefined,
+    api_count: usize = 0,
+    peer: ?posix.fd_t = null,
+
+    pub fn api(self: *const Sockets) []const posix.fd_t {
+        return self.buf[0..self.api_count];
+    }
+};
+
+/// All sockets on the port of the WebAPI are for the WebAPI, or the first one if
+/// there are none. The first of the others is for peers.
+pub fn divide(fds: []const posix.fd_t, api_port: u16) Sockets {
+    var sockets: Sockets = .{};
+    for (fds) |fd| if (isListenSocketOnPort(fd, api_port)) {
+        sockets.buf[sockets.api_count] = fd;
+        sockets.api_count += 1;
+    };
+    if (sockets.api_count == 0 and fds.len > 0) {
+        sockets.buf[0] = fds[0];
+        sockets.api_count = 1;
+    }
+    for (fds) |fd| {
+        if (std.mem.indexOfScalar(posix.fd_t, sockets.api(), fd) != null) continue;
+        sockets.peer = fd;
+        break;
+    }
+    return sockets;
 }
 
-test "the second socket of systemd is the one for peers" {
-    try std.testing.expectEqual(4, peerSocket(&.{ 3, 4 }));
-    try std.testing.expectEqual(null, peerSocket(&.{3}));
-    try std.testing.expectEqual(null, peerSocket(null));
+test "the sockets of systemd are divided by their port, in any order" {
+    var fds: [3]posix.fd_t = undefined;
+    var ports: [3]u16 = undefined;
+    for (&fds, &ports) |*fd, *port| {
+        fd.* = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        const address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+        try posix.bind(fd.*, &address.any, address.getOsSockLen());
+        var bound: net.Address = undefined;
+        var len: posix.socklen_t = @sizeOf(net.Address);
+        try posix.getsockname(fd.*, &bound.any, &len);
+        port.* = bound.getPort();
+    }
+    defer for (fds) |fd| posix.close(fd);
+
+    var sockets = divide(fds[0..2], ports[0]);
+    try std.testing.expectEqualSlices(posix.fd_t, fds[0..1], sockets.api());
+    try std.testing.expectEqual(fds[1], sockets.peer);
+    sockets = divide(&fds, ports[1]);
+    try std.testing.expectEqualSlices(posix.fd_t, fds[1..2], sockets.api());
+    try std.testing.expectEqual(fds[0], sockets.peer);
+    // None has the port.
+    sockets = divide(&fds, 1);
+    try std.testing.expectEqualSlices(posix.fd_t, fds[0..1], sockets.api());
+    try std.testing.expectEqual(fds[1], sockets.peer);
+
+    // The same port on another address.
+    const second = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    defer posix.close(second);
+    const address = net.Address.initIp4(.{ 127, 0, 0, 2 }, ports[0]);
+    try posix.bind(second, &address.any, address.getOsSockLen());
+    sockets = divide(&.{ fds[0], second, fds[2] }, ports[0]);
+    try std.testing.expectEqualSlices(posix.fd_t, &.{ fds[0], second }, sockets.api());
+    try std.testing.expectEqual(fds[2], sockets.peer);
+    try std.testing.expectEqual(null, divide(&.{ fds[0], second }, ports[0]).peer);
 }
 
 /// Check for systemd socket activation. Returns a slice of inherited file

@@ -1,5 +1,5 @@
-//! `network.bind_address` and `network.bind_device` with real sockets: a daemon
-//! talks to a program that plays every kind of server and peer, and remembers
+//! `network.bind_address` and `network.bind_device`, and those of the WebAPI,
+//! with real sockets: a daemon talks to a program that plays every kind of server and peer, and remembers
 //! from which address each one was contacted.
 //!
 //! This runs in a network of its own, where the ports are free and nothing leaves
@@ -208,7 +208,7 @@ const Daemon = struct {
     process: Shell.ManagedProcess = undefined,
     batches: u8 = 0,
 
-    fn create(shell: *Shell, dir: []const u8, name: []const u8, config: struct { address: ?[]const u8 = null, device: ?[]const u8 = null, transport: Transport = .tcp_and_utp }) !Daemon {
+    fn create(shell: *Shell, dir: []const u8, name: []const u8, config: struct { address: ?[]const u8 = null, device: ?[]const u8 = null, transport: Transport = .tcp_and_utp, api_bind: ?[]const []const u8 = &.{"127.0.0.1"}, api_device: ?[]const []const u8 = null }) !Daemon {
         const own_dir = try shell.path(&.{ dir, name });
         const data_dir = try shell.path(&.{ own_dir, "data" });
         try shell.makePath(data_dir);
@@ -221,6 +221,8 @@ const Daemon = struct {
                 .data_dir = data_dir,
                 .bind_address = config.address,
                 .bind_device = config.device,
+                .api_bind = config.api_bind,
+                .api_device = config.api_device,
                 .transport = @tagName(config.transport),
                 // The witness reads the hash of each handshake.
                 .encryption = "disabled",
@@ -362,6 +364,7 @@ fn runInside(shell: *Shell, dir: []const u8) !void {
     try runMissingDevice(shell, dir, witness);
     try runMissingAddress(shell, dir, witness);
     try runSystemdSockets(shell, dir);
+    try runApiPlaces(shell, dir);
 }
 
 fn accepts(where: net.Address) bool {
@@ -405,6 +408,7 @@ fn runSystemdSockets(shell: *Shell, dir: []const u8) !void {
         try harness.apiPostTorrent(shell, api_port, daemon.sid, file, try harness.urlEncode(shell, daemon.config.data_dir));
         // The kernel takes connections that the daemon never looks at, so ask
         // for an answer.
+        try daemon.waitForLog("daemon.api_bind and daemon.api_device are ignored", 1);
         if (address == null) {
             const deadline = Shell.nowSeconds() + 30;
             while (!try greets(peer_port, info)) {
@@ -439,20 +443,160 @@ fn greets(at: u16, info: []const u8) !bool {
     return n >= 20 and std.mem.eql(u8, answer[0..20], greeting[0..20]);
 }
 
-/// The same torrents, but on an interface that leads to nobody. The WebAPI is on
-/// it as well, so only the log tells what happens.
+/// Another machine, which is a network namespace, with a cable to `lan0` and one
+/// to `wifi0`.
+const Neighbour = struct {
+    shell: *Shell,
+    home: posix.fd_t,
+    there: posix.fd_t,
+
+    fn create(shell: *Shell) !Neighbour {
+        const linux = std.os.linux;
+        const home = try openNetwork();
+        // Only for this thread, and only until `visit` ends.
+        if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.UnshareFailed;
+        defer enter(home);
+        return .{ .shell = shell, .home = home, .there = try openNetwork() };
+    }
+
+    fn openNetwork() !posix.fd_t {
+        return std.posix.openat(std.posix.AT.FDCWD, "/proc/thread-self/ns/net", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    }
+
+    fn enter(network: posix.fd_t) void {
+        const linux = std.os.linux;
+        const errno = linux.errno(linux.setns(network, linux.CLONE.NEWNET));
+        if (errno != .SUCCESS) std.debug.panic("setns: {t}", .{errno});
+    }
+
+    /// Networks 10.77.`number`.0/24 and fd77:`number`::/64. This machine is 1,
+    /// the other one 2.
+    fn connect(self: *const Neighbour, name: []const u8, number: u8) !void {
+        const shell = self.shell;
+        const there = try shell.fmt("/proc/{d}/fd/{d}", .{ std.os.linux.getpid(), self.there });
+        try shell.exec(&.{ "ip", "link", "add", name, "type", "veth", "peer", "name", name, "netns", there }, .{});
+        try self.setUp(name, number, 1);
+        enter(self.there);
+        defer enter(self.home);
+        try self.setUp(name, number, 2);
+    }
+
+    fn setUp(self: *const Neighbour, name: []const u8, number: u8, host: u8) !void {
+        const shell = self.shell;
+        try shell.exec(&.{ "ip", "address", "add", try shell.fmt("10.77.{d}.{d}/24", .{ number, host }), "dev", name }, .{});
+        try shell.exec(&.{ "ip", "address", "add", try shell.fmt("fd77:{d}::{d}/64", .{ number, host }), "dev", name, "nodad" }, .{});
+        try shell.exec(&.{ "ip", "link", "set", name, "up" }, .{});
+    }
+
+    /// Whether the WebAPI answers the other machine.
+    fn isAnswered(self: *const Neighbour, address: []const u8) !bool {
+        enter(self.there);
+        defer enter(self.home);
+        return webApiAnswers(address);
+    }
+};
+
+fn webApiAnswers(address: []const u8) !bool {
+    const to = try net.Address.parseIp(address, api_port);
+    const fd = try posix.socket(to.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(fd);
+    const timeout: posix.timeval = .{ .sec = 5, .usec = 0 };
+    for ([_]u32{ posix.SO.RCVTIMEO, posix.SO.SNDTIMEO }) |option| try posix.setsockopt(fd, posix.SOL.SOCKET, option, std.mem.asBytes(&timeout));
+    posix.connect(fd, &to.any, to.getOsSockLen()) catch return false;
+    _ = try posix.send(fd, "GET /api/v2/app/version HTTP/1.1\r\nHost: x\r\n\r\n", posix.MSG.NOSIGNAL);
+    var answer: [64]u8 = undefined;
+    const n = posix.recv(fd, &answer, 0) catch 0;
+    if (!std.mem.startsWith(u8, answer[0..n], "HTTP/1.1 ")) return error.ConnectedWithoutAnswer;
+    return true;
+}
+
+const no_password = "its password is the default one";
+const wider = "To have it only there again, set daemon.api_device = \"vpn0\"";
+
+/// Torrents on `vpn0`, and the WebAPI elsewhere.
+fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
+    const neighbour: Neighbour = try .create(shell);
+    try neighbour.connect("wifi0", 2);
+    {
+        var daemon: Daemon = try .create(shell, dir, "api-interfaces", .{ .device = "vpn0", .api_bind = null, .api_device = &.{ "lo", "lan0" } });
+        try daemon.start();
+        defer daemon.process.stop();
+        errdefer daemon.process.printLogs();
+        const output = try fs.cwd().readFileAlloc(shell.arena.allocator(), daemon.process.stdout_log, 1 << 20);
+        const line = try shell.fmt("api: http://0.0.0.0:{0d} on lo, http://[::]:{0d} on lo\n", .{api_port});
+        if (std.mem.indexOf(u8, output, line) == null) return error.WrongStartupLine;
+        try daemon.waitForLog("listen at http://0.0.0.0:7002 on lan0: BindDeviceUnavailable", 1);
+        for ([_][]const u8{ "10.77.2.1", "fd77:2::1" }) |address| {
+            // For Linux, what this machine sends to itself comes in over the
+            // interface that has the address, and not over `lo`.
+            if (try neighbour.isAnswered(address) or try webApiAnswers(address)) return error.WebApiTooWide;
+        }
+
+        for (1..3) |round| {
+            try neighbour.connect("lan0", 1);
+            for ([_][]const u8{ "0.0.0.0", "[::]" }) |address|
+                try daemon.waitForLog(try shell.fmt("the WebAPI listens at http://{s}:{d} on lan0", .{ address, api_port }), round);
+            for ([_][]const u8{ "10.77.1.1", "fd77:1::1" }) |address| {
+                if (!try neighbour.isAnswered(address) or !try webApiAnswers(address)) return error.NoWebApi;
+            }
+            for ([_][]const u8{ "10.77.2.1", "fd77:2::1" }) |address| if (try neighbour.isAnswered(address)) return error.WebApiTooWide;
+            // It has another number the next time.
+            try shell.exec(&.{ "ip", "link", "del", "lan0" }, .{});
+            try daemon.waitForLog("listen at http://0.0.0.0:7002 on lan0: BindDeviceUnavailable", round + 1);
+            if (!try webApiAnswers("127.0.0.1")) return error.NoWebApi;
+        }
+        if (try daemon.logged(no_password) != 1 or try daemon.logged(wider) != 0) return error.WrongWarnings;
+    }
+
+    try neighbour.connect("lan0", 1);
+    // The answers from here to `::1`, and from there to an address of `lan0` and
+    // to one of `wifi0`, for IPv4 and for IPv6.
+    const Case = struct { name: []const u8, api_bind: []const []const u8, api_device: ?[]const []const u8 = null, here6: bool = false, lan4: bool = false, wifi4: bool = false, lan6: bool = false, wifi6: bool = false, wider: bool = false };
+    for ([_]Case{
+        .{ .name = "api-loopback", .api_bind = &.{ "127.0.0.1", "::1" }, .here6 = true },
+        .{ .name = "api-addresses", .api_bind = &.{ "127.0.0.1", "10.77.1.1", "fd77:2::1" }, .lan4 = true, .wifi6 = true },
+        .{ .name = "api-both", .api_bind = &.{"0.0.0.0"}, .api_device = &.{ "lo", "wifi0" }, .wifi4 = true },
+        .{ .name = "api-all-ip4", .api_bind = &.{"0.0.0.0"}, .lan4 = true, .wifi4 = true, .wider = true },
+        .{ .name = "api-all-ip6", .api_bind = &.{ "::", "127.0.0.1" }, .here6 = true, .lan6 = true, .wifi6 = true, .wider = true },
+    }) |case| {
+        var daemon: Daemon = try .create(shell, dir, case.name, .{ .device = "vpn0", .api_bind = case.api_bind, .api_device = case.api_device });
+        try daemon.start();
+        defer daemon.process.stop();
+        errdefer daemon.process.printLogs();
+        if (try webApiAnswers("::1") != case.here6) return error.WrongPlaces;
+        for ([_][]const u8{ "10.77.1.1", "10.77.2.1", "fd77:1::1", "fd77:2::1" }, [_]bool{ case.lan4, case.wifi4, case.lan6, case.wifi6 }) |address, wanted| {
+            if (try neighbour.isAnswered(address) == wanted) continue;
+            std.debug.print("the WebAPI {s} at {s}\n", .{ if (wanted) "does not answer" else "answers", address });
+            return error.WrongPlaces;
+        }
+        const remote = case.lan4 or case.wifi4 or case.lan6 or case.wifi6;
+        if (try daemon.logged(no_password) != @intFromBool(remote) or try daemon.logged(wider) != @intFromBool(case.wider)) return error.WrongWarnings;
+    }
+
+    // The daemon ends by itself, with a message.
+    const refused: Daemon = try .create(shell, dir, "api-refused", .{ .api_bind = &.{"127.0.0.1"}, .api_device = &.{"lan0"} });
+    try harness.writeDaemonConfig(shell, refused.dir, refused.config);
+    const program = shell.envOpt("VARUNA_PROGRAM") orelse try shell.path(&.{ shell.root, "zig-out/bin/varuna" });
+    const result = try shell.execCapture(&.{ "bash", "-c", "timeout 20 \"$0\" 2>&1; [ $? = 1 ]", program }, .{ .cwd = refused.dir });
+    defer result.deinit(shell.allocator);
+    if (std.mem.indexOf(u8, result.stdout, "daemon.api_bind: 127.0.0.1 is only reached over the loopback interface") == null) return error.NoReason;
+}
+
+/// The same torrents, but on an interface that leads to nobody.
 fn runMissingDevice(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     try shell.exec(&.{ "ip", "link", "add", "vpn0", "type", "dummy" }, .{});
     try shell.exec(&.{ "ip", "link", "set", "vpn0", "up" }, .{});
     var daemon: Daemon = try .create(shell, dir, "device-tcp_and_utp", .{ .device = "vpn0" });
     witness.forget();
-    try daemon.spawn();
+    // The WebAPI is on another interface.
+    try daemon.start();
     defer daemon.process.stop();
     errdefer daemon.process.printLogs();
+    try daemon.addBatch();
     try witness.expectNothing(8);
-    if (daemon.process.hasExited()) return error.DaemonExited;
     try shell.exec(&.{ "ip", "link", "del", "vpn0" }, .{});
     try daemon.waitForLog(trouble, 1);
+    try daemon.addBatch();
     try witness.expectNothing(3);
     try shell.exec(&.{ "ip", "link", "add", "vpn0", "type", "dummy" }, .{});
     try daemon.waitForLog(recovery, 1);

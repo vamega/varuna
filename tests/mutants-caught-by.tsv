@@ -9,7 +9,24 @@ announce-without-interval	src.root	daemon.torrent_session.test.periodic announce
 announce-wrong-left	tests.properties.all	links.test.a tracker gets the fields of an announce as they are
 any-spelling-of-all	tests.all	api_categories_test.test.only the exact word all selects every torrent
 api-body-not-awaited	tests.all	rpc_server_sim_test.test.a request that comes during a large answer is answered next
+api-client-asks-all-addresses	src.root	config.test.the WebAPI settings take one string or a list
+api-client-asks-the-first-address	src.root	config.test.the WebAPI settings take one string or a list
+api-device-only-means-loopback-address	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
+api-device-setting-of-one-string-lost	src.root	config.test.the WebAPI settings take one string or a list
+api-later-listener-does-not-accept	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
+api-link-local-without-interface	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
+api-listens-on-all-addresses	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
+api-listens-on-all-interfaces	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
+api-loopback-address-on-any-interface	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
+api-loopback-counts-as-remote	src.root	rpc.listen_places.test.the warnings are for the right settings
+api-missing-place-stops-the-daemon	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
+api-place-twice	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
+api-places-never-retried	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
+api-places-retried-only-with-bind-device	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+api-port-in-use-ignored	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
 api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
+api-unusable-interface-accepted	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
+api-wider-not-noticed	src.root	rpc.listen_places.test.the warnings are for the right settings
 bad-piece-blamed-on-empty-slot	tests.all	peer_rules_test.test.a peer that sent all of a bad piece may leave before its hash is known
 ban-of-bad-peer-lost-at-the-end	tests.all	restore_test.test.a peer that sent bad data stays banned
 ban-of-bad-peer-not-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
@@ -395,7 +412,8 @@ suspect-files-not-noted-at-removal	tests.all	restore_test.test.files that a remo
 suspect-files-survive-reboot	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted-by-recheck	tests.all	restore_test.test.a suspect file is forgotten when it is deleted
-systemd-peer-socket-is-the-first	src.root	daemon.systemd.test.the second socket of systemd is the one for peers
+systemd-peer-socket-is-the-first	src.root	daemon.systemd.test.the sockets of systemd are divided by their port, in any order
+systemd-second-api-socket-lost	src.root	daemon.systemd.test.the sockets of systemd are divided by their port, in any order
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 torrent-file-ends-with-newline	tests.all	bep52_torrents_test.test.v2 and hybrid torrents load or fail as in libtorrent
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse

@@ -157,6 +157,8 @@ pub const DaemonConfig = struct {
     /// each, because the daemon and qBittorrent tell and ban peers by address.
     bind_address: ?[]const u8 = null,
     bind_device: ?[]const u8 = null,
+    api_bind: ?[]const []const u8 = &.{"127.0.0.1"},
+    api_device: ?[]const []const u8 = null,
     /// Bytes per second; zero is unlimited.
     upload_limit: u64 = 0,
     download_limit: u64 = 0,
@@ -179,10 +181,9 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         \\[daemon]
         \\io_backend = "{s}"
         \\api_port = {d}
-        \\api_bind = "127.0.0.1"
         \\api_username = "admin"
         \\api_password = "adminadmin"
-        \\
+        \\{s}{s}
         \\[storage]
         \\data_dir = "{s}"
         \\resume_db = "{s}/resume.db"
@@ -201,6 +202,8 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
     , .{
         config.backend,
         config.ports.api,
+        try listLine(shell, "api_bind", config.api_bind),
+        try listLine(shell, "api_device", config.api_device),
         config.data_dir,
         daemon_dir,
         config.ports.peer,
@@ -215,6 +218,17 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         bind_line,
         device_line,
     }));
+}
+
+/// One value is written without brackets, as people did when only that worked.
+fn listLine(shell: *Shell, name: []const u8, values: ?[]const []const u8) ![]const u8 {
+    const all = values orelse return "";
+    if (all.len == 1) return shell.fmt("{s} = \"{s}\"\n", .{ name, all[0] });
+    var line: std.Io.Writer.Allocating = .init(shell.arena.allocator());
+    try line.writer.print("{s} = [", .{name});
+    for (all) |value| try line.writer.print("\"{s}\", ", .{value});
+    try line.writer.writeAll("]\n");
+    return line.written();
 }
 
 /// Starts the daemon that `zig build` installed, or the one in `VARUNA_PROGRAM`,

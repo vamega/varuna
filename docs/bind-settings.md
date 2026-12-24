@@ -1,6 +1,26 @@
-# `network.bind_address` and `network.bind_device`
+# Where varuna listens and connects
 
-Set these to send all torrent traffic through a VPN. What cannot be sent that way
+Torrents and the WebAPI have settings of their own. Neither changes the other.
+
+| | Interfaces | Addresses |
+| --- | --- | --- |
+| Torrents | `network.bind_device` | `network.bind_address` |
+| WebAPI | `daemon.api_device` | `daemon.api_bind` |
+
+For example, torrents over a VPN, and the WebAPI for this machine and the home
+network:
+
+```toml
+[daemon]
+api_device = ["lo", "eth1"]
+
+[network]
+bind_device = "wg0"
+```
+
+## Torrents
+
+Set `bind_device` or `bind_address` to send all torrent traffic through a VPN. What cannot be sent that way
 is not sent at all: varuna never goes back to the default address.
 
 ```toml
@@ -17,7 +37,7 @@ Each works alone, and both work together.
   table still chooses the interface. With a VPN that is not the default route,
   you also need a routing rule for this address, or `bind_device`.
 
-## What they hold for
+### What they hold for
 
 | Traffic | `bind_device` | `bind_address` |
 | --- | --- | --- |
@@ -27,7 +47,7 @@ Each works alone, and both work together.
 | UDP trackers | yes | yes |
 | Names of trackers, web seeds and DHT nodes, `-Ddns=c_ares` or `-Ddns=custom` | yes | yes |
 | The same names, `-Ddns=threadpool` (the default) | **no** | **no** |
-| WebAPI (it has `daemon.api_bind`) | yes | no |
+| WebAPI | no | no |
 
 varuna has no local service discovery.
 
@@ -39,10 +59,7 @@ Build with `-Ddns=c_ares` to bind these lookups too, or make the VPN the DNS ser
 of the machine. A server on this machine (`127.0.0.53`) cannot be reached through
 `bind_device`.
 
-**WebAPI.** With `bind_device`, clients reach it only over that interface, and not
-over `localhost`.
-
-## Rules
+### Rules
 
 - **The other family is left out.** With an IPv4 address, IPv6 peers, trackers, web
   seeds and DHT nodes are not contacted, and the other way round. The log says
@@ -59,8 +76,7 @@ over `localhost`.
   same when the VPN goes down later. A torrent that is added by its URL meanwhile
   is fetched when the setting works again, if that is within a day. Until then it
   is not in the list of torrents; the log says that it waits. A restart of the
-  daemon forgets it. The interface must exist at the start if the WebAPI is to
-  listen, because it is bound to it as well.
+  daemon forgets it.
 - An interface that was removed and made again is a new one for the kernel. varuna
   notices and makes its listeners again.
 - With one of these settings, a socket for peers from systemd is not used, because
@@ -69,9 +85,55 @@ over `localhost`.
 This follows libtorrent, which skips trackers of the other family, binds every
 connection, and opens its listeners again when the address appears.
 
+## WebAPI
+
+| `api_bind` | `api_device` | The WebAPI listens at |
+| --- | --- | --- |
+| not set | not set | 127.0.0.1 |
+| addresses | not set | these addresses, on any interface |
+| not set | interfaces | all addresses, IPv4 and IPv6, but only for what comes in over these interfaces |
+| addresses | interfaces | these addresses, and only for what comes in over these interfaces |
+
+Both take one string or a list. The port is `api_port` everywhere.
+
+```toml
+api_bind = ["127.0.0.1", "::1", "192.168.1.5"]
+```
+
+- **`lo` is 127.0.0.1 and `::1`.** Without it in `api_device`, programs on this
+  machine do not reach the WebAPI there. `varuna-ctl` and `varuna-tui` need it, as
+  they ask 127.0.0.1 if `api_bind` is not set.
+- **`eth1` is its addresses, for this machine too.** What a program sends to an
+  address of `eth1` on its own machine goes through `lo` (`tcpdump` shows it there),
+  but for this setting Linux counts it as coming in over `eth1`.
+- **An address does not say which interface.** With `api_bind = "192.168.1.5"`,
+  Linux also takes connections to this address that come in over another interface.
+  `api_device` stops that.
+- `0.0.0.0` is all of IPv4 and `::` all of IPv6. Neither opens the other one.
+- **What can never work stops the daemon at the start**, and the log says why: an
+  empty list, a text that is no address or no name of an interface, a loopback
+  address without `lo` in `api_device`, or an address that starts with `fe80:`
+  without `api_device`. So does a port that is in use.
+- **An address or interface that does not exist (yet)** does not, and the other
+  places work. The log says `the WebAPI does not listen at`. The daemon looks again
+  every 10 seconds, and logs `the WebAPI listens at`. The same happens when an
+  interface is removed and made again.
+- **Sockets from systemd** are used in place of these settings, and the log says so
+  if they are set. All sockets on `api_port` are for the WebAPI, or the first one if
+  none is. The first of the others is for peers.
+- The WebAPI has no encryption. The daemon warns if other machines can connect
+  while the password is still the default one.
+
+**Upgrade.** `network.bind_device` used to hold for the WebAPI too. With
+`api_bind = "0.0.0.0"` it was then only reachable there, and now it is on all
+networks. The daemon warns about this. `api_device = "wg0"` brings the old
+behaviour back.
+
 ## In the code
 
 `src/io/bound_socket.zig` makes all these sockets; see `open`. A test finds code
 that makes one elsewhere (`tests/bound_socket_test.zig`). `zig build test-scenarios
 -- bind-settings` runs a daemon in a network of its own, and checks from which
-address each kind of server and peer was contacted.
+address each kind of server and peer was contacted. It also connects to the WebAPI
+from another machine, over two interfaces. The places of the WebAPI come from
+`src/rpc/listen_places.zig`.

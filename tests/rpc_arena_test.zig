@@ -227,7 +227,7 @@ fn parentOwnedResponseHandler(allocator: std.mem.Allocator, request: rpc_server.
 fn listenPort(server: *const rpc_server.ApiServer) !u16 {
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
-    try posix.getsockname(server.listen_fd, &addr, &addr_len);
+    try posix.getsockname(server.listenFd(), &addr, &addr_len);
     return (net.Address{ .any = addr }).getPort();
 }
 

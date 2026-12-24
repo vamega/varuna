@@ -14,6 +14,23 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-24: The WebAPI Is Bound By Its Own Settings
+
+Context:
+`network.bind_device` also bound the WebAPI. With a VPN it did not answer on localhost, and the daemon did not start while the VPN was down. The user wants torrents on one interface, and the WebAPI only on localhost or on others.
+
+Decision:
+- `[network]` holds for torrent traffic only. `daemon.api_bind` takes addresses and `daemon.api_device` interfaces, one or a list. Both together must both hold.
+- With only `api_device`, the WebAPI listens at all addresses of both families, for what comes in over these interfaces. The default of 127.0.0.1 holds only if neither is set.
+- There is one socket for each address and interface. A place that does not exist yet is tried again. A place that can never work, or a port in use, stops the start.
+- With `api_bind = "0.0.0.0"` or `"::"` and `bind_device`, the daemon warns after the upgrade, and does not refuse.
+
+Reasoning:
+- `api_device = "eth1"` with the default address would mean 127.0.0.1 on eth1, where nobody can connect.
+- Binding the socket to the interface is stronger than looking up its addresses: it follows changes of the address, and it refuses connections that come in elsewhere.
+- Going back to a wider place when one fails would offer the WebAPI where the user did not want it.
+- Without `lo` in `api_device`, 127.0.0.1 does not work. The daemon does not add `lo` by itself, because the setting would then mean more than it says.
+
 ### 2026-12-24: A Saved Torrent That Cannot Be Loaded Is Shown And Left Alone
 
 Context:
