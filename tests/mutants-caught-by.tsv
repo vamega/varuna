@@ -1,3 +1,6 @@
+add-ignores-deletions-of-the-last-run	tests.all	restore_test.test.a torrent added right after a start waits for the deletions of the last run
+add-uses-files-being-deleted	tests.all	restore_test.test.a torrent can be added again while its old files are being deleted
+add-waits-for-deletions-elsewhere	tests.all	restore_test.test.a torrent that waits for a deletion can be stopped, removed and added again
 announce-error-leaks-peers	src.root	tracker.announce.test.fuzz tracker announce response parser
 announce-only-one-swarm	tests.all	tracker_announce_test.test.a hybrid torrent joins both of its swarms
 announce-peers-of-wrong-swarm	tests.all	tracker_announce_test.test.a hybrid torrent joins both of its swarms
@@ -33,6 +36,7 @@ completion-lost-behind-announce	tests.all	tracker_announce_test.test.the tracker
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
+deletion-elsewhere-forgotten	tests.all	torrent_store_test.test.the files of a removed torrent are remembered until they are deleted
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
 dht-always-starts-with-the-first	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
@@ -265,6 +269,7 @@ stalled-send-overtaken	tests.all	peer_rules_test.test.an encrypted stream stays 
 start-walk-in-one-pass	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
 start-walk-misses-moved	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
 stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
+stop-waits-for-a-deletion	tests.all	restore_test.test.a torrent that waits for a deletion can be stopped, removed and added again
 stop-without-waiting-for-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stopped-seed-counts-as-download	tests.all	disk_failure_test.test.a finished torrent counts as finished while it is loaded again
 storage-allocates-empty-files	src.root	storage.writer.test.a torrent with an empty file can be stored
