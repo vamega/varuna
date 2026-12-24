@@ -24,6 +24,16 @@ pub const ParseError = std.mem.Allocator.Error || std.fmt.ParseIntError || error
 };
 
 pub fn parse(allocator: std.mem.Allocator, input: []const u8) ParseError!Value {
+    return parseInput(allocator, input, .{});
+}
+
+/// Also takes a torrent file with something after its end, such as a newline
+/// from an editor. libtorrent does too.
+pub fn parseFile(allocator: std.mem.Allocator, input: []const u8) ParseError!Value {
+    return parseInput(allocator, input, .{ .allow_trailing = true });
+}
+
+fn parseInput(allocator: std.mem.Allocator, input: []const u8, options: struct { allow_trailing: bool = false }) ParseError!Value {
     var parser = Parser{
         .allocator = allocator,
         .input = input,
@@ -31,7 +41,7 @@ pub fn parse(allocator: std.mem.Allocator, input: []const u8) ParseError!Value {
 
     const value = try parser.parseValue();
     errdefer freeValue(allocator, value);
-    if (!parser.isAtEnd()) {
+    if (!options.allow_trailing and !parser.isAtEnd()) {
         return error.TrailingData;
     }
 

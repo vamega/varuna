@@ -634,7 +634,7 @@ test "the last block of a v2 file is served with its padding" {
     const Bitfield = @import("../bitfield.zig").Bitfield;
 
     const session = try Session.load(allocator, "d4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:" ++
-        @as([32]u8, @splat('r')) ++ "eee4:name1:a12:piece lengthi32768eee", "/tmp");
+        @as([32]u8, @splat('r')) ++ "eee12:meta versioni2e4:name1:a12:piece lengthi32768eee", "/tmp");
     defer session.deinit(allocator);
     var complete = try Bitfield.init(allocator, 1);
     defer complete.deinit(allocator);

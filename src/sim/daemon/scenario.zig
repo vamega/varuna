@@ -525,8 +525,7 @@ pub const Run = struct {
         switch (kind) {
             .add, .add_magnet => {
                 if (e.present) return;
-                // The daemon knows only the magnet links of v1 and hybrid torrents.
-                const magnet = kind == .add_magnet and t.version != .v2;
+                const magnet = kind == .add_magnet;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
                 self.add(di, ti, if (self.hostile and r.boolean()) self.oddPath(r) else daemon_mod.save_root, magnet);
             },
@@ -1473,7 +1472,7 @@ pub const Run = struct {
                 .v1 => {},
                 .v2 => {
                     w.count(.v2_downloads);
-                    if (t.comesWithoutHashes()) w.count(.hashless_downloads);
+                    if (e.magnet) w.count(.v2_magnet_downloads) else if (t.comesWithoutHashes()) w.count(.hashless_downloads);
                 },
                 .hybrid => w.count(if (e.magnet) .hybrid_magnet_downloads else .hybrid_downloads),
             }

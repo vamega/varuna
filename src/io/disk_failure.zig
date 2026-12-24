@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub const Operation = enum { open, allocate, read, write, sync };
+pub const Operation = enum { open, allocate, read, write, sync, check };
 
 pub const Class = enum {
     /// Our own queue was full or the op was cancelled. Says nothing about
@@ -65,7 +65,8 @@ pub fn retryDelayNs(err: anyerror, retries: u8) ?u64 {
     return retry_delays_ns[retries];
 }
 
-/// The error that stopped a torrent.
+/// The error that stopped a torrent. That is one of the disk, or hashes that
+/// contradict each other.
 pub const Failure = struct {
     operation: Operation,
     err: anyerror,
@@ -91,6 +92,9 @@ pub const Report = struct {
 
     pub fn format(self: Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const f = self.failure;
+        if (f.err == error.ContradictoryHashes) {
+            return w.print("the torrent contradicts itself: its v1 and v2 hashes of piece {d} are not of the same data", .{f.piece_index.?});
+        }
         try w.print("{s}: could not {t} {s}", .{
             switch (classify(f.err)) {
                 .disk_full => "disk full",
@@ -128,4 +132,14 @@ test "a failure report names the operation, file, piece and cause" {
         "disk I/O error: could not write /data/a.bin (piece 7): InputOutput after 3 retries",
         try std.fmt.bufPrint(&buf, "{f}", .{failure.report("/data/a.bin")}),
     );
+}
+
+test "a torrent that contradicts itself is not a disk error" {
+    var buf: [256]u8 = undefined;
+    const failure = Failure{ .operation = .check, .err = error.ContradictoryHashes, .piece_index = 7 };
+    try std.testing.expectEqualStrings(
+        "the torrent contradicts itself: its v1 and v2 hashes of piece 7 are not of the same data",
+        try std.fmt.bufPrint(&buf, "{f}", .{failure.report("/data")}),
+    );
+    try std.testing.expect(!failure.storageMayHaveChanged());
 }

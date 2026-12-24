@@ -3008,6 +3008,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn startMetadataFetch(
             self: *Self,
             info_hash: [20]u8,
+            /// All of the hash, if the metadata must have this one.
+            info_hash_v2: ?[32]u8,
             peer_id: [20]u8,
             port: u16,
             is_private: bool,
@@ -3029,6 +3031,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 caller_ctx,
             );
             fetch.event_loop = self;
+            fetch.info_hash_v2 = info_hash_v2;
             fetch.source = &self.source;
             fetch.encryption_mode = self.encryption_mode;
             fetch.random = &self.random;

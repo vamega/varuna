@@ -138,6 +138,14 @@ pub const Layout = struct {
         return layer[piece_index - self.files[index].first_piece];
     }
 
+    /// How many bytes of a piece the v2 hash covers: those of its file, without
+    /// the padding that follows in a hybrid torrent.
+    pub fn v2Length(self: Layout, piece_index: u32) !u32 {
+        const file = self.files[try self.v2FileOf(piece_index)];
+        const start = @as(u64, piece_index - file.first_piece) * self.piece_length;
+        return @intCast(@min(self.piece_length, file.length - start));
+    }
+
     fn v2FileOf(self: Layout, piece_index: u32) !usize {
         for (self.files, 0..) |file, i| {
             if (file.length > 0 and piece_index >= file.first_piece and piece_index < file.end_piece_exclusive) return i;

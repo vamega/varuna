@@ -23,6 +23,8 @@ const Cell = struct {
     /// How the leecher gets the torrent. The last way is a file without the
     /// hashes of the pieces, which a v2 leecher then has to ask its peer for.
     source: enum { file, magnet, file_without_hashes } = .file,
+    /// The magnet link has only the v2 hash, although the torrent is hybrid.
+    v2_link: bool = false,
     piece_length: u32 = Fixture.piece_length,
     /// Restarts varuna when the leecher has part of the payload.
     restart: bool = false,
@@ -53,6 +55,8 @@ const cells = [_]Cell{
     .{ .name = "leech-v2-hashes-restart", .varuna = .leeches, .version = .v2, .source = .file_without_hashes, .piece_length = 32 * 1024, .restart = true },
     .{ .name = "leech-magnet", .varuna = .leeches, .source = .magnet },
     .{ .name = "leech-magnet-plain", .varuna = .leeches, .source = .magnet, .encryption = .off },
+    .{ .name = "leech-v2-magnet", .varuna = .leeches, .version = .v2, .source = .magnet, .piece_length = 32 * 1024 },
+    .{ .name = "leech-hybrid-v2-magnet", .varuna = .leeches, .version = .hybrid, .source = .magnet, .v2_link = true, .restart = true },
     .{ .name = "leech-restart", .varuna = .leeches, .restart = true },
     .{ .name = "leech-restart-utp-plain", .varuna = .leeches, .restart = true, .transport = .utp, .encryption = .off },
     .{ .name = "seed-hybrid", .varuna = .seeds, .version = .hybrid },
@@ -144,10 +148,11 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     const payload = try Fixture.writePayload(shell, dir, 11);
     const theirs = try qbt.createTorrent(payload, tracker_url, cell);
     const torrent = if (cell.maker == .varuna) try createOurs(shell, dir, payload, tracker_url, cell) else theirs;
-    const hashes = try torrentHashes(shell, torrent);
+    var hashes = try torrentHashes(shell, torrent);
+    if (cell.v2_link) hashes.magnet_topic = try shell.fmt("urn:btmh:1220{s}", .{hashes.v2});
     var tracker = try harness.startTrackerFor(shell, dir, tracker_port, hashes.announced);
     defer tracker.stop();
-    const fixture: Fixture = .{ .root = payload, .torrent = torrent, .info_hash = hashes.announced[0] };
+    const fixture: Fixture = .{ .root = payload, .torrent = torrent, .info_hash = hashes.announced[@intFromBool(cell.v2_link)] };
 
     var node: Node = try .create(shell, dir, "varuna", fixture, .{
         .has = if (cell.varuna == .seeds) .everything else .nothing,

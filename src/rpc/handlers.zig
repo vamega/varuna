@@ -856,6 +856,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             // Time active since added
             const now = Clock.realClock().now();
             const time_active: i64 = now - info.added_on;
+            var v1_buffer: [40]u8 = undefined;
             const v2_hex = compat.formatInfoHashV2(info.info_hash_v2);
             const v2_str: []const u8 = if (v2_hex) |*hex| hex else "";
             const completion_date: i64 = if (info.completion_on > 0) info.completion_on else if (info.state == .seeding) info.added_on else -1;
@@ -886,7 +887,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .up_limit = if (info.ul_limit > 0) std.math.cast(i64, info.ul_limit) orelse -1 else -1,
                 .eta = info.eta orelse compat.unknown_eta,
                 .hash = info.info_hash_hex[0..],
-                .infohash_v1 = compat.infoHashV1(&info.info_hash_hex, v2_str),
+                .infohash_v1 = compat.infoHashV1(&info, &v1_buffer),
                 .infohash_v2 = v2_str,
                 .name = json_response.text(info.name),
                 .ratio = .{ .value = info.ratio },
@@ -2546,6 +2547,16 @@ test "serializeTorrentInfo includes v2 info hash when present" {
     pure_v2.info_hash_hex = "000102030405060708090a0b0c0d0e0f10111213".*;
     try serializeTorrentInfo(allocator, &json, pure_v2);
     try std.testing.expect(std.mem.indexOf(u8, json.items, "\"infohash_v1\":\"\"") != null);
+    const v2_topic = "xt=urn:btmh:1220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f&";
+    try std.testing.expect(std.mem.indexOf(u8, json.items, "magnet:?" ++ v2_topic) != null);
+
+    // A hybrid torrent whose link had only the v2 hash.
+    json.clearRetainingCapacity();
+    pure_v2.info_hash_v1 = @splat(0x55);
+    try serializeTorrentInfo(allocator, &json, pure_v2);
+    try std.testing.expect(std.mem.indexOf(u8, json.items, "\"hash\":\"000102030405060708090a0b0c0d0e0f10111213\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json.items, "\"infohash_v1\":\"5555555555555555555555555555555555555555\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json.items, "magnet:?xt=urn:btih:5555555555555555555555555555555555555555&" ++ v2_topic) != null);
 }
 
 test "serializeTorrentInfo omits v2 info hash for pure v1 torrent" {

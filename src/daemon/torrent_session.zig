@@ -231,6 +231,8 @@ pub const Stats = struct {
     metadata_peers_with_metadata: u32 = 0,
     /// BEP 52: full v2 info-hash (32 bytes, SHA-256). null for pure v1.
     info_hash_v2: ?[32]u8 = null,
+    /// See `TorrentSession.info_hash_v1`.
+    info_hash_v1: ?[20]u8 = null,
     /// Queue position (1-based). 0 means not queued or queueing disabled.
     queue_position: u32 = 0,
     /// Per-torrent ratio limit override (-2 = use global, -1 = no limit, >=0 = specific).
@@ -306,6 +308,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         // BEP 52: full v2 info-hash (32 bytes, SHA-256). null for pure v1.
         info_hash_v2: ?[32]u8 = null,
+        /// Only for a hybrid torrent whose link had just the v2 hash. Its
+        /// `info_hash` stays the start of that one, by which API clients know it.
+        info_hash_v1: ?[20]u8 = null,
 
         // Runtime state (created on start, freed on stop)
         session: ?session_mod.Session = null,
@@ -596,6 +601,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .added_on = Clock.realClock().now(),
                 .peer_id = try peer_id_mod.generate(random, masquerade_as),
                 .tracker_key = tracker.announce.Request.generateKey(random),
+                .info_hash_v2 = parsed.info_hash_v2,
                 .is_magnet = true,
                 .magnet_uri = owned_uri,
                 .keep_name = has_name,
@@ -637,6 +643,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .is_private = meta.private,
                 .info_hash_v2 = meta.info_hash_v2,
             };
+        }
+
+        /// For a hybrid torrent that came from a link with only its v2 hash.
+        pub fn nameByV2Hash(self: *Self) void {
+            self.info_hash_v1 = self.info_hash;
+            self.info_hash = self.info_hash_v2.?[0..20].*;
+            self.info_hash_hex = std.fmt.bytesToHex(self.info_hash, .lower);
         }
 
         pub fn deinit(self: *Self) void {
@@ -1503,7 +1516,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// The second swarm of a hybrid torrent: trackers and the DHT know it
         /// by the start of the v2 hash (BEP 52). The swarm of any other torrent
         /// is `info_hash`.
-        pub fn dhtV2HashTruncated(self: *const Self) ?[20]u8 {
+        pub fn otherSwarmHash(self: *const Self) ?[20]u8 {
+            if (self.info_hash_v1) |hash| return hash;
             const full_v2 = self.info_hash_v2 orelse return null;
             var truncated: [20]u8 = undefined;
             @memcpy(&truncated, full_v2[0..20]);
@@ -1519,7 +1533,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// helper so the privacy gate is centralised in one place.
         pub fn dhtRegisterPeers(self: *const Self, engine: *DhtEngine) bool {
             if (self.is_private) return false;
-            const v2_truncated = self.dhtV2HashTruncated();
+            const v2_truncated = self.otherSwarmHash();
             if (self.continues_last_run) {
                 engine.continuePeers(self.info_hash, v2_truncated, self.dht_searched_on);
             } else {
@@ -1533,7 +1547,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Returns `true` only when a requery was actually issued.
         pub fn dhtForceRequery(self: *const Self, engine: *DhtEngine) bool {
             if (self.is_private) return false;
-            const v2_truncated = self.dhtV2HashTruncated();
+            const v2_truncated = self.otherSwarmHash();
             engine.forceRequery(self.info_hash, v2_truncated);
             return true;
         }
@@ -1543,7 +1557,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Returns `true` only when it was asked for.
         pub fn dhtAnnouncePeer(self: *const Self, engine: *DhtEngine) bool {
             if (self.is_private) return false;
-            const v2_truncated = self.dhtV2HashTruncated();
+            const v2_truncated = self.otherSwarmHash();
             engine.announcePeer(self.info_hash, v2_truncated, self.port);
             return true;
         }
@@ -1873,6 +1887,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .is_private = self.is_private,
                 .super_seeding = self.super_seeding,
                 .info_hash_v2 = self.info_hash_v2,
+                .info_hash_v1 = self.info_hash_v1,
                 .partial_seed = partial_seed,
                 .scrape_complete = if (self.scrape_result) |sr| sr.complete else 0,
                 .scrape_incomplete = if (self.scrape_result) |sr| sr.incomplete else 0,
@@ -2369,7 +2384,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// The swarms of this torrent, each with its own announce.
         fn swarmHashes(self: *const Self) [2]?[20]u8 {
-            return .{ self.info_hash, self.dhtV2HashTruncated() };
+            return .{ self.info_hash, self.otherSwarmHash() };
         }
 
         fn submitTrackerJob(self: *Self, url: []const u8, kind: TrackerRequest.Kind, swarm_hash: [20]u8, on_complete: HttpExecutor.CompletionFn) !void {
@@ -2834,7 +2849,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // If this fails, their turn comes again after the fetch.
             if (sel.metadataFetchOf(self)) |fetch| return fetch.addPeers(addrs.items);
             errdefer self.markAsked(now, false);
-            try sel.startMetadataFetch(self.info_hash, self.peer_id, self.port, self.is_private, addrs.items, onMetadataFetchComplete, self);
+            try sel.startMetadataFetch(self.info_hash, self.info_hash_v2, self.peer_id, self.port, self.is_private, addrs.items, onMetadataFetchComplete, self);
         }
 
         fn markAsked(self: *Self, now: i64, asked: bool) void {
@@ -2898,6 +2913,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.allocator.free(torrent_bytes);
                 return err;
             };
+            const hash = loaded.metainfo.info_hash;
+            const is_same = std.mem.eql(u8, &hash, &self.info_hash);
+            // A link may have a hash that nobody else uses for such a torrent.
+            if (!is_same and loaded.metainfo.version != .hybrid) {
+                loaded.deinit(self.allocator);
+                self.allocator.free(torrent_bytes);
+                return error.InfoHashMismatch;
+            }
             self.torrent_bytes = torrent_bytes;
             self.session = loaded;
             const meta = &self.session.?.metainfo;
@@ -2913,6 +2936,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // too, and for nothing if the torrent is private.
             self.stopDhtSearch();
             self.info_hash_v2 = meta.info_hash_v2;
+            if (!is_same) self.info_hash_v1 = hash;
             // There is nothing about this torrent in the resume DB but the link.
             self.resume_loaded = true;
             // From the next start on it needs no peer for this. If the daemon dies
@@ -3355,7 +3379,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
             if (wants_peers == self.dht_wants_peers) return;
             self.dht_wants_peers = wants_peers;
-            engine.setWantsPeers(self.info_hash, self.dhtV2HashTruncated(), wants_peers);
+            engine.setWantsPeers(self.info_hash, self.otherSwarmHash(), wants_peers);
         }
 
         /// Append the last DHT search if it is not in the list or in the resume
@@ -3364,7 +3388,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (!self.dht_registered) return;
             const sel = self.shared_event_loop orelse return;
             const engine = sel.dht_engine orelse return;
-            const time = engine.searchedOn(self.info_hash, self.dhtV2HashTruncated()) orelse return;
+            const time = engine.searchedOn(self.info_hash, self.otherSwarmHash()) orelse return;
             if (time == self.dht_searched_on) return;
             searches.append(allocator, .{ .info_hash = self.info_hash, .time = time }) catch return;
             self.dht_searched_on = time;
@@ -3376,7 +3400,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.dht_registered = false;
             const sel = self.shared_event_loop orelse return;
             const engine = sel.dht_engine orelse return;
-            engine.cancelPeers(self.info_hash, self.dhtV2HashTruncated());
+            engine.cancelPeers(self.info_hash, self.otherSwarmHash());
         }
 
         /// Pieces that finished since the last sync are saved as unverified.

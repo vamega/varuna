@@ -2244,6 +2244,78 @@ test "categories and tags that cannot be read stop the start and stay on the tor
     try testing.expectEqualStrings("a", stats.tags);
 }
 
+test "a link with only a v2 hash becomes a torrent that keeps this hash" {
+    const piece = "hello";
+    for ([_]varuna.torrent.metainfo.TorrentVersion{ .v2, .hybrid }) |version| {
+        var world = try World.init();
+        defer world.deinit();
+        const arena = world.arena.allocator();
+        var v1_piece: [20]u8 = undefined;
+        Sha1.hash(piece, &v1_piece, .{});
+        const info = try std.fmt.allocPrint(arena, "d9:file treed1:ad0:d6:lengthi5e11:pieces root32:{s}eee{s}12:meta versioni2e4:name1:a12:piece lengthi16384e{s}e", .{
+            &varuna.torrent.merkle.pieceHash(piece, 1),
+            if (version == .hybrid) "6:lengthi5e" else "",
+            if (version == .hybrid) try std.fmt.allocPrint(arena, "6:pieces20:{s}", .{&v1_piece}) else "",
+        });
+        var v1_hash: [20]u8 = undefined;
+        Sha1.hash(info, &v1_hash, .{});
+        var v2_hash: [32]u8 = undefined;
+        varuna.crypto.Sha256.hash(info, &v2_hash, .{});
+        const content: Content = .{
+            .name = "a",
+            .metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info}),
+            .info_hash = v2_hash[0..20].*,
+            .hex = std.fmt.bytesToHex(v2_hash[0..20].*, .lower),
+            .data = undefined,
+        };
+        var peers = [_]fake_swarm.Peer{try content.servePeer()};
+        defer peers[0].server.deinit();
+        const v1_link = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{x}", .{&v1_hash});
+        const v2_link = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btmh:1220{x}", .{&v2_hash});
+
+        var daemon = try Daemon.start(&world);
+        _ = try daemon.sm.addMagnet(v2_link, world.path("data"), .{});
+        const other_v1: ?[20]u8 = if (version == .hybrid) v1_hash else null;
+        // The second run has the metadata from the first, the third from the database.
+        for (0..3) |run| {
+            errdefer std.debug.print("{t} in run {d}\n", .{ version, run });
+            if (run > 0) daemon = try Daemon.start(&world);
+            defer daemon.stop();
+            daemon.peers = &peers;
+            try daemon.settle();
+            if (run == 1) {
+                try daemon.introduce(&content, &peers[0]);
+                const session = try daemon.get(&content);
+                for (0..5_000) |_| {
+                    if (session.session != null) break;
+                    try daemon.pass();
+                } else return error.NoMetadata;
+                try daemon.settle();
+            }
+            const stats = try daemon.sm.getStats(&content.hex);
+            try testing.expectEqual(if (run > 0) State.downloading else State.metadata_fetching, stats.state);
+            try testing.expectEqual(v2_hash, stats.info_hash_v2);
+            const v1_known = if (run > 0) other_v1 else null;
+            try testing.expectEqual(v1_known, stats.info_hash_v1);
+            // This is the second swarm for trackers and the DHT.
+            try testing.expectEqual(v1_known, (try daemon.get(&content)).otherSwarmHash());
+            if (run == 0) continue;
+            try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addTorrent(content.metainfo, world.path("data"), .{}));
+        }
+        try testing.expectEqual(1, peers[0].pieces_sent);
+        if (version != .hybrid) continue;
+
+        // The other way round: the torrent is there by its v1 hash.
+        var second = try World.init();
+        defer second.deinit();
+        daemon = try Daemon.start(&second);
+        defer daemon.stop();
+        _ = try daemon.sm.addTorrent(content.metainfo, second.path("data"), .{});
+        try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addMagnet(v1_link, second.path("data"), .{}));
+        try testing.expectError(error.TorrentAlreadyExists, daemon.sm.addMagnet(v2_link, second.path("data"), .{}));
+    }
+}
+
 test "the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt" {
     const merkle = varuna.torrent.merkle;
     const size = 16 * 1024;
@@ -2262,7 +2334,7 @@ test "the hashes of v2 pieces that peers gave are kept, so a restart can check w
             for (layer, 0..) |*hash, i| hash.* = merkle.hashLeaf(data[(file * file_pieces + i) * size ..][0..size]);
             root.* = merkle.hashPair(merkle.hashPair(layer[0], layer[1]), merkle.hashPair(layer[2], layer[3]));
         }
-        const info = try std.fmt.allocPrint(arena, "d9:file treed1:ad0:d6:lengthi65536e11:pieces root32:{s}ee1:bd0:d6:lengthi65536e11:pieces root32:{s}eee4:name2:v212:piece lengthi16384ee", .{ &roots[0], &roots[1] });
+        const info = try std.fmt.allocPrint(arena, "d9:file treed1:ad0:d6:lengthi65536e11:pieces root32:{s}ee1:bd0:d6:lengthi65536e11:pieces root32:{s}eee12:meta versioni2e4:name2:v212:piece lengthi16384ee", .{ &roots[0], &roots[1] });
         const metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info});
         var hash_v2: [32]u8 = undefined;
         varuna.crypto.Sha256.hash(info, &hash_v2, .{});

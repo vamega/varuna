@@ -19,7 +19,14 @@ const a = testing.allocator;
 
 /// It takes several requests, and each answer several packets.
 const info = "d6:lengthi8000e4:name1:f12:piece lengthi4e6:pieces40000:" ++ @as([40000]u8, @splat('h')) ++ "e";
-const torrent = "d8:announce8:http://t4:info" ++ info ++ "e";
+
+/// The same for a torrent with only a v2 hash: 600 files of one piece.
+const info_v2 = "d9:file treed" ++ files: {
+    @setEvalBranchQuota(100_000);
+    var files: []const u8 = "";
+    for (100..700) |i| files = files ++ "3:" ++ [3]u8{ '0' + i / 100, '0' + i / 10 % 10, '0' + i % 10 } ++ "d0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "ee";
+    break :files files;
+} ++ "e12:meta versioni2e4:name1:f12:piece lengthi16384ee";
 
 const home = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
 
@@ -34,6 +41,9 @@ const World = struct {
     /// The silent ones come last and have no entry in `seeds`.
     peers: []net.Address,
     session: Session,
+    info: []const u8,
+    hash: [20]u8 = undefined,
+    hash_v2: ?[32]u8 = null,
     result: ?[]u8 = null,
     ended: u32 = 0,
     tcp_dials: u32 = 0,
@@ -47,14 +57,25 @@ const World = struct {
         transport: TransportDisposition = .tcp_and_utp,
         encryption: EncryptionMode = .disabled,
         seed_encryption: ?EncryptionMode = null,
+        v2: bool = false,
     };
 
     fn init(self: *World, options: Options) !void {
         self.* = .{
             .el = try .initBareWithIO(a, try SimIO.init(a, .{ .seed = 1, .faults = .{ .connect_error_probability = 1 } }), 0),
             .peers = try a.alloc(net.Address, options.seeds + options.silent),
-            .session = try .load(a, torrent, "unused"),
+            .session = undefined,
+            .info = if (options.v2) info_v2 else info,
         };
+        const torrent = try std.fmt.allocPrint(a, "d8:announce8:http://t4:info{s}e", .{self.info});
+        defer a.free(torrent);
+        self.session = try .load(a, torrent, "unused");
+        if (options.v2) {
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(self.info, &hash, .{});
+            self.hash_v2 = hash;
+            self.hash = hash[0..20].*;
+        } else self.hash = self.session.metainfo.info_hash;
         prepare(&self.el);
         self.el.transport_disposition = options.transport;
         self.el.encryption_mode = options.encryption;
@@ -67,7 +88,7 @@ const World = struct {
             _ = try seed.addTorrentContext(.{
                 .session = &self.session,
                 .shared_fds = &.{},
-                .info_hash = self.session.metainfo.info_hash,
+                .info_hash = self.hash,
                 .peer_id = @splat('s'),
             });
         }
@@ -106,7 +127,7 @@ const World = struct {
     }
 
     fn start(self: *World) !void {
-        try self.el.startMetadataFetch(self.session.metainfo.info_hash, @splat('m'), 1, false, self.peers, fetchEnded, self);
+        try self.el.startMetadataFetch(self.hash, self.hash_v2, @splat('m'), 1, false, self.peers, fetchEnded, self);
     }
 
     fn fetchEnded(f: *Fetch) void {
@@ -170,7 +191,7 @@ const World = struct {
 
     fn expectMetadata(self: *World, max_seconds: u32) !void {
         try self.finish(max_seconds);
-        try testing.expectEqualStrings(info, self.result orelse return error.NoMetadata);
+        try testing.expectEqualStrings(self.info, self.result orelse return error.NoMetadata);
         try testing.expectEqual(1, self.ended);
         try testing.expectEqual(self.el.peer_count, self.el.utp_manager.?.connectionCount());
     }
@@ -229,6 +250,7 @@ test "a magnet link gets its metadata over uTP when TCP fails" {
         // This one hangs up when it sees MSE.
         .{ .encryption = .preferred, .seed_encryption = .disabled },
         .{ .transport = .utp_only },
+        .{ .v2 = true, .encryption = .preferred },
         .{ .transport = .utp_only, .encryption = .preferred, .seed_encryption = .disabled },
     }) |options| {
         errdefer std.debug.print("with {any}\n", .{options});
@@ -400,7 +422,7 @@ const Chain = struct {
         const el = &self.w.el;
         el.endMetadataFetch(f);
         el.endMetadataFetch(self.w.fetch());
-        el.startMetadataFetch(@splat(3), @splat('m'), 1, false, &.{ seedAddress(3), seedAddress(4) }, thirdEnded, self) catch @panic("no fetch");
+        el.startMetadataFetch(@splat(3), null, @splat('m'), 1, false, &.{ seedAddress(3), seedAddress(4) }, thirdEnded, self) catch @panic("no fetch");
     }
 
     fn thirdEnded(f: *Fetch) void {
@@ -415,8 +437,8 @@ test "a uTP connection that takes the slot of one that timed out keeps its own t
     try w.init(.{ .seeds = 0, .transport = .utp_only });
     defer w.deinit();
     var chain: Chain = .{ .w = &w };
-    try w.el.startMetadataFetch(@splat(1), @splat('m'), 1, false, &.{seedAddress(1)}, Chain.firstEnded, &chain);
-    try w.el.startMetadataFetch(@splat(2), @splat('m'), 1, false, &.{seedAddress(2)}, null, null);
+    try w.el.startMetadataFetch(@splat(1), null, @splat('m'), 1, false, &.{seedAddress(1)}, Chain.firstEnded, &chain);
+    try w.el.startMetadataFetch(@splat(2), null, @splat('m'), 1, false, &.{seedAddress(2)}, null, null);
     for (0..1000) |_| {
         try World.advance(&w.el);
         if (w.el.metadata_fetches.items.len == 1) break;

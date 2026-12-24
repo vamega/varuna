@@ -237,16 +237,19 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         /// End the recheck: read nothing more, and complete once the pieces
         /// in flight have drained.
-        fn fail(self: *Self, op: *const ReadOp, err: anyerror) void {
+        fn stopWith(self: *Self, failure: disk_failure.Failure) void {
             self.next_piece = self.piece_count;
-            if (self.failure != null) return;
-            self.failure = .{
+            if (self.failure == null) self.failure = failure;
+        }
+
+        fn fail(self: *Self, op: *const ReadOp, err: anyerror) void {
+            self.stopWith(.{
                 .operation = .read,
                 .err = err,
                 .file_index = op.file_index,
                 .piece_index = self.slots[op.slot_idx].piece_index,
                 .retries = op.retries,
-            };
+            });
         }
 
         const ReadOutcome = enum { pending, read, missing };
@@ -400,6 +403,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     .hash_type = plan.hash_type,
                     .expected_hash_v2 = plan.expected_hash_v2,
                     .v2_leaf_count = plan.v2_leaf_count,
+                    .v2_length = plan.v2_length,
                     .is_recheck = true,
                 },
             ) catch {
@@ -433,13 +437,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         /// Called when a hasher result arrives for a recheck piece.
         /// Updates the complete_pieces bitfield and advances the pipeline.
-        pub fn handleHashResult(
-            self: *Self,
-            piece_index: u32,
-            valid: bool,
-            piece_buf: []u8,
-            actual_hash_v2: [32]u8,
-        ) void {
+        pub fn handleHashResult(self: *Self, result: Hasher.Result) void {
+            const piece_index = result.piece_index;
+            const piece_buf = result.piece_buf;
             if (self.destroy_requested) {
                 self.allocator.free(piece_buf);
                 return;
@@ -464,17 +464,23 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             const alloc = self.allocator;
             defer alloc.free(piece_buf);
 
+            if (result.is_contradiction) self.stopWith(.{
+                .operation = .check,
+                .err = error.ContradictoryHashes,
+                .piece_index = piece_index,
+            });
+
             if (slot_idx) |idx| {
                 // Clear the slot's buf reference so finishSlot does not double-free.
                 self.slots[idx].buf = null;
                 if (self.requiresV2MerkleVerificationForSlot(idx)) {
-                    self.finishV2MerkleSlot(idx, actual_hash_v2);
+                    self.finishV2MerkleSlot(idx, result.actual_hash_v2);
                 } else {
-                    self.finishSlot(idx, valid);
+                    self.finishSlot(idx, result.valid);
                 }
             } else {
                 // Orphan result
-                if (valid) {
+                if (result.valid) {
                     self.markPieceComplete(piece_index);
                 }
                 self.pieces_done += 1;

@@ -7,7 +7,8 @@ const Waker = @import("io_interface.zig").Waker;
 const crypto = @import("../crypto/root.zig");
 const Sha1 = crypto.Sha1;
 const Sha256 = crypto.Sha256;
-const HashType = @import("../storage/verify.zig").HashType;
+const verify = @import("../storage/verify.zig");
+const HashType = verify.HashType;
 const merkle = @import("../torrent/merkle.zig");
 
 const default_thread_count = 4;
@@ -58,6 +59,7 @@ pub const RealHasher = struct {
         expected_hash: [20]u8,
         expected_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
         v2_leaf_count: u32 = 1,
+        v2_length: u32 = 0,
         hash_type: HashType = .sha1,
         torrent_id: u32,
         is_recheck: bool = false,
@@ -70,6 +72,8 @@ pub const RealHasher = struct {
         piece_index: u32,
         piece_buf: []u8,
         valid: bool,
+        /// See `verify.Check`.
+        is_contradiction: bool = false,
         actual_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
         torrent_id: u32,
         is_recheck: bool = false,
@@ -184,6 +188,8 @@ pub const RealHasher = struct {
         expected_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
         /// See `merkle.pieceHash`.
         v2_leaf_count: u32 = 1,
+        /// See `Layout.v2Length`. Only for `both`.
+        v2_length: u32 = 0,
         is_recheck: bool = false,
         /// See `EventLoop.slot_generations`.
         slot_generation: u16 = 0,
@@ -220,6 +226,7 @@ pub const RealHasher = struct {
             .expected_hash = expected_hash,
             .expected_hash_v2 = opts.expected_hash_v2,
             .v2_leaf_count = opts.v2_leaf_count,
+            .v2_length = opts.v2_length,
             .hash_type = opts.hash_type,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
@@ -238,6 +245,7 @@ pub const RealHasher = struct {
                 .piece_index = job.piece_index,
                 .piece_buf = job.piece_buf,
                 .valid = outcome.valid,
+                .is_contradiction = outcome.is_contradiction,
                 .actual_hash_v2 = outcome.actual_hash_v2,
                 .torrent_id = job.torrent_id,
                 .is_recheck = job.is_recheck,
@@ -254,32 +262,12 @@ pub const RealHasher = struct {
         self.queue_cond.signal();
     }
 
-    const VerifyOutcome = struct {
-        valid: bool,
-        actual_hash_v2: [32]u8 = @as([32]u8, @splat(0)),
-    };
-
     fn computeValid(job: Job) bool {
         return computeOutcome(job).valid;
     }
 
-    fn computeOutcome(job: Job) VerifyOutcome {
-        return switch (job.hash_type) {
-            .sha256 => blk: {
-                const actual_v2 = merkle.pieceHash(job.piece_buf[0..job.piece_length], job.v2_leaf_count);
-                break :blk .{
-                    .valid = std.mem.eql(u8, actual_v2[0..], job.expected_hash_v2[0..]),
-                    .actual_hash_v2 = actual_v2,
-                };
-            },
-            .sha1 => blk: {
-                var actual: [20]u8 = undefined;
-                Sha1.hash(job.piece_buf[0..job.piece_length], &actual, .{});
-                break :blk .{
-                    .valid = std.mem.eql(u8, actual[0..], job.expected_hash[0..]),
-                };
-            },
-        };
+    fn computeOutcome(job: Job) verify.Check {
+        return verify.checkPiece(job.piece_buf[0..job.piece_length], job);
     }
 
     /// Called from the event loop thread. Does not block.
@@ -401,6 +389,7 @@ pub const RealHasher = struct {
                 .piece_index = job.piece_index,
                 .piece_buf = job.piece_buf,
                 .valid = outcome.valid,
+                .is_contradiction = outcome.is_contradiction,
                 .actual_hash_v2 = outcome.actual_hash_v2,
                 .torrent_id = job.torrent_id,
                 .is_recheck = job.is_recheck,
@@ -649,6 +638,7 @@ pub const SimHasher = struct {
             .expected_hash = expected_hash,
             .expected_hash_v2 = opts.expected_hash_v2,
             .v2_leaf_count = opts.v2_leaf_count,
+            .v2_length = opts.v2_length,
             .hash_type = opts.hash_type,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
@@ -660,6 +650,7 @@ pub const SimHasher = struct {
             .piece_index = piece_index,
             .piece_buf = piece_buf,
             .valid = outcome.valid,
+            .is_contradiction = outcome.is_contradiction,
             .actual_hash_v2 = outcome.actual_hash_v2,
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
@@ -792,7 +783,7 @@ pub const Hasher = union(enum) {
     pub const VerifyOptions = RealHasher.VerifyOptions;
 
     /// Checks a piece on the thread of the caller.
-    pub fn isValid(piece: []u8, expected_hash: [20]u8, options: VerifyOptions) bool {
+    pub fn check(piece: []u8, expected_hash: [20]u8, options: VerifyOptions) verify.Check {
         return RealHasher.computeOutcome(.{
             .slot = 0,
             .piece_index = 0,
@@ -801,9 +792,10 @@ pub const Hasher = union(enum) {
             .expected_hash = expected_hash,
             .expected_hash_v2 = options.expected_hash_v2,
             .v2_leaf_count = options.v2_leaf_count,
+            .v2_length = options.v2_length,
             .hash_type = options.hash_type,
             .torrent_id = 0,
-        }).valid;
+        });
     }
 
     // ── Lifecycle ──────────────────────────────────────────

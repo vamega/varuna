@@ -129,6 +129,7 @@ pub const Counter = enum {
     v2_downloads,
     /// Of torrents that came without the hashes of their pieces.
     hashless_downloads,
+    v2_magnet_downloads,
     wrong_hashes,
     hybrid_downloads,
     hybrid_magnet_downloads,

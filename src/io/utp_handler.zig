@@ -1152,7 +1152,7 @@ test "a uTP peer that would hang up because of the key is asked again for metada
     const el = &seeder.el;
     el.encryption_mode = .forced;
     el.transport_disposition = .utp_only;
-    try el.startMetadataFetch(@splat('i'), @splat('p'), 1, false, &.{TestClient.remote}, null, null);
+    try el.startMetadataFetch(@splat('i'), null, @splat('p'), 1, false, &.{TestClient.remote}, null, null);
     const slot = &el.metadata_fetches.items[0].slots[0];
     var dials: usize = 0;
     while (el.utp_send_queue.items.len > 0 and dials < 5) : (dials += 1) {

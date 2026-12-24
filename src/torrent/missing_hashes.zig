@@ -278,7 +278,7 @@ test "the hashes from peers go into the .torrent file" {
     const root_a = merkle.hashPair(a[0], a[1]);
     const root_b = merkle.hashPair(b[0], b[1]);
     const info = "4:infod9:file treed1:ad0:d6:lengthi32768e11:pieces root32:" ++ root_a ++ "ee1:bd0:d6:lengthi32768e11:pieces root32:" ++ root_b ++
-        "eee4:name1:t12:piece lengthi16384ee";
+        "eee12:meta versioni2e4:name1:t12:piece lengthi16384ee";
     const torrents = [_][]const u8{
         "d8:announce3:url" ++ info ++ "e",
         "d8:announce3:url" ++ info ++ "12:piece layersde8:url-list0:e",

@@ -154,13 +154,18 @@ pub const Metainfo = struct {
     }
 };
 
-/// Detect torrent version based on the presence of v1 and v2 fields.
-pub fn detectVersion(info: []const bencode.Value.Entry) TorrentVersion {
-    const has_pieces = bencode.dictGet(info, "pieces") != null;
+/// As in libtorrent, `meta version` tells whether there is a v2 part, and a list
+/// of files or a length whether there is a v1 part.
+pub fn detectVersion(info: []const bencode.Value.Entry) !TorrentVersion {
+    const has_v1 = bencode.dictGet(info, "files") != null or bencode.dictGet(info, "length") != null;
     const has_file_tree = bencode.dictGet(info, "file tree") != null;
-    if (has_pieces and has_file_tree) return .hybrid;
-    if (has_file_tree) return .v2;
-    return .v1;
+    const meta_version = bencode.dictGet(info, "meta version") orelse bencode.Value{ .integer = 1 };
+    if (meta_version != .integer or meta_version.integer < 2) {
+        return if (has_file_tree and !has_v1) error.MissingMetaVersion else .v1;
+    }
+    if (meta_version.integer > 2) return error.UnknownMetaVersion;
+    if (!has_file_tree) return error.MissingFileTree;
+    return if (has_v1) .hybrid else .v2;
 }
 
 pub fn parse(allocator: std.mem.Allocator, input: []const u8) !Metainfo {
@@ -196,16 +201,17 @@ pub fn parseWithOptions(
     options: ParseOptions,
 ) !Metainfo {
     const sha1 = try info_hash.compute(input);
-    const root = try bencode.parse(allocator, input);
+    const root = try bencode.parseFile(allocator, input);
     defer bencode.freeValue(allocator, root);
 
     const root_dict = try expectDict(root);
     const info = try expectDict(try getRequired(root_dict, "info"));
 
-    const version = detectVersion(info);
+    const version = try detectVersion(info);
     const name = try expectBytes(try getRequired(info, "name"));
     const piece_length = try expectU32(try getRequired(info, "piece length"));
     if (piece_length == 0) return error.InvalidPieceLength;
+    if (version != .v1 and (piece_length < merkle.block_size or !std.math.isPowerOfTwo(piece_length))) return error.InvalidPieceLength;
 
     // v1 pieces field: required for v1 and hybrid, absent for pure v2.
     // skip_pieces leaves the bytes unread (Phase 2 seeding-only fast path).
@@ -269,6 +275,8 @@ pub fn parseWithOptions(
         }
     }
 
+    if (version == .hybrid) try matchHybridFiles(allocator, info, files, padding_at_end, &file_tree_v2.?, piece_length);
+
     // v2 info-hash (SHA-256)
     var info_hash_v2: ?[32]u8 = null;
     if (version == .v2 or version == .hybrid) {
@@ -323,6 +331,80 @@ pub fn parseWithOptions(
         .lone_file_has_folder = files.len == 1 and
             (bencode.dictGet(info, "files") != null or (version == .v2 and files[0].path.len > 1)),
     };
+}
+
+/// Both parts of a hybrid torrent must have the same files at the same places
+/// (BEP 52). Then puts the v2 files in the order of `files`, with the same
+/// number of them. Only empty files may differ, as in libtorrent.
+fn matchHybridFiles(
+    allocator: std.mem.Allocator,
+    info: []const bencode.Value.Entry,
+    files: []const Metainfo.File,
+    padding_at_end: u64,
+    v2_files: *[]V2File,
+    piece_length: u32,
+) !void {
+    var matched: std.ArrayList(V2File) = try .initCapacity(allocator, files.len);
+    errdefer {
+        for (matched.items) |file| allocator.free(file.path);
+        matched.deinit(allocator);
+    }
+
+    // `files` with the padding files. Programs that write `path` in another
+    // encoding add one in UTF-8, like the names in the tree.
+    var entries: []const bencode.Value = if (bencode.dictGet(info, "files")) |list| try expectList(list) else &.{};
+    var next: usize = 0;
+    // Where the last file ends, and where the piece after it begins.
+    var end: u64 = 0;
+    var place: u64 = 0;
+    var offset: u64 = 0;
+    for (files) |file| {
+        while (entries.len > 0 and isPadding(try expectDict(entries[0]))) entries = entries[1..];
+        const utf8_path: []const bencode.Value = if (entries.len > 0)
+            (if (bencode.dictGet(try expectDict(entries[0]), "path.utf-8")) |path| try expectList(path) else &.{})
+        else if (bencode.dictGet(info, "name.utf-8")) |name|
+            &.{name}
+        else
+            &.{};
+        entries = entries[@min(1, entries.len)..];
+
+        offset += file.padding_before;
+        if (file.length == 0) {
+            matched.appendAssumeCapacity(.{ .path = try allocator.dupe([]const u8, file.path), .length = 0, .pieces_root = @splat(0) });
+            continue;
+        }
+        while (next < v2_files.len and v2_files.*[next].length == 0) next += 1;
+        if (next == v2_files.len) return error.HybridFilesDiffer;
+        var v2_file = v2_files.*[next];
+        next += 1;
+        if (v2_file.length != file.length or offset != place) return error.HybridFilesDiffer;
+        if (!isSamePath(v2_file.path, file.path) and !isValuePath(v2_file.path, utf8_path)) return error.HybridFilesDiffer;
+        v2_file.path = try allocator.dupe([]const u8, v2_file.path);
+        matched.appendAssumeCapacity(v2_file);
+        offset += file.length;
+        end = offset;
+        place = std.mem.alignForward(u64, offset, piece_length);
+    }
+    for (v2_files.*[next..]) |file| if (file.length > 0) return error.HybridFilesDiffer;
+    // Older versions of libtorrent leave out the padding after the last file.
+    const total = offset + padding_at_end;
+    if (total != end and total != place) return error.HybridFilesDiffer;
+
+    const old = v2_files.*;
+    v2_files.* = try matched.toOwnedSlice(allocator);
+    file_tree.freeV2Files(allocator, old);
+}
+
+fn isSamePath(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+fn isValuePath(a: []const []const u8, b: []const bencode.Value) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (y != .bytes or !std.mem.eql(u8, x, y.bytes)) return false;
+    return true;
 }
 
 fn addPieceLayers(allocator: std.mem.Allocator, v2_files: []V2File, layers: []const bencode.Value.Entry, piece_length: u32) !void {
@@ -682,28 +764,6 @@ test "reject negative file length" {
 
 // ── v2 / BEP 52 tests ─────────────────────────────────────
 
-test "detect v1 version" {
-    const info_entries = [_]bencode.Value.Entry{
-        .{ .key = "pieces", .value = .{ .bytes = "12345678901234567890" } },
-    };
-    try std.testing.expectEqual(TorrentVersion.v1, detectVersion(&info_entries));
-}
-
-test "detect v2 version" {
-    const info_entries = [_]bencode.Value.Entry{
-        .{ .key = "file tree", .value = .{ .dict = &.{} } },
-    };
-    try std.testing.expectEqual(TorrentVersion.v2, detectVersion(&info_entries));
-}
-
-test "detect hybrid version" {
-    const info_entries = [_]bencode.Value.Entry{
-        .{ .key = "pieces", .value = .{ .bytes = "12345678901234567890" } },
-        .{ .key = "file tree", .value = .{ .dict = &.{} } },
-    };
-    try std.testing.expectEqual(TorrentVersion.hybrid, detectVersion(&info_entries));
-}
-
 test "v1 torrent has correct version field" {
     const input =
         "d4:infod6:lengthi5e4:name8:test.bin12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
@@ -722,7 +782,7 @@ test "parse pure v2 torrent" {
     const pr = @as([32]u8, @splat(0xAA));
     // Pure v2: has "file tree" but no "pieces"
     // info dict: { "name": "test", "piece length": 16384, "file tree": { "test.bin": { "": { "length": 5, "pieces root": <32 bytes> } } } }
-    const input = "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee4:name4:test12:piece lengthi16384eee";
+    const input = "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee12:meta versioni2e4:name4:test12:piece lengthi16384eee";
 
     const meta = try parse(std.testing.allocator, input);
     defer freeMetainfo(std.testing.allocator, meta);
@@ -757,7 +817,7 @@ test "the piece layer of a v2 file must lead to its root" {
         merkle.hashPair(layer[64..96].*, merkle.hashPair(@splat(0), @splat(0))),
     );
     const with_layer = "d4:infod9:file treed1:ad0:d6:lengthi65537e11:pieces root32:" ++ root ++
-        "eee4:name1:a12:piece lengthi32768ee12:piece layersd32:" ++ root ++ "96:" ++ layer ++ "ee";
+        "eee12:meta versioni2e4:name1:a12:piece lengthi32768ee12:piece layersd32:" ++ root ++ "96:" ++ layer ++ "ee";
     const meta = try parse(std.testing.allocator, with_layer);
     defer freeMetainfo(std.testing.allocator, meta);
     try std.testing.expectEqualSlices(u8, &layer, std.mem.sliceAsBytes(meta.file_tree_v2.?[0].piece_layer.?));
@@ -790,7 +850,7 @@ test "the piece layer of many files with one root is checked once" {
 test "parse hybrid torrent" {
     const pr = @as([32]u8, @splat(0xCC));
     // Hybrid: has both "pieces" and "file tree"
-    const input = "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee6:lengthi5e4:name8:test.bin12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
+    const input = "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee6:lengthi5e12:meta versioni2e4:name8:test.bin12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
 
     const meta = try parse(std.testing.allocator, input);
     defer freeMetainfo(std.testing.allocator, meta);
@@ -892,4 +952,89 @@ test "one file with padding after it has a folder" {
         // Fits in 64 bits, but not in an offset.
         .{ head ++ padding ++ padding ++ "d6:lengthi1e4:pathl1:aee" ++ tail, error.TorrentTooLarge },
     }) |case| try std.testing.expectError(case[1], parse(std.testing.allocator, case[0]));
+}
+
+test "a v2 piece is a power of two of at least 16 KiB" {
+    const start = "d4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "eee";
+    const v1 = "6:lengthi5e";
+    const middle = "12:meta versioni2e4:name1:a12:piece lengthi";
+    const pieces = "e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee";
+    inline for (.{ 8192, 16383, 24576, 49152 }) |length| {
+        const text = std.fmt.comptimePrint("{d}", .{length});
+        try std.testing.expectError(error.InvalidPieceLength, parse(std.testing.allocator, start ++ middle ++ text ++ "eee"));
+        try std.testing.expectError(error.InvalidPieceLength, parse(std.testing.allocator, start ++ v1 ++ middle ++ text ++ pieces));
+        // A v1 torrent may have any.
+        freeMetainfo(std.testing.allocator, try parse(std.testing.allocator, "d4:infod" ++ v1 ++ "4:name1:a12:piece lengthi" ++ text ++ pieces));
+    }
+}
+
+test "the parts of a torrent follow from its meta version" {
+    const tree = "9:file treed1:ad0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "eee";
+    const v1 = "6:lengthi5e";
+    const end = "4:name1:a12:piece lengthi16384e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee";
+    for ([_]struct { []const u8, anyerror!TorrentVersion }{
+        .{ "d4:infod" ++ tree ++ v1 ++ "12:meta versioni2e" ++ end, .hybrid },
+        .{ "d4:infod" ++ tree ++ "12:meta versioni2e" ++ end, .v2 },
+        // Other programs see the v1 part only.
+        .{ "d4:infod" ++ tree ++ v1 ++ end, .v1 },
+        .{ "d4:infod" ++ v1 ++ "12:meta versioni1e" ++ end, .v1 },
+        .{ "d4:infod" ++ tree ++ end, error.MissingMetaVersion },
+        .{ "d4:infod" ++ v1 ++ "12:meta versioni2e" ++ end, error.MissingFileTree },
+        .{ "d4:infod" ++ tree ++ v1 ++ "12:meta versioni3e" ++ end, error.UnknownMetaVersion },
+    }) |case| {
+        const meta = parse(std.testing.allocator, case[0]) catch |err| {
+            try std.testing.expectEqual(case[1], err);
+            continue;
+        };
+        defer freeMetainfo(std.testing.allocator, meta);
+        try std.testing.expectEqual(case[1], meta.version);
+    }
+}
+
+test "both parts of a hybrid torrent must have the same files" {
+    const root = "11:pieces root32:" ++ @as([32]u8, @splat('r'));
+    const tree = "d4:infod9:file treed" ++
+        "1:ad0:d6:lengthi5e" ++ root ++ "ee" ++
+        "2:e1d0:d6:lengthi0eee" ++
+        "1:sd1:bd0:d6:lengthi7e" ++ root ++ "eee" ++ "e5:filesl";
+    // Keys in order: "a", "e1" and "s".
+    const end = "e12:meta versioni2e4:name1:t12:piece lengthi16384e6:pieces40:" ++ @as([40]u8, @splat('h')) ++ "ee";
+    const a = "d6:lengthi5e4:pathl1:aee";
+    const pad = "d4:attr1:p6:lengthi16379e4:pathl4:.pad5:16379ee";
+    const b = "d6:lengthi7e4:pathl1:s1:bee";
+    const tail = "d4:attr1:p6:lengthi16377e4:pathl4:.pad5:16377ee";
+    const empty = "d6:lengthi0e4:pathl2:e1ee";
+    for ([_]struct { []const u8, bool }{
+        .{ a ++ pad ++ b, true },
+        .{ a ++ pad ++ b ++ tail, true },
+        .{ a ++ pad ++ empty ++ b, true },
+        .{ empty ++ a ++ pad ++ b, true },
+        .{ a ++ pad ++ "d6:lengthi7e4:pathl1:s2:\xe4\xf6e10:path.utf-8l1:s1:bee", true },
+        // No padding, too much of it, or some that is not a full piece.
+        .{ a ++ b, false },
+        .{ a ++ pad ++ "d4:attr1:p6:lengthi16384e4:pathl1:pee" ++ b, false },
+        .{ a ++ pad ++ b ++ "d4:attr1:p6:lengthi9e4:pathl1:pee", false },
+        // Another name, folder, length, order or number of files.
+        .{ a ++ pad ++ "d6:lengthi7e4:pathl1:s1:cee", false },
+        .{ a ++ pad ++ "d6:lengthi7e4:pathl1:bee", false },
+        .{ a ++ pad ++ "d6:lengthi8e4:pathl1:s1:bee", false },
+        .{ b ++ "d4:attr1:p6:lengthi16377e4:pathl1:pee" ++ a, false },
+        .{ a ++ pad, false },
+        .{ a ++ pad ++ b ++ tail ++ "d6:lengthi1e4:pathl1:zee", false },
+    }) |case| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ tree, case[0], end });
+        defer std.testing.allocator.free(text);
+        const meta = parse(std.testing.allocator, text) catch |err| {
+            // Some have another number of pieces, too.
+            try std.testing.expect(!case[1] and (err == error.HybridFilesDiffer or err == error.PiecesCountMismatch));
+            continue;
+        };
+        defer freeMetainfo(std.testing.allocator, meta);
+        try std.testing.expect(case[1]);
+        // Whatever the order of the empty files, each file has its own root.
+        for (meta.files, meta.file_tree_v2.?) |file, v2_file| {
+            try std.testing.expectEqual(file.length, v2_file.length);
+            try std.testing.expectEqual(file.length == 0, std.mem.allEqual(u8, &v2_file.pieces_root, 0));
+        }
+    }
 }

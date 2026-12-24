@@ -33,7 +33,8 @@ timed out.
 
 ## Tests
 
-- `tests/metadata_utp_test.zig`: event loops as peers, with all encryption modes, both
+- `tests/metadata_utp_test.zig`: event loops as peers, with all encryption modes, a link
+  with only a v2 hash, both
   sides of the limits, bans, trouble with the network, and the end of the UDP socket.
 - `src/io/utp_handler.zig`: the bytes of an old connection, and another MSE key.
 - The simulator uses magnet links again when seeds take no TCP (`utp_metadata`). The
