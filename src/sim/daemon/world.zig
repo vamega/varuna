@@ -136,6 +136,8 @@ pub const Counter = enum {
     /// Connections of the simulated peers over uTP, and blocks that they sent there.
     utp_connections,
     utp_blocks,
+    /// Of these: from a seed that takes no TCP, to a daemon that prefers it.
+    utp_blocks_after_tcp,
     /// Packets with data between two daemons.
     utp_between_daemons,
     utp_lost,
@@ -198,6 +200,8 @@ pub const Host = struct {
     /// A silent host answers nothing, but loses nothing either: what is sent
     /// to it arrives when it speaks again, as TCP would retransmit.
     silent: bool = false,
+    /// What happens to new TCP connections to this host, with uTP as usual.
+    tcp: enum { open, refused, dropped } = .open,
     /// Set for hosts that run a daemon.
     disk: ?*Disk = null,
     memory: ?*Memory = null,
@@ -791,7 +795,11 @@ pub const World = struct {
             self.count(.connects_unanswered);
             return .silent;
         }
-        const listener = host.tcp_listeners.get(t.remote_port) orelse {
+        if (host.tcp == .dropped) {
+            self.count(.connects_unanswered);
+            return .silent;
+        }
+        const listener = (if (host.tcp == .open) host.tcp_listeners.get(t.remote_port) else null) orelse {
             self.count(.connects_refused);
             return .refused;
         };

@@ -96,7 +96,10 @@ DHT on, a stranger is known only from there: seeds and DHT nodes (`dht.zig`) tel
 about it for every torrent. The DHT has 3 nodes, fewer than a bucket holds.
 
 **uTP** (`utp.zig`). Of 8 daemons, 4 use only TCP, 1 takes both, 1 uses only uTP and
-2 dial only over uTP. With outgoing TCP on, varuna never dials over uTP. The seeds
+2 dial only over uTP. If all daemons of a run can dial over uTP, two of three seeds
+take no TCP: they refuse it or never answer. Then some daemons dial over TCP first
+and must go on over uTP. Such a run has no magnet links, because varuna gets their
+metadata only over TCP. The seeds
 have their own implementation of BEP 29, without code of the daemon, and with
 habits of other clients: late ACKs, selective ACKs that are missing, short or longer
 than 40 bytes, an unknown extension, small windows, and sequence numbers that
@@ -329,6 +332,7 @@ Roughly by value:
 3. Hostile parameters for torrents that exist, other than the upload limit. The
    right result needs a model of the endpoint.
 4. Simulated peers that download over uTP. Now only daemons do.
+5. Magnet links when seeds take only uTP. The daemon cannot do that yet.
 
 ## Ideas That Were Rejected
 

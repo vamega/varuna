@@ -135,6 +135,8 @@ failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fa
 failed-web-seed-keeps-limit-of-the-rest	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
 failed-web-seed-run-goes-on	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
+file-pool-cancels-wrong-operation	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
+file-pool-queue-bounded	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
 followers-of-read-forgotten	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
@@ -254,6 +256,8 @@ pex-flags-not-bounded	src.root	net.pex.test.fuzz PEX message parser
 pex-offered-on-private	tests.all	peer_rules_test.test.a private torrent neither offers PEX nor learns peers from it
 pex-port-swap-255820a	src.root	net.pex.test.CompactPeer roundtrip IPv4
 pex-private-gate	src.root	io.event_loop.test.private torrents reject DHT and PEX peer candidates
+pex-utp-flag-before-tcp	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
+pex-utp-flag-ignored	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
 picker-hint-not-restored	src.root	torrent.piece_tracker.test.release returns piece to pool
 picker-not-rarest	src.root	torrent.piece_tracker.test.rarest-first selects piece with lowest availability
 picker-stale-minimum	tests.all	piece_tracker_property_test.test.PieceTracker follows its model
@@ -373,6 +377,14 @@ utp-ack-of-unsent	src.root	net.utp.test.an ACK for what we have not sent is igno
 utp-backoff-stays	src.root	net.utp.test.an ACK ends the backoff
 utp-banned-peer-accepted	tests.all	utp_peer_test.test.a banned peer cannot connect over uTP
 utp-data-is-duplicate-ack	src.root	net.utp.test.DATA from the peer is no duplicate ACK
+utp-dial-always-at-once	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-before-new-peers	tests.all	utp_peer_test.test.a dial over uTP waits for peers that nobody dialed yet, and for the limits
+utp-dial-learns-without-network	tests.all	utp_peer_test.test.no dial over uTP to a banned peer, or without the network that all must use
+utp-dial-never-after-tcp	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-never-back-to-tcp	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-stays-without-connections	tests.all	utp_peer_test.test.a peer goes back to TCP if we have no connection over uTP left
+utp-dial-waits-the-first-time	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-with-tcp-only	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
 utp-end-not-told	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-end-of-one-hides-another	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-fast-resend-ends-connection	src.root	net.utp.test.duplicate ACKs do not use up the resends that a connection has
@@ -393,6 +405,7 @@ utp-peer-outlives-connection	src.root	io.utp_handler.test.one uTP peer after the
 utp-pending-waits-for-ack	tests.all	utp_link_test.test.every byte arrives over a bad link, and never late
 utp-plaintext-retry-although-forced	tests.all	utp_peer_test.test.a uTP peer without encryption is tried again without, unless encryption is a must
 utp-probe-ends-connection	src.root	net.utp.test.a closed window is probed with one byte until it opens
+utp-refusal-not-noticed	tests.all	utp_peer_test.test.a peer that refuses uTP too is not dialed again at once
 utp-reorder-index-9ed7200	src.root	net.utp.test.reorder buffer delivers buffered packets when gap is filled
 utp-resend-ignores-window	src.root	net.utp.test.after a timeout, the window limits what is sent again
 utp-resend-lost-in-full-batch	src.root	net.utp_manager.test.manager gives out every packet that is to be sent again

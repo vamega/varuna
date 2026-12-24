@@ -213,11 +213,6 @@ pub const Config = struct {
     /// mirrors `hasher.zig`. `init` rejects 0: file
     /// operations would never complete.
     file_pool_workers: u32 = 4,
-
-    /// Bound on outstanding blocking ops awaiting worker pickup. `submit`
-    /// returns `error.PendingQueueFull` past this. 256 matches kqueue's
-    /// kevent change-batch sizing.
-    file_pool_pending_capacity: u32 = 256,
 };
 
 // ── Timer heap ────────────────────────────────────────────
@@ -357,7 +352,6 @@ pub const EpollPosixIO = struct {
 
         const pool = try BlockingOpPool.create(allocator, .{
             .worker_count = config.file_pool_workers,
-            .pending_capacity = config.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
         pool.setWakeup(wakeup, Wakeup.notify);

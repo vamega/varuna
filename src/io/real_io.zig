@@ -127,7 +127,6 @@ pub const Config = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
     /// `init` rejects 0: file operations would never complete.
     file_pool_workers: u32 = 4,
-    file_pool_pending_capacity: u32 = 256,
     file_pool_copy_scratch_bytes: usize = 1024 * 1024,
 };
 
@@ -172,7 +171,6 @@ pub const RealIO = struct {
 
         const pool = try BlockingOpPool.create(config.allocator, .{
             .worker_count = config.file_pool_workers,
-            .pending_capacity = config.file_pool_pending_capacity,
             .copy_scratch_bytes = config.file_pool_copy_scratch_bytes,
         });
         errdefer pool.deinit();

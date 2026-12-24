@@ -28,6 +28,8 @@ const Harness = struct {
     }
 
     fn deinit(self: *Harness) void {
+        // The dials over TCP that wait for their time limit.
+        for (0..10) |_| self.el.io.advance(std.time.ns_per_s) catch {};
         self.el.udp_fd = -1;
         for (&self.el.utp_send_slots) |*slot| slot.active = false;
         self.el.deinit();
@@ -61,7 +63,44 @@ const Harness = struct {
         try testing.expectEqual(.st_data, answer[0].header.packet_type);
         return answer[0];
     }
+
+    /// Both transports for dials, no answer over TCP, and some peers to dial.
+    fn withoutTcp(self: *Harness, peers: []const net.Address) !u32 {
+        try self.init();
+        self.el.clock = .simAtSecs(1000);
+        self.el.io.config.faults.connect_latency_ns = 10 * std.time.ns_per_s;
+        const torrent = try self.el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(1), .peer_id = @splat(2) });
+        for (peers) |peer| try testing.expect(try self.el.enqueuePeerCandidate(peer, torrent, .tracker));
+        return torrent;
+    }
+
+    /// Lets time pass until the next dial.
+    fn nextDial(self: *Harness, max_seconds: u32) !?Dial {
+        for (0..max_seconds) |_| {
+            self.el.clock.advanceSecs(1);
+            try self.el.io.advance(std.time.ns_per_s);
+            varuna.io.utp_handler.utpTick(&self.el);
+            const before = self.el.peer_count;
+            self.el.processPeerCandidates();
+            if (self.el.peer_count == before) continue;
+            try testing.expectEqual(before + 1, self.el.peer_count);
+            const slots = self.el.active_peer_slots.items;
+            const peer = &self.el.peers[slots[slots.len - 1]];
+            return .{ .at = self.el.clock.now() - 1000, .over = peer.transport, .to = peer.address.getPort() };
+        }
+        return null;
+    }
+
+    fn expectDial(self: *Harness, max_seconds: u32, over: Transport, to: net.Address) !void {
+        const dial = try self.nextDial(max_seconds) orelse return error.NoDial;
+        try testing.expectEqual(over, dial.over);
+        try testing.expectEqual(to.getPort(), dial.to);
+    }
 };
+
+const Transport = varuna.io.types.Transport;
+const Dial = struct { at: i64, over: Transport, to: u16 };
+const other = net.Address.initIp4(.{ 10, 0, 0, 2 }, 2000);
 
 const Packet = struct { header: Header, payload_len: usize, first_byte: u8 };
 
@@ -128,4 +167,112 @@ test "a uTP peer without encryption is tried again without, unless encryption is
             try testing.expectEqual(0, h.el.peer_count);
         }
     }
+}
+
+test "a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often" {
+    var counts: [2]usize = undefined;
+    for ([_]varuna.config.TransportDisposition{ .tcp_only, .tcp_and_utp }, &counts) |transports, *count| {
+        var h: Harness = undefined;
+        _ = try h.withoutTcp(&.{remote});
+        defer h.deinit();
+        h.el.transport_disposition = transports;
+        var dials: [16]Dial = undefined;
+        count.* = 0;
+        while (try h.nextDial(400)) |dial| {
+            h.el.utp_send_queue.clearRetainingCapacity();
+            dials[count.*] = dial;
+            count.* += 1;
+            if (dial.at > 3000) break;
+        }
+        for (dials[0..count.*], 0..) |dial, i| {
+            const over: Transport = if (transports.outgoing_utp and i % 2 == 1) .utp else .tcp;
+            try testing.expectEqual(over, dial.over);
+            // Only the first dial over uTP comes at once.
+            if (i > 0) try testing.expectEqual(i == 1 and over == .utp, dial.at - dials[i - 1].at < 30);
+        }
+    }
+    try testing.expect(counts[0] > 8);
+    try testing.expect(counts[1] <= counts[0] + 1);
+}
+
+test "a peer that answers only over uTP gets the handshake, and is dialed there again" {
+    for ([_]varuna.crypto.mse.EncryptionMode{ .disabled, .preferred, .forced }) |mode| {
+        for ([_]bool{ true, false }) |is_refused| {
+            var h: Harness = undefined;
+            _ = try h.withoutTcp(&.{remote});
+            defer h.deinit();
+            h.el.encryption_mode = mode;
+            if (is_refused) h.el.io.config.faults.connect_error_probability = 1;
+            try h.expectDial(1, .tcp, remote);
+            try h.expectDial(8, .utp, remote);
+            const first = try h.accept();
+            try testing.expectEqual(mode == .disabled, first.payload_len == 68);
+            try testing.expectEqual(0, h.el.half_open_count);
+            h.el.removePeer(h.el.active_peer_slots.items[0]);
+            var buf: [8]Packet = undefined;
+            _ = h.sent(&buf);
+            try h.expectDial(61, .utp, remote);
+        }
+    }
+}
+
+test "a peer that refuses uTP too is not dialed again at once" {
+    var h: Harness = undefined;
+    _ = try h.withoutTcp(&.{remote});
+    defer h.deinit();
+    try h.expectDial(1, .tcp, remote);
+    try h.expectDial(8, .utp, remote);
+    var buf: [8]Packet = undefined;
+    const syn = h.sent(&buf);
+    h.receive(packetOf(.st_reset, syn[0].header.connection_id, 1, syn[0].header.seq_nr));
+    try testing.expectEqual(0, h.el.peer_count);
+    try testing.expectEqual(null, try h.nextDial(55));
+    try h.expectDial(10, .tcp, remote);
+}
+
+test "a dial over uTP waits for peers that nobody dialed yet, and for the limits" {
+    var h: Harness = undefined;
+    _ = try h.withoutTcp(&.{ remote, other });
+    defer h.deinit();
+    h.el.max_half_open = 1;
+    try h.expectDial(1, .tcp, remote);
+    try h.expectDial(8, .tcp, other);
+    try h.expectDial(8, .utp, remote);
+    h.el.max_half_open = 0;
+    try testing.expectEqual(null, try h.nextDial(20));
+    h.el.max_half_open = 1;
+    try h.expectDial(2, .utp, other);
+}
+
+test "no dial over uTP to a banned peer, or without the network that all must use" {
+    var h: Harness = undefined;
+    _ = try h.withoutTcp(&.{ remote, other });
+    defer h.deinit();
+    var bans: varuna.net.ban_list.BanList = .init(a);
+    defer bans.deinit();
+    h.el.ban_list = &bans;
+    h.el.max_half_open = 1;
+    try h.expectDial(1, .tcp, remote);
+    try h.expectDial(8, .tcp, other);
+    _ = try bans.banIp(remote, null, .manual);
+    try h.expectDial(8, .utp, other);
+
+    // The network goes away during a dial: that says nothing about the peer.
+    h.el.source.trouble = error.BindAddressUnavailable;
+    try testing.expectEqual(null, try h.nextDial(200));
+    h.el.source.trouble = null;
+    try h.expectDial(2, .utp, other);
+}
+
+test "a peer goes back to TCP if we have no connection over uTP left" {
+    var h: Harness = undefined;
+    _ = try h.withoutTcp(&.{remote});
+    defer h.deinit();
+    const manager = h.el.utp_manager.?;
+    manager.settings.connect_timeout_ms = 1_000_000;
+    manager.settings.syn_resends = 255;
+    while (manager.connect(&h.el.random, other, h.el.clock.nowUs32())) |_| {} else |_| {}
+    try h.expectDial(1, .tcp, remote);
+    try testing.expectEqual(null, try h.nextDial(60));
+    try h.expectDial(10, .tcp, remote);
 }

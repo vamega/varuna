@@ -203,9 +203,6 @@ pub const Config = struct {
     /// `hasher.zig`. `init` rejects 0: file operations
     /// would never complete.
     file_pool_workers: u32 = 4,
-    /// Bound on outstanding blocking ops awaiting worker pickup. `submit`
-    /// returns `error.PendingQueueFull` past this.
-    file_pool_pending_capacity: u32 = 256,
 };
 
 // ── Completed entries ────────────────────
@@ -280,7 +277,6 @@ pub const KqueuePosixIO = struct {
 
         const pool = try BlockingOpPool.create(allocator, .{
             .worker_count = cfg.file_pool_workers,
-            .pending_capacity = cfg.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
         // `init` returns by value, so workers get the kqueue fd, not `self`.

@@ -419,7 +419,7 @@ fn handleConnectResult(self: anytype, slot: u16, res: i32) void {
     if (peer.state == .free) return;
 
     if (res < 0) {
-        self.removePeer(slot);
+        self.connectFailed(slot);
         return;
     }
     peer.last_activity = self.clock.now();
