@@ -85,14 +85,18 @@ pub const Ledbat = struct {
     pub fn onAck(self: *Ledbat, bytes: u32, delay_us: u32, now_us: u32) void {
         if (bytes == 0) return;
 
-        self.sample_count += 1;
+        // Zero means that the peer has not measured yet. As a base, it would make the
+        // difference between the two clocks look like a delay.
+        if (delay_us != 0) {
+            self.sample_count +|= 1;
 
-        // Update base delay (minimum observed delay).
-        self.updateBaseDelay(delay_us, now_us);
+            // Update base delay (minimum observed delay).
+            self.updateBaseDelay(delay_us, now_us);
 
-        // Update current delay filter.
-        self.current_delay_filter[self.current_delay_idx] = delay_us;
-        self.current_delay_idx = (self.current_delay_idx + 1) % current_delay_samples;
+            // Update current delay filter.
+            self.current_delay_filter[self.current_delay_idx] = delay_us;
+            self.current_delay_idx = (self.current_delay_idx + 1) % current_delay_samples;
+        }
 
         const current_delay = self.filteredCurrentDelay();
         const base = self.filteredBaseDelay();
@@ -276,4 +280,12 @@ test "ledbat base delay tracks minimum" {
     // Higher delay should not change the base.
     cc.onAck(100, 80_000, 1_002_000);
     try std.testing.expectEqual(@as(u32, 30_000), cc.base_delay);
+}
+
+test "ledbat takes no base delay from a peer that has not measured one" {
+    var ledbat = Ledbat.init();
+    ledbat.onAck(1400, 0, 1_000_000);
+    // The clocks differ by 50 minutes.
+    for (0..20) |_| ledbat.onAck(1400, 3_000_000_000, 1_100_000);
+    try std.testing.expect(ledbat.window() > 20 * 1400);
 }

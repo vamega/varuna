@@ -67,6 +67,11 @@ pub const Metainfo = struct {
         padding_before: u64 = 0,
     };
 
+    pub fn hasPadding(self: Metainfo) bool {
+        for (self.files) |file| if (file.padding_before > 0) return true;
+        return self.padding_at_end > 0;
+    }
+
     pub fn pieceCount(self: Metainfo) !u32 {
         if (self.version == .v2) {
             // For v2, piece count is derived from file sizes and piece_length
@@ -486,7 +491,7 @@ fn parseMultiFileList(
 }
 
 /// BEP 47. BitComet marks its padding files only by their name.
-fn isPadding(file: []const bencode.Value.Entry) bool {
+pub fn isPadding(file: []const bencode.Value.Entry) bool {
     if (bencode.dictGet(file, "attr")) |attr| {
         if (attr == .bytes and std.mem.findScalar(u8, attr.bytes, 'p') != null) return true;
     }

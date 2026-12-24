@@ -1899,6 +1899,141 @@ test "a deletion of the last run spares files that another torrent has now" {
     try testing.expectEqual(0, try world.countDeletions());
 }
 
+/// A torrent whose old version wrote padding files.
+const Padded = struct {
+    metainfo: []const u8,
+    info_hash: [20]u8,
+    hex: [40]u8,
+
+    const folder = "data/t";
+    const names = [_][]const u8{ "ok", "short", "data", "link", "shared" };
+    const real = "d6:lengthi4e4:pathl4:realee";
+
+    /// `files` are the entries of the file list that are not padding.
+    fn init(arena: std.mem.Allocator, files: []const u8) !Padded {
+        var info: std.Io.Writer.Allocating = .init(arena);
+        const w = &info.writer;
+        try w.print("d5:filesl{s}", .{files});
+        for (names) |name| try w.print("d4:attr1:p6:lengthi6e4:pathl4:.pad{d}:{s}ee", .{ name.len, name });
+        try w.print("e4:name1:t12:piece lengthi1024e6:pieces20:xxxxxxxxxxxxxxxxxxxxe", .{});
+        var self: Padded = .{ .metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info.written()}), .info_hash = undefined, .hex = undefined };
+        Sha1.hash(info.written(), &self.info_hash, .{});
+        self.hex = std.fmt.bytesToHex(self.info_hash, .lower);
+        return self;
+    }
+
+    fn write(world: *World) !void {
+        const dir = world.tmp.dir;
+        try dir.makePath(folder ++ "/.pad");
+        try dir.writeFile(.{ .sub_path = folder ++ "/real", .data = "real" });
+        try dir.writeFile(.{ .sub_path = "zeros", .data = &@as([6]u8, @splat(0)) });
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "ok", &@as([6]u8, @splat(0)) },
+            .{ "short", &@as([5]u8, @splat(0)) },
+            .{ "data", "\x00\x00\x00\x00\x00!" },
+            .{ "shared", &@as([6]u8, @splat(0)) },
+            // The torrent does not name this one.
+            .{ "other", &@as([6]u8, @splat(0)) },
+        }) |file| {
+            const path = try std.fmt.allocPrint(world.arena.allocator(), folder ++ "/.pad/{s}", .{file[0]});
+            try dir.writeFile(.{ .sub_path = path, .data = file[1] });
+        }
+        try dir.symLink("../../../zeros", folder ++ "/.pad/link", .{});
+    }
+
+    fn expectLeft(world: *World, expected: []const []const u8) !void {
+        for (names ++ .{"other"}) |name| {
+            const path = try std.fmt.allocPrint(world.arena.allocator(), folder ++ "/.pad/{s}", .{name});
+            const is_expected = for (expected) |other| {
+                if (std.mem.eql(u8, name, other)) break true;
+            } else false;
+            errdefer std.debug.print("{s} should {s}\n", .{ name, if (is_expected) "stay" else "go" });
+            try testing.expectEqual(is_expected, world.exists(path));
+        }
+        try testing.expect(world.exists("zeros"));
+    }
+
+    fn add(self: Padded, world: *World, change: ?store_mod.Change) !void {
+        try world.apply(&.{.{ .add = .{ .torrent = .{
+            .info_hash = self.info_hash,
+            .source = .{ .metainfo = self.metainfo },
+            .name = "t",
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .files_created = true,
+        } } }});
+        if (change) |c| try world.apply(&.{c});
+    }
+};
+
+test "a removal with files deletes old padding files, if nothing can be lost" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const removed = try Padded.init(arena, Padded.real);
+    // For this one, `shared` is a file and not padding.
+    const other = try Padded.init(arena, "d6:lengthi6e4:pathl4:.pad6:sharedee");
+    const user_files = [_][]const u8{ "short", "data", "link", "other" };
+
+    // In this run, and after a kill during the removal.
+    for ([_]bool{ false, true }) |killed| {
+        try Padded.write(&world);
+        try other.add(&world, null);
+        try removed.add(&world, if (killed) .{ .remove = .{ .info_hash = removed.info_hash, .delete_files = true } } else null);
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        if (!killed) {
+            // A start deletes nothing.
+            try Padded.expectLeft(&world, &(user_files ++ .{ "ok", "shared" }));
+            try daemon.sm.removeTorrentEx(&removed.hex, true);
+            try daemon.settle();
+        }
+        try Padded.expectLeft(&world, &(user_files ++ .{"shared"}));
+        try testing.expectEqual(0, try world.countDeletions());
+        for ([_][]const u8{ "short", "data", "other", "shared" }) |name| {
+            const bytes = try world.tmp.dir.readFileAlloc(arena, try std.fmt.allocPrint(arena, "data/t/.pad/{s}", .{name}), 100);
+            try testing.expect(bytes.len > 0);
+        }
+        try world.tmp.dir.deleteTree("data");
+    }
+}
+
+test "old padding files stay if a torrent is not restored" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const removed = try Padded.init(arena, Padded.real);
+    const other = try Padded.init(arena, "d6:lengthi6e4:pathl4:.pad6:sharedee");
+    try Padded.write(&world);
+    try removed.add(&world, null);
+    try other.add(&world, null);
+    try world.sql(try std.fmt.allocPrintSentinel(arena, "UPDATE torrent_metainfo SET bytes = x'00' WHERE info_hash = x'{s}'", .{other.hex}, 0));
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try daemon.sm.removeTorrentEx(&removed.hex, true);
+    try daemon.settle();
+    try testing.expect(!world.exists("data/t/real"));
+    try Padded.expectLeft(&world, &(Padded.names ++ .{"other"}));
+}
+
+test "the folder of a torrent is gone with its old padding files" {
+    var world = try World.init();
+    defer world.deinit();
+    const removed = try Padded.init(world.arena.allocator(), Padded.real);
+    try world.tmp.dir.makePath("data/t/.pad");
+    try world.tmp.dir.writeFile(.{ .sub_path = "data/t/real", .data = "real" });
+    try world.tmp.dir.writeFile(.{ .sub_path = "data/t/.pad/ok", .data = &@as([6]u8, @splat(0)) });
+    try removed.add(&world, null);
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try daemon.sm.removeTorrentEx(&removed.hex, true);
+    try daemon.settle();
+    try testing.expect(!world.exists("data/t") and world.exists("data"));
+}
+
 test "a deletion waits for the disk with the files" {
     var world = try World.init();
     defer world.deinit();

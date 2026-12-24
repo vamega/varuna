@@ -15,6 +15,7 @@ const store_mod = @import("../storage/torrent_store.zig");
 const TorrentStore = store_mod.TorrentStore;
 const InfoHash = store_mod.InfoHash;
 const DeleteJob = @import("../storage/delete_job.zig").DeleteJob;
+const manifest_mod = @import("../storage/manifest.zig");
 const Session = @import("../torrent/session.zig").Session;
 const Metainfo = @import("../torrent/metainfo.zig").Metainfo;
 const Bitfield = @import("../bitfield.zig").Bitfield;
@@ -275,7 +276,14 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             // Otherwise the last run died just after it deleted the files, and
             // their directories may be left.
             if (!some_exist and try isEmpty(deletion.save_path)) return error.DiskMissing;
-            return try DeleteJob.createForFiles(self.allocator, 0, deletion.save_path, files[0..count]);
+            const job = try DeleteJob.createForFiles(self.allocator, 0, deletion.save_path, files[0..count]);
+            errdefer job.destroy();
+            if (loaded.metainfo.hasPadding()) {
+                var arena: std.heap.ArenaAllocator = .init(self.allocator);
+                defer arena.deinit();
+                try job.addPadding(try manifest_mod.paddingFiles(arena.allocator(), deletion.metainfo));
+            }
+            return job;
         }
 
         fn isEmpty(path: []const u8) !bool {
