@@ -31,7 +31,7 @@ const World = struct {
     /// Has the magnet link.
     el: EventLoop,
     seeds: std.ArrayList(*EventLoop) = .empty,
-    /// Peers that do not answer over uTP either have no entry in `seeds`.
+    /// The silent ones come last and have no entry in `seeds`.
     peers: []net.Address,
     session: Session,
     result: ?[]u8 = null,
