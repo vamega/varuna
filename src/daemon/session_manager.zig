@@ -1533,7 +1533,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             };
         }
 
-        fn ensureTrackerExecutor(self: *Self) !*HttpExecutor {
+        /// For trackers, web seeds, and torrents that are added by URL.
+        pub fn ensureTrackerExecutor(self: *Self) !*HttpExecutor {
             if (self.tracker_executor == null) {
                 const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
                 self.tracker_executor = try HttpExecutor.create(self.allocator, &el.io, .{

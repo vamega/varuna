@@ -225,7 +225,6 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 if (server.answers != self.answers_before) return false;
                 return switch (err) {
                     error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory => false,
-                    error.BindAddressFamily, error.BindAddressUnavailable, error.BindDeviceUnavailable, error.BindDevicePermissionDenied => false,
                     else => switch (self.state) {
                         // It gave a connection id to an earlier request.
                         .announcing, .scraping => server.notAnswered(),

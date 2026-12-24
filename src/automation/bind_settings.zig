@@ -151,39 +151,41 @@ const Witness = struct {
     /// `wanted`. All must come from `source`; null allows any.
     fn expect(self: *Witness, wanted: std.EnumSet(Kind), source: ?net.Address) !void {
         const begin = Shell.nowSeconds();
-        while (true) {
+        while (Shell.nowSeconds() < begin + 60) : (thread.sleep(50 * std.time.ns_per_ms)) {
+            self.mutex.lock();
+            defer self.mutex.unlock();
             var missing = wanted;
-            {
-                self.mutex.lock();
-                defer self.mutex.unlock();
-                for (self.contacts.items) |contact| missing.remove(contact.kind);
-                try self.checkSources(source);
-            }
+            for (self.contacts.items) |contact| missing.remove(contact.kind);
             if (missing.count() == 0) break;
-            if (Shell.nowSeconds() > begin + 60) {
-                var it = missing.iterator();
-                while (it.next()) |kind| std.debug.print("not contacted as {t}\n", .{kind});
-                return error.Timeout;
-            }
-            thread.sleep(50 * std.time.ns_per_ms);
+        } else {
+            std.debug.print("only these were contacted:\n", .{});
+            _ = self.printContacts(null);
+            return error.Timeout;
         }
         std.debug.print("everything was contacted after {d:.1} s\n", .{Shell.nowSeconds() - begin});
+        if (source) |own| if (self.printContacts(own) > 0) return error.WrongSourceAddress;
     }
 
-    fn checkSources(self: *Witness, source: ?net.Address) !void {
-        for (self.contacts.items) |contact| {
-            if (source == null or contact.from.eql(source.?)) continue;
-            std.debug.print("LEAK: {t} was contacted from {f} and not from {f}\n", .{ contact.kind, contact.from, source.? });
-            return error.WrongSourceAddress;
+    /// Print each contact that did not come from `source`.
+    fn printContacts(self: *Witness, source: ?net.Address) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var printed: usize = 0;
+        for (self.contacts.items, 0..) |contact, i| {
+            if (source) |own| if (contact.from.eql(own)) continue;
+            for (self.contacts.items[0..i]) |other| {
+                if (other.kind == contact.kind and other.from.eql(contact.from)) break;
+            } else {
+                std.debug.print("CONTACT: {t} from {f}\n", .{ contact.kind, contact.from });
+                printed += 1;
+            }
         }
+        return printed;
     }
 
     fn expectNothing(self: *Witness, seconds: u64) !void {
         thread.sleep(seconds * std.time.ns_per_s);
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        for (self.contacts.items) |contact| std.debug.print("LEAK: {t} was contacted from {f}\n", .{ contact.kind, contact.from });
-        if (self.contacts.items.len > 0) return error.TrafficLeaked;
+        if (self.printContacts(null) > 0) return error.TrafficLeaked;
     }
 };
 
@@ -368,6 +370,9 @@ fn runMissingDevice(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     try witness.expectNothing(3);
     try shell.exec(&.{ "ip", "link", "add", "vpn0", "type", "dummy" }, .{});
     try daemon.waitForLog(recovery, 1);
+    // The old sockets do not know the new interface of the same name.
+    try daemon.waitForLog("TCP listener started", 2);
+    try daemon.waitForLog("uTP listener started", 2);
     try witness.expectNothing(3);
 }
 

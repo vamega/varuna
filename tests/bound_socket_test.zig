@@ -291,6 +291,43 @@ test "without the VPN nothing leaves the daemon, and afterwards everything works
     }
 }
 
+test "the executors of the daemon get the settings" {
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    var w: World = undefined;
+    try w.init(try .init("wg0", vpn));
+    defer w.deinit();
+    var sm = Manager.init(a);
+    defer sm.deinit();
+    sm.shared_event_loop = &w.el;
+    try testing.expectEqual(&w.el.source, (try sm.ensureTrackerExecutor()).source.?);
+    try testing.expectEqual(&w.el.source, (try sm.ensureUdpTrackerExecutor()).source.?);
+}
+
+test "the DHT waits for the VPN, and then asks at once" {
+    var w: World = undefined;
+    try w.init(try .init(null, vpn));
+    defer w.deinit();
+    const engine: *varuna.dht.DhtEngine = try .create(a, &w.el.random, @splat(1));
+    defer {
+        w.el.dht_engine = null;
+        engine.deinit();
+        a.destroy(engine);
+    }
+    engine.clock = w.el.clock;
+    w.el.dht_engine = engine;
+    w.el.dht_bootstrap_nodes = &.{.{ .host = "127.0.0.5", .port = 7000 }};
+    // It has asked several times, so the next time is far away.
+    engine.ask_bootstrap_at = w.now + 600;
+    engine.bootstrap_retry_secs = 600;
+    w.el.io.vpn_down = true;
+    try testing.expectError(error.BindAddressUnavailable, w.el.startUtpListener());
+    try w.run(30);
+    try testing.expectEqual(0, engine.ask_bootstrap_at);
+    w.el.io.vpn_down = false;
+    try w.run(11);
+    try testing.expect(engine.ask_bootstrap_at > w.now);
+}
+
 test "peers over uTP do not outlive the socket" {
     var w: World = undefined;
     try w.init(.{});
@@ -328,19 +365,27 @@ test "a real socket is bound, or the real error is understood" {
     try testing.expectError(error.BindAddressUnavailable, bound_socket.openAndWait(&io, &missing, .{ .connect_tcp = far }));
     try testing.expectEqual(error.BindAddressUnavailable, missing.trouble.?);
 
-    // Without any setting, one socket serves IPv4 and IPv6.
-    const both = try bound_socket.openAndWait(&io, null, .{ .listen_udp = 0 });
-    defer io.closeSocket(both);
+    // Without any setting, one socket serves IPv4 and IPv6. `::` is all of
+    // IPv6, and not a way to say the same.
+    try testing.expect(try takesIp4(&io, null));
+    var all_ip6: Source = try .init(null, "::");
+    try testing.expect(!try takesIp4(&io, &all_ip6));
+}
+
+fn takesIp4(io: *varuna.io.backend.RealIO, source: ?*Source) !bool {
+    const fd = try bound_socket.openAndWait(io, source, .{ .listen_udp = 0 });
+    defer io.closeSocket(fd);
     var local: net.Address = undefined;
     var len: posix.socklen_t = @sizeOf(net.Address);
-    try posix.getsockname(both, &local.any, &len);
-    const sender = try bound_socket.openAndWait(&io, null, .{ .connect_udp = far });
-    defer io.closeSocket(sender);
+    try posix.getsockname(fd, &local.any, &len);
     const to = net.Address.initIp4(.{ 127, 0, 0, 1 }, local.getPort());
+    const sender = try bound_socket.openAndWait(io, null, .{ .connect_udp = to });
+    defer io.closeSocket(sender);
     try posix.connect(sender, &to.any, to.getOsSockLen());
     _ = try posix.send(sender, "x", 0);
     var buf: [8]u8 = undefined;
-    try testing.expectEqual(1, try posix.recv(both, &buf, 0));
+    // Loopback has delivered it by now.
+    return if (posix.recv(fd, &buf, 0)) |_| true else |err| if (err == error.WouldBlock) false else err;
 }
 
 /// Those who may make sockets themselves.

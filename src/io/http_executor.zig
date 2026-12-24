@@ -279,14 +279,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             op_in_flight: bool = false,
 
             /// The server cannot be reached, or has not answered a few requests
-            /// now. Nothing is wrong with the request, or on this side.
+            /// now. Nothing is wrong with the request itself.
             fn showsServerDown(self: *const RequestSlot, err: anyerror) bool {
                 const server = self.server orelse return false;
                 if (server.answers != self.answers_before) return false;
                 return switch (self.state) {
                     .dns_resolving, .connecting => switch (err) {
                         error.InvalidUrl, error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory => false,
-                        else => !bound_socket.isOurSide(err),
+                        else => true,
                     },
                     // It has accepted the connection.
                     else => err == error.RequestTimedOut and server.notAnswered(),
