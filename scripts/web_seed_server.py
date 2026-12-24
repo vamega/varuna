@@ -5,6 +5,8 @@ Serves files from a directory with proper Range header handling:
 - 200 for full file requests
 - 206 with Content-Range for Range requests
 - 416 for invalid ranges
+- `/moved/x` redirects to `/x`
+- `/whole/x` is all of `/x`, whatever the range
 
 Tracks request count in a JSON stats endpoint for test verification.
 
@@ -47,7 +49,14 @@ class RangeHTTPHandler(BaseHTTPRequestHandler):
             self._reset_stats()
             return
 
-        file_path = os.path.join(self.serve_dir, rel_path)
+        if rel_path.startswith("moved/"):
+            self.send_response(302)
+            self.send_header("Location", self.path[len("/moved"):])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        ignores_range = rel_path.startswith("whole/")
+        file_path = os.path.join(self.serve_dir, rel_path.removeprefix("whole/"))
 
         if not os.path.isfile(file_path):
             self.send_error(404, f"File not found: {rel_path}")
@@ -61,7 +70,7 @@ class RangeHTTPHandler(BaseHTTPRequestHandler):
             if range_header:
                 RangeHTTPHandler._range_request_count += 1
 
-        if range_header:
+        if range_header and not ignores_range:
             self._serve_range(file_path, file_size, range_header)
         else:
             self._serve_full(file_path, file_size)

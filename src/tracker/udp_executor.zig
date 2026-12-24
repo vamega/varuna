@@ -347,7 +347,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 defer self.queue_mutex.unlock();
                 if (removeJob(&self.pending_jobs, handle)) return;
             }
-            if (self.queue.cancel(self.allocator, handle)) return;
+            if (self.queue.cancel(self.allocator, handle) != null) return;
             for (self.slots) |*slot| {
                 if (slot.state == .free or slot.state == .closing or slot.job.handle != handle) continue;
                 slot.state = .closing;

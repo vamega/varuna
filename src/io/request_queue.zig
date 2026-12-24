@@ -166,13 +166,13 @@ pub fn RequestQueueOf(comptime Job: type) type {
             self.dropIfUnused(allocator, server);
         }
 
-        /// False if no request with this handle waits here.
-        pub fn cancel(self: *Self, allocator: std.mem.Allocator, handle: @FieldType(Job, "handle")) bool {
-            const entry = self.waiting.get(@backingInt(handle)) orelse return false;
+        /// The request with this handle, if it waits here. Now it does not.
+        pub fn cancel(self: *Self, allocator: std.mem.Allocator, handle: @FieldType(Job, "handle")) ?Job {
+            const entry = self.waiting.get(@backingInt(handle)) orelse return null;
             const server = entry.server;
-            _ = self.remove(allocator, entry);
+            const job = self.remove(allocator, entry);
             self.dropIfUnused(allocator, server);
-            return true;
+            return job;
         }
 
         fn dropIfUnused(self: *Self, allocator: std.mem.Allocator, server: *Server) void {
@@ -237,8 +237,8 @@ test "a server leaves the queue with its last request" {
     defer queue.deinit(testing.allocator);
     try addTestJob(&queue, "a", 1, 1);
     try addTestJob(&queue, "a", 1, 2);
-    try testing.expect(queue.cancel(testing.allocator, @fromBackingInt(1)));
-    try testing.expect(!queue.cancel(testing.allocator, @fromBackingInt(1)));
+    try testing.expect(queue.cancel(testing.allocator, @fromBackingInt(1)) != null);
+    try testing.expect(queue.cancel(testing.allocator, @fromBackingInt(1)) == null);
     const turn = queue.take(testing.allocator).?;
     try testing.expectEqual(2, @backingInt(turn.job.handle));
     try testing.expectEqual(1, queue.servers.items.len);

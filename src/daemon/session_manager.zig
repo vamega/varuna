@@ -33,7 +33,6 @@ const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
 const session_mod = @import("../torrent/session.zig");
 const move_job_mod = @import("../storage/move_job.zig");
 const delete_job_mod = @import("../storage/delete_job.zig");
-const http_text = @import("../net/http_text.zig");
 const Url = @import("../net/url.zig").Url;
 pub const MoveJob = move_job_mod.MoveJob;
 pub const MoveJobId = move_job_mod.JobId;
@@ -133,7 +132,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
             url: []u8,
             save_path: []u8,
             options: AddOptions,
-            redirects_remaining: u8 = 5,
         };
 
         allocator: std.mem.Allocator,
@@ -785,41 +783,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 return;
             }
 
-            if (isRedirectStatus(result.status)) {
-                if (ctx.redirects_remaining > 0) {
-                    if (result.headers) |headers| {
-                        if (http_text.findHeader(headers, "Location")) |location| {
-                            const redirected = resolveRedirect(self.allocator, ctx.url, location) catch |err| {
-                                log.warn("torrent URL redirect from {s} has unusable Location: {s}", .{ ctx.url, @errorName(err) });
-                                self.retireTorrentUrlFetchContext(ctx);
-                                return;
-                            };
-                            self.allocator.free(ctx.url);
-                            ctx.url = redirected;
-                            ctx.redirects_remaining -= 1;
-                            const tracker_executor = self.ensureTrackerExecutor() catch |err| {
-                                log.warn("torrent URL redirect resubmit failed for {s}: {s}", .{ ctx.url, @errorName(err) });
-                                self.retireTorrentUrlFetchContext(ctx);
-                                return;
-                            };
-                            const job = Self.buildTorrentUrlFetchJob(ctx) catch |err| {
-                                log.warn("torrent URL redirect job failed for {s}: {s}", .{ ctx.url, @errorName(err) });
-                                self.retireTorrentUrlFetchContext(ctx);
-                                return;
-                            };
-                            _ = tracker_executor.submit(job) catch |err| {
-                                log.warn("torrent URL redirect submit failed for {s}: {s}", .{ ctx.url, @errorName(err) });
-                                self.retireTorrentUrlFetchContext(ctx);
-                            };
-                            return;
-                        }
-                    }
-                }
-                log.warn("torrent URL fetch redirect limit/missing Location for {s} (status={d})", .{ ctx.url, result.status });
-                self.retireTorrentUrlFetchContext(ctx);
-                return;
-            }
-
             if (result.status < 200 or result.status >= 300) {
                 log.warn("torrent URL fetch returned HTTP {d} for {s}", .{ result.status, ctx.url });
                 self.retireTorrentUrlFetchContext(ctx);
@@ -865,14 +828,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.allocator.free(ctx.save_path);
             ctx.options.free(self.allocator);
             self.allocator.destroy(ctx);
-        }
-
-        fn isRedirectStatus(status: u16) bool {
-            return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
-        }
-
-        fn resolveRedirect(allocator: std.mem.Allocator, current_url: []const u8, location: []const u8) ![]u8 {
-            return (try Url.parse(current_url)).resolve(allocator, location);
         }
 
         fn configureManagedSession(self: *Self, session: *TorrentSession) !void {
@@ -3482,18 +3437,6 @@ test "an invalid tracker URL shows an error on its entry" {
         try std.testing.expectEqual(!valid, info.status == 4);
         try std.testing.expectEqualStrings(if (valid) "" else "Invalid tracker URL", info.msg);
     }
-}
-
-test "resolveRedirect preserves host for absolute-path Location headers" {
-    const allocator = std.testing.allocator;
-    const redirected = try SessionManager.resolveRedirect(
-        allocator,
-        "https://distrowatch.com/dwres/torrents/deepin.torrent",
-        "/mirrors/deepin.torrent",
-    );
-    defer allocator.free(redirected);
-
-    try std.testing.expectEqualStrings("https://distrowatch.com/mirrors/deepin.torrent", redirected);
 }
 
 test "checkTorrentShareLimit ratio enforcement" {
