@@ -56,6 +56,29 @@ pub fn isUnspecified(addr: *const net.Address) bool {
     return std.mem.eql(u8, &addr.in6.sa.addr, &unspecified);
 }
 
+/// Whether an address is for this machine or the network around it, so that no
+/// public server has a reason to send us there. The ranges are those of
+/// libtorrent's `ssrf_mitigation`, and all of 0.0.0.0/8.
+pub fn isLocal(addr: *const net.Address) bool {
+    if (ipv4Bytes(addr)) |ip| return switch (ip[0]) {
+        0, 10, 127 => true,
+        100 => ip[1] & 0xc0 == 64, // carrier-grade NAT
+        169 => ip[1] == 254,
+        172 => ip[1] & 0xf0 == 16,
+        192 => ip[1] == 168,
+        else => false,
+    };
+    if (addr.any.family != posix.AF.INET6) return false;
+    if (isLoopback(addr) or isUnspecified(addr)) return true;
+    const ip = &addr.in6.sa.addr;
+    return switch (ip[0]) {
+        0xfc, 0xfd => true,
+        0xfe => ip[1] & 0x80 != 0, // link-local and site-local
+        0xff => ip[1] & 0xf == 2 or ip[1] & 0xf == 5,
+        else => false,
+    };
+}
+
 fn addressPort(addr: *const net.Address) ?u16 {
     return switch (addr.any.family) {
         posix.AF.INET, posix.AF.INET6 => addr.getPort(),
@@ -86,6 +109,28 @@ test "addressEql treats IPv4-mapped IPv6 as native IPv4" {
 
     try std.testing.expect(addressEql(&v4, &mapped));
     try std.testing.expect(!addressEql(&v4, &mapped_other_port));
+}
+
+test "local addresses are known in every form" {
+    for ([_][]const u8{ "0.0.0.0", "10.1.2.3", "127.0.0.2", "100.64.0.1", "100.127.0.1", "169.254.169.254", "172.16.0.1", "172.31.0.1", "192.168.0.1" }) |text| {
+        const v4 = try net.Address.parseIp4(text, 1);
+        try std.testing.expect(isLocal(&v4));
+        var buf: [64]u8 = undefined;
+        const mapped = try net.Address.parseIp6(try std.fmt.bufPrint(&buf, "::ffff:{s}", .{text}), 1);
+        try std.testing.expect(isLocal(&mapped));
+    }
+    for ([_][]const u8{ "::", "::1", "fe80::1", "fec0::1", "fc00::1", "fd12::1", "ff02::1", "ff05::1" }) |text| {
+        const v6 = try net.Address.parseIp6(text, 1);
+        try std.testing.expect(isLocal(&v6));
+    }
+    for ([_][]const u8{ "1.1.1.1", "100.63.0.1", "100.128.0.1", "169.253.0.1", "172.15.0.1", "172.32.0.1", "192.167.0.1" }) |text| {
+        const v4 = try net.Address.parseIp4(text, 1);
+        try std.testing.expect(!isLocal(&v4));
+    }
+    for ([_][]const u8{ "2001:4860::1", "::ffff:8.8.8.8" }) |text| {
+        const v6 = try net.Address.parseIp6(text, 1);
+        try std.testing.expect(!isLocal(&v6));
+    }
 }
 
 test "isSelfAnnounceEndpoint skips wildcard-bound loopback on own port only" {

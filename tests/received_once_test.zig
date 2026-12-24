@@ -254,11 +254,11 @@ pub const Download = struct {
     }
 
     pub fn pass(self: *Download) !void {
-        try self.el.tick();
-        self.el.clock.advanceNs(pass_ns);
         // Its own clock is the real one, and a slow machine needs longer than
         // the timeout of a request.
         if (self.executor) |executor| executor.clock = self.el.clock;
+        try self.el.tick();
+        self.el.clock.advanceNs(pass_ns);
         try self.el.io.advance(pass_ns);
     }
 
@@ -309,10 +309,18 @@ const WebServer = struct {
     cuts: bool = false,
     refuses: bool = false,
     failures: u32 = 0,
-    /// A file that is not there.
-    lacks: ?usize = null,
+    /// Files that are not there.
+    lacks: []const usize = &.{},
+    /// Send each file whole, whatever was asked for.
+    ignores_range: bool = false,
+    /// Have the files on a mirror, and send everybody there.
+    mirror: enum { none, same_names, other_names } = .none,
+    /// From this file on, those with an odd number are on another mirror, under
+    /// other names.
+    mirror_lacks: ?usize = null,
     /// Answers with an error too.
     requests: u32 = 0,
+    redirects: u32 = 0,
     fd: posix.fd_t = -1,
     completion: ifc.Completion = .{},
     result: ?ifc.Result = null,
@@ -397,16 +405,32 @@ const WebServer = struct {
             d.server.requests += 1;
             var file_start: usize = 0;
             var file_size = d.data.len;
-            var lacks = false;
+            var lacks = std.mem.findScalar(usize, d.server.lacks, 0) != null and d.files.len == 0;
+            const path = text["GET ".len..std.mem.find(u8, text, " HTTP/").?];
+            const on_mirror = std.mem.startsWith(u8, path, "/mirror/");
+            var elsewhere = d.server.mirror == .other_names;
             if (d.files.len > 0) {
                 // The name of the file is its number.
-                const path = text["GET ".len..std.mem.find(u8, text, " HTTP/").?];
                 const i = try std.fmt.parseInt(usize, path[path.len - 4 ..], 10);
                 for (d.files[0..i]) |f| file_start += f.size;
                 file_size = d.files[i].size;
                 if (d.files[i].padding) return error.PaddingAsked;
                 if (last >= file_size) return error.PastTheEnd;
-                lacks = d.server.lacks == i;
+                if (d.server.mirror_lacks) |from| if (i >= from and i % 2 == 1) {
+                    if (on_mirror and std.mem.find(u8, path, "?") == null) lacks = true;
+                    elsewhere = true;
+                };
+                if (std.mem.findScalar(usize, d.server.lacks, i) != null) lacks = true;
+            }
+            if (d.server.mirror != .none and !on_mirror) {
+                d.server.redirects += 1;
+                self.len = 0;
+                self.answer = try std.fmt.allocPrint(
+                    d.arena.allocator(),
+                    "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: /mirror{s}{s}\r\n\r\n",
+                    if (elsewhere) .{ "/get?file=", path[path.len -| 4..] } else .{ "/deep", path },
+                );
+                return self.send();
             }
             var at = first;
             while (d.files.len == 0 and at <= last) : (at += @min(block_size, d.opts.piece_size)) d.sent[at / @min(block_size, d.opts.piece_size)] += 1;
@@ -419,6 +443,11 @@ const WebServer = struct {
             if (d.server.corrupts) for (@constCast(self.answer[self.answer.len - (last - first + 1) ..])) |*b| {
                 b.* ^= 1;
             };
+            if (d.server.ignores_range) self.answer = try std.fmt.allocPrint(
+                d.arena.allocator(),
+                "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ file_size, d.data[file_start..][0..file_size] },
+            );
             if (d.server.refuses) self.answer = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n";
             if (lacks) self.answer = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
             if (d.server.cuts) self.answer = self.answer[0 .. self.answer.len - (last - first + 1) / 2];

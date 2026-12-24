@@ -83,22 +83,117 @@ test "a web seed gives a file whose URL is long" {
     try d.finish();
 }
 
-test "a web seed that lacks a file is not asked again" {
+test "a web seed that lacks a file gives the others" {
     var files: [100]File = @splat(.{ .size = 1000 });
+    files[99].size = 3000;
     var d: Download = undefined;
-    try d.initFiles(1000, &files, &.{});
+    // Each piece has the ends of two files, or three.
+    try d.initFiles(1500, &files, &.{});
     defer d.deinit();
     d.el.web_seed_max_request_bytes = 10_000;
-    // Other requests are still running when the answer comes.
-    d.server.lacks = 11;
+    d.server.lacks = &.{ 11, 50 };
     try d.passes(1_000);
-    try testing.expectEqual(.disabled, d.webSeed().state);
+    try testing.expect(d.webSeed().state != .disabled);
+    // Pieces 7 and 33.
+    try testing.expectEqual(d.tracker.piece_count - 2, d.tracker.complete.count);
+    try testing.expectEqual(0, d.tracker.in_progress.count);
+    // Nothing else is asked for, ever.
     const requests = d.server.requests;
     d.el.clock.advance(1_000);
     try d.passes(1_000);
     try testing.expectEqual(requests, d.server.requests);
-    // Peers can have all of its pieces.
-    try testing.expectEqual(d.tracker.complete.count, d.tracker.in_progress.count + d.tracker.complete.count);
+    // The peer has the rest, and only that.
+    try d.addPeer(.honest);
+    try d.finish();
+    try testing.expectEqual(requests, d.server.requests);
+}
+
+test "a web seed that has nothing is left alone" {
+    var all: [100]usize = undefined;
+    for (&all, 0..) |*n, i| n.* = i;
+    for ([_]usize{ 1, 60 }) |file_count| {
+        var files: [60]File = @splat(.{ .size = 1000 });
+        var d: Download = undefined;
+        try d.initFiles(500, files[0..file_count], &.{});
+        defer d.deinit();
+        d.server.lacks = &all;
+        try d.passes(500);
+        // Not all at once.
+        try testing.expect(d.server.requests <= 15);
+        for (0..20) |_| {
+            d.el.clock.advance(400);
+            try d.passes(200);
+        }
+        try testing.expectEqual(.disabled, d.webSeed().state);
+        try testing.expect(d.server.requests >= file_count and d.server.requests <= file_count + 3);
+        try testing.expectEqual(0, d.tracker.in_progress.count);
+    }
+}
+
+test "files that a web seed has on a mirror are asked for there" {
+    var files: [100]File = @splat(.{ .size = 1000 });
+    const Case = struct { files: usize, piece_size: u32 = 1000, mirror: @FieldType(@FieldType(Download, "server"), "mirror"), lacks: ?usize = null, redirects: u32 };
+    for ([_]Case{
+        // Three requests go out before the first answer.
+        .{ .files = 100, .mirror = .same_names, .redirects = 3 },
+        .{ .files = 100, .mirror = .other_names, .redirects = 100 },
+        // The parts of one file.
+        .{ .files = 1, .piece_size = 10, .mirror = .same_names, .redirects = 3 },
+        .{ .files = 1, .piece_size = 10, .mirror = .other_names, .redirects = 3 },
+        // The mirror is not one for all files.
+        .{ .files = 100, .mirror = .same_names, .lacks = 70, .redirects = 60 },
+    }) |case| {
+        errdefer std.debug.print("{}\n", .{case});
+        var d: Download = undefined;
+        try d.initFiles(case.piece_size, files[0..case.files], &.{});
+        defer d.deinit();
+        d.el.web_seed_max_request_bytes = 50;
+        d.server.mirror = case.mirror;
+        d.server.mirror_lacks = case.lacks;
+        for (0..5) |_| {
+            try d.passes(500);
+            d.el.clock.advance(10);
+        }
+        try d.finish();
+        try testing.expect(d.server.redirects <= case.redirects);
+        try testing.expect(d.webSeed().failed_requests <= @as(u32, if (case.lacks == null) 0 else 3));
+    }
+}
+
+test "a web seed that sends only whole files gives those that are wanted whole" {
+    // The last one needs many requests.
+    var files: [21]File = @splat(.{ .size = 1000 });
+    files[20].size = 4 * 1024 * 1024;
+    var d: Download = undefined;
+    try d.initFiles(20 * 1000, &files, &.{});
+    defer d.deinit();
+    d.el.web_seed_max_request_bytes = 100_000;
+    d.server.ignores_range = true;
+    try d.passes(100);
+    // The large file is refused before all of it has come.
+    try testing.expect(d.webSeed().failed_requests > 0);
+    for (0..20) |_| {
+        d.el.clock.advance(10);
+        try d.passes(200);
+    }
+    try testing.expectEqual(1, d.tracker.complete.count);
+    try testing.expect(d.tracker.complete.has(0));
+    // Two tries with the large file, and then the small ones alone.
+    try testing.expect(d.server.requests <= 3 * 20 + 8);
+}
+
+test "a web seed that ignores the range once is asked again" {
+    var d: Download = undefined;
+    try d.initFiles(10_000, &.{.{ .size = 100_000 }}, &.{});
+    defer d.deinit();
+    d.el.web_seed_max_request_bytes = 10_000;
+    d.server.ignores_range = true;
+    try d.passes(50);
+    try testing.expectEqual(.backoff, d.webSeed().state);
+    d.server.ignores_range = false;
+    d.el.clock.advance(5);
+    try d.finish();
+    try testing.expectEqual(null, d.webSeed().has);
 }
 
 test "what a web seed fails to give comes from peers" {

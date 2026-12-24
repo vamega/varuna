@@ -79,6 +79,8 @@ pub const Client = struct {
 
         var exchange = Exchange{ .arena = self.arena };
         var job = try HttpExecutor.Job.init(&exchange, Exchange.onComplete, try varuna.net.Url.parse(url));
+        // A POST must not turn into a GET that succeeds.
+        job.max_redirects = 0;
         job.body = request.body;
         try job.setMethodOn(@tagName(request.method));
         if (request.content_type) |content_type| try job.setContentType(content_type);
