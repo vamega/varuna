@@ -3,8 +3,8 @@
 //!
 //! It hands over finished sessions one by one, and then unfinished deletions,
 //! because those must spare files that a torrent has now.
-//! A torrent that cannot be used is reported and left in the database; the
-//! others come back all the same.
+//! A torrent that cannot be used comes back as a session that only shows why, and
+//! its rows in the database stay as they are. See `TorrentSession.is_unloadable`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -54,7 +54,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
 
         pub const Item = union(enum) {
             torrent: Restored,
-            /// Stays in the database.
+            /// There was not enough memory to show it. Stays in the database.
             unusable: InfoHash,
             /// The receiver owns the job.
             deletion: struct { info_hash: InfoHash, job: *DeleteJob },
@@ -179,9 +179,12 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                     break :blk .{ .torrent = restored };
                 } else |err| blk: {
                     deletions_safe = false;
-                    const field = if (err == error.TorrentDamaged) self.store.damaged_field else "";
-                    log.warn("torrent {x} is not restored: {t} {s}. It is still in the resume DB", .{ info_hash, err, field });
-                    break :blk .{ .unusable = info_hash };
+                    const session = self.describeUnloadable(info_hash, err) catch |unknown| {
+                        log.warn("torrent {x} is not restored: {t}. It is still in the resume DB", .{ info_hash, unknown });
+                        break :blk .{ .unusable = info_hash };
+                    };
+                    log.warn("torrent {x} is not restored: {s}", .{ info_hash, session.error_message.? });
+                    break :blk .{ .torrent = .{ .session = session, .run_state = .stopped, .move_target = "" } };
                 };
                 if (!self.put(item)) return;
             }
@@ -297,17 +300,8 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
 
             const session = try self.allocator.create(TorrentSession);
             errdefer self.allocator.destroy(session);
-            session.* = self.parse(saved) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                self.store.damaged_field = "metainfo";
-                return error.TorrentDamaged;
-            };
+            session.* = try self.parse(saved.source, saved.save_path, info_hash);
             errdefer session.deinit();
-            if (session.otherSwarmHash()) |hash| if (std.mem.eql(u8, &hash, &info_hash)) session.nameByV2Hash();
-            if (!std.mem.eql(u8, &session.info_hash, &info_hash)) {
-                self.store.damaged_field = "info_hash";
-                return error.TorrentDamaged;
-            }
             try self.applySaved(session, saved);
             if (saved.source == .metainfo) try self.applyPieces(session, saved);
             return .{
@@ -317,16 +311,66 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             };
         }
 
-        fn parse(self: *Self, saved: store_mod.Torrent) !TorrentSession {
+        /// A session that shows the torrent and `reason`. If its metainfo is right,
+        /// so are its files, and they can be deleted with it.
+        fn describeUnloadable(self: *Self, info_hash: InfoHash, reason: anyerror) !*TorrentSession {
+            // Reading the rest changes it.
+            const field = self.store.damaged_field;
+            const allocator = self.allocator;
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const remains = self.store.loadRemains(arena_state.allocator(), info_hash);
+
+            const session = try allocator.create(TorrentSession);
+            errdefer allocator.destroy(session);
+            session.* = blk: {
+                if (remains.source) |source| if (remains.save_path.len > 0 and !remains.may_be_moving) {
+                    if (self.parse(source, remains.save_path, info_hash)) |parsed| break :blk parsed else |_| {}
+                };
+                break :blk try .createUnknown(allocator, &self.options.random, info_hash, remains.save_path, self.options.masquerade_as);
+            };
+            errdefer session.deinit();
+            session.is_unloadable = true;
+            if (remains.source) |source| session.is_magnet = source == .magnet;
+            session.state = .@"error";
+            session.added_on = remains.added_on;
+            // Whoever has these files next must read them from the disk.
+            session.bypass_page_cache = true;
+            session.files_created = true;
+            session.error_message = try switch (reason) {
+                error.TorrentDamaged => std.fmt.allocPrint(allocator, "varuna cannot load this torrent: the resume DB has no valid '{s}'", .{field}),
+                error.OtherTorrent => std.fmt.allocPrint(allocator, "varuna cannot load this torrent: the resume DB has the metainfo of another torrent", .{}),
+                else => std.fmt.allocPrint(allocator, "varuna cannot load this torrent: {t}", .{reason}),
+            };
+            if (remains.name.len > 0) {
+                const name = try allocator.dupe(u8, remains.name);
+                allocator.free(session.name);
+                session.name = name;
+            }
+            try applyLabels(session, remains.category, remains.tags);
+            return session;
+        }
+
+        fn parse(self: *Self, source: store_mod.Source, save_path: []const u8, info_hash: InfoHash) !TorrentSession {
             const random = &self.options.random;
             const masquerade_as = self.options.masquerade_as;
-            var session = switch (saved.source) {
-                .metainfo => |bytes| try TorrentSession.create(self.allocator, random, bytes, saved.save_path, masquerade_as),
-                .magnet => |uri| try TorrentSession.createFromMagnet(self.allocator, random, uri, saved.save_path, masquerade_as),
+            var session = switch (source) {
+                .metainfo => |bytes| try TorrentSession.create(self.allocator, random, bytes, save_path, masquerade_as),
+                .magnet => |uri| try TorrentSession.createFromMagnet(self.allocator, random, uri, save_path, masquerade_as),
             };
             errdefer session.deinit();
             try session.loadMetainfo();
+            if (session.otherSwarmHash()) |hash| if (std.mem.eql(u8, &hash, &info_hash)) session.nameByV2Hash();
+            if (!std.mem.eql(u8, &session.info_hash, &info_hash)) return error.OtherTorrent;
             return session;
+        }
+
+        fn applyLabels(session: *TorrentSession, category: []const u8, tags: []const []const u8) !void {
+            const allocator = session.allocator;
+            if (category.len > 0) session.category = try allocator.dupe(u8, category);
+            try session.tags.ensureTotalCapacity(allocator, tags.len);
+            for (tags) |tag| session.tags.appendAssumeCapacity(try allocator.dupe(u8, tag));
+            session.rebuildTagsString();
         }
 
         fn applySaved(self: *Self, session: *TorrentSession, saved: store_mod.Torrent) !void {
@@ -346,10 +390,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             }) |field| @field(session, field) = @field(saved, field);
             session.completion_on = saved.completed_on;
             session.stopped_seeding_time = saved.seeding_time;
-            if (saved.category.len > 0) session.category = try allocator.dupe(u8, saved.category);
-            try session.tags.ensureTotalCapacity(allocator, saved.tags.len);
-            for (saved.tags) |tag| session.tags.appendAssumeCapacity(try allocator.dupe(u8, tag));
-            session.rebuildTagsString();
+            try applyLabels(session, saved.category, saved.tags);
             session.tracker_overrides = try TrackerOverrides.fromList(allocator, saved.trackers);
 
             session.startup_recheck_requested = saved.needs_recheck;

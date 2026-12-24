@@ -501,7 +501,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// The first error that is not about an unknown torrent decides the
-        /// status. As in qBittorrent, unknown torrents are skipped.
+        /// status. As in qBittorrent, unknown torrents are skipped. With `all`, so
+        /// are those that cannot be loaded; they show why in the list.
         fn applyToTorrents(
             self: *const Self,
             allocator: std.mem.Allocator,
@@ -514,10 +515,13 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             defer allocator.free(hashes);
 
+            const is_all = std.mem.eql(u8, selection, "all");
             var failure: ?anyerror = null;
             for (hashes) |*hash| {
                 @call(.auto, method, .{ self.session_manager, @as([]const u8, hash) } ++ args) catch |err| {
-                    if (@as(anyerror, err) != error.TorrentNotFound and failure == null) failure = err;
+                    const reason: anyerror = err;
+                    if (reason == error.TorrentNotFound or (is_all and reason == error.TorrentUnloadable)) continue;
+                    if (failure == null) failure = reason;
                 };
             }
             if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);
@@ -1117,6 +1121,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return switch (err) {
                     error.TorrentNotFound => .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
                     error.TorrentBusy => .{ .status = 409, .body = "{\"error\":\"torrent already has a pending move\"}" },
+                    error.TorrentUnloadable => errorResponse(allocator, 409, err),
                     error.MoveUnfinished => .{ .status = 409, .body = "{\"error\":\"the last move left files in two folders. Resume the torrent to finish it, or move the torrent to one of the two\"}" },
                     error.SrcPathNotAbsolute, error.DstPathNotAbsolute => .{
                         .status = 400,

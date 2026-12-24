@@ -14,6 +14,19 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-24: A Saved Torrent That Cannot Be Loaded Is Shown And Left Alone
+
+Context:
+Stricter checks of the metainfo, or damage in the resume DB, made a restart drop a torrent with only a line in the log.
+
+Decision:
+- It stays in the list in the `error` state, with the reason. It does not start, and nobody can change it. The user can move it in the queue or delete it.
+- Its rows in the resume DB stay as they are until then, so that a later version may load it. Adding the same torrent again is refused, too. The user deletes it first, without its files.
+- `deleteFiles` deletes its files only if the saved metainfo is valid, has the right hash, and no move was going on. Otherwise all files stay, and the log names the folder.
+
+Reasoning:
+- Good defaults for a damaged field would let the torrent run, but the next save would replace what was there.
+
 ### 2026-12-24: Hybrid Torrents Are Checked By Both Hashes
 
 Context:
