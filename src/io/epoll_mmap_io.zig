@@ -136,7 +136,6 @@ pub const Config = struct {
     /// copy, and socket setup syscalls must not run on the event-loop thread.
     /// `init` rejects 0: file operations would never complete.
     file_pool_workers: u32 = 4,
-    file_pool_pending_capacity: u32 = 256,
 };
 
 // ── Mmap bookkeeping ──────────────────────────────────────
@@ -331,7 +330,6 @@ pub const EpollMmapIO = struct {
 
         const pool = try BlockingOpPool.create(allocator, .{
             .worker_count = config.file_pool_workers,
-            .pending_capacity = config.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
         pool.setWakeup(wakeup, Wakeup.notify);

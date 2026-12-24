@@ -251,6 +251,9 @@ pub const BlockingOpPool = struct {
     /// Tests set this to keep the workers from running one kind of operation.
     held_op: if (builtin.is_test) std.atomic.Value(u8) else void =
         if (builtin.is_test) .init(nothing_held) else {},
+    /// Tests set this to have `submit` fail as if there were no memory. Only
+    /// used on the thread of the backend.
+    no_memory: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     // Result queue: workers push, backend drains in `tick`.
     completed_mutex: sync.Mutex = .{},
@@ -373,6 +376,7 @@ pub const BlockingOpPool = struct {
     /// `c.callback` and `c.userdata` (typically via the backend's
     /// `armCompletion`) before calling submit.
     pub fn submit(self: *BlockingOpPool, op: BlockingOp, c: *Completion) PoolError!void {
+        if (builtin.is_test and self.no_memory) return error.PendingQueueFull;
         {
             // Workers cannot allocate, so there must be room for every result.
             self.completed_mutex.lock();
