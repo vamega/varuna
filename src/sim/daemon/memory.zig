@@ -45,6 +45,15 @@ pub const Memory = struct {
         self.live_bytes = 0;
     }
 
+    /// The block around this address does not count as a leak.
+    pub fn forgetOwner(self: *Memory, address: usize) void {
+        for (self.live.keys(), self.live.values()) |start, block| if (address >= start and address < start + block.len) {
+            self.live_bytes -= block.len;
+            _ = self.live.swapRemove(start);
+            return;
+        };
+    }
+
     fn map(self: *Memory, until: usize) bool {
         if (until <= self.mapped) return true;
         const target = @min(std.mem.alignForward(usize, until, chunk), self.end);

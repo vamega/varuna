@@ -45,11 +45,43 @@ pub const Disk = struct {
         ino: u64,
         data: std.ArrayList(u8) = .empty,
         durable: std.ArrayList(u8) = .empty,
+        /// Pages that take space. The others are holes, which read as zeros.
+        pages: std.ArrayList(bool) = .empty,
         /// Pages that a failed sync did not write and that the kernel takes for
         /// written. When it needs the memory, the old content comes back.
         lost: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
         /// Where it was opened last.
         path: []const u8 = "",
+
+        /// How many pages of these bytes are holes.
+        fn holes(inode: *const Inode, offset: u64, len: u64) u64 {
+            if (len == 0) return 0;
+            var n: u64 = 0;
+            for (offset / page_size..(offset +| len - 1) / page_size + 1) |page| {
+                n += @intFromBool(page >= inode.pages.items.len or !inode.pages.items[page]);
+            }
+            return n;
+        }
+
+        fn space(inode: *const Inode) u64 {
+            return std.mem.count(bool, inode.pages.items, &.{true}) * page_size;
+        }
+
+        fn take(inode: *Inode, offset: u64, len: u64) void {
+            if (len == 0) return;
+            const end = (offset + len - 1) / page_size + 1;
+            if (end > inode.pages.items.len) inode.pages.appendNTimes(gpa, false, end - inode.pages.items.len) catch @panic("OOM");
+            @memset(inode.pages.items[offset / page_size .. end], true);
+        }
+
+        /// What a longer file gains is a hole.
+        fn setLength(inode: *Inode, len: u64) void {
+            const old = inode.data.items.len;
+            inode.data.resize(gpa, len) catch @panic("OOM");
+            if (len > old) @memset(inode.data.items[old..], 0);
+            const pages = (len + page_size - 1) / page_size;
+            if (pages < inode.pages.items.len) inode.pages.shrinkRetainingCapacity(pages);
+        }
 
         fn revert(inode: *Inode, page: u64) void {
             const at: usize = @intCast(page * page_size);
@@ -103,7 +135,7 @@ pub const Disk = struct {
 
     pub fn free(self: *const Disk) u64 {
         var used = self.taken;
-        for (self.files.values()) |inode| used += inode.data.items.len;
+        for (self.files.values()) |inode| used += inode.space();
         return self.capacity -| used;
     }
 
@@ -130,8 +162,10 @@ pub const Disk = struct {
         return err;
     }
 
-    fn reserve(self: *Disk, path: []const u8, more: u64) !void {
-        if (more > self.free()) return self.failed(path, .write, error.NoSpaceLeft);
+    /// Fails if the holes in these bytes need more space than there is.
+    fn reserve(self: *Disk, inode: *const Inode, offset: u64, len: u64) !void {
+        const too_much = len > self.capacity or inode.holes(offset, len) * page_size > self.free();
+        if (too_much) return self.failed(inode.path, .write, error.NoSpaceLeft);
     }
 
     /// The end of a fault. What the kernel forgot is still lost.
@@ -214,15 +248,15 @@ pub const Disk = struct {
         if (exclusive and self.files.contains(full)) return error.PathAlreadyExists;
         if (self.files.contains(full)) try self.check(full, .change);
         const inode = self.files.get(full) orelse try self.create(full);
-        if (truncating) inode.data.clearRetainingCapacity();
+        if (truncating) inode.setLength(0);
         return self.openInode(inode, full);
     }
 
     pub fn putFile(self: *Disk, path: []const u8, bytes: []const u8) void {
         self.makePath(std.fs.path.dirnamePosix(path).?) catch @panic("path");
         const inode = self.files.get(path) orelse (self.create(path) catch @panic("path"));
-        inode.data.clearRetainingCapacity();
-        inode.data.appendSlice(gpa, bytes) catch @panic("OOM");
+        inode.setLength(0);
+        writeAt(inode, bytes, 0);
         inode.durable.clearRetainingCapacity();
         inode.durable.appendSlice(gpa, bytes) catch @panic("OOM");
     }
@@ -257,11 +291,8 @@ pub const Disk = struct {
 
     fn writeAt(inode: *Inode, bytes: []const u8, offset: u64) void {
         const end = offset + bytes.len;
-        const old = inode.data.items.len;
-        if (end > old) {
-            inode.data.resize(gpa, end) catch @panic("OOM");
-            @memset(inode.data.items[old..], 0);
-        }
+        if (end > inode.data.items.len) inode.setLength(end);
+        inode.take(offset, bytes.len);
         @memcpy(inode.data.items[offset..][0..bytes.len], bytes);
         if (inode.lost.count() > 0 and bytes.len > 0) for (offset / page_size..(end - 1) / page_size + 1) |page| {
             _ = inode.lost.swapRemove(page);
@@ -281,7 +312,7 @@ pub const Disk = struct {
     pub fn write(self: *Disk, op: ifc.WriteOp) anyerror!usize {
         const inode = try file(op.fd);
         try self.check(inode.path, .write);
-        try self.reserve(inode.path, (op.offset + op.buf.len) -| inode.data.items.len);
+        try self.reserve(inode, op.offset, op.buf.len);
         if (self.onOutcome) |f| f(self, inode.path, .write, null);
         var n = op.buf.len;
         if (n > 1 and World.world.faults and World.world.trouble.short_transfers and World.world.chance(10)) {
@@ -312,25 +343,20 @@ pub const Disk = struct {
         }
     }
 
-    fn setLength(inode: *Inode, len: u64) void {
-        const old = inode.data.items.len;
-        inode.data.resize(gpa, len) catch @panic("OOM");
-        if (len > old) @memset(inode.data.items[old..], 0);
-    }
-
     pub fn fallocate(self: *Disk, op: ifc.FallocateOp) anyerror!void {
         const inode = try file(op.fd);
         try self.check(inode.path, .write);
-        try self.reserve(inode.path, (op.offset +| op.len) -| inode.data.items.len);
-        if (op.mode == 0 and op.offset + op.len > inode.data.items.len) setLength(inode, op.offset + op.len);
+        try self.reserve(inode, op.offset, op.len);
+        if (op.mode == 0 and op.offset + op.len > inode.data.items.len) inode.setLength(op.offset + op.len);
+        inode.take(op.offset, op.len);
     }
 
     pub fn truncate(self: *Disk, op: ifc.TruncateOp) anyerror!void {
         const inode = try file(op.fd);
         try self.check(inode.path, .write);
-        // A real one would be sparse, but this one is in memory.
+        // The holes take no space on the disk, but they are in memory here.
         if (op.length > self.capacity) return error.FileTooBig;
-        setLength(inode, op.length);
+        inode.setLength(op.length);
     }
 
     pub fn openat(self: *Disk, op: ifc.OpenAtOp) anyerror!posix.fd_t {
@@ -347,7 +373,7 @@ pub const Disk = struct {
         if (self.files.get(full)) |inode| {
             if (op.flags.DIRECTORY) return error.NotDir;
             if (op.flags.CREAT and op.flags.EXCL) return error.PathAlreadyExists;
-            if (op.flags.TRUNC) inode.data.clearRetainingCapacity();
+            if (op.flags.TRUNC) inode.setLength(0);
             return self.openInode(inode, full);
         }
         if (!op.flags.CREAT) return error.FileNotFound;
@@ -474,7 +500,7 @@ pub const Disk = struct {
         if (inode) |i| {
             op.buf.mode = linux.S.IFREG | 0o644;
             op.buf.size = i.data.items.len;
-            op.buf.blocks = (i.data.items.len + 511) / 512;
+            op.buf.blocks = i.space() / 512;
             op.buf.ino = i.ino;
         } else op.buf.mode = linux.S.IFDIR | 0o755;
     }
@@ -513,7 +539,7 @@ pub const Disk = struct {
         try self.check(to.path, .write);
         if (op.src_offset >= from.data.items.len) return 0;
         const n = @min(op.len, from.data.items.len - op.src_offset);
-        try self.reserve(to.path, (op.dst_offset + n) -| to.data.items.len);
+        try self.reserve(to, op.dst_offset, n);
         const copy = dupe(from.data.items[op.src_offset..][0..n]);
         defer gpa.free(copy);
         writeAt(to, copy, op.dst_offset);

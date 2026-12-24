@@ -642,6 +642,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             // calling deinit directly didn't, which left the picker
             // thinking new work was acceptable.
             self.draining = true;
+            // Its owner has freed it already, and datagrams still arrive below.
+            self.dht_engine = null;
             // `peer_policy.completePieceDownload` submits no hash from here on.
             self.is_deiniting = true;
 

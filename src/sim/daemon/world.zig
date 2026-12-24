@@ -89,6 +89,9 @@ pub const Counter = enum {
     slow_disk_ops,
     /// Requests with strange values, and torrent files with strange fields.
     hostile_calls,
+    /// Limits of a torrent from strange but valid numbers, and from other text.
+    odd_limits_taken,
+    odd_limits_refused,
     crafted_torrents,
     /// A name, category or path with special characters came back unchanged.
     texts_kept,
@@ -97,6 +100,24 @@ pub const Counter = enum {
     full_disks,
     /// Torrents that stopped with an error because of that.
     torrents_stopped,
+    /// Of hostile peers.
+    liars,
+    wrong_blocks,
+    unasked_blocks,
+    noise,
+    wrong_metadata,
+    liars_banned,
+    /// Connections that a hostile peer opened to a daemon.
+    dialed_in,
+    /// Peers that a daemon told about, and requests to its DHT node.
+    gossip,
+    dht_queries,
+    /// Requests to a peer that only PEX and the DHT know, for public torrents.
+    strangers_asked,
+    private_downloads,
+    v2_downloads,
+    hybrid_downloads,
+    hybrid_magnet_downloads,
     files_verified,
     shutdowns,
     /// Exits with no operation of a tracker request in flight. Only these are
@@ -1306,6 +1327,8 @@ pub const WorldIO = struct {
 
     pub fn deinit(self: *WorldIO) void {
         for (world.ops.values()) |rec| if (rec.handle == self.handle) {
+            // Its owner would free itself when it ends.
+            if (self.handle.host.memory) |m| m.forgetOwner(@intFromPtr(rec.completion));
             world.log("{s}: a {s} is still in flight", .{ self.handle.host.name, @tagName(rec.op) });
         };
         var i: usize = 0;
