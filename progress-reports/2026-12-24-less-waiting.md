@@ -19,6 +19,8 @@
 
 No case, seed or assertion was removed. All 248 seeded bugs are caught (seed 0xff5f2797), 221 of them by the same test as before. The others were new, except `store-stats-lost-when-added-again`: the property test missed it with this seed, and `torrent_store_test` caught it.
 
+After a merge of `integration` (ffdc302) all 266 were run again: 265 were caught, and `hash-result-charged-to-next-peer` did not compile, because 37173f2 had changed the code around it. Repaired, it survived. A peer is blamed only for a piece that it sent alone, by address, so the wrong slot no longer brings a penalty. It still brings trust for a good piece, and no test looked at that. "a hash result does not count for or against the next peer in the slot" (`tests/peer_rules_test.zig`) does now.
+
 ## The two bugs that once survived
 
 - `prefetched-pieces-stranded` is caught again since 5993619. Before that, a peer could join its own prefetched piece as if another peer had it, and so went on although the bug was there. This comes from reading the code, not from a run.
