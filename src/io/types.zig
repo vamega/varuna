@@ -11,7 +11,7 @@ const mse = @import("../crypto/mse.zig");
 const RateLimiter = @import("rate_limiter.zig").RateLimiter;
 const SuperSeedState = @import("super_seed.zig").SuperSeedState;
 const MerkleCache = @import("../torrent/merkle_cache.zig").MerkleCache;
-const LeafHashStore = @import("../torrent/leaf_hashes.zig").LeafHashStore;
+const MissingHashes = @import("../torrent/missing_hashes.zig").MissingHashes;
 const WebSeedManager = @import("../net/web_seed.zig").WebSeedManager;
 const peer_candidates = @import("peer_candidates.zig");
 const disk_failure = @import("disk_failure.zig");
@@ -130,6 +130,8 @@ pub const Peer = struct {
     am_interested: bool = false,
     peer_interested: bool = false,
     availability_known: bool = false,
+    /// It did not give the hashes that it was asked for, see `hash_messages.zig`.
+    ask_hashes_after: i64 = 0,
     availability: ?Bitfield = null,
 
     // Remote peer identification (from handshake)
@@ -294,10 +296,8 @@ pub const TorrentContext = struct {
     // BEP 52: per-file Merkle tree cache for hash serving
     merkle_cache: ?*MerkleCache = null,
 
-    // BEP 52: per-piece leaf hashes received from peers via the `hashes`
-    // message and verified against the file's pieces_root. Lazily allocated
-    // on first valid response. `null` for v1-only torrents.
-    leaf_hashes: ?*LeafHashStore = null,
+    /// For a v2 torrent that came without the hashes of its pieces.
+    missing_hashes: ?*MissingHashes = null,
 
     // BEP 19: web seed manager (GetRight-style HTTP seeding)
     web_seed_manager: ?*WebSeedManager = null,

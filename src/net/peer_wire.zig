@@ -1,6 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const extensions = @import("extensions.zig");
+const hash_exchange = @import("hash_exchange.zig");
 
 pub fn sendAll(fd: posix.fd_t, buf: []const u8) !void {
     var sent: usize = 0;
@@ -113,6 +114,7 @@ pub fn validatePayloadLength(id: u8, payload_length: usize) bool {
         6, 8 => payload_length == 12,
         7 => payload_length >= 8,
         9 => payload_length == 2,
+        hash_exchange.msg_hash_request, hash_exchange.msg_hash_reject => payload_length == hash_exchange.Request.size,
         else => true,
     };
 }
