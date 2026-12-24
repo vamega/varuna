@@ -157,6 +157,11 @@ pub const Change = union(enum) {
     pieces_checked: Pieces,
     transfer_stats: Stats,
     dht_searches: []const Search,
+    suspect_added: Suspect,
+    /// Of this torrent and path, whatever the boot.
+    suspect_removed: Suspect,
+    /// Keeps those with this boot ID.
+    suspects_of_other_boots_removed: []const u8,
 
     /// The lists below are not about one torrent.
     category_saved: state_db.SavedCategory,
@@ -181,6 +186,14 @@ pub const Change = union(enum) {
         addresses: []const state_db.SavedBannedIp,
         ranges: []const state_db.SavedBannedRange,
     };
+};
+
+/// Files that may be better in memory than on the disk, all at or below `path`.
+/// See `src/daemon/suspect_files.zig`.
+pub const Suspect = struct {
+    info_hash: InfoHash,
+    path: []const u8,
+    boot_id: []const u8,
 };
 
 /// The files of a removed torrent that are still to be deleted.
@@ -380,6 +393,22 @@ pub const TorrentStore = struct {
         return result.items;
     }
 
+    pub fn suspects(self: *TorrentStore, arena: std.mem.Allocator) ![]Suspect {
+        var result: std.ArrayList(Suspect) = .empty;
+        const rows = self.begin(.suspects, .{});
+        defer rows.end();
+        while (try rows.next()) {
+            const key = rows.blob(0);
+            if (key.len != 20) continue;
+            try result.append(arena, .{
+                .info_hash = key[0..20].*,
+                .path = try arena.dupe(u8, rows.blob(1)),
+                .boot_id = try arena.dupe(u8, rows.blob(2)),
+            });
+        }
+        return result.items;
+    }
+
     fn damaged(self: *TorrentStore, field: []const u8) error{TorrentDamaged} {
         self.damaged_field = field;
         return error.TorrentDamaged;
@@ -463,6 +492,9 @@ pub const TorrentStore = struct {
                 s.info_hash, s.totals.total_uploaded, s.totals.total_downloaded, s.totals.total_wasted,
             }),
             .dht_searches => |searches| for (searches) |s| try self.run(.set_dht_search, .{ s.info_hash, s.time }),
+            .suspect_added => |s| try self.run(.add_suspect, .{ s.info_hash, Text{ .bytes = s.path }, Text{ .bytes = s.boot_id } }),
+            .suspect_removed => |s| try self.run(.delete_suspect, .{ s.info_hash, Text{ .bytes = s.path } }),
+            .suspects_of_other_boots_removed => |boot_id| try self.run(.delete_old_suspects, .{Text{ .bytes = boot_id }}),
             .category_saved => |c| try self.run(.save_category, .{ Text{ .bytes = c.name }, Text{ .bytes = c.save_path } }),
             .category_removed => |name| {
                 try self.run(.remove_category, .{Text{ .bytes = name }});
@@ -707,6 +739,7 @@ const Query = enum {
     load_trackers,
     load_stats,
     pending_deletions,
+    suspects,
     rank,
     insert_top,
     insert_bottom,
@@ -726,6 +759,9 @@ const Query = enum {
     add_deletion,
     delete_deletion,
     delete_deletions,
+    add_suspect,
+    delete_suspect,
+    delete_old_suspects,
     delete_torrent,
     delete_metainfo,
     delete_stats,
@@ -759,6 +795,7 @@ const Query = enum {
             .load_trackers => "SELECT url, tier, action, orig_url FROM tracker_overrides WHERE info_hash = ?1 ORDER BY tier, url",
             .load_stats => "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1",
             .pending_deletions => "SELECT id, info_hash, save_path, metainfo FROM pending_deletions ORDER BY id",
+            .suspects => "SELECT info_hash, path, boot_id FROM suspect_files",
             .rank => "SELECT queue_rank FROM torrents WHERE info_hash = ?1",
 
             // Only the order of the ranks counts. Gaps are fine, and adding or
@@ -800,6 +837,9 @@ const Query = enum {
                 "FROM torrents JOIN torrent_metainfo USING (info_hash) WHERE info_hash = ?1",
             .delete_deletion => "DELETE FROM pending_deletions WHERE info_hash = ?1 AND save_path = ?2",
             .delete_deletions => "DELETE FROM pending_deletions WHERE info_hash = ?1",
+            .add_suspect => "INSERT OR REPLACE INTO suspect_files (info_hash, path, boot_id) VALUES (?1, ?2, ?3)",
+            .delete_suspect => "DELETE FROM suspect_files WHERE info_hash = ?1 AND path = ?2",
+            .delete_old_suspects => "DELETE FROM suspect_files WHERE boot_id <> ?1",
             .delete_torrent => "DELETE FROM torrents WHERE info_hash = ?1",
             .delete_metainfo => "DELETE FROM torrent_metainfo WHERE info_hash = ?1",
             .delete_stats => "DELETE FROM transfer_stats WHERE info_hash = ?1",

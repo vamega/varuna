@@ -2285,3 +2285,92 @@ test "the hashes of v2 pieces that peers gave are kept, so a restart can check w
         try testing.expectEqual(info_hash, session.info_hash);
     }
 }
+
+/// Adds a torrent and says whether its files were read past the page cache.
+fn readsPastCache(daemon: *Daemon, world: *World, content: *const Content, place: []const u8) !bool {
+    for (0..1024) |fd| _ = posix.takePageDrop(@intCast(fd));
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path(place), .{});
+    try daemon.settle();
+    const session = try daemon.get(content);
+    try testing.expectEqual(.seeding, session.state);
+    var count: usize = 0;
+    for (session.shared_fds.?) |fd| count += @intFromBool(posix.takePageDrop(fd));
+    try testing.expect(count == 0 or count == files_per_torrent);
+    return count > 0;
+}
+
+fn finishPieceWithoutSync(daemon: *Daemon, content: *const Content) !void {
+    try daemon.el.markPieceAwaitingDurability((try daemon.get(content)).torrent_id_in_shared.?, 0);
+}
+
+test "files that a removed torrent did not sync are read from the disk by the next one" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "suspect");
+    const twin = try Content.initVariant(arena, "suspect", "6:source1:x");
+    try content.write(world.tmp.dir, "data");
+    var daemon = try Daemon.start(&world);
+
+    // Nothing is known to be wrong.
+    try testing.expect(!try readsPastCache(daemon, &world, content, "data"));
+    try daemon.sm.removeTorrent(&content.hex);
+    try testing.expect(!try readsPastCache(daemon, &world, content, "data"));
+
+    try finishPieceWithoutSync(daemon, content);
+    try daemon.sm.removeTorrent(&content.hex);
+    // Another torrent has the same files. It checks only its own, so they stay
+    // suspect for the first one, and also after a restart.
+    try testing.expect(try readsPastCache(daemon, &world, twin, "data"));
+    try daemon.sm.removeTorrent(&twin.hex);
+    daemon.stop();
+    daemon = try Daemon.start(&world);
+    try testing.expect(try readsPastCache(daemon, &world, content, "data"));
+    // Now it has seen the disk.
+    try daemon.sm.removeTorrent(&content.hex);
+    try testing.expect(!try readsPastCache(daemon, &world, content, "data"));
+
+    // A failed sync counts at once, and a move takes the pages with it.
+    const session = try daemon.get(content);
+    daemon.el.getTorrentContext(session.torrent_id_in_shared.?).?.disk.failure = .{ .operation = .sync, .err = error.InputOutput };
+    try daemon.pass();
+    try testing.expectEqual(.@"error", session.state);
+    try testing.expectEqual(1, daemon.sm.suspect_files.entries.items.len);
+    try daemon.sm.setLocation(&content.hex, world.path("other"));
+    try daemon.settle();
+    try testing.expect(!daemon.sm.suspect_files.has(world.path("data"), "suspect/0"));
+    try daemon.sm.removeTorrent(&content.hex);
+    daemon.stop();
+
+    // The pages do not survive a reboot.
+    try world.sql("UPDATE suspect_files SET boot_id = 'before'");
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try testing.expect(!try readsPastCache(daemon, &world, content, "other"));
+    daemon.sm.store_writer.?.flush();
+    var store = try TorrentStore.open(world.db_path);
+    defer store.close();
+    try testing.expectEqual(0, (try store.suspects(arena)).len);
+}
+
+test "a suspect file is forgotten when it is deleted" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "gone");
+    try content.write(world.tmp.dir, "data");
+    var daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    _ = try readsPastCache(daemon, &world, content, "data");
+    daemon.sm.suspect_files.note(content.info_hash, world.path("data"), "gone/0");
+    // A recheck by the user looks at the disk, and that ends it too.
+    for (0..1024) |fd| _ = posix.takePageDrop(@intCast(fd));
+    try daemon.sm.forceRecheck(&content.hex);
+    try daemon.settle();
+    try testing.expect(posix.takePageDrop((try daemon.get(content)).shared_fds.?[0]));
+    try testing.expectEqual(0, daemon.sm.suspect_files.entries.items.len);
+
+    daemon.sm.suspect_files.note(content.info_hash, world.path("data"), "gone/0");
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    try daemon.settle();
+    try testing.expectEqual(0, daemon.sm.suspect_files.entries.items.len);
+}

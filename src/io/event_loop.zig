@@ -1100,6 +1100,13 @@ pub fn EventLoopOf(comptime IO: type) type {
             return false;
         }
 
+        /// Whether a piece of this torrent is on its way to the disk.
+        pub fn isWriting(self: *Self, torrent_id: TorrentId) bool {
+            var writes = self.pending_writes.valueIterator();
+            while (writes.next()) |write| if (write.torrent_id == torrent_id) return true;
+            return false;
+        }
+
         /// Check whether peer discovery (DHT, PEX, LSD) is allowed for a torrent.
         /// Private torrents MUST only use tracker-provided peers.
         pub fn isPeerDiscoveryAllowed(self: *Self, torrent_id: TorrentId) bool {
