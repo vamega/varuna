@@ -970,6 +970,8 @@ pub const Run = struct {
         const t: *const Torrent = @ptrCast(@alignCast(call.ctx.?));
         // A magnet link is refused with 200 and "Fails.", as in qBittorrent.
         if (status >= 300 or std.mem.eql(u8, body, "Fails.")) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
+        // A daemon that ends may have freed its sessions already.
+        if (client.daemon.stopping) return;
         const program = client.daemon.program orelse return;
         const session = program.sessions.sessions.get(&t.hex) orelse return;
         if (session.waits_for_old_files) client.world.count(.adds_during_deletion);
