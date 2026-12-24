@@ -14,6 +14,10 @@ pub const Hooks = struct {
         return World.world.now;
     }
 
+    pub fn workerDelay() u64 {
+        return daemon.Worker.startDelay();
+    }
+
     pub fn sleep(ns: u64) void {
         World.world.pass(ns);
     }

@@ -178,6 +178,8 @@ pub fn initOneshotFor(comptime IO: type, allocator: std.mem.Allocator) !IO {
     // Lets simulated `TorrentSession`s start; their faults are injected on
     // the event loop's SimIO.
     if (IO == SimBackend) return IO.init(allocator, .{});
+    // Its owner waits for each operation, so more threads would only be idle.
+    if (IO == IoUringBackend) return IO.init(.{ .entries = 16, .file_pool_workers = 1, .file_pool_copy_scratch_bytes = 64 * 1024 });
     return initWithCapacityFor(IO, allocator, 16);
 }
 

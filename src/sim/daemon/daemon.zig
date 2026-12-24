@@ -278,7 +278,11 @@ pub const Worker = struct {
             }
         }.run;
         // Threads start late, and then they may be slow.
-        return .{ .task = w.spawn(current().host, "a worker thread", @ptrCast(context), run, w.between(10 * World.us, 300 * World.ms)) };
+        return .{ .task = w.spawn(current().host, "a worker thread", @ptrCast(context), run, startDelay()) };
+    }
+
+    pub fn startDelay() u64 {
+        return World.world.between(10 * World.us, 300 * World.ms);
     }
 
     pub fn join(self: Worker) void {

@@ -1702,6 +1702,48 @@
         .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",
     },
     .{
+        .name = "ring-for-each-start",
+        .file = "src/io/worker_pool.zig",
+        .old = "job.run(job, &worker);",
+        .new = "job.run(job, &worker);\n                worker.dropIo();",
+    },
+    .{
+        .name = "thread-for-each-start",
+        .file = "src/io/event_loop.zig",
+        .old = "const start_threads_max = 8;",
+        .new = "const start_threads_max = 1000;",
+    },
+    .{
+        .name = "start-walk-in-one-pass",
+        .file = "src/daemon/session_manager.zig",
+        .old = "const end = @min(queue.queue.items.len, walk.position + start_walk_part);",
+        .new = "const end = queue.queue.items.len;",
+    },
+    .{
+        .name = "start-walk-misses-moved",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (walk.reorders != queue.reorders) self.starts_waiting = true;",
+        .new = "",
+    },
+    .{
+        .name = "tracker-requests-in-one-pass",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (requests < tracker_requests_max) requests += @intFromBool(session.maybeScrape());",
+        .new = "requests += @intFromBool(session.maybeScrape());",
+    },
+    .{
+        .name = "scrape-with-trackers-off",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.disable_trackers and !self.is_private) return false;\n            const now = Clock.realClock().now();\n            const scrape_interval",
+        .new = "const now = Clock.realClock().now();\n            const scrape_interval",
+    },
+    .{
+        .name = "cancelled-start-waits-for-others",
+        .file = "src/io/worker_pool.zig",
+        .old = "if (pool.withdraw(self)) return self.state.store(.done, .release);",
+        .new = "",
+    },
+    .{
         .name = "hash-does-not-wake-loop",
         .file = "src/io/event_loop.zig",
         .old = "if (self.hasher) |h| if (!h.hasWaker()) h.setWaker(self.io.waker());",

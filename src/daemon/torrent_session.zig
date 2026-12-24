@@ -1,5 +1,4 @@
 const std = @import("std");
-const thread = @import("thread_compat");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
@@ -273,6 +272,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
     return struct {
         const Self = @This();
         const EventLoop = event_loop_mod.EventLoopOf(IO);
+        const StartWorkers = EventLoop.StartWorkers;
         const PieceStore = storage.writer.PieceStoreOf(IO);
         pub const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
@@ -311,23 +311,22 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         torrent_id_in_shared: ?TorrentId = null,
         pending_peers: ?[]net.Address = null, // peers waiting for main thread to add
         pending_seed_setup: bool = false, // signals main thread to set up seed mode
-        /// What the start worker made. The worker writes it before it sets
-        /// `background_init_done`; after that it belongs to the main thread.
+        /// What the start worker made. The worker writes it before
+        /// `start_job` is done; after that it belongs to the main thread.
         started: ?(anyerror!Started) = null,
         /// Set with `started` if that is an error and it came from the disk.
         start_failure: ?disk_failure.Failure = null,
-        background_init_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // signals main thread that background init finished
         /// The finished pieces while there is no piece tracker: before the first
         /// start, and between a stop and the next start.
         resume_pieces: ?Bitfield = null,
         dht_registered: bool = false, // whether DHT requestPeers has been called
+        start_job: StartWorkers.Job = .{},
         dht_wants_peers: bool = false, // as the DHT engine knows it
         /// The last search on the DHT, as the resume DB knows it. 0 for none.
         dht_searched_on: i64 = 0,
         /// The last run of the daemon had this torrent, and this run did not
         /// stop it. It keeps its place among the DHT searches.
         continues_last_run: bool = false,
-        thread: ?thread.Worker = null,
         /// Requests that this session has with a tracker executor. Their
         /// callbacks use the session, so all of them are cancelled before it
         /// leaves the event loop. Belongs to the event-loop thread.
@@ -697,9 +696,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.state = .@"error";
                 return;
             };
-            self.thread = thread.spawnWorker(startWorker, self) catch {
+            const workers = self.shared_event_loop.?.getStartWorkers() catch {
                 self.state = .@"error";
                 return;
+            };
+            workers.submit(&self.start_job, runStartJob) catch {
+                self.state = .@"error";
             };
         }
 
@@ -765,10 +767,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.leaveTrackers();
             self.detachFromSharedEventLoop(.sync_pieces);
             // Wait for background thread to exit
-            if (self.thread) |t| {
-                t.join();
-                self.thread = null;
-            }
+            self.start_job.cancel();
         }
 
         /// Whether nothing is left to download, as far as is known. A torrent that
@@ -817,10 +816,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn unpause(self: *Self) void {
             self.pause_requested = false;
             if (self.state != .paused and self.state != .@"error") return;
-            if (self.thread) |t| {
-                t.join();
-                self.thread = null;
-            }
+            self.start_job.cancel();
             self.stopInternal();
             self.start();
         }
@@ -950,10 +946,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn stop(self: *Self) void {
-            if (self.thread) |t| {
-                t.join();
-                self.thread = null;
-            }
+            self.start_job.cancel();
             self.detachFromSharedEventLoop(.drop_pieces);
             self.stopInternal();
             self.state = .stopped;
@@ -974,7 +967,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.mutex.lock();
                 defer self.mutex.unlock();
 
-                if (!self.background_init_done.load(.acquire)) return false;
+                if (!self.start_job.isDone()) return false;
                 sel_ptr = self.shared_event_loop;
                 if (sel_ptr == null) return false;
 
@@ -1000,7 +993,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                         // created, and a new torrent without files has no piece.
                         action = .skip_recheck;
                     }
-                    self.background_init_done.store(false, .release);
                 }
             }
 
@@ -1895,18 +1887,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// change during a start, and writes only its result. It takes no lock:
         /// creating the files of a large torrent can take seconds, and the
         /// main thread must not wait for it.
-        fn startWorker(self: *Self) void {
-            self.started = self.doStartBackground(&self.start_failure);
-            self.background_init_done.store(true, .release);
+        fn runStartJob(job: *StartWorkers.Job, worker: *StartWorkers.Worker) void {
+            const self: *Self = @alignCast(@fieldParentPtr("start_job", job));
+            self.started = self.doStartBackground(worker, &self.start_failure);
+            if (std.meta.isError(self.started.?)) worker.dropIo();
         }
 
         /// Take over what the worker made. Caller must hold `self.mutex`.
         fn adoptStarted(self: *Self) !void {
-            if (self.thread) |t| {
-                t.join();
-                self.thread = null;
-            }
-            self.background_init_done.store(false, .release);
+            self.start_job.reset();
             const result = self.started orelse return;
             self.started = null;
             var started = try result;
@@ -1966,7 +1955,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (result.*) |*started| started.deinit(self.allocator) else |_| {}
                 self.started = null;
             }
-            self.background_init_done.store(false, .release);
+            self.start_job.reset();
         }
 
         /// Versions before 2026-12-23 left out the folder of a torrent whose
@@ -1989,7 +1978,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// new torrent see what the resume DB knows. Does NOT do piece
         /// verification (that moves to the event loop via AsyncRecheck)
         /// and does NOT do blocking tracker announces (those use the ring-based executors).
-        fn doStartBackground(self: *const Self, failure: *?disk_failure.Failure) !Started {
+        fn doStartBackground(self: *const Self, worker: *StartWorkers.Worker, failure: *?disk_failure.Failure) !Started {
             var started: Started = .{
                 .session = try .load(self.allocator, self.torrent_bytes, self.save_path),
             };
@@ -2004,26 +1993,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (!self.resume_loaded) self.loadResumeState(&started);
             if (!self.recreate_files) try self.checkFiles(&started, failure);
 
-            // PieceStore.init now routes its file pre-allocation (fallocate)
-            // through the IO contract. The background worker has no
-            // long-lived ring of its own, so we spin up a small one-shot
-            // backend instance just for the duration of init via
-            // backend.initOneshotFor — that picks the right `init` shape for
-            // whichever -Dio= backend the build selected. Cost: one
-            // ring/epoll/kqueue setup + teardown per torrent (~tens of µs);
-            // benefit: every disk I/O in the daemon is uniformly
-            // contract-routed and BUGGIFY-injectable from sim tests.
-            var init_io = try backend.initOneshotFor(IO, self.allocator);
-            defer init_io.deinit();
+            const init_io = try worker.getIo();
             const priorities = if (self.start_priorities) |fp| if (fp.len == session.manifest.files.len) fp else null else null;
-            started.store = PieceStore.initWithPriorities(self.allocator, session, &init_io, priorities) catch |err| {
+            started.store = PieceStore.initWithPriorities(self.allocator, session, init_io, priorities) catch |err| {
                 failure.* = .{ .operation = .open, .err = err };
                 return err;
             };
             // Needed for both recheck and serving pieces.
             started.shared_fds = try started.store.?.fileHandles(self.allocator);
             if (priorities) |fp| started.file_space = try fileSpaceOf(self.allocator, session, started.shared_fds.?, fp);
-            if (self.bypass_page_cache) started.dropPageCache(&init_io) catch |err| {
+            if (self.bypass_page_cache) started.dropPageCache(init_io) catch |err| {
                 failure.* = .{ .operation = .sync, .err = err };
                 return err;
             };
@@ -2640,35 +2619,39 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// announce interval has elapsed. Safe to call from the daemon's
         /// maintenance sweep; overlapping announces are suppressed by
         /// `scheduleReannounce`.
-        pub fn maybeAnnounce(self: *Self) void {
+        /// Returns whether it did.
+        pub fn maybeAnnounce(self: *Self) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
-            if (self.state != .downloading and self.state != .seeding) return;
-            if (self.disable_trackers and !self.is_private) return;
+            if (self.state != .downloading and self.state != .seeding) return false;
+            if (self.disable_trackers and !self.is_private) return false;
 
             const now = Clock.realClock().now();
             const completion_waited = self.completion_unconfirmed and self.unconfirmed_event == null and self.announce_answered;
-            if (!completion_waited and !self.periodicAnnounceDue(now)) return;
+            if (!completion_waited and !self.periodicAnnounceDue(now)) return false;
 
             self.scheduleReannounce() catch {};
+            return true;
         }
 
         /// Trigger a background scrape if enough time has passed (30 minutes).
         /// Safe to call from any thread. The shared tracker executor performs the
-        /// scrape and updates scrape_result atomically.
-        pub fn maybeScrape(self: *Self) void {
+        /// scrape and updates scrape_result atomically. Returns whether it did.
+        pub fn maybeScrape(self: *Self) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
-            if (self.state != .downloading and self.state != .seeding) return;
+            if (self.state != .downloading and self.state != .seeding) return false;
+            if (self.disable_trackers and !self.is_private) return false;
             const now = Clock.realClock().now();
             const scrape_interval: i64 = 30 * 60; // 30 minutes
-            if (now - self.last_scrape_time < scrape_interval) return;
+            if (now - self.last_scrape_time < scrape_interval) return false;
 
             // Avoid overlapping scrapes
-            if (self.hasTrackerRequest(.scrape)) return;
+            if (self.hasTrackerRequest(.scrape)) return false;
 
             self.last_scrape_time = now;
             self.scheduleScrape() catch {};
+            return true;
         }
 
         fn scheduleScrape(self: *Self) !void {
@@ -3714,10 +3697,7 @@ test "unpause preserves shared event loop mode" {
     };
 
     session.unpause();
-    if (session.thread) |t| {
-        t.join();
-        session.thread = null;
-    }
+    session.start_job.cancel();
 
     try std.testing.expect(session.shared_event_loop == &el);
 

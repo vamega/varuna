@@ -205,7 +205,7 @@ test "the trackers hear of a completion that comes while another announce is in 
 
         _ = session.piece_tracker.?.completePiece(0, 4);
         try testing.expect(session.checkSeedTransition());
-        session.maybeAnnounce();
+        _ = session.maybeAnnounce();
         try testing.expectEqual(1, session.tracker_requests.items.len);
 
         // A tracker that said no is asked again later, first about the start.
@@ -218,11 +218,11 @@ test "the trackers hear of a completion that comes while another announce is in 
                 try el.tick();
             }
             try testing.expectEqual(0, session.tracker_requests.items.len);
-            session.maybeAnnounce();
+            _ = session.maybeAnnounce();
             if (session.unconfirmed_event != .started) break;
             try testing.expectEqual(0, session.tracker_requests.items.len);
             session.next_announce_time.store(0, .release);
-            session.maybeAnnounce();
+            _ = session.maybeAnnounce();
             try testing.expect(std.mem.find(u8, try tracker.wait(&el), "event=started") != null);
         }
         try testing.expect(std.mem.find(u8, try tracker.wait(&el), "event=completed") != null);
@@ -231,7 +231,7 @@ test "the trackers hear of a completion that comes while another announce is in 
         try tracker.receive();
         try el.io.pushSocketRecvBytes(tracker.near, reply);
         for (0..patience) |_| try el.tick();
-        session.maybeAnnounce();
+        _ = session.maybeAnnounce();
         try testing.expectEqual(0, session.tracker_requests.items.len);
         try testing.expect(!session.completion_unconfirmed);
     }
