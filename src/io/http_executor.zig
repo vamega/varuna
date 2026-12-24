@@ -278,9 +278,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// The backend holds `completion` and the buffer of its operation.
             op_in_flight: bool = false,
 
-            /// The request failed because the server cannot be reached or says
-            /// nothing. Nothing is wrong with the request, or on this side.
-            fn isSilent(self: *const RequestSlot, err: anyerror) bool {
+            /// The server cannot be reached, or has not answered a few requests
+            /// now. Nothing is wrong with the request, or on this side.
+            fn showsServerDown(self: *const RequestSlot, err: anyerror) bool {
                 const server = self.server orelse return false;
                 if (server.answers != self.answers_before) return false;
                 return switch (self.state) {
@@ -289,7 +289,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         else => true,
                     },
                     // It has accepted the connection.
-                    else => err == error.RequestTimedOut,
+                    else => err == error.RequestTimedOut and server.notAnswered(),
                 };
             }
 
@@ -1188,7 +1188,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         fn handleRecvBytes(self: *Self, slot: *RequestSlot, slot_idx: u16, n_in: usize) void {
             const n: usize = n_in;
             if (n > 0) if (slot.server) |server| {
-                server.answers +%= 1;
+                server.answered();
             };
 
             // During TLS handshake, feed received ciphertext to BoringSSL.
@@ -1438,7 +1438,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
             if (slot.state == .free or slot.state == .closing) return;
 
-            const server_is_down = if (result.err) |err| slot.isSilent(err) else false;
+            const server_is_down = if (result.err) |err| slot.showsServerDown(err) else false;
             // From here on no callback touches the job or its target buffer.
             slot.state = .closing;
             // `result` may point into `recv_buf`, so report before closing.
