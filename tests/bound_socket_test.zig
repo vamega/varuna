@@ -324,6 +324,8 @@ test "a torrent that is added by its URL waits for the VPN, but not for ever" {
         }
         // Nobody knows yet that it is down when it `goes_down`.
         try testing.expect(try sm.addTorrentUrl(url, "/", .{}));
+        // The executor would first look up the name.
+        try testing.expectEqual(@intFromBool(case == .goes_down), w.http.last_handle);
         for (0..60) |_| {
             try w.run(1);
             sm.tickTorrentUrlFetches();

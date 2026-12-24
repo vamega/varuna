@@ -2683,7 +2683,7 @@
         .name = "lifted-ban-saved",
         .file = "src/daemon/session_manager.zig",
         .old = "if (!bl.isBanned(ban.address)) continue;",
-        .new = "",
+        .new = "_ = bl;",
     },
     .{
         .name = "torrent-url-fetched-without-vpn",

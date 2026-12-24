@@ -11,6 +11,8 @@ any-spelling-of-all	tests.all	api_categories_test.test.only the exact word all s
 api-body-not-awaited	tests.all	rpc_server_sim_test.test.a request that comes during a large answer is answered next
 api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
 bad-piece-blamed-on-empty-slot	tests.all	peer_rules_test.test.a peer that sent all of a bad piece may leave before its hash is known
+ban-of-bad-peer-lost-at-the-end	tests.all	restore_test.test.a peer that sent bad data stays banned
+ban-of-bad-peer-not-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
 ban-only-by-the-last-range	src.root	net.ban_list.test.a range that starts later does not hide a longer one
 banned-peer-kept-on-other-torrents	tests.all	peer_rules_test.test.a banned peer loses its other connections too
 bencode-dict-depth-off1	src.root	torrent.bencode.test.containers may nest to the limit and no deeper
@@ -349,9 +351,12 @@ suspect-files-not-noted-at-removal	tests.all	restore_test.test.files that a remo
 suspect-files-survive-reboot	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted-by-recheck	tests.all	restore_test.test.a suspect file is forgotten when it is deleted
+systemd-peer-socket-is-the-first	src.root	daemon.systemd.test.the second socket of systemd is the one for peers
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
+torrent-url-lost-when-vpn-goes-down	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
+torrent-url-waits-for-ever	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
 tracker-order-ignored	src.root	io.request_queue.test.requests with the same order go to a server one after the other
 tracker-requests-in-one-pass	src.root	daemon.session_manager.test.torrents that are due together ask their trackers a part in each pass
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
