@@ -1627,6 +1627,7 @@
         .name = "cancelled-start-waits-for-others",
         .file = "src/io/worker_pool.zig",
         .old = "if (pool.withdraw(self)) return self.state.store(.done, .release);",
+        .new = "",
     },
     .{
         .name = "hash-does-not-wake-loop",
