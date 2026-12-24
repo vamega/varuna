@@ -10,6 +10,7 @@ announce-wrong-left	tests.properties.all	links.test.a tracker gets the fields of
 any-spelling-of-all	tests.all	api_categories_test.test.only the exact word all selects every torrent
 api-body-not-awaited	tests.all	rpc_server_sim_test.test.a request that comes during a large answer is answered next
 api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
+bad-piece-blamed-on-empty-slot	tests.all	peer_rules_test.test.a peer that sent all of a bad piece may leave before its hash is known
 ban-only-by-the-last-range	src.root	net.ban_list.test.a range that starts later does not hide a longer one
 banned-peer-kept-on-other-torrents	tests.all	peer_rules_test.test.a banned peer loses its other connections too
 bencode-dict-depth-off1	src.root	torrent.bencode.test.containers may nest to the limit and no deeper

@@ -1830,8 +1830,8 @@
     .{
         .name = "banned-peer-kept-on-other-torrents",
         .file = "src/io/peer_policy.zig",
-        .old = "                            self.ban_list_dirty.store(true, .release);\n                        }",
-        .new = "                        }",
+        .old = "                        self.ban_list_dirty.store(true, .release);\n                    }",
+        .new = "                    }",
     },
     .{
         .name = "wrong-piece-shared-again",
@@ -2192,5 +2192,11 @@
         .file = "src/storage/torrent_store.zig",
         .old = "WHERE info_hash = ?1 AND save_path = ?2",
         .new = "WHERE info_hash = ?1 AND ?2 = ?2",
+    },
+    .{
+        .name = "bad-piece-blamed-on-empty-slot",
+        .file = "src/io/peer_policy.zig",
+        .old = "break :peer if (stayed) p else null;",
+        .new = "break :peer if (stayed or true) p else null;",
     },
 }
