@@ -535,7 +535,7 @@ pub const SimHasher = struct {
 
     /// Verification results intentionally held back for fault-injection
     /// scenarios. They promote to `completed_results` once the drain
-    /// tick reaches `ready_drain_tick`. Nothing wakes the loop for these.
+    /// tick reaches `ready_drain_tick`. The loop stays awake until then.
     delayed_results: std.ArrayList(DelayedVerifyResult),
 
     /// Pending Merkle results — same lifecycle as `completed_results`,
@@ -675,6 +675,7 @@ pub const SimHasher = struct {
                 .ready_drain_tick = self.drain_tick + delay_ticks,
                 .result = result,
             });
+            if (self.waker) |waker| waker.wake();
         }
     }
 
@@ -715,6 +716,8 @@ pub const SimHasher = struct {
                 i += 1;
             }
         }
+        // Only the passes of the loop bring the others nearer.
+        if (self.delayed_results.items.len > 0) if (self.waker) |waker| waker.wake();
     }
 
     pub fn drainResultsInto(
@@ -1211,6 +1214,14 @@ test "SimHasher: verify results can be delayed by drain ticks" {
         .verify_result_delay_ticks_max = 2,
     });
 
+    // The loop may not sleep while a result waits for its passes.
+    var wakes: usize = 0;
+    hasher.setWaker(.{ .ctx = &wakes, .wake_fn = struct {
+        fn wake(ctx: ?*anyopaque) void {
+            @as(*usize, @ptrCast(@alignCast(ctx.?))).* += 1;
+        }
+    }.wake });
+
     var swap_buf = std.ArrayList(RealHasher.Result).empty;
     defer swap_buf.deinit(allocator);
 
@@ -1221,6 +1232,7 @@ test "SimHasher: verify results can be delayed by drain ticks" {
     try hasher.submitVerify(0, 0, data, expected, 0);
 
     try std.testing.expect(hasher.hasPendingWork());
+    try std.testing.expectEqual(1, wakes);
 
     {
         const results = hasher.drainResultsInto(&swap_buf);
@@ -1228,6 +1240,7 @@ test "SimHasher: verify results can be delayed by drain ticks" {
     }
     swap_buf.clearRetainingCapacity();
     try std.testing.expect(hasher.hasPendingWork());
+    try std.testing.expectEqual(2, wakes);
 
     {
         const results = hasher.drainResultsInto(&swap_buf);
@@ -1237,6 +1250,7 @@ test "SimHasher: verify results can be delayed by drain ticks" {
     }
     swap_buf.clearRetainingCapacity();
     try std.testing.expect(!hasher.hasPendingWork());
+    try std.testing.expectEqual(2, wakes);
 }
 
 test "SimHasher: deinit defensively frees outstanding piece bufs" {

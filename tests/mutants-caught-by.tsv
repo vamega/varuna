@@ -30,6 +30,7 @@ cleared-setting-comes-back	tests.all	restore_test.test.a setting that is cleared
 closed-peer-dialed-late	src.root	io.event_loop.test.a peer that closes the connection is dialed again after 30 seconds
 completion-lost-behind-announce	tests.all	tracker_announce_test.test.the trackers hear of a completion that comes while another announce is in flight
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
+delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
@@ -71,6 +72,7 @@ failed-unlink-deletes-the-copy	src.root	storage.move_job.test.MoveJob: whatever 
 failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fails to send does not count against the download limit
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
+flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
 followers-of-read-forgotten	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
 form-plus-not-encoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes
 full-disk-not-noticed	tests.all	restore_test.test.files are deleted although the full disk cannot take the removal
@@ -93,6 +95,7 @@ hashes-waited-for-for-ever	src.root	io.hash_messages.test.another peer is asked 
 hashes-with-the-uncles-that-follow	src.root	net.hash_exchange.test.an answer must be as long as it says
 have-counted-again	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 have-not-counted	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
+header-received-alone	tests.all	peer_rules_test.test.a stream of messages needs one receive for each
 host-header-without-brackets	src.root	net.url.test.Url.parse splits valid URLs
 http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer means the same in any pieces
 http-status-past-the-end	tests.properties.all	parsers.test.any HTTP head is survived
@@ -140,9 +143,11 @@ multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handle
 multipart-end-not-bounded	src.root	rpc.multipart.test.multipart parser handles truncated valid input
 new-tracker-disturbs-the-others	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 new-tracker-moves-the-round	tests.all	magnet_test.test.a new tracker that fails does not change when the others are asked
+next-header-forgotten	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken
 next-request-over-this-one	tests.properties.all	fragments.test.requests to the API are answered the same in any pieces
 no-completed-after-recheck	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 no-padding-at-the-end	src.root	torrent.create.test.a torrent has padding only when it was asked for and has several files
+no-room-for-next-header	tests.properties.all	fragments.test.what a peer says means the same in any pieces
 no-sync-at-exit	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 no-sync-at-pause	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 old-padding-stays	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost

@@ -89,6 +89,12 @@ pub const PeerState = enum {
 
 pub const BlockRequest = struct { piece_index: u32, block_offset: u32, block_length: u32 };
 
+/// Where a message is received, there is room for the length of the next one too,
+/// so that a stream of messages needs one receive for each and not two.
+pub const next_header_len = 4;
+/// Longer messages take a buffer of `message_buffers`.
+pub const small_body_len = 16;
+
 pub const Peer = struct {
     fd: posix.fd_t = -1,
     state: PeerState = .free,
@@ -103,9 +109,11 @@ pub const Peer = struct {
     header_offset: usize = 0,
     handshake_buf: [68]u8 = undefined,
     handshake_offset: usize = 0,
-    small_body_buf: [16]u8 = undefined,
+    small_body_buf: [small_body_len + next_header_len]u8 = undefined,
+    /// The message alone. `next_header_len` more bytes follow it in memory.
     body_buf: ?[]u8 = null,
     body_is_heap: bool = false,
+    /// Goes past `body_expected` if the next header has started.
     body_offset: usize = 0,
     body_expected: usize = 0,
 

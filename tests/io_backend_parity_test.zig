@@ -961,6 +961,23 @@ test "an operation whose rearm fails ends with the error" {
     try runRearmWithoutRoom(RealIO, &io);
 }
 
+test "RealIO does not enter the kernel to flush nothing" {
+    if (!is_linux) return error.SkipZigTest;
+    var io = RealIO.init(.{ .entries = 4 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try io.tick(0);
+    {
+        // A call with this descriptor would panic.
+        const fd = io.ring.fd;
+        io.ring.fd = -1;
+        defer io.ring.fd = fd;
+        try io.flush();
+    }
+    _ = try io.ring.nop(std.math.maxInt(u64) - 2);
+    try io.flush();
+    try testing.expectEqual(0, io.ring.sq_ready());
+}
+
 test "RealIO ticks with a full submission queue" {
     if (!is_linux) return error.SkipZigTest;
     var io = RealIO.init(.{ .entries = 4 }) catch return error.SkipZigTest;

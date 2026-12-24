@@ -7,6 +7,7 @@ const testing = std.testing;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
+const property = @import("property.zig");
 
 const ifc = varuna.io.io_interface;
 const SimIO = varuna.io.sim_io.SimIO;
@@ -508,6 +509,172 @@ test "a peer whose message cannot be sent for long is dropped" {
     try s.el.tick();
     s.el.io.config.hostility.submit_failure = 0;
     try testing.expect(!s.isConnected(r));
+}
+
+// ── The stream of messages ───────────────────────────────────
+
+fn writeMessage(stream: *std.ArrayList(u8), id: u8, parts: []const []const u8) !void {
+    var len: u32 = 1;
+    for (parts) |part| len += @intCast(part.len);
+    try stream.appendSlice(testing.allocator, &be(len));
+    try stream.append(testing.allocator, id);
+    for (parts) |part| try stream.appendSlice(testing.allocator, part);
+}
+
+test "a stream of messages needs one receive for each" {
+    const count = 40;
+    const s = try Swarm.create(.{ .pieces = count });
+    defer s.destroy();
+    s.el.io.config.hostility = .{};
+    const r = try s.connect(.they_dialed);
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(testing.allocator);
+    // Short messages, and longer ones with a buffer from the pool.
+    for (0..count) |i| {
+        try writeMessage(&stream, @backingInt(Id.have), &.{&be(@intCast(i))});
+        try writeMessage(&stream, 99, &.{s.data[0..200]});
+    }
+    try s.el.io.pushSocketRecvBytes(r.local, stream.items);
+    const before = s.el.io.receives;
+    for (0..20) |_| try s.run();
+    try testing.expectEqual(count, s.el.peers[r.slot].availability.?.count);
+    // One more waits for the message after the last one, and one is the peer's.
+    try testing.expectEqual(2 * count + 2, s.el.io.receives - before);
+}
+
+/// What a peer sends, and where the network cuts the stream near its end.
+const StreamPart = struct {
+    kind: enum { keep_alive, have, request, block, unknown },
+    size: u16,
+    cut: enum { none, in_message, one_missing, at_end, in_header, after_header, in_next },
+
+    fn unknownLen(self: StreamPart) usize {
+        // Around the ends of the small buffer and the pooled one.
+        const edges = [_]usize{ 0, 11, 14, 15, 16, 19, 20, 500, 16379, 16383, 16384, 16388, 16392, 16393, 16396, 16397, 40_000 };
+        return edges[self.size % edges.len];
+    }
+
+    fn cutAt(self: StreamPart, start: usize, end: usize) ?usize {
+        return switch (self.cut) {
+            .none => null,
+            .in_message => start + 1 + self.size % (end - start),
+            .one_missing => end - 1,
+            .at_end => end,
+            .in_header => end + 1 + self.size % 3,
+            .after_header => end + 4,
+            .in_next => end + 5 + self.size % 7,
+        };
+    }
+};
+
+fn everyMessageArrives(parts: []const StreamPart, encrypted: bool) !void {
+    const have = 4;
+    const missing = 8;
+    const a = testing.allocator;
+    const s = try Swarm.create(.{ .pieces = 40, .have = &.{ 0, 1, 2, 3 }, .seed = parts.len });
+    defer s.destroy();
+    var remote: ?EncryptedRemote = null;
+    if (encrypted) {
+        s.el.encryption_mode = .forced;
+        remote = try EncryptedRemote.connect(s);
+        _ = remote.?.hear();
+        // So that `heard` finds the handshake at the start.
+        const head = std.mem.indexOf(u8, remote.?.r.inbox.items, "\x13BitTorrent protocol").?;
+        remote.?.r.inbox.replaceRangeAssumeCapacity(0, head, &.{});
+        remote.?.read -= head;
+    }
+    const r = if (remote) |e| e.r else try s.connect(.they_dialed);
+
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(a);
+    for (have..have + missing) |piece| try writeMessage(&stream, @backingInt(Id.have), &.{&be(@intCast(piece))});
+    try writeMessage(&stream, @backingInt(Id.interested), &.{});
+    try writeMessage(&stream, @backingInt(Id.unchoke), &.{});
+    if (remote) |*e| e.crypto.encryptBuf(stream.items);
+    try s.el.io.pushSocketRecvBytes(r.local, stream.items);
+    for (0..10) |_| try s.run();
+    if (remote) |*e| _ = e.hear();
+    stream.clearRetainingCapacity();
+
+    var haves: std.StaticBitSet(40) = .empty;
+    haves.setRangeValue(.{ .start = have, .end = have + missing }, true);
+    var asked: std.ArrayList([12]u8) = .empty;
+    defer asked.deinit(a);
+    var blocks: usize = 0;
+    var cuts: std.ArrayList(usize) = .empty;
+    defer cuts.deinit(a);
+    for (parts) |part| {
+        const start = stream.items.len;
+        switch (part.kind) {
+            .keep_alive => try stream.appendSlice(a, &be(0)),
+            .have => {
+                const piece = have + missing + part.size % (40 - have - missing);
+                haves.set(piece);
+                try writeMessage(&stream, @backingInt(Id.have), &.{&be(@intCast(piece))});
+            },
+            .request => {
+                const request = be(part.size % have) ++ be(part.size % 9000) ++ be(1 + part.size % 7000);
+                try asked.append(a, request);
+                try writeMessage(&stream, @backingInt(Id.request), &.{&request});
+            },
+            .block => if (r.heard(.request, blocks)) |request| {
+                blocks += 1;
+                const piece = std.mem.readInt(u32, request[0..4], .big);
+                try writeMessage(&stream, @backingInt(Id.piece), &.{ request[0..8], s.data[piece * block_size ..][0..block_size] });
+            } else try stream.appendSlice(a, &be(0)),
+            .unknown => {
+                const body = try a.alloc(u8, part.unknownLen());
+                defer a.free(body);
+                @memset(body, @truncate(part.size));
+                try writeMessage(&stream, 99, &.{body});
+            },
+        }
+        if (part.cutAt(start, stream.items.len)) |at| try cuts.append(a, at);
+    }
+    // The message after the last one.
+    try writeMessage(&stream, @backingInt(Id.have), &.{&be(have)});
+    if (remote) |*e| e.crypto.encryptBuf(stream.items);
+
+    // The cuts of a short message can be past those of the next one.
+    std.mem.sort(usize, cuts.items, {}, std.sort.asc(usize));
+    try cuts.append(a, stream.items.len);
+    var sent: usize = 0;
+    for (cuts.items) |cut| {
+        const end = @min(cut, stream.items.len);
+        if (end <= sent) continue;
+        try s.el.io.pushSocketRecvBytes(r.local, stream.items[sent..end]);
+        sent = end;
+        try s.run();
+    }
+    for (0..20) |_| try s.run();
+    if (remote) |*e| _ = e.hear();
+
+    try testing.expect(s.isConnected(r));
+    for (0..40) |piece| try testing.expectEqual(haves.isSet(piece), s.el.peers[r.slot].availability.?.has(@intCast(piece)));
+    try testing.expectEqual(have + blocks, s.tracker.complete.count);
+    try testing.expectEqual(asked.items.len, countAll(r, .piece));
+    for (asked.items) |request| {
+        const piece = std.mem.readInt(u32, request[0..4], .big);
+        const offset = std.mem.readInt(u32, request[4..8], .big);
+        const len = std.mem.readInt(u32, request[8..12], .big);
+        var i: usize = 0;
+        while (r.heard(.piece, i)) |answer| : (i += 1) {
+            if (std.mem.eql(u8, answer[0..8], request[0..8]) and std.mem.eql(u8, answer[8..], s.data[piece * block_size + offset ..][0..len])) break;
+        } else return error.RequestIgnored;
+    }
+}
+
+test "every message arrives, wherever the network cuts the stream" {
+    const Case = struct {
+        fn plain(parts: []const StreamPart) !void {
+            try everyMessageArrives(parts, false);
+        }
+        fn encrypted(parts: []const StreamPart) !void {
+            try everyMessageArrives(parts, true);
+        }
+    };
+    try property.check(StreamPart, 40, Case.plain);
+    try property.check(StreamPart, 40, Case.encrypted);
 }
 
 // ── Listening ────────────────────────────────────────────────

@@ -382,8 +382,14 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, h
     // Runs of their own, since strace makes every call slower.
     const with_perf = try perfCanCount(shell);
     if (!with_perf) std.debug.print("perf may not count system calls here, see perf/README.md\n", .{});
+    const blocks = payload_bytes / (16 * 1024);
     if (with_perf) for (0..3) |_| {
         const result = try transfer(shell, dir, fixture, .perf);
+        for ([_][]const u8{ "seeder", "leecher" }, [_]Usage{ result.seeder, result.leecher }) |name, usage| {
+            std.debug.print("the {s}, for each block of 16 KiB: {d:.2} calls, {d:.2} of them io_uring_enter; {d:.2} receives\n", .{
+                name, usage.syscalls / blocks, usage.enters / blocks, usage.receives / blocks,
+            });
+        }
         try samples.getPtr(.perf_syscalls_seed).append(arena, result.seeder.syscalls / (1000 * payload_gb));
         try samples.getPtr(.perf_syscalls_leech).append(arena, result.leecher.syscalls / (1000 * payload_gb));
     };
@@ -394,7 +400,6 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, h
             const result = try transfer(shell, dir, fixture, .strace);
             if (i == 0) for ([_][]const u8{ "seeder", "leecher" }, [_]Usage{ result.seeder, result.leecher }) |name, usage| {
                 std.debug.print("system calls of the {s} for each block of 16 KiB:", .{name});
-                const blocks = payload_bytes / (16 * 1024);
                 for (try callsByName(arena, usage.calls_table)) |call| {
                     const per_block = call.count / blocks;
                     if (per_block >= 0.01) std.debug.print(" {s} {d:.2}", .{ call.name, per_block });
@@ -437,7 +442,7 @@ fn memoryDir(shell: *Shell) ![]const u8 {
     return dir;
 }
 
-const Usage = struct { cpu_seconds: f64 = 0, peak_mib: f64 = 0, syscalls: f64 = 0, calls_table: []const u8 = "" };
+const Usage = struct { cpu_seconds: f64 = 0, peak_mib: f64 = 0, syscalls: f64 = 0, enters: f64 = 0, receives: f64 = 0, calls_table: []const u8 = "" };
 const Transfer = struct { throughput: f64, seeder: Usage, leecher: Usage };
 
 /// What counts the system calls of both daemons, until they have stopped: strace
@@ -508,7 +513,9 @@ fn transfer(shell: *Shell, parent: []const u8, fixture: Fixture, counter: Counte
                 const term = try perf.wait();
                 if (term != .exited or term.exited != 0) return error.PerfFailed;
                 const text = try fs.cwd().readFileAlloc(shell.arena.allocator(), try countPath(shell, node), mib);
-                u.syscalls = try parsePerfCount(text);
+                u.syscalls = try parsePerfCount(text, all_calls);
+                u.enters = try parsePerfCount(text, ring_enters);
+                u.receives = try parsePerfCount(text, ring_submits);
             },
         }
     }
@@ -519,12 +526,17 @@ fn countPath(shell: *Shell, node: *const Node) ![]const u8 {
     return try shell.path(&.{ node.dir, "calls.txt" });
 }
 
-const perf_event = "raw_syscalls:sys_enter";
+const all_calls = "raw_syscalls:sys_enter";
+const ring_enters = "syscalls:sys_enter_io_uring_enter";
+const ring_submits = "io_uring:io_uring_submit_req";
+const receives_only = std.fmt.comptimePrint("opcode=={d}", .{@backingInt(std.os.linux.IORING_OP.RECV)});
+const perf_events = [_][]const u8{ "-e", all_calls, "-e", ring_enters, "-e", ring_submits, "--filter", receives_only };
+const perf_event_count = 3;
 
 /// Whether this user may read the trace events of the kernel. Most may not.
 fn perfCanCount(shell: *Shell) !bool {
     if (try harness.findExecutable(shell, "perf") == null) return false;
-    const result = shell.execCapture(&.{ "perf", "stat", "-x,", "-e", perf_event, "true" }, .{ .quiet = true }) catch |err| switch (err) {
+    const result = shell.execCapture(&(.{ "perf", "stat", "-x," } ++ perf_events ++ .{"true"}), .{ .quiet = true }) catch |err| switch (err) {
         error.CommandFailed => return false,
         else => return err,
     };
@@ -536,18 +548,18 @@ fn perfCanCount(shell: *Shell) !bool {
 /// daemon itself: SIGTERM would then end perf before it writes the count.
 fn attachPerf(shell: *Shell, node: *const Node) !Shell.ManagedProcess {
     const pid = node.process.?.child.id.?;
-    var perf = try shell.spawnLogged(&.{ "perf", "stat", "-x,", "-e", perf_event, "-o", try countPath(shell, node), "-p", try shell.fmt("{d}", .{pid}) }, .{
+    var perf = try shell.spawnLogged(&(.{ "perf", "stat", "-x," } ++ perf_events ++ .{ "-o", try countPath(shell, node), "-p", try shell.fmt("{d}", .{pid}) }), .{
         .stdout_log = try shell.path(&.{ node.dir, "perf.stdout.log" }),
         .stderr_log = try shell.path(&.{ node.dir, "perf.stderr.log" }),
     });
     errdefer perf.stop();
-    // It opens an event for each thread, and the threads of a daemon that has
+    // It opens each event for each thread, and the threads of a daemon that has
     // started stay the same.
     const deadline = Shell.nowSeconds() + 20;
     while (Shell.nowSeconds() < deadline) : (thread.sleep(10 * std.time.ns_per_ms)) {
         if (perf.hasExited()) break;
         const threads = try countEntries(try shell.fmt("/proc/{d}/task", .{pid}), null);
-        if (try countEntries(try shell.fmt("/proc/{d}/fd", .{perf.child.id.?}), "perf_event") >= threads) return perf;
+        if (try countEntries(try shell.fmt("/proc/{d}/fd", .{perf.child.id.?}), "perf_event") >= threads * perf_event_count) return perf;
     }
     perf.printLogs();
     return error.PerfDidNotAttach;
@@ -573,10 +585,10 @@ fn countEntries(path: []const u8, target: ?[]const u8) !usize {
 }
 
 /// Reads the output of `perf stat -x,`: `29258,,raw_syscalls:sys_enter,3012345,100.00,,`.
-fn parsePerfCount(text: []const u8) !f64 {
+fn parsePerfCount(text: []const u8, event: []const u8) !f64 {
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, perf_event) == null) continue;
+        if (std.mem.indexOf(u8, line, event) == null) continue;
         var fields = std.mem.splitScalar(u8, line, ',');
         // `<not counted>` is not a number.
         return std.fmt.parseFloat(f64, fields.first()) catch error.BadPerfCount;
@@ -585,9 +597,9 @@ fn parsePerfCount(text: []const u8) !f64 {
 }
 
 test "a count of perf is read, and a missing one is an error" {
-    try std.testing.expectEqual(29258, try parsePerfCount("# started on Wed\n\n29258,,raw_syscalls:sys_enter,3,100.00,,\n"));
-    try std.testing.expectError(error.BadPerfCount, parsePerfCount("<not counted>,,raw_syscalls:sys_enter,0,100.00,,\n"));
-    try std.testing.expectError(error.BadPerfCount, parsePerfCount("# started on Wed\n"));
+    try std.testing.expectEqual(29258, try parsePerfCount("# started on Wed\n\n29258,,raw_syscalls:sys_enter,3,100.00,,\n", all_calls));
+    try std.testing.expectError(error.BadPerfCount, parsePerfCount("<not counted>,,raw_syscalls:sys_enter,0,100.00,,\n", all_calls));
+    try std.testing.expectError(error.BadPerfCount, parsePerfCount("# started on Wed\n", all_calls));
 }
 
 /// What `strace -c` writes after the daemon has ended.

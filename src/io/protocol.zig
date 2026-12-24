@@ -12,6 +12,7 @@ const EventLoop = @import("event_loop.zig").EventLoop;
 const Peer = @import("event_loop.zig").Peer;
 const TorrentContext = @import("event_loop.zig").TorrentContext;
 const TorrentId = @import("event_loop.zig").TorrentId;
+const next_header_len = @import("types.zig").next_header_len;
 const policy = @import("peer_policy.zig");
 const hash_messages = @import("hash_messages.zig");
 const seed_handler = @import("seed_handler.zig");
@@ -460,7 +461,7 @@ pub fn submitHeaderRecv(self: anytype, slot: u16) !void {
 pub fn submitBodyRecv(self: anytype, slot: u16) !void {
     const peer = &self.peers[slot];
     const buf = peer.body_buf orelse return error.NullBuffer;
-    return peer_handler.submitPeerRecv(self, slot, buf[peer.body_offset..peer.body_expected]);
+    return peer_handler.submitPeerRecv(self, slot, buf.ptr[peer.body_offset .. peer.body_expected + next_header_len]);
 }
 
 pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !void {

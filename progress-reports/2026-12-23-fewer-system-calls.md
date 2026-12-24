@@ -44,7 +44,5 @@ Calls for each block of 16 KiB, from a run under strace:
 
 ## Left
 
-- One receive for each message instead of two. This is a proposal, not built.
+- One receive for each message instead of two. Done in `2026-12-24-one-receive-for-each-message.md`.
 - An encrypted batch of several blocks is longer than a pooled buffer, so it still has one allocation.
-- `SimHasher` does not wake the loop for results that it delays on purpose.
-- No test notices if `flush` enters the kernel for nothing.

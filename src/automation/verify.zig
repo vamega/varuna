@@ -212,8 +212,9 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     if (mode == .quick) return list.items.items;
 
     // Some things happen in one seed only, so all must run. That takes a minute,
-    // and longer on a busy machine.
-    if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "6", "--keep-going", "--require" });
+    // and longer on a busy machine. The fixed seeds in `test` prove that every kind
+    // of event happens. Here the rarest, in 1 of 150 seeds, would be there by luck.
+    if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "6", "--keep-going" });
     try list.step("test-swarm-backends");
     try list.step("test-large-transfer");
     try list.step("soak-test");
