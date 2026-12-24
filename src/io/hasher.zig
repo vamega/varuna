@@ -3,7 +3,7 @@ const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const sync = @import("sync_compat");
 const thread = @import("thread_compat");
-const linux = std.os.linux;
+const Waker = @import("io_interface.zig").Waker;
 const crypto = @import("../crypto/root.zig");
 const Sha1 = crypto.Sha1;
 const Sha256 = crypto.Sha256;
@@ -44,8 +44,8 @@ pub const RealHasher = struct {
     merkle_jobs: std.ArrayList(MerkleJob),
     merkle_results: std.ArrayList(MerkleResult),
 
-    // eventfd for waking the event loop when results are ready
-    event_fd: posix.fd_t = -1,
+    /// Tells the event loop that there are results. Guarded by `result_mutex`.
+    waker: ?Waker = null,
 
     // Count of jobs currently being processed by worker threads
     // (dequeued from pending_jobs but not yet added to completed_results).
@@ -108,9 +108,6 @@ pub const RealHasher = struct {
     /// for sim tests that want deterministic step-driven hash results.
     pub fn create(allocator: std.mem.Allocator, thread_count: ?u32) !*RealHasher {
         const count = thread_count orelse default_thread_count;
-        const efd = try posix.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
-        errdefer posix.close(efd);
-
         const self = try allocator.create(RealHasher);
         self.* = .{
             .allocator = allocator,
@@ -119,7 +116,6 @@ pub const RealHasher = struct {
             .completed_results = std.ArrayList(Result).empty,
             .merkle_jobs = std.ArrayList(MerkleJob).empty,
             .merkle_results = std.ArrayList(MerkleResult).empty,
-            .event_fd = efd,
         };
 
         var spawned: usize = 0;
@@ -180,8 +176,6 @@ pub const RealHasher = struct {
             }
         }
         self.merkle_results.deinit(self.allocator);
-
-        if (self.event_fd >= 0) posix.close(self.event_fd);
     }
 
     pub const VerifyOptions = struct {
@@ -248,6 +242,7 @@ pub const RealHasher = struct {
                 .is_recheck = job.is_recheck,
                 .slot_generation = job.slot_generation,
             });
+            if (self.waker) |waker| waker.wake();
             return;
         }
 
@@ -320,12 +315,6 @@ pub const RealHasher = struct {
         self.result_mutex.lock();
         defer self.result_mutex.unlock();
 
-        // Consume the eventfd counter
-        if (self.event_fd >= 0) {
-            var buf: [8]u8 = undefined;
-            _ = posix.read(self.event_fd, &buf) catch {};
-        }
-
         // Swap: caller gets the completed results, hasher gets the (empty) swap buffer.
         // This is O(1) and lock-free for the caller's processing loop.
         const tmp = self.completed_results;
@@ -369,8 +358,17 @@ pub const RealHasher = struct {
         return false;
     }
 
-    pub fn getEventFd(self: *RealHasher) posix.fd_t {
-        return self.event_fd;
+    pub fn setWaker(self: *RealHasher, waker: Waker) void {
+        self.result_mutex.lock();
+        defer self.result_mutex.unlock();
+        self.waker = waker;
+    }
+
+    fn wakeLoop(self: *RealHasher) void {
+        self.result_mutex.lock();
+        const waker = self.waker;
+        self.result_mutex.unlock();
+        if (waker) |w| w.wake();
     }
 
     pub fn threadCount(self: *const RealHasher) usize {
@@ -397,10 +395,7 @@ pub const RealHasher = struct {
                 self.processMerkleJob(mjob);
 
                 _ = self.in_flight.fetchSub(1, .acq_rel);
-                if (self.event_fd >= 0) {
-                    const val: u64 = 1;
-                    _ = posix.write(self.event_fd, std.mem.asBytes(&val)) catch {};
-                }
+                self.wakeLoop();
                 continue;
             }
 
@@ -440,11 +435,7 @@ pub const RealHasher = struct {
             self.result_mutex.unlock();
             _ = self.in_flight.fetchSub(1, .acq_rel);
 
-            // Wake the event loop
-            if (self.event_fd >= 0) {
-                const val: u64 = 1;
-                _ = posix.write(self.event_fd, std.mem.asBytes(&val)) catch {};
-            }
+            self.wakeLoop();
         }
     }
 
@@ -519,7 +510,7 @@ pub const RealHasher = struct {
 ///
 /// Mirrors `RealHasher`'s public surface (`submitVerify`,
 /// `submitVerifyEx`, `submitMerkleJob`, `drainResultsInto`,
-/// `drainMerkleResultsInto`, `hasPendingWork`, `getEventFd`,
+/// `drainMerkleResultsInto`, `hasPendingWork`, `setWaker`,
 /// `threadCount`, `deinit`) so the tagged-union `Hasher` (next commit)
 /// can dispatch on the active variant without consumers caring which
 /// backend they hold.
@@ -568,12 +559,14 @@ pub const SimHasher = struct {
 
     /// Verification results intentionally held back for fault-injection
     /// scenarios. They promote to `completed_results` once the drain
-    /// tick reaches `ready_drain_tick`.
+    /// tick reaches `ready_drain_tick`. Nothing wakes the loop for these.
     delayed_results: std.ArrayList(DelayedVerifyResult),
 
     /// Pending Merkle results — same lifecycle as `completed_results`,
     /// drained via `drainMerkleResultsInto`.
     merkle_results: std.ArrayList(RealHasher.MerkleResult),
+
+    waker: ?Waker = null,
 
     /// Fault-injection configuration. Defaults to no faults.
     faults: FaultConfig = .{},
@@ -700,6 +693,7 @@ pub const SimHasher = struct {
         const delay_ticks = self.verifyResultDelayTicks();
         if (delay_ticks == 0) {
             try self.completed_results.append(self.allocator, result);
+            if (self.waker) |waker| waker.wake();
         } else {
             try self.delayed_results.append(self.allocator, .{
                 .ready_drain_tick = self.drain_tick + delay_ticks,
@@ -729,6 +723,7 @@ pub const SimHasher = struct {
         // thread. The fault knob is consulted before each pread.
         const result = self.processMerkleJob(job);
         try self.merkle_results.append(self.allocator, result);
+        if (self.waker) |waker| waker.wake();
     }
 
     fn processMerkleJob(self: *SimHasher, job: RealHasher.MerkleJob) RealHasher.MerkleResult {
@@ -824,12 +819,8 @@ pub const SimHasher = struct {
             self.merkle_results.items.len > 0;
     }
 
-    /// Sim hasher has no eventfd — return the conventional "no fd"
-    /// sentinel.  Callers that wire eventfd into io_uring (the daemon
-    /// path) should not be invoking this on a sim hasher; the
-    /// tagged-union `Hasher` will route around it.
-    pub fn getEventFd(_: *SimHasher) posix.fd_t {
-        return -1;
+    pub fn setWaker(self: *SimHasher, waker: Waker) void {
+        self.waker = waker;
     }
 
     /// Sim hasher spawns no threads. Returned for parity with
@@ -939,8 +930,7 @@ pub const Hasher = union(enum) {
 
     /// Return the production hasher pointer if this Hasher is `.real`,
     /// otherwise null. Reserved for sites that need production-only
-    /// APIs (e.g. eventfd integration with io_uring); the sim backend
-    /// never has an eventfd to register.
+    /// APIs.
     pub fn realInner(self: *Hasher) ?*RealHasher {
         return switch (self.*) {
             .real => |h| h,
@@ -1029,11 +1019,18 @@ pub const Hasher = union(enum) {
         }
     }
 
-    pub fn getEventFd(self: *Hasher) posix.fd_t {
+    /// Wake the event loop with this for every result from now on.
+    pub fn setWaker(self: *Hasher, waker: Waker) void {
         switch (self.*) {
-            .real => |h| return h.getEventFd(),
-            .sim => |h| return h.getEventFd(),
+            inline else => |h| h.setWaker(waker),
         }
+    }
+
+    /// Only for the thread that calls `setWaker`.
+    pub fn hasWaker(self: *const Hasher) bool {
+        return switch (self.*) {
+            inline else => |h| h.waker != null,
+        };
     }
 
     pub fn threadCount(self: *const Hasher) usize {
@@ -1328,7 +1325,7 @@ test "SimHasher: spawns no real threads" {
 
     // Sanity: SimHasher's create path must not call std.Thread.spawn.
     // We can't easily intercept Thread.spawn, but we can assert the
-    // public-surface invariants: threadCount == 0 and getEventFd() returns -1.
+    // public-surface invariants: threadCount == 0.
     var hasher = try SimHasher.create(allocator, 0);
     defer {
         hasher.deinit();
@@ -1336,7 +1333,6 @@ test "SimHasher: spawns no real threads" {
     }
 
     try std.testing.expectEqual(@as(usize, 0), hasher.threadCount());
-    try std.testing.expectEqual(@as(posix.fd_t, -1), hasher.getEventFd());
 }
 
 test "SimHasher: results visible on next drain (queue lifecycle)" {

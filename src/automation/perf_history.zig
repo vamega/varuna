@@ -390,8 +390,17 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, h
     if (!with_perf or with_strace) {
         if (try harness.findExecutable(shell, "strace") == null) {
             std.debug.print("strace is missing, so it does not count system calls\n", .{});
-        } else for (0..3) |_| {
+        } else for (0..3) |i| {
             const result = try transfer(shell, dir, fixture, .strace);
+            if (i == 0) for ([_][]const u8{ "seeder", "leecher" }, [_]Usage{ result.seeder, result.leecher }) |name, usage| {
+                std.debug.print("system calls of the {s} for each block of 16 KiB:", .{name});
+                const blocks = payload_bytes / (16 * 1024);
+                for (try callsByName(arena, usage.calls_table)) |call| {
+                    const per_block = call.count / blocks;
+                    if (per_block >= 0.01) std.debug.print(" {s} {d:.2}", .{ call.name, per_block });
+                }
+                std.debug.print("\n", .{});
+            };
             try samples.getPtr(.syscalls_seed).append(arena, result.seeder.syscalls / (1000 * payload_gb));
             try samples.getPtr(.syscalls_leech).append(arena, result.leecher.syscalls / (1000 * payload_gb));
         }
@@ -428,7 +437,7 @@ fn memoryDir(shell: *Shell) ![]const u8 {
     return dir;
 }
 
-const Usage = struct { cpu_seconds: f64 = 0, peak_mib: f64 = 0, syscalls: f64 = 0 };
+const Usage = struct { cpu_seconds: f64 = 0, peak_mib: f64 = 0, syscalls: f64 = 0, calls_table: []const u8 = "" };
 const Transfer = struct { throughput: f64, seeder: Usage, leecher: Usage };
 
 /// What counts the system calls of both daemons, until they have stopped: strace
@@ -490,7 +499,10 @@ fn transfer(shell: *Shell, parent: []const u8, fixture: Fixture, counter: Counte
         node.stop();
         switch (counter) {
             .none => {},
-            .strace => u.syscalls = try countedCalls(shell, node),
+            .strace => {
+                u.calls_table = try callsTable(shell, node);
+                for (try callsByName(shell.arena.allocator(), u.calls_table)) |call| u.syscalls += call.count;
+            },
             .perf => {
                 // perf ends with the daemon, and then writes its count.
                 const term = try perf.wait();
@@ -578,20 +590,57 @@ test "a count of perf is read, and a missing one is an error" {
     try std.testing.expectError(error.BadPerfCount, parsePerfCount("# started on Wed\n"));
 }
 
-/// Reads the last line of `strace -c`: `100.00 1.234567 12 98765 123 total`.
-fn countedCalls(shell: *Shell, node: *const Node) !f64 {
-    // strace writes the table after the daemon has ended.
+/// What `strace -c` writes after the daemon has ended.
+fn callsTable(shell: *Shell, node: *const Node) ![]const u8 {
     const deadline = Shell.nowSeconds() + 10;
     while (Shell.nowSeconds() < deadline) : (thread.sleep(50 * std.time.ns_per_ms)) {
         const text = try fs.cwd().readFileAlloc(shell.arena.allocator(), try countPath(shell, node), mib);
-        var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, text, "\n"), '\n');
-        const last = lines.next().?;
-        if (!std.mem.endsWith(u8, last, " total")) continue;
-        var words = std.mem.tokenizeScalar(u8, last, ' ');
-        for (0..3) |_| _ = words.next();
-        return try std.fmt.parseFloat(f64, words.next() orelse return error.BadStraceTable);
+        if (std.mem.endsWith(u8, text, " total\n")) return text;
     }
     return error.NoStraceTable;
+}
+
+const CallCount = struct { name: []const u8, count: f64 };
+
+/// Reads lines such as `99.10 1.234567 12 98765 123 read`, where the number of
+/// errors is left out if there were none. The most frequent call is the first.
+fn callsByName(arena: std.mem.Allocator, table: []const u8) ![]CallCount {
+    var calls: std.ArrayList(CallCount) = .empty;
+    var lines = std.mem.splitScalar(u8, table, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = std.fmt.parseFloat(f64, words.next() orelse continue) catch continue;
+        for (0..2) |_| _ = words.next();
+        const count = try std.fmt.parseFloat(f64, words.next() orelse return error.BadStraceTable);
+        var name: []const u8 = "";
+        while (words.next()) |word| name = word;
+        if (std.mem.eql(u8, name, "total")) break;
+        try calls.append(arena, .{ .name = name, .count = count });
+    }
+    std.mem.sort(CallCount, calls.items, {}, struct {
+        fn more(_: void, a: CallCount, b: CallCount) bool {
+            return a.count > b.count;
+        }
+    }.more);
+    return calls.items;
+}
+
+test "reads the table of strace" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const calls = try callsByName(arena.allocator(),
+        \\% time     seconds  usecs/call     calls    errors syscall
+        \\------ ----------- ----------- --------- --------- ----------------
+        \\ 90.00    1.234567          12         7           munmap
+        \\ 10.00    0.100000           1        98        90 read
+        \\------ ----------- ----------- --------- --------- ----------------
+        \\100.00    1.334567          12       105        90 total
+        \\
+    );
+    try std.testing.expectEqual(2, calls.len);
+    try std.testing.expectEqualStrings("read", calls[0].name);
+    try std.testing.expectEqual(98, calls[0].count);
+    try std.testing.expectEqualStrings("munmap", calls[1].name);
 }
 
 /// A daemon that seeds many torrents to nobody should do next to nothing.

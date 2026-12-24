@@ -288,8 +288,8 @@
     .{
         .name = "full-ring-stops-tick",
         .file = "src/io/real_io.zig",
-        .old = "        try self.reserveSqe();\n        const sqe = try self.ring.poll_add(pool_wakeup",
-        .new = "        const sqe = try self.ring.poll_add(pool_wakeup",
+        .old = "        try self.reserveSqe();\n        _ = try self.ring.read(wakeup",
+        .new = "        _ = try self.ring.read(wakeup",
     },
     .{
         .name = "late-mapping-installed",
@@ -780,8 +780,8 @@
     .{
         .name = "block-read-sent-to-next-peer",
         .file = "src/io/seed_handler.zig",
-        .old = "self.slot_generations[pending.slot] != pending.slot_generation",
-        .new = "self.peers[pending.slot].torrent_id != pending.torrent_id",
+        .old = "    if (self.slot_generations[slot] != slot_generation) return;\n",
+        .new = "    _ = slot_generation;\n",
     },
     .{
         .name = "recheck-forgets-written-pieces",
@@ -1586,6 +1586,30 @@
         .file = "src/net/web_seed.zig",
         .old = ".buf_offset = @intCast(overlap_start - run_start),",
         .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",
+    },
+    .{
+        .name = "hash-does-not-wake-loop",
+        .file = "src/io/event_loop.zig",
+        .old = "if (self.hasher) |h| if (!h.hasWaker()) h.setWaker(self.io.waker());",
+        .new = "",
+    },
+    .{
+        .name = "block-gets-new-memory",
+        .file = "src/io/buffer_pools.zig",
+        .old = "        if (self.spare_len == 0) return (try allocator.create",
+        .new = "        if (self.spare_len < max_spare) return (try allocator.create",
+    },
+    .{
+        .name = "piece-read-for-each-request",
+        .file = "src/io/seed_handler.zig",
+        .old = "        if (pending.torrent_id != peer.torrent_id or pending.piece_index != piece_index) continue;",
+        .new = "        if (pending.piece_index == piece_index or pending.piece_index != piece_index) continue;",
+    },
+    .{
+        .name = "followers-of-read-forgotten",
+        .file = "src/io/seed_handler.zig",
+        .old = "            answerFromRead(self, pending, f.slot, f.slot_generation, f.block_offset, f.block_length);\n",
+        .new = "",
     },
     .{
         .name = "blame-the-last-sender",

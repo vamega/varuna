@@ -37,6 +37,9 @@ pub const Options = struct {
     known: Known = .{},
 };
 
+/// How often the API is asked for the torrents.
+const poll_interval = 5 * sec;
+
 /// What a torrent on a daemon should be like, from what the API accepted.
 const Entry = struct {
     present: bool = false,
@@ -49,6 +52,8 @@ const Entry = struct {
     left_at: ?u64 = null,
     /// Since when the API says that it exchanges data, or could.
     active_since: ?u64 = null,
+    /// When it last told a tracker that it stops.
+    stop_told_at: u64 = 0,
     progress: f64 = 0,
     complete: bool = false,
     state: [16]u8 = @splat(' '),
@@ -1116,6 +1121,7 @@ pub const Run = struct {
         const w = self.world;
         const e, const d, const t = self.entryOf(a.from, &a.hash) orelse return;
         if (a.event == .stopped) {
+            e.stop_told_at = w.now;
             // Strange requests can give a torrent the same tracker twice.
             if (self.quiet and !self.hostile and !a.was_member) w.fail("left-twice", "{s} leaves the swarm of torrent {d}, but it is not in it", .{ d.host.name, t.index });
             return;
@@ -1153,7 +1159,9 @@ pub const Run = struct {
                     });
                 };
             };
-            if (e.active_since) |since| if (self.quiet and w.now > since + grace) {
+            // The queue may have stopped it since the last poll. If not, the next one tells.
+            const poll_is_old = e.stop_told_at != 0 and w.now <= e.stop_told_at + poll_interval;
+            if (e.active_since) |since| if (self.quiet and w.now > since + grace and !poll_is_old) {
                 w.count(.swarms_joined);
                 for (t.trackers) |k| for (t.swarms()) |hash| if (self.trackers[k].memberAt(hash, d.host.ip) == null)
                     w.fail("not-in-swarm", "{s} runs torrent {d}, but {s} does not have it in the swarm", .{ d.host.name, t.index, self.trackers[k].host.name });
@@ -1187,7 +1195,7 @@ pub const Run = struct {
             if (d.stopping) continue;
             c.call(.{ .method = "GET", .path = "/api/v2/torrents/info", .ctx = self, .done = listed });
         }
-        w.after(5 * sec, self, poll);
+        w.after(poll_interval, self, poll);
     }
 
     fn listed(client: *Client, _: client_mod.Call, _: u16, body: []const u8) void {
