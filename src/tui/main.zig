@@ -244,7 +244,7 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
     const config = varuna.config.loadDefault(arena) catch |err| return complain("cannot read the config file", @errorName(err));
     const d = config.value.daemon;
     return .{
-        .host = if (std.mem.eql(u8, d.api_bind, "0.0.0.0")) "127.0.0.1" else d.api_bind,
+        .host = d.apiHost(),
         .port = d.api_port,
         .username = username orelse d.api_username,
         .password = password orelse d.api_password,

@@ -3,6 +3,8 @@ const posix = @import("posix_compat");
 const auth = @import("auth.zig");
 const http_text = @import("../net/http_text.zig");
 const io_interface = @import("../io/io_interface.zig");
+const bound_socket = @import("../io/bound_socket.zig");
+const Place = @import("listen_places.zig").Place;
 const backend = @import("../io/backend.zig");
 const net = @import("net_compat");
 const thread = @import("thread_compat");
@@ -64,149 +66,162 @@ pub fn ApiServerOf(comptime IO: type) type {
 
         io: *IO,
         allocator: std.mem.Allocator,
-        listen_fd: posix.fd_t = -1,
+        listeners: []Listener = &.{},
         clients: [max_api_clients]ApiClient = @as([max_api_clients]ApiClient, @splat(.{})),
         client_generations: [max_api_clients]u32 = @as([max_api_clients]u32, @splat(0)),
         handler: *const fn (std.mem.Allocator, Request) Response = defaultHandler,
         running: bool = true,
-        accept_completion: io_interface.Completion = .{},
         /// Operations whose last callback has not run yet. They use the memory
         /// of the server and its clients.
         ops_in_flight: u32 = 0,
 
+        /// Listen at one address.
         pub fn init(allocator: std.mem.Allocator, io: *IO, bind_addr: []const u8, port: u16) !Self {
-            return initWithDevice(allocator, io, bind_addr, port, null);
+            return initAt(allocator, io, &.{.{ .address = try net.Address.parseIp(bind_addr, port) }});
         }
 
-        /// Create an API server using a pre-existing listen socket (e.g. from
-        /// systemd socket activation). The caller retains ownership of the fd.
-        pub fn initWithFd(allocator: std.mem.Allocator, io: *IO, listen_fd: posix.fd_t) !Self {
-            var server: Self = .{
-                .io = io,
-                .allocator = allocator,
-                .listen_fd = listen_fd,
+        /// Listen at these places. One whose address or interface does not
+        /// exist is tried again later. Any other failure is returned.
+        pub fn initAt(allocator: std.mem.Allocator, io: *IO, places: []const Place) !Self {
+            const listeners = try allocator.alloc(Listener, places.len);
+            for (listeners, places) |*listener, place| listener.* = .{
+                .place = place,
+                .source = .{ .device = place.device, .address = place.address, .is_quiet = true },
+            };
+            var server: Self = .{ .io = io, .allocator = allocator, .listeners = listeners };
+            errdefer {
+                for (listeners) |listener| if (listener.fd >= 0) io.closeSocket(listener.fd);
+                allocator.free(listeners);
+            }
+            for (listeners) |*listener| server.openListener(listener) catch |err| {
+                if (!isMissing(err)) {
+                    log.warn("the WebAPI cannot listen at {f}: {t}", .{ listener.place, err });
+                    return err;
+                }
+                listener.noteFailure(err);
             };
             preallocateRequestArenas(&server);
             return server;
         }
 
-        const StartupWaitCtx = struct {
-            done: bool = false,
-            err: ?anyerror = null,
+        /// Use sockets that listen already, from systemd. The server closes them.
+        pub fn initWithFds(allocator: std.mem.Allocator, io: *IO, fds: []const posix.fd_t) !Self {
+            const listeners = try allocator.alloc(Listener, fds.len);
+            for (listeners, fds) |*listener, fd| {
+                listener.* = .{ .fd = fd };
+                var len: posix.socklen_t = @sizeOf(net.Address);
+                posix.getsockname(fd, &listener.place.address.any, &len) catch {};
+            }
+            var server: Self = .{ .io = io, .allocator = allocator, .listeners = listeners };
+            preallocateRequestArenas(&server);
+            return server;
+        }
+
+        /// A socket that listens, or should.
+        const Listener = struct {
+            server: *Self = undefined,
+            place: Place = .{ .address = net.Address.initIp4(@splat(0), 0) },
+            source: bound_socket.Source = .{},
             fd: posix.fd_t = -1,
+            completion: io_interface.Completion = .{},
+            /// The accept uses `completion`, maybe for a while after the socket
+            /// is closed.
+            is_accepting: bool = false,
+            /// What the user was told last.
+            failure: ?anyerror = null,
+
+            fn noteFailure(self: *Listener, err: anyerror) void {
+                if (self.failure) |last| if (last == err) return;
+                self.failure = err;
+                if (self.place.is_implied and err == error.AddressFamilyNotSupported) return;
+                log.warn("the WebAPI does not listen at {f}: {t}. It will as soon as that works", .{ self.place, err });
+            }
         };
 
-        fn startupWaitComplete(
-            userdata: ?*anyopaque,
-            _: *io_interface.Completion,
-            result: io_interface.Result,
-        ) io_interface.CallbackAction {
-            const ctx: *StartupWaitCtx = @ptrCast(@alignCast(userdata.?));
-            ctx.done = true;
-            ctx.err = switch (result) {
-                .socket => |r| if (r) |fd| blk: {
-                    ctx.fd = fd;
-                    break :blk null;
-                } else |err| err,
-                .bind => |r| if (r) |_| null else |err| err,
-                .listen => |r| if (r) |_| null else |err| err,
-                .setsockopt => |r| if (r) |_| null else |err| err,
-                else => error.UnexpectedResult,
-            };
-            return .disarm;
-        }
-
-        fn waitStartupOp(io: *IO, ctx: *StartupWaitCtx) !void {
-            while (!ctx.done) try io.tick(1);
-            if (ctx.err) |err| return err;
-        }
-
-        fn socketForStartup(io: *IO, op: io_interface.SocketOp) !posix.fd_t {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try io.socket(op, &completion, &ctx, startupWaitComplete);
-            try waitStartupOp(io, &ctx);
-            return ctx.fd;
-        }
-
-        fn bindForStartup(io: *IO, op: io_interface.BindOp) !void {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try io.bind(op, &completion, &ctx, startupWaitComplete);
-            try waitStartupOp(io, &ctx);
-        }
-
-        fn listenForStartup(io: *IO, op: io_interface.ListenOp) !void {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try io.listen(op, &completion, &ctx, startupWaitComplete);
-            try waitStartupOp(io, &ctx);
-        }
-
-        fn setsockoptForStartup(io: *IO, op: io_interface.SetsockoptOp) !void {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try io.setsockopt(op, &completion, &ctx, startupWaitComplete);
-            try waitStartupOp(io, &ctx);
-        }
-
-        fn bindDeviceForStartup(io: *IO, fd: posix.fd_t, device: []const u8) !void {
-            const IFNAMSIZ = 16;
-            if (device.len == 0 or device.len >= IFNAMSIZ) return error.InvalidInterfaceName;
-
-            var buf: [IFNAMSIZ]u8 = undefined;
-            @memcpy(buf[0..device.len], device);
-            buf[device.len] = 0;
-
-            setsockoptForStartup(io, .{
-                .fd = fd,
-                .level = posix.SOL.SOCKET,
-                .optname = posix.bind_to_device,
-                .optval = buf[0 .. device.len + 1],
-            }) catch |err| switch (err) {
-                error.PermissionDenied => return error.BindDevicePermissionDenied,
-                error.NoDevice => return error.BindDeviceNotFound,
-                else => return err,
+        /// Whether the address or the interface does not exist now.
+        fn isMissing(err: anyerror) bool {
+            return switch (err) {
+                error.BindAddressUnavailable, error.BindDeviceUnavailable, error.AddressFamilyNotSupported => true,
+                else => false,
             };
         }
 
-        pub fn initWithDevice(allocator: std.mem.Allocator, io: *IO, bind_addr: []const u8, port: u16, bind_device: ?[]const u8) !Self {
-            // Create and bind listen socket
-            const addr = try net.Address.parseIp4(bind_addr, port);
-            const fd = try socketForStartup(io, .{
-                .domain = addr.any.family,
-                .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-                .protocol = posix.IPPROTO.TCP,
-            });
-            errdefer io.closeSocket(fd);
+        /// This ticks the backend.
+        fn openListener(self: *Self, listener: *Listener) !void {
+            const fd = try bound_socket.openAndWait(self.io, &listener.source, .{ .listen_tcp = listener.place.address.getPort() });
+            errdefer self.io.closeSocket(fd);
 
-            // SO_REUSEADDR. Routes through io_uring URING_CMD setsockopt on
-            // kernel ≥6.7 (`feature_support.supports_setsockopt == true`),
-            // sync `posix.setsockopt(2)` fallback otherwise.
-            const enable: u32 = 1;
-            try setsockoptForStartup(io, .{
-                .fd = fd,
-                .level = posix.SOL.SOCKET,
-                .optname = posix.SO.REUSEADDR,
-                .optval = std.mem.asBytes(&enable),
-            });
+            const Wait = struct {
+                result: ?anyerror!void = null,
 
-            // SO_BINDTODEVICE if configured
-            if (bind_device) |device| {
-                try bindDeviceForStartup(io, fd, device);
+                fn cb(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
+                    const wait: *@This() = @ptrCast(@alignCast(userdata.?));
+                    wait.result = result.listen;
+                    return .disarm;
+                }
+            };
+            var wait: Wait = .{};
+            var completion: io_interface.Completion = .{};
+            try self.io.listen(.{ .fd = fd, .backlog = 128 }, &completion, &wait, Wait.cb);
+            while (wait.result == null) try self.io.tick(1);
+            try wait.result.?;
+            listener.fd = fd;
+        }
+
+        /// Notice interfaces that were removed, and listen where it was not
+        /// possible before. The event loop calls this every few seconds.
+        pub fn checkListeners(self: *Self) void {
+            for (self.listeners) |*listener| {
+                if (listener.fd >= 0 and listener.source.hasLostDevice(listener.fd)) {
+                    self.closeListener(listener);
+                    listener.noteFailure(error.BindDeviceUnavailable);
+                }
+                if (listener.fd >= 0 or listener.is_accepting) continue;
+                self.openListener(listener) catch |err| {
+                    listener.noteFailure(err);
+                    continue;
+                };
+                self.accept(listener) catch |err| {
+                    self.closeListener(listener);
+                    listener.noteFailure(err);
+                    continue;
+                };
+                listener.failure = null;
+                log.info("the WebAPI listens at {f}", .{listener.place});
             }
+        }
 
-            // Routes through io_uring on kernel ≥6.11; sync fallback otherwise.
-            try bindForStartup(io, .{ .fd = fd, .addr = addr });
-            try listenForStartup(io, .{ .fd = fd, .backlog = 128 });
+        fn closeListener(self: *Self, listener: *Listener) void {
+            // First, because callbacks may run in `closeFd`.
+            const fd = listener.fd;
+            listener.fd = -1;
+            if (fd >= 0) self.closeFd(fd);
+            // Their interface is gone too, so they would wait for ever.
+            for (&self.clients, 0..) |*client, slot| {
+                if (client.fd >= 0 and client.listener == @as(*const anyopaque, listener)) self.closeClient(@intCast(slot));
+            }
+        }
 
-            var server: Self = .{
-                .io = io,
-                .allocator = allocator,
-                .listen_fd = fd,
+        /// Whether other machines may connect.
+        pub fn isRemote(self: *const Self) bool {
+            for (self.listeners) |*listener| if (!listener.place.isLocal()) return true;
+            return false;
+        }
+
+        /// The first socket that listens, or -1.
+        pub fn listenFd(self: *const Self) posix.fd_t {
+            for (self.listeners) |listener| if (listener.fd >= 0) return listener.fd;
+            return -1;
+        }
+
+        /// All places where it listens now, for the user.
+        pub fn writeListening(self: *const Self, writer: *std.Io.Writer) !void {
+            var count: usize = 0;
+            for (self.listeners) |listener| if (listener.fd >= 0) {
+                try writer.print("{s}{f}", .{ if (count > 0) ", " else "", listener.place });
+                count += 1;
             };
-            preallocateRequestArenas(&server);
-            return server;
+            if (count == 0) try writer.writeAll("nowhere yet");
         }
 
         /// Close all connections, and tick the backend until it no longer uses
@@ -218,9 +233,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 client.fd = -1;
                 if (fd >= 0) self.closeFd(fd);
             }
-            const listen_fd = self.listen_fd;
-            self.listen_fd = -1;
-            if (listen_fd >= 0) self.closeFd(listen_fd);
+            for (self.listeners) |*listener| self.closeListener(listener);
 
             while (self.ops_in_flight > 0) {
                 self.io.tick(1) catch |err| {
@@ -241,6 +254,8 @@ pub fn ApiServerOf(comptime IO: type) type {
                     client.request_arena = null;
                 }
             }
+            self.allocator.free(self.listeners);
+            self.listeners = &.{};
             // io is shared, not owned — don't deinit it
         }
 
@@ -279,13 +294,23 @@ pub fn ApiServerOf(comptime IO: type) type {
 
         // ── Accept ────────────────────────────────────────────
 
+        /// Accept clients. From here on, the server must stay where it is.
         pub fn submitAccept(self: *Self) !void {
+            for (self.listeners) |*listener| {
+                listener.server = self;
+                if (listener.fd >= 0) try self.accept(listener);
+            }
+        }
+
+        fn accept(self: *Self, listener: *Listener) !void {
+            listener.is_accepting = true;
+            errdefer listener.is_accepting = false;
             self.ops_in_flight += 1;
             errdefer self.ops_in_flight -= 1;
             try self.io.accept(
-                .{ .fd = self.listen_fd, .multishot = true },
-                &self.accept_completion,
-                self,
+                .{ .fd = listener.fd, .multishot = true },
+                &listener.completion,
+                listener,
                 apiAcceptComplete,
             );
         }
@@ -295,19 +320,21 @@ pub fn ApiServerOf(comptime IO: type) type {
             _: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
-            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            const listener: *Listener = @ptrCast(@alignCast(userdata.?));
+            const self = listener.server;
             const new_fd = switch (result) {
                 .accept => |r| r catch |err| {
                     // On a closed socket, a new accept would fail again, for ever.
-                    if (err != error.OperationCanceled and self.listen_fd >= 0) return .rearm;
+                    if (err != error.OperationCanceled and listener.fd >= 0) return .rearm;
                     self.ops_in_flight -= 1;
+                    listener.is_accepting = false;
                     return .disarm;
                 },
                 else => unreachable,
             };
             const accepted_fd = new_fd.fd;
             // This one came before the end of the accept.
-            if (self.listen_fd < 0) {
+            if (listener.fd < 0) {
                 self.closeFd(accepted_fd);
                 return .rearm;
             }
@@ -319,6 +346,7 @@ pub fn ApiServerOf(comptime IO: type) type {
 
             const client = &self.clients[slot];
             client.fd = accepted_fd;
+            client.listener = listener;
             client.recv_offset = 0;
             client.request_len = 0;
 
@@ -787,6 +815,8 @@ pub const Response = struct {
 
 pub const ApiClient = struct {
     fd: posix.fd_t = -1,
+    /// The socket that it came from.
+    listener: ?*const anyopaque = null,
     recv_buf: ?[]u8 = null,
     recv_inline: [recv_buf_size]u8 = undefined,
     recv_offset: usize = 0,
@@ -954,7 +984,7 @@ fn writeStreamHeader(writer: *std.Io.Writer, response: Response, chunked: bool, 
 }
 
 /// Pre-allocate per-slot request arenas (Stage 2 zero-alloc plan).  Called
-/// once during `init`/`initWithFd`/`initWithDevice`.  Slots whose
+/// once during `initAt`/`initWithFds`.  Slots whose
 /// pre-allocation fails (rare; only on parent-allocator OOM at startup)
 /// are left null; `ensureRequestArena` lazy-inits them on first request.
 fn preallocateRequestArenas(server: anytype) void {
@@ -1118,7 +1148,7 @@ test "api server handles request via io_uring" {
     // Get the actual port
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
-    try posix.getsockname(server.listen_fd, &addr, &addr_len);
+    try posix.getsockname(server.listenFd(), &addr, &addr_len);
     const listen_addr = net.Address{ .any = addr };
     const port = listen_addr.getPort();
 
@@ -1169,7 +1199,7 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
 
     var addr: posix.sockaddr = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
-    try posix.getsockname(server.listen_fd, &addr, &addr_len);
+    try posix.getsockname(server.listenFd(), &addr, &addr_len);
     const listen_addr = net.Address{ .any = addr };
     const port = listen_addr.getPort();
 
@@ -1224,7 +1254,7 @@ test "a bad content length gets one 400 and closes the connection" {
 
         var addr: posix.sockaddr = undefined;
         var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
-        try posix.getsockname(server.listen_fd, &addr, &addr_len);
+        try posix.getsockname(server.listenFd(), &addr, &addr_len);
         try server.submitAccept();
 
         const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
@@ -1285,10 +1315,10 @@ test "a failed accept is repeated only while the server listens" {
     var server: ApiServer = undefined;
     var completion: io_interface.Completion = .{};
     server.ops_in_flight = 1;
-    server.listen_fd = 0;
+    var listener: ApiServer.Listener = .{ .server = &server, .fd = 0 };
     const failed: io_interface.Result = .{ .accept = error.InvalidArgument };
-    try std.testing.expectEqual(.rearm, ApiServer.apiAcceptComplete(&server, &completion, failed));
-    server.listen_fd = -1;
-    try std.testing.expectEqual(.disarm, ApiServer.apiAcceptComplete(&server, &completion, failed));
+    try std.testing.expectEqual(.rearm, ApiServer.apiAcceptComplete(&listener, &completion, failed));
+    listener.fd = -1;
+    try std.testing.expectEqual(.disarm, ApiServer.apiAcceptComplete(&listener, &completion, failed));
     try std.testing.expectEqual(0, server.ops_in_flight);
 }

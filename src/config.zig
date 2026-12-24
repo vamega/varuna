@@ -210,7 +210,11 @@ pub const Config = struct {
 
     pub const Daemon = struct {
         api_port: u16 = 8080,
-        api_bind: []const u8 = "127.0.0.1",
+        /// The addresses where the WebAPI listens. Without this and `api_device`:
+        /// 127.0.0.1. The file may have one string instead of a list.
+        api_bind: ?[]const []const u8 = null,
+        /// The WebAPI only takes connections that come in over these interfaces.
+        api_device: ?[]const []const u8 = null,
         api_username: []const u8 = "admin",
         api_password: []const u8 = "adminadmin",
         /// Runtime IO backend: "auto", "io_uring", "epoll_posix",
@@ -238,6 +242,24 @@ pub const Config = struct {
         /// daemon drains in-flight transfers for up to this many seconds before
         /// forcing shutdown. 0 = immediate shutdown (no drain).
         shutdown_timeout: u32 = 10,
+
+        pub fn tomlIntoStruct(ctx: anytype, table: *toml.Table) !Daemon {
+            var result = Daemon{};
+            try setFields(Daemon, &result, ctx.alloc, table);
+            return result;
+        }
+
+        /// The address where a client on this machine finds the WebAPI. With
+        /// only `api_device` that is right if the loopback interface is in it.
+        pub fn apiHost(self: *const Daemon) []const u8 {
+            const addresses = self.api_bind orelse return "127.0.0.1";
+            for (addresses) |address| {
+                if (std.mem.eql(u8, address, "0.0.0.0")) return "127.0.0.1";
+                if (std.mem.eql(u8, address, "::")) return "::1";
+                if (std.mem.startsWith(u8, address, "127.") or std.mem.eql(u8, address, "::1")) return address;
+            }
+            return if (addresses.len > 0) addresses[0] else "127.0.0.1";
+        }
     };
 
     pub const Storage = struct {
@@ -391,40 +413,54 @@ pub const Config = struct {
                 }
             }
 
-            // Map remaining fields using type-directed extraction.
-            inline for (@typeInfo(Network).@"struct".field_names) |field_name| {
-                if (comptime std.mem.eql(u8, field_name, "transport")) continue;
-                // Skip methods/decls, only process actual fields.
-                if (table.fetchRemove(field_name)) |entry| {
-                    alloc.free(entry.key);
-                    if (comptime std.mem.eql(u8, field_name, "utp_packet_pool_initial_bytes") or
-                        std.mem.eql(u8, field_name, "utp_packet_pool_max_bytes"))
-                    {
-                        @field(result, field_name) = parseByteSizeToml(entry.value) catch
-                            return error.InvalidValueType;
-                    } else {
-                        setField(Network, &result, field_name, entry.value) catch
-                            return error.InvalidValueType;
-                    }
-                }
-                // Fields not present in TOML keep their default values.
-            }
-
-            // Clean up any unknown keys remaining in the table.
-            var it = table.iterator();
-            while (it.next()) |entry| {
-                alloc.free(entry.key_ptr.*);
-                entry.value_ptr.deinit(alloc);
-            }
-            table.deinit();
-
+            try setFields(Network, &result, alloc, table);
             return result;
         }
     };
 
+    /// Set all fields that the table has. The others keep their values, and
+    /// unknown keys are ignored.
+    fn setFields(comptime T: type, dest: *T, alloc: std.mem.Allocator, table: *toml.Table) !void {
+        inline for (@typeInfo(T).@"struct".field_names) |field_name| {
+            if (table.fetchRemove(field_name)) |entry| {
+                alloc.free(entry.key);
+                if (comptime std.mem.eql(u8, field_name, "utp_packet_pool_initial_bytes") or
+                    std.mem.eql(u8, field_name, "utp_packet_pool_max_bytes"))
+                {
+                    @field(dest.*, field_name) = parseByteSizeToml(entry.value) catch
+                        return error.InvalidValueType;
+                } else {
+                    try setField(T, dest, field_name, alloc, entry.value);
+                }
+            }
+        }
+
+        var it = table.iterator();
+        while (it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(alloc);
+        }
+        table.deinit();
+    }
+
+    /// One string is a list of one.
+    fn stringList(alloc: std.mem.Allocator, value: toml.Value) ![]const []const u8 {
+        const items: []const toml.Value = switch (value) {
+            .string => &.{value},
+            .array => |array| array.items,
+            else => return error.InvalidValueType,
+        };
+        const list = try alloc.alloc([]const u8, items.len);
+        for (list, items) |*text, item| text.* = switch (item) {
+            .string => |s| s,
+            else => return error.InvalidValueType,
+        };
+        return list;
+    }
+
     /// Set a named field on a struct from a TOML Value, using type-directed
-    /// dispatch. Handles the subset of types used by Network fields.
-    fn setField(comptime T: type, dest: *T, comptime name: []const u8, value: toml.Value) !void {
+    /// dispatch. Handles the types of the fields of Daemon and Network.
+    fn setField(comptime T: type, dest: *T, comptime name: []const u8, alloc: std.mem.Allocator, value: toml.Value) !void {
         const FieldType = @TypeOf(@field(dest.*, name));
         switch (@typeInfo(FieldType)) {
             .int => {
@@ -457,7 +493,9 @@ pub const Config = struct {
                 }
             },
             .optional => |opt_info| {
-                switch (@typeInfo(opt_info.child)) {
+                if (opt_info.child == []const []const u8) {
+                    @field(dest.*, name) = try stringList(alloc, value);
+                } else switch (@typeInfo(opt_info.child)) {
                     .pointer => |ptr_info| {
                         if (ptr_info.size == .slice and ptr_info.child == u8) {
                             switch (value) {
@@ -685,6 +723,46 @@ test "network config parses uTP packet pool byte-size fields" {
 
     try std.testing.expectEqual(@as(u64, 1024 * 1024), loaded.value.network.utp_packet_pool_initial_bytes);
     try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), loaded.value.network.utp_packet_pool_max_bytes);
+}
+
+fn loadText(text: []const u8) !LoadedConfig {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "varuna.toml", .data = text });
+    var path_buf: [fs.max_path_bytes]u8 = undefined;
+    return load(std.testing.allocator, try tmp.dir.realpath("varuna.toml", &path_buf));
+}
+
+test "the WebAPI settings take one string or a list" {
+    const Case = struct { text: []const u8, api_bind: ?[]const []const u8 = null, api_device: ?[]const []const u8 = null, host: []const u8 };
+    for ([_]Case{
+        .{ .text = "", .host = "127.0.0.1" },
+        .{ .text = "api_bind = \"0.0.0.0\"", .api_bind = &.{"0.0.0.0"}, .host = "127.0.0.1" },
+        .{ .text = "api_bind = [\"10.0.0.1\", \"::1\"]", .api_bind = &.{ "10.0.0.1", "::1" }, .host = "::1" },
+        .{ .text = "api_bind = \"::\"", .api_bind = &.{"::"}, .host = "::1" },
+        .{ .text = "api_bind = [\"10.0.0.1\"]\napi_device = \"eth1\"", .api_bind = &.{"10.0.0.1"}, .api_device = &.{"eth1"}, .host = "10.0.0.1" },
+        .{ .text = "api_device = [\"lo\", \"eth1\"]", .api_device = &.{ "lo", "eth1" }, .host = "127.0.0.1" },
+        .{ .text = "api_bind = []", .api_bind = &.{}, .host = "127.0.0.1" },
+    }) |case| {
+        var buf: [256]u8 = undefined;
+        var loaded = try loadText(try std.fmt.bufPrint(&buf, "[daemon]\n{s}\nmax_ratio = 2\n", .{case.text}));
+        defer loaded.deinit();
+        const daemon = &loaded.value.daemon;
+        errdefer std.debug.print("{s}\n", .{case.text});
+        try std.testing.expectEqualDeep(case.api_bind, daemon.api_bind);
+        try std.testing.expectEqualDeep(case.api_device, daemon.api_device);
+        try std.testing.expectEqualStrings(case.host, daemon.apiHost());
+        try std.testing.expectEqual(2, daemon.max_ratio);
+        try std.testing.expectEqual(8080, daemon.api_port);
+    }
+    for ([_][]const u8{ "api_bind = 5", "api_device = [\"lo\", 5]", "api_bind = true" }) |text| {
+        var buf: [256]u8 = undefined;
+        if (loadText(try std.fmt.bufPrint(&buf, "[daemon]\n{s}\n", .{text}))) |loaded| {
+            var copy = loaded;
+            copy.deinit();
+            return error.TestExpectedError;
+        } else |_| {}
+    }
 }
 
 test "loadDefault stops on malformed config in current directory" {

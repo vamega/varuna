@@ -174,7 +174,7 @@ pub const Daemon = struct {
             .api_username = "admin",
             .api_password = "adminadmin",
         };
-        p.server = try ApiServer.initWithDevice(a, &el.io, "0.0.0.0", api_port, null);
+        p.server = try ApiServer.init(a, &el.io, "0.0.0.0", api_port);
         p.server.setHandler(handleRequest);
         el.api_server = &p.server;
         try p.server.submitAccept();
@@ -190,7 +190,7 @@ pub const Daemon = struct {
     /// that got no answer.
     pub fn describeApi(self: *Daemon) void {
         const p = self.program orelse return;
-        std.debug.print("  the API server listens on {d}, accept in flight: {}\n", .{ p.server.listen_fd, World.world.ops.contains(@intFromPtr(&p.server.accept_completion)) });
+        for (p.server.listeners) |*l| std.debug.print("  the API server listens on {d}, accept in flight: {}\n", .{ l.fd, World.world.ops.contains(@intFromPtr(&l.completion)) });
         for (&p.server.clients, 0..) |*c, i| if (c.fd >= 0) std.debug.print("  API connection {d}: descriptor {d}, {d} bytes received, answer of {d} bytes\n", .{ i, c.fd, c.recv_offset, c.header_offset });
     }
 

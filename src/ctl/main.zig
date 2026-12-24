@@ -62,7 +62,7 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
         return 1;
     };
 
-    var client = api_client.Client{ .arena = arena, .host = cfg.api_bind, .port = cfg.api_port };
+    var client = api_client.Client{ .arena = arena, .host = cfg.apiHost(), .port = cfg.api_port };
     client.login(options.username, options.password) catch |err| {
         try stderr.print("error: login failed ({t})\n", .{err});
         return 1;

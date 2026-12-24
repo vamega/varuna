@@ -2,6 +2,7 @@ pub const auth = @import("auth.zig");
 pub const body_stream = @import("body_stream.zig");
 pub const compat = @import("compat.zig");
 pub const handlers = @import("handlers.zig");
+pub const listen_places = @import("listen_places.zig");
 pub const json_body = @import("json_body.zig");
 pub const multipart = @import("multipart.zig");
 pub const params = @import("params.zig");
@@ -19,6 +20,7 @@ test {
     _ = body_stream;
     _ = compat;
     _ = handlers;
+    _ = listen_places;
     _ = json_body;
     _ = multipart;
     _ = params;
