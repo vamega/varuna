@@ -444,6 +444,7 @@ v2-hashes-not-saved	tests.all	restore_test.test.the hashes of v2 pieces that pee
 v2-hashes-not-saved-at-pause	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
 v2-last-block-without-padding	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 v2-link-forgets-the-v1-swarm	tests.all	restore_test.test.a link with only a v2 hash becomes a torrent that keeps this hash
+v2-link-lost-by-a-restart	tests.all	restore_test.test.a link with only a v2 hash becomes a torrent that keeps this hash
 v2-merkle-always-valid	src.root	storage.verify.test.verifyV2MerkleRoot matches correct piece hashes
 v2-metadata-checked-by-its-start	src.root	net.ut_metadata.test.the metadata of a link with a v2 hash is checked with SHA-256
 v2-piece-hashed-whole	src.root	torrent.merkle.test.piece hash is the root over its blocks
