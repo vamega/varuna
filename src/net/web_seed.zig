@@ -117,25 +117,41 @@ pub const WebSeedManager = struct {
         return null;
     }
 
-    /// Mark a web seed as having successfully completed its piece download.
+    /// All bytes of a request are here. Whether they are right is not known yet:
+    /// see `markVerified` and `markWrong`.
     pub fn markSuccess(self: *WebSeedManager, seed_index: usize, bytes: u64) void {
         if (seed_index >= self.seeds.len) return;
-        var seed = &self.seeds[seed_index];
+        const seed = &self.seeds[seed_index];
         if (seed.active_requests > 0) seed.active_requests -= 1;
-        if (seed.state != .backoff) {
-            seed.state = if (seed.active_requests == 0) .idle else .active;
-        }
-        seed.consecutive_failures = 0;
+        if (seed.state == .active and seed.active_requests == 0) seed.state = .idle;
         seed.bytes_downloaded += bytes;
         seed.pieces_downloaded += 1;
     }
 
-    /// Mark a web seed as having failed. Applies exponential backoff.
+    /// A piece of this seed has the right hash.
+    pub fn markVerified(self: *WebSeedManager, seed_index: usize) void {
+        if (seed_index < self.seeds.len) self.seeds[seed_index].consecutive_failures = 0;
+    }
+
+    /// A piece of this seed has the wrong hash. Its request is over already.
+    pub fn markWrong(self: *WebSeedManager, seed_index: usize, now: i64) void {
+        if (seed_index < self.seeds.len) backOff(&self.seeds[seed_index], now);
+    }
+
+    /// A request did not bring its bytes.
     pub fn markFailure(self: *WebSeedManager, seed_index: usize, now: i64) void {
         if (seed_index >= self.seeds.len) return;
-        var seed = &self.seeds[seed_index];
+        const seed = &self.seeds[seed_index];
         if (seed.active_requests > 0) seed.active_requests -= 1;
+        backOff(seed, now);
+    }
+
+    fn backOff(seed: *WebSeed, now: i64) void {
         seed.failed_requests += 1;
+        if (seed.state == .disabled) return;
+        // Requests run side by side. When the server fails, all of them do, and
+        // that is one failure.
+        if (seed.state == .backoff and now < seed.backoff_until) return;
         seed.consecutive_failures += 1;
 
         // Exponential backoff: 5s, 10s, 20s, 40s, ..., max 300s
@@ -146,17 +162,12 @@ pub const WebSeedManager = struct {
         seed.state = .backoff;
 
         // After 10 consecutive failures, disable the seed
-        if (seed.consecutive_failures >= 10) {
-            seed.state = .disabled;
-            seed.active_requests = 0;
-        }
+        if (seed.consecutive_failures >= 10) seed.state = .disabled;
     }
 
     /// Disable a web seed permanently (e.g., 404 or other non-retryable error).
     pub fn disable(self: *WebSeedManager, seed_index: usize) void {
-        if (seed_index >= self.seeds.len) return;
-        self.seeds[seed_index].state = .disabled;
-        self.seeds[seed_index].active_requests = 0;
+        if (seed_index < self.seeds.len) self.seeds[seed_index].state = .disabled;
     }
 
     /// Build the full URL for downloading a piece from a BEP 19 web seed.
@@ -199,174 +210,64 @@ pub const WebSeedManager = struct {
         return url.toOwnedSlice();
     }
 
-    /// Compute the byte range within a file for a given piece.
-    /// For single-file torrents, this is straightforward.
-    /// For multi-file torrents where a piece spans files, this returns
-    /// the ranges per file that need to be fetched.
-    pub fn computePieceRanges(
-        self: *const WebSeedManager,
-        piece_index: u32,
-        piece_count: u32,
-        buffer: []FileRange,
-    ) ![]FileRange {
-        if (piece_index >= piece_count) return error.InvalidPieceIndex;
-
-        if (!self.is_multi_file) {
-            // Single-file: one range covering the piece bytes
-            if (buffer.len < 1) return error.BufferTooSmall;
-            const piece_start = @as(u64, piece_index) * self.piece_length;
-            const piece_end = @min(piece_start + self.piece_length, self.total_size);
-            buffer[0] = .{
-                .file_index = 0,
-                .range_start = piece_start,
-                .range_end = piece_end - 1, // inclusive end for HTTP Range
-                .piece_offset = 0,
-                .length = @intCast(piece_end - piece_start),
-            };
-            return buffer[0..1];
-        }
-
-        // Multi-file: a piece may span multiple files
-        const piece_start = @as(u64, piece_index) * self.piece_length;
-        const piece_end = @min(piece_start + self.piece_length, self.total_size);
-
-        var running_offset: u64 = 0;
-        var next: usize = 0;
-
-        for (self.files, 0..) |file, file_idx| {
-            const file_start = running_offset + file.padding_before;
-            const file_end = file_start + file.length;
-            running_offset = file_end;
-
-            if (file.length == 0) continue;
-
-            // Check overlap between [piece_start, piece_end) and [file_start, file_end)
-            const overlap_start = @max(piece_start, file_start);
-            const overlap_end = @min(piece_end, file_end);
-            if (overlap_start >= overlap_end) continue;
-
-            if (next >= buffer.len) return error.BufferTooSmall;
-
-            buffer[next] = .{
-                .file_index = @intCast(file_idx),
-                .range_start = overlap_start - file_start,
-                .range_end = overlap_end - file_start - 1, // inclusive
-                .piece_offset = @intCast(overlap_start - piece_start),
-                .length = @intCast(overlap_end - overlap_start),
-            };
-            next += 1;
-        }
-
-        return buffer[0..next];
-    }
-
-    /// Compute the byte ranges for a contiguous run of pieces: `run_length`
-    /// bytes from `run_start` on, which is the `Layout.pieceOffset` of the first
-    /// piece. In a v2 torrent that is not a multiple of the piece length. For
-    /// single-file torrents this produces a single range. For multi-file
-    /// torrents it produces one range per file that the run spans.
-    /// The parts of a run without a range are padding (BEP 47), which is zero
-    /// and which no server has.
-    ///
-    /// The returned `MultiPieceRange.length` and `buf_offset` are u32 to match
-    /// the rest of the web-seed handler pipeline (the `run_buf` allocation is
-    /// u32, `WebSeedSlot.total_bytes` is u32, `target_offset` is u32). The
-    /// production caller bounds the run via the `web_seed_max_request_bytes`
-    /// config (default 16 MB), so the u32 width is plenty in practice — but a
-    /// misconfigured bound (e.g. > 4 GB) would previously panic the
-    /// `@intCast(u64 -> u32)` here and crash the daemon on the first
-    /// multi-piece request. The check below rejects with `error.RunTooLarge`
-    /// instead, leaving the caller to retry with a smaller `count` or to
-    /// surface a config error to the operator.
-    pub fn computeMultiPieceRanges(
-        self: *const WebSeedManager,
-        run_start: u64,
-        run_length: u64,
-        buffer: []MultiPieceRange,
-    ) ![]MultiPieceRange {
-        if (run_length == 0 or run_start >= self.total_size or run_length > self.total_size - run_start) return error.InvalidRange;
-        const run_end = run_start + run_length;
-
-        // Reject runs whose total byte span exceeds u32 — the rest of the
-        // pipeline (run_buf alloc, WebSeedSlot.total_bytes, MultiPieceRange
-        // .buf_offset / .length) is u32-bounded. Without this guard, a
-        // misconfigured `web_seed_max_request_bytes` (e.g. 8 GB) would
-        // panic the `@intCast` below on the first call.
-        if (run_length > std.math.maxInt(u32)) return error.RunTooLarge;
-
-        if (!self.is_multi_file) {
-            // Single-file: one range covering all pieces
-            if (buffer.len < 1) return error.BufferTooSmall;
-            buffer[0] = .{
-                .file_index = 0,
-                .range_start = run_start,
-                .range_end = run_end - 1,
-                .buf_offset = 0,
-                .length = @intCast(run_length),
-            };
-            return buffer[0..1];
-        }
-
-        // Multi-file: the piece run may span multiple files.
-        var running_offset: u64 = 0;
-        var next: usize = 0;
-
-        for (self.files, 0..) |file, file_idx| {
-            const file_start = running_offset + file.padding_before;
-            const file_end = file_start + file.length;
-            running_offset = file_end;
-
-            if (file.length == 0) continue;
-
-            // Check overlap between [run_start, run_end) and [file_start, file_end)
-            const overlap_start = @max(run_start, file_start);
-            const overlap_end = @min(run_end, file_end);
-            if (overlap_start >= overlap_end) continue;
-
-            if (next >= buffer.len) return error.BufferTooSmall;
-
-            // overlap_end - overlap_start <= run_end - run_start <= maxInt(u32)
-            // by the upfront check, so this @intCast cannot panic.
-            const length: u32 = @intCast(overlap_end - overlap_start);
-            buffer[next] = .{
-                .file_index = @intCast(file_idx),
-                .range_start = overlap_start - file_start,
-                .range_end = overlap_end - file_start - 1,
-                .buf_offset = @intCast(overlap_start - run_start),
-                .length = length,
-            };
-            next += 1;
-        }
-
-        return buffer[0..next];
+    /// The ranges to ask for to get a run of pieces that begins at `start`, the
+    /// `Layout.pieceOffset` of the first one.
+    pub fn fileRanges(self: *const WebSeedManager, start: u64) FileRanges {
+        return .{ .files = self.files, .start = start, .at = start };
     }
 };
 
-/// A byte range within a single file that needs to be fetched for a piece.
+/// One HTTP request: a part of one file.
 pub const FileRange = struct {
     file_index: u32,
-    /// Byte offset within the file (start of range, inclusive).
     range_start: u64,
-    /// Byte offset within the file (end of range, inclusive for HTTP Range header).
+    /// Inclusive, as in a `Range` header.
     range_end: u64,
-    /// Offset within the piece buffer where this data should be placed.
-    piece_offset: u32,
-    /// Number of bytes in this range.
+    /// Where the bytes belong in the buffer of the run.
+    buf_offset: u32,
     length: u32,
 };
 
-/// A contiguous byte range spanning multiple pieces in a single file,
-/// used for multi-piece web seed requests.
-pub const MultiPieceRange = struct {
-    file_index: u32,
-    /// Byte offset within the file (start of range, inclusive).
-    range_start: u64,
-    /// Byte offset within the file (end of range, inclusive for HTTP Range header).
-    range_end: u64,
-    /// Offset within the aggregate buffer where this data should be placed.
-    buf_offset: u32,
-    /// Number of bytes in this range.
-    length: u32,
+/// The files of a run of pieces, one after the other. A run may have thousands
+/// of them, so they are never all in memory. What lies between the ranges is
+/// padding (BEP 47), which is zero and which no server has.
+pub const FileRanges = struct {
+    files: []const metainfo_mod.Metainfo.File = &.{},
+    /// Where the run begins in the torrent.
+    start: u64 = 0,
+    /// Everything before this has been returned.
+    at: u64 = 0,
+    next_file: usize = 0,
+    /// Where the file before `next_file` ends.
+    file_before_end: u64 = 0,
+
+    /// The next range that begins before `end`, up to there. It must be less
+    /// than 4 GiB after `start`.
+    pub fn next(self: *FileRanges, end: u64) ?FileRange {
+        while (self.next_file < self.files.len) {
+            const file = self.files[self.next_file];
+            const file_start = self.file_before_end + file.padding_before;
+            const file_end = file_start + file.length;
+            const from = @max(self.at, file_start);
+            if (from >= end) return null;
+            const to = @min(end, file_end);
+            const index = self.next_file;
+            if (to == file_end) {
+                self.next_file += 1;
+                self.file_before_end = file_end;
+            }
+            if (from >= to) continue; // empty, or before the run
+            self.at = to;
+            return .{
+                .file_index = @intCast(index),
+                .range_start = from - file_start,
+                .range_end = to - file_start - 1,
+                .buf_offset = @intCast(from - self.start),
+                .length = @intCast(to - from),
+            };
+        }
+        return null;
+    }
 };
 
 // ── Tests ────────────────────────────────────────────────
@@ -472,6 +373,22 @@ test "web seed failure backoff" {
     try std.testing.expectEqual(@as(i64, 115), mgr.seeds[0].backoff_until);
 }
 
+test "requests that fail side by side are one failure" {
+    var mgr = try WebSeedManager.init(std.testing.allocator, &.{"http://a/"}, "x", false, &.{}, 4, 4);
+    defer mgr.deinit();
+    for (0..2) |round| {
+        const now: i64 = @intCast(100 * round);
+        for (0..3) |_| try std.testing.expectEqual(0, mgr.assignPiece(0, now));
+        mgr.markFailure(0, now);
+        mgr.markFailure(0, now + 1);
+        // One that brings its bytes in the meantime changes nothing.
+        mgr.markSuccess(0, 1);
+        try std.testing.expectEqual(0, mgr.availableCount(now + 4));
+        try std.testing.expectEqual(round + 1, mgr.seeds[0].consecutive_failures);
+    }
+    try std.testing.expectEqual(110, mgr.seeds[0].backoff_until);
+}
+
 test "web seed disabled after 10 failures" {
     const urls = [_][]const u8{"http://example.com/file.bin"};
     const path0 = [_][]const u8{"file.bin"};
@@ -502,80 +419,6 @@ test "web seed disabled after 10 failures" {
 
     try std.testing.expectEqual(WebSeedState.disabled, mgr.seeds[0].state);
     try std.testing.expectEqual(@as(usize, 0), mgr.availableCount(now));
-}
-
-test "compute piece ranges for single-file torrent" {
-    const urls = [_][]const u8{"http://example.com/file.bin"};
-    const path0 = [_][]const u8{"file.bin"};
-    const files = [_]metainfo_mod.Metainfo.File{
-        .{ .length = 1000, .path = &path0 },
-    };
-
-    var mgr = try WebSeedManager.init(
-        std.testing.allocator,
-        &urls,
-        "file.bin",
-        false,
-        &files,
-        256,
-        1000,
-    );
-    defer mgr.deinit();
-
-    var buf: [8]FileRange = undefined;
-
-    // Piece 0: bytes 0-255
-    const r0 = try mgr.computePieceRanges(0, 4, &buf);
-    try std.testing.expectEqual(@as(usize, 1), r0.len);
-    try std.testing.expectEqual(@as(u64, 0), r0[0].range_start);
-    try std.testing.expectEqual(@as(u64, 255), r0[0].range_end);
-    try std.testing.expectEqual(@as(u32, 256), r0[0].length);
-
-    // Piece 3 (last piece): bytes 768-999
-    const r3 = try mgr.computePieceRanges(3, 4, &buf);
-    try std.testing.expectEqual(@as(usize, 1), r3.len);
-    try std.testing.expectEqual(@as(u64, 768), r3[0].range_start);
-    try std.testing.expectEqual(@as(u64, 999), r3[0].range_end);
-    try std.testing.expectEqual(@as(u32, 232), r3[0].length);
-}
-
-test "compute piece ranges for multi-file torrent spanning files" {
-    const urls = [_][]const u8{"http://example.com/torrent/"};
-    const path0 = [_][]const u8{"alpha.bin"};
-    const path1 = [_][]const u8{"beta.bin"};
-    const files = [_]metainfo_mod.Metainfo.File{
-        .{ .length = 100, .path = &path0 },
-        .{ .length = 200, .path = &path1 },
-    };
-
-    var mgr = try WebSeedManager.init(
-        std.testing.allocator,
-        &urls,
-        "mydir",
-        true,
-        &files,
-        128,
-        300,
-    );
-    defer mgr.deinit();
-
-    var buf: [8]FileRange = undefined;
-
-    // Piece 0: bytes 0-127 spans alpha.bin (0-99) and beta.bin (0-27)
-    const r0 = try mgr.computePieceRanges(0, 3, &buf);
-    try std.testing.expectEqual(@as(usize, 2), r0.len);
-    // First range: alpha.bin bytes 0-99
-    try std.testing.expectEqual(@as(u32, 0), r0[0].file_index);
-    try std.testing.expectEqual(@as(u64, 0), r0[0].range_start);
-    try std.testing.expectEqual(@as(u64, 99), r0[0].range_end);
-    try std.testing.expectEqual(@as(u32, 0), r0[0].piece_offset);
-    try std.testing.expectEqual(@as(u32, 100), r0[0].length);
-    // Second range: beta.bin bytes 0-27
-    try std.testing.expectEqual(@as(u32, 1), r0[1].file_index);
-    try std.testing.expectEqual(@as(u64, 0), r0[1].range_start);
-    try std.testing.expectEqual(@as(u64, 27), r0[1].range_end);
-    try std.testing.expectEqual(@as(u32, 100), r0[1].piece_offset);
-    try std.testing.expectEqual(@as(u32, 28), r0[1].length);
 }
 
 test "build file url for single-file torrent" {
@@ -669,29 +512,6 @@ test "build file url appends slash to base" {
     try std.testing.expectEqualStrings("http://example.com/torrent/mydir/file.bin", url);
 }
 
-test "compute piece ranges rejects out-of-bounds piece" {
-    const urls = [_][]const u8{"http://example.com/file.bin"};
-    const path0 = [_][]const u8{"file.bin"};
-    const files = [_]metainfo_mod.Metainfo.File{
-        .{ .length = 1024, .path = &path0 },
-    };
-
-    var mgr = try WebSeedManager.init(
-        std.testing.allocator,
-        &urls,
-        "file.bin",
-        false,
-        &files,
-        256,
-        1024,
-    );
-    defer mgr.deinit();
-
-    var buf: [8]FileRange = undefined;
-    try std.testing.expectError(error.InvalidPieceIndex, mgr.computePieceRanges(4, 4, &buf));
-    try std.testing.expectError(error.InvalidPieceIndex, mgr.computePieceRanges(100, 4, &buf));
-}
-
 test "web seed success resets failure count" {
     const urls = [_][]const u8{"http://example.com/file.bin"};
     const path0 = [_][]const u8{"file.bin"};
@@ -718,10 +538,12 @@ test "web seed success resets failure count" {
     mgr.markFailure(0, 100);
     try std.testing.expectEqual(@as(u32, 2), mgr.seeds[0].consecutive_failures);
 
-    // Then succeed
+    // Bytes alone are no success. They may be wrong.
     mgr.seeds[0].state = .idle;
     _ = mgr.assignPiece(0, 200);
     mgr.markSuccess(0, 256);
+    try std.testing.expectEqual(@as(u32, 2), mgr.seeds[0].consecutive_failures);
+    mgr.markVerified(0);
     try std.testing.expectEqual(@as(u32, 0), mgr.seeds[0].consecutive_failures);
     try std.testing.expectEqual(@as(u32, 2), mgr.seeds[0].failed_requests); // total failures preserved
 }
@@ -747,133 +569,42 @@ test "disable web seed permanently" {
     );
     defer mgr.deinit();
 
+    for (0..3) |_| try std.testing.expectEqual(0, mgr.assignPiece(0, 0));
     mgr.disable(0);
+    // The requests that still run do not bring it back.
+    mgr.markSuccess(0, 1);
+    mgr.markFailure(0, 0);
+    mgr.markSuccess(0, 1);
+    try std.testing.expectEqual(0, mgr.seeds[0].active_requests);
     try std.testing.expectEqual(WebSeedState.disabled, mgr.seeds[0].state);
     try std.testing.expectEqual(@as(usize, 1), mgr.availableCount(0));
 }
 
-test "compute multi-piece ranges for single-file torrent" {
-    const urls = [_][]const u8{"http://example.com/file.bin"};
-    const path0 = [_][]const u8{"file.bin"};
-    const files = [_]metainfo_mod.Metainfo.File{
-        .{ .length = 1000, .path = &path0 },
-    };
-
-    var mgr = try WebSeedManager.init(
-        std.testing.allocator,
-        &urls,
-        "file.bin",
-        false,
-        &files,
-        256,
-        1000,
-    );
-    defer mgr.deinit();
-
-    var buf: [16]MultiPieceRange = undefined;
-
-    // All 4 pieces (0-3): bytes 0-999
-    const r = try mgr.computeMultiPieceRanges(0, 1000, &buf);
-    try std.testing.expectEqual(@as(usize, 1), r.len);
-    try std.testing.expectEqual(@as(u64, 0), r[0].range_start);
-    try std.testing.expectEqual(@as(u64, 999), r[0].range_end);
-    try std.testing.expectEqual(@as(u32, 0), r[0].buf_offset);
-    try std.testing.expectEqual(@as(u32, 1000), r[0].length);
-
-    // Pieces 1-2: bytes 256-767
-    const r2 = try mgr.computeMultiPieceRanges(256, 512, &buf);
-    try std.testing.expectEqual(@as(usize, 1), r2.len);
-    try std.testing.expectEqual(@as(u64, 256), r2[0].range_start);
-    try std.testing.expectEqual(@as(u64, 767), r2[0].range_end);
-    try std.testing.expectEqual(@as(u32, 512), r2[0].length);
-}
-
-test "compute multi-piece ranges for multi-file torrent" {
-    const urls = [_][]const u8{"http://example.com/torrent/"};
-    const path0 = [_][]const u8{"alpha.bin"};
-    const path1 = [_][]const u8{"beta.bin"};
-    const files = [_]metainfo_mod.Metainfo.File{
-        .{ .length = 300, .path = &path0 },
-        .{ .length = 700, .path = &path1 },
-    };
-
-    var mgr = try WebSeedManager.init(
-        std.testing.allocator,
-        &urls,
-        "mydir",
-        true,
-        &files,
-        256,
-        1000,
-    );
-    defer mgr.deinit();
-
-    var buf: [16]MultiPieceRange = undefined;
-
-    // All 4 pieces: bytes 0-1023 in torrent space, but last piece is 1000-256*3=232 bytes
-    // File spans: alpha.bin 0-299, beta.bin 0-699
-    // Piece run 0..3 = torrent bytes 0-999
-    const r = try mgr.computeMultiPieceRanges(0, 1000, &buf);
-    try std.testing.expectEqual(@as(usize, 2), r.len);
-    // alpha.bin: 0-299
-    try std.testing.expectEqual(@as(u32, 0), r[0].file_index);
-    try std.testing.expectEqual(@as(u64, 0), r[0].range_start);
-    try std.testing.expectEqual(@as(u64, 299), r[0].range_end);
-    try std.testing.expectEqual(@as(u32, 0), r[0].buf_offset);
-    try std.testing.expectEqual(@as(u32, 300), r[0].length);
-    // beta.bin: 0-699
-    try std.testing.expectEqual(@as(u32, 1), r[1].file_index);
-    try std.testing.expectEqual(@as(u64, 0), r[1].range_start);
-    try std.testing.expectEqual(@as(u64, 699), r[1].range_end);
-    try std.testing.expectEqual(@as(u32, 300), r[1].buf_offset);
-    try std.testing.expectEqual(@as(u32, 700), r[1].length);
-}
-
-test "compute multi-piece ranges partial run" {
-    const urls = [_][]const u8{"http://example.com/file.bin"};
-    const path0 = [_][]const u8{"file.bin"};
-    const files = [_]metainfo_mod.Metainfo.File{
-        .{ .length = 2048, .path = &path0 },
-    };
-
-    var mgr = try WebSeedManager.init(
-        std.testing.allocator,
-        &urls,
-        "file.bin",
-        false,
-        &files,
-        256,
-        2048,
-    );
-    defer mgr.deinit();
-
-    var buf: [16]MultiPieceRange = undefined;
-
-    // Pieces 2-5 of 8: bytes 512-1535
-    const r = try mgr.computeMultiPieceRanges(512, 1024, &buf);
-    try std.testing.expectEqual(@as(usize, 1), r.len);
-    try std.testing.expectEqual(@as(u64, 512), r[0].range_start);
-    try std.testing.expectEqual(@as(u64, 1535), r[0].range_end);
-    try std.testing.expectEqual(@as(u32, 1024), r[0].length);
-}
-
-test "ranges leave out the padding between files" {
+test "the ranges of a run of pieces, file by file" {
     const path = [_][]const u8{"x"};
     const files = [_]metainfo_mod.Metainfo.File{
+        .{ .length = 0, .path = &path },
         .{ .length = 6, .path = &path },
+        .{ .length = 0, .path = &path },
         .{ .length = 3, .path = &path, .padding_before = 6 },
+        .{ .length = 1, .path = &path },
     };
-    var mgr = try WebSeedManager.init(std.testing.allocator, &.{"http://a/"}, "x", true, &files, 4, 16);
+    // There are 3 bytes of padding after the last file.
+    const total = 19;
+    var mgr = try WebSeedManager.init(std.testing.allocator, &.{"http://a/"}, "x", true, &files, 4, total);
     defer mgr.deinit();
-    var multi: [4]MultiPieceRange = undefined;
-    // All of the pieces but the first.
-    try std.testing.expectEqualSlices(MultiPieceRange, &.{
-        .{ .file_index = 0, .range_start = 4, .range_end = 5, .buf_offset = 0, .length = 2 },
-        .{ .file_index = 1, .range_start = 0, .range_end = 2, .buf_offset = 8, .length = 3 },
-    }, try mgr.computeMultiPieceRanges(4, 12, &multi));
-    try std.testing.expectEqual(0, (try mgr.computeMultiPieceRanges(8, 4, &multi)).len);
-    var single: [4]FileRange = undefined;
-    try std.testing.expectEqualSlices(FileRange, &.{
-        .{ .file_index = 1, .range_start = 0, .range_end = 2, .piece_offset = 0, .length = 3 },
-    }, try mgr.computePieceRanges(3, 4, &single));
+    for (0..total) |start| for (start + 1..total + 1) |end| {
+        // Mark what each range brings, once with the whole run in view and once
+        // while it grows by one byte at a time.
+        for ([_]usize{ end, start + 1 }) |first_end| {
+            var buf: [total]u8 = @splat('.');
+            var ranges = mgr.fileRanges(start);
+            for (first_end..end + 1) |so_far| while (ranges.next(so_far)) |range| {
+                try std.testing.expectEqual(range.length, range.range_end + 1 - range.range_start);
+                for (range.range_start..range.range_end + 1, range.buf_offset..) |byte, i| buf[i] = @intCast('a' + range.file_index * 10 + byte);
+            };
+            const whole = "klmnop......" ++ [_]u8{ 'a' + 30, 'a' + 31, 'a' + 32, 'a' + 40 } ++ "...";
+            try std.testing.expectEqualStrings(whole[start..end], buf[0 .. end - start]);
+        }
+    };
 }
