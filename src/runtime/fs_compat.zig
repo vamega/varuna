@@ -258,22 +258,41 @@ pub const TmpDir = struct {
     }
 };
 
+/// A directory in memory if the system has one, for tests that need files but
+/// not a disk: a sync of a busy disk can take seconds. Its path is not below
+/// `.zig-cache/tmp`, so ask with `realpathAlloc`.
+pub fn memoryTmpDir(options: OpenOptions) TmpDir {
+    comptime std.debug.assert(@import("builtin").is_test);
+    if (@import("builtin").os.tag == .linux) {
+        const parent = std.Io.Dir.cwd().createDirPathOpen(io(), "/dev/shm/varuna-tests", .{}) catch return tmpDir(options);
+        return tmpDirIn(parent, options) catch {
+            parent.close(io());
+            return tmpDir(options);
+        };
+    }
+    return tmpDir(options);
+}
+
 pub fn tmpDir(options: OpenOptions) TmpDir {
     comptime std.debug.assert(@import("builtin").is_test);
-    var random_bytes: [TmpDir.random_bytes_count]u8 = undefined;
-    io().random(&random_bytes);
-    var sub_path: [TmpDir.sub_path_len]u8 = undefined;
-    _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
-
     const cwd_dir = std.Io.Dir.cwd();
     var cache_dir = cwd_dir.createDirPathOpen(io(), ".zig-cache", .{}) catch
         @panic("unable to make tmp dir for testing: unable to make and open .zig-cache dir");
     defer cache_dir.close(io());
     const parent_dir = cache_dir.createDirPathOpen(io(), "tmp", .{}) catch
         @panic("unable to make tmp dir for testing: unable to make and open .zig-cache/tmp dir");
-    const dir = parent_dir.createDirPathOpen(io(), &sub_path, .{ .open_options = options }) catch
+    return tmpDirIn(parent_dir, options) catch
         @panic("unable to make tmp dir for testing: unable to make and open the tmp dir");
+}
 
+/// Takes `parent_dir` over unless it fails.
+fn tmpDirIn(parent_dir: std.Io.Dir, options: OpenOptions) !TmpDir {
+    var random_bytes: [TmpDir.random_bytes_count]u8 = undefined;
+    io().random(&random_bytes);
+    var sub_path: [TmpDir.sub_path_len]u8 = undefined;
+    _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
+
+    const dir = try parent_dir.createDirPathOpen(io(), &sub_path, .{ .open_options = options });
     return .{
         .dir = Dir.fromIo(dir),
         .parent_dir = Dir.fromIo(parent_dir),

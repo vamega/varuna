@@ -88,6 +88,7 @@ const Paths = struct {
     found: [:0]u8,
 
     fn init() !Paths {
+        crash_vfs.install();
         const tmp = fs.tmpDir(.{});
         const live = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/live.db", .{tmp.sub_path}, 0);
         errdefer testing.allocator.free(live);

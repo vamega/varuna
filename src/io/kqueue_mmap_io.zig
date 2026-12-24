@@ -299,6 +299,15 @@ pub const KqueueMmapIO = struct {
         _ = posix.kevent(kq, &change, &.{}, null) catch {};
     }
 
+    /// A waiting `tick` returns after any event, so the one of the pool will do.
+    pub fn waker(self: *KqueueMmapIO) ifc.Waker {
+        return .{ .ctx = @ptrFromInt(@as(usize, @intCast(self.kq)) + 1), .wake_fn = wakeFromPool };
+    }
+
+    pub fn flush(self: *KqueueMmapIO) !void {
+        return self.tick(0);
+    }
+
     pub fn deinit(self: *KqueueMmapIO) void {
         self.pool.deinit();
         self.pool_swap.deinit(self.allocator);

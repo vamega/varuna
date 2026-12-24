@@ -21,6 +21,7 @@ const Fixture = struct {
     arena: std.heap.ArenaAllocator,
 
     fn init() !Fixture {
+        crash_vfs.install();
         const tmp = fs.tmpDir(.{});
         return .{
             .tmp = tmp,
@@ -93,6 +94,7 @@ const full: Torrent = .{
     .file_priorities = &.{ 0, 1, 6, 7 },
     .seeding_time = 77,
     .last_activity = 1_700_000_050,
+    .dht_searched_on = 1_700_000_060,
     .category = "films \xff",
     .tags = &.{ "a", "b c" },
     .dl_limit = 1000,
@@ -357,7 +359,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(2, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(3, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -397,11 +399,31 @@ test "the upgrade keeps the finished pieces and makes the file small" {
     try testing.expectEqual(0, try fixture.number("PRAGMA freelist_count"));
 }
 
+test "DHT searches are saved, also in a database from before that" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    {
+        var store = try TorrentStore.open(fixture.path);
+        defer store.close();
+        try store.apply(&.{ add(simple(1)), add(simple(2)) });
+    }
+    try fixture.sql("ALTER TABLE torrents DROP COLUMN dht_searched_on; PRAGMA user_version = 2");
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    try testing.expectEqualDeep(simple(1), try store.load(arena, hash(1)));
+    // The third one was removed.
+    try store.apply(&.{.{ .dht_searches = &.{ .{ .info_hash = hash(1), .time = 50 }, .{ .info_hash = hash(3), .time = 60 } } }});
+    try testing.expectEqual(50, (try store.load(arena, hash(1))).dht_searched_on);
+    try testing.expectEqual(0, (try store.load(arena, hash(2))).dht_searched_on);
+    try testing.expectError(error.TorrentNotFound, store.load(arena, hash(3)));
+}
+
 test "a database from a newer varuna is refused and left alone" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena.allocator();
-    try fixture.sql("CREATE TABLE torrents (future TEXT); INSERT INTO torrents VALUES ('x'); PRAGMA user_version = 3");
+    try fixture.sql("CREATE TABLE torrents (future TEXT); INSERT INTO torrents VALUES ('x'); PRAGMA user_version = 99");
     const before = try fs.cwd().readFileAlloc(arena, fixture.path, 1 << 20);
     try testing.expectError(error.SqliteSchemaTooNew, TorrentStore.open(fixture.path));
     try testing.expectError(error.SqliteSchemaTooNew, ResumeDb.open(fixture.path));

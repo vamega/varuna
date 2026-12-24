@@ -499,6 +499,23 @@ pub const SimFile = struct {
         self.pending_dirty.deinit(allocator);
     }
 
+    const Mask = std.DynamicBitSetUnmanaged.MaskInt;
+    const mask_bits = @bitSizeOf(Mask);
+
+    fn masksOf(set: std.DynamicBitSetUnmanaged) []Mask {
+        return set.masks[0 .. std.math.divCeil(usize, set.bit_length, mask_bits) catch unreachable];
+    }
+
+    /// Copy the bytes `start` to `stop` of `from` whose bit in `mask` is set.
+    /// The mask has the bits of word `word`, and `to` begins at `start`.
+    fn copyMarked(mask: Mask, word: usize, start: usize, stop: usize, from: []const u8, to: []u8) void {
+        if (mask == 0) return;
+        if (mask == std.math.maxInt(Mask)) return @memcpy(to[0 .. stop - start], from[start..stop]);
+        for (start..stop) |i| {
+            if (mask >> @intCast(i - word * mask_bits) & 1 == 1) to[i - start] = from[i];
+        }
+    }
+
     /// Length the durable layer claims (post-fsync content size).
     fn durableLen(self: *const SimFile) usize {
         return self.durable.items.len;
@@ -537,11 +554,8 @@ pub const SimFile = struct {
     }
 
     fn markDirtyRange(self: *SimFile, start: usize, end: usize) void {
-        var i: usize = start;
-        while (i < end) : (i += 1) {
-            self.pending_dirty.set(i);
-            self.lost.unset(i);
-        }
+        self.pending_dirty.setRangeValue(.{ .start = start, .end = end }, true);
+        self.lost.setRangeValue(.{ .start = start, .end = end }, false);
     }
 
     /// An fsync failed: nothing written so far will reach the disk.
@@ -551,8 +565,7 @@ pub const SimFile = struct {
 
     /// Forget the lost bytes, which only the page cache still holds.
     fn dropLost(self: *SimFile) void {
-        var it = self.lost.iterator(.{});
-        while (it.next()) |i| self.pending_dirty.unset(i);
+        for (masksOf(self.pending_dirty), masksOf(self.lost)) |*dirty, lost| dirty.* &= ~lost;
         self.lost.unsetAll();
     }
 
@@ -601,18 +614,20 @@ pub const SimFile = struct {
         const available: usize = visible - off;
         const n: usize = @min(dst.len, available);
 
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const file_idx = off + i;
-            const dirty = file_idx < self.pending_dirty.bit_length and
-                self.pending_dirty.isSet(file_idx);
-            if (dirty) {
-                dst[i] = self.pending.items[file_idx];
-            } else if (file_idx < self.durable.items.len) {
-                dst[i] = self.durable.items[file_idx];
-            } else {
-                dst[i] = 0;
-            }
+        const wanted = dst[0..n];
+        const durable = self.durable.items[@min(off, self.durable.items.len)..];
+        const from_durable = @min(n, durable.len);
+        @memcpy(wanted[0..from_durable], durable[0..from_durable]);
+        @memset(wanted[from_durable..], 0);
+
+        const dirty = masksOf(self.pending_dirty);
+        var at = off;
+        const end = @min(off + n, self.pending_dirty.bit_length);
+        while (at < end) {
+            const word = at / mask_bits;
+            const stop = @min((word + 1) * mask_bits, end);
+            copyMarked(dirty[word], word, at, stop, self.pending.items, wanted[at - off ..]);
+            at = stop;
         }
         return n;
     }
@@ -626,14 +641,18 @@ pub const SimFile = struct {
         allocator: std.mem.Allocator,
     ) !void {
         const target_len = self.pending_len orelse self.durable.items.len;
+        const dirty = masksOf(self.pending_dirty);
+        const lost = masksOf(self.lost);
         var need = target_len;
 
         // Grow durable to cover the highest dirty bit, if any.
-        if (self.pending_dirty.bit_length > 0) {
-            var it = self.pending_dirty.iterator(.{});
-            while (it.next()) |idx| {
-                if (!self.lost.isSet(idx) and idx + 1 > need) need = idx + 1;
-            }
+        var word = dirty.len;
+        while (word > 0) {
+            word -= 1;
+            const saved = dirty[word] & ~lost[word];
+            if (saved == 0) continue;
+            need = @max(need, (word + 1) * mask_bits - @clz(saved));
+            break;
         }
 
         if (self.durable.items.len != need) {
@@ -642,11 +661,13 @@ pub const SimFile = struct {
             if (need > old_len) @memset(self.durable.items[old_len..], 0);
         }
 
-        var it2 = self.pending_dirty.iterator(.{});
-        while (it2.next()) |idx| {
-            if (self.lost.isSet(idx) or idx >= self.durable.items.len) continue;
-            self.durable.items[idx] = self.pending.items[idx];
-            self.pending_dirty.unset(idx);
+        for (dirty, lost, 0..) |*d, l, i| {
+            const saved = d.* & ~l;
+            if (saved == 0) continue;
+            const start = i * mask_bits;
+            const stop = @min(start + mask_bits, self.durable.items.len);
+            copyMarked(saved, i, start, stop, self.pending.items, self.durable.items[start..]);
+            d.* &= l;
         }
         self.pending_len = null;
     }
@@ -662,6 +683,66 @@ pub const SimFile = struct {
         self.pending.clearRetainingCapacity();
     }
 };
+
+test "a file agrees with a model that keeps each byte by itself" {
+    const Byte = struct { durable: u8 = 0, pending: ?u8 = null, lost: bool = false };
+    const allocator = std.testing.allocator;
+    const size = 300;
+    for (0..50) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var sim_file: SimFile = .{};
+        defer sim_file.deinit(allocator);
+        var model: [size]Byte = @splat(.{});
+        var len: usize = 0;
+        var durable_len: usize = 0;
+        for (0..200) |_| {
+            const start = random.uintLessThan(usize, size);
+            const end = random.intRangeAtMost(usize, start + 1, size);
+            switch (random.enumValue(enum { write, fill, fsync, failed_fsync, drop_lost, power_failure })) {
+                .write => {
+                    var bytes: [size]u8 = undefined;
+                    random.bytes(&bytes);
+                    try sim_file.writePendingBytes(allocator, start, bytes[start..end]);
+                    for (model[start..end], bytes[start..end]) |*m, b| m.* = .{ .durable = m.durable, .pending = b };
+                    len = @max(len, end);
+                },
+                .fill => {
+                    try sim_file.fillPendingBytes(allocator, start, end - start, 7, false);
+                    for (model[start..end]) |*m| m.* = .{ .durable = m.durable, .pending = 7 };
+                    len = @max(len, end);
+                },
+                .fsync => {
+                    try sim_file.promotePending(allocator);
+                    for (&model) |*m| if (!m.lost) {
+                        m.* = .{ .durable = m.pending orelse m.durable };
+                    };
+                    durable_len = len;
+                },
+                .failed_fsync => {
+                    sim_file.losePending();
+                    for (&model) |*m| m.lost = m.pending != null;
+                },
+                .drop_lost => {
+                    sim_file.dropLost();
+                    for (&model) |*m| if (m.lost) {
+                        m.* = .{ .durable = m.durable };
+                    };
+                },
+                .power_failure => {
+                    sim_file.dropPending();
+                    for (&model) |*m| m.* = .{ .durable = m.durable };
+                    len = durable_len;
+                },
+            }
+            var bytes: [size]u8 = undefined;
+            const from = random.uintLessThan(usize, size);
+            const n = sim_file.readUnion(from, bytes[from..]);
+            try std.testing.expectEqual(len -| from, n);
+            for (model[from..][0..n], bytes[from..][0..n]) |m, b| try std.testing.expectEqual(m.pending orelse m.durable, b);
+        }
+    }
+}
 
 const SimFsKind = enum {
     file,
@@ -733,6 +814,8 @@ pub const SimIO = struct {
     /// Re-entrancy guard for `tick`. Callbacks may submit new operations,
     /// but they may not call `tick` recursively.
     in_tick: bool = false,
+    /// See `ifc.Waker`.
+    woken: bool = false,
 
     /// Pool of socket slots. Allocated at init; never reclaimed mid-life.
     sockets: []SimSocket,
@@ -845,8 +928,10 @@ pub const SimIO = struct {
         errdefer allocator.free(sockets);
 
         const queue_total: usize = @as(usize, config.socket_capacity) * config.recv_queue_capacity_bytes;
-        const queue_buf = try allocator.alloc(u8, queue_total);
-        errdefer allocator.free(queue_buf);
+        // `alloc` and `free` fill the memory in a debug build. That takes long
+        // and makes all of it resident, but most sockets hold little.
+        const queue_buf = (allocator.rawAlloc(queue_total, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..queue_total];
+        errdefer allocator.rawFree(queue_buf, .@"1", @returnAddress());
 
         // Build the free list by linking slot i → slot i-1 → ...; the
         // head is the highest index so allocations come out in descending
@@ -941,7 +1026,7 @@ pub const SimIO = struct {
         self.pipe_endpoints.deinit();
         self.prepared_socket_fds.deinit(self.allocator);
         self.allocator.free(self.pending);
-        self.allocator.free(self.recv_queue_pool);
+        self.allocator.rawFree(self.recv_queue_pool, .@"1", @returnAddress());
         self.allocator.free(self.sockets);
         self.* = undefined;
     }
@@ -1129,8 +1214,25 @@ pub const SimIO = struct {
                 const ready_idx = self.findReadyPendingIndex() orelse break;
                 try self.deliver(ready_idx);
             }
-            if (ops > 0 or wait_at_least == 0 or !self.isHoldingBack()) return;
+            if (wait_at_least == 0) return;
+            const woken = self.woken;
+            self.woken = false;
+            if (ops > 0 or woken or !self.isHoldingBack()) return;
         }
+    }
+
+    pub fn flush(self: *SimIO) !void {
+        return self.tick(0);
+    }
+
+    /// Only for the thread of the loop: a simulation has no other.
+    pub fn waker(self: *SimIO) ifc.Waker {
+        return .{ .ctx = self, .wake_fn = struct {
+            fn wake(ctx: ?*anyopaque) void {
+                const io: *SimIO = @ptrCast(@alignCast(ctx.?));
+                io.woken = true;
+            }
+        }.wake };
     }
 
     /// Whether something is due but has to wait for a later tick.

@@ -13,6 +13,8 @@ pub const Torrent = struct {
     index: usize,
     /// The .torrent file.
     bytes: []u8,
+    /// The same without the hashes of the pieces (BEP 52). Peers have them.
+    bytes_without_hashes: []u8,
     /// The `info` dictionary inside it.
     info: []u8,
     version: Version,
@@ -31,7 +33,7 @@ pub const Torrent = struct {
     /// Indices of its trackers.
     trackers: []usize = &.{},
 
-    pub const File = struct { path: []u8, offset: usize, length: usize };
+    pub const File = struct { path: []u8, offset: usize, length: usize, root: [32]u8 = @splat(0) };
 
     pub fn pieceCount(self: *const Torrent) u32 {
         return @intCast((self.data.len + self.piece_length - 1) / self.piece_length);
@@ -45,6 +47,51 @@ pub const Torrent = struct {
             end = @min(end, f.offset + f.length);
         };
         return self.data[from..end];
+    }
+
+    /// Whether a daemon gets this torrent without the hashes of its pieces. The
+    /// answer is always the same, so that it uses no random number.
+    pub fn comesWithoutHashes(self: *const Torrent) bool {
+        return self.version == .v2 and self.hash[0] % 2 == 0;
+    }
+
+    /// The payload of the answer to a hash request, or null for a request that
+    /// no client may send. This does not use the code of the daemon.
+    pub fn answerHashes(self: *const Torrent, request: *const [48]u8) ?[]u8 {
+        var numbers: [4]u32 = undefined;
+        for (&numbers, 0..) |*n, i| n.* = std.mem.readInt(u32, request[32 + 4 * i ..][0..4], .big);
+        const base, const index, const length, const proofs = numbers;
+        const file = for (self.files) |f| {
+            if (f.length > 0 and std.mem.eql(u8, &f.root, request[0..32])) break f;
+        } else return null;
+        const block = 16 * 1024;
+        const bytes = self.data[file.offset..][0..file.length];
+        const level = gpa.alloc([32]u8, std.math.ceilPowerOfTwoAssert(usize, (bytes.len + block - 1) / block)) catch @panic("OOM");
+        defer gpa.free(level);
+        for (level, 0..) |*leaf, i| {
+            if (i * block < bytes.len) Sha256.hash(bytes[i * block .. @min((i + 1) * block, bytes.len)], leaf, .{}) else leaf.* = @splat(0);
+        }
+        if (length < 2 or length > 512 or length & (length - 1) != 0 or index % length != 0) return null;
+        var out: std.ArrayList(u8) = .empty;
+        out.appendSlice(gpa, request) catch @panic("OOM");
+        var width = level.len;
+        var height: u32 = 0;
+        while (width > 1) : (height += 1) {
+            if (height == base) {
+                if (@as(usize, index) + length > width) return null;
+                out.appendSlice(gpa, std.mem.sliceAsBytes(level[index..][0..length])) catch @panic("OOM");
+            }
+            // One proof layer is one above the hashes. Those up to the children
+            // of the parent of all hashes are left out.
+            if (height > base and height <= base + proofs) {
+                const node = index >> @intCast(height - base);
+                if (length >> @intCast(height - base) <= 1) out.appendSlice(gpa, &level[node ^ 1]) catch @panic("OOM");
+            }
+            width /= 2;
+            for (0..width) |i| Sha256.hash(std.mem.sliceAsBytes(level[2 * i ..][0..2]), &level[i], .{});
+        }
+        if (base >= height or proofs >= height - base) return null;
+        return out.items;
     }
 
     pub fn swarms(self: *const Torrent) []const [20]u8 {
@@ -190,7 +237,7 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
     if (version != .v1) {
         string(&info, "file tree");
         info.append(gpa, 'd') catch @panic("OOM");
-        for (planned.items, files, hashes) |p, f, *h| {
+        for (planned.items, files, hashes) |p, *f, *h| {
             h.* = .{ .root = undefined, .layer = &.{} };
             if (p.dir) |dir| {
                 string(&info, dir);
@@ -200,6 +247,7 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
             info.print(gpa, "d0:d6:lengthi{d}e", .{p.length}) catch @panic("OOM");
             if (p.length > 0) {
                 h.* = hashFile(data[f.offset..][0..f.length], piece_length);
+                f.root = h.root;
                 string(&info, "pieces root");
                 string(&info, &h.root);
             }
@@ -268,6 +316,7 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
     }
     string(&out, "info");
     out.appendSlice(gpa, info.items) catch @panic("OOM");
+    const without_hashes = std.mem.concat(gpa, u8, &.{ out.items, "e" }) catch @panic("OOM");
     if (version != .v1) {
         string(&out, "piece layers");
         out.append(gpa, 'd') catch @panic("OOM");
@@ -297,6 +346,7 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
     t.* = .{
         .index = index,
         .bytes = out.items,
+        .bytes_without_hashes = without_hashes,
         .info = info.items,
         .version = version,
         .hash = hash,

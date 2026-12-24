@@ -966,18 +966,26 @@ test "blocks downloaded for a removed torrent are not used for the next one" {
     try testing.expectEqual(@as(u8, 0), s.el.peers[honest.slot].hashfails);
 }
 
-test "a hash result does not count against the next peer in the slot" {
-    const s = try Swarm.create(.{ .pieces = 1 });
-    defer s.destroy();
-    s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 40, .verify_result_delay_ticks_max = 40 });
-    const bad = try seeder(s);
-    try s.deliver(bad, 0, 0, .corrupt);
-    try s.hangUp(bad);
-    const heir = try seeder(s);
-    try testing.expectEqual(bad.slot, heir.slot);
-    for (0..5) |_| try s.run();
-    try testing.expect(s.el.getTorrentContext(s.tid).?.wasted_bytes > 0);
-    try testing.expectEqual(@as(u8, 0), s.el.peers[heir.slot].hashfails);
+test "a hash result does not count for or against the next peer in the slot" {
+    for ([_]bool{ true, false }) |good| {
+        errdefer std.debug.print("good: {}\n", .{good});
+        const s = try Swarm.create(.{ .pieces = 1 });
+        defer s.destroy();
+        s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 400, .verify_result_delay_ticks_max = 400 });
+        const gone = try seeder(s);
+        try s.deliver(gone, 0, 0, if (good) .good else .corrupt);
+        try s.hangUp(gone);
+        const heir = try seeder(s);
+        try testing.expectEqual(gone.slot, heir.slot);
+        // Good pieces win back lost trust. The result is not there yet.
+        try testing.expect(!s.tracker.isComplete());
+        s.el.peers[heir.slot].trust_points = -2;
+        for (0..50) |_| try s.run();
+        try testing.expectEqual(!good, s.el.getTorrentContext(s.tid).?.wasted_bytes > 0);
+        try testing.expectEqual(good, s.tracker.isComplete());
+        try testing.expectEqual(0, s.el.peers[heir.slot].hashfails);
+        try testing.expectEqual(-2, s.el.peers[heir.slot].trust_points);
+    }
 }
 
 test "a block read for a peer is not sent to the next one in its slot" {
@@ -995,6 +1003,27 @@ test "a block read for a peer is not sent to the next one in its slot" {
     try s.run();
     try testing.expectEqual(@as(usize, 0), s.el.pending_reads.items.len);
     try testing.expectEqual(null, heir.heard(.piece, 0));
+}
+
+test "a piece is read once for all requests that wait for it" {
+    const blocks = 4;
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = blocks * block_size, .have = &.{0} });
+    defer s.destroy();
+    const peers = [_]*Remote{ try s.connect(.they_dialed), try s.connect(.they_dialed), try s.connect(.they_dialed) };
+    for (peers) |r| try s.say(r, .interested, &.{});
+    s.el.io.config.faults.read_latency_ns = std.time.ns_per_s;
+    for (0..blocks) |b| for (peers) |r| try s.request(r, 0, @intCast(b * block_size), block_size);
+    try testing.expectEqual(1, s.el.pending_reads.items.len);
+    // The first one asked first, but it does not wait for the answer.
+    try s.hangUp(peers[0]);
+    try s.el.io.advance(2 * std.time.ns_per_s);
+    try s.run();
+    for (peers[1..]) |r| for (0..blocks) |b| {
+        const answer = r.heard(.piece, b) orelse return error.RequestIgnored;
+        try testing.expectEqualSlices(u8, &be(@intCast(b * block_size)), answer[4..8]);
+        try testing.expectEqualSlices(u8, s.data[b * block_size ..][0..block_size], answer[8..]);
+    };
+    try testing.expectEqual(0, s.el.read_followers.items.len);
 }
 
 // ── Smart ban ────────────────────────────────────────────────

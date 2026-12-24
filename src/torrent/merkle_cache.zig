@@ -5,6 +5,7 @@ const layout = @import("layout.zig");
 const hash_exchange = @import("../net/hash_exchange.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const Sha256 = @import("../crypto/root.zig").Sha256;
+const Hasher = @import("../io/hasher.zig").Hasher;
 
 const log = std.log.scoped(.merkle_cache);
 
@@ -47,20 +48,27 @@ pub const MerkleCache = struct {
     /// v2 file metadata (for pieces_root validation).
     v2_files: []const metainfo.V2File,
 
-    /// Pending hash requests waiting for async Merkle tree builds.
-    pending_requests: std.ArrayList(PendingHashRequest),
+    /// Requests that wait for hashes from the disk.
+    pending_requests: std.ArrayList(PendingRequest),
 
-    /// Set of file indices currently being built on the hasher threadpool.
-    /// Used to coalesce multiple requests for the same file.
-    /// Small set -- linear scan is fine (typically < 10 concurrent builds).
-    building_files: std.ArrayList(u32),
+    /// The jobs that the hasher has. Several requests may wait for one job.
+    jobs: std.ArrayList(Job),
 
-    /// A hash request waiting for a Merkle tree to be built asynchronously.
-    pub const PendingHashRequest = struct {
-        slot: u16,
+    /// What the hasher computes: the hashes of all pieces of a file, or those of
+    /// some blocks.
+    pub const Job = struct {
         file_index: u32,
-        request: hash_exchange.HashRequest,
+        blocks: ?Hasher.BlockRange = null,
     };
+
+    pub const PendingRequest = struct {
+        slot: u16,
+        request: hash_exchange.Request,
+        job: Job,
+    };
+
+    /// More than any client asks for before it reads the answers.
+    pub const max_pending_per_peer = 16;
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -81,8 +89,8 @@ pub const MerkleCache = struct {
             .max_cached_trees = if (max_cached == 0) @intCast(@max(file_count, 1)) else max_cached,
             .layout = torrent_layout,
             .v2_files = v2_files,
-            .pending_requests = std.ArrayList(PendingHashRequest).empty,
-            .building_files = std.ArrayList(u32).empty,
+            .pending_requests = .empty,
+            .jobs = .empty,
         };
     }
 
@@ -95,55 +103,48 @@ pub const MerkleCache = struct {
         self.allocator.free(self.trees);
         self.allocator.free(self.access_order);
         self.pending_requests.deinit(self.allocator);
-        self.building_files.deinit(self.allocator);
+        self.jobs.deinit(self.allocator);
 
         self.* = undefined;
     }
 
-    /// Add a pending hash request that will be served when the Merkle tree
-    /// for `file_index` is built. Returns true if a build job should be
-    /// submitted (i.e., this is the first request for this file).
-    pub fn addPendingRequest(self: *MerkleCache, slot: u16, req: hash_exchange.HashRequest) !bool {
-        try self.pending_requests.append(self.allocator, .{
-            .slot = slot,
-            .file_index = req.file_index,
-            .request = req,
-        });
-
-        if (self.isFileBuilding(req.file_index)) {
-            // Already building -- just queue the request
-            return false;
-        }
-
-        // Mark as building
-        try self.building_files.append(self.allocator, req.file_index);
+    /// Lets a request wait for a job. Returns true if the caller has to give
+    /// the job to the hasher.
+    pub fn addPendingRequest(self: *MerkleCache, slot: u16, request: hash_exchange.Request, job: Job) !bool {
+        var count: u32 = 0;
+        for (self.pending_requests.items) |pending| count += @intFromBool(pending.slot == slot);
+        if (count >= max_pending_per_peer) return error.TooManyRequests;
+        try self.pending_requests.append(self.allocator, .{ .slot = slot, .request = request, .job = job });
+        errdefer _ = self.pending_requests.pop();
+        for (self.jobs.items) |running| if (std.meta.eql(running, job)) return false;
+        try self.jobs.append(self.allocator, job);
         return true;
     }
 
-    /// Remove all pending requests for a given file index and return them.
-    /// Called when the Merkle tree build completes (success or failure).
-    pub fn takePendingRequests(
-        self: *MerkleCache,
-        file_index: u32,
-        out: *std.ArrayList(PendingHashRequest),
-    ) void {
-        // Remove from building set
-        for (self.building_files.items, 0..) |fi, idx| {
-            if (fi == file_index) {
-                _ = self.building_files.swapRemove(idx);
-                break;
+    /// Ends a job, and returns the requests that waited for it. The caller frees
+    /// them.
+    pub fn finishJob(self: *MerkleCache, job: Job) ![]PendingRequest {
+        for (self.jobs.items, 0..) |running, i| {
+            if (!std.meta.eql(running, job)) continue;
+            _ = self.jobs.swapRemove(i);
+            break;
+        }
+        var count: usize = 0;
+        for (self.pending_requests.items) |pending| count += @intFromBool(std.meta.eql(pending.job, job));
+        const done = try self.allocator.alloc(PendingRequest, count);
+        var kept: usize = 0;
+        count = 0;
+        for (self.pending_requests.items) |pending| {
+            if (std.meta.eql(pending.job, job)) {
+                done[count] = pending;
+                count += 1;
+            } else {
+                self.pending_requests.items[kept] = pending;
+                kept += 1;
             }
         }
-
-        // Collect matching requests (iterate backwards for safe removal)
-        var i: usize = self.pending_requests.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.pending_requests.items[i].file_index == file_index) {
-                out.append(self.allocator, self.pending_requests.items[i]) catch continue;
-                _ = self.pending_requests.swapRemove(i);
-            }
-        }
+        self.pending_requests.shrinkRetainingCapacity(kept);
+        return done;
     }
 
     /// Remove all pending requests for a given peer slot.
@@ -156,14 +157,6 @@ pub const MerkleCache = struct {
                 _ = self.pending_requests.swapRemove(i);
             }
         }
-    }
-
-    /// Check if a file is currently being built on the hasher threadpool.
-    pub fn isFileBuilding(self: *const MerkleCache, file_index: u32) bool {
-        for (self.building_files.items) |fi| {
-            if (fi == file_index) return true;
-        }
-        return false;
     }
 
     /// Get or build the Merkle tree for a file. Returns null if the file's
@@ -659,212 +652,39 @@ test "merkle cache filePieceRange" {
     try std.testing.expect(cache.filePieceRange(99) == null);
 }
 
-test "merkle cache serves hashes via buildHashesFromTree" {
+test "requests for the same hashes wait for one job" {
     const allocator = std.testing.allocator;
-
-    const h0 = merkle.hashLeaf("piece0");
-    const h1 = merkle.hashLeaf("piece1");
-    const h2 = merkle.hashLeaf("piece2");
-    const h3 = merkle.hashLeaf("piece3");
-
-    var expected_tree = try merkle.MerkleTree.fromPieceHashes(allocator, &[_][32]u8{ h0, h1, h2, h3 });
-    defer expected_tree.deinit();
-
-    var files = [_]layout.Layout.File{
-        .{ .length = 2048, .torrent_offset = 0, .first_piece = 0, .end_piece_exclusive = 4, .path = &.{}, .v2_piece_offset = 0 },
-    };
-    var v2_files = [_]metainfo.V2File{
-        .{ .path = &.{}, .length = 2048, .pieces_root = expected_tree.root() },
-    };
-    var lo = layout.Layout{
-        .piece_length = 512,
-        .piece_count = 4,
-        .total_size = 2048,
-        .files = &files,
-        .piece_hashes = null,
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    var cache = try MerkleCache.init(allocator, &lo, &v2_files, 8);
+    const lo: layout.Layout = .{ .piece_length = 16384, .piece_count = 0, .total_size = 0, .files = &.{}, .version = .v2 };
+    var cache = try MerkleCache.init(allocator, &lo, &.{}, 8);
     defer cache.deinit();
+    const request: hash_exchange.Request = .{ .pieces_root = @splat(0), .base_layer = 0, .index = 0, .length = 2, .proof_layers = 0 };
+    const pieces: MerkleCache.Job = .{ .file_index = 1 };
+    const blocks: MerkleCache.Job = .{ .file_index = 1, .blocks = .{ .first = 0, .count = 2 } };
 
-    // Build the tree
-    _ = try cache.buildAndCache(0, &[_][32]u8{ h0, h1, h2, h3 });
-
-    // Now use buildHashesFromTree to serve a hash request
-    const tree = cache.getTree(0).?;
-    const req = hash_exchange.HashRequest{
-        .file_index = 0,
-        .base_layer = 0,
-        .index = 0,
-        .length = 4,
-        .proof_layers = 0,
-    };
-    const resp = (try hash_exchange.buildHashesFromTree(allocator, tree, req)).?;
-    defer hash_exchange.freeHashesResponse(allocator, resp);
-
-    try std.testing.expectEqual(@as(usize, 4), resp.hashes.len);
-    try std.testing.expectEqual(h0, resp.hashes[0]);
-    try std.testing.expectEqual(h1, resp.hashes[1]);
-    try std.testing.expectEqual(h2, resp.hashes[2]);
-    try std.testing.expectEqual(h3, resp.hashes[3]);
-}
-
-test "merkle cache pending request tracking" {
-    const allocator = std.testing.allocator;
-
-    var files = [_]layout.Layout.File{
-        .{ .length = 1024, .torrent_offset = 0, .first_piece = 0, .end_piece_exclusive = 2, .path = &.{}, .v2_piece_offset = 0 },
-    };
-    var v2_files = [_]metainfo.V2File{
-        .{ .path = &.{}, .length = 1024, .pieces_root = @as([32]u8, @splat(0)) },
-    };
-    var lo = layout.Layout{
-        .piece_length = 512,
-        .piece_count = 2,
-        .total_size = 1024,
-        .files = &files,
-        .piece_hashes = null,
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    var cache = try MerkleCache.init(allocator, &lo, &v2_files, 8);
-    defer cache.deinit();
-
-    const req = hash_exchange.HashRequest{
-        .file_index = 0,
-        .base_layer = 0,
-        .index = 0,
-        .length = 2,
-        .proof_layers = 0,
-    };
-
-    // First request should return true (need to submit build job)
-    const need_submit1 = try cache.addPendingRequest(0, req);
-    try std.testing.expect(need_submit1);
-    try std.testing.expect(cache.isFileBuilding(0));
-
-    // Second request for same file should return false (coalesced)
-    const need_submit2 = try cache.addPendingRequest(1, req);
-    try std.testing.expect(!need_submit2);
-
-    // Take pending requests
-    var out = std.ArrayList(MerkleCache.PendingHashRequest).empty;
-    defer out.deinit(allocator);
-    cache.takePendingRequests(0, &out);
-
-    try std.testing.expectEqual(@as(usize, 2), out.items.len);
-    try std.testing.expect(!cache.isFileBuilding(0));
-}
-
-test "merkle cache pending request removal on disconnect" {
-    const allocator = std.testing.allocator;
-
-    var files = [_]layout.Layout.File{
-        .{ .length = 1024, .torrent_offset = 0, .first_piece = 0, .end_piece_exclusive = 2, .path = &.{}, .v2_piece_offset = 0 },
-        .{ .length = 512, .torrent_offset = 1024, .first_piece = 2, .end_piece_exclusive = 3, .path = &.{}, .v2_piece_offset = 2 },
-    };
-    var v2_files = [_]metainfo.V2File{
-        .{ .path = &.{}, .length = 1024, .pieces_root = @as([32]u8, @splat(0)) },
-        .{ .path = &.{}, .length = 512, .pieces_root = @as([32]u8, @splat(0)) },
-    };
-    var lo = layout.Layout{
-        .piece_length = 512,
-        .piece_count = 3,
-        .total_size = 1536,
-        .files = &files,
-        .piece_hashes = null,
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    var cache = try MerkleCache.init(allocator, &lo, &v2_files, 8);
-    defer cache.deinit();
-
-    const req0 = hash_exchange.HashRequest{
-        .file_index = 0,
-        .base_layer = 0,
-        .index = 0,
-        .length = 2,
-        .proof_layers = 0,
-    };
-    const req1 = hash_exchange.HashRequest{
-        .file_index = 1,
-        .base_layer = 0,
-        .index = 0,
-        .length = 1,
-        .proof_layers = 0,
-    };
-
-    // Slot 5 requests file 0, slot 7 requests file 0, slot 5 requests file 1
-    _ = try cache.addPendingRequest(5, req0);
-    _ = try cache.addPendingRequest(7, req0);
-    _ = try cache.addPendingRequest(5, req1);
-
-    // Disconnect slot 5 -- should remove both of its requests
+    try std.testing.expect(try cache.addPendingRequest(5, request, pieces));
+    try std.testing.expect(!try cache.addPendingRequest(7, request, pieces));
+    try std.testing.expect(try cache.addPendingRequest(5, request, blocks));
+    try std.testing.expect(try cache.addPendingRequest(7, request, .{ .file_index = 2 }));
+    // A peer that is gone leaves its job behind.
     cache.removePendingRequestsForSlot(5);
+    try std.testing.expect(!try cache.addPendingRequest(8, request, blocks));
 
-    // Only slot 7's request for file 0 should remain
-    var out = std.ArrayList(MerkleCache.PendingHashRequest).empty;
-    defer out.deinit(allocator);
-    cache.takePendingRequests(0, &out);
-
-    try std.testing.expectEqual(@as(usize, 1), out.items.len);
-    try std.testing.expectEqual(@as(u16, 7), out.items[0].slot);
+    for ([_]MerkleCache.Job{ pieces, blocks }, [_]u16{ 7, 8 }) |job, slot| {
+        const done = try cache.finishJob(job);
+        defer allocator.free(done);
+        try std.testing.expectEqual(1, done.len);
+        try std.testing.expectEqual(slot, done[0].slot);
+        try std.testing.expect(try cache.addPendingRequest(9, request, job));
+    }
 }
 
-test "merkle cache coalesces multiple peers requesting same file" {
+test "a peer cannot let any number of requests wait" {
     const allocator = std.testing.allocator;
-
-    var files = [_]layout.Layout.File{
-        .{ .length = 2048, .torrent_offset = 0, .first_piece = 0, .end_piece_exclusive = 4, .path = &.{}, .v2_piece_offset = 0 },
-    };
-    var v2_files = [_]metainfo.V2File{
-        .{ .path = &.{}, .length = 2048, .pieces_root = @as([32]u8, @splat(0)) },
-    };
-    var lo = layout.Layout{
-        .piece_length = 512,
-        .piece_count = 4,
-        .total_size = 2048,
-        .files = &files,
-        .piece_hashes = null,
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    var cache = try MerkleCache.init(allocator, &lo, &v2_files, 8);
+    const lo: layout.Layout = .{ .piece_length = 16384, .piece_count = 0, .total_size = 0, .files = &.{}, .version = .v2 };
+    var cache = try MerkleCache.init(allocator, &lo, &.{}, 8);
     defer cache.deinit();
-
-    const req = hash_exchange.HashRequest{
-        .file_index = 0,
-        .base_layer = 0,
-        .index = 0,
-        .length = 4,
-        .proof_layers = 0,
-    };
-
-    // 4 peers request the same file
-    const submit1 = try cache.addPendingRequest(10, req);
-    try std.testing.expect(submit1); // first: submit
-
-    const submit2 = try cache.addPendingRequest(20, req);
-    try std.testing.expect(!submit2); // coalesced
-
-    const submit3 = try cache.addPendingRequest(30, req);
-    try std.testing.expect(!submit3); // coalesced
-
-    const submit4 = try cache.addPendingRequest(40, req);
-    try std.testing.expect(!submit4); // coalesced
-
-    try std.testing.expect(cache.isFileBuilding(0));
-
-    // All 4 should be returned when taking
-    var out = std.ArrayList(MerkleCache.PendingHashRequest).empty;
-    defer out.deinit(allocator);
-    cache.takePendingRequests(0, &out);
-
-    try std.testing.expectEqual(@as(usize, 4), out.items.len);
-    try std.testing.expect(!cache.isFileBuilding(0));
+    const request: hash_exchange.Request = .{ .pieces_root = @splat(0), .base_layer = 0, .index = 0, .length = 2, .proof_layers = 0 };
+    for (0..MerkleCache.max_pending_per_peer) |i| _ = try cache.addPendingRequest(5, request, .{ .file_index = @intCast(i) });
+    try std.testing.expectError(error.TooManyRequests, cache.addPendingRequest(5, request, .{ .file_index = 0 }));
+    _ = try cache.addPendingRequest(6, request, .{ .file_index = 0 });
 }

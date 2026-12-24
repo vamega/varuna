@@ -57,6 +57,7 @@ test {
     _ = @import("sim_peer_test.zig");
     _ = @import("sim_resume_backend_test.zig");
     _ = @import("restore_test.zig");
+    _ = @import("side_by_side.zig");
     _ = @import("torrent_store_test.zig");
     _ = @import("torrent_store_crash_test.zig");
     _ = @import("sim_smart_ban_eventloop_test.zig");

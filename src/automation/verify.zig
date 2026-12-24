@@ -211,8 +211,9 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.items.appendSlice(shell.arena.allocator(), try swarm_scenarios.checkList(shell));
     if (mode == .quick) return list.items.items;
 
-    // It starts no new seed after a minute.
-    if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "1", "--keep-going", "--require" });
+    // Some things happen in one seed only, so all must run. That takes a minute,
+    // and longer on a busy machine.
+    if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "6", "--keep-going", "--require" });
     try list.step("test-swarm-backends");
     try list.step("test-large-transfer");
     try list.step("soak-test");

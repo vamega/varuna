@@ -6,8 +6,11 @@
 //! daemon finds them: all that was written after a kill, or only what was
 //! synced after a power failure.
 //!
-//! It registers itself as the default layer, and touches nothing while no test
-//! has called `arm` or `setFull`. One test at a time.
+//! It never waits for the disk. A process that is killed leaves the same files
+//! with or without a sync, and `survivors` knows what a sync has saved.
+//!
+//! `install` makes it the default layer. It refuses nothing while no test has
+//! called `arm` or `setFull`. One test at a time.
 
 const std = @import("std");
 const fs = @import("fs_compat");
@@ -211,7 +214,8 @@ const Wrapped = extern struct {
     const inner_offset = std.mem.alignForward(usize, @sizeOf(Wrapped), 8);
 };
 
-fn install() void {
+/// Call before a database is opened. The later calls do nothing.
+pub fn install() void {
     if (installed) return;
     std.debug.assert(sqlite3_initialize() == ok);
     real = sqlite3_vfs_find(null).?;
@@ -241,14 +245,14 @@ fn open(_: *Vfs, path: ?[*:0]const u8, file: *File, flags: c_int, out_flags: ?*c
     return code;
 }
 
-fn delete(_: *Vfs, path: [*:0]const u8, sync_dir: c_int) callconv(.c) c_int {
+fn delete(_: *Vfs, path: [*:0]const u8, _: c_int) callconv(.c) c_int {
     const verdict = judge();
     if (verdict != .proceed) return refusal(verdict);
     if (synced.fetchRemove(std.fs.path.basename(std.mem.span(path)))) |entry| {
         allocator.free(entry.key);
         allocator.free(entry.value);
     }
-    return real.delete(real, path, sync_dir);
+    return real.delete(real, path, 0);
 }
 
 const methods: Methods = .{
@@ -285,13 +289,10 @@ fn truncate(file: *File, size: i64) callconv(.c) c_int {
     return inner(file).methods.?.truncate(inner(file), size);
 }
 
-fn syncFile(file: *File, flags: c_int) callconv(.c) c_int {
+fn syncFile(file: *File, _: c_int) callconv(.c) c_int {
     const verdict = judge();
     if (verdict != .proceed) return refusal(verdict);
-    const f = inner(file);
-    if (!recording) return f.methods.?.sync(f, flags);
-    // No need to wait for the disk: `survivors` takes the recorded copy.
-    record(Wrapped.of(file)) catch @panic("cannot record a synced file");
+    if (recording) record(Wrapped.of(file)) catch @panic("cannot record a synced file");
     return ok;
 }
 

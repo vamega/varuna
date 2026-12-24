@@ -1004,19 +1004,10 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
                 self.removePeer(slot);
                 return;
             }
-            // Use inline buffer for small messages, heap for large ones
-            if (msg_len <= peer.small_body_buf.len) {
-                peer.body_buf = peer.small_body_buf[0..msg_len];
-                peer.body_is_heap = false;
-            } else {
-                peer.body_buf = self.allocator.alloc(u8, msg_len) catch {
-                    self.removePeer(slot);
-                    return;
-                };
-                peer.body_is_heap = true;
-            }
-            peer.body_offset = 0;
-            peer.body_expected = msg_len;
+            self.acquireBody(peer, msg_len) catch {
+                self.removePeer(slot);
+                return;
+            };
             peer.state = .active_recv_body;
             protocol.submitBodyRecv(self, slot) catch {
                 self.removePeer(slot);
@@ -1034,11 +1025,7 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
             protocol.processMessage(self, slot);
             if (peer.state != .active_recv_body) return;
             // Free body and read next header
-            if (peer.body_is_heap) {
-                if (peer.body_buf) |buf| self.allocator.free(buf);
-            }
-            peer.body_buf = null;
-            peer.body_is_heap = false;
+            self.releaseBody(peer);
             peer.state = .active_recv_header;
             peer.header_offset = 0;
             protocol.submitHeaderRecv(self, slot) catch {

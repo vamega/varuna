@@ -7,6 +7,7 @@ const net = @import("net_compat");
 const posix = @import("posix_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
+const side_by_side = @import("side_by_side.zig");
 const ifc = varuna.io.io_interface;
 const SimIO = varuna.io.sim_io.SimIO;
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
@@ -356,7 +357,10 @@ const WebServer = struct {
         }
 
         fn send(self: *Conn) void {
-            self.download.el.io.send(.{ .fd = self.fd, .buf = self.answer }, &self.send_c, self, onSent) catch @panic("send");
+            // `SimIO` looks through the whole buffer each time that a part of
+            // it is sent, so do not offer megabytes.
+            const part = self.answer[0..@min(self.answer.len, 256 * 1024)];
+            self.download.el.io.send(.{ .fd = self.fd, .buf = part }, &self.send_c, self, onSent) catch @panic("send");
         }
 
         fn onSent(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
@@ -377,18 +381,65 @@ const WebServer = struct {
 test "a clean download gets each block once, and in the endgame twice at most" {
     const sizes = [_]struct { u32, u32 }{ .{ 1, block_size }, .{ 8, 32 }, .{ 64, block_size }, .{ 16, 4 * block_size }, .{ 5, 1024 * 1024 }, .{ 3, 4 * 1024 * 1024 } };
     const sources = [_]struct { u8, bool }{ .{ 1, false }, .{ 3, false }, .{ 8, false }, .{ 0, true }, .{ 1, true }, .{ 3, true } };
-    for (sizes) |size| for (sources) |from| {
-        errdefer std.debug.print("{d} pieces of {d} bytes, {d} peers, web seed: {}\n", .{ size[0], size[1], from[0], from[1] });
-        var d: Download = undefined;
-        try d.init(.{ .pieces = size[0], .piece_size = size[1], .peers = from[0], .web_seed = from[1] });
-        defer d.deinit();
-        try d.finish();
-        // Only peers help each other before they are slow.
-        const allowed: u32 = if (from[0] > 1) 2 else 1;
-        for (d.sent) |n| try testing.expect(n >= 1 and n <= allowed);
-        // With three peers, the endgame is a small part of a large torrent.
-        if (from[0] <= 3 and d.sent.len >= 64) try testing.expect(d.repeated() <= d.sent.len / 10);
+    const Case = struct { size: @TypeOf(sizes[0]), from: @TypeOf(sources[0]) };
+    var cases: [sizes.len * sources.len]Case = undefined;
+    for (&cases, 0..) |*case, i| case.* = .{ .size = sizes[i / sources.len], .from = sources[i % sources.len] };
+    const Check = struct {
+        fn one(case: Case) !void {
+            const pieces, const size = case.size;
+            const peers, const web_seed = case.from;
+            var d: Download = undefined;
+            try d.init(.{ .pieces = pieces, .piece_size = size, .peers = peers, .web_seed = web_seed });
+            defer d.deinit();
+            try d.finish();
+            // Only peers help each other before they are slow.
+            const allowed: u32 = if (peers > 1) 2 else 1;
+            for (d.sent) |n| try testing.expect(n >= 1 and n <= allowed);
+            // With three peers, the endgame is a small part of a large torrent.
+            if (peers <= 3 and d.sent.len >= 64) try testing.expect(d.repeated() <= d.sent.len / 10);
+        }
     };
+    try side_by_side.run(Case, &cases, .computes, Check.one);
+}
+
+/// Passes everything on, and counts.
+const CountingAllocator = struct {
+    child: std.mem.Allocator = testing.allocator,
+    count: u32 = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+        return self.child.rawAlloc(len, alignment, ret);
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, len, ret);
+    }
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, len, ret);
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret);
+    }
+};
+
+test "a block that arrives needs no new memory" {
+    var d: Download = undefined;
+    const blocks_per_piece = 16;
+    const pieces = 32;
+    try d.init(.{ .pieces = pieces, .piece_size = blocks_per_piece * block_size, .peers = 1 });
+    defer d.deinit();
+    var counting: CountingAllocator = .{};
+    d.el.allocator = counting.allocator();
+    try d.finish();
+    // Each piece needs a few.
+    try testing.expect(counting.count < pieces * blocks_per_piece / 2);
 }
 
 test "a peer helps when a web seed is slow" {

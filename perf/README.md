@@ -56,6 +56,8 @@ System calls, CPU time and memory are steady enough to compare on a machine that
 
 System calls are counted with `perf stat` where the user may read the trace events of the kernel, else with strace. `-- --strace` counts with both. The two have separate charts.
 
+The strace run also prints the calls of each kind for each block of 16 KiB, such as `io_uring_enter 2.03`. See `progress-reports/2026-12-23-fewer-system-calls.md`.
+
 ### Which Tool For System Calls
 
 | Question | Tool |
