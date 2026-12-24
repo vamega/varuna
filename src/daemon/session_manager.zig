@@ -1525,7 +1525,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return self.tracker_executor.?;
         }
 
-        fn ensureUdpTrackerExecutor(self: *Self) !*UdpTrackerExecutor {
+        /// The DHT needs it too, to resolve the names of its bootstrap nodes.
+        pub fn ensureUdpTrackerExecutor(self: *Self) !*UdpTrackerExecutor {
             if (self.udp_tracker_executor == null) {
                 const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
                 self.udp_tracker_executor = try UdpTrackerExecutor.create(self.allocator, &el.io, &el.random, .{
