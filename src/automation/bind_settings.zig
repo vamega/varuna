@@ -573,17 +573,13 @@ fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
         if (try daemon.logged(no_password) != @intFromBool(remote) or try daemon.logged(wider) != @intFromBool(case.wider)) return error.WrongWarnings;
     }
 
-    var refused: Daemon = try .create(shell, dir, "api-refused", .{ .api_bind = &.{"127.0.0.1"}, .api_device = &.{"lan0"} });
+    // The daemon ends by itself, with a message.
+    const refused: Daemon = try .create(shell, dir, "api-refused", .{ .api_bind = &.{"127.0.0.1"}, .api_device = &.{"lan0"} });
     try harness.writeDaemonConfig(shell, refused.dir, refused.config);
-    refused.process = try harness.startDaemon(shell, refused.dir, "daemon", &.{ "bash", "-c", "! \"$@\"", "must-fail" });
-    defer refused.process.stop();
-    errdefer refused.process.printLogs();
-    const deadline = Shell.nowSeconds() + 10;
-    while (!refused.process.hasExited()) {
-        if (Shell.nowSeconds() > deadline) return error.DaemonRuns;
-        thread.sleep(50 * std.time.ns_per_ms);
-    }
-    try refused.waitForLog("daemon.api_bind: 127.0.0.1 is only reached over the loopback interface", 1);
+    const program = shell.envOpt("VARUNA_PROGRAM") orelse try shell.path(&.{ shell.root, "zig-out/bin/varuna" });
+    const result = try shell.execCapture(&.{ "bash", "-c", "timeout 20 \"$0\" 2>&1; [ $? = 1 ]", program }, .{ .cwd = refused.dir });
+    defer result.deinit(shell.allocator);
+    if (std.mem.indexOf(u8, result.stdout, "daemon.api_bind: 127.0.0.1 is only reached over the loopback interface") == null) return error.NoReason;
 }
 
 /// The same torrents, but on an interface that leads to nobody.
