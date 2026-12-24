@@ -726,11 +726,9 @@ test "pieces that finished just before a pause or an exit are saved as finished"
         }
         if (ending == .exit or ending == .pause_and_exit) {
             defer varuna.io.signal.uninstallForTest();
-            var listen_fd: posix.fd_t = -1;
             var main_loop: varuna.daemon.main_loop.MainLoopOf(varuna.io.backend.RealIO) = .{
                 .event_loop = &daemon.el,
                 .session_manager = &daemon.sm,
-                .listen_fd = &listen_fd,
             };
             daemon.el.draining = true;
             daemon.el.drain_deadline = daemon.el.clock.now() + 20;

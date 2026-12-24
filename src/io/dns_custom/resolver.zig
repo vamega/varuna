@@ -22,6 +22,9 @@
 const std = @import("std");
 const Clock = @import("../../runtime/clock.zig").Clock;
 
+const posix = @import("posix_compat");
+
+const bound_socket = @import("../bound_socket.zig");
 const dns = @import("../dns.zig");
 const cache_mod = @import("cache.zig");
 const message = @import("message.zig");
@@ -42,13 +45,8 @@ pub const Config = struct {
     /// (and for callers that want to point at a specific resolver).
     /// When null, the resolver loads /etc/resolv.conf at init time.
     servers: ?[]const net.Address = null,
-    /// SO_BINDTODEVICE (Linux) for the DNS UDP sockets. Plumbed
-    /// through from `network.bind_device` in `varuna.toml`. Closes
-    /// the bind_device DNS leak documented in
-    /// `docs/custom-dns-design-round2.md` §1 for direct callers of
-    /// this resolver. The daemon leak closes when tracker/web-seed
-    /// executors are wired to this API.
-    bind_device: ?[]const u8 = null,
+    /// Where the sockets are bound. Borrowed.
+    source: ?*bound_socket.Source = null,
     /// Deterministic transaction id override for tests. Production
     /// callers leave this null so every DNS query gets a fresh random
     /// txid.
@@ -156,7 +154,7 @@ pub fn DnsResolverOf(comptime IO: type) type {
                     .servers = self.resolver.servers(),
                     .per_server_timeout_ns = self.resolver.config.per_server_timeout_ns,
                     .total_timeout_ns = self.resolver.config.total_timeout_ns,
-                    .bind_device = self.resolver.config.bind_device,
+                    .source = self.resolver.config.source,
                     .txid = self.resolver.nextTxid(),
                 }, self, onQueryComplete);
             }
@@ -189,8 +187,9 @@ pub fn DnsResolverOf(comptime IO: type) type {
                         self.deliver(.{ .nx_domain = {} });
                     },
                     .failed => |err| {
-                        if (self.qtype == .a) {
-                            self.start(.aaaa) catch |start_err| {
+                        const second = self.resolver.otherFamily();
+                        if (self.qtype != second) {
+                            self.start(second) catch |start_err| {
                                 self.deliver(.{ .failed = start_err });
                             };
                         } else {
@@ -277,8 +276,19 @@ pub fn DnsResolverOf(comptime IO: type) type {
             @memcpy(job.host_buf[0..host.len], host);
             job.host_len = @intCast(host.len);
 
-            try job.start(.a);
+            try job.start(self.firstFamily());
             return .{ .pending = job };
+        }
+
+        /// The family that `source` can reach comes first.
+        fn firstFamily(self: *const Self) message.RrType {
+            const source = self.config.source orelse return .a;
+            const address = source.address orelse return .a;
+            return if (address.any.family == posix.AF.INET6) .aaaa else .a;
+        }
+
+        fn otherFamily(self: *const Self) message.RrType {
+            return if (self.firstFamily() == .a) .aaaa else .a;
         }
 
         // ── Sync helpers ────────────────────────────────────────
@@ -384,7 +394,6 @@ test "Config has expected defaults" {
     const c: Config = .{};
     try testing.expectEqual(cache_mod.Cache.default_capacity, c.cache_capacity);
     try testing.expect(c.servers == null);
-    try testing.expect(c.bind_device == null);
     try testing.expect(c.test_txid_override == null);
 }
 

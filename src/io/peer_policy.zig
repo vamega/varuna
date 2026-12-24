@@ -1989,7 +1989,6 @@ test "checkReannounce skips loopback self peer when bound to wildcard" {
     });
 
     el.port = 6881;
-    el.bind_address = null;
 
     const peers = try std.testing.allocator.alloc(net.Address, 1);
     peers[0] = try net.Address.parseIp4("127.0.0.1", 6881);
@@ -2013,7 +2012,6 @@ test "checkReannounce keeps loopback peer on a different port" {
     });
 
     el.port = 6881;
-    el.bind_address = null;
 
     const peers = try std.testing.allocator.alloc(net.Address, 1);
     peers[0] = try net.Address.parseIp4("127.0.0.1", 6882);

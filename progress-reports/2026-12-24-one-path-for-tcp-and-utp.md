@@ -31,7 +31,7 @@ New end-to-end checks: `seed-super` and `seed-super-utp` in `test-qbittorrent` (
 
 ## Remaining Issues
 
-- The uTP and DHT socket ignores `network.bind_address`: `startUtpListener` always binds to all interfaces. `bind_device` is respected.
+- The uTP and DHT socket ignored `network.bind_address`. Fixed since, see `2026-12-24-bind-settings.md`.
 - The MSE steps still exist twice (`executeMseAction` and `executeUtpMseAction`).
 - An outgoing uTP connection has no fallback to plaintext in the mode "preferred".
 - Super-seeding does not count the pieces in the bitfield of a peer as spread, only those it announces later.

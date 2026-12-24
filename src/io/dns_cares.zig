@@ -9,7 +9,7 @@ const dns_cache = @import("dns_custom/cache.zig");
 const ThreadpoolDnsJob = @import("dns_threadpool.zig").DnsJob;
 const TtlBounds = dns.TtlBounds;
 const Config = dns.Config;
-const applyBindDevice = @import("../net/socket.zig").applyBindDevice;
+const Source = @import("bound_socket.zig").Source;
 
 /// `ares_options` is allocated here and read by the library, and has grown over
 /// time. So its layout comes from the headers of the library that is linked.
@@ -41,20 +41,7 @@ pub const DnsResolver = struct {
     channel: ?*c.ares_channel_t = null,
     allocator: std.mem.Allocator,
     ttl_bounds: TtlBounds = TtlBounds.default,
-    /// Captured from `Config.bind_device` at init time. When non-null,
-    /// the c-ares socket callback applies `SO_BINDTODEVICE` to every
-    /// UDP/TCP socket the channel opens so DNS queries egress through
-    /// the configured interface. Closes the privacy gap described in
-    /// `docs/custom-dns-design-round2.md` §1 for the c-ares backend;
-    /// the threadpool backend remains a Known Issue. The slice
-    /// lifetime is owned by the caller (typically the daemon config
-    /// arena, alive for the whole daemon lifetime).
-    bind_device: ?[]const u8 = null,
-    /// Heap-allocated stable cell registered as c-ares user_data. Owns
-    /// nothing but the indirection — the slice it points at is
-    /// caller-owned. Allocated only when `bind_device` is non-null;
-    /// freed in `deinit`.
-    bind_device_cell: ?*BindDeviceCell = null,
+    source: ?*Source = null,
     /// How long one lookup waits. Tests shorten it.
     query_timeout_ms: i32 = default_query_timeout_ms,
 
@@ -78,6 +65,7 @@ pub const DnsResolver = struct {
         allocator: std.mem.Allocator,
         /// The caller has returned, so the callback must free the request.
         abandoned: bool = false,
+        source: ?*const Source,
         address: ?net.Address = null,
         /// Authoritative DNS TTL from `ares_addrinfo_node.ai_ttl`,
         /// pre-clamping. Negative or zero means "fall back to floor."
@@ -105,73 +93,22 @@ pub const DnsResolver = struct {
         );
         if (rc != c.ARES_SUCCESS) return error.CaresInitFailed;
 
-        // When the caller configured a bind_device, install a c-ares
-        // socket-create callback that applies `SO_BINDTODEVICE` to
-        // every UDP/TCP socket c-ares opens. Fires once per socket,
-        // before c-ares uses it for the query. The user_data argument
-        // is a stable, heap-allocated `BindDeviceCell` whose lifetime
-        // is the resolver's: it owns the slice pointer and length,
-        // and the callback re-reads them on every invocation. We
-        // tolerate `applyBindDevice` errors by logging and returning
-        // 0 (so a misconfigured device name doesn't take down DNS
-        // entirely).
-        var device_cell: ?*BindDeviceCell = null;
-        if (config.bind_device) |device| {
-            const cell = try allocator.create(BindDeviceCell);
-            cell.* = .{ .device = device };
-            device_cell = cell;
-            c.ares_set_socket_callback(
-                channel,
-                caresSocketCreateCallback,
-                @ptrCast(cell),
-            );
-        }
+        // Before it connects: after that, the kernel has chosen the address.
+        if (config.source) |source| if (source.isSet()) c.ares_set_socket_configure_callback(channel, bindSocket, source);
 
         return .{
             .cache = dns_cache.Cache.init(max_entries),
             .channel = channel,
             .allocator = allocator,
             .ttl_bounds = config.ttl_bounds,
-            .bind_device = config.bind_device,
-            .bind_device_cell = device_cell,
+            .source = config.source,
         };
     }
 
-    /// Stable user_data cell for the c-ares socket callback. Heap-
-    /// allocated (lifetime tied to the resolver) so the callback can
-    /// always dereference a valid pointer regardless of where the
-    /// `DnsResolver` itself lives. Holds the bind_device slice the
-    /// caller passed into `init`.
-    const BindDeviceCell = struct {
-        device: []const u8,
-    };
-
-    /// c-ares socket-create callback. Fires once per socket the channel
-    /// opens (UDP for queries, TCP for retries when UDP truncates).
-    /// Applies `SO_BINDTODEVICE` to bind the socket to the configured
-    /// interface so DNS queries egress through the same device as
-    /// peer / tracker traffic.
-    ///
-    /// Reads the bind_device slice from the heap-allocated user_data
-    /// `BindDeviceCell` registered alongside the callback.
-    ///
-    /// Returns 0 on success (c-ares proceeds); a non-zero return
-    /// would fail the socket creation, which in turn fails the DNS
-    /// query. We swallow `applyBindDevice` errors (log + return 0) so
-    /// a misconfigured interface name doesn't take down DNS entirely.
-    fn caresSocketCreateCallback(
-        socket_fd: c.ares_socket_t,
-        _: c_int, // type: SOCK_STREAM or SOCK_DGRAM (unused)
-        user_data: ?*anyopaque,
-    ) callconv(.c) c_int {
-        const cell: *BindDeviceCell = @ptrCast(@alignCast(user_data orelse return 0));
-        applyBindDevice(@intCast(socket_fd), cell.device) catch |err| {
-            std.log.scoped(.dns_cares).warn(
-                "c-ares socket bind_device='{s}' failed: {s} (DNS query proceeds without bind)",
-                .{ cell.device, @errorName(err) },
-            );
-            return 0;
-        };
+    /// The query fails if this returns something else than 0.
+    fn bindSocket(fd: c.ares_socket_t, _: c_int, userdata: ?*anyopaque) callconv(.c) c_int {
+        const source: *Source = @ptrCast(@alignCast(userdata.?));
+        source.bindNow(@intCast(fd)) catch return -1;
         return 0;
     }
 
@@ -184,11 +121,6 @@ pub const DnsResolver = struct {
             self.channel = null;
         }
         c.ares_library_cleanup();
-
-        if (self.bind_device_cell) |cell| {
-            self.allocator.destroy(cell);
-            self.bind_device_cell = null;
-        }
 
         self.cache.deinit(allocator);
     }
@@ -303,7 +235,7 @@ pub const DnsResolver = struct {
         hints.ai_family = posix.AF.UNSPEC;
 
         const request = try self.allocator.create(Request);
-        request.* = .{ .allocator = self.allocator };
+        request.* = .{ .allocator = self.allocator, .source = self.source };
         defer self.releaseRequest(request);
 
         // Start the async query. c-ares copies the name and the hints.
@@ -455,6 +387,17 @@ pub const DnsResolver = struct {
         }
     }
 
+    fn addressOf(node: *const c.struct_ares_addrinfo_node) ?net.Address {
+        const sa = node.ai_addr orelse return null;
+        if (node.ai_family == posix.AF.INET) {
+            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(sa));
+            return .initIp4(@bitCast(sin.addr), 0);
+        }
+        if (node.ai_family != posix.AF.INET6) return null;
+        const sin6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+        return .initIp6(sin6.addr, 0, 0, 0);
+    }
+
     /// c-ares ares_getaddrinfo callback. Pulls the first address from
     /// the linked list of `ares_addrinfo_node` entries and stashes the
     /// node's `ai_ttl` for the resolver to clamp against its bounds.
@@ -491,34 +434,17 @@ pub const DnsResolver = struct {
             request.done = true;
             return;
         };
-        const node: *c.struct_ares_addrinfo_node = info.nodes orelse {
-            request.err = error.DnsResolutionFailed;
-            request.done = true;
-            return;
-        };
-
-        request.answer_ttl_s = node.*.ai_ttl;
-
-        const sa = node.*.ai_addr orelse {
-            request.err = error.DnsResolutionFailed;
-            request.done = true;
-            return;
-        };
-
-        if (node.*.ai_family == posix.AF.INET) {
-            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(sa));
-            const bytes: *const [4]u8 = @ptrCast(&sin.addr);
-            request.address = net.Address.initIp4(bytes.*, 0);
-        } else if (node.*.ai_family == posix.AF.INET6) {
-            const sin6: *const posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
-            const bytes: *const [16]u8 = @ptrCast(&sin6.addr);
-            request.address = net.Address.initIp6(bytes.*, 0, 0, 0);
-        } else {
-            request.err = error.DnsResolutionFailed;
-            request.done = true;
-            return;
+        // As `dns.choose`, but the TTL belongs to one address.
+        var next: ?*c.struct_ares_addrinfo_node = info.nodes;
+        while (next) |node| : (next = node.ai_next) {
+            const address = addressOf(node) orelse continue;
+            const reachable = if (request.source) |source| source.mayReach(address) else true;
+            if (request.address != null and !reachable) continue;
+            request.address = address;
+            request.answer_ttl_s = node.ai_ttl;
+            if (reachable) break;
         }
-
+        if (request.address == null) request.err = error.DnsResolutionFailed;
         request.done = true;
     }
 };
@@ -737,54 +663,36 @@ test "c-ares resolve localhost via real DNS" {
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
 }
 
-test "c-ares Config.bind_device captured to per-resolver field and cell" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{ .bind_device = "wg0" });
-    defer resolver.deinit(std.testing.allocator);
+test "c-ares binds its sockets before they connect, or fails" {
+    const allocator = std.testing.allocator;
+    var server = try TestDnsServer.init();
+    defer server.deinit();
 
-    try std.testing.expect(resolver.bind_device != null);
-    try std.testing.expectEqualStrings("wg0", resolver.bind_device.?);
+    var source: Source = try .init(null, "127.0.0.9");
+    var resolver = try DnsResolver.init(allocator, .{ .source = &source });
+    defer resolver.deinit(allocator);
+    try server.useFrom(&resolver);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *TestDnsServer) void {
+            while (s.answerOne(2000) catch false) {}
+        }
+    }.run, .{&server});
+    const answer = resolver.resolve(allocator, "name.test", 80);
+    thread.join();
+    try std.testing.expect((try answer).eql(.initIp4(TestDnsServer.answer_ip, 80)));
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 9 }, server.last_client);
 
-    // The user_data cell must exist when bind_device is set, because
-    // the c-ares socket callback dereferences it.
-    try std.testing.expect(resolver.bind_device_cell != null);
-    try std.testing.expectEqualStrings("wg0", resolver.bind_device_cell.?.device);
-}
-
-test "c-ares Config without bind_device leaves cell null" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    try std.testing.expect(resolver.bind_device == null);
-    try std.testing.expect(resolver.bind_device_cell == null);
-}
-
-test "c-ares socket callback applies bind_device to a real fd" {
-    // Drive caresSocketCreateCallback directly with a real socket fd
-    // and verify SO_BINDTODEVICE is applied (or, on permission-denied
-    // hosts, that the callback still returns 0 to keep DNS working).
-    const fd = try posix.socket(
-        posix.AF.INET,
-        posix.SOCK.DGRAM | posix.SOCK.CLOEXEC,
-        posix.IPPROTO.UDP,
-    );
-    defer posix.close(fd);
-
-    // The callback reads the slice from a heap cell — synthesise one
-    // with a device name unlikely to exist, so the inner
-    // `applyBindDevice` returns ENODEV / EPERM. The callback must
-    // still return 0 (we tolerate misconfiguration).
-    var cell = DnsResolver.BindDeviceCell{ .device = "varuna-doesnotexist0" };
-    const rc = DnsResolver.caresSocketCreateCallback(@intCast(fd), 0, @ptrCast(&cell));
-    try std.testing.expectEqual(@as(c_int, 0), rc);
-}
-
-test "c-ares socket callback with null user_data is a no-op" {
-    // When init was called with bind_device=null, no callback is
-    // registered so the user_data slot is never read in practice.
-    // But defend against the API edge case: invoking the callback
-    // with null user_data must be a clean no-op.
-    const rc = DnsResolver.caresSocketCreateCallback(@intCast(@as(c_int, -1)), 0, null);
-    try std.testing.expectEqual(@as(c_int, 0), rc);
+    // 192.0.2.0/24 is for documentation, so no machine has this address.
+    var missing: Source = try .init(null, "192.0.2.77");
+    var other: Source = try .init(null, "::1");
+    for ([_]*Source{ &missing, &other }) |unusable| {
+        var stuck = try DnsResolver.init(allocator, .{ .source = unusable });
+        defer stuck.deinit(allocator);
+        try server.useFrom(&stuck);
+        if (stuck.resolve(allocator, "name.test", 80)) |_| return error.TestUnexpectedResult else |_| {}
+        try std.testing.expect(!try server.answerOne(0));
+    }
+    try std.testing.expectEqual(error.BindAddressUnavailable, missing.trouble.?);
 }
 
 // ── Callback lifetime tests ──────────────────────────────
@@ -799,6 +707,7 @@ test "c-ares socket callback with null user_data is a no-op" {
 const TestDnsServer = struct {
     fd: posix.fd_t,
     port: u16,
+    last_client: [4]u8 = undefined,
 
     const answer_ip = [4]u8{ 192, 0, 2, 1 };
 
@@ -834,6 +743,8 @@ const TestDnsServer = struct {
         var from_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
         const received = linux.recvfrom(self.fd, &buf, buf.len, 0, @ptrCast(&from), &from_len);
         try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(received));
+
+        self.last_client = @bitCast(@as(*const posix.sockaddr.in, @ptrCast(&from)).addr);
 
         // Keep the header and the question, and drop the EDNS record.
         var end: usize = 12;

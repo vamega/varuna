@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const bound_socket = @import("bound_socket.zig");
 const io_interface = @import("io_interface.zig");
 const net = @import("net_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
@@ -45,8 +46,6 @@ pub const SocketSetupStage = enum(u8) {
     tcp_nodelay,
     rcvbuf,
     sndbuf,
-    bind_device,
-    bind_address,
 };
 
 pub const SocketSetupAfter = enum(u8) {
@@ -241,6 +240,7 @@ pub const Peer = struct {
     /// initialisation; they reuse the same completion since only one
     /// is in flight at any moment.
     connect_completion: io_interface.Completion = .{},
+    opening: bound_socket.Opening = .{},
 
     /// Completion for **untracked** peer wire sends (handshake, MSE,
     /// extension handshake, choke/unchoke acks — anything that doesn't

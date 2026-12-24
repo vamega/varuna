@@ -18,6 +18,12 @@
 # data_dir = "~/Downloads"
 
 [network]
+# Send all torrent traffic over this interface, or from this address, and nothing
+# without it. See docs/bind-settings.md for the names of trackers, which the system
+# looks up.
+# bind_device = "wg0"
+# bind_address = "10.8.0.2"
+
 # Listen port for incoming peer connections.
 port = 6881
 

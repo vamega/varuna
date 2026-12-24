@@ -31,7 +31,6 @@ const World = struct {
     el: EventLoop,
     manager: SessionManager,
     loop: MainLoop,
-    listen_fd: posix.fd_t = -1,
     dir: fs.TmpDir,
     path: []const u8,
     tracker: Tracker,
@@ -56,8 +55,7 @@ const World = struct {
         self.el.startPeriodicSync();
         self.manager = .init(allocator);
         self.manager.shared_event_loop = &self.el;
-        self.listen_fd = -1;
-        self.loop = .{ .event_loop = &self.el, .session_manager = &self.manager, .listen_fd = &self.listen_fd };
+        self.loop = .{ .event_loop = &self.el, .session_manager = &self.manager };
         self.dir = fs.tmpDir(.{});
         self.path = try self.dir.dir.realpathAlloc(allocator, ".");
 

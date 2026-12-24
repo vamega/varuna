@@ -19,6 +19,34 @@ bencode-length-wrap	src.root	torrent.bencode.test.byte-string length near maxInt
 bencode-parser-takes-other-numbers	src.root	torrent.bencode.test.an integer has only digits and a minus sign
 bencode-scanner-less-deep	tests.properties.all	torrents.test.a torrent file parses to what was written in it
 bencode-skip-unbounded-length	src.root	torrent.info_hash.test.a string length past the end of the address space is an error
+bind-address-only-for-listeners	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-all-ip6-serves-ip4	tests.all	bound_socket_test.test.a real socket is bound, or the real error is understood
+bind-datagrams-in-trouble	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-datagrams-to-the-other-family	tests.all	bound_socket_test.test.uTP and the DHT leave out the other family
+bind-device-forgotten	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-dht-runs-without-network	tests.all	bound_socket_test.test.the DHT waits for the VPN, and then asks at once
+bind-first-address-of-a-name	src.root	io.dns.test.choose prefers an address that the bind address can reach
+bind-forgotten-by-the-http-executor	tests.all	bound_socket_test.test.the executors of the daemon get the settings
+bind-forgotten-by-the-udp-executor	tests.all	bound_socket_test.test.the executors of the daemon get the settings
+bind-forgotten-for-dns	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-forgotten-for-http	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-forgotten-for-metadata	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-forgotten-for-peers	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-forgotten-for-redials	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-forgotten-for-the-tcp-listener	tests.all	bound_socket_test.test.the listeners use the address and the interface of the user
+bind-forgotten-for-udp-trackers	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
+bind-forgotten-for-utp-and-dht	tests.all	bound_socket_test.test.the listeners use the address and the interface of the user
+bind-listeners-on-all-addresses	tests.all	bound_socket_test.test.the listeners use the address and the interface of the user
+bind-mapped-address-contacted	tests.all	bound_socket_test.test.nothing is sent to the family that the address does not have
+bind-mapped-address-on-ip4-socket	tests.all	bound_socket_test.test.uTP and the DHT leave out the other family
+bind-other-family-contacted	src.root	io.dns.test.choose prefers an address that the bind address can reach
+bind-peers-punished-for-our-trouble	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-tcp-listener-not-retried	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-udp-listener-not-retried	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-udp-socket-without-ip4	tests.all	bound_socket_test.test.a real socket is bound, or the real error is understood
+bind-utp-peers-outlive-the-socket	tests.all	bound_socket_test.test.peers over uTP do not outlive the socket
+bind-without-the-address	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-without-the-device	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
 blame-the-last-sender	tests.all	peer_rules_test.test.the peer that ends a shared piece is not blamed for the block of another one
 block-gets-new-memory	src.root	io.buffer_pools.test.message buffers are used again, and long messages get their own
 block-hashes-of-a-missing-piece	src.root	io.hash_messages.test.what cannot be answered is rejected with the same words
