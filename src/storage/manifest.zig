@@ -1,4 +1,5 @@
 const std = @import("std");
+const bencode = @import("../torrent/bencode.zig");
 const metainfo = @import("../torrent/metainfo.zig");
 const torrent_layout = @import("../torrent/layout.zig");
 
@@ -75,6 +76,54 @@ pub fn build(
 pub fn pathWithoutFolder(allocator: std.mem.Allocator, manifest: Manifest, info: metainfo.Metainfo) !?[]u8 {
     if (!info.isMultiFile() or manifest.files.len != 1) return null;
     return try fs.path.join(allocator, &.{ manifest.root, manifest.files[0].relative_path[info.name.len + 1 ..] });
+}
+
+pub const PaddingFile = struct {
+    relative_path: []const u8,
+    length: u64,
+};
+
+/// The padding files of a torrent, where versions before 2026-12-23 wrote them.
+/// Left out are those that no honest torrent has: empty ones, and ones that are
+/// longer than a piece. `arena` owns the result.
+pub fn paddingFiles(arena: std.mem.Allocator, torrent_bytes: []const u8) ![]PaddingFile {
+    const root = try bencode.parse(arena, torrent_bytes);
+    const info = dict(root, "info") orelse return &.{};
+    const files = bencode.dictGet(info.dict, "files") orelse return &.{};
+    const name = bencode.dictGet(info.dict, "name") orelse return &.{};
+    const piece_length = bencode.dictGet(info.dict, "piece length") orelse return &.{};
+    if (files != .list or name != .bytes or piece_length != .integer) return &.{};
+    validateComponent(name.bytes) catch return &.{};
+
+    var result: std.ArrayList(PaddingFile) = .empty;
+    // A torrent may name the same file for each gap of the same size.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (files.list) |file| {
+        if (file != .dict or !metainfo.isPadding(file.dict)) continue;
+        const length = bencode.dictGet(file.dict, "length") orelse continue;
+        const components = bencode.dictGet(file.dict, "path") orelse continue;
+        if (length != .integer or components != .list or components.list.len == 0) continue;
+        if (length.integer <= 0 or length.integer > piece_length.integer) continue;
+
+        var path: std.ArrayList(u8) = .empty;
+        try path.appendSlice(arena, name.bytes);
+        for (components.list) |component| {
+            if (component != .bytes) break;
+            validateComponent(component.bytes) catch break;
+            try path.append(arena, fs.path.sep);
+            try path.appendSlice(arena, component.bytes);
+        } else {
+            if ((try seen.getOrPut(arena, path.items)).found_existing) continue;
+            try result.append(arena, .{ .relative_path = path.items, .length = @intCast(length.integer) });
+        }
+    }
+    return result.items;
+}
+
+fn dict(value: bencode.Value, key: []const u8) ?bencode.Value {
+    if (value != .dict) return null;
+    const found = bencode.dictGet(value.dict, key) orelse return null;
+    return if (found == .dict) found else null;
 }
 
 pub fn freeManifest(allocator: std.mem.Allocator, manifest: Manifest) void {
@@ -204,6 +253,31 @@ test "a files list means a folder, also with one entry" {
         defer if (old) |path| a.free(path);
         if (case.old) |path| try std.testing.expectEqualStrings(path, old.?) else try std.testing.expectEqual(null, old);
     }
+}
+
+test "the padding files of a torrent, without those that nobody should delete" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const input = "d4:infod5:filesl" ++
+        "d6:lengthi5e4:pathl4:realee" ++
+        "d4:attr1:p6:lengthi3e4:pathl4:.pad1:3ee" ++
+        "d4:attr1:p6:lengthi3e4:pathl4:.pad1:3ee" ++
+        "d4:attr1:p6:lengthi4e4:pathl4:.pad1:3ee" ++
+        "d4:attr1:p6:lengthi3e4:pathlee" ++
+        "d4:attr1:p6:lengthi8e4:pathl4:.pad1:8ee" ++
+        "d6:lengthi2e4:pathl20:_____padding_file_0_ee" ++
+        "d4:attr1:p6:lengthi0e4:pathl4:.pad1:0ee" ++
+        "d4:attr1:p6:lengthi9e4:pathl4:.pad1:9ee" ++
+        "d4:attr1:p6:lengthi3e4:pathl2:..1:3ee" ++
+        "d4:attr1:p6:lengthi3e4:pathl3:a/bee" ++
+        "e4:name4:root12:piece lengthi8eee";
+    const found = try paddingFiles(arena_state.allocator(), input);
+    const expected = [_]PaddingFile{
+        .{ .relative_path = "root/.pad/3", .length = 3 },
+        .{ .relative_path = "root/.pad/8", .length = 8 },
+        .{ .relative_path = "root/_____padding_file_0_", .length = 2 },
+    };
+    try std.testing.expectEqualDeep(@as([]const PaddingFile, &expected), found);
 }
 
 test "reject path traversal components in torrent paths" {
