@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 16 short seeds, each twice, about 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 22 short seeds, each twice, about 8 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -40,7 +40,7 @@ turns it on. Whoever fixes a bug deletes the switch.
 
 ## What Is Real and What Is Not
 
-Real: the main loop (`src/daemon/main_loop.zig`), sessions, event loop, peer
+Real: the main loop (`src/daemon/main_loop.zig`), sessions, event loop, uTP, peer
 protocol with encryption and PEX, piece logic, hashing, resume database (SQLite
 in `/dev/shm`), tracker executors, DNS code, metadata fetch, API server and
 handlers.
@@ -93,7 +93,18 @@ magnet links. Some dial the daemons, and they never get better.
 
 **Private torrents, PEX, DHT.** One torrent in three is private. With PEX and the
 DHT on, a stranger is known only from there: seeds and DHT nodes (`dht.zig`) tell
-about it for every torrent. The DHT has 3 nodes, fewer than a bucket holds, and uTP stays off.
+about it for every torrent. The DHT has 3 nodes, fewer than a bucket holds.
+
+**uTP** (`utp.zig`). Of 8 daemons, 4 use only TCP, 1 takes both, 1 uses only uTP and
+2 dial only over uTP. With outgoing TCP on, varuna never dials over uTP. The seeds
+have their own implementation of BEP 29, without code of the daemon, and with
+habits of other clients: late ACKs, selective ACKs that are missing, short or longer
+than 40 bytes, an unknown extension, small windows, and sequence numbers that
+soon wrap. Each pair of hosts has a fixed delay. A run loses 0, 1, 3 or 10% of the
+packets; 2% come twice and 3% late, up to 4 times the delay. This stops with the
+other faults. varuna ends a connection after 3 resends and dials again later, so a
+lost connection alone is no failure. Every uTP connection must belong to a peer.
+Some hostile peers dial over uTP.
 
 **v1, v2 and hybrid torrents** (`content.zig`) have their own file trees, piece
 layers and padding files. A hybrid is in both swarms. Magnet links of hybrids
@@ -135,7 +146,7 @@ or a real bug, that makes the check fail.
 | Delete with files | The files are gone at the end | | `file-not-deleted` | see below |
 | IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
 
-**Runs in which nothing happens do not pass.** Each run counts 62 kinds of events
+**Runs in which nothing happens do not pass.** Each run counts 68 kinds of events
 (`World.Counter`): completed downloads, restarts, kills, each fault, each API
 operation, checked files. `--require` fails a batch in which one of them never
 happened.
@@ -292,6 +303,11 @@ stops the daemon at every write.
 | The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
 | Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
 | Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |
+| A peer that sends all of a bad piece and leaves before its hash is known crashes the daemon, over TCP too | fixed | 533, 658 without the fix |
+| A banned peer may connect again over uTP | fixed | 40, 49 without the fix |
+| Over uTP, a peer without encryption is never tried again in plaintext | fixed | 18 without the fix |
+| Files of a deleted torrent that a failed sync lost count as good when it is added again | open | 438 on 9b0d935, `--only 0,1,10` |
+| A piece from before a restart is asked for again | open | 981 on 19e2550 with the fix of the bad piece |
 
 ## What It Cannot Find
 
@@ -307,12 +323,12 @@ stops the daemon at every write.
 
 Roughly by value:
 
-1. uTP.
-2. Web seeds, and seeds with encryption.
-3. SQLite after a power cut, and on a broken or full disk. It is in `/dev/shm`,
+1. Web seeds, and seeds with encryption.
+2. SQLite after a power cut, and on a broken or full disk. It is in `/dev/shm`,
    outside the simulated disk.
-4. Hostile parameters for torrents that exist, other than the upload limit. The
+3. Hostile parameters for torrents that exist, other than the upload limit. The
    right result needs a model of the endpoint.
+4. Simulated peers that download over uTP. Now only daemons do.
 
 ## Ideas That Were Rejected
 

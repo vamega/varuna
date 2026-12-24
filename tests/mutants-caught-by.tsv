@@ -10,6 +10,7 @@ announce-wrong-left	tests.properties.all	links.test.a tracker gets the fields of
 any-spelling-of-all	tests.all	api_categories_test.test.only the exact word all selects every torrent
 api-body-not-awaited	tests.all	rpc_server_sim_test.test.a request that comes during a large answer is answered next
 api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
+bad-piece-blamed-on-empty-slot	tests.all	peer_rules_test.test.a peer that sent all of a bad piece may leave before its hash is known
 ban-only-by-the-last-range	src.root	net.ban_list.test.a range that starts later does not hide a longer one
 banned-peer-kept-on-other-torrents	tests.all	peer_rules_test.test.a banned peer loses its other connections too
 bencode-dict-depth-off1	src.root	torrent.bencode.test.containers may nest to the limit and no deeper
@@ -308,6 +309,7 @@ ut-metadata-negative-piece	tests.all	ut_metadata_buggify_test.test.ut_metadata.d
 utp-64-timeouts	tests.all	utp_link_test.test.each of many silent peers loses its connection
 utp-ack-of-unsent	src.root	net.utp.test.an ACK for what we have not sent is ignored
 utp-backoff-stays	src.root	net.utp.test.an ACK ends the backoff
+utp-banned-peer-accepted	tests.all	utp_peer_test.test.a banned peer cannot connect over uTP
 utp-data-is-duplicate-ack	src.root	net.utp.test.DATA from the peer is no duplicate ACK
 utp-end-not-told	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-end-of-one-hides-another	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
@@ -322,10 +324,13 @@ utp-late-ack-overflow	src.root	net.utp.test.an ACK that is an hour late does not
 utp-late-window	src.root	net.utp.test.a late packet does not bring back an old window
 utp-long-sack-dropped	src.root	net.utp_manager.test.manager takes a selective ACK of any length
 utp-loss-waits-for-timeout	src.root	net.utp.test.packets that later ones overtake are sent again once, and cut the window once
+utp-no-plaintext-retry	tests.all	utp_peer_test.test.a uTP peer without encryption is tried again without, unless encryption is a must
 utp-no-window-probe	src.root	net.utp.test.a closed window is probed with one byte until it opens
 utp-odd-sack-ignored	src.root	net.utp.test.uTP selective ack decode edge cases
 utp-peer-outlives-connection	src.root	io.utp_handler.test.one uTP peer after the other gets our metadata size and bitfield
 utp-pending-waits-for-ack	tests.all	utp_link_test.test.every byte arrives over a bad link, and never late
+utp-plaintext-retry-although-forced	tests.all	utp_peer_test.test.a uTP peer without encryption is tried again without, unless encryption is a must
+utp-plaintext-though-forced	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 utp-probe-ends-connection	src.root	net.utp.test.a closed window is probed with one byte until it opens
 utp-reorder-index-9ed7200	src.root	net.utp.test.reorder buffer delivers buffered packets when gap is filled
 utp-resend-ignores-window	src.root	net.utp.test.after a timeout, the window limits what is sent again
