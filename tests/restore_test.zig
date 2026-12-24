@@ -1106,10 +1106,12 @@ const DaemonWithDht = struct {
         testing.allocator.destroy(self.engine);
     }
 
-    /// The torrents that are searched at once. There are always fewer than 15.
-    fn searchSome(self: DaemonWithDht, searched: *std.AutoHashMap([20]u8, void)) !void {
-        try self.daemon.pass();
-        for (self.engine.active_lookups) |maybe_lookup| {
+    /// Run until `count` torrents have been searched, however fast that goes.
+    /// Nobody answers in these tests, so every search still runs at the end.
+    fn searchSome(self: DaemonWithDht, count: usize, searched: *std.AutoHashMap([20]u8, void)) !void {
+        while (self.engine.searches_running < count) try self.daemon.pass();
+        try testing.expectEqual(count, self.engine.searches_running);
+        for (self.engine.active_lookups.items) |maybe_lookup| {
             const lookup = maybe_lookup orelse continue;
             if (lookup.kind == .get_peers) try searched.put(lookup.target, {});
         }
@@ -1120,7 +1122,9 @@ test "a restart goes on with the DHT searches where the last run ended" {
     var world = try World.init();
     defer world.deinit();
     const arena = world.arena.allocator();
-    var contents: [56]*Content = undefined;
+    const runs = 7;
+    const searches_per_run = 8;
+    var contents: [runs * searches_per_run]*Content = undefined;
     for (&contents, 0..) |*content, i| {
         content.* = try Content.init(arena, try std.fmt.allocPrint(arena, "t{d}", .{i}));
         const uri = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}", .{content.*.hex});
@@ -1139,12 +1143,12 @@ test "a restart goes on with the DHT searches where the last run ended" {
     var searched: std.AutoHashMap([20]u8, void) = .init(testing.allocator);
     defer searched.deinit();
     defer crash_vfs.disarm();
-    for (0..7) |i| {
+    for (0..runs) |i| {
         // Without this, `kill` would save like `stop`.
         if (i % 2 == 1) crash_vfs.arm(std.math.maxInt(u32));
         const run: DaemonWithDht = try .start(&world);
         try testing.expectEqual(contents.len, run.engine.registeredSearchCount());
-        try run.searchSome(&searched);
+        try run.searchSome(searches_per_run, &searched);
         if (i % 2 == 0) {
             run.stop();
             continue;
@@ -1171,7 +1175,7 @@ test "a restart goes on with the DHT searches where the last run ended" {
     try run.daemon.settle();
     run.engine.enabled = true;
     searched.clearRetainingCapacity();
-    try run.searchSome(&searched);
+    try run.searchSome(1, &searched);
     try testing.expect(searched.contains(added.info_hash));
 
     // Nor does one that the user stops and starts.

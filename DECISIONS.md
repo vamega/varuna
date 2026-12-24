@@ -14,6 +14,26 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-24: The DHT Search Speed Follows The Number Of Torrents
+
+Context:
+All DHT searches together sent at most 20 packets per second. With more than about 800 torrents, nodes forgot a torrent before its next turn. libtorrent searches every torrent each 15 minutes and rTorrent each 20, and neither limits what its own searches send.
+
+Decision:
+- The aim is one search for each torrent every 15 minutes. The packets per second follow from the number of torrents.
+- 20 packets per second are always allowed, as before.
+- `network.dht_max_packets_per_second` is the limit. The default is 200, and 1 to 2000 are accepted.
+- A download that wants peers has three turns in 15 minutes and counts as three torrents, so that the others do not wait for it.
+
+Reasoning:
+- 200 packets per second are about 25 KB/s and give 5,000 torrents a turn every 18 minutes, and some 8,000 one every 30 minutes, when nodes forget them.
+- Without a limit, 50,000 torrents would send some 2,500 packets per second to ever new addresses. A NAT router with a small table then drops other connections.
+- More than 2,000 packets per second do not fit in the 16 bits of a transaction ID, because an ID is in use for 15 seconds.
+
+Follow-up triggers:
+- If users report that routers fail with the default, lower it.
+- If someone runs 50,000 public torrents and needs all of them on the DHT, look at several sockets or node IDs.
+
 ### 2026-12-23: Follow the WebAPI of qBittorrent 5.1.4
 
 Context:

@@ -17,35 +17,43 @@ const Lookup = lookup.Lookup;
 const bootstrap = @import("bootstrap.zig");
 const Random = @import("../runtime/random.zig").Random;
 
-/// Maximum number of concurrent lookups.
-const max_lookups: usize = 16;
-
-/// Lookups for torrents that run at once. The others are for the routing table.
-const max_searches_running: usize = max_lookups - 2;
+/// Lookups for the routing table that run at once.
+const max_table_lookups: usize = 16;
 
 /// Packets per second for all torrents together: `get_peers` and
-/// `announce_peer`. A search takes about 45, so 1,700 torrents have a turn in an
-/// hour: 5,000 take 3 hours, and 50,000 take 30. A node forgets an announce
-/// after 30 minutes (BEP 5), so with more than about 800 torrents, peers find
-/// each of them on the DHT only some of the time. 50,000 would need 1,250
-/// packets per second for that. libtorrent sends even more: it searches for
-/// each torrent every 15 minutes. We stay polite, and slow.
-const search_packets_per_second: i64 = 20;
+/// `announce_peer`. The pace follows the number of torrents, so that each has
+/// its turn every 15 minutes, as in libtorrent. This much is always allowed, and
+/// is enough for about 360 torrents.
+const least_packets_per_second: u32 = 20;
+/// The default of `network.dht_max_packets_per_second`, enough for about 3,600
+/// torrents. A node forgets an announce after 30 minutes (BEP 5), so with more
+/// than about 8,000, peers find each of them on the DHT only some of the time.
+pub const default_max_packets_per_second: u32 = 200;
+/// Queries of 15 seconds must have different transaction IDs, which have 16
+/// bits.
+pub const highest_max_packets_per_second: u32 = 2_000;
+
+/// A search takes about 45, and some more if many nodes do not answer.
+const packets_per_search = 50;
+
+/// Packets that searches may save up while they wait for answers.
+const max_saved_packets = 2 * least_packets_per_second;
 
 /// Shortest time between two searches for a torrent. libtorrent has 15 minutes
 /// for all of them.
 const search_interval_secs: i64 = 15 * 60;
 /// The same for one that has no peers to download from.
 const wanting_interval_secs: i64 = 5 * 60;
+const turns_of_wanting: usize = @divExact(search_interval_secs, wanting_interval_secs);
 
-/// Maximum pending outbound queries.
-const max_pending: usize = 256;
+/// Maximum pending outbound queries. Half of the transaction IDs.
+const max_pending: usize = 1 << 15;
 
 /// Maximum queued outbound UDP packets waiting for the event loop.
 const max_send_queue: usize = 512;
 
 /// Maximum queued peer-result batches waiting for the event loop.
-const max_peer_result_queue: usize = 128;
+const max_peer_result_queue: usize = 512;
 
 /// Query timeout in seconds.
 const query_timeout_secs: i64 = 15;
@@ -80,6 +88,81 @@ const PendingQuery = struct {
     /// What that lookup is for. Its slot may have another one by now.
     lookup_target: NodeId = @splat(0),
     method: krpc.Method,
+};
+
+/// The queries that wait for an answer. Transaction IDs are given one after the
+/// other, so a query is at the place of its ID, and the oldest one comes first.
+/// That makes it cheap to find an answered one, and those that time out.
+const PendingQueries = struct {
+    /// The length is a power of two.
+    slots: []?PendingQuery = &.{},
+    count: usize = 0,
+    /// No query has an earlier transaction ID.
+    first: u16 = 0,
+
+    const first_length = 64;
+
+    fn deinit(self: *PendingQueries, allocator: std.mem.Allocator) void {
+        allocator.free(self.slots);
+    }
+
+    fn at(self: *PendingQueries, transaction_id: u16) *?PendingQuery {
+        return &self.slots[transaction_id & (self.slots.len - 1)];
+    }
+
+    /// The ID must come after that of the query before.
+    fn add(self: *PendingQueries, allocator: std.mem.Allocator, query: PendingQuery) error{ OutOfMemory, TooManyQueries }!void {
+        if (self.count == 0) self.first = query.transaction_id;
+        while (query.transaction_id -% self.first >= self.slots.len) {
+            if (self.slots.len > 0 and self.at(self.first).* == null) {
+                self.first +%= 1;
+            } else try self.grow(allocator);
+        }
+        self.at(query.transaction_id).* = query;
+        self.count += 1;
+    }
+
+    fn grow(self: *PendingQueries, allocator: std.mem.Allocator) !void {
+        if (self.slots.len >= max_pending) return error.TooManyQueries;
+        const old = self.*;
+        self.slots = try allocator.alloc(?PendingQuery, @max(first_length, 2 * old.slots.len));
+        @memset(self.slots, null);
+        for (old.slots) |maybe_query| if (maybe_query) |query| {
+            self.at(query.transaction_id).* = query;
+        };
+        allocator.free(old.slots);
+    }
+
+    fn remove(self: *PendingQueries, transaction_id: u16, sender: net.Address) ?PendingQuery {
+        if (self.slots.len == 0) return null;
+        const slot = self.at(transaction_id);
+        const query = slot.* orelse return null;
+        if (query.transaction_id != transaction_id or !address.addressEql(&query.target_addr, &sender)) return null;
+        slot.* = null;
+        self.count -= 1;
+        return query;
+    }
+
+    /// The next query that was sent too long ago.
+    fn removeExpired(self: *PendingQueries, now: i64) ?PendingQuery {
+        while (self.count > 0) : (self.first +%= 1) {
+            const slot = self.at(self.first);
+            const query = slot.* orelse continue;
+            if (query.sent_at > now) self.restart(now);
+            if (now -| query.sent_at < query_timeout_secs) return null;
+            slot.* = null;
+            self.count -= 1;
+            return query;
+        }
+        return null;
+    }
+
+    /// The clock was set back.
+    fn restart(self: *PendingQueries, now: i64) void {
+        for (self.slots) |*slot| if (slot.*) |*query| {
+            query.sent_at = @min(query.sent_at, now);
+        };
+    }
 };
 
 /// A torrent, or one swarm of a hybrid one, that is searched again and again.
@@ -336,8 +419,13 @@ pub const DhtEngine = struct {
     table: RoutingTable,
     tokens: TokenManager,
     next_txn_id: u16 = 1,
-    pending: [max_pending]?PendingQuery = @as([max_pending]?PendingQuery, @splat(null)),
-    active_lookups: [max_lookups]?*Lookup = @as([max_lookups]?*Lookup, @splat(null)),
+    pending: PendingQueries = .{},
+    /// A lookup keeps its index until it ends.
+    active_lookups: std.ArrayList(?*Lookup) = .empty,
+    /// How many of them are for torrents.
+    searches_running: usize = 0,
+    /// Lookups that may have something to do, those that waited longest first.
+    ready_lookups: std.DoublyLinkedList = .{},
     /// Outbound packet queue. The event loop drains this via dhtDrainSendQueue.
     send_queue: std.ArrayList(OutboundPacket),
     /// Peer results from completed get_peers lookups.
@@ -366,9 +454,15 @@ pub const DhtEngine = struct {
     turns_given: u64 = 0,
     /// New torrents take only every second turn when others wait longer.
     last_turn_was_new: bool = false,
-    /// Packets that searches may still send. See `search_packets_per_second`.
-    packets_left: i64 = 0,
-    packets_left_time: i64 = 0,
+    /// How many of `searches` are in the queue `wanting`.
+    wanting_count: usize = 0,
+    /// Set from `network.dht_max_packets_per_second`.
+    max_packets_per_second: u32 = default_max_packets_per_second,
+    /// Thousandths of the packets that searches may still send.
+    credit: i64 = 0,
+    credit_time_ms: i64 = 0,
+    /// Packets that searches may still send in this pass of the event loop.
+    pass_packets_left: i64 = 0,
     /// Timing.
     last_refresh_check: i64 = 0,
     last_save_time: i64 = 0,
@@ -411,7 +505,7 @@ pub const DhtEngine = struct {
 
         var active_count: usize = 0;
         var active_lookup_for_hash = false;
-        for (self.active_lookups) |maybe_lookup| {
+        for (self.active_lookups.items) |maybe_lookup| {
             if (maybe_lookup) |lk| {
                 active_count += 1;
                 if (hash) |h| {
@@ -422,11 +516,6 @@ pub const DhtEngine = struct {
             }
         }
 
-        var pending_count: usize = 0;
-        for (self.pending) |pending| {
-            if (pending != null) pending_count += 1;
-        }
-
         return .{
             .enabled = self.enabled,
             .bootstrapped = self.bootstrapped,
@@ -435,7 +524,7 @@ pub const DhtEngine = struct {
             .registered_searches = self.searches.count(),
             .registered_searches_done = done_count,
             .active_lookups = active_count,
-            .pending_queries = pending_count,
+            .pending_queries = self.pending.count,
             .send_queue_len = self.send_queue.items.len,
             .peer_result_queue_len = self.peer_results.items.len,
             .search_registered = search_registered,
@@ -484,14 +573,10 @@ pub const DhtEngine = struct {
     }
 
     /// Heap-allocate and initialize a DhtEngine without placing a large
-    /// (~1 MB) struct value on the caller's stack. DhtEngine contains:
+    /// struct value on the caller's stack. DhtEngine contains:
     ///   - RoutingTable: 160 KBuckets × 8 NodeInfos = ~183 KB
-    ///   - pending[256]?PendingQuery = ~39 KB
-    ///   - historical active_lookups[16]?Lookup payloads were ~688 KB
-    /// Assigning these as struct literals would create large stack temporaries.
-    /// Instead we initialize each field individually via pointer dereference,
-    /// and use explicit loops for the large arrays so Zig writes directly
-    /// into the heap allocation.
+    /// Assigning it as a struct literal would create a large stack temporary.
+    /// Instead we initialize each field individually via pointer dereference.
     pub fn create(allocator: std.mem.Allocator, random: *Random, own_id: NodeId) !*DhtEngine {
         const self = try allocator.create(DhtEngine);
         self.allocator = allocator;
@@ -507,10 +592,10 @@ pub const DhtEngine = struct {
         }
         self.tokens = TokenManager.init(random);
         self.next_txn_id = 1;
-        // Initialize nullable arrays via explicit loops to avoid ~38 KB / ~688 KB
-        // stack temporaries that would arise from array-literal assignment.
-        for (&self.pending) |*p| p.* = null;
-        for (&self.active_lookups) |*l| l.* = null;
+        self.pending = .{};
+        self.active_lookups = .empty;
+        self.searches_running = 0;
+        self.ready_lookups = .{};
         self.send_queue = std.ArrayList(OutboundPacket).empty;
         self.peer_results = std.ArrayList(PeerResult).empty;
         self.peer_store = PeerStore.init(allocator);
@@ -526,8 +611,11 @@ pub const DhtEngine = struct {
         self.queues = .initFill(.{});
         self.turns_given = 0;
         self.last_turn_was_new = false;
-        self.packets_left = 0;
-        self.packets_left_time = 0;
+        self.wanting_count = 0;
+        self.max_packets_per_second = default_max_packets_per_second;
+        self.credit = 0;
+        self.credit_time_ms = 0;
+        self.pass_packets_left = 0;
         self.last_refresh_check = 0;
         self.last_save_time = 0;
         self.enabled = true;
@@ -535,12 +623,9 @@ pub const DhtEngine = struct {
     }
 
     pub fn deinit(self: *DhtEngine) void {
-        for (&self.active_lookups) |*slot| {
-            if (slot.*) |lk| {
-                self.allocator.destroy(lk);
-                slot.* = null;
-            }
-        }
+        for (self.active_lookups.items) |maybe_lookup| if (maybe_lookup) |lk| self.allocator.destroy(lk);
+        self.active_lookups.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
         for (self.peer_results.items) |result| {
             self.allocator.free(result.peers);
         }
@@ -584,7 +669,7 @@ pub const DhtEngine = struct {
         // Check for query timeouts
         self.checkTimeouts(now);
 
-        self.refillPackets(now);
+        self.addCredit();
 
         // Drive active lookups forward
         self.driveLookups(now);
@@ -592,7 +677,7 @@ pub const DhtEngine = struct {
         // A bootstrap ends with its lookups. If it found few nodes, there may be
         // no more, as in a private DHT. They are searched as they are.
         if (self.bootstrap_pending) {
-            const has_active = for (self.active_lookups) |lk| {
+            const has_active = for (self.active_lookups.items) |lk| {
                 if (lk != null) break true;
             } else false;
             if (!has_active) {
@@ -621,20 +706,39 @@ pub const DhtEngine = struct {
         if (self.bootstrapped) self.startSearches(now);
     }
 
-    fn refillPackets(self: *DhtEngine, now: i64) void {
+    /// So many that each torrent can have a turn every `search_interval_secs`,
+    /// also when those that want peers have `turns_of_wanting` in that time.
+    fn packetsPerSecond(self: *const DhtEngine) u32 {
+        const turns = self.searches.count() + (turns_of_wanting - 1) * self.wanting_count;
+        const wanted = turns * packets_per_search / @as(usize, search_interval_secs);
+        return @intCast(@min(@max(wanted, least_packets_per_second), self.max_packets_per_second));
+    }
+
+    /// The packets go out in small groups, a few in each pass of the event loop,
+    /// which come at least every tenth of a second.
+    fn addCredit(self: *DhtEngine) void {
+        const now_ms = self.clock.nowMs();
         // The clock may go back.
-        const elapsed = std.math.clamp(now -| self.packets_left_time, 0, 2);
-        self.packets_left_time = now;
-        self.packets_left = @min(self.packets_left + elapsed * search_packets_per_second, 2 * search_packets_per_second);
+        const elapsed = std.math.clamp(now_ms -| self.credit_time_ms, 0, 2 * std.time.ms_per_s);
+        self.credit_time_ms = now_ms;
+        const rate = self.packetsPerSecond();
+        self.pass_packets_left = rate / 10 + lookup.alpha;
+        const most = @max(max_saved_packets, self.pass_packets_left);
+        self.credit = @min(self.credit + elapsed * rate, most * 1000);
+    }
+
+    /// Whether a search may ask some nodes now, or announce us.
+    fn hasCredit(self: *const DhtEngine) bool {
+        return self.pass_packets_left > 0 and self.credit >= @as(i64, lookup.alpha) * 1000;
+    }
+
+    fn spendCredit(self: *DhtEngine) void {
+        self.credit -= 1000;
+        self.pass_packets_left -= 1;
     }
 
     fn startSearches(self: *DhtEngine, now: i64) void {
-        var running: usize = 0;
-        for (self.active_lookups) |maybe_lookup| {
-            const lk = maybe_lookup orelse continue;
-            if (lk.kind == .get_peers) running += 1;
-        }
-        while (running < max_searches_running and self.packets_left >= lookup.alpha) : (running += 1) {
+        while (self.searches_running < maxSearchesRunning(self.packetsPerSecond()) and self.hasCredit()) {
             const search = self.nextSearch(now) orelse return;
             self.getPeers(search.hash) catch |err| {
                 log.debug("getPeers for {x} failed: {s}", .{ search.hash[0..4].*, @errorName(err) });
@@ -644,6 +748,12 @@ pub const DhtEngine = struct {
             search.was_searched = true;
             self.enqueue(search, if (search.wants_peers) .wanting else .rest, now);
         }
+    }
+
+    /// Usually fewer are enough to spend the packets, but a search may have to
+    /// wait 15 seconds for nodes that are gone.
+    fn maxSearchesRunning(packets_per_second: u32) usize {
+        return @max(8, packets_per_second * 3 / 4);
     }
 
     /// Whose turn it is, if anyone may be searched now.
@@ -691,11 +801,13 @@ pub const DhtEngine = struct {
     fn joinQueue(self: *DhtEngine, search: *Search, queue: Search.Queue, waiting_since: i64) void {
         self.turns_given += 1;
         search.queue = queue;
+        self.wanting_count += @intFromBool(queue == .wanting);
         var place = self.queues.getPtr(queue).getEntryFor(.{ .waiting_since = waiting_since, .number = self.turns_given });
         place.set(&search.node);
     }
 
     fn leaveQueue(self: *DhtEngine, search: *Search) void {
+        self.wanting_count -= @intFromBool(search.queue == .wanting);
         var place = self.queues.getPtr(search.queue).getEntryForExisting(&search.node);
         place.set(null);
     }
@@ -781,11 +893,9 @@ pub const DhtEngine = struct {
             self.leaveQueue(entry.value);
             self.allocator.destroy(entry.value);
         }
-        for (&self.active_lookups) |*slot| {
-            const lk = slot.* orelse continue;
-            if (lk.kind != .get_peers or !std.mem.eql(u8, &lk.target, &hash)) continue;
-            self.allocator.destroy(lk);
-            slot.* = null;
+        for (self.active_lookups.items, 0..) |maybe_lookup, index| {
+            const lk = maybe_lookup orelse continue;
+            if (lk.kind == .get_peers and std.mem.eql(u8, &lk.target, &hash)) self.endLookup(index);
         }
     }
 
@@ -820,22 +930,13 @@ pub const DhtEngine = struct {
         if (!self.enabled) return error.DhtDisabled;
 
         // Skip if a lookup for this hash is already active
-        for (0..max_lookups) |i| {
-            if (self.active_lookups[i]) |lk| {
-                if (std.mem.eql(u8, &lk.target, &info_hash)) return;
-            }
+        for (self.active_lookups.items) |maybe_lookup| {
+            const lk = maybe_lookup orelse continue;
+            if (std.mem.eql(u8, &lk.target, &info_hash)) return;
         }
 
-        // Find a free lookup slot
-        const idx = for (0..max_lookups) |i| {
-            if (self.active_lookups[i] == null) break i;
-        } else return error.TooManyLookups;
-
-        const lk = try self.createSeededLookup(info_hash, .get_peers);
-        errdefer self.allocator.destroy(lk);
-        if (lk.candidate_count == 0) return error.NoNodes;
-        self.active_lookups[idx] = lk;
-        self.sendLookupQueries(idx);
+        const index = try self.beginLookup(info_hash, .get_peers);
+        self.sendLookupQueries(index);
     }
 
     /// Announce soon that we have a torrent on this port. A search does it when
@@ -1082,6 +1183,10 @@ pub const DhtEngine = struct {
         };
         self.last_answer = now;
 
+        // The node came back with a new ID, or never had this one.
+        const is_other = !std.mem.eql(u8, &r.sender_id, &pending.target_id);
+        if (is_other) self.table.markFailed(pending.target_id);
+
         // Mark node as good in routing table
         self.table.markResponded(r.sender_id, now);
 
@@ -1153,12 +1258,15 @@ pub const DhtEngine = struct {
                 parseCompactPeers(raw, .v6, &peer_addrs, &peer_count);
             }
 
+            // Else the lookup waits for it forever.
+            if (is_other) lk.markFailed(pending.target_id);
             lk.handleResponse(
                 r.sender_id,
                 if (new_node_count > 0) new_nodes_buf[0..new_node_count] else null,
                 if (peer_count > 0) peer_addrs[0..peer_count] else null,
                 r.token,
             );
+            self.noteReady(pending.lookup_idx.?);
             if (peer_count > 0) {
                 self.emitPeerResultCopy(lk.target, peer_addrs[0..peer_count]);
             }
@@ -1173,17 +1281,34 @@ pub const DhtEngine = struct {
     // ── Lookup driving ──────────────────────────────────
 
     fn driveLookups(self: *DhtEngine, now: i64) void {
-        for (0..max_lookups) |i| {
-            const lk = self.active_lookups[i] orelse continue;
-            if (lk.isDone() or self.isGoodEnough(lk, now)) {
-                self.completeLookup(i, now);
-                continue;
-            }
+        const last = self.ready_lookups.last orelse return;
+        var is_last = false;
+        while (!is_last) {
+            const node = self.ready_lookups.popFirst().?;
+            is_last = node == last;
+            const lk: *Lookup = @fieldParentPtr("ready_node", node);
+            lk.is_ready = false;
+            const index = lk.index;
             // Nobody is passed over for long: a new search begins only when
             // packets are left after all that run have sent theirs.
-            if (lk.kind == .get_peers and self.packets_left < lookup.alpha) continue;
-            self.sendLookupQueries(i);
+            if (lk.kind == .get_peers and !self.hasCredit()) {
+                self.noteReady(index);
+                continue;
+            }
+            if (lk.isDone() or self.isGoodEnough(lk, now)) {
+                self.completeLookup(index);
+                continue;
+            }
+            self.sendLookupQueries(index);
         }
+    }
+
+    /// This lookup has an answer, or could not send all it wanted.
+    fn noteReady(self: *DhtEngine, index: usize) void {
+        const lk = self.active_lookups.items[index].?;
+        if (lk.is_ready) return;
+        lk.is_ready = true;
+        self.ready_lookups.append(&lk.ready_node);
     }
 
     /// The nodes that are closest to a torrent know its peers. Nodes farther
@@ -1197,12 +1322,12 @@ pub const DhtEngine = struct {
 
     /// The lookup that sent a query, if it still runs.
     fn lookupOf(self: *DhtEngine, query: *const PendingQuery) ?*Lookup {
-        const lk = self.active_lookups[query.lookup_idx orelse return null] orelse return null;
+        const lk = self.active_lookups.items[query.lookup_idx orelse return null] orelse return null;
         return if (std.mem.eql(u8, &lk.target, &query.lookup_target)) lk else null;
     }
 
     fn sendLookupQueries(self: *DhtEngine, lookup_idx: usize) void {
-        const lk = self.active_lookups[lookup_idx] orelse return;
+        const lk = self.active_lookups.items[lookup_idx] orelse return;
         var buf: [lookup.alpha]NodeInfo = undefined;
         const count = lk.nextToQuery(&buf);
 
@@ -1227,17 +1352,20 @@ pub const DhtEngine = struct {
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
                 lk.markPending(info.id);
+                for (buf[i + 1 .. count]) |other| lk.markPending(other.id);
+                self.noteReady(lookup_idx);
                 break;
             }
-            if (lk.kind == .get_peers) self.packets_left -= 1;
+            if (lk.kind == .get_peers) self.spendCredit();
             self.queueSend(pkt_buf[0..len], info.address);
         }
+        if (lk.isDone()) self.noteReady(lookup_idx);
     }
 
     /// Like sendLookupQueries but sends to ALL candidates (up to K=8),
     /// not just alpha=3. Used during bootstrap to maximize initial discovery.
     fn sendLookupQueriesAll(self: *DhtEngine, lookup_idx: usize) void {
-        const lk = self.active_lookups[lookup_idx] orelse return;
+        const lk = self.active_lookups.items[lookup_idx] orelse return;
 
         // Query all candidates, not just alpha
         var buf: [routing_table.K]NodeInfo = undefined;
@@ -1263,14 +1391,17 @@ pub const DhtEngine = struct {
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
                 lk.markPending(info.id);
+                for (buf[i + 1 .. count]) |other| lk.markPending(other.id);
+                self.noteReady(lookup_idx);
                 break;
             }
             self.queueSend(pkt_buf[0..len], info.address);
         }
+        if (lk.isDone()) self.noteReady(lookup_idx);
     }
 
-    fn completeLookup(self: *DhtEngine, idx: usize, now: i64) void {
-        const lk = self.active_lookups[idx] orelse return;
+    fn completeLookup(self: *DhtEngine, idx: usize) void {
+        const lk = self.active_lookups.items[idx] orelse return;
 
         if (lk.kind == .get_peers) {
             const peers = lk.getPeers();
@@ -1291,7 +1422,7 @@ pub const DhtEngine = struct {
                     tok,
                     true, // implied_port
                 ) catch continue;
-                self.packets_left -= 1;
+                self.spendCredit();
                 self.queueSend(buf[0..len], closest[i].address);
             }
 
@@ -1302,9 +1433,7 @@ pub const DhtEngine = struct {
             });
         }
 
-        _ = now;
-        self.allocator.destroy(lk);
-        self.active_lookups[idx] = null;
+        self.endLookup(idx);
     }
 
     // ── Bootstrap ───────────────────────────────────────
@@ -1328,22 +1457,13 @@ pub const DhtEngine = struct {
         };
 
         for (targets) |target| {
-            const idx = for (0..max_lookups) |i| {
-                if (self.active_lookups[i] == null) break i;
-            } else break;
-
-            const lk = self.createSeededLookup(target, .find_node) catch {
-                log.warn("DHT bootstrap lookup allocation failed", .{});
+            const idx = self.beginLookup(target, .find_node) catch |err| {
+                log.debug("no DHT bootstrap lookup: {s}", .{@errorName(err)});
                 break;
             };
-            if (lk.candidate_count > 0) {
-                self.active_lookups[idx] = lk;
-                // Send to ALL candidates during bootstrap (not just alpha=3)
-                // to maximize the number of nodes discovered in parallel.
-                self.sendLookupQueriesAll(idx);
-            } else {
-                self.allocator.destroy(lk);
-            }
+            // Send to ALL candidates during bootstrap (not just alpha=3)
+            // to maximize the number of nodes discovered in parallel.
+            self.sendLookupQueriesAll(idx);
         }
     }
 
@@ -1391,36 +1511,21 @@ pub const DhtEngine = struct {
         // Generate a random ID in the bucket range and do a find_node
         const target = node_id.randomIdInBucket(self.random, self.own_id, bucket_idx);
 
-        const idx = for (0..max_lookups) |i| {
-            if (self.active_lookups[i] == null) break i;
-        } else return;
-
-        const lk = self.createSeededLookup(target, .find_node) catch {
-            log.warn("DHT refresh lookup allocation failed", .{});
+        const idx = self.beginLookup(target, .find_node) catch |err| {
+            log.debug("no DHT refresh lookup: {s}", .{@errorName(err)});
             return;
         };
-        if (lk.candidate_count > 0) {
-            self.active_lookups[idx] = lk;
-            self.sendLookupQueries(idx);
-        } else {
-            self.allocator.destroy(lk);
-        }
+        self.sendLookupQueries(idx);
     }
 
     // ── Timeout handling ────────────────────────────────
 
     fn checkTimeouts(self: *DhtEngine, now: i64) void {
-        for (&self.pending) |*slot| {
-            if (slot.*) |pending| {
-                if (now - pending.sent_at >= query_timeout_secs) {
-                    // Mark as failed in routing table
-                    self.table.markFailed(pending.target_id);
-
-                    if (self.lookupOf(&pending)) |lk| lk.markFailed(pending.target_id);
-
-                    slot.* = null;
-                }
-            }
+        while (self.pending.removeExpired(now)) |query| {
+            self.table.markFailed(query.target_id);
+            const lk = self.lookupOf(&query) orelse continue;
+            lk.markFailed(query.target_id);
+            self.noteReady(query.lookup_idx.?);
         }
     }
 
@@ -1472,38 +1577,48 @@ pub const DhtEngine = struct {
         return id;
     }
 
-    fn createSeededLookup(self: *DhtEngine, target: NodeId, kind: Lookup.Kind) !*Lookup {
+    /// Start a lookup from the nodes that we know. Returns its index in
+    /// `active_lookups`.
+    fn beginLookup(self: *DhtEngine, target: NodeId, kind: Lookup.Kind) !usize {
+        const running = self.active_lookups.items;
+        const index = std.mem.findScalar(?*Lookup, running, null) orelse running.len;
+        if (kind == .find_node) {
+            var active: usize = 0;
+            for (running) |lk| active += @intFromBool(lk != null);
+            if (active - self.searches_running >= max_table_lookups) return error.TooManyLookups;
+        }
+        if (index == running.len) try self.active_lookups.append(self.allocator, null);
+
         const lk = try self.allocator.create(Lookup);
+        errdefer self.allocator.destroy(lk);
         lk.* = Lookup.init(target, kind);
+        lk.index = index;
         lk.seed(&self.table);
-        return lk;
+        if (lk.candidate_count == 0) return error.NoNodes;
+        self.active_lookups.items[index] = lk;
+        self.searches_running += @intFromBool(kind == .get_peers);
+        return index;
+    }
+
+    fn endLookup(self: *DhtEngine, index: usize) void {
+        const lk = self.active_lookups.items[index].?;
+        self.searches_running -= @intFromBool(lk.kind == .get_peers);
+        if (lk.is_ready) self.ready_lookups.remove(&lk.ready_node);
+        self.allocator.destroy(lk);
+        self.active_lookups.items[index] = null;
     }
 
     fn addPending(self: *DhtEngine, query: PendingQuery) bool {
-        for (&self.pending) |*slot| {
-            if (slot.* == null) {
-                slot.* = query;
-                return true;
-            }
-        }
-        log.warn("DHT pending query table full", .{});
-        return false;
+        self.pending.add(self.allocator, query) catch |err| {
+            log.warn("cannot wait for one more DHT answer: {s}", .{@errorName(err)});
+            return false;
+        };
+        return true;
     }
 
     fn findAndRemovePending(self: *DhtEngine, txn_id_bytes: []const u8, sender: net.Address) ?PendingQuery {
         if (txn_id_bytes.len != 2) return null;
-        const txn_id = std.mem.readInt(u16, txn_id_bytes[0..2], .big);
-
-        for (&self.pending) |*slot| {
-            if (slot.*) |pending| {
-                if (pending.transaction_id == txn_id and address.addressEql(&pending.target_addr, &sender)) {
-                    const result = pending;
-                    slot.* = null;
-                    return result;
-                }
-            }
-        }
-        return null;
+        return self.pending.remove(std.mem.readInt(u16, txn_id_bytes[0..2], .big), sender);
     }
 };
 
@@ -1773,17 +1888,15 @@ test "DHT lookup does not queue untracked packet when pending table is full" {
     defer engine.deinit();
 
     const now = Clock.realClock().now();
-    for (&engine.pending, 0..) |*slot, i| {
-        var id: NodeId = @as([20]u8, @splat(0));
-        id[19] = @intCast(i % 251);
-        slot.* = .{
-            .transaction_id = @intCast(i + 1),
-            .target_id = id,
+    for (0..max_pending) |i| {
+        try std.testing.expect(engine.addPending(.{
+            .transaction_id = engine.allocTxnId(),
+            .target_id = @splat(0),
             .target_addr = net.Address.initIp4(.{ 10, 0, 0, @intCast(i % 250 + 1) }, 6881),
             .sent_at = now,
             .lookup_idx = 0,
             .method = .get_peers,
-        };
+        }));
     }
 
     const info = NodeInfo{
@@ -1793,13 +1906,13 @@ test "DHT lookup does not queue untracked packet when pending table is full" {
     const lk = try allocator.create(Lookup);
     lk.* = Lookup.init(node_id.generateRandom(&rng), .get_peers);
     lk.seedNodes(&.{info});
-    engine.active_lookups[0] = lk;
+    try engine.active_lookups.append(allocator, lk);
 
     engine.sendLookupQueries(0);
     try std.testing.expectEqual(@as(usize, 0), engine.send_queue.items.len);
 
     var retry_buf: [lookup.alpha]NodeInfo = undefined;
-    try std.testing.expectEqual(@as(u8, 1), engine.active_lookups[0].?.nextToQuery(&retry_buf));
+    try std.testing.expectEqual(@as(u8, 1), engine.active_lookups.items[0].?.nextToQuery(&retry_buf));
 }
 
 test "DHT lookup keeps successfully queued query outstanding" {
@@ -1815,20 +1928,16 @@ test "DHT lookup keeps successfully queued query outstanding" {
     const lk = try allocator.create(Lookup);
     lk.* = Lookup.init(node_id.generateRandom(&rng), .get_peers);
     lk.seedNodes(&.{info});
-    engine.active_lookups[0] = lk;
+    try engine.active_lookups.append(allocator, lk);
 
     engine.sendLookupQueries(0);
     try std.testing.expectEqual(@as(usize, 1), engine.send_queue.items.len);
 
-    var pending_count: usize = 0;
-    for (engine.pending) |slot| {
-        if (slot != null) pending_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), pending_count);
+    try std.testing.expectEqual(1, engine.pending.count);
 
     var retry_buf: [lookup.alpha]NodeInfo = undefined;
-    try std.testing.expectEqual(@as(u8, 0), engine.active_lookups[0].?.nextToQuery(&retry_buf));
-    try std.testing.expect(!engine.active_lookups[0].?.isDone());
+    try std.testing.expectEqual(@as(u8, 0), engine.active_lookups.items[0].?.nextToQuery(&retry_buf));
+    try std.testing.expect(!engine.active_lookups.items[0].?.isDone());
 }
 
 test "DHT peer result queue is bounded and batch drained" {
@@ -1992,7 +2101,7 @@ test "DhtEngine announcePeer fans out to v1 and v2 hashes" {
     // Two active lookups should now be running, one for each hash.
     var v1_seen = false;
     var v2_seen = false;
-    for (engine.active_lookups) |lk| {
+    for (engine.active_lookups.items) |lk| {
         if (lk) |l| {
             if (std.mem.eql(u8, &l.target, &v1_hash)) v1_seen = true;
             if (std.mem.eql(u8, &l.target, &v2_truncated)) v2_seen = true;
@@ -2024,7 +2133,7 @@ test "DhtEngine get_peers starts lookup" {
 
     // Should have an active lookup and queued some packets
     var has_lookup = false;
-    for (engine.active_lookups) |lk| {
+    for (engine.active_lookups.items) |lk| {
         if (lk != null) {
             has_lookup = true;
             break;
@@ -2032,4 +2141,84 @@ test "DhtEngine get_peers starts lookup" {
     }
     try std.testing.expect(has_lookup);
     try std.testing.expect(engine.send_queue.items.len > 0);
+}
+
+fn testQuery(id: u16, sent_at: i64) PendingQuery {
+    return .{
+        .transaction_id = id,
+        .target_id = @splat(1),
+        .target_addr = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        .sent_at = sent_at,
+        .lookup_idx = null,
+        .method = .ping,
+    };
+}
+
+test "queries are found while their number grows and the IDs start again" {
+    const allocator = std.testing.allocator;
+    var queries: PendingQueries = .{};
+    defer queries.deinit(allocator);
+    const sender = testQuery(0, 0).target_addr;
+    var id: u16 = 65_000;
+    // Every fourth node is gone, and the others answer after a while.
+    for (0..5000) |i| {
+        try queries.add(allocator, testQuery(id, 100));
+        id +%= 1;
+        if (i < 300 or i % 4 == 0) continue;
+        const answered = id -% 300;
+        const query = queries.remove(answered, sender);
+        try std.testing.expect(query == null or query.?.transaction_id == answered);
+        try std.testing.expect(queries.remove(answered, sender) == null);
+    }
+    const left = queries.count;
+    try std.testing.expect(left > 1000);
+    try std.testing.expect(queries.remove(id -% 1, net.Address.initIp4(.{ 10, 0, 0, 2 }, 6881)) == null);
+    try std.testing.expect(queries.remove(id, sender) == null);
+    try std.testing.expect(queries.removeExpired(100 + query_timeout_secs - 1) == null);
+    var expired: usize = 0;
+    while (queries.removeExpired(100 + query_timeout_secs)) |_| expired += 1;
+    try std.testing.expectEqual(left, expired);
+    // Few that wait need no more room when others were answered.
+    const length = queries.slots.len;
+    for (0..20_000) |i| {
+        try queries.add(allocator, testQuery(id, 200));
+        if (i > 0) try std.testing.expect(queries.remove(id -% 1, sender) != null);
+        id +%= 1;
+    }
+    try std.testing.expectEqual(length, queries.slots.len);
+}
+
+test "queries still time out when the clock is set back" {
+    const allocator = std.testing.allocator;
+    var queries: PendingQueries = .{};
+    defer queries.deinit(allocator);
+    try queries.add(allocator, testQuery(1, 10_000));
+    try queries.add(allocator, testQuery(2, 10_001));
+    try std.testing.expect(queries.removeExpired(50) == null);
+    try std.testing.expect(queries.removeExpired(50 + query_timeout_secs) != null);
+    try std.testing.expect(queries.removeExpired(50 + query_timeout_secs) != null);
+    try std.testing.expect(queries.removeExpired(50 + query_timeout_secs) == null);
+}
+
+test "a search ends when a node answers with another ID" {
+    const allocator = std.testing.allocator;
+    var rng = Random.simRandom(0x31);
+    var engine = DhtEngine.init(allocator, &rng, node_id.generateRandom(&rng));
+    defer engine.deinit();
+    engine.clock = .simAtSecs(1_000_000);
+    const node: NodeInfo = .{ .id = @splat(1), .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881) };
+    _ = engine.table.addNode(node, engine.clock.now());
+    try engine.getPeers(@splat(0xAA));
+    try std.testing.expectEqual(1, engine.searches_running);
+
+    var transaction: [2]u8 = undefined;
+    std.mem.writeInt(u16, &transaction, engine.next_txn_id - 1, .big);
+    var buf: [500]u8 = undefined;
+    const len = try krpc.encodeGetPeersResponseFull(&buf, &transaction, @splat(2), "token", null, null, null, null);
+    engine.handleIncoming(buf[0..len], node.address);
+    for (0..3) |_| {
+        engine.clock.advance(1);
+        engine.tick(engine.clock.now());
+    }
+    try std.testing.expectEqual(0, engine.searches_running);
 }

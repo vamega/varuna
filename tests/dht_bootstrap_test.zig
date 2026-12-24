@@ -96,7 +96,7 @@ const Harness = struct {
     }
 
     fn answer(self: *Harness) !void {
-        for (self.engine.pending) |maybe_query| {
+        for (self.engine.pending.slots) |maybe_query| {
             const query = maybe_query orelse continue;
             const node = @as([4]u8, @bitCast(query.target_addr.in.sa.addr))[3];
             if (query.method == .ping and node == 1 and query.sent_at == self.now) try self.asked.append(a, self.now);

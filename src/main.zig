@@ -466,6 +466,7 @@ fn initDht(
             return state;
         };
         state.engine = engine;
+        engine.max_packets_per_second = cfg.network.dht_max_packets_per_second;
 
         // Load persisted routing table nodes — skip slow bootstrap if we have enough
         if (state.persist) |*dp| {
