@@ -6,9 +6,10 @@
 //! restart, both must have the same torrents, and the download must go on from
 //! where it was.
 //! Nobody adds or checks a torrent again, so a download that ends proves that
-//! the seeder came back as a seeder.
+//! the seeder came back as a seeder. On Linux each epoll backend has a turn too.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const thread = @import("thread_compat");
@@ -32,12 +33,12 @@ const Daemon = struct {
     process: Shell.ManagedProcess,
     sid: []const u8,
 
-    fn start(shell: *Shell, work_dir: []const u8, name: []const u8) !Daemon {
+    fn start(shell: *Shell, work_dir: []const u8, name: []const u8, backend: []const u8) !Daemon {
         const dir = try shell.path(&.{ work_dir, name });
         const data_dir = try shell.path(&.{ dir, "data" });
         try shell.makePath(data_dir);
         const ports: harness.DaemonPorts = .{ .peer = try shell.ports.take(), .api = try shell.ports.take() };
-        try harness.writeDaemonConfig(shell, dir, .{ .data_dir = data_dir, .ports = ports, .transport = "tcp_only" });
+        try harness.writeDaemonConfig(shell, dir, .{ .data_dir = data_dir, .ports = ports, .transport = "tcp_only", .backend = backend });
         var self: Daemon = .{ .shell = shell, .name = name, .dir = dir, .data_dir = data_dir, .api_port = ports.api, .process = undefined, .sid = undefined };
         try self.launch();
         return self;
@@ -114,21 +115,24 @@ const Daemon = struct {
 };
 
 pub fn run(shell: *Shell) !void {
-    for ([_]posix.SIG{ .TERM, .KILL }) |signal| {
-        const work_dir = try shell.createTempDir("varuna-restart");
-        try runOne(shell, work_dir, signal);
+    const both = [_]posix.SIG{ .TERM, .KILL };
+    for (both) |signal| try runOne(shell, signal, harness.default_backend);
+    // A daemon that may not use io_uring takes one of these.
+    if (builtin.os.tag == .linux) {
+        for (both, [_][]const u8{ "epoll_mmap", "epoll_posix" }) |signal, backend| try runOne(shell, signal, backend);
     }
     std.debug.print("restart scenarios PASSED\n", .{});
 }
 
-fn runOne(shell: *Shell, work_dir: []const u8, signal: posix.SIG) !void {
-    std.debug.print("ending daemons with SIG{t} in {s}\n", .{ signal, work_dir });
+fn runOne(shell: *Shell, signal: posix.SIG, backend: []const u8) !void {
+    const work_dir = try shell.createTempDir("varuna-restart");
+    std.debug.print("ending {s} daemons with SIG{t} in {s}\n", .{ backend, signal, work_dir });
 
     const tracker_port = try shell.ports.take();
     const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
-    var seeder = try Daemon.start(shell, work_dir, "seeder");
+    var seeder = try Daemon.start(shell, work_dir, "seeder", backend);
     defer seeder.process.stop();
-    var leech = try Daemon.start(shell, work_dir, "leech");
+    var leech = try Daemon.start(shell, work_dir, "leech", backend);
     defer leech.process.stop();
 
     const big = try makeTorrent(shell, work_dir, seeder.data_dir, "big.bin", payload_bytes, tracker_url);
