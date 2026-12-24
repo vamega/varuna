@@ -211,6 +211,8 @@ pub const Peer = struct {
     mse_rejected: bool = false,
     // Track whether we're in MSE fallback (reconnecting without MSE)
     mse_fallback: bool = false,
+    // Whether this is the second connection, because of `needsNewKey`.
+    mse_has_new_key: bool = false,
     // What is still to be sent of the message on `send_completion`. The state
     // machine only advances once all of it was sent.
     untracked_unsent: []const u8 = &.{},

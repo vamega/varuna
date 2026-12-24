@@ -568,6 +568,38 @@ test "metadata is asked for with the encryption that is set" {
     try side_by_side.run(Case, &cases, .waits, Check.one);
 }
 
+test "a peer that hangs up because of the key is dialed again with another one" {
+    // libtorrent does that for one key in 256. The next regular try is 30 s later.
+    const w = try World.create(.{});
+    defer w.destroy();
+    w.el.encryption_mode = .forced;
+    const peer = &w.peers[0];
+    peer.needs_encryption = true;
+    // The first connection is for the metadata, the third for the download.
+    peer.short_secrets = 0b101;
+    w.tracker.peers = w.ports[0..1];
+    try w.add();
+    try w.waitForState(.downloading);
+    try w.expectMetadata();
+    try w.waitFor(&peer.encrypted, 2);
+    try testing.expectEqual(4, peer.server.accepted);
+}
+
+test "a peer that spoils every key is not dialed for ever" {
+    const w = try World.create(.{});
+    defer w.destroy();
+    w.el.encryption_mode = .forced;
+    const peer = &w.peers[0];
+    peer.needs_encryption = true;
+    peer.short_secrets = std.math.maxInt(u16);
+    w.tracker.peers = w.ports[0..1];
+    try w.add();
+    // Twice for the metadata, which the peer does not give.
+    try w.waitFor(&peer.server.accepted, 2);
+    for (0..20) |_| try w.tick();
+    try testing.expectEqual(2, peer.server.accepted);
+}
+
 test "a magnet link whose tracker knows no peers waits before it asks again" {
     const w = try World.create(.{});
     defer w.destroy();

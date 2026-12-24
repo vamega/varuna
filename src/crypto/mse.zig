@@ -64,7 +64,7 @@ pub const max_initial_payload_len: u16 = 68;
 pub const crypto_plaintext: u32 = 0x01;
 pub const crypto_rc4: u32 = 0x02;
 
-const U768 = @import("bigint.zig").U768;
+pub const U768 = @import("bigint.zig").U768;
 
 // ── Encryption mode configuration ──────────────────────────
 
@@ -970,6 +970,15 @@ pub const MseInitiatorHandshake = struct {
             },
             else => return .{ .failed = .internal },
         }
+    }
+
+    /// Whether libtorrent would hang up on this handshake: the shared secret starts
+    /// with a zero byte, as one in 256 does. When libtorrent is dialed (seen in 2.0.9
+    /// and 2.0.12) it hashes such a secret without the zero, in `compute_secret` of
+    /// pe_crypto.cpp, and then finds no torrent. Our key is already sent, so only a
+    /// new connection with a new key helps.
+    pub fn needsNewKey(self: *const MseInitiatorHandshake) bool {
+        return self.phase == .send_crypto_req and self.shared_secret[0] == 0;
     }
 
     /// Extract the resulting PeerCrypto after a successful handshake.
