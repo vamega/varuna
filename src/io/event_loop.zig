@@ -1326,10 +1326,10 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         // ── Peer management ────────────────────────────────────
 
-        /// Select the transport for a new outbound connection based on the
-        /// transport disposition. When both outgoing TCP and uTP are enabled,
-        /// prefer TCP; libtorrent/qBittorrent only choose outgoing uTP when
-        /// TCP is disabled or the peer is already known to support uTP.
+        /// The transport for the first connection to a peer. With both allowed
+        /// it is TCP, and uTP comes when that fails
+        /// (`PeerCandidateList.connectFailed`). libtorrent does it the other way
+        /// round, but over TCP we need less CPU time.
         pub fn selectTransport(self: *Self) Transport {
             const disp = self.transport_disposition;
             if (disp.outgoing_tcp) return .tcp;
@@ -1485,17 +1485,25 @@ pub fn EventLoopOf(comptime IO: type) type {
                     return false;
                 };
 
+                const disp = self.transport_disposition;
+                const transport = if (disp.outgoing_tcp and disp.outgoing_utp) candidate.transport else self.selectTransport();
                 _ = self.addPeerAutoTransportWithSwarmHash(
                     candidate.address,
                     torrent_id,
                     candidate.swarm_hash,
+                    transport,
                 ) catch |err| switch (err) {
                     error.ConnectionLimitReached,
                     error.TorrentConnectionLimitReached,
                     error.HalfOpenLimitReached,
                     error.TooManyPeers,
                     => return true,
-                    else => continue,
+                    else => {
+                        // Without a UDP socket it must not stay with uTP.
+                        if (transport == .tcp) continue;
+                        const tc = self.getTorrentContext(torrent_id) orelse return false;
+                        tc.peer_candidates.connectFailed(candidate.address, candidate.swarm_hash, transport, now);
+                    },
                 };
             }
             return true;
@@ -1508,13 +1516,22 @@ pub fn EventLoopOf(comptime IO: type) type {
             tc.web_seed_manager = manager;
         }
 
+        /// A peer refused the connection or did not answer.
+        pub fn connectFailed(self: *Self, slot: u16) void {
+            const peer = &self.peers[slot];
+            const has_other_way = self.transport_disposition.outgoing_tcp and self.transport_disposition.outgoing_utp;
+            // Without our network it says nothing about the peer.
+            if (has_other_way and self.source.trouble == null) {
+                if (self.getTorrentContext(peer.torrent_id)) |tc|
+                    tc.peer_candidates.connectFailed(peer.address, self.selectedPeerSwarmHash(peer), peer.transport, self.clock.now());
+            }
+            self.removePeer(slot);
+        }
+
         /// Add a peer using the transport selected by `selectTransport()`.
-        /// In mixed TCP/uTP mode this starts optimistically over uTP; setup
-        /// errors and later unconfirmed-connect timeouts retry over TCP when
-        /// outbound TCP is enabled by the transport disposition.
         pub fn addPeerAutoTransport(self: *Self, address: net.Address, torrent_id: TorrentId) !u16 {
             const swarm_hash = try self.defaultOutboundSwarmHash(torrent_id);
-            return self.addPeerAutoTransportWithSwarmHash(address, torrent_id, swarm_hash);
+            return self.addPeerAutoTransportWithSwarmHash(address, torrent_id, swarm_hash, self.selectTransport());
         }
 
         /// Add a peer using a caller-selected 20-byte swarm hash. DHT v2
@@ -1525,20 +1542,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             address: net.Address,
             torrent_id: TorrentId,
             swarm_hash: [20]u8,
+            transport: Transport,
         ) !u16 {
             const selected_hash = try self.normalizeOutboundSwarmHash(torrent_id, swarm_hash);
-            const transport = self.selectTransport();
-            if (transport == .utp) {
-                return self.addUtpPeerWithSwarmHash(address, torrent_id, selected_hash) catch |err| switch (err) {
-                    error.NoUtpManager, error.UtpConnectFailed => {
-                        if (self.transport_disposition.outgoing_tcp) {
-                            return self.addPeerForTorrentWithSwarmHash(address, torrent_id, selected_hash);
-                        }
-                        return err;
-                    },
-                    else => return err,
-                };
-            }
+            if (transport == .utp) return self.addUtpPeerWithSwarmHash(address, torrent_id, selected_hash);
             return self.addPeerForTorrentWithSwarmHash(address, torrent_id, selected_hash);
         }
 

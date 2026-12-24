@@ -570,6 +570,7 @@ fn handleUtpMseFailure(self: anytype, peer_slot: u16, is_initiator: bool) void {
 /// without, as over TCP.
 fn peerClosedUtp(self: anytype, peer_slot: u16) void {
     const peer = &self.peers[peer_slot];
+    if (peer.state == .connecting) return self.connectFailed(peer_slot);
     const has_no_mse = peer.mode == .outbound and peer.state == .mse_handshake_recv and
         self.encryption_mode == .preferred and !peer.mse_fallback;
     if (!has_no_mse or self.draining) return self.removePeer(peer_slot);
@@ -789,23 +790,8 @@ fn failUnconfirmedUtpConnect(self: anytype, utp_slot: u16) void {
         return;
     };
 
-    const peer = &self.peers[peer_slot];
-    const address = peer.address;
-    const torrent_id = peer.torrent_id;
-    const swarm_hash = self.selectedPeerSwarmHash(peer);
-    const retry_tcp = peer.mode == .outbound and
-        peer.state == .connecting and
-        self.transport_disposition.outgoing_tcp and
-        !self.draining;
-
-    log.debug("uTP connect to {f} timed out; retry_tcp={}", .{ address, retry_tcp });
-    self.removePeer(peer_slot);
-
-    if (retry_tcp) {
-        _ = self.addPeerForTorrentWithSwarmHash(address, torrent_id, swarm_hash) catch |err| {
-            log.debug("TCP fallback after uTP connect timeout failed for {f}: {s}", .{ address, @errorName(err) });
-        };
-    }
+    log.debug("uTP connect to {f} timed out", .{self.peers[peer_slot].address});
+    self.connectFailed(peer_slot);
 }
 
 /// Process uTP timeouts for all active connections. Retransmits packets
@@ -834,7 +820,7 @@ pub fn utpTick(self: anytype) void {
         resetUtpConnection(self, utp_slot);
         // Remove the associated peer.
         if (findPeerByUtpSlot(self, utp_slot)) |peer_slot| {
-            self.removePeer(peer_slot);
+            if (self.peers[peer_slot].state == .connecting) self.connectFailed(peer_slot) else self.removePeer(peer_slot);
         }
     }
 

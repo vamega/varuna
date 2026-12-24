@@ -160,6 +160,8 @@ pub const Run = struct {
     /// Of torrents that the model does not know: their states, to see a change.
     strangers: []u64,
     polling: bool = true,
+    /// The daemon gets the metadata of a magnet link only over TCP.
+    has_magnets: bool = true,
     last_silence: u64 = 0,
     /// Since when every tracker request gets an answer.
     calm_since: u64 = std.math.maxInt(u64),
@@ -279,6 +281,7 @@ pub const Run = struct {
             s.*.observe = onObserved;
             if (self.stranger != null) s.*.rumour = rumour;
         }
+        self.closeTcpPorts();
         for (self.liars, 0..) |*s, i| {
             const name = std.fmt.allocPrint(gpa, "liar{d}", .{i}) catch @panic("OOM");
             s.* = seed_mod.Seed.create(w, name, .{ 10, 0, 4, @intCast(i + 1) }, if (r.boolean()) 0 else 5, w.between(ms, 400 * ms));
@@ -334,6 +337,20 @@ pub const Run = struct {
         self.settle();
         self.clean();
         self.stop();
+    }
+
+    /// If all daemons can dial over uTP, some seeds take nothing else.
+    fn closeTcpPorts(self: *Run) void {
+        for (self.daemons) |d| if (!d.settings.transport.outgoing_utp) return;
+        var own: std.Random.DefaultPrng = .init(self.world.seed);
+        const r = own.random();
+        for (self.daemons) |d| if (d.settings.transport.incoming_tcp and r.boolean()) {
+            d.settings.transport = .tcp_and_utp;
+        };
+        for (self.seeds) |s| {
+            s.host.tcp = r.enumValue(@TypeOf(s.host.tcp));
+            if (s.host.tcp != .open) self.has_magnets = false;
+        }
     }
 
     fn joinSwarms(tracker: *tracker_mod.Tracker, t: *const Torrent, s: *const seed_mod.Seed) void {
@@ -498,7 +515,7 @@ pub const Run = struct {
             .add, .add_magnet => {
                 if (e.present) return;
                 // The daemon knows only the magnet links of v1 and hybrid torrents.
-                const magnet = kind == .add_magnet and t.version != .v2;
+                const magnet = kind == .add_magnet and t.version != .v2 and self.has_magnets;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
                 self.add(di, ti, if (self.hostile and r.boolean()) self.oddPath(r) else daemon_mod.save_root, magnet);
             },
@@ -1064,6 +1081,7 @@ pub const Run = struct {
         if (seed == self.stranger and what == .handshake and self.knowsPrivate(e, t))
             self.world.fail("private-peer-source", "{s} connects to a peer that no tracker told for torrent {d}, which is private", .{ d.host.name, t.index });
         if (what == .block) {
+            if (seed.host.tcp != .open and d.settings.transport.outgoing_tcp) self.world.count(.utp_blocks_after_tcp);
             e.received += what.block;
             if (self.quiet and !e.disturbed and e.down_limit > 0) {
                 // A second's worth may come at once, and the last blocks from

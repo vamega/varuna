@@ -548,7 +548,11 @@ fn handlePexMessage(self: anytype, slot: u16, payload: []const u8) void {
     // Only for non-private torrents (already checked by caller).
     const torrent_id = peer.torrent_id;
     for (msg.added) |pex_peer| {
-        _ = self.enqueuePeerCandidate(pex_peer.address, torrent_id, .pex) catch continue;
+        const is_new = self.enqueuePeerCandidate(pex_peer.address, torrent_id, .pex) catch continue;
+        if (is_new or !pex_peer.flags.utp) continue;
+        const tc = self.getTorrentContext(torrent_id) orelse return;
+        const swarm_hash = self.defaultOutboundSwarmHash(torrent_id) catch return;
+        tc.peer_candidates.answersOverUtp(pex_peer.address, swarm_hash);
     }
 }
 
@@ -1482,4 +1486,26 @@ test "unknown message ID is silently ignored" {
     // State should be untouched
     try testing.expectEqual(choking_before, peer.peer_choking);
     try testing.expectEqual(interested_before, peer.peer_interested);
+}
+
+test "a peer that others reach over uTP is dialed there, once TCP has failed" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .seed = 1 }), 0);
+    defer el.deinit();
+    const torrent = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(1), .peer_id = @splat(2) });
+    el.peers[0].torrent_id = torrent;
+    const list = &el.getTorrentContext(torrent).?.peer_candidates;
+    const with_utp = "d5:added6:\x0a\x00\x00\x01\x03\xe87:added.f1:\x04e";
+    const without = "d5:added6:\x0a\x00\x00\x01\x03\xe87:added.f1:\x00e";
+
+    // It may well take TCP too.
+    for (0..2) |_| handlePexMessage(&el, 0, with_utp);
+    const entry = &list.entries.items[0];
+    try std.testing.expectEqual(.tcp, entry.transport);
+    for ([_]@TypeOf(entry.transport){ .tcp, .utp }) |transport| list.connectFailed(entry.address, entry.swarm_hash, transport, 0);
+    handlePexMessage(&el, 0, without);
+    try std.testing.expectEqual(.tcp, entry.transport);
+    handlePexMessage(&el, 0, with_utp);
+    try std.testing.expectEqual(.utp, entry.transport);
 }
