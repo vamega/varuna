@@ -105,6 +105,7 @@ hashes-waited-for-for-ever	src.root	io.hash_messages.test.another peer is asked 
 hashes-with-the-uncles-that-follow	src.root	net.hash_exchange.test.an answer must be as long as it says
 have-counted-again	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 have-not-counted	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
+have-not-told-to-super-seeder	tests.all	peer_rules_test.test.super-seeding shows two pieces at a time, whoever opened the connection
 header-received-alone	tests.all	peer_rules_test.test.a stream of messages needs one receive for each
 host-header-without-brackets	src.root	net.url.test.Url.parse splits valid URLs
 http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer means the same in any pieces
@@ -153,6 +154,7 @@ mse-metadata-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a pe
 mse-peer-dialed-for-ever-for-a-new-key	tests.all	magnet_test.test.a peer that spoils every key is not dialed for ever
 mse-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
 mse-rc4-discard-768	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
+mse-utp-peer-not-dialed-again-for-a-new-key	src.root	io.utp_handler.test.a uTP peer that would hang up because of the key is dialed again, once
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
 multipart-end-not-bounded	src.root	rpc.multipart.test.multipart parser handles truncated valid input
@@ -276,6 +278,12 @@ storage-failed-start-keeps-files	src.root	storage.writer.test.a torrent that doe
 storage-free-space-unchecked	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-skipped-file-shrinks	src.root	storage.writer.test.a skipped file has its length, takes no space, and keeps what it has
 store-stats-lost-when-added-again	tests.all	torrent_store_test.test.a database from before torrents were kept opens with its data
+super-seed-dialed-peer-sees-all	tests.all	peer_rules_test.test.super-seeding shows two pieces at a time, whoever opened the connection
+super-seed-end-not-told	tests.all	peer_rules_test.test.super-seeding shows two pieces at a time, whoever opened the connection
+super-seed-ends-with-pause	tests.all	skipped_files_test.test.super-seeding goes on after a pause
+super-seed-forgotten-over-utp	src.root	io.utp_handler.test.a uTP peer is shown one piece after the other while we super-seed
+super-seed-shown-what-it-has	tests.all	peer_rules_test.test.super-seeding goes on with a peer that has the pieces that it was shown
+super-seed-with-missing-pieces	tests.all	peer_rules_test.test.a torrent that is not complete does not super-seed
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error

@@ -356,7 +356,6 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 ## Known Issues
 
 - **uTP and DHT ignore `network.bind_address`**: their socket always listens on all interfaces (`startUtpListener` in `src/io/event_loop.zig`). `bind_device` is respected.
-
 - **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. For a new torrent it logs both paths and downloads again. A torrent of the last run stops with an error that names both. To keep the data, move the file into the folder, and recheck.
 - **uTP on a link that loses packets**: at 1% to 3% loss, about 1 transfer in 20 with qBittorrent still stops until one side connects again. qBittorrent goes silent without a RESET, probably because it sent one packet three times. varuna does not notice while it waits for nothing itself. Seven captures and their tools are described in `progress-reports/2026-12-24-utp-stalls.md`.
 - **BEP 52, what is missing**: the piece hashes that peers gave are not saved, so a restart asks again, and a recheck finds the pieces of such a file only when the file is complete. A hybrid torrent is checked by its v1 hashes only. Web seeds do not check v2 pieces. The magnet link that the API gives for a v2 torrent says `btih`.

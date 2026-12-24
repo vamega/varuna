@@ -1878,8 +1878,8 @@
     .{
         .name = "super-seed-ends-with-pause",
         .file = "src/daemon/torrent_session.zig",
-        .old = "                self.applyFirstLastPiecePrio();\n                self.applySuperSeeding();\n",
-        .new = "                self.applyFirstLastPiecePrio();\n",
+        .old = "            }\n            self.applySuperSeeding();\n",
+        .new = "            }\n",
     },
     .{
         .name = "super-seed-end-not-told",
