@@ -49,6 +49,8 @@ pub const WebSeedSlot = struct {
     running: u8 = 0,
     /// A request failed. Those that still run are the last ones.
     failed: bool = false,
+    /// Every one that failed did so because its file is missing.
+    only_missing: bool = true,
     requests: [max_requests]Request = @splat(.{}),
     /// Second at which the download began.
     started_at: i64 = 0,
@@ -59,14 +61,23 @@ pub const WebSeedSlot = struct {
     const Request = struct {
         event_loop: *anyopaque = undefined,
         slot_index: u8 = 0,
+        file_index: u32 = 0,
         start: u64 = 0,
         end: u64 = 0,
+        /// The range is the whole file.
+        whole_file: bool = false,
+        /// The URL is where the seed has sent us before.
+        moved: bool = false,
         /// Set while the HTTP executor may still report.
         running: bool = false,
         /// Of the HTTP executor.
         handle: u64 = 0,
         /// Belongs to us. The HTTP executor reads it while the request runs.
         url: []u8 = &.{},
+
+        fn expected(self: *const Request) ExpectedRange {
+            return .{ .range_start = self.start, .range_end = self.end, .whole_file = self.whole_file };
+        }
     };
 
     fn reset(self: *WebSeedSlot) void {
@@ -128,12 +139,17 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             if (max_bytes == 0) break;
 
             // Claim a contiguous run of pieces up to max_bytes
-            const claimed = pt.claimPiece(null);
-            const first_piece = claimed orelse slowPeerPiece(el, torrent_id, pt, now) orelse break;
+            const claimed = wsm.claimPiece(pt, now);
+            const first_piece = claimed orelse slowPeerPiece(el, torrent_id, pt, wsm, now) orelse break;
 
             const run_start = sess.layout.pieceOffset(first_piece) catch {
                 releaseRun(el, torrent_id, first_piece, 1);
                 continue;
+            };
+
+            const seed_index = wsm.assignPiece(first_piece, now) orelse {
+                releaseRun(el, torrent_id, first_piece, 1);
+                break; // no more available seeds
             };
 
             // Extend the run: claim adjacent pieces
@@ -145,7 +161,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             while (sess.layout.pieceSize(first_piece + run_count)) |size| {
                 if (run_count > 0) {
                     if (run_bytes >= max_bytes or size > max_run_bytes or file_count >= enough_files) break;
-                    if (claimed == null or !pt.claimSpecificPiece(first_piece + run_count)) break;
+                    if (claimed == null or !wsm.seedHas(seed_index, first_piece + run_count) or !pt.claimSpecificPiece(first_piece + run_count)) break;
                 }
                 run_count += 1;
                 run_bytes += size;
@@ -154,12 +170,6 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                     file_bytes += range.length;
                 }
             } else |_| {} // the end of the torrent
-
-            const seed_index = wsm.assignPiece(first_piece, now) orelse {
-                // No available seed -- release all claimed pieces
-                releaseRun(el, torrent_id, first_piece, run_count);
-                break; // no more available seeds
-            };
 
             const run_buf = el.allocator.alloc(u8, run_bytes) catch {
                 releaseRun(el, torrent_id, first_piece, run_count);
@@ -205,6 +215,7 @@ fn continueRun(el: anytype, slot: *WebSeedSlot) void {
             log.warn("web seed: cannot ask for file {d}: {s}", .{ range.file_index, @errorName(err) });
             slot.bytes_to_ask += range.length;
             slot.failed = true;
+            slot.only_missing = false;
         };
     }
     if (slot.running > 0) return;
@@ -227,26 +238,29 @@ fn requestFile(el: anytype, slot: *WebSeedSlot, range: FileRange) !void {
     const request = for (&slot.requests) |*request| {
         if (!request.running) break request;
     } else unreachable;
-    const url = try wsm.buildFileUrl(el.allocator, slot.seed_index, range.file_index);
+    const url = try wsm.currentUrl(el.allocator, slot.seed_index, range.file_index);
     request.* = .{
         .event_loop = el,
         .slot_index = slotIndex(el, slot),
+        .file_index = range.file_index,
         .start = range.range_start,
         .end = range.range_end,
+        .whole_file = range.range_start == 0 and range.length == wsm.files[range.file_index].length,
+        .moved = url.moved,
         .running = true,
-        .url = url,
+        .url = url.text,
     };
     slot.running += 1;
     errdefer {
         slot.running -= 1;
         request.* = .{};
-        el.allocator.free(url);
+        el.allocator.free(url.text);
     }
 
     var job = HttpExecutor.Job.initKeepingUrl(
         @ptrCast(request),
         webSeedRangeCompleteFor(EventLoop, HttpExecutor),
-        try Url.parse(url),
+        try Url.parse(url.text),
     );
 
     var range_hdr_buf: [HttpExecutor.max_header_len]u8 = undefined;
@@ -257,10 +271,19 @@ fn requestFile(el: anytype, slot: *WebSeedSlot, range: FileRange) !void {
     job.extra_headers[0] = try HttpExecutor.ExtraHeader.set(range_hdr);
 
     // The body is written directly into the run buffer.
-    job.target_buf = slot.buf;
-    job.target_offset = range.buf_offset;
+    job.target_buf = slot.buf.?[range.buf_offset..][0..range.length];
+    job.accepts = acceptsAnswer;
+    job.no_local = url.no_local;
 
     request.handle = @backingInt(try he.submit(job));
+}
+
+/// Whether the body of an answer is what a request asked for. If not, it may be
+/// much larger than that.
+fn acceptsAnswer(context: *anyopaque, status: u16, headers: []const u8) bool {
+    const request: *const WebSeedSlot.Request = @ptrCast(@alignCast(context));
+    validateHead(status, headers, request.expected()) catch return false;
+    return true;
 }
 
 const RangeResponse = struct {
@@ -272,6 +295,7 @@ const RangeResponse = struct {
 const ExpectedRange = struct {
     range_start: u64,
     range_end: u64,
+    whole_file: bool = false,
 };
 
 fn validateRangeResponse(response: RangeResponse, expected: ExpectedRange) error{InvalidRangeResponse}!void {
@@ -281,22 +305,24 @@ fn validateRangeResponse(response: RangeResponse, expected: ExpectedRange) error
     const expected_len: u32 = @intCast(expected_len_u64);
 
     if (response.target_bytes_written != expected_len) return error.InvalidRangeResponse;
+    return validateHead(response.status, response.headers orelse return error.InvalidRangeResponse, expected);
+}
 
-    const headers = response.headers orelse return error.InvalidRangeResponse;
+fn validateHead(status: u16, headers: []const u8, expected: ExpectedRange) error{InvalidRangeResponse}!void {
+    const expected_len = expected.range_end - expected.range_start + 1;
     const content_length = http_text.contentLength(headers) catch return error.InvalidRangeResponse;
     if (content_length) |content_len| {
         if (content_len != expected_len) return error.InvalidRangeResponse;
     }
 
-    switch (response.status) {
+    switch (status) {
         206 => {
             if (!contentRangeMatches(headers, expected)) return error.InvalidRangeResponse;
         },
         200 => {
-            // Web seed downloads always issue an HTTP Range request. A 200 OK
-            // response means the origin ignored that contract, even if the
-            // requested span starts at byte 0 and the byte count happens to fit.
-            return error.InvalidRangeResponse;
+            // The server ignores `Range` and sends the file from its start. That
+            // is fine only for somebody who wants all of it.
+            if (!expected.whole_file) return error.InvalidRangeResponse;
         },
         else => return error.InvalidRangeResponse,
     }
@@ -330,7 +356,7 @@ fn webSeedRangeCompleteFor(
             el.allocator.free(range.url);
             range.url = &.{};
             range.running = false;
-            const expected_range = ExpectedRange{ .range_start = range.start, .range_end = range.end };
+            const expected_range = range.expected();
             const slot = &el.web_seed_slots[range.slot_index];
             std.debug.assert(slot.state == .downloading);
             slot.running -= 1;
@@ -359,20 +385,53 @@ fn webSeedRangeCompleteFor(
                 const asked = range.end - range.start + 1;
                 el.giveBack(slot.torrent_id, .download, asked -| result.target_bytes_written);
 
-                // Classify the failure for backoff decisions
-                if (result.status == 404) {
-                    // Disable seed permanently on 404 (file not found)
-                    if (el.getTorrentContext(slot.torrent_id)) |tc| {
-                        if (tc.web_seed_manager) |wsm| wsm.disable(slot.seed_index);
-                    }
-                }
+                if (!blameFile(el, slot, range, result.err == null, result.status)) slot.only_missing = false;
             } else {
+                noteGoodAnswer(el, slot, range, result);
                 el.accountTorrentBytes(slot.torrent_id, result.target_bytes_written, 0);
             }
 
             continueRun(el, slot);
         }
     }.callback;
+}
+
+/// A request failed. Whether only this file is the reason, and the seed is
+/// not asked for it again.
+fn blameFile(el: anytype, slot: *const WebSeedSlot, request: *const WebSeedSlot.Request, answered: bool, status: u16) bool {
+    const tc = el.getTorrentContext(slot.torrent_id) orelse return false;
+    const wsm = tc.web_seed_manager orelse return false;
+    if (request.moved) {
+        // Perhaps it is only missing there.
+        wsm.markMoveFailed(slot.seed_index);
+        return false;
+    }
+    if (!answered) return false;
+    const now = el.clock.now();
+    const missing = switch (status) {
+        // The file is not there, or it is shorter than ours.
+        404, 410, 416 => true,
+        200, 206 => wsm.markRefused(slot.seed_index, request.file_index, now),
+        else => false,
+    };
+    if (!missing) return false;
+    const sess = tc.session orelse return false;
+    const file = sess.layout.files[request.file_index];
+    log.info("web seed {d} does not have file {d}", .{ slot.seed_index, request.file_index });
+    wsm.markMissing(slot.seed_index, .{
+        .first = file.first_piece,
+        .end = file.end_piece_exclusive,
+        .piece_count = sess.layout.piece_count,
+    }, now) catch return false;
+    return true;
+}
+
+fn noteGoodAnswer(el: anytype, slot: *const WebSeedSlot, request: *const WebSeedSlot.Request, result: anytype) void {
+    const tc = el.getTorrentContext(slot.torrent_id) orelse return;
+    const wsm = tc.web_seed_manager orelse return;
+    wsm.markAccepted(slot.seed_index, request.file_index);
+    // Without memory, the next redirect may do it.
+    if (result.moved_to) |to| wsm.markMoved(slot.seed_index, request.file_index, to.url, to.no_local) catch {};
 }
 
 /// The bytes of a run are here. Pass each piece on, to be hashed and written.
@@ -427,11 +486,13 @@ fn submitPiece(el: anytype, tc: *const TorrentContext, torrent_id: TorrentId, pi
     disk_io.startPieceWrite(el, torrent_id, piece_index, 0, buf);
 }
 
-/// The web seed did not deliver.
+/// The web seed did not deliver everything.
 fn failSlot(el: anytype, slot: *WebSeedSlot) void {
     el.giveBack(slot.torrent_id, .download, slot.bytes_to_ask);
     if (el.getTorrentContext(slot.torrent_id)) |tc| {
-        if (tc.web_seed_manager) |wsm| wsm.markFailure(slot.seed_index, el.clock.now());
+        if (tc.web_seed_manager) |wsm| {
+            if (slot.only_missing) wsm.markEnded(slot.seed_index) else wsm.markFailure(slot.seed_index, el.clock.now());
+        }
     }
     freeSlot(el, slot);
 }
@@ -455,11 +516,12 @@ fn releaseRun(el: anytype, torrent_id: TorrentId, first_piece: u32, count: u32) 
 
 /// A piece for the endgame, when each piece has an owner: one that peers have
 /// left, or one that they need long for. No other web seed may work on it.
-fn slowPeerPiece(el: anytype, torrent_id: TorrentId, pt: *PieceTracker, now: i64) ?u32 {
+fn slowPeerPiece(el: anytype, torrent_id: TorrentId, pt: *PieceTracker, wsm: *const WebSeedManager, now: i64) ?u32 {
     var it = el.downloading_pieces.valueIterator();
     next: while (it.next()) |dp_ptr| {
         const dp = dp_ptr.*;
         if (dp.torrent_id != torrent_id or !pt.needsPiece(dp.piece_index)) continue;
+        if (!wsm.canGive(dp.piece_index, now)) continue;
         for (&el.web_seed_slots) |*slot| {
             if (slot.state == .downloading and slot.torrent_id == torrent_id and
                 dp.piece_index >= slot.first_piece and dp.piece_index - slot.first_piece < slot.piece_count) continue :next;
@@ -636,6 +698,7 @@ const FakeHttpExecutor = struct {
         headers: ?[]const u8 = null,
         target_bytes_written: u32 = 0,
         err: ?anyerror = null,
+        moved_to: ?struct { url: []const u8, no_local: bool } = null,
     };
 
     pub const max_header_len = 256;
@@ -662,6 +725,8 @@ const FakeHttpExecutor = struct {
         extra_headers: [max_extra_headers]ExtraHeader = @as([max_extra_headers]ExtraHeader, @splat(.{})),
         target_buf: ?[]u8 = null,
         target_offset: u32 = 0,
+        accepts: ?*const fn (*anyopaque, u16, []const u8) bool = null,
+        no_local: bool = false,
 
         pub fn initKeepingUrl(context: *anyopaque, on_complete: CompletionFn, _: Url) Job {
             return .{ .context = context, .on_complete = on_complete };
@@ -952,7 +1017,7 @@ test "web seed fake server ignored Range response fails handler slot end-to-end"
     try std.testing.expect(pt.claimSpecificPiece(0));
 }
 
-test "web seed fake server rejects ignored Range response even for zero start" {
+test "web seed fake server may ignore the Range of a whole file" {
     var wsm = try initSingleFileWebSeedManager(std.testing.allocator);
     defer wsm.deinit();
     const seed_index = wsm.assignPiece(0, 0).?;
@@ -998,7 +1063,8 @@ test "web seed fake server rejects ignored Range response even for zero start" {
     try std.testing.expectEqual(@as(u32, 1), server.validated_range_count);
     try std.testing.expectEqualStrings("Range: bytes=0-15", server.observedRange());
     try std.testing.expectEqual(1, el.web_seed_slots[0].running);
-    try std.testing.expect(el.web_seed_slots[0].failed);
+    try std.testing.expect(!el.web_seed_slots[0].failed);
+    try std.testing.expectEqualStrings(server.data, run_buf);
 }
 
 test "a corrupt piece from a web seed is not written" {

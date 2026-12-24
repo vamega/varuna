@@ -47,6 +47,7 @@ test {
     _ = @import("private_tracker_test.zig");
     _ = @import("recheck_buggify_test.zig");
     _ = @import("received_once_test.zig");
+    _ = @import("redirects_test.zig");
     _ = @import("web_seed_files_test.zig");
     _ = @import("speed_limit_test.zig");
     _ = @import("recheck_test.zig");

@@ -116,8 +116,8 @@ const Torrent = struct {
 
 /// Announce a torrent per connection. The tracker answers with `head` and
 /// `body` and closes the connection without a word about it. Every torrent
-/// must reach its peer.
-fn expectPeers(head: []const u8, body: []const u8) !void {
+/// must reach its peer. If the tracker has moved, the first answer says so.
+fn expectPeers(head: []const u8, body: []const u8, moved: bool) !void {
     const allocator = testing.allocator;
     var el = EventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{ .socket_capacity = 32 }), 0) catch |err|
         return if (err == error.SystemResources) error.SkipZigTest else err;
@@ -142,6 +142,10 @@ fn expectPeers(head: []const u8, body: []const u8) !void {
         try torrent.session.scheduleStartedAnnounce();
         const request = try tracker.wait(&el);
         try testing.expect(std.mem.startsWith(u8, request, "GET /a?info_hash="));
+        if (moved) {
+            try tracker.answer("HTTP/1.1 302 Found\r\nLocation: b?c\r\nContent-Length: 0\r\n\r\n");
+            try testing.expect(std.mem.startsWith(u8, try tracker.wait(&el), "GET /b?c HTTP/1.1\r\nHost: 127.0.0.1:1\r\n"));
+        }
 
         try peer.listen();
         try el.io.pushSocketRecvBytes(tracker.near, head);
@@ -161,7 +165,11 @@ const peers_reply = "d8:intervali1800e5:peers6:\x0a\x00\x00\x01\x1a\xe1e";
 const plain_head = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{peers_reply.len});
 
 test "every torrent gets its peers when the tracker closes idle connections" {
-    try expectPeers(plain_head, peers_reply);
+    try expectPeers(plain_head, peers_reply, false);
+}
+
+test "an announce follows a redirect" {
+    try expectPeers(plain_head, peers_reply, true);
 }
 
 test "a chunked tracker reply gives the peers" {
@@ -169,6 +177,7 @@ test "a chunked tracker reply gives the peers" {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
         std.fmt.comptimePrint("{x};why=not\r\n", .{8}) ++ peers_reply[0..8] ++
             std.fmt.comptimePrint("\r\n{x}\r\n", .{peers_reply.len - 8}) ++ peers_reply[8..] ++ "\r\n0\r\nExpires: 0\r\n\r\n",
+        false,
     );
 }
 

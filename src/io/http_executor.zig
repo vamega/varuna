@@ -15,6 +15,7 @@ const Url = url_mod.Url;
 const TlsStream = @import("tls.zig").TlsStream;
 const build_options = @import("build_options");
 
+const address_mod = @import("../net/address.zig");
 const bound_socket = @import("bound_socket.zig");
 const io_interface = @import("io_interface.zig");
 const backend = @import("backend.zig");
@@ -43,6 +44,7 @@ const log = std.log.scoped(.http_executor);
 /// - Custom extra headers (e.g. Range for web seed downloads)
 /// - Response headers returned in the result
 /// - Optional target buffer for zero-copy body writes
+/// - Redirects are followed, see `Job.max_redirects`
 ///
 /// Daemon callers continue to write `HttpExecutor` (the
 /// `HttpExecutorOf(RealIO)` alias declared below). Sim tests instantiate
@@ -94,6 +96,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         const cqe_batch_size = 32;
         const request_timeout_s: i64 = 30;
         const connect_deadline_ns: u64 = 10 * std.time.ns_per_s;
+        /// A body that nobody wants is read up to here, so that the connection
+        /// can be used again. A longer one costs more than a new connection.
+        const max_skipped_bytes = 64 * 1024;
 
         /// Names one request of this executor. A handle is never used again,
         /// so it stays harmless after its request has ended.
@@ -119,6 +124,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// written into that buffer (starting at target_offset).
             target_bytes_written: u32 = 0,
             err: ?anyerror = null,
+            /// Where redirects have led, if there were any.
+            moved_to: ?Moved = null,
+        };
+
+        pub const Moved = struct {
+            url: []const u8,
+            /// Whoever asks there again has to set `Job.no_local` to this.
+            no_local: bool,
         };
 
         pub const Job = struct {
@@ -147,14 +160,33 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             /// Extra HTTP headers to include in the request.
             /// Each entry is a pre-formatted header line WITHOUT trailing \r\n.
-            /// Unused entries must be zero-length.
+            /// Unused entries must be zero-length. They follow a redirect to
+            /// any server, so secrets belong into `cookie`.
             extra_headers: [max_extra_headers]ExtraHeader = @as([max_extra_headers]ExtraHeader, @splat(.{})),
 
             /// When set, response body bytes are written directly into this
             /// buffer instead of being accumulated in recv_buf. Critical for
             /// web seed piece downloads (avoids extra copy).
+            /// Only for an answer that is a success and that `accepts` wants.
+            /// One that is longer than the room is an error.
             target_buf: ?[]u8 = null,
             target_offset: u32 = 0,
+            /// Asked before the body is stored. When it is false, the request
+            /// ends with status and headers but without a body.
+            accepts: ?*const fn (context: *anyopaque, status: u16, headers: []const u8) bool = null,
+
+            /// How many redirects to follow, with a new timeout each. An answer
+            /// that would be one more is `error.TooManyRedirects`. With 0, the
+            /// redirect itself is the answer. From https to http is allowed, as
+            /// in libtorrent and curl. `cookie` stays on its server.
+            max_redirects: u8 = 5,
+            redirects: u8 = 0,
+            /// Never connect to this machine or the network around it. Set once
+            /// a public server has sent a redirect: it must not be able to use
+            /// services that only we can reach.
+            no_local: bool = false,
+            /// Instead of all other URLs, after a redirect. The executor owns it.
+            redirect_url: ?[]u8 = null,
 
             pub fn init(context: *anyopaque, on_complete: CompletionFn, url: Url) error{UrlTooLong}!Job {
                 if (url.text.len > max_url_len) return error.UrlTooLong;
@@ -174,7 +206,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             }
 
             pub fn urlSlice(self: *const Job) []const u8 {
-                return self.kept_url orelse self.url[0..self.url_len];
+                return self.redirect_url orelse self.kept_url orelse self.url[0..self.url_len];
             }
 
             pub fn hostSlice(self: *const Job) []const u8 {
@@ -278,6 +310,10 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             framing: Framing = .until_close,
             /// Bytes arrived after the end of the response.
             surplus: bool = false,
+            /// The answer is a redirect to follow.
+            redirects: bool = false,
+            /// Body bytes that were thrown away, if nobody wants the body.
+            skipped: ?u64 = null,
             /// Caller-owned completion used for socket / connect / send / recv.
             /// Only one io op is in flight per slot at a time, so a single
             /// completion is sufficient.
@@ -294,6 +330,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return switch (self.state) {
                     .dns_resolving, .connecting => switch (err) {
                         error.InvalidUrl, error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory => false,
+                        error.RedirectToLocalNetwork => false,
                         else => true,
                     },
                     // It has accepted the connection.
@@ -341,7 +378,11 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.headers_done = false;
                 self.framing = .until_close;
                 self.surplus = false;
+                self.redirects = false;
+                self.skipped = null;
                 self.request_sent = false;
+                if (self.job.redirect_url) |url| allocator.free(url);
+                self.job.redirect_url = null;
             }
         };
 
@@ -356,6 +397,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 host_len: u8 = 0,
                 port: u16 = 0,
                 is_https: bool = false,
+                address: net.Address = undefined,
                 fd: posix.fd_t = -1,
                 tls_stream: ?TlsStream = null,
                 stored_at: i64 = 0,
@@ -363,6 +405,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             const PooledConnection = struct {
                 fd: posix.fd_t,
+                address: net.Address,
                 tls_stream: ?TlsStream = null,
             };
 
@@ -393,19 +436,19 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         e.fd = -1;
                         e.tls_stream = null;
                         e.host_len = 0;
-                        return .{ .fd = fd, .tls_stream = tls_stream };
+                        return .{ .fd = fd, .address = e.address, .tls_stream = tls_stream };
                     }
                 }
                 return null;
             }
 
-            fn put(self: *ConnectionPool, io: anytype, host_str: []const u8, port: u16, is_https: bool, fd: posix.fd_t, tls_stream: ?TlsStream, now: i64) void {
+            fn put(self: *ConnectionPool, io: anytype, host_str: []const u8, port: u16, is_https: bool, address: net.Address, fd: posix.fd_t, tls_stream: ?TlsStream, now: i64) void {
                 // Find empty slot or evict oldest
                 var oldest_idx: usize = 0;
                 var oldest_time: i64 = std.math.maxInt(i64);
                 for (&self.entries, 0..) |e, i| {
                     if (e.fd < 0) {
-                        self.storeAt(i, host_str, port, is_https, fd, tls_stream, now);
+                        self.storeAt(i, host_str, port, is_https, address, fd, tls_stream, now);
                         return;
                     }
                     if (e.stored_at < oldest_time) {
@@ -414,12 +457,13 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                     }
                 }
                 dropEntry(io, &self.entries[oldest_idx]);
-                self.storeAt(oldest_idx, host_str, port, is_https, fd, tls_stream, now);
+                self.storeAt(oldest_idx, host_str, port, is_https, address, fd, tls_stream, now);
             }
 
-            fn storeAt(self: *ConnectionPool, idx: usize, host_str: []const u8, port: u16, is_https: bool, fd: posix.fd_t, tls_stream: ?TlsStream, now: i64) void {
+            fn storeAt(self: *ConnectionPool, idx: usize, host_str: []const u8, port: u16, is_https: bool, address: net.Address, fd: posix.fd_t, tls_stream: ?TlsStream, now: i64) void {
                 var e = &self.entries[idx];
                 e.fd = fd;
+                e.address = address;
                 e.port = port;
                 e.is_https = is_https;
                 e.tls_stream = tls_stream;
@@ -514,6 +558,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             }
             self.allocator.free(self.slots);
             self.pending_jobs.deinit(self.allocator);
+            var waiting = self.queue.waiting.valueIterator();
+            while (waiting.next()) |entry| self.freeRedirect(&entry.*.job);
             self.queue.deinit(self.allocator);
             self.allocator.destroy(self);
         }
@@ -524,10 +570,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         /// invoked. The handle is for `cancel`.
         pub fn submit(self: *Self, request: Job) !Handle {
             var job = request;
-            const url = try http.parseUrl(job.urlSlice());
-            @memcpy(job.host[0..url.host.len], url.host);
-            job.host_len = @intCast(url.host.len);
-            job.port = url.port;
+            setServer(&job, try http.parseUrl(job.urlSlice()));
 
             self.queue_mutex.lock();
             defer self.queue_mutex.unlock();
@@ -538,6 +581,16 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             // No wake_fd needed -- the main event loop ticks regularly and
             // calls tick() which drains the job queue.
             return job.handle;
+        }
+
+        fn setServer(job: *Job, url: http.ParsedUrl) void {
+            @memcpy(job.host[0..url.host.len], url.host);
+            job.host_len = @intCast(url.host.len);
+            job.port = url.port;
+        }
+
+        fn freeRedirect(self: *Self, job: *const Job) void {
+            if (job.redirect_url) |url| self.allocator.free(url);
         }
 
         /// End a request without a report. When this returns, `on_complete`
@@ -552,7 +605,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 defer self.queue_mutex.unlock();
                 if (removeJob(&self.pending_jobs, handle)) return;
             }
-            if (self.queue.cancel(self.allocator, handle)) return;
+            if (self.queue.cancel(self.allocator, handle)) |job| return self.freeRedirect(&job);
             for (self.slots) |*slot| {
                 if (slot.state == .free or slot.state == .closing or slot.job.handle != handle) continue;
                 slot.state = .closing;
@@ -681,14 +734,17 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             if (self.pool.get(self.io, host, slot.parsed.port, slot.parsed.is_https, now)) |pooled| {
                 slot.fd = pooled.fd;
                 slot.pooled = true;
+                slot.address = pooled.address;
+                slot.tls_stream = pooled.tls_stream;
+                if (self.refusesLocal(slot, slot_idx)) return;
                 if (slot.parsed.is_https) {
-                    slot.tls_stream = pooled.tls_stream orelse {
+                    if (slot.tls_stream == null) {
                         self.closeFd(slot.fd);
                         slot.fd = -1;
                         slot.pooled = false;
                         self.resolveAndConnect(slot, slot_idx);
                         return;
-                    };
+                    }
                     self.buildAndSendTlsRequest(slot, slot_idx);
                     return;
                 } else {
@@ -833,6 +889,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         fn startConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .connecting;
+            if (self.refusesLocal(slot, slot_idx)) return;
             // Submit async socket creation -- httpSocketComplete will chain the connect.
             slot.op_in_flight = true;
             bound_socket.open(
@@ -848,6 +905,15 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 self.completeSlot(slot_idx, .{ .err = noSocket(slot, err) });
                 return;
             };
+        }
+
+        /// Judged by the address that we connect to, because a public server
+        /// controls the names that it uses. Ends the request if it is true.
+        fn refusesLocal(self: *Self, slot: *RequestSlot, slot_idx: u16) bool {
+            if (!slot.job.no_local or !address_mod.isLocal(&slot.address)) return false;
+            log.warn("{s} is not contacted: a public server has sent us there, but it is {f}", .{ slot.job.hostSlice(), slot.address });
+            self.completeSlot(slot_idx, .{ .err = error.RedirectToLocalNetwork });
+            return true;
         }
 
         fn noSocket(slot: *const RequestSlot, err: anyerror) anyerror {
@@ -1248,7 +1314,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                         return;
                     };
                 }
-                if (isResponseComplete(slot)) {
+                if (isOver(slot)) {
                     self.finishResponse(slot, slot_idx);
                 } else {
                     self.submitRecv(slot, slot_idx);
@@ -1267,7 +1333,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return;
             };
 
-            if (isResponseComplete(slot)) {
+            if (isOver(slot)) {
                 self.finishResponse(slot, slot_idx);
             } else {
                 self.submitRecv(slot, slot_idx);
@@ -1287,6 +1353,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             slot.recv_buf.shrinkRetainingCapacity(body_start);
 
             const headers = slot.recv_buf.items;
+            const status = http.parseStatusCode(headers) orelse 0;
+            slot.redirects = slot.job.max_redirects > 0 and isRedirect(status) and http_text.findHeader(headers, "location") != null;
+            if (slot.redirects or !wantsBody(&slot.job, status, headers)) slot.skipped = 0;
             slot.framing = if (try http_text.isChunked(headers))
                 .{ .chunked = .{} }
             else if (http.parseContentLength(headers)) |length|
@@ -1313,8 +1382,23 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             if (rest.len > 0) slot.surplus = true;
         }
 
+        fn isRedirect(status: u16) bool {
+            return switch (status) {
+                301, 302, 303, 307, 308 => true,
+                else => false,
+            };
+        }
+
+        fn wantsBody(job: *const Job, status: u16, headers: []const u8) bool {
+            if (job.target_buf != null and status >= 300) return false;
+            const accepts = job.accepts orelse return true;
+            return accepts(job.context, status, headers);
+        }
+
         fn storeBody(self: *Self, slot: *RequestSlot, data: []const u8) !void {
-            if (slot.job.target_buf != null) self.writeToTargetBuf(slot, data) else try self.appendRecvBuf(slot, data);
+            if (slot.skipped) |*skipped| {
+                skipped.* += data.len;
+            } else if (slot.job.target_buf != null) try writeToTargetBuf(slot, data) else try self.appendRecvBuf(slot, data);
         }
 
         fn appendRecvBuf(self: *Self, slot: *RequestSlot, data: []const u8) !void {
@@ -1327,7 +1411,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         }
 
         /// Write body bytes into the job's target buffer.
-        fn writeToTargetBuf(_: *Self, slot: *RequestSlot, data: []const u8) void {
+        fn writeToTargetBuf(slot: *RequestSlot, data: []const u8) error{ResponseTooLarge}!void {
             const target = slot.job.target_buf orelse return;
             const offset = slot.job.target_offset + slot.target_written;
             const available = if (offset < target.len) target.len - offset else 0;
@@ -1336,6 +1420,15 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 @memcpy(target[offset..][0..copy_len], data[0..copy_len]);
                 slot.target_written += @intCast(copy_len);
             }
+            if (copy_len < data.len) return error.ResponseTooLarge;
+        }
+
+        /// There is no reason to read on.
+        fn isOver(slot: *const RequestSlot) bool {
+            if (isResponseComplete(slot)) return true;
+            const skipped = slot.skipped orelse return false;
+            const left = if (slot.framing == .length) slot.framing.length else 0;
+            return skipped +| left > max_skipped_bytes;
         }
 
         fn isResponseComplete(slot: *const RequestSlot) bool {
@@ -1355,7 +1448,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .length => |left| left == 0,
                 .until_close => true,
             };
-            if (whole) self.finishResponse(slot, slot_idx) else self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
+            if (whole or slot.skipped != null) self.finishResponse(slot, slot_idx) else self.completeSlot(slot_idx, .{ .err = error.UnexpectedEndOfStream });
         }
 
         fn finishResponse(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
@@ -1404,6 +1497,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                     slot.job.hostSlice(),
                     slot.parsed.port,
                     slot.parsed.is_https,
+                    slot.address,
                     slot.fd,
                     tls_stream,
                     self.clock.now(),
@@ -1411,7 +1505,45 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 slot.fd = -1; // Prevent close in closeSlot.
             }
 
+            if (slot.redirects) {
+                self.followRedirect(slot) catch |err| self.completeSlot(slot_idx, .{ .err = err });
+                return;
+            }
             self.completeSlot(slot_idx, result);
+        }
+
+        /// Give the request to the server that it was sent to, where it waits
+        /// for its turn, and free the slot.
+        fn followRedirect(self: *Self, slot: *RequestSlot) !void {
+            var job = slot.job;
+            const headers = slot.recv_buf.items;
+            const location = http_text.findHeader(headers, "location").?;
+            if (job.redirects == job.max_redirects) return error.TooManyRedirects;
+            job.redirects += 1;
+
+            const url = slot.parsed.url.resolve(self.allocator, location) catch |err| switch (err) {
+                error.InvalidUrl => return error.InvalidRedirect,
+                error.OutOfMemory => return err,
+            };
+            errdefer self.allocator.free(url);
+            const to = http.parseUrl(url) catch return error.InvalidRedirect;
+            job.redirect_url = url;
+            if (!address_mod.isLocal(&slot.address)) job.no_local = true;
+            const from = &slot.parsed;
+            const same_server = to.port == from.port and to.is_https == from.is_https and std.ascii.eqlIgnoreCase(to.host, from.host);
+            if (!same_server) job.cookie_len = 0;
+            // The body goes along with 307 and 308 only. That is what those are for.
+            const status = http.parseStatusCode(headers).?;
+            if (status == 303 or (status < 303 and std.mem.eql(u8, job.methodSlice(), "POST"))) {
+                job.method_len = 0;
+                job.content_type_len = 0;
+                job.body = "";
+            }
+            setServer(&job, to);
+            log.debug("{s} is now at {s}", .{ slot.job.urlSlice(), url });
+            try self.queue.add(self.allocator, job.hostSlice(), job.port, &job);
+            slot.state = .closing;
+            self.closeSlot(slot);
         }
 
         // ── Timeout checking ─────────────────────────────────────
@@ -1462,10 +1594,12 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             var report = result;
             report.handle = slot.job.handle;
             report.target_bytes_written = slot.target_written;
+            if (slot.job.redirect_url) |url| report.moved_to = .{ .url = url, .no_local = slot.job.no_local };
             slot.job.on_complete(slot.job.context, report);
             // Before closing: the slot keeps `server`.
             if (server_is_down) while (self.queue.takeFrom(self.allocator, slot.server.?)) |job| {
                 job.on_complete(job.context, .{ .handle = job.handle, .err = result.err });
+                self.freeRedirect(&job);
             };
             self.closeSlot(slot);
         }
