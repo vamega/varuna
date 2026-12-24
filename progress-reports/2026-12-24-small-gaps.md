@@ -37,8 +37,8 @@ in `banned_IPs`, where the user can remove it.
 
 The whole-daemon simulator no longer forgets bans when a daemon restarts: `ban-lost`.
 A kill may lose a ban that is younger than 10 s, and a call that lifts the bans may be
-on its way. In seeds 1 to 600, 31 bans were checked after a restart. Without the
-saving, 21 of these seeds fail with `ban-lost`.
+on its way. Seeds 1 to 1200 pass and check 68 bans after a restart. Without the
+saving, 21 of the seeds 1 to 600 fail with `ban-lost`.
 
 ## `stopped` for a tracker that is down
 

@@ -179,6 +179,7 @@ last-sync-ignores-earlier-error	tests.all	torrent_sync_test.test.the last sync o
 late-mapping-installed	tests.all	io_backend_parity_test.test.closeSocket ends a read whose mapping is not installed yet
 layout-piece-offset-0	tests.properties.all	torrents.test.every byte of every file is in one piece, at one place
 ledbat-zero-delay	src.root	net.ledbat.test.ledbat takes no base delay from a peer that has not measured one
+lifted-ban-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
 limited-request-dropped	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 lone-file-without-folder	src.root	storage.manifest.test.a files list means a folder, also with one entry
 lost-piece-counts-as-arrived	tests.all	peer_rules_test.test.a piece that fails its hash is downloaded again
@@ -364,6 +365,7 @@ systemd-peer-socket-is-the-first	src.root	daemon.systemd.test.the second socket 
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
+torrent-url-fetched-without-vpn	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
 torrent-url-lost-when-vpn-goes-down	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
 torrent-url-waits-for-ever	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
 tracker-order-ignored	src.root	io.request_queue.test.requests with the same order go to a server one after the other
