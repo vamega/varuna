@@ -1452,8 +1452,8 @@
     .{
         .name = "web-seed-v2-pieces-as-v1",
         .file = "src/io/web_seed_handler.zig",
-        .old = "sess.layout.pieceOffset(first_piece) catch unreachable, // it has a size",
-        .new = "@as(u64, first_piece) * sess.layout.piece_length,",
+        .old = "sess.layout.pieceOffset(first_piece) catch {",
+        .new = "std.math.mul(u64, first_piece, sess.layout.piece_length) catch {",
     },
     .{
         .name = "requests-do-not-count",
@@ -1482,7 +1482,7 @@
     .{
         .name = "web-seed-ignores-limit",
         .file = "src/io/web_seed_handler.zig",
-        .old = "                el.spend(torrent_id, .download, range.length);\n",
+        .old = "            el.spend(torrent_id, .download, file_bytes);\n",
         .new = "",
     },
     .{
@@ -1752,8 +1752,56 @@
     .{
         .name = "web-seed-range-ignores-padding",
         .file = "src/net/web_seed.zig",
-        .old = ".buf_offset = @intCast(overlap_start - run_start),",
-        .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",
+        .old = ".buf_offset = @intCast(from - self.start),",
+        .new = ".buf_offset = @intCast(from - self.start -| file.padding_before),",
+    },
+    .{
+        .name = "web-seed-run-ends-early",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "    if (slot.running > 0) return;\n    if (slot.failed)",
+        .new = "    if (slot.failed)",
+    },
+    .{
+        .name = "failed-web-seed-run-goes-on",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "while (!slot.failed and slot.running < max_requests) {",
+        .new = "while (slot.running < max_requests) {",
+    },
+    .{
+        .name = "failed-web-seed-keeps-limit-of-the-rest",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "    el.giveBack(slot.torrent_id, .download, slot.bytes_to_ask);\n",
+        .new = "",
+    },
+    .{
+        .name = "disabled-web-seed-comes-back",
+        .file = "src/net/web_seed.zig",
+        .old = "        if (seed.state == .disabled) return;\n",
+        .new = "",
+    },
+    .{
+        .name = "web-seed-failures-side-by-side-add-up",
+        .file = "src/net/web_seed.zig",
+        .old = "        if (seed.state == .backoff and now < seed.backoff_until) return;\n",
+        .new = "",
+    },
+    .{
+        .name = "wrong-web-seed-asked-at-once",
+        .file = "src/io/peer_policy.zig",
+        .old = "wsm.markWrong(0xFFFF - result.slot, self.clock.now());",
+        .new = "_ = wsm;",
+    },
+    .{
+        .name = "web-seed-bytes-count-as-right",
+        .file = "src/net/web_seed.zig",
+        .old = "        seed.bytes_downloaded += bytes;\n",
+        .new = "        seed.bytes_downloaded += bytes;\n        seed.consecutive_failures = 0;\n",
+    },
+    .{
+        .name = "web-seed-never-forgiven",
+        .file = "src/io/peer_policy.zig",
+        .old = "wsm.markVerified(0xFFFF - result.slot);",
+        .new = "_ = wsm;",
     },
     .{
         .name = "ring-for-each-start",

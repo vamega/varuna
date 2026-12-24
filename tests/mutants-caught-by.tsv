@@ -110,6 +110,7 @@ dht-waiting-search-forgotten	tests.all	dht_many_torrents_test.test.every torrent
 dht-without-packet-limit	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
+disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permanently
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
@@ -129,6 +130,8 @@ failed-piece-not-released	tests.all	peer_rules_test.test.a piece that fails its 
 failed-rearm-lost	tests.all	io_backend_parity_test.test.an operation whose rearm fails ends with the error
 failed-unlink-deletes-the-copy	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fails to send does not count against the download limit
+failed-web-seed-keeps-limit-of-the-rest	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
+failed-web-seed-run-goes-on	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
@@ -405,11 +408,16 @@ v2-root-of-a-short-tree	tests.properties.all	torrents.test.the v2 hashes of a to
 v2-torrent-named-by-sha1	src.root	torrent.metainfo.test.parse pure v2 torrent
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
+web-seed-bytes-count-as-right	src.root	net.web_seed.test.requests that fail side by side are one failure
+web-seed-failures-side-by-side-add-up	src.root	net.web_seed.test.requests that fail side by side are one failure
 web-seed-ignores-limit	tests.all	received_once_test.test.a web seed keeps to the download limit
+web-seed-never-forgiven	tests.all	web_seed_files_test.test.a web seed with wrong bytes is asked less and less
 web-seed-outlives-torrent	tests.all	executor_lifetime_test.test.the web seed requests of a removed torrent end at once
-web-seed-range-ignores-padding	src.root	net.web_seed.test.ranges leave out the padding between files
+web-seed-range-ignores-padding	src.root	net.web_seed.test.the ranges of a run of pieces, file by file
 web-seed-refused-piece-kept	src.root	io.web_seed_handler.test.a web seed piece that the hasher refuses is released, and the next one keeps its data
 web-seed-repeats-the-work-of-peers	tests.all	received_once_test.test.a web seed takes the pieces that peers are slow with or have left
+web-seed-run-ends-early	src.root	io.web_seed_handler.test.web seed fake server validates requested Range header through handler flow
 web-seed-v2-pieces-as-v1	tests.all	received_once_test.test.a web seed gives the files of a v2 torrent, each from its first piece on
 webseed-skip-hash	src.root	io.web_seed_handler.test.a corrupt piece from a web seed is not written
 wrong-piece-shared-again	src.root	io.peer_policy.test.a piece that was wrong is not shared the next time
+wrong-web-seed-asked-at-once	tests.all	web_seed_files_test.test.a web seed with wrong bytes is asked less and less
