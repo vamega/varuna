@@ -9,6 +9,7 @@ const net = @import("net_compat");
 const thread = @import("thread_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
+const crash_vfs = @import("crash_vfs.zig");
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
@@ -48,6 +49,7 @@ const World = struct {
     seeders: std.ArrayList(*SimPeer) = .empty,
 
     fn init(self: *World) !void {
+        crash_vfs.install();
         self.* = .{
             .arena = .init(testing.allocator),
             .tmp = fs.tmpDir(.{}),

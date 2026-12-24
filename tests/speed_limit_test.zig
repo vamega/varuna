@@ -7,6 +7,7 @@ const net = @import("net_compat");
 const posix = @import("posix_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
+const side_by_side = @import("side_by_side.zig");
 const SimIO = varuna.io.sim_io.SimIO;
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
 const Hasher = varuna.io.hasher.Hasher;
@@ -152,39 +153,43 @@ const Transfer = struct {
 };
 
 test "a speed limit holds from the first to the last byte" {
-    for (all_cases) |case| {
-        errdefer std.debug.print("case: {any}\n", .{case});
-        var t: Transfer = undefined;
-        const limit = total / 4;
-        try t.init(case, limit);
-        defer t.deinit();
-        try t.runLimited(2_500, limit);
-        try testing.expect(!t.tracker.isComplete());
-        try t.runLimited(500, limit);
-        try t.finish(600);
-    }
+    const Check = struct {
+        fn one(case: Case) !void {
+            var t: Transfer = undefined;
+            const limit = total / 4;
+            try t.init(case, limit);
+            defer t.deinit();
+            try t.runLimited(2_500, limit);
+            try testing.expect(!t.tracker.isComplete());
+            try t.runLimited(500, limit);
+            try t.finish(600);
+        }
+    };
+    try side_by_side.run(Case, all_cases, .computes, Check.one);
 }
 
 test "a speed limit can be changed, repeated and removed while the transfer runs" {
-    for (all_cases) |case| {
-        errdefer std.debug.print("case: {any}\n", .{case});
-        var t: Transfer = undefined;
-        try t.init(case, total / 16);
-        defer t.deinit();
-        try t.runLimited(1_000, total / 16);
-        // The same limit again does not allow another burst.
-        const before = t.received();
-        for (0..4) |_| {
-            t.setLimit(total / 16);
-            for (0..250) |_| try t.pass();
+    const Check = struct {
+        fn one(case: Case) !void {
+            var t: Transfer = undefined;
+            try t.init(case, total / 16);
+            defer t.deinit();
+            try t.runLimited(1_000, total / 16);
+            // The same limit again does not allow another burst.
+            const before = t.received();
+            for (0..4) |_| {
+                t.setLimit(total / 16);
+                for (0..250) |_| try t.pass();
+            }
+            try testing.expect(t.received() - before <= total / 16 + block_size);
+            t.setLimit(total / 8);
+            try t.runLimited(1_000, total / 8);
+            t.setLimit(total / 32);
+            try t.runLimited(2_000, total / 32);
+            try testing.expect(!t.tracker.isComplete());
+            t.setLimit(0);
+            try t.finish(1_500);
         }
-        try testing.expect(t.received() - before <= total / 16 + block_size);
-        t.setLimit(total / 8);
-        try t.runLimited(1_000, total / 8);
-        t.setLimit(total / 32);
-        try t.runLimited(2_000, total / 32);
-        try testing.expect(!t.tracker.isComplete());
-        t.setLimit(0);
-        try t.finish(1_500);
-    }
+    };
+    try side_by_side.run(Case, all_cases, .computes, Check.one);
 }

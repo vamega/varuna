@@ -54,6 +54,8 @@ const starts_max = 16;
 pub const start_walk_part = 512;
 /// Torrents that announce or scrape on their schedule in one pass.
 pub const tracker_requests_max = 32;
+/// Hundreds of torrents are searched in this time, and share one write.
+const dht_save_interval_ms = 10 * std.time.ms_per_min;
 /// Main-loop time for torrents that come back, per pass.
 const restore_budget_ns = 5 * std.time.ns_per_ms;
 
@@ -207,6 +209,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// The only writer of the resume DB. null without a `resume_db_path`.
         store_writer: ?*TorrentStoreWriter = null,
+        /// DHT searches since the last save. A crash loses them, and then those
+        /// torrents have their next turn too early.
+        unsaved_dht_searches: std.ArrayList(torrent_store.Change.Search) = .empty,
+        dht_searches_saved_ms: i64 = 0,
         store_options: writer_mod.Options = .{},
         /// Loads the torrents of the last run. null when all are here.
         restorer: ?*Restorer = null,
@@ -385,6 +391,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // The user must look at the error first.
             if (session.state == .@"error") return;
             const run = restored.run_state != .stopped;
+            session.continues_last_run = run;
             if (restored.move_target.len > 0) {
                 try self.repeatMoveLocked(session, run);
             } else if (run) {
@@ -468,6 +475,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         pub fn deinit(self: *Self) void {
             if (self.restorer) |restorer| restorer.destroy();
+            defer self.unsaved_dht_searches.deinit(self.allocator);
             // What these leave unfinished is in the resume DB, and the next run
             // continues it.
             self.cancelAndDrainMoveJobsForDeinit();
@@ -2432,6 +2440,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var budget = self.active_scan.begin(self.sessions.count(), self.nowMs());
             while (budget > 0) : (budget -= 1) {
                 const session = self.active_scan.next(&self.sessions) orelse break;
+                // Also a magnet link that nobody has the metadata for.
+                session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
                 if (session.state != .downloading and session.state != .seeding) continue;
                 session.noteActivity();
                 session.persistNewCompletions();
@@ -2440,6 +2450,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (requests < tracker_requests_max) requests += @intFromBool(session.maybeScrape());
                 session.tellDhtOfPeers();
             }
+            const now_ms = self.nowMs();
+            if (@abs(now_ms - self.dht_searches_saved_ms) >= dht_save_interval_ms) {
+                self.dht_searches_saved_ms = now_ms;
+                self.saveDhtSearches();
+            }
+        }
+
+        fn saveDhtSearches(self: *Self) void {
+            if (self.unsaved_dht_searches.items.len == 0) return;
+            self.saveShared(.{ .dht_searches = self.unsaved_dht_searches.items });
+            self.unsaved_dht_searches.clearRetainingCapacity();
         }
 
         /// Save the progress of all active torrents, for a daemon that is about to
@@ -2450,10 +2471,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var iter = self.sessions.valueIterator();
             while (iter.next()) |entry| {
                 const session = entry.*;
+                session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
                 if (session.state != .downloading and session.state != .seeding) continue;
                 session.persistNewCompletions();
                 session.flushResume();
             }
+            self.saveDhtSearches();
         }
 
         // ── Connection diagnostics ─────────────────────────────

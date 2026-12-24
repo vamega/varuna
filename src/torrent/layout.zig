@@ -578,6 +578,37 @@ test "v2 piece size respects file boundaries" {
     try std.testing.expectEqual(@as(u32, 3), try built.pieceSize(2)); // only piece of b.bin
 }
 
+test "an empty file between two others takes no v2 piece" {
+    const paths = [_][1][]const u8{ .{"a.bin"}, .{"empty"}, .{"b.bin"} };
+    var files: [3]metainfo.Metainfo.File = undefined;
+    var v2_files: [3]metainfo.V2File = undefined;
+    for (&files, &v2_files, &paths, [_]u64{ 5, 0, 3 }) |*file, *v2_file, *path, length| {
+        file.* = .{ .length = length, .path = path };
+        v2_file.* = .{ .path = path, .length = length, .pieces_root = @splat(0) };
+    }
+    const built = try build(std.testing.allocator, &.{
+        .info_hash = @splat(0),
+        .announce = null,
+        .created_by = null,
+        .comment = null,
+        .name = "root",
+        .piece_length = 4,
+        .files = &files,
+        .version = .v2,
+        .file_tree_v2 = &v2_files,
+    });
+    defer freeLayout(std.testing.allocator, built);
+
+    try std.testing.expectEqual(3, built.piece_count);
+    try std.testing.expectEqual(2, built.files[1].first_piece);
+    try std.testing.expectEqual(2, built.files[1].end_piece_exclusive);
+    try std.testing.expectEqual(2, built.files[2].first_piece);
+    var buffer: [1]Layout.Span = undefined;
+    const spans = try built.mapPiece(2, &buffer);
+    try std.testing.expectEqual(2, spans[0].file_index);
+    try std.testing.expectEqual(3, spans[0].length);
+}
+
 test "v2 mapPiece returns single-file spans" {
     const path0 = [_][]const u8{"a.bin"};
     const path1 = [_][]const u8{"b.bin"};

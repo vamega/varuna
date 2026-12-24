@@ -322,6 +322,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         dht_registered: bool = false, // whether DHT requestPeers has been called
         start_job: StartWorkers.Job = .{},
         dht_wants_peers: bool = false, // as the DHT engine knows it
+        /// The last search on the DHT, as the resume DB knows it. 0 for none.
+        dht_searched_on: i64 = 0,
+        /// The last run of the daemon had this torrent, and this run did not
+        /// stop it. It keeps its place among the DHT searches.
+        continues_last_run: bool = false,
         /// Requests that this session has with a tracker executor. Their
         /// callbacks use the session, so all of them are cancelled before it
         /// leaves the event loop. Belongs to the event-loop thread.
@@ -1444,7 +1449,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn dhtRegisterPeers(self: *const Self, engine: *DhtEngine) bool {
             if (self.is_private) return false;
             const v2_truncated = self.dhtV2HashTruncated();
-            engine.requestPeers(self.info_hash, v2_truncated);
+            if (self.continues_last_run) {
+                engine.continuePeers(self.info_hash, v2_truncated, self.dht_searched_on);
+            } else {
+                engine.requestPeers(self.info_hash, v2_truncated);
+            }
             return true;
         }
 
@@ -3081,6 +3090,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .file_priorities = self.file_priorities orelse "",
                 .seeding_time = self.stopped_seeding_time,
                 .last_activity = self.last_activity,
+                .dht_searched_on = self.dht_searched_on,
                 .category = self.category orelse "",
                 .tags = self.tags.items,
                 .dl_limit = self.dl_limit,
@@ -3252,7 +3262,20 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             engine.setWantsPeers(self.info_hash, self.dhtV2HashTruncated(), wants_peers);
         }
 
+        /// Append the last DHT search if it is not in the list or in the resume
+        /// DB yet.
+        pub fn noteDhtSearch(self: *Self, allocator: std.mem.Allocator, searches: *std.ArrayList(torrent_store.Change.Search)) void {
+            if (!self.dht_registered) return;
+            const sel = self.shared_event_loop orelse return;
+            const engine = sel.dht_engine orelse return;
+            const time = engine.searchedOn(self.info_hash, self.dhtV2HashTruncated()) orelse return;
+            if (time == self.dht_searched_on) return;
+            searches.append(allocator, .{ .info_hash = self.info_hash, .time = time }) catch return;
+            self.dht_searched_on = time;
+        }
+
         fn stopDhtSearch(self: *Self) void {
+            self.continues_last_run = false;
             // Also if not `dht_registered`: a requery or an announce registers too.
             self.dht_registered = false;
             const sel = self.shared_event_loop orelse return;
