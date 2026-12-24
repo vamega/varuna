@@ -31,7 +31,7 @@ Before, with 3,000 nodes: 4,096 torrents took 9 h for their only round, with 21 
 
 ## The Choice
 
-A node forgets an announce after 30 minutes (BEP 5; libtorrent keeps it for 45). 20 packets per second renew about 840 torrents in that time. With more, peers find each torrent on the DHT only some of the time. To keep 50,000 there all the time would take about 1,250 packets per second. libtorrent starts a search for every torrent each 15 minutes without a limit on what it sends, which is about 2,500 for 50,000. We stay below the traffic that varuna had before. The constant is `search_packets_per_second`.
+A node forgets an announce after 30 minutes (BEP 5; libtorrent keeps it for 45). 20 packets per second renew about 840 torrents in that time. With more, peers find each torrent on the DHT only some of the time. To keep 50,000 there all the time would take about 1,250 packets per second. libtorrent starts a search for every torrent each 15 minutes without a limit on what it sends, which is about 2,500 for 50,000. We stay below the traffic that varuna had before. The constant is `search_packets_per_second`. (Replaced on [2026-12-24](2026-12-24-dht-search-speed.md): the speed follows the number of torrents, up to a setting.)
 
 ## Remaining Issues
 

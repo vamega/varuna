@@ -18,11 +18,22 @@
 # data_dir = "~/Downloads"
 
 [network]
+# Send all torrent traffic over this interface, or from this address, and nothing
+# without it. See docs/bind-settings.md for the names of trackers, which the system
+# looks up.
+# bind_device = "wg0"
+# bind_address = "10.8.0.2"
+
 # Listen port for incoming peer connections.
 port = 6881
 
 # Maximum number of simultaneous peer connections.
 max_peers = 50
+
+# The most packets per second for the DHT searches of all torrents together,
+# from 1 to 2000. Few torrents need less, whatever this says: about 20 for 360.
+# Lower it if a router with a small NAT table drops connections.
+# dht_max_packets_per_second = 200
 
 # TCP connect timeout in seconds.
 connect_timeout_secs = 10

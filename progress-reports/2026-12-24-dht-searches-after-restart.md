@@ -28,7 +28,7 @@ A search takes 45 packets, 8 of them announces. What is above 20 packets per sec
 ## Remaining Issues
 
 - An older varuna refuses a resume DB that this one has opened.
-- With more than about 800 torrents, the DHT still forgets a torrent before its next turn. See [the earlier report](2026-12-23-dht-searches-all-torrents.md).
+- Fixed [later that day](2026-12-24-dht-search-speed.md): with more than about 800 torrents, the DHT still forgot a torrent before its next turn.
 
 ## Code References
 

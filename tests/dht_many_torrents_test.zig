@@ -29,6 +29,8 @@ const Network = struct {
     queries: u64 = 0,
     announces: u64 = 0,
     peers_found: u64 = 0,
+    /// In one pass of the event loop.
+    most_packets: usize = 0,
 
     const node_count = 3000;
     const latency_ms = 100;
@@ -104,6 +106,7 @@ const Network = struct {
 
         const packets = engine.drainSendQueue();
         defer engine.freeSendQueueBatch(packets);
+        self.most_packets = @max(self.most_packets, packets.len);
         for (packets) |packet| try self.receive(packet.data[0..packet.len], packet.remote);
         const results = engine.drainPeerResults();
         defer engine.freePeerResultsBatch(results);
@@ -211,7 +214,8 @@ const Network = struct {
     }
 };
 
-/// The packets that are allowed per minute, with some room for the edges.
+/// The packets that few torrents may send per minute, with some room for the
+/// edges.
 const packets_per_minute = 20 * 60 + 60;
 
 test "every torrent is searched again and again, in turn" {
@@ -265,24 +269,147 @@ test "more torrents than fit in one round take turns, and send no more packets" 
     try testing.expect(per_other >= 3);
 }
 
-test "many downloads without peers do not keep the others from their turn" {
+test "the speed follows the number of torrents" {
     const network = try Network.create();
     defer network.destroy();
-    const count = 320;
-    const wanting = 300;
+    const count = 1000;
     for (0..count) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
-    for (0..wanting) |i| network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
-    try network.run(90 * 60);
-    var turns: u32 = 0;
+    for (0..45) |_| {
+        const before = network.queries + network.announces;
+        try network.run(60);
+        try testing.expect(network.queries + network.announces - before <= count * 50 / 15 + 60);
+    }
     for (0..count) |i| {
         const search = network.searches.get(Network.hashOf(@intCast(i))).?;
-        if (i < wanting) turns += search.count;
+        try testing.expect(network.now() - search.last <= 17 * 60);
         try testing.expect(search.count >= 2);
-        // No search stops halfway for a minute. The last one may still run.
-        try testing.expect(search.announced + 1 >= search.count);
     }
-    // They ask only the closest nodes while others wait.
-    try testing.expect(turns >= 5 * wanting);
+}
+
+test "a hundred torrents send no more than they always did" {
+    const network = try Network.create();
+    defer network.destroy();
+    for (0..100) |i| {
+        network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+        network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
+    }
+    for (0..15) |_| {
+        const before = network.queries + network.announces;
+        try network.run(60);
+        try testing.expect(network.queries + network.announces - before <= packets_per_minute);
+    }
+}
+
+test "the user limits the speed" {
+    for ([_]u32{ 5, 40 }) |max| {
+        const network = try Network.create();
+        defer network.destroy();
+        network.engine.max_packets_per_second = max;
+        for (0..2000) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+        try network.run(60);
+        const before = network.queries + network.announces;
+        try network.run(5 * 60);
+        const per_minute = (network.queries + network.announces - before) / 5;
+        try testing.expect(per_minute <= max * 60 + 10);
+        try testing.expect(per_minute >= max * 50);
+    }
+}
+
+test "at the highest speed the packets go out in small groups, and none is lost" {
+    const network = try Network.create();
+    defer network.destroy();
+    const engine = network.engine;
+    engine.max_packets_per_second = varuna.dht.dht.highest_max_packets_per_second;
+    for (0..40_000) |i| engine.requestPeers(Network.hashOf(@intCast(i)), null);
+    try network.run(30);
+    const before = network.queries + network.announces;
+    try network.run(10);
+    try testing.expect(network.queries + network.announces - before >= 10 * 1800);
+    // Those to nodes that are gone, for 15 seconds.
+    try testing.expect(engine.pending.count > 4000);
+    // The event loop was busy with something else.
+    engine.clock.advance(20);
+    try network.run(1);
+    try testing.expect(network.most_packets <= 2000 / 10 + 20);
+    // Each search that ended has announced, so no answer was missed.
+    try testing.expect(network.announces > 1000);
+}
+
+test "torrents may go while their searches wait to send" {
+    const network = try Network.create();
+    defer network.destroy();
+    network.engine.max_packets_per_second = 5;
+    for (0..20) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+    for (0..1000) |_| {
+        const first = network.engine.ready_lookups.first orelse {
+            try network.step();
+            continue;
+        };
+        if (first.next != null) break;
+        try network.step();
+    } else return error.NoneWaits;
+    for (1..20) |i| network.engine.cancelPeers(Network.hashOf(@intCast(i)), null);
+    try testing.expect(network.engine.searches_running <= 1);
+    try network.run(5 * 60);
+    try testing.expectEqual(1, network.searches.get(Network.hashOf(0)).?.announced);
+}
+
+test "a slow loop does not get a burst for every torrent that waits" {
+    const network = try Network.create();
+    defer network.destroy();
+    for (0..100) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+    try network.run(5);
+    network.engine.clock.advance(3600);
+    try network.run(5);
+    try testing.expect(network.most_packets <= 20 / 10 + 20);
+}
+
+test "few torrents need little memory for their searches" {
+    const allocator = testing.allocator;
+    const network = try Network.create();
+    defer network.destroy();
+    var counting: std.testing.FailingAllocator = .init(allocator, .{});
+    network.engine.deinit();
+    allocator.destroy(network.engine);
+    const a = counting.allocator();
+    network.engine = try DhtEngine.create(a, &network.random, node_id.generateRandom(&network.random));
+    network.engine.clock = .simAtSecs(Network.start_seconds);
+    for (0..200) |node| _ = network.engine.table.addNode(.{ .id = network.nodes[node], .address = Network.addressOf(@intCast(node)) }, Network.start_seconds);
+    for (0..100) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+    var most: usize = 0;
+    for (0..600) |_| {
+        try network.step();
+        most = @max(most, counting.allocated_bytes - counting.freed_bytes);
+    }
+    try testing.expect(most < 2 << 20);
+    network.engine.deinit();
+    a.destroy(network.engine);
+    network.engine = try DhtEngine.create(allocator, &network.random, @splat(1));
+}
+
+test "many downloads without peers do not keep the others from their turn" {
+    // Too little for one turn every 15 minutes, and enough.
+    for ([_]u32{ 20, 200 }) |max| {
+        const network = try Network.create();
+        defer network.destroy();
+        network.engine.max_packets_per_second = max;
+        const count = 320;
+        const wanting = 300;
+        for (0..count) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+        for (0..wanting) |i| network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
+        try network.run(90 * 60);
+        var turns: u32 = 0;
+        for (0..count) |i| {
+            const search = network.searches.get(Network.hashOf(@intCast(i))).?;
+            if (i < wanting) turns += search.count;
+            try testing.expect(search.count >= 2);
+            if (i >= wanting and max == 200) try testing.expect(search.count >= 5);
+            // No search stops halfway for a minute. The last one may still run.
+            try testing.expect(search.announced + 1 >= search.count);
+        }
+        // They ask only the closest nodes while others wait.
+        try testing.expect(turns >= 5 * wanting);
+    }
 }
 
 test "new torrents do not keep the others from their turn" {

@@ -201,7 +201,7 @@ test "private torrent does not announcePeer to the DHT" {
 
     try std.testing.expect(!did_announce);
     try std.testing.expectEqual(0, engine.registeredSearchCount());
-    for (&engine.active_lookups) |maybe_lk| {
+    for (engine.active_lookups.items) |maybe_lk| {
         if (maybe_lk) |lk| {
             try std.testing.expect(!std.mem.eql(u8, &lk.target, &sess.info_hash));
         }
