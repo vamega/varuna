@@ -17,7 +17,9 @@ const io_interface = @import("io_interface.zig");
 const bound_socket = @import("bound_socket.zig");
 const backend = @import("backend.zig");
 const RealIO = backend.RealIO;
-const SocketSetupStage = @import("types.zig").SocketSetupStage;
+const SocketSetupStage = types.SocketSetupStage;
+const Transport = types.Transport;
+const utp_handler = @import("utp_handler.zig");
 
 /// Async BEP 9 metadata fetch state machine, parameterised over the IO
 /// backend.
@@ -29,6 +31,10 @@ const SocketSetupStage = @import("types.zig").SocketSetupStage;
 /// hash of a whole copy tells whether a peer lied: with a shared one, a single
 /// liar would spoil the pieces of the honest peers. A peer that makes no
 /// progress for `patience_s` makes room for the next one.
+///
+/// A peer is asked over TCP first, and over uTP if it cannot be reached that way.
+/// `transport_disposition` can forbid either. uTP needs an event loop, which also
+/// has the limits and the ban list; without one there is only TCP.
 ///
 /// Daemon callers continue to write `AsyncMetadataFetch` (the
 /// `AsyncMetadataFetchOf(RealIO)` alias declared below). Sim tests
@@ -46,6 +52,7 @@ const SocketSetupStage = @import("types.zig").SocketSetupStage;
 pub fn AsyncMetadataFetchOf(comptime IO: type) type {
     return struct {
         const Self = @This();
+        const EventLoop = @import("event_loop.zig").EventLoopOf(IO);
 
         allocator: std.mem.Allocator,
         io: *IO,
@@ -54,6 +61,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         port: u16,
         is_private: bool,
 
+        /// Borrowed.
+        event_loop: ?*EventLoop = null,
         /// Borrowed, as for all other peer connections.
         source: ?*bound_socket.Source = null,
         /// As for all other peer connections. A mode that starts with an MSE
@@ -62,8 +71,10 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         random: ?*Random = null,
 
         peers: std.ArrayList(net.Address),
-        /// Peers to try once more, without encryption.
-        plaintext_peers: std.ArrayList(u32) = .empty,
+        /// Peers to try once more, in another way.
+        retries: std.ArrayList(Dial) = .empty,
+        /// While dials over uTP must fail, instead of waiting for the UDP socket.
+        udp_failed: bool = false,
         next_peer_idx: u32 = 0,
         peers_attempted: u32 = 0,
         peers_with_metadata: u32 = 0,
@@ -95,6 +106,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         // or an extension handshake / ut_metadata request (typically < 256 bytes).
         const send_buf_size: usize = 512;
 
+        const Dial = struct { peer_idx: u32, transport: Transport, is_plaintext: bool };
+
         pub const SlotState = enum {
             free,
             socket_creating,
@@ -110,7 +123,12 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         pub const Slot = struct {
             state: SlotState = .free,
+            transport: Transport = .tcp,
             fd: posix.fd_t = -1,
+            /// The connection over uTP, which has no `fd` and no operations.
+            utp_slot: ?u16 = null,
+            /// Where the next bytes from uTP go.
+            wants: []u8 = &.{},
             peer_idx: u32 = 0,
             ut_metadata_id: u8 = 0,
             current_piece: ?u32 = null,
@@ -153,6 +171,10 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             closing: bool = false,
             socket_setup_stage: SocketSetupStage = .none,
             socket_setup_optval: [16]u8 = undefined,
+
+            fn isConnecting(self: *const Slot) bool {
+                return self.state == .socket_creating or self.state == .connecting;
+            }
         };
 
         /// Create a heap-allocated AsyncMetadataFetch.
@@ -214,6 +236,91 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 log.debug("metadata: peer {f} took too long ({s})", .{ self.peers.items[slot.peer_idx], @tagName(slot.state) });
                 self.releaseSlot(@intCast(i));
             }
+        }
+
+        // ── What the event loop tells ─────────────────────────
+
+        /// The slot that has this uTP connection.
+        pub fn slotOfUtp(self: *const Self, utp_slot: u16) ?u8 {
+            for (&self.slots, 0..) |*slot, i| {
+                if (slot.utp_slot == utp_slot) return @intCast(i);
+            }
+            return null;
+        }
+
+        pub fn utpConnected(self: *Self, slot_idx: u8) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            self.onConnectComplete(&self.slots[slot_idx], slot_idx, 0);
+        }
+
+        /// Returns how many bytes it took.
+        pub fn utpReceived(self: *Self, slot_idx: u8, data: []const u8) usize {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            const slot = &self.slots[slot_idx];
+            const n = @min(slot.wants.len, data.len);
+            if (n == 0) return 0;
+            @memcpy(slot.wants[0..n], data[0..n]);
+            slot.wants = &.{};
+            self.onRecvComplete(slot, slot_idx, @intCast(n));
+            return n;
+        }
+
+        /// The peer ended the connection, or did not answer.
+        pub fn utpEnded(self: *Self, slot_idx: u8) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            log.debug("metadata: uTP connection to {f} ended in {t}", .{ self.peers.items[self.slots[slot_idx].peer_idx], self.slots[slot_idx].state });
+            self.releaseSlot(slot_idx);
+        }
+
+        /// The UDP socket is gone, and its connections with it. That says nothing
+        /// about the peers.
+        pub fn utpStopped(self: *Self) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            for (&self.slots, 0..) |*slot, i| {
+                if (slot.utp_slot == null) continue;
+                self.retries.append(self.allocator, .{ .peer_idx = slot.peer_idx, .transport = .utp, .is_plaintext = slot.is_plaintext }) catch {};
+                // So `releaseSlot` finds no other way to go on.
+                slot.closing = true;
+                self.releaseSlot(@intCast(i));
+            }
+        }
+
+        /// Whether a dial waits for a UDP socket.
+        pub fn wantsUdp(self: *const Self) bool {
+            if (!self.waitsForUdp() or !self.mayDialNow()) return false;
+            if (self.next_peer_idx < self.peers.items.len and self.firstTransport() == .utp) return true;
+            for (self.retries.items) |dial| {
+                if (dial.transport == .utp) return true;
+            }
+            return false;
+        }
+
+        /// There will be no UDP socket now.
+        pub fn giveUpUdp(self: *Self) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            self.udp_failed = true;
+            defer self.udp_failed = false;
+            if (!self.done) self.fillSlots();
+        }
+
+        pub fn dropBannedPeers(self: *Self) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            for (&self.slots, 0..) |*slot, i| {
+                if (slot.state != .free and self.isBanned(slot.peer_idx)) self.releaseSlot(@intCast(i));
+            }
+        }
+
+        /// The connections that do not exist yet.
+        pub fn halfOpenCount(self: *const Self) u32 {
+            var n: u32 = 0;
+            for (&self.slots) |*slot| n += @intFromBool(slot.isConnecting());
+            return n;
         }
 
         /// The copy that is most complete, for display.
@@ -491,15 +598,16 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         // ── Connection ─────────────────────────────────────────
 
-        fn connectPeer(self: *Self, slot_idx: u8, peer_idx: u32, is_plaintext: bool) void {
-            const addr = self.peers.items[peer_idx];
+        fn connectPeer(self: *Self, slot_idx: u8, dial: Dial) void {
+            const addr = self.peers.items[dial.peer_idx];
 
             const slot = &self.slots[slot_idx];
             slot.* = Slot{
                 .state = .socket_creating,
+                .transport = dial.transport,
                 .fd = -1,
-                .peer_idx = peer_idx,
-                .is_plaintext = is_plaintext,
+                .peer_idx = dial.peer_idx,
+                .is_plaintext = dial.is_plaintext,
                 .assembler = .init(self.allocator, self.info_hash),
             };
             self.active_slots += 1;
@@ -514,6 +622,16 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 self.releaseSlot(slot_idx);
                 return;
             };
+
+            if (dial.transport == .utp) {
+                slot.utp_slot = utp_handler.dial(self.event_loop.?, addr) catch |err| {
+                    log.debug("metadata: no uTP connection to {f}: {t}", .{ addr, err });
+                    self.releaseSlot(slot_idx);
+                    return;
+                };
+                slot.state = .connecting;
+                return;
+            }
 
             // Async socket creation through the IO contract — no direct
             // posix.socket() so SimIO can drive the fetch end-to-end.
@@ -578,14 +696,14 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         }
 
         fn redialWithNewKey(self: *Self, slot: *Slot, slot_idx: u8) void {
-            const peer_idx = slot.peer_idx;
-            log.debug("metadata: dialing {f} again for another MSE key", .{self.peers.items[peer_idx]});
+            const dial: Dial = .{ .peer_idx = slot.peer_idx, .transport = slot.transport, .is_plaintext = false };
+            log.debug("metadata: dialing {f} again for another MSE key", .{self.peers.items[dial.peer_idx]});
             // Without a handshake, `releaseSlot` does not blame the encryption.
             self.allocator.destroy(slot.mse_handshake.?);
             slot.mse_handshake = null;
             self.releaseSlot(slot_idx);
             if (slot.state != .free) return;
-            self.connectPeer(slot_idx, peer_idx, false);
+            self.connectPeer(slot_idx, dial);
             slot.has_new_key = true;
         }
 
@@ -1028,11 +1146,15 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
             if (slot.state == .free) return;
 
-            // A peer that does not know MSE hangs up, or waits for a handshake.
-            if (slot.mse_handshake != null and self.encryption_mode == .preferred and !slot.closing and !self.done) {
-                self.plaintext_peers.append(self.allocator, slot.peer_idx) catch {};
+            if (!slot.closing and !self.done) {
+                if (self.retryAfter(slot)) |dial| self.retries.append(self.allocator, dial) catch {};
             }
             slot.closing = true;
+            slot.wants = &.{};
+            if (slot.utp_slot) |utp_slot| {
+                slot.utp_slot = null;
+                utp_handler.resetUtpConnection(self.event_loop.?, utp_slot);
+            }
             if (slot.op_in_flight and !slot.cancel_in_flight) {
                 slot.cancel_in_flight = true;
                 self.io.cancel(
@@ -1054,6 +1176,22 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             }
 
             self.completeSlotRelease(slot_idx);
+        }
+
+        /// What is left to try with a peer whose connection ends now.
+        fn retryAfter(self: *const Self, slot: *const Slot) ?Dial {
+            var dial: Dial = .{ .peer_idx = slot.peer_idx, .transport = slot.transport, .is_plaintext = slot.is_plaintext };
+            // Without our network it says nothing about the peer.
+            if (self.isInTrouble()) return dial;
+            if (slot.isConnecting()) {
+                if (slot.transport == .utp or !self.mayUse(.utp)) return null;
+                dial.transport = .utp;
+                return dial;
+            }
+            // A peer that does not know MSE hangs up, or waits for a handshake.
+            if (slot.mse_handshake == null or self.encryption_mode != .preferred) return null;
+            dial.is_plaintext = true;
+            return dial;
         }
 
         fn completeSlotRelease(self: *Self, slot_idx: u8) void {
@@ -1078,23 +1216,85 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         }
 
         /// Give free slots to the peers that have not been tried yet. Without
-        /// such peers and without connections, the fetch is over.
+        /// such peers and without connections, the fetch is over. What must wait
+        /// is tried again by the next `tick`.
         fn fillSlots(self: *Self) void {
             for (&self.slots, 0..) |*slot, i| {
                 while (slot.state == .free) {
-                    if (self.next_peer_idx < self.peers.items.len) {
-                        const peer_idx = self.next_peer_idx;
-                        self.next_peer_idx += 1;
-                        self.peers_attempted += 1;
-                        self.connectPeer(@intCast(i), peer_idx, !self.encryption_mode.initiates());
-                    } else {
-                        self.connectPeer(@intCast(i), self.plaintext_peers.pop() orelse break, true);
-                    }
+                    if (!self.mayDialNow()) return;
+                    self.connectPeer(@intCast(i), self.nextDial() orelse break);
                 }
             }
-            if (self.active_slots > 0) return;
+            if (self.active_slots > 0 or self.next_peer_idx < self.peers.items.len or self.retries.items.len > 0) return;
             log.info("metadata: no peer left to ask, {d} tried", .{self.peers_attempted});
             self.finish();
+        }
+
+        fn mayDialNow(self: *const Self) bool {
+            // All dials would fail.
+            if (self.isInTrouble()) return false;
+            const el = self.event_loop orelse return true;
+            if (el.draining) return false;
+            // Else a magnet link would wait without end while the daemon is full.
+            if (self.active_slots == 0) return true;
+            return el.hasRoomForConnection() and el.hasRoomForHalfOpen();
+        }
+
+        fn isInTrouble(self: *const Self) bool {
+            return if (self.source) |source| source.trouble != null else false;
+        }
+
+        /// Fresh peers go first.
+        fn nextDial(self: *Self) ?Dial {
+            while (self.next_peer_idx < self.peers.items.len) {
+                const transport = self.firstTransport();
+                if (transport == .utp and self.waitsForUdp()) break;
+                const peer_idx = self.next_peer_idx;
+                self.next_peer_idx += 1;
+                if (transport == null or !self.mayAsk(peer_idx)) continue;
+                self.peers_attempted += 1;
+                return .{ .peer_idx = peer_idx, .transport = transport.?, .is_plaintext = !self.encryption_mode.initiates() };
+            }
+            var i: usize = 0;
+            while (i < self.retries.items.len) {
+                const transport = self.retries.items[i].transport;
+                if (transport == .utp and self.waitsForUdp()) {
+                    i += 1;
+                    continue;
+                }
+                const dial = self.retries.orderedRemove(i);
+                // The user may have changed the settings since.
+                if (self.mayUse(transport) and self.mayAsk(dial.peer_idx)) return dial;
+            }
+            return null;
+        }
+
+        fn firstTransport(self: *const Self) ?Transport {
+            return if (self.mayUse(.tcp)) .tcp else if (self.mayUse(.utp)) .utp else null;
+        }
+
+        fn mayUse(self: *const Self, transport: Transport) bool {
+            const el = self.event_loop orelse return transport == .tcp;
+            return switch (transport) {
+                .tcp => el.transport_disposition.outgoing_tcp,
+                .utp => el.transport_disposition.outgoing_utp,
+            };
+        }
+
+        fn mayAsk(self: *const Self, peer_idx: u32) bool {
+            if (self.source) |source| if (!source.mayReach(self.peers.items[peer_idx])) return false;
+            return !self.isBanned(peer_idx);
+        }
+
+        fn isBanned(self: *const Self, peer_idx: u32) bool {
+            const el = self.event_loop orelse return false;
+            const bans = el.ban_list orelse return false;
+            return bans.isBanned(self.peers.items[peer_idx]);
+        }
+
+        fn waitsForUdp(self: *const Self) bool {
+            const el = self.event_loop orelse return false;
+            return el.udp_fd < 0 and !self.udp_failed;
         }
 
         fn resetForNextMessage(self: *Self, slot: *Slot, slot_idx: u8) void {
@@ -1115,6 +1315,11 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         }
 
         fn submitSend(self: *Self, slot: *Slot, slot_idx: u8) void {
+            if (slot.utp_slot) |utp_slot| {
+                const len = slot.unsent.len;
+                utp_handler.sendBytes(self.event_loop.?, utp_slot, slot.unsent) catch return self.releaseSlot(slot_idx);
+                return self.onSendComplete(slot, slot_idx, @intCast(len));
+            }
             slot.op_in_flight = true;
             self.io.send(
                 .{ .fd = slot.fd, .buf = slot.unsent },
@@ -1134,6 +1339,10 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         }
 
         fn submitRecv(self: *Self, slot: *Slot, slot_idx: u8, buf: []u8) void {
+            if (slot.utp_slot != null) {
+                slot.wants = buf;
+                return;
+            }
             slot.op_in_flight = true;
             self.io.recv(
                 .{ .fd = slot.fd, .buf = buf },
@@ -1169,7 +1378,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             if (self.result_bytes) |bytes| self.allocator.free(bytes);
             self.peers.deinit(self.allocator);
-            self.plaintext_peers.deinit(self.allocator);
+            self.retries.deinit(self.allocator);
             if (self.ending_count) |count| count.* -= 1;
             self.allocator.destroy(self);
         }

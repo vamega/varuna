@@ -160,8 +160,6 @@ pub const Run = struct {
     /// Of torrents that the model does not know: their states, to see a change.
     strangers: []u64,
     polling: bool = true,
-    /// The daemon gets the metadata of a magnet link only over TCP.
-    has_magnets: bool = true,
     last_silence: u64 = 0,
     /// Since when every tracker request gets an answer.
     calm_since: u64 = std.math.maxInt(u64),
@@ -347,10 +345,7 @@ pub const Run = struct {
         for (self.daemons) |d| if (d.settings.transport.incoming_tcp and r.boolean()) {
             d.settings.transport = .tcp_and_utp;
         };
-        for (self.seeds) |s| {
-            s.host.tcp = r.enumValue(@TypeOf(s.host.tcp));
-            if (s.host.tcp != .open) self.has_magnets = false;
-        }
+        for (self.seeds) |s| s.host.tcp = r.enumValue(@TypeOf(s.host.tcp));
     }
 
     fn joinSwarms(tracker: *tracker_mod.Tracker, t: *const Torrent, s: *const seed_mod.Seed) void {
@@ -515,7 +510,7 @@ pub const Run = struct {
             .add, .add_magnet => {
                 if (e.present) return;
                 // The daemon knows only the magnet links of v1 and hybrid torrents.
-                const magnet = kind == .add_magnet and t.version != .v2 and self.has_magnets;
+                const magnet = kind == .add_magnet and t.version != .v2;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
                 self.add(di, ti, if (self.hostile and r.boolean()) self.oddPath(r) else daemon_mod.save_root, magnet);
             },
@@ -1506,7 +1501,8 @@ pub const Run = struct {
             };
             if (p.event_loop.utp_manager) |m| for (0..m.connections.len) |i| {
                 const socket = m.getSocket(@intCast(i)) orelse continue;
-                if (varuna.io.utp_handler.findPeerByUtpSlot(p.event_loop, @intCast(i)) == null)
+                const slot: u16 = @intCast(i);
+                if (varuna.io.utp_handler.findPeerByUtpSlot(p.event_loop, slot) == null and varuna.io.utp_handler.findFetchByUtpSlot(p.event_loop, slot) == null)
                     w.fail("not-given-back", "{s}: a uTP connection to {f} belongs to no peer: {t}", .{ name, socket.remote_addr, socket.state });
             };
             if (p.event_loop.active_torrent_ids.items.len != 0) w.fail("not-given-back", "{s}: the event loop has a torrent", .{name});

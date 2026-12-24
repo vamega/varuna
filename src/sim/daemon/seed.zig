@@ -420,6 +420,7 @@ const Connection = struct {
         const request = varuna.net.ut_metadata.decode(gpa, payload) catch self.broken("bad ut_metadata message", .{});
         if (request.msg_type != .request) return;
         self.seed.tell(self, .metadata);
+        if (self.tcp.stream != null) w.count(.utp_metadata);
         const from = @as(usize, request.piece) * 16384;
         if (from >= t.info.len) self.broken("metadata piece {d}", .{request.piece});
         var out: std.ArrayList(u8) = .empty;

@@ -249,11 +249,15 @@ pub const Config = struct {
         port_min: u16 = 6881,
         port_max: u16 = 6889,
         max_peers: u32 = 50,
-        /// Global maximum number of connections across all torrents.
+        /// Global maximum number of connections across all torrents. Those that get
+        /// the metadata of magnet links count too, but each magnet link may always
+        /// have one of them, or it would wait without end in a full daemon. At most
+        /// 16 magnet links look for metadata at a time.
         max_connections: u32 = 500,
         /// Maximum number of peers per individual torrent.
         max_peers_per_torrent: u32 = 100,
-        /// Maximum number of simultaneous outbound connections (SYN queue protection).
+        /// Maximum number of simultaneous outbound connections (SYN queue
+        /// protection). Here too, each magnet link may always have one.
         max_half_open: u32 = 50,
         /// TCP peer connect timeout in milliseconds. Applies to outbound
         /// BitTorrent TCP peers. Default: 3 seconds.

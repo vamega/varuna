@@ -137,6 +137,8 @@ pub const Counter = enum {
     utp_blocks,
     /// Of these: from a seed that takes no TCP, to a daemon that prefers it.
     utp_blocks_after_tcp,
+    /// Pieces of the metadata of a magnet link, asked for over uTP.
+    utp_metadata,
     /// Packets with data between two daemons.
     utp_between_daemons,
     utp_lost,

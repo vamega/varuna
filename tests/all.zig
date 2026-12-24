@@ -30,6 +30,7 @@ test {
     _ = @import("memory_safety_validation_test.zig");
     _ = @import("metadata_fetch_live_buggify_test.zig");
     _ = @import("metadata_fetch_test.zig");
+    _ = @import("metadata_utp_test.zig");
     _ = @import("peer_mode_regression_test.zig");
     _ = @import("peer_rules_test.zig");
     _ = @import("piece_hash_lifecycle_test.zig");

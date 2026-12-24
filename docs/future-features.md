@@ -99,7 +99,7 @@ GET `/api/v2/app/preferences` returns both the legacy `enable_utp` boolean and t
 
 Enforcement:
 - `selectTransport()` in `event_loop.zig` respects outgoing TCP/uTP flags
-- With both outgoing flags, a peer is dialed over TCP first. If there is no connection, uTP comes next, at once the first time and later in turns with TCP, in the usual times between two attempts (`PeerCandidateList.connectFailed` in `peer_candidates.zig`). A magnet link gets its metadata only over TCP.
+- With both outgoing flags, a peer is dialed over TCP first. If there is no connection, uTP comes next, at once the first time and later in turns with TCP, in the usual times between two attempts (`PeerCandidateList.connectFailed` in `peer_candidates.zig`). The metadata of a magnet link goes the same way: uTP at once when TCP fails, and no TCP with `utp_only` (`metadata_handler.zig`).
 - `peer_handler.zig:handleAccept` rejects inbound TCP when `incoming_tcp` is disabled
 - `utp_handler.zig:acceptUtpConnection` rejects inbound uTP when `incoming_utp` is disabled
 - UDP listener startup gated on whether any uTP direction is enabled (or DHT is on)
