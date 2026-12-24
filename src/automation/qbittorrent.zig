@@ -111,6 +111,27 @@ fn runCell(shell: *Shell, cell: Cell) !void {
     shell.removeTree(dir);
 }
 
+/// Prints what both sides know of the tracker and of each other. The logs do not
+/// tell why two peers never met.
+fn printConnections(shell: *Shell, qbt: *Client, node: *Node) void {
+    const qbt_hash = if (qbt.torrent()) |torrent| torrent.hash else |_| "";
+    const sides = [_]struct { name: []const u8, port: u16, sid: []const u8, hash: []const u8 }{
+        .{ .name = "varuna", .port = node.config.ports.api, .sid = node.sid, .hash = node.info_hash },
+        .{ .name = "qBittorrent", .port = qbt.port, .sid = "", .hash = qbt_hash },
+    };
+    for (sides) |side| {
+        for ([_][]const u8{ "torrents/trackers?", "sync/torrentPeers?rid=0&" }) |what| {
+            const path = shell.fmt("/api/v2/{s}hash={s}", .{ what, side.hash }) catch return;
+            const answer = harness.apiGet(shell, side.port, side.sid, path) catch |err| {
+                std.debug.print("{s} {s}: {t}\n", .{ side.name, path, err });
+                continue;
+            };
+            defer shell.allocator.free(answer);
+            std.debug.print("{s} {s}: {s}\n", .{ side.name, path, answer });
+        }
+    }
+}
+
 fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     var qbt = try Client.start(shell, dir, cell);
     defer qbt.process.stop();
@@ -195,6 +216,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         if (now - last_change > stall_seconds or now - begin > transfer_timeout_seconds) {
             std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
             node.process.?.printLogs();
+            printConnections(shell, &qbt, &node);
             return if (now - last_change > stall_seconds) error.Stalled else error.Timeout;
         }
         thread.sleep(20 * std.time.ns_per_ms);

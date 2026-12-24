@@ -1440,8 +1440,8 @@
     .{
         .name = "dht-always-starts-with-the-first",
         .file = "src/dht/dht.zig",
-        .old = "self.enqueue(search, if (search.wants_peers) .wanting else .rest);",
-        .new = "search.queue = if (search.wants_peers) .wanting else .rest;",
+        .old = "self.enqueue(search, if (search.wants_peers) .wanting else .rest, now);",
+        .new = "self.enqueue(search, if (search.wants_peers) .wanting else .rest, search.waitingSince());",
     },
     .{
         .name = "dht-new-torrents-always-first",
@@ -1478,6 +1478,48 @@
         .file = "src/dht/dht.zig",
         .old = "return if (std.mem.eql(u8, &lk.target, &query.lookup_target)) lk else null;",
         .new = "return if (query.lookup_target.len > 0) lk else null;",
+    },
+    .{
+        .name = "dht-restart-forgets-the-turns",
+        .file = "src/daemon/session_manager.zig",
+        .old = "session.continues_last_run = run;",
+        .new = "",
+    },
+    .{
+        .name = "dht-integration-makes-old-torrents-new",
+        .file = "src/dht/dht.zig",
+        .old = "if (!search.was_searched) return;\n",
+        .new = "",
+    },
+    .{
+        .name = "dht-future-search-counts",
+        .file = "src/dht/dht.zig",
+        .old = "if (searched_on < 0 or searched_on > self.clock.now()) 0",
+        .new = "if (searched_on < 0) 0",
+    },
+    .{
+        .name = "dht-hybrid-saved-after-one-swarm",
+        .file = "src/dht/dht.zig",
+        .old = "if (!search.was_searched) return null;",
+        .new = "if (!search.was_searched) continue;",
+    },
+    .{
+        .name = "dht-searches-saved-at-exit-only",
+        .file = "src/daemon/session_manager.zig",
+        .old = ">= dht_save_interval_ms) {",
+        .new = ">= dht_save_interval_ms and now_ms < 0) {",
+    },
+    .{
+        .name = "dht-searches-of-magnets-not-saved",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (time == self.dht_searched_on) return;",
+        .new = "if (time == self.dht_searched_on or self.state == .metadata_fetching) return;",
+    },
+    .{
+        .name = "dht-resumed-torrent-waits-its-turn",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "            self.continues_last_run = false;\n",
+        .new = "",
     },
     .{
         .name = "dht-keeps-a-stopped-torrent",

@@ -74,6 +74,8 @@ pub const Torrent = struct {
     /// Seconds, at the last stop.
     seeding_time: i64 = 0,
     last_activity: i64 = 0,
+    /// Wall-clock seconds, or 0 for never.
+    dht_searched_on: i64 = 0,
 
     category: []const u8 = "",
     tags: []const []const u8 = &.{},
@@ -109,6 +111,7 @@ pub const Patch = struct {
     file_priorities: ?[]const u8 = null,
     seeding_time: ?i64 = null,
     last_activity: ?i64 = null,
+    dht_searched_on: ?i64 = null,
 
     category: ?[]const u8 = null,
     /// Replaces all tags.
@@ -125,10 +128,10 @@ pub const Patch = struct {
 /// The fields that are columns of `torrents` and can change. They have the same
 /// name in the table, in `Torrent` and in `Patch`.
 const columns = [_][:0]const u8{
-    "name",                "save_path",             "move_target",   "run_state",
-    "error_message",       "needs_recheck",         "files_created", "unverified_pieces",
-    "sequential_download", "first_last_piece_prio", "super_seeding", "file_priorities",
-    "seeding_time",        "last_activity",
+    "name",                "save_path",             "move_target",     "run_state",
+    "error_message",       "needs_recheck",         "files_created",   "unverified_pieces",
+    "sequential_download", "first_last_piece_prio", "super_seeding",   "file_priorities",
+    "seeding_time",        "last_activity",         "dht_searched_on",
 };
 
 fn isBlob(comptime column: []const u8) bool {
@@ -154,6 +157,7 @@ pub const Change = union(enum) {
     /// doubt any more.
     pieces_checked: Pieces,
     transfer_stats: Stats,
+    dht_searches: []const Search,
 
     /// The lists below are not about one torrent.
     category_saved: state_db.SavedCategory,
@@ -171,6 +175,7 @@ pub const Change = union(enum) {
     pub const MoveInQueue = struct { info_hash: InfoHash, to: enum { top, bottom } };
     pub const Pieces = struct { info_hash: InfoHash, pieces: []const u32 };
     pub const Stats = struct { info_hash: InfoHash, totals: TransferStats };
+    pub const Search = struct { info_hash: InfoHash, time: i64 };
     pub const Bans = struct {
         addresses: []const state_db.SavedBannedIp,
         ranges: []const state_db.SavedBannedRange,
@@ -456,6 +461,7 @@ pub const TorrentStore = struct {
             .transfer_stats => |s| if (try self.exists(s.info_hash)) try self.run(.set_stats, .{
                 s.info_hash, s.totals.total_uploaded, s.totals.total_downloaded, s.totals.total_wasted,
             }),
+            .dht_searches => |searches| for (searches) |s| try self.run(.set_dht_search, .{ s.info_hash, s.time }),
             .category_saved => |c| try self.run(.save_category, .{ Text{ .bytes = c.name }, Text{ .bytes = c.save_path } }),
             .category_removed => |name| {
                 try self.run(.remove_category, .{Text{ .bytes = name }});
@@ -715,6 +721,7 @@ const Query = enum {
     set_share_limits,
     add_tracker,
     set_stats,
+    set_dht_search,
     add_deletion,
     delete_deletion,
     delete_torrent,
@@ -784,6 +791,8 @@ const Query = enum {
             .ban_address => "INSERT OR REPLACE INTO banned_ips (address, source, reason, created_at) VALUES (?1, ?2, ?3, ?4)",
             .ban_range => "INSERT INTO banned_ranges (start_addr, end_addr, source, created_at) VALUES (?1, ?2, ?3, ?4)",
             .set_stats => "INSERT OR REPLACE INTO transfer_stats (info_hash, total_uploaded, total_downloaded, total_wasted) VALUES (?1, ?2, ?3, ?4)",
+
+            .set_dht_search => "UPDATE torrents SET dht_searched_on = ?2 WHERE info_hash = ?1",
 
             .add_deletion => "INSERT INTO pending_deletions (info_hash, save_path, metainfo) SELECT info_hash, save_path, bytes " ++
                 "FROM torrents JOIN torrent_metainfo USING (info_hash) WHERE info_hash = ?1",
