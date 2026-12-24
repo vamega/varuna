@@ -1677,7 +1677,6 @@
         .old = "        if (self.delayed_results.items.len > 0) if (self.waker) |waker| waker.wake();",
         .new = "",
     },
-    },
     .{
         .name = "hashes-with-the-uncles-that-follow",
         .file = "src/net/hash_exchange.zig",
