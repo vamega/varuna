@@ -56,6 +56,8 @@ const log = std.log.scoped(.session_manager);
 const starts_max = 16;
 /// Places of the queue that one pass of the main loop looks at to start torrents.
 pub const start_walk_part = 512;
+/// Torrents that start or are checked, and get a step in one pass.
+pub const busy_walk_part = 512;
 /// Torrents that announce or scrape on their schedule in one pass.
 pub const tracker_requests_max = 32;
 /// How long the URL of a torrent waits for the VPN of the user.
@@ -233,9 +235,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
         start_walk: ?StartWalk = null,
         /// How many places of the queue `tickStarts` has looked at, for tests.
         start_steps: usize = 0,
-        /// Sessions that need a step in every pass of the main loop. The scan
+        /// Sessions that need steps soon. A pass of the main loop takes up to
+        /// `busy_walk_part` of them, because thousands may wait for a check. The scan
         /// finds those that are not here yet.
         busy: std.AutoArrayHashMapUnmanaged([40]u8, void) = .empty,
+        /// The walk along `busy` goes on below this place in the next pass.
+        busy_next: usize = 0,
+        /// How many sessions `tickSessions` has looked at, for tests.
+        busy_steps: usize = 0,
         step_scan: SessionScan = .{ .period_ms = 0 },
         active_scan: SessionScan = .{ .period_ms = 5 * std.time.ms_per_s },
         share_limit_scan: SessionScan = .{ .period_ms = 30 * std.time.ms_per_s },
@@ -2526,7 +2533,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return .none;
         }
 
-        /// Let the sessions go on: those that are starting in each pass, and with
+        /// Let the sessions go on: those that are starting as soon as possible, and with
         /// many torrents the others about once a second. Returns whether there is a
         /// new seed.
         pub fn tickSessions(self: *Self) bool {
@@ -2534,9 +2541,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
             self.saveNewBans();
             var new_seed = false;
-            var i = self.busy.count();
-            while (i > 0) {
+            var i = self.busy_next;
+            defer self.busy_next = i;
+            for (0..@min(self.busy.count(), busy_walk_part)) |_| {
+                i = @min(i, self.busy.count());
+                if (i == 0) i = self.busy.count();
+                if (i == 0) break;
                 i -= 1;
+                self.busy_steps += 1;
                 const session = self.sessions.get(&self.busy.keys()[i]) orelse {
                     self.busy.swapRemoveAt(i);
                     continue;
@@ -3769,6 +3781,42 @@ test "the walk that starts waiting torrents takes a part of the queue in each pa
     sm.queue_manager.removeTorrent(sm.queue_manager.queue.items[0]);
     for (0..2) |_| sm.tickStarts();
     try std.testing.expect(sm.starts_waiting);
+}
+
+test "torrents that wait for a check get their steps a part in each pass" {
+    const count = 2 * busy_walk_part + 7;
+    const sessions = try std.testing.allocator.alloc(DefaultTorrentSession, count);
+    defer std.testing.allocator.free(sessions);
+    var sm = SessionManager.init(std.testing.allocator);
+    defer sm.deinit();
+    defer sm.sessions.clearRetainingCapacity();
+    for (sessions, 0..) |*session, i| {
+        session.* = .{
+            .allocator = std.testing.allocator,
+            .state = .checking,
+            .torrent_bytes = "",
+            .save_path = "",
+            .info_hash = @splat(0),
+            .info_hash_hex = undefined,
+            .name = "",
+            .total_size = 0,
+            .piece_count = 0,
+            .added_on = 0,
+            .peer_id = @splat(0),
+            .tracker_key = @splat(0),
+        };
+        _ = try std.fmt.bufPrint(&session.info_hash_hex, "{d:0>40}", .{i});
+        try sm.sessions.put(&session.info_hash_hex, session);
+        try sm.busy.put(std.testing.allocator, session.info_hash_hex, {});
+    }
+    for (1..5) |pass| {
+        _ = sm.tickSessions();
+        try std.testing.expectEqual(pass * busy_walk_part, sm.busy_steps);
+    }
+    // Every one gets its turn, also the last in the walk.
+    sessions[0].state = .paused;
+    for (0..3) |_| _ = sm.tickSessions();
+    try std.testing.expectEqual(count - 1, sm.busy.count());
 }
 
 test "torrents that are due together ask their trackers a part in each pass" {

@@ -3387,4 +3387,16 @@
         .old = "const rc = self.rechecks.orderedRemove(i);",
         .new = "const rc = self.rechecks.swapRemove(i);",
     },
+    .{
+        .name = "all-busy-torrents-in-each-pass",
+        .file = "src/daemon/session_manager.zig",
+        .old = "for (0..@min(self.busy.count(), busy_walk_part)) |_| {",
+        .new = "for (0..self.busy.count()) |_| {",
+    },
+    .{
+        .name = "busy-walk-begins-again",
+        .file = "src/daemon/session_manager.zig",
+        .old = "defer self.busy_next = i;",
+        .new = "defer self.busy_next = 0;",
+    },
 }
