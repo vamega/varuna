@@ -248,7 +248,7 @@ test "requests to the API are answered the same in any pieces" {
 
             var far: Far = .{ .a = a, .fd = try openSocket(&io) };
             errdefer far.inbox.deinit(a);
-            try io.connect(.{ .fd = far.fd, .addr = .initIp4(.{ 127, 0, 0, 1 }, io.localAddress(server.listen_fd).?.getPort()) }, &far.connect, &far, Far.onConnect);
+            try io.connect(.{ .fd = far.fd, .addr = .initIp4(.{ 127, 0, 0, 1 }, io.localAddress(server.listenFd()).?.getPort()) }, &far.connect, &far, Far.onConnect);
             while (!far.connected or server.clients[0].fd < 0) try io.tick(1);
             try far.listen(&io);
             var pieces: Pieces = .{ .rest = text, .sizes = sizes };

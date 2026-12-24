@@ -2,9 +2,12 @@
 //! `network.bind_address`.
 //!
 //! People set these to a VPN and trust that nothing goes out another way. So
-//! every socket of the daemon is made here, except those of the WebAPI. What
-//! cannot be bound fails; there is no way back to the default address. A test
-//! (`tests/bound_socket_test.zig`) finds code that makes its sockets itself.
+//! every socket of the daemon is made here. What cannot be bound fails; there is
+//! no way back to the default address. A test (`tests/bound_socket_test.zig`)
+//! finds code that makes its sockets itself.
+//!
+//! The WebAPI has settings of its own (`src/rpc/listen_places.zig`), and a
+//! `Source` for each place where it listens.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -27,6 +30,8 @@ pub const Source = struct {
     /// Why `device` or `address` cannot be used now. The VPN is down, for
     /// example. Whoever wants to connect should wait until this is null.
     trouble: ?anyerror = null,
+    /// Its owner tells the user about `trouble`.
+    is_quiet: bool = false,
     /// The thread that uses it. Checked in debug builds.
     thread: if (is_debug) ?std.Thread.Id else void = if (is_debug) null else {},
 
@@ -69,6 +74,7 @@ pub const Source = struct {
         if (trouble == null and self.trouble == null) return;
         if (trouble != null and self.trouble != null and trouble.? == self.trouble.?) return;
         self.trouble = trouble;
+        if (self.is_quiet) return;
         if (trouble) |err| {
             log.warn("cannot use {f}: {t}. No peers, trackers, web seeds or DHT until it works again", .{ self.*, err });
         } else {
@@ -124,12 +130,16 @@ pub fn isOurSide(err: anyerror) bool {
 }
 
 fn deviceError(err: anyerror) anyerror {
-    return if (err == error.PermissionDenied or err == error.BindDevicePermissionDenied) error.BindDevicePermissionDenied else error.BindDeviceUnavailable;
+    return if (err == error.PermissionDenied or err == error.AccessDenied or err == error.BindDevicePermissionDenied) error.BindDevicePermissionDenied else error.BindDeviceUnavailable;
 }
 
 fn addressError(err: anyerror) anyerror {
-    // This one says something about the port.
-    return if (err == error.AddressInUse) err else error.BindAddressUnavailable;
+    return switch (err) {
+        // These say something about the port.
+        error.AddressInUse => err,
+        error.PermissionDenied, error.AccessDenied => error.BindPortPermissionDenied,
+        else => error.BindAddressUnavailable,
+    };
 }
 
 fn isMapped(address: net.Address) bool {

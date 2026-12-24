@@ -2138,6 +2138,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.draining or now - self.source_checked_at < source_check_interval_s) return;
             self.source_checked_at = now;
 
+            if (self.api_server) |server| server.checkListeners();
             if (self.source.isSet()) {
                 const lost_tcp = self.listen_fd >= 0 and self.source.hasLostDevice(self.listen_fd);
                 const lost_udp = self.udp_fd >= 0 and self.source.hasLostDevice(self.udp_fd);

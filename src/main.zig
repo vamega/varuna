@@ -28,11 +28,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Check for --help
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            const cfg = varuna.config.Config{};
             try stdout.print("varuna: BitTorrent daemon with io_uring and qBittorrent-compatible API\n\n", .{});
             try stdout.print("usage: varuna [--help]\n\n", .{});
             try stdout.print("Config: varuna.toml or ~/.config/varuna/config.toml\n", .{});
-            try stdout.print("API: http://{s}:{}\n\n", .{ cfg.daemon.api_bind, cfg.daemon.api_port });
+            try stdout.print("API: http://127.0.0.1:{} by default\n\n", .{(varuna.config.Config{}).daemon.api_port});
             try stdout.print("Use varuna-ctl to control the daemon.\n", .{});
             try stdout.print("Use varuna-tools for standalone operations.\n", .{});
             try stdout.flush();
@@ -282,8 +281,8 @@ fn runDaemonWithBackend(
 
     // HTTP API server (all I/O via io_uring)
     const systemd_fds = varuna.daemon.systemd.listenFds();
-    var socket_activated = false;
-    var api_server = try initApiServer(IO, allocator, shared_el, cfg, systemd_fds, stdout, &socket_activated);
+    const systemd_sockets: ?varuna.daemon.systemd.Sockets = if (systemd_fds) |fds| varuna.daemon.systemd.divide(fds, cfg.daemon.api_port) else null;
+    var api_server = try initApiServer(IO, allocator, shared_el, cfg, if (systemd_sockets) |*sockets| sockets.api() else null);
     defer api_server.deinit();
 
     // Set handler via a closure-like wrapper
@@ -292,11 +291,9 @@ fn runDaemonWithBackend(
     defer api_handler_global = null;
     api_server.setHandler(globalApiHandler);
 
-    if (socket_activated) {
-        try stdout.print("api: socket-activated (fd inherited from systemd)\n", .{});
-    } else {
-        try stdout.print("api: http://{s}:{}\n", .{ cfg.daemon.api_bind, cfg.daemon.api_port });
-    }
+    try stdout.writeAll("api: ");
+    try api_server.writeListening(stdout);
+    try stdout.writeAll(if (systemd_sockets != null) " (sockets from systemd)\n" else "\n");
     try stdout.print("ready (Ctrl-C to stop)\n", .{});
     try stdout.flush();
 
@@ -321,7 +318,7 @@ fn runDaemonWithBackend(
     // Listen socket for accepting inbound peer connections (created once, shared across torrents).
     // Created at startup so both downloading and seeding torrents can receive inbound connections.
     if (transport_disp.incoming_tcp) {
-        if (varuna.daemon.systemd.peerSocket(systemd_fds)) |fd| {
+        if (if (systemd_sockets) |sockets| sockets.peer else null) |fd| {
             if (shared_el.source.isSet()) {
                 std.log.warn("the peer socket of systemd is not used, because network.bind_device or network.bind_address is set", .{});
             } else {
@@ -526,44 +523,40 @@ fn restoreState(session_manager: anytype) !void {
     try session_manager.restoreTorrents();
 }
 
-/// Create the HTTP API server, using systemd socket activation if available,
-/// otherwise binding to the configured address and port.
+/// The WebAPI listens on the sockets of systemd, or else where `api_bind` and
+/// `api_device` say. Nothing in `[network]` holds for it.
 fn initApiServer(
     comptime IO: type,
     allocator: std.mem.Allocator,
     shared_el: *varuna.io.event_loop.EventLoopOf(IO),
     cfg: varuna.config.Config,
     systemd_fds: ?[]const posix.fd_t,
-    stdout: *std.Io.Writer,
-    socket_activated: *bool,
 ) !varuna.rpc.server.ApiServerOf(IO) {
     const ApiServer = varuna.rpc.server.ApiServerOf(IO);
+    const daemon = &cfg.daemon;
 
-    if (systemd_fds) |fds| {
-        // Use the first inherited fd as the API listen socket.
-        // If systemd passes multiple sockets, the first one on api_port
-        // is preferred; otherwise just use fd 3.
-        var api_fd = fds[0];
-        for (fds) |fd| {
-            if (varuna.daemon.systemd.isListenSocketOnPort(fd, cfg.daemon.api_port)) {
-                api_fd = fd;
-                break;
-            }
+    var server = if (systemd_fds) |fds| server: {
+        if (daemon.api_bind != null or daemon.api_device != null) {
+            std.log.warn("the WebAPI uses the sockets of systemd, so daemon.api_bind and daemon.api_device are ignored", .{});
         }
-        socket_activated.* = true;
-        return ApiServer.initWithFd(allocator, &shared_el.io, api_fd) catch |err| {
-            try stdout.print("failed to init API server with socket activation: {s}\n", .{@errorName(err)});
-            try stdout.flush();
+        break :server try ApiServer.initWithFds(allocator, &shared_el.io, fds);
+    } else server: {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        var problem: []const u8 = "";
+        const places = varuna.rpc.listen_places.resolve(arena.allocator(), daemon.api_bind, daemon.api_device, daemon.api_port, &problem) catch |err| {
+            if (err == error.InvalidApiPlace) std.log.err("{s}", .{problem});
             return err;
         };
-    } else {
-        socket_activated.* = false;
-        return ApiServer.initWithDevice(allocator, &shared_el.io, cfg.daemon.api_bind, cfg.daemon.api_port, cfg.network.bind_device) catch |err| {
-            try stdout.print("failed to start API server: {s}\n", .{@errorName(err)});
-            try stdout.flush();
-            return err;
-        };
+        if (varuna.rpc.listen_places.isWiderThanBefore(places, cfg.network.bind_device)) {
+            std.log.warn("the WebAPI listens on all networks. network.bind_device does not hold for it any more. To have it only there again, set daemon.api_device = \"{s}\"", .{cfg.network.bind_device.?});
+        }
+        break :server try ApiServer.initAt(allocator, &shared_el.io, places);
+    };
+    if (server.isRemote() and std.mem.eql(u8, daemon.api_password, (varuna.config.Config.Daemon{}).api_password)) {
+        std.log.warn("other machines can connect to the WebAPI, and its password is the default one. Set daemon.api_password", .{});
     }
+    return server;
 }
 
 // Global state for handler dispatch (Zig fn pointers can't capture state)

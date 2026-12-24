@@ -735,7 +735,7 @@ test "a v2 piece that nobody checked is sent only if its hash is right" {
     };
 }
 
-test "a check that runs when the event loop ends gives its buffer back" {
+test "the end of the event loop does not wait for a check that ended with the hasher" {
     const SimIO = @import("sim_io.zig").SimIO;
     const SimEventLoop = @import("event_loop.zig").EventLoopOf(SimIO);
     const allocator = std.testing.allocator;
@@ -757,7 +757,16 @@ test "a check that runs when the event loop ends gives its buffer back" {
         .is_checking = true,
     });
     try el.hasher.?.submitVerifyEx(0, 0, buffer.buf, @splat(0), 0, .{ .read_id = 1 });
+    // A real ring would block for ever.
+    var ticks: u32 = 0;
+    el.io.pre_tick_ctx = &ticks;
+    el.io.pre_tick_hook = struct {
+        fn count(_: *SimIO, ctx: ?*anyopaque) void {
+            @as(*u32, @ptrCast(@alignCast(ctx.?))).* += 1;
+        }
+    }.count;
     el.deinit();
+    try std.testing.expect(ticks < 1000);
 }
 
 test "the last block of a v2 file is served with its padding" {

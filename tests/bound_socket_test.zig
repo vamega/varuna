@@ -1,5 +1,5 @@
 //! `network.bind_address` and `network.bind_device` hold for every socket of
-//! the daemon except those of the WebAPI. The kernel is `SimIO`;
+//! the daemon except those of the WebAPI, which has its own settings. The kernel is `SimIO`;
 //! `zig build test-scenarios -- bind-settings` does the same with a real one.
 
 const std = @import("std");
@@ -291,6 +291,46 @@ test "without the VPN nothing leaves the daemon, and afterwards everything works
     }
 }
 
+test "the WebAPI listens at its own places, each as soon as it exists" {
+    const Server = varuna.rpc.server.ApiServerOf(SimIO);
+    var w: World = undefined;
+    // Torrents have an address that never works, which is not its business.
+    try w.init(try .init(null, "10.9.0.1"));
+    defer w.deinit();
+    const loopback = net.Address.initIp4(.{ 127, 0, 0, 1 }, 8080);
+    const remote = try net.Address.parseIp4(vpn, 8080);
+    const places = [_]varuna.rpc.listen_places.Place{
+        .{ .address = loopback },
+        .{ .address = remote },
+        .{ .address = net.Address.initIp4(@splat(0), 8080), .device = "eth1" },
+    };
+    w.el.io.vpn_down = true;
+    var server: Server = try .initAt(a, &w.el.io, &places);
+    defer server.deinit();
+    defer w.el.api_server = null;
+    w.el.api_server = &server;
+    try server.submitAccept();
+
+    const Case = struct { down: bool, count: usize };
+    for ([_]Case{ .{ .down = true, .count = 1 }, .{ .down = false, .count = 3 } }) |case| {
+        w.el.io.vpn_down = case.down;
+        try w.run(11);
+        var count: usize = 0;
+        for (w.el.io.sockets) |*sock| {
+            if (!sock.in_use or sock.closed or !sock.listening) continue;
+            if (sock.local.?.getPort() == 8080) count += 1;
+        }
+        try testing.expectEqual(case.count, count);
+        for (server.listeners[0..case.count], places[0..case.count]) |*listener, place| {
+            try testing.expect(w.el.io.localAddress(listener.fd).?.eql(place.address));
+            try testing.expectEqual(place.device != null, w.el.io.open_fds.get(listener.fd).?.device);
+            try testing.expect(listener.is_accepting);
+        }
+    }
+    // Another program has the port. That is no reason to wait.
+    try testing.expectError(error.AddressInUse, Server.initAt(a, &w.el.io, places[0..1]));
+}
+
 test "the executors of the daemon get the settings" {
     const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
     var w: World = undefined;
@@ -442,7 +482,6 @@ fn takesIp4(io: *varuna.io.backend.RealIO, source: ?*Source) !bool {
 /// Those who may make sockets themselves.
 const others = [_][]const u8{
     "src/io/bound_socket.zig",
-    "src/rpc/server.zig", // the WebAPI
     "src/daemon/systemd.zig", // a Unix socket
     "src/io/posix_file_pool.zig", // does the work of `io.socket`
     "src/net/std_net_compat.zig", // for the folders below

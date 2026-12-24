@@ -868,7 +868,7 @@ fn runApiBurst(
         }
     }.handle);
 
-    const port = try getListenPort(server.listen_fd);
+    const port = try getListenPort(server.listenFd());
     const address = try net.Address.parseIp4("127.0.0.1", port);
     const client_threads = @max(@min(config.clients, 32), 1);
     const upload_body_len = if (mode == .upload) blk: {
@@ -962,7 +962,7 @@ fn runApiSequentialGet(
         }
     }.handle);
 
-    const port = try getListenPort(server.listen_fd);
+    const port = try getListenPort(server.listenFd());
     const address = try net.Address.parseIp4("127.0.0.1", port);
     const client_threads = @max(@min(config.clients, 32), 1);
 

@@ -98,7 +98,7 @@ fn endServer(stage: Stage, seed: u64) !void {
         return err;
     };
     server.setHandler(bigAnswer);
-    const port = io.localAddress(server.listen_fd).?.getPort();
+    const port = io.localAddress(server.listenFd()).?.getPort();
     try server.submitAccept();
 
     const client = try testing.allocator.create(Client);
@@ -151,7 +151,7 @@ fn echoed(requests: []const []const u8) ![]u8 {
         io.closeSocket(client.fd);
         io.endAll() catch unreachable;
     }
-    try client.connect(&io, io.localAddress(server.listen_fd).?.getPort());
+    try client.connect(&io, io.localAddress(server.listenFd()).?.getPort());
     while (server.clients[0].fd < 0) try io.tick(1);
     // The client reads nothing until it has sent all, so an answer that is larger
     // than the socket takes is still being sent when the last bytes come.
@@ -209,7 +209,7 @@ test "a client that reads slowly gets the whole answer" {
             io.closeSocket(client.fd);
             io.endAll() catch unreachable;
         }
-        try client.connect(&io, io.localAddress(server.listen_fd).?.getPort());
+        try client.connect(&io, io.localAddress(server.listenFd()).?.getPort());
         while (server.clients[0].fd < 0) try io.tick(1);
         const request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
         try io.pushSocketRecvBytes(server.clients[0].fd, request);
@@ -291,7 +291,7 @@ fn receiveParts(seed: u64, request: []const u8, leave_after: usize) !std.ArrayLi
             io.closeSocket(client.fd);
             io.endAll() catch unreachable;
         }
-        try client.connect(&io, io.localAddress(server.listen_fd).?.getPort());
+        try client.connect(&io, io.localAddress(server.listenFd()).?.getPort());
         while (server.clients[0].fd < 0) try io.tick(1);
         try io.pushSocketRecvBytes(server.clients[0].fd, request);
         try io.recv(.{ .fd = client.fd, .buf = &client.buf }, &client.recv, &client, Client.onRecv);
@@ -481,7 +481,7 @@ test "all torrents of a request are added after the client has left" {
             server.deinit();
             io.endAll() catch unreachable;
         }
-        try client.connect(&io, io.localAddress(server.listen_fd).?.getPort());
+        try client.connect(&io, io.localAddress(server.listenFd()).?.getPort());
         while (server.clients[0].fd < 0) try io.tick(1);
         try io.pushSocketRecvBytes(server.clients[0].fd, request);
         while (sm.sessions.count() == 0) try io.tick(1);
