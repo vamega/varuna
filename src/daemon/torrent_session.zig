@@ -2608,7 +2608,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.announce_answered) return;
             const interval: i64 = self.announce_interval.load(.acquire);
             const delay = @min(announce_retry_s << @min(self.failed_announces, 10), interval);
-            self.failed_announces +|= 1;
+            const el = self.shared_event_loop orelse return;
+            // The trackers are not to blame, and answer as soon as we can ask.
+            if (el.source.trouble == null) self.failed_announces +|= 1;
             self.next_announce_time.store(Clock.realClock().now() + delay, .release);
         }
 
@@ -2776,6 +2778,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Hands every peer whose turn it is to the fetch.
         fn askForMetadata(self: *Self, sel: *EventLoop, now: i64) !void {
+            // They would all fail, and then wait longer than the VPN is down.
+            if (sel.source.trouble != null) return;
             var addrs: std.ArrayList(net.Address) = .empty;
             defer addrs.deinit(self.allocator);
             for (self.magnet_peers.items) |peer| {

@@ -7,6 +7,7 @@ const posix = @import("posix_compat");
 const sync = @import("sync_compat");
 const TtlBounds = dns.TtlBounds;
 const Config = dns.Config;
+const Source = @import("bound_socket.zig").Source;
 
 /// Thread-safe DNS resolver with TTL-based caching and a real thread pool.
 ///
@@ -25,18 +26,11 @@ const Config = dns.Config;
 /// (see `shouldInvalidateOnConnectError`) or (b) the 1-hour cap. The
 /// c-ares backend (`-Ddns=c_ares`) honors authoritative TTLs.
 ///
-/// **Known limitation: `bind_device` (SO_BINDTODEVICE) is silently
-/// bypassed by this backend.** `getaddrinfo` owns its own UDP socket
-/// internally and gives the application no opportunity to apply
-/// `SO_BINDTODEVICE` before the query goes out. A user with
-/// `network.bind_device = "wg0"` will see peer / tracker / RPC
-/// traffic bound to the configured interface, but DNS queries leak
-/// out the default route. This is a privacy / correctness gap
-/// recorded in STATUS.md "Known Issues" — the fix is queued behind
-/// the custom DNS library work (see `docs/custom-dns-design-round2.md`
-/// §1). The c-ares backend (`-Ddns=c_ares`) does not have this
-/// limitation: it registers an `ares_set_socket_callback` that
-/// applies `applyBindDevice` to every socket the channel opens.
+/// **Known limitation: it ignores `network.bind_device` and
+/// `network.bind_address`.** `getaddrinfo` makes its own sockets, and usually
+/// asks a daemon of the system. So the names of trackers and web seeds are
+/// looked up over the default route. The other two backends do not have this
+/// limitation. The daemon says so at startup.
 ///
 /// Thread safety: all public methods are safe to call from any thread.
 /// The internal cache is protected by a mutex; the job queue has its own lock.
@@ -45,14 +39,6 @@ pub const DnsResolver = struct {
     cache_mutex: sync.Mutex = .{},
     pool: *ThreadPool,
     ttl_bounds: TtlBounds = TtlBounds.default,
-    /// Stored from `Config.bind_device` for parity with the c-ares
-    /// backend's API. The threadpool backend cannot apply it because
-    /// `getaddrinfo` owns its own UDP socket — see the "Known
-    /// limitation" paragraph in this module's top docstring. Kept
-    /// here so future custom-DNS-library work can read it without
-    /// further API churn.
-    bind_device: ?[]const u8 = null,
-
     /// Maximum number of cached entries. Small because a typical torrent
     /// client talks to only a handful of tracker hostnames.
     const max_entries = dns_cache.Cache.default_capacity;
@@ -60,9 +46,8 @@ pub const DnsResolver = struct {
     pub fn init(allocator: std.mem.Allocator, config: Config) !DnsResolver {
         return .{
             .cache = dns_cache.Cache.init(max_entries),
-            .pool = try ThreadPool.create(allocator),
+            .pool = try ThreadPool.create(allocator, config.source),
             .ttl_bounds = config.ttl_bounds,
-            .bind_device = config.bind_device,
         };
     }
 
@@ -226,6 +211,7 @@ pub const DnsResolver = struct {
 /// via a heap-allocated DnsJob with atomic refcounting, which ensures memory
 /// safety even when the caller times out before the worker finishes.
 const ThreadPool = struct {
+    source: ?*const Source,
     workers: [pool_size]std.Thread = undefined,
     spawned: usize = 0,
     mutex: sync.Mutex = .{},
@@ -241,9 +227,9 @@ const ThreadPool = struct {
     const pool_size = 4;
     const max_pending = 16;
 
-    fn create(allocator: std.mem.Allocator) !*ThreadPool {
+    fn create(allocator: std.mem.Allocator, source: ?*const Source) !*ThreadPool {
         const self = try allocator.create(ThreadPool);
-        self.* = .{};
+        self.* = .{ .source = source };
 
         errdefer {
             self.mutex.lock();
@@ -351,11 +337,8 @@ const ThreadPool = struct {
             };
             defer list.deinit();
 
-            if (list.addrs.len > 0) {
-                job.address = list.addrs[0];
-            } else {
-                job.err = error.DnsResolutionFailed;
-            }
+            job.address = dns.choose(self.source, list.addrs);
+            if (job.address == null) job.err = error.DnsResolutionFailed;
             signalCompletion(job);
             job.release();
         }

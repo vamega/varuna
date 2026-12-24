@@ -1,0 +1,440 @@
+//! `network.bind_address` and `network.bind_device` hold for every socket of
+//! the daemon except those of the WebAPI. The kernel is `SimIO`;
+//! `zig build test-scenarios -- bind-settings` does the same with a real one.
+
+const std = @import("std");
+const fs = @import("fs_compat");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
+const varuna = @import("varuna");
+
+const bound_socket = varuna.io.bound_socket;
+const ifc = varuna.io.io_interface;
+const Clock = varuna.runtime.Clock;
+const SimIO = varuna.io.sim_io.SimIO;
+const Source = bound_socket.Source;
+const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
+const HttpExecutor = EventLoop.HttpExecutor;
+const UdpExecutor = EventLoop.UdpTrackerExecutor;
+const Query = varuna.io.dns_custom.query.QueryOf(SimIO);
+const peer_handler = varuna.io.peer_handler;
+const testing = std.testing;
+const a = testing.allocator;
+
+const vpn = "10.8.0.2";
+/// Where all servers and peers are.
+const far = net.Address.initIp4(.{ 127, 0, 0, 5 }, 7000);
+const far6 = net.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 7000, 0, 0);
+/// `far` as an IPv6 socket would write it.
+const mapped = net.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 5 }, 7000, 0, 0);
+
+const World = struct {
+    el: EventLoop,
+    torrent: varuna.io.event_loop.TorrentId,
+    http: *HttpExecutor,
+    udp: *UdpExecutor,
+    query: ?*Query = null,
+    now: i64 = 1_000_000,
+    results: std.ArrayList(anyerror) = .empty,
+    listening: ifc.Completion = .{},
+    server: [1]net.Address = undefined,
+
+    fn init(self: *World, source: Source) !void {
+        self.* = .{
+            .el = try .initBareWithIO(a, try SimIO.init(a, .{ .seed = 1 }), 0),
+            .torrent = undefined,
+            .http = undefined,
+            .udp = undefined,
+        };
+        self.el.source = source;
+        self.el.encryption_mode = .disabled;
+        self.el.transport_disposition = .tcp_only;
+        self.torrent = try self.el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat('h'), .peer_id = @splat('p') });
+        self.http = try .create(a, &self.el.io, .{ .source = &self.el.source });
+        self.el.http_executor = self.http;
+        self.udp = try .create(a, &self.el.io, &self.el.random, .{ .source = &self.el.source });
+        self.el.udp_tracker_executor = self.udp;
+        self.setClock();
+        // Something listens, so that connections have two ends.
+        _ = try bound_socket.openAndWait(&self.el.io, null, .{ .listen_udp = far.getPort() });
+        const listener = try bound_socket.openAndWait(&self.el.io, null, .{ .listen_tcp = far.getPort() });
+        try self.el.io.listen(.{ .fd = listener, .backlog = 9 }, &self.listening, null, struct {
+            fn cb(_: ?*anyopaque, _: *ifc.Completion, _: ifc.Result) ifc.CallbackAction {
+                return .disarm;
+            }
+        }.cb);
+        try self.el.io.advance(1);
+    }
+
+    fn deinit(self: *World) void {
+        if (self.query) |query| query.destroy();
+        self.el.stopTcpListener();
+        self.el.stopUtpListener();
+        self.el.http_executor = null;
+        self.el.udp_tracker_executor = null;
+        self.http.destroy();
+        self.udp.destroy();
+        self.el.deinit();
+        self.results.deinit(a);
+    }
+
+    fn setClock(self: *World) void {
+        self.el.clock = .simAtSecs(self.now);
+        self.http.clock = self.el.clock;
+        self.udp.clock = self.el.clock;
+    }
+
+    fn run(self: *World, seconds: i64) !void {
+        for (0..@intCast(seconds)) |_| {
+            self.now += 1;
+            self.setClock();
+            for (0..20) |_| {
+                try self.el.io.advance(std.time.ns_per_ms);
+                try self.el.tick();
+            }
+        }
+    }
+
+    const Kind = enum { peer, redialed_peer, metadata, http, udp_tracker, dns };
+
+    fn use(self: *World, kind: Kind, remote: net.Address) !void {
+        switch (kind) {
+            .peer => _ = try self.el.addPeerForTorrent(remote, self.torrent),
+            .redialed_peer => {
+                const slot = try self.el.addPeerForTorrent(far, self.torrent);
+                for (0..20) |_| try self.el.io.advance(std.time.ns_per_ms);
+                self.el.peers[slot].address = remote;
+                peer_handler.redial(&self.el, slot);
+            },
+            .metadata => try self.el.startMetadataFetch(@splat('m'), @splat('p'), 1, false, &.{remote}, null, null),
+            .http => {
+                var url: [64]u8 = undefined;
+                _ = try self.http.submit(try .init(self, httpEnded, try .parse(try std.fmt.bufPrint(&url, "http://{f}/x", .{remote}))));
+            },
+            .udp_tracker => {
+                var job: UdpExecutor.Job = .{ .context = self, .on_complete = udpEnded, .port = remote.getPort(), .info_hash = @splat('h'), .peer_id = @splat('p') };
+                try job.setHost(if (remote.any.family == posix.AF.INET6) "::1" else "127.0.0.5");
+                _ = try self.udp.submit(job);
+            },
+            .dns => {
+                self.server = .{remote};
+                self.query = try .create(a, &self.el.io);
+                try self.query.?.start(.{ .host = "name.test", .qtype = .a, .servers = &self.server, .source = &self.el.source, .txid = 1 }, self, queryEnded);
+            },
+        }
+    }
+
+    fn httpEnded(context: *anyopaque, result: HttpExecutor.RequestResult) void {
+        ended(context, result.err);
+    }
+
+    fn udpEnded(context: *anyopaque, result: UdpExecutor.RequestResult) void {
+        ended(context, result.err);
+    }
+
+    fn queryEnded(context: ?*anyopaque, _: *Query, result: varuna.io.dns_custom.query.QueryResult) void {
+        ended(context.?, if (result == .failed) result.failed else null);
+    }
+
+    fn ended(context: *anyopaque, err: ?anyerror) void {
+        const self: *World = @ptrCast(@alignCast(context));
+        self.results.append(a, err orelse return) catch @panic("out of memory");
+    }
+
+    /// The sockets that lead to `port`, and whether each is bound as `source`
+    /// says.
+    fn connections(self: *World, port: u16) !usize {
+        var n: usize = 0;
+        for (self.el.io.sockets) |*sock| {
+            const remote = sock.remote orelse continue;
+            if (!sock.in_use or sock.closed or remote.getPort() != port) continue;
+            n += 1;
+            try self.expectBound(sock.fd);
+        }
+        return n;
+    }
+
+    fn expectBound(self: *World, fd: posix.fd_t) !void {
+        if (self.el.source.address) |wanted| {
+            var local = self.el.io.localAddress(fd) orelse return error.NotBound;
+            local.setPort(0);
+            errdefer std.debug.print("bound to {f}\n", .{local});
+            try testing.expect(local.eql(wanted));
+        }
+        try testing.expectEqual(self.el.source.device != null, self.el.io.open_fds.get(fd).?.device);
+    }
+};
+
+test "every kind of connection leaves from the address and the interface of the user" {
+    for ([_]Source{ .{}, try .init(null, vpn), try .init("wg0", null), try .init("wg0", vpn) }) |source| {
+        for (std.enums.values(World.Kind)) |kind| {
+            errdefer std.debug.print("{t} with {f}\n", .{ kind, source });
+            var w: World = undefined;
+            try w.init(source);
+            defer w.deinit();
+            try w.use(kind, far);
+            try w.run(1);
+            // `redial` closes the first one.
+            try testing.expectEqual(1, try w.connections(far.getPort()));
+        }
+    }
+}
+
+test "the listeners use the address and the interface of the user" {
+    for ([_]Source{ .{}, try .init(null, vpn), try .init("wg0", vpn), try .init(null, "::1") }) |source| {
+        var w: World = undefined;
+        try w.init(source);
+        defer w.deinit();
+        w.el.port = 6000;
+        try w.el.startTcpListener();
+        try w.el.startUtpListener();
+        try w.expectBound(w.el.listen_fd);
+        try w.expectBound(w.el.udp_fd);
+        // Again, after the user has changed the transport or the DHT.
+        w.el.stopTcpListener();
+        w.el.stopUtpListener();
+        w.el.transport_disposition = .tcp_and_utp;
+        w.el.reconcileListeners();
+        try w.expectBound(w.el.listen_fd);
+        try w.expectBound(w.el.udp_fd);
+        try testing.expectEqual(6000, w.el.io.localAddress(w.el.udp_fd).?.getPort());
+    }
+}
+
+test "nothing is sent to the family that the address does not have" {
+    for ([_]struct { []const u8, net.Address }{
+        .{ vpn, far6 },
+        // An IPv6 socket would send to this IPv4 address from another one.
+        .{ vpn, mapped },
+        .{ "::1", mapped },
+    }) |case| {
+        for (std.enums.values(World.Kind)) |kind| {
+            errdefer std.debug.print("{t} from {s} to {f}\n", .{ kind, case[0], case[1] });
+            // The executors take a name, and `redial` starts with a good peer.
+            if (!case[1].eql(far6) and kind != .peer and kind != .metadata) continue;
+            var w: World = undefined;
+            try w.init(try .init(null, case[0]));
+            defer w.deinit();
+            const refused: ?anyerror = if (w.use(kind, case[1])) |_| null else |err| err;
+            try w.run(1);
+            for (w.el.io.sockets) |*sock| {
+                if (sock.in_use and !sock.closed) if (sock.remote) |remote| try testing.expect(!remote.eql(case[1]));
+            }
+            switch (kind) {
+                .redialed_peer, .metadata => {},
+                .peer, .dns => try testing.expectEqual(error.BindAddressFamily, refused.?),
+                .http, .udp_tracker => try testing.expectEqualSlices(anyerror, &.{error.BindAddressFamily}, w.results.items),
+            }
+            // Nothing is wrong with the address.
+            try testing.expectEqual(null, w.el.source.trouble);
+        }
+    }
+}
+
+test "uTP and the DHT leave out the other family" {
+    var w: World = undefined;
+    try w.init(try .init(null, vpn));
+    defer w.deinit();
+    try w.el.startUtpListener();
+    try testing.expectError(error.BindAddressFamily, w.el.addUtpPeer(far6, w.torrent));
+    varuna.io.utp_handler.utpSendPacket(&w.el, "d1:qe", far6);
+    try testing.expectEqual(0, w.el.utp_send_inflight);
+    varuna.io.utp_handler.utpSendPacket(&w.el, "d1:qe", far);
+    try testing.expectEqual(1, w.el.utp_send_inflight);
+    // The socket is one for IPv4, which knows no other addresses.
+    try testing.expectEqual(posix.AF.INET, w.el.utp_send_slots[0].addr.any.family);
+    // Such a peer does not take a place in the list either.
+    try testing.expectError(error.BindAddressFamily, w.el.enqueuePeerCandidate(far6, w.torrent, .tracker));
+}
+
+test "without the VPN nothing leaves the daemon, and afterwards everything works again" {
+    for ([_]Source{ try .init(null, vpn), try .init("wg0", null) }) |source| {
+        errdefer std.debug.print("with {f}\n", .{source});
+        var w: World = undefined;
+        try w.init(source);
+        defer w.deinit();
+        w.el.transport_disposition = .tcp_and_utp;
+        w.el.port = 6000;
+        w.el.io.vpn_down = true;
+        // As the daemon does when it starts.
+        const reason: anyerror = if (source.address != null) error.BindAddressUnavailable else error.BindDeviceUnavailable;
+        try testing.expectError(reason, w.el.startTcpListener());
+        try testing.expectError(reason, w.el.startUtpListener());
+
+        for ([_]World.Kind{ .http, .udp_tracker, .metadata, .dns }) |kind| try w.use(kind, far);
+        try testing.expect(try w.el.enqueuePeerCandidate(far, w.torrent, .tracker));
+        try w.run(120);
+        try testing.expectEqual(0, try w.connections(far.getPort()));
+        try testing.expectEqualSlices(anyerror, &.{ reason, reason, reason }, w.results.items);
+        try testing.expectEqual(reason, w.el.source.trouble.?);
+        try testing.expect(w.el.listen_fd < 0 and w.el.udp_fd < 0);
+        // The peer must not wait for its turn after failures that were ours.
+        const candidate = &w.el.getTorrentContext(w.torrent).?.peer_candidates.entries.items[0];
+        try testing.expect(candidate.attempts <= 1);
+
+        w.el.io.vpn_down = false;
+        try w.run(40);
+        try testing.expectEqual(null, w.el.source.trouble);
+        try w.expectBound(w.el.listen_fd);
+        try w.expectBound(w.el.udp_fd);
+        try testing.expect(w.el.transport_disposition.incoming_tcp and w.el.transport_disposition.outgoing_utp);
+        // Nobody answers over uTP, so this is TCP.
+        try testing.expect(try w.connections(far.getPort()) > 0);
+
+        // It goes down again, while the sockets stay as they are.
+        w.el.io.vpn_down = true;
+        try w.run(11);
+        try testing.expectEqual(reason, w.el.source.trouble.?);
+        const inflight = w.el.utp_send_inflight;
+        varuna.io.utp_handler.utpSendPacket(&w.el, "d1:qe", far);
+        try testing.expectEqual(inflight, w.el.utp_send_inflight);
+    }
+}
+
+test "the executors of the daemon get the settings" {
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    var w: World = undefined;
+    try w.init(try .init("wg0", vpn));
+    defer w.deinit();
+    var sm = Manager.init(a);
+    defer sm.deinit();
+    sm.shared_event_loop = &w.el;
+    try testing.expectEqual(&w.el.source, (try sm.ensureTrackerExecutor()).source.?);
+    try testing.expectEqual(&w.el.source, (try sm.ensureUdpTrackerExecutor()).source.?);
+}
+
+test "the DHT waits for the VPN, and then asks at once" {
+    var w: World = undefined;
+    try w.init(try .init(null, vpn));
+    defer w.deinit();
+    const engine: *varuna.dht.DhtEngine = try .create(a, &w.el.random, @splat(1));
+    defer {
+        w.el.dht_engine = null;
+        engine.deinit();
+        a.destroy(engine);
+    }
+    engine.clock = w.el.clock;
+    w.el.dht_engine = engine;
+    w.el.dht_bootstrap_nodes = &.{.{ .host = "127.0.0.5", .port = 7000 }};
+    // It has asked several times, so the next time is far away.
+    engine.ask_bootstrap_at = w.now + 600;
+    engine.bootstrap_retry_secs = 600;
+    w.el.io.vpn_down = true;
+    try testing.expectError(error.BindAddressUnavailable, w.el.startUtpListener());
+    try w.run(30);
+    try testing.expectEqual(0, engine.ask_bootstrap_at);
+    w.el.io.vpn_down = false;
+    try w.run(11);
+    try testing.expect(engine.ask_bootstrap_at > w.now);
+}
+
+test "peers over uTP do not outlive the socket" {
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    try w.el.startUtpListener();
+    const slot = try w.el.addUtpPeer(far, w.torrent);
+    w.el.stopUtpListener();
+    try testing.expect(w.el.peers[slot].state == .free);
+}
+
+test "an address or an interface that cannot exist is refused" {
+    try testing.expectError(error.InvalidBindAddress, Source.init(null, "wg0"));
+    try testing.expectError(error.InvalidBindAddress, Source.init(null, ""));
+    try testing.expectError(error.InvalidBindAddress, Source.init(null, "10.0.0.256"));
+    try testing.expectError(error.InvalidBindAddress, Source.init(null, "::ffff:10.0.0.1"));
+    try testing.expectError(error.InvalidBindDevice, Source.init("", null));
+    try testing.expectError(error.InvalidBindDevice, Source.init("sixteen-letters-", null));
+}
+
+test "a real socket is bound, or the real error is understood" {
+    var io = varuna.io.backend.initOneshot(a) catch return error.SkipZigTest;
+    defer io.deinit();
+    var bound: Source = try .init(null, "127.0.0.9");
+    for ([_]bound_socket.Use{ .{ .connect_tcp = far }, .{ .connect_udp = far }, .{ .listen_tcp = 0 }, .{ .listen_udp = 0 }, .probe }) |use| {
+        const fd = try bound_socket.openAndWait(&io, &bound, use);
+        defer io.closeSocket(fd);
+        var local: net.Address = undefined;
+        var len: posix.socklen_t = @sizeOf(net.Address);
+        try posix.getsockname(fd, &local.any, &len);
+        local.setPort(0);
+        try testing.expect(local.eql(bound.address.?));
+    }
+    // This network is for documentation, so no machine has the address.
+    var missing: Source = try .init(null, "192.0.2.77");
+    try testing.expectError(error.BindAddressUnavailable, bound_socket.openAndWait(&io, &missing, .{ .connect_tcp = far }));
+    try testing.expectEqual(error.BindAddressUnavailable, missing.trouble.?);
+
+    // Without any setting, one socket serves IPv4 and IPv6. `::` is all of
+    // IPv6, and not a way to say the same.
+    try testing.expect(try takesIp4(&io, null));
+    var all_ip6: Source = try .init(null, "::");
+    try testing.expect(!try takesIp4(&io, &all_ip6));
+}
+
+fn takesIp4(io: *varuna.io.backend.RealIO, source: ?*Source) !bool {
+    const fd = try bound_socket.openAndWait(io, source, .{ .listen_udp = 0 });
+    defer io.closeSocket(fd);
+    var local: net.Address = undefined;
+    var len: posix.socklen_t = @sizeOf(net.Address);
+    try posix.getsockname(fd, &local.any, &len);
+    const to = net.Address.initIp4(.{ 127, 0, 0, 1 }, local.getPort());
+    const sender = try bound_socket.openAndWait(io, null, .{ .connect_udp = to });
+    defer io.closeSocket(sender);
+    try posix.connect(sender, &to.any, to.getOsSockLen());
+    _ = try posix.send(sender, "x", 0);
+    var buf: [8]u8 = undefined;
+    // Loopback has delivered it by now.
+    return if (posix.recv(fd, &buf, 0)) |_| true else |err| if (err == error.WouldBlock) false else err;
+}
+
+/// Those who may make sockets themselves.
+const others = [_][]const u8{
+    "src/io/bound_socket.zig",
+    "src/rpc/server.zig", // the WebAPI
+    "src/daemon/systemd.zig", // a Unix socket
+    "src/io/posix_file_pool.zig", // does the work of `io.socket`
+    "src/net/std_net_compat.zig", // for the folders below
+    "src/automation",
+    "src/ctl",
+    "src/perf",
+    "src/sim",
+    "src/runtime",
+    "src/tools",
+    "src/tui",
+};
+
+fn checkFolder(path: []const u8) !usize {
+    var dir = try fs.cwd().openDir(path, .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var files: usize = 0;
+    next: while (try it.next()) |entry| {
+        var buf: [256]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ path, entry.name });
+        for (others) |other| if (std.mem.eql(u8, name, other)) continue :next;
+        if (entry.kind == .directory) {
+            files += try checkFolder(name);
+            continue;
+        }
+        if (!std.mem.endsWith(u8, name, ".zig")) continue;
+        files += 1;
+        const text = try dir.readFileAlloc(a, entry.name, 4 << 20);
+        defer a.free(text);
+        const code = text[0 .. std.mem.indexOf(u8, text, "\ntest \"") orelse text.len];
+        var lines = std.mem.splitScalar(u8, code, '\n');
+        while (lines.next()) |line| {
+            const text_only = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
+            for ([_][]const u8{ "io.socket(", "posix.socket(", "linux.socket(", "tcpConnectTo" }) |call| {
+                if (std.mem.indexOf(u8, text_only, call) == null) continue;
+                std.debug.print("{s} must use `bound_socket.open`: {s}\n", .{ name, line });
+                return error.SocketMadeElsewhere;
+            }
+        }
+    }
+    return files;
+}
+
+test "no other code of the daemon makes a socket" {
+    try testing.expect(try checkFolder("src") > 50);
+}

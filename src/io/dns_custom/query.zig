@@ -9,8 +9,7 @@
 //!   1. `start(host, qtype, callback)` — encodes the query and submits
 //!      `socket()` for a fresh UDP fd (per-query source-port
 //!      randomization comes from the kernel's ephemeral allocation).
-//!   2. On socket CQE: optionally submit SO_BINDTODEVICE through the
-//!      IO contract, then submit `connect()` to the current server.
+//!   2. On socket CQE: submit `connect()` to the current server.
 //!   3. On connect CQE: submit `send()` of the encoded query and
 //!      `recv()` for the response, plus a `timeout()` that races
 //!      against the recv.
@@ -43,6 +42,7 @@ const net = @import("net_compat");
 const log = std.log.scoped(.dns_custom);
 
 const message = @import("message.zig");
+const bound_socket = @import("../bound_socket.zig");
 const io_interface = @import("../io_interface.zig");
 
 /// Caller-supplied configuration for a single Query.
@@ -61,11 +61,8 @@ pub const QueryParams = struct {
     per_server_timeout_ns: u64 = 1_500 * std.time.ns_per_ms,
     /// Total query budget across all servers (ns). Default 5000 ms.
     total_timeout_ns: u64 = 5_000 * std.time.ns_per_ms,
-    /// Optional SO_BINDTODEVICE name (Linux). When set, applied to the
-    /// query UDP socket after socket() returns. This closes the
-    /// bind_device DNS leak for direct custom-resolver callers; daemon
-    /// tracker/web-seed executors still need to be wired to this API.
-    bind_device: ?[]const u8 = null,
+    /// Where the sockets are bound. Borrowed.
+    source: ?*bound_socket.Source = null,
     /// 16-bit transaction ID. Caller picks; randomized per query for
     /// poisoning defense (`std.crypto.random.intRangeAtMost(u16, 0,
     /// 0xFFFF)`).
@@ -121,11 +118,7 @@ pub fn QueryOf(comptime IO: type) type {
         /// Recv buffer sized to UDP max + a generous EDNS payload.
         recv_buf: [4096]u8 = undefined,
         recv_len: usize = 0,
-        /// SO_BINDTODEVICE option bytes. Linux expects a nul-terminated
-        /// interface name, and the IO contract requires optval to stay
-        /// alive until the setsockopt completion fires.
-        bind_device_opt: [16]u8 = undefined,
-        bind_device_opt_len: u8 = 0,
+        opening: bound_socket.Opening = .{},
         /// Most recent specific error, surfaced in `.failed`.
         last_err: anyerror = error.DnsResolutionFailed,
 
@@ -168,7 +161,6 @@ pub fn QueryOf(comptime IO: type) type {
         pub const State = enum {
             idle,
             opening_socket,
-            binding_device,
             connecting,
             sending,
             receiving,
@@ -271,15 +263,19 @@ pub fn QueryOf(comptime IO: type) type {
         }
 
         fn openSocket(self: *Self) !void {
+            // Skip those that cannot be reached. The last one gives the error.
+            if (self.params.source) |source| {
+                while (self.server_idx + 1 < self.params.servers.len and !source.mayReach(self.params.servers[self.server_idx])) self.server_idx += 1;
+            }
             const server = self.params.servers[self.server_idx];
-            const family: u32 = server.any.family;
-            const sock_type: u32 =
-                posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
             self.state = .opening_socket;
             self.op_in_flight = true;
             errdefer self.op_in_flight = false;
-            try self.io.socket(
-                .{ .domain = family, .sock_type = sock_type, .protocol = posix.IPPROTO.UDP },
+            try bound_socket.open(
+                self.io,
+                self.params.source,
+                &self.opening,
+                .{ .connect_udp = server },
                 &self.op_completion,
                 self,
                 onSocket,
@@ -296,24 +292,6 @@ pub fn QueryOf(comptime IO: type) type {
                 &self.op_completion,
                 self,
                 onConnect,
-            );
-        }
-
-        fn submitBindDevice(self: *Self, device: []const u8) !void {
-            try self.prepareBindDeviceOpt(device);
-            self.state = .binding_device;
-            self.op_in_flight = true;
-            errdefer self.op_in_flight = false;
-            try self.io.setsockopt(
-                .{
-                    .fd = self.socket_fd,
-                    .level = posix.SOL.SOCKET,
-                    .optname = posix.bind_to_device,
-                    .optval = self.bind_device_opt[0..self.bind_device_opt_len],
-                },
-                &self.op_completion,
-                self,
-                onBindDevice,
             );
         }
 
@@ -368,17 +346,7 @@ pub fn QueryOf(comptime IO: type) type {
                 .socket => |r| {
                     if (r) |fd| {
                         self.socket_fd = fd;
-                        if (self.params.bind_device) |dev| {
-                            self.submitBindDevice(dev) catch |err| {
-                                // Log but don't fail — match peer-handler behavior
-                                // (continue without binding when CAP_NET_RAW is missing).
-                                log.warn("dns: bind_device='{s}' setup failed: {t}", .{ dev, err });
-                                self.submitConnect() catch |connect_err| {
-                                    self.last_err = connect_err;
-                                    self.advanceServerOrFail();
-                                };
-                            };
-                        } else self.submitConnect() catch |err| {
+                        self.submitConnect() catch |err| {
                             self.last_err = err;
                             self.advanceServerOrFail();
                         };
@@ -386,37 +354,6 @@ pub fn QueryOf(comptime IO: type) type {
                         self.last_err = err;
                         self.advanceServerOrFail();
                     }
-                },
-                else => {
-                    self.last_err = error.UnexpectedResult;
-                    self.advanceServerOrFail();
-                },
-            }
-            return .disarm;
-        }
-
-        fn onBindDevice(
-            ud: ?*anyopaque,
-            _: *io_interface.Completion,
-            result: io_interface.Result,
-        ) io_interface.CallbackAction {
-            const self = enterCallback(ud);
-            defer self.leaveCallback();
-            self.op_in_flight = false;
-            if (self.state == .done) return .disarm;
-            switch (result) {
-                .setsockopt => |r| {
-                    if (r) |_| {} else |err| {
-                        // Do not fail DNS entirely when the process lacks
-                        // CAP_NET_RAW or the interface disappeared. This
-                        // matches the existing socket-binding policy.
-                        const dev = self.params.bind_device orelse "";
-                        log.warn("dns: bind_device='{s}' setsockopt failed: {t}", .{ dev, err });
-                    }
-                    self.submitConnect() catch |err| {
-                        self.last_err = err;
-                        self.advanceServerOrFail();
-                    };
                 },
                 else => {
                     self.last_err = error.UnexpectedResult;
@@ -737,14 +674,6 @@ pub fn QueryOf(comptime IO: type) type {
             if (fd < 0) return;
             self.socket_fd = -1;
             self.io.closeSocket(fd);
-        }
-
-        fn prepareBindDeviceOpt(self: *Self, device: []const u8) !void {
-            const IFNAMSIZ = self.bind_device_opt.len;
-            if (device.len == 0 or device.len >= IFNAMSIZ) return error.InvalidInterfaceName;
-            @memcpy(self.bind_device_opt[0..device.len], device);
-            self.bind_device_opt[device.len] = 0;
-            self.bind_device_opt_len = @intCast(device.len + 1);
         }
     };
 }

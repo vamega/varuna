@@ -105,7 +105,7 @@ Enforcement:
 
 ## 4. ~~SO_BINDTODEVICE support~~ (DONE)
 
-Implemented in `src/net/socket.zig`. Applied to peer listen socket, outbound peer sockets, and API server socket. Also added `bind_address` for IP-level binding and port range support (`port_min`/`port_max`).
+Implemented in `src/io/bound_socket.zig`, together with `bind_address`. See [bind-settings.md](bind-settings.md) for what they hold for. Also added port range support (`port_min`/`port_max`).
 
 Config:
 ```toml

@@ -263,22 +263,18 @@ pub const Config = struct {
         dl_limit: u64 = 0,
         /// Global upload speed limit in bytes/sec. 0 = unlimited.
         ul_limit: u64 = 0,
-        /// Network interface to bind to (e.g. "wg0"). Requires CAP_NET_RAW or root.
+        /// Network interface for all sockets, also the one of the WebAPI (e.g.
+        /// "wg0"). Before Linux 5.7 it needs CAP_NET_RAW.
         ///
-        /// **Coverage**: applied to peer connections (TCP listen + connect),
-        /// uTP / DHT UDP listener, RPC server accept, HTTP tracker client,
-        /// UDP tracker client, and (with `-Ddns=c_ares`) c-ares DNS sockets.
-        ///
-        /// **Known gap**: under the default `-Ddns=threadpool` backend,
-        /// DNS queries via `getaddrinfo` are NOT bound to this device —
-        /// `getaddrinfo` owns its UDP socket internally and offers no
-        /// hook for the application to apply `SO_BINDTODEVICE`. Switch
-        /// to `-Ddns=c_ares` if DNS-egress binding is required, or
-        /// see `docs/custom-dns-design-round2.md` §1 for the queued
-        /// custom-DNS-library follow-up. Recorded in STATUS.md
-        /// "Known Issues".
+        /// If the interface does not exist, no traffic leaves the daemon until
+        /// it is there again. Names of trackers and web seeds are an
+        /// exception: only a build with `-Ddns=c_ares` or `-Ddns=custom` asks
+        /// for them over this interface. See docs/bind-settings.md.
         bind_device: ?[]const u8 = null,
-        /// Local IP address to bind to (e.g. "10.0.0.1").
+        /// Local IP address of all sockets except the one of the WebAPI (e.g.
+        /// "10.0.0.1"). Peers, trackers, web seeds and DHT nodes of the other
+        /// family (IPv6 for this example) are not contacted. The rest is as
+        /// for `bind_device`.
         bind_address: ?[]const u8 = null,
         /// MSE encryption mode: "forced", "preferred", "enabled", "disabled".
         /// forced   = only encrypted connections (RC4)

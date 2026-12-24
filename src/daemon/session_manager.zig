@@ -150,15 +150,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
         default_announce_interval: u32 = torrent_session_mod.default_announce_interval_seconds,
         /// Minimum periodic tracker announce interval, in seconds.
         min_announce_interval: u32 = torrent_session_mod.min_announce_interval_seconds,
-        /// `SO_BINDTODEVICE` interface name (e.g. "wg0"). Forwarded to the
-        /// HTTP and UDP tracker executors' DNS resolvers so DNS queries
-        /// egress through the configured interface alongside peer /
-        /// tracker / RPC traffic. Borrowed from `cfg.network.bind_device`
-        /// in main.zig; lifetime is the daemon's. The c-ares DNS backend
-        /// honors it via `ares_set_socket_callback`; the threadpool
-        /// backend stores it but cannot apply it (see
-        /// `src/io/dns_threadpool.zig` and STATUS.md "Known Issues").
-        bind_device: ?[]const u8 = null,
 
         // ── Global share ratio / seeding time limits ──────────
         /// Whether global ratio limit enforcement is enabled.
@@ -1542,11 +1533,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             };
         }
 
-        fn ensureTrackerExecutor(self: *Self) !*HttpExecutor {
+        /// For trackers, web seeds, and torrents that are added by URL.
+        pub fn ensureTrackerExecutor(self: *Self) !*HttpExecutor {
             if (self.tracker_executor == null) {
                 const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
                 self.tracker_executor = try HttpExecutor.create(self.allocator, &el.io, .{
-                    .bind_device = self.bind_device,
+                    .source = &el.source,
                 });
                 // Wire into the event loop for tick().
                 el.http_executor = self.tracker_executor;
@@ -1559,7 +1551,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (self.udp_tracker_executor == null) {
                 const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
                 self.udp_tracker_executor = try UdpTrackerExecutor.create(self.allocator, &el.io, &el.random, .{
-                    .bind_device = self.bind_device,
+                    .source = &el.source,
                 });
                 // Wire into event loop for CQE dispatch
                 el.udp_tracker_executor = self.udp_tracker_executor;

@@ -156,6 +156,7 @@ pub const DaemonConfig = struct {
     /// Local address of the daemon's peer connections. Loopback peers need one
     /// each, because the daemon and qBittorrent tell and ban peers by address.
     bind_address: ?[]const u8 = null,
+    bind_device: ?[]const u8 = null,
     /// Bytes per second; zero is unlimited.
     upload_limit: u64 = 0,
     download_limit: u64 = 0,
@@ -168,6 +169,10 @@ pub const DaemonConfig = struct {
 pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonConfig) !void {
     const bind_line = if (config.bind_address) |address|
         try shell.fmt("bind_address = \"{s}\"\n", .{address})
+    else
+        "";
+    const device_line = if (config.bind_device) |device|
+        try shell.fmt("bind_device = \"{s}\"\n", .{device})
     else
         "";
     try shell.writeFile(try shell.path(&.{ daemon_dir, "varuna.toml" }), try shell.fmt(
@@ -192,7 +197,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         \\transport = "{s}"
         \\ul_limit = {d}
         \\dl_limit = {d}
-        \\{s}
+        \\{s}{s}
     , .{
         config.backend,
         config.ports.api,
@@ -208,6 +213,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         config.upload_limit,
         config.download_limit,
         bind_line,
+        device_line,
     }));
 }
 

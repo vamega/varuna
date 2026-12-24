@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const fs = @import("fs_compat");
 
 test {
+    _ = @import("bound_socket_test.zig");
     _ = @import("adversarial_peer_test.zig");
     _ = @import("api_categories_test.zig");
     _ = @import("api_endpoints_test.zig");
