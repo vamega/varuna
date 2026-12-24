@@ -1329,6 +1329,27 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.saveShared(.{ .bans = .{ .addresses = addresses, .ranges = ranges } });
         }
 
+        /// Save the bans of peers that sent bad data. One row each, because the
+        /// list can have many thousands of ranges.
+        fn saveNewBans(self: *Self) void {
+            const el = self.shared_event_loop orelse return;
+            if (el.unsaved_bans.items.len == 0) return;
+            defer el.unsaved_bans.clearRetainingCapacity();
+            const bl = self.ban_list orelse return;
+            for (el.unsaved_bans.items) |ban| {
+                // The user may have lifted it meanwhile.
+                if (!bl.isBanned(ban.address)) continue;
+                const text = BanList.addressText(self.allocator, ban.address) catch continue;
+                defer self.allocator.free(text);
+                self.saveShared(.{ .ban_added = .{
+                    .address = text,
+                    .source = @backingInt(BanList.BanSource.manual),
+                    .reason = ban.reason,
+                    .created_at = Clock.realClock().now(),
+                } });
+            }
+        }
+
         /// Pause a torrent.
         pub fn pauseTorrent(self: *Self, hash: []const u8) !void {
             self.mutex.lock();
@@ -2503,6 +2524,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn tickSessions(self: *Self) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
+            self.saveNewBans();
             var new_seed = false;
             var i = self.busy.count();
             while (i > 0) {
@@ -2581,6 +2603,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn saveProgress(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
+            self.saveNewBans();
             var iter = self.sessions.valueIterator();
             while (iter.next()) |entry| {
                 const session = entry.*;

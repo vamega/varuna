@@ -136,7 +136,7 @@ const AnyChange = struct {
             },
             .category_removed => return .{ .category_removed = try tc.draw(Name{}) },
             .tag_removed => return .{ .tag_removed = try tc.draw(Name{}) },
-            .category_saved, .tag_saved, .bans => unreachable,
+            .category_saved, .tag_saved, .bans, .ban_added => unreachable,
         }
     }
 
@@ -235,7 +235,7 @@ const Model = struct {
                 }
                 entry.torrent.tags = tags[0..kept];
             },
-            .category_saved, .tag_saved, .bans => unreachable,
+            .category_saved, .tag_saved, .bans, .ban_added => unreachable,
         }
     }
 

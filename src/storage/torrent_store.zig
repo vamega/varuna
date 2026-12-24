@@ -167,6 +167,7 @@ pub const Change = union(enum) {
     tag_removed: []const u8,
     /// Replaces all bans.
     bans: Bans,
+    ban_added: state_db.SavedBannedIp,
 
     pub const Add = struct { torrent: Torrent, top_of_queue: bool = false };
     pub const Update = struct { info_hash: InfoHash, patch: Patch };
@@ -474,6 +475,7 @@ pub const TorrentStore = struct {
                 try self.run(.clear_tag, .{Text{ .bytes = tag }});
             },
             .bans => |bans| try self.replaceBans(bans),
+            .ban_added => |ban| try self.addBan(ban),
         }
     }
 
@@ -572,14 +574,18 @@ pub const TorrentStore = struct {
     fn replaceBans(self: *TorrentStore, bans: Change.Bans) sqlite.Error!void {
         try self.run(.clear_banned_addresses, .{});
         try self.run(.clear_banned_ranges, .{});
-        for (bans.addresses) |ban| try self.run(.ban_address, .{
+        for (bans.addresses) |ban| try self.addBan(ban);
+        for (bans.ranges) |ban| try self.run(.ban_range, .{
+            Text{ .bytes = ban.start_addr }, Text{ .bytes = ban.end_addr }, @as(i64, ban.source), ban.created_at,
+        });
+    }
+
+    fn addBan(self: *TorrentStore, ban: state_db.SavedBannedIp) sqlite.Error!void {
+        try self.run(.ban_address, .{
             Text{ .bytes = ban.address },
             @as(i64, ban.source),
             if (ban.reason) |reason| Text{ .bytes = reason } else null,
             ban.created_at,
-        });
-        for (bans.ranges) |ban| try self.run(.ban_range, .{
-            Text{ .bytes = ban.start_addr }, Text{ .bytes = ban.end_addr }, @as(i64, ban.source), ban.created_at,
         });
     }
 

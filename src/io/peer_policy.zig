@@ -1258,11 +1258,7 @@ pub fn processHashResults(self: anytype) void {
                     log.warn("banning peer {f} (slot {d}): trust_points={d}, hashfails={d}", .{
                         peer.address, result.slot, peer.trust_points, peer.hashfails,
                     });
-                    if (self.ban_list) |bl| {
-                        _ = bl.banIp(peer.address, "smart ban: too many hash failures", .manual) catch {};
-                        // Other torrents may use the same peer.
-                        self.ban_list_dirty.store(true, .release);
-                    }
+                    self.banBadPeer(peer.address, "smart ban: too many hash failures");
                     self.removePeer(result.slot);
                 }
             }
@@ -1745,10 +1741,10 @@ fn fileIndexForPiece(lyt: *const @import("../torrent/layout.zig").Layout, piece_
 /// slots.  Called from the hash-pass path in processHashResults.
 pub fn smartBanCorruptPeers(self: anytype, bad_peers: []const net.Address) void {
     if (bad_peers.len == 0) return;
-    const bl = self.ban_list orelse return;
+    if (self.ban_list == null) return;
 
     for (bad_peers) |addr| {
-        _ = bl.banIp(addr, "smart ban: sent corrupt block in failed piece", .manual) catch {};
+        self.banBadPeer(addr, "smart ban: sent corrupt block in failed piece");
         log.warn("smart ban: banned {f} for sending corrupt blocks", .{addr});
 
         // Disconnect any currently-connected peer with this address.
@@ -1759,8 +1755,6 @@ pub fn smartBanCorruptPeers(self: anytype, bad_peers: []const net.Address) void 
             }
         }
     }
-
-    self.ban_list_dirty.store(true, .release);
 }
 
 // ── Tests ─────────────────────────────────────────────────
