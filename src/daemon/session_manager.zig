@@ -902,6 +902,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
                 if (self.sessions.contains(hash)) return error.TorrentAlreadyExists;
                 if (self.restoring.contains(session.info_hash)) return error.TorrentAlreadyExists;
+                if (self.hasOtherName(session)) return error.TorrentAlreadyExists;
                 try session.loadMetainfo();
                 if (self.removed.contains(session.info_hash))
                     session.resume_loaded = true
@@ -930,6 +931,20 @@ pub fn SessionManagerOf(comptime IO: type) type {
             };
             if (!options.stopped) self.startSessionLocked(session, false);
             return session;
+        }
+
+        /// Whether this hybrid torrent is here already, named by its other hash.
+        fn hasOtherName(self: *Self, session: *const TorrentSession) bool {
+            if (session.otherSwarmHash()) |hash|
+                return self.sessions.contains(&std.fmt.bytesToHex(hash, .lower)) or self.restoring.contains(hash);
+            // A link with only a v2 hash. It is rare enough to look at them all.
+            if (!session.is_magnet or session.info_hash_v2 == null) return false;
+            var it = self.sessions.valueIterator();
+            while (it.next()) |known| {
+                const hash = known.*.otherSwarmHash() orelse continue;
+                if (std.mem.eql(u8, &hash, &session.info_hash)) return true;
+            }
+            return false;
         }
 
         fn saveNewTorrentLocked(self: *Self, session: *TorrentSession, options: AddOptions) !void {
@@ -2845,6 +2860,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             info_hash_hex: [40]u8 = @as([40]u8, @splat('0')),
             /// BEP 52: full v2 info-hash (32 bytes). null for pure v1.
             info_hash_v2: ?[32]u8 = null,
+            /// See `TorrentSession.info_hash_v1`.
+            info_hash_v1: ?[20]u8 = null,
             name: []const u8, // owned, caller must free
             created_by: []const u8, // owned, caller must free
             creation_date: ?i64,
@@ -2919,6 +2936,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .piece_size = piece_size,
                 .info_hash_hex = stats.info_hash_hex,
                 .info_hash_v2 = stats.info_hash_v2,
+                .info_hash_v1 = stats.info_hash_v1,
                 .name = try allocator.dupe(u8, name),
                 .created_by = try allocator.dupe(u8, created_by),
                 .creation_date = if (meta_opt) |m| m.creation_date else null,

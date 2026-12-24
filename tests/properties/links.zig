@@ -36,17 +36,27 @@ test "a magnet link that we write parses to what is in it" {
     try harness.check(@src(), struct {
         fn property(tc: *TestCase) !void {
             const info_hash = try hash(tc);
+            const v2_hash = info_hash ++ "the rest....".*;
+            const version = try tc.draw(gen.sampledFrom(varuna.torrent.metainfo.TorrentVersion, &.{ .v1, .v2, .hybrid }));
             const name = try tc.draw(inputs.Text{ .max = 60 });
             const size = try tc.draw(gen.optionals(gen.integers(u64, .{})));
             const trackers = try tc.draw(gen.lists(inputs.Text{ .max = 60 }, .{ .max_size = 4 }));
-            try harness.call(tc, 1 << 16, same, .{ tc, info_hash, name, size, trackers });
+            try harness.call(tc, 1 << 16, same, .{ tc, version, info_hash, v2_hash, name, size, trackers });
         }
-        fn same(a: Allocator, tc: *TestCase, info_hash: [20]u8, name: []const u8, size: ?u64, trackers: []const []const u8) !void {
-            const link = try varuna.rpc.compat.buildMagnetUri(a, &std.fmt.bytesToHex(info_hash, .lower), name, size, trackers);
+        fn same(a: Allocator, tc: *TestCase, version: varuna.torrent.metainfo.TorrentVersion, info_hash: [20]u8, v2_hash: [32]u8, name: []const u8, size: ?u64, trackers: []const []const u8) !void {
+            const link = try varuna.rpc.compat.buildMagnetUri(
+                a,
+                if (version == .v2) "" else &std.fmt.bytesToHex(info_hash, .lower),
+                if (version == .v1) "" else &std.fmt.bytesToHex(v2_hash, .lower),
+                name,
+                size,
+                trackers,
+            );
             defer a.free(link);
             const parsed = try varuna.torrent.magnet.parse(a, link);
             defer parsed.deinit(a);
             try tc.expectEqual(info_hash, parsed.info_hash);
+            try tc.expectEqual(if (version == .v2) v2_hash else null, parsed.info_hash_v2);
             try tc.expectEqualSlices(u8, name, parsed.display_name orelse "");
             try tc.expectEqual(trackers.len, parsed.trackers.len);
             for (trackers, parsed.trackers) |expected, found| try tc.expectEqualSlices(u8, expected, found);

@@ -206,6 +206,7 @@ fn runOneSeed(seed: u64, info_bytes: *const [info_dict_size]u8, info_hash: [20]u
 
     el.startMetadataFetch(
         info_hash,
+        null,
         @as([20]u8, @splat(0xBB)),
         6881,
         false,

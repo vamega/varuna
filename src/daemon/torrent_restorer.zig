@@ -303,6 +303,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                 return error.TorrentDamaged;
             };
             errdefer session.deinit();
+            if (session.otherSwarmHash()) |hash| if (std.mem.eql(u8, &hash, &info_hash)) session.nameByV2Hash();
             if (!std.mem.eql(u8, &session.info_hash, &info_hash)) {
                 self.store.damaged_field = "info_hash";
                 return error.TorrentDamaged;

@@ -1368,7 +1368,7 @@
     .{
         .name = "announce-only-one-swarm",
         .file = "src/daemon/torrent_session.zig",
-        .old = "return .{ self.info_hash, self.dhtV2HashTruncated() };",
+        .old = "return .{ self.info_hash, self.otherSwarmHash() };",
         .new = "return .{ self.info_hash, null };",
     },
     .{
