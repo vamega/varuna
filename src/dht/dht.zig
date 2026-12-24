@@ -74,13 +74,31 @@ const PendingQuery = struct {
 /// A torrent, or one swarm of a hybrid one, that is searched again and again.
 const Search = struct {
     hash: [20]u8,
-    /// When the last search began, or when it was asked for if it is new.
-    waiting_since: i64,
     wants_peers: bool = false,
-    queue: Queue = .new,
-    node: std.DoublyLinkedList.Node = .{},
+    /// In this run of the daemon.
+    was_searched: bool = false,
+    queue: Queue = undefined,
+    node: Turns.Node = undefined,
 
-    /// Each is in the order in which its torrents have their turn.
+    /// The order in which the torrents of a queue have their turn.
+    const Turns = std.Treap(Turn, Turn.compare);
+
+    const Turn = struct {
+        /// When the last search began, or when it was asked for if it is new.
+        /// Wall-clock seconds, because it outlives the daemon.
+        waiting_since: i64,
+        /// First come, first served within a second.
+        number: u64,
+
+        fn compare(a: Turn, b: Turn) std.math.Order {
+            return std.math.order(a.waiting_since, b.waiting_since).differ() orelse std.math.order(a.number, b.number);
+        }
+    };
+
+    fn waitingSince(self: *const Search) i64 {
+        return self.node.key.waiting_since;
+    }
+
     const Queue = enum {
         /// Not searched yet, or asked for again.
         new,
@@ -324,7 +342,8 @@ pub const DhtEngine = struct {
     bootstrap_pending: bool = false,
     /// All torrents that are searched. Each is also in one queue.
     searches: std.AutoHashMapUnmanaged([20]u8, *Search) = .empty,
-    queues: std.EnumArray(Search.Queue, std.DoublyLinkedList) = .initFill(.{}),
+    queues: std.EnumArray(Search.Queue, Search.Turns) = .initFill(.{}),
+    turns_given: u64 = 0,
     /// New torrents take only every second turn when others wait longer.
     last_turn_was_new: bool = false,
     /// Packets that searches may still send. See `search_packets_per_second`.
@@ -363,11 +382,11 @@ pub const DhtEngine = struct {
         var search_done = false;
         var searches = self.searches.valueIterator();
         while (searches.next()) |search| {
-            if (search.*.queue != .new) done_count += 1;
+            if (search.*.was_searched) done_count += 1;
         }
         if (hash) |h| if (self.searches.get(h)) |search| {
             search_registered = true;
-            search_done = search.queue != .new;
+            search_done = search.was_searched;
         };
 
         var active_count: usize = 0;
@@ -478,6 +497,7 @@ pub const DhtEngine = struct {
         self.bootstrap_pending = false;
         self.searches = .empty;
         self.queues = .initFill(.{});
+        self.turns_given = 0;
         self.last_turn_was_new = false;
         self.packets_left = 0;
         self.packets_left_time = 0;
@@ -590,8 +610,8 @@ pub const DhtEngine = struct {
                 return;
             };
             self.last_turn_was_new = search.queue == .new;
-            search.waiting_since = now;
-            self.enqueue(search, if (search.wants_peers) .wanting else .rest);
+            search.was_searched = true;
+            self.enqueue(search, if (search.wants_peers) .wanting else .rest, now);
         }
     }
 
@@ -599,11 +619,11 @@ pub const DhtEngine = struct {
     fn nextSearch(self: *DhtEngine, now: i64) ?*Search {
         const waiting = self.longestWaiting(now);
         const new = self.firstOf(.new) orelse return waiting;
-        // Those that began to wait first are not kept waiting by new ones. After
-        // a start with many torrents, this lets each have its first turn before
-        // the second one of anybody.
+        // Those that began to wait first are not kept waiting by new ones. When
+        // many are added at once, this lets each have its first turn before the
+        // second one of anybody.
         if (waiting) |search| {
-            if (self.last_turn_was_new and search.waiting_since < new.waiting_since) return search;
+            if (self.last_turn_was_new and search.waitingSince() < new.waitingSince()) return search;
         }
         return new;
     }
@@ -615,7 +635,7 @@ pub const DhtEngine = struct {
         var longest: i64 = 0;
         for ([_]Search.Queue{ .wanting, .rest }) |queue| {
             const search = self.firstOf(queue) orelse continue;
-            const waited = now - search.waiting_since;
+            const waited = now - search.waitingSince();
             // Do not wait for a clock that was set back.
             if (waited >= 0 and waited < queue.interval()) continue;
             const weighted = @max(waited, 0) * @divExact(search_interval_secs, queue.interval());
@@ -627,15 +647,26 @@ pub const DhtEngine = struct {
     }
 
     fn firstOf(self: *DhtEngine, queue: Search.Queue) ?*Search {
-        const node = self.queues.getPtr(queue).first orelse return null;
+        const node = self.queues.getPtr(queue).getMin() orelse return null;
         return @fieldParentPtr("node", node);
     }
 
-    /// Move a search to the end of a queue.
-    fn enqueue(self: *DhtEngine, search: *Search, queue: Search.Queue) void {
-        self.queues.getPtr(search.queue).remove(&search.node);
+    /// Move a search to another place in the order.
+    fn enqueue(self: *DhtEngine, search: *Search, queue: Search.Queue, waiting_since: i64) void {
+        self.leaveQueue(search);
+        self.joinQueue(search, queue, waiting_since);
+    }
+
+    fn joinQueue(self: *DhtEngine, search: *Search, queue: Search.Queue, waiting_since: i64) void {
+        self.turns_given += 1;
         search.queue = queue;
-        self.queues.getPtr(queue).append(&search.node);
+        var place = self.queues.getPtr(queue).getEntryFor(.{ .waiting_since = waiting_since, .number = self.turns_given });
+        place.set(&search.node);
+    }
+
+    fn leaveQueue(self: *DhtEngine, search: *Search) void {
+        var place = self.queues.getPtr(search.queue).getEntryForExisting(&search.node);
+        place.set(null);
     }
 
     /// Search for the peers of a torrent, and announce us to them, from now on
@@ -655,9 +686,35 @@ pub const DhtEngine = struct {
         if (info_hash_v2_truncated) |v2| self.registerSearch(v2);
     }
 
-    /// Search for a torrent again as soon as for a new one. Used when a torrent
-    /// is integrated into the event loop after the initial get_peers results
-    /// were dropped (torrent wasn't registered yet).
+    /// As `requestPeers`, for a torrent that the last run of the daemon had too.
+    /// It keeps its place among the others, so that they all have a turn even if
+    /// the daemon restarts often. `searched_on` is what `searchedOn` gave, or 0.
+    pub fn continuePeers(self: *DhtEngine, info_hash: [20]u8, info_hash_v2_truncated: ?[20]u8, searched_on: i64) void {
+        // The clock may have been wrong then. Whoever waits for the time to come
+        // would starve, so it counts as never searched.
+        const waiting_since = if (searched_on < 0 or searched_on > self.clock.now()) 0 else searched_on;
+        for ([_]?[20]u8{ info_hash, info_hash_v2_truncated }) |maybe_hash| {
+            const hash = maybe_hash orelse continue;
+            self.addSearch(hash, .rest, waiting_since) catch |err| logNoSearch(hash, err);
+        }
+    }
+
+    /// When this run last searched for a torrent, or null if it did not yet. For
+    /// a hybrid it is the earlier time of the two swarms.
+    pub fn searchedOn(self: *const DhtEngine, info_hash: [20]u8, info_hash_v2_truncated: ?[20]u8) ?i64 {
+        var earliest: i64 = std.math.maxInt(i64);
+        for ([_]?[20]u8{ info_hash, info_hash_v2_truncated }) |hash| {
+            const search = self.searches.get(hash orelse continue) orelse return null;
+            if (!search.was_searched) return null;
+            earliest = @min(earliest, search.waitingSince());
+        }
+        return earliest;
+    }
+
+    /// Search for a torrent again as soon as for a new one, unless its search in
+    /// this run is still to come. Used when a torrent is integrated into the
+    /// event loop after the initial get_peers results were dropped (torrent
+    /// wasn't registered yet).
     ///
     /// BEP 52: pass the truncated v2 hash for hybrid torrents so both
     /// hashes are requeried. See `requestPeers` for the v2 truncation rule.
@@ -677,22 +734,7 @@ pub const DhtEngine = struct {
             const search = self.searches.get(hash orelse continue) orelse continue;
             search.wants_peers = wants_peers;
             // Otherwise its next search moves it.
-            if (!wants_peers or search.queue != .rest) continue;
-            const waited = self.clock.now() - search.waiting_since;
-            if (waited >= wanting_interval_secs) {
-                self.enqueueNew(search);
-                continue;
-            }
-            // Only those that were searched in the last minutes are after it.
-            var after = self.queues.getPtr(.wanting).last;
-            while (after) |node| : (after = node.prev) {
-                const other: *Search = @fieldParentPtr("node", node);
-                if (other.waiting_since <= search.waiting_since) break;
-            }
-            self.queues.getPtr(.rest).remove(&search.node);
-            search.queue = .wanting;
-            const wanting = self.queues.getPtr(.wanting);
-            if (after) |node| wanting.insertAfter(node, &search.node) else wanting.prepend(&search.node);
+            if (wants_peers and search.queue == .rest) self.enqueue(search, .wanting, search.waitingSince());
         }
     }
 
@@ -705,7 +747,7 @@ pub const DhtEngine = struct {
 
     fn cancelSearch(self: *DhtEngine, hash: [20]u8) void {
         if (self.searches.fetchRemove(hash)) |entry| {
-            self.queues.getPtr(entry.value.queue).remove(&entry.value.node);
+            self.leaveQueue(entry.value);
             self.allocator.destroy(entry.value);
         }
         for (&self.active_lookups) |*slot| {
@@ -717,29 +759,28 @@ pub const DhtEngine = struct {
     }
 
     fn registerSearch(self: *DhtEngine, hash: [20]u8) void {
-        self.addSearch(hash) catch |err| {
-            log.warn("cannot search for {x}: {s}", .{ hash[0..4].*, @errorName(err) });
-        };
+        self.addSearch(hash, .new, self.clock.now()) catch |err| logNoSearch(hash, err);
     }
 
-    fn enqueueNew(self: *DhtEngine, search: *Search) void {
-        search.waiting_since = self.clock.now();
-        self.enqueue(search, .new);
+    fn logNoSearch(hash: [20]u8, err: anyerror) void {
+        log.warn("cannot search for {x}: {s}", .{ hash[0..4].*, @errorName(err) });
     }
 
-    fn addSearch(self: *DhtEngine, hash: [20]u8) !void {
+    fn addSearch(self: *DhtEngine, hash: [20]u8, queue: Search.Queue, waiting_since: i64) !void {
         const entry = try self.searches.getOrPut(self.allocator, hash);
         if (entry.found_existing) return;
         errdefer _ = self.searches.remove(hash);
         const search = try self.allocator.create(Search);
-        search.* = .{ .hash = hash, .waiting_since = self.clock.now() };
+        search.* = .{ .hash = hash };
         entry.value_ptr.* = search;
-        self.queues.getPtr(.new).append(&search.node);
+        self.joinQueue(search, queue, waiting_since);
     }
 
     fn requerySearch(self: *DhtEngine, hash: [20]u8) void {
         const search = self.searches.get(hash) orelse return self.registerSearch(hash);
-        if (search.queue != .new) self.enqueueNew(search);
+        if (!search.was_searched) return;
+        search.was_searched = false;
+        self.enqueue(search, .new, self.clock.now());
     }
 
     /// Start a get_peers lookup for a torrent info-hash.
@@ -1800,7 +1841,7 @@ test "DhtEngine diagnostics reports registered search state" {
 
     const v1_hash: [20]u8 = @as([20]u8, @splat(0xAA));
     engine.requestPeers(v1_hash, null);
-    engine.enqueue(engine.searches.get(v1_hash).?, .rest);
+    engine.searches.get(v1_hash).?.was_searched = true;
 
     const diag = engine.diagnostics(v1_hash);
     try std.testing.expect(diag.enabled);
@@ -1821,10 +1862,60 @@ test "DhtEngine forceRequery makes both hashes new again" {
 
     engine.requestPeers(v1_hash, v2_truncated);
     // Pretend both have already been queried at least once.
-    for ([_][20]u8{ v1_hash, v2_truncated }) |hash| engine.enqueue(engine.searches.get(hash).?, .rest);
+    for ([_][20]u8{ v1_hash, v2_truncated }) |hash| {
+        const search = engine.searches.get(hash).?;
+        search.was_searched = true;
+        engine.enqueue(search, .rest, 1);
+    }
 
     engine.forceRequery(v1_hash, v2_truncated);
     for ([_][20]u8{ v1_hash, v2_truncated }) |hash| try std.testing.expectEqual(.new, engine.searches.get(hash).?.queue);
+}
+
+test "torrents of the last run go on in the order in which they waited" {
+    var rng = Random.simRandom(0x309);
+    var engine = DhtEngine.init(std.testing.allocator, &rng, node_id.generateRandom(&rng));
+    defer engine.deinit();
+    const now = 1_000_000;
+    const hour = 60 * 60;
+    engine.clock = .simAtSecs(now);
+    // The time of the last one is in the future, so it is as good as never.
+    const waited = [_]i64{ 3 * hour, hour, 4 * hour, 2 * hour, -hour };
+    const swarms = struct {
+        fn of(i: usize) [2][20]u8 {
+            return .{ @splat(@intCast(2 * i)), @splat(@intCast(2 * i + 1)) };
+        }
+    };
+    for (waited, 0..) |seconds, i| engine.continuePeers(swarms.of(i)[0], swarms.of(i)[1], now - seconds);
+    // This one does not lose its place when the event loop has it.
+    engine.forceRequery(swarms.of(1)[0], swarms.of(1)[1]);
+    for ([_]usize{ 4, 2, 0, 3, 1 }) |i| {
+        const pair = swarms.of(i);
+        for (pair) |hash| {
+            try std.testing.expectEqual(null, engine.searchedOn(pair[0], pair[1]));
+            const search = engine.nextSearch(now).?;
+            try std.testing.expectEqualSlices(u8, &hash, &search.hash);
+            search.was_searched = true;
+            engine.enqueue(search, .rest, now);
+        }
+        try std.testing.expectEqual(now, engine.searchedOn(pair[0], pair[1]));
+    }
+    try std.testing.expectEqual(null, engine.nextSearch(now));
+}
+
+test "a torrent that loses its peers keeps the time that it waited" {
+    var rng = Random.simRandom(0x30a);
+    var engine = DhtEngine.init(std.testing.allocator, &rng, node_id.generateRandom(&rng));
+    defer engine.deinit();
+    const now = 1_000_000;
+    engine.clock = .simAtSecs(now);
+    const seed: [20]u8, const download: [20]u8 = .{ @splat(1), @splat(2) };
+    engine.continuePeers(seed, null, now - 40 * 60);
+    engine.continuePeers(download, null, now - 20 * 60);
+    try std.testing.expectEqualSlices(u8, &seed, &engine.nextSearch(now).?.hash);
+    // 20 minutes count as 60 now.
+    engine.setWantsPeers(download, null, true);
+    try std.testing.expectEqualSlices(u8, &download, &engine.nextSearch(now).?.hash);
 }
 
 test "DhtEngine announcePeer fans out to v1 and v2 hashes" {
