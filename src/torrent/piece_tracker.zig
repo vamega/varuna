@@ -357,15 +357,24 @@ pub const PieceTracker = struct {
     /// Sequential selection: pick the lowest-index eligible unclaimed piece.
     fn claimSequentialLocked(self: *PieceTracker, peer_has: ?*const Bitfield) ?u32 {
         var index: u32 = self.scan_hint;
+        // The first piece that this peer does not have, but others may.
+        var skipped: ?u32 = null;
         while (index < self.piece_count) : (index += 1) {
             if (!self.isEligible(index)) continue;
             if (self.in_progress.has(index)) continue;
 
             if (peer_has) |bf| {
-                if (!bf.has(index)) continue;
+                if (!bf.has(index)) {
+                    if (skipped == null) skipped = index;
+                    continue;
+                }
             }
 
             self.in_progress.set(index) catch return null;
+            if (skipped) |first| {
+                self.scan_hint = first;
+                return index;
+            }
             // Advance scan_hint past this piece.
             var next = index + 1;
             while (next < self.piece_count and (!self.isEligible(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
@@ -892,6 +901,20 @@ test "sequential mode returns pieces in order" {
 
     const fourth = tracker.claimPiece(null);
     try std.testing.expectEqual(@as(?u32, 3), fourth);
+}
+
+test "sequential mode comes back to pieces that the last peer did not have" {
+    var initial = try Bitfield.init(std.testing.allocator, 4);
+    defer initial.deinit(std.testing.allocator);
+    var tracker = try PieceTracker.init(std.testing.allocator, 4, 4, 16, &initial, 0);
+    defer tracker.deinit(std.testing.allocator);
+    tracker.setSequential(true);
+
+    var partial = try Bitfield.init(std.testing.allocator, 4);
+    defer partial.deinit(std.testing.allocator);
+    try partial.set(2);
+    try std.testing.expectEqual(@as(?u32, 2), tracker.claimPiece(&partial));
+    for ([_]?u32{ 0, 1, 3, null }) |piece| try std.testing.expectEqual(piece, tracker.claimPiece(null));
 }
 
 test "sequential mode respects wanted mask" {

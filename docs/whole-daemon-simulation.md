@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 11 short seeds, each twice, 2 to 3 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 16 short seeds, each twice, about 3 seconds. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -78,10 +78,26 @@ random (swarm testing), because all kinds at once hide each other.
 **Hostile requests** (`hostile.zig`, half of the runs) put words from a dictionary
 (`&savepath=`, CR LF, `..`, quotes, NUL), broken UTF-8 and extreme integers into
 every parameter of every endpoint. Requests that change a torrent name one that
-does not exist, because otherwise the model would not know the right state.
+does not exist, because otherwise the model would not know the right state. Only
+the upload limit of a torrent also gets strange values: the model knows which of
+them count.
 Names, categories, comments, save paths, preferences and whole .torrent files
 get such values too, and there the result is checked. Before the end the run sets
 the preferences back.
+
+**Hostile peers** (`seed.zig`, `Lie`) are there in some runs, always next to an
+honest seed. One of them sends wrong data (10, 50 or 100% of its blocks), never
+sends what it owes, sends half of it, claims pieces that it does not have or
+serve, floods, or sends blocks that nobody asked for. It may also give wrong metadata for
+magnet links. Some dial the daemons, and they never get better.
+
+**Private torrents, PEX, DHT.** One torrent in three is private. With PEX and the
+DHT on, a stranger is known only from there: seeds and DHT nodes (`dht.zig`) tell
+about it for every torrent. The DHT has 10 nodes, and uTP stays off.
+
+**v1, v2 and hybrid torrents** (`content.zig`) have their own file trees, piece
+layers and padding files. A hybrid is in both swarms. Magnet links of hybrids
+have the v1 hash and sometimes the v2 hash as well.
 
 ## Promises
 
@@ -96,7 +112,11 @@ or a real bug, that makes the check fail.
 | Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | two real bugs, one of them with 91 times the size |
 | Download limit, no faults and no changes | | Seeds send more than the limit allows since the torrent was added: a second at once, the rest over time, and four blocks | `limit-exceeded` | requests that do not count |
 | Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | the same bugs; request twice the block length |
-| Verify | | A peer is banned although no peer sends wrong data | `honest-peer-banned` | stale pieces, recheck during a download |
+| Verify | | An honest peer is banned | `honest-peer-banned` | stale pieces, recheck during a download; two real bugs |
+| Wrong data | A peer that sent more than 40 wrong blocks is banned. The download completes in the same time as without it | A daemon opens a connection to a peer 30 s after it banned it, for any torrent | `liar-not-banned`, `not-completed`, `banned-peer-used` | see below |
+| Private torrent | | PEX offered or sent, a search in the DHT, a peer that no tracker told about | `private-leaked`, `private-peer-source` | see below |
+| Hybrid torrent | It is in both swarms, and complete from either | A padding file on the disk | `not-in-swarm`, `still-in-swarm`, `padding-on-disk` | see below |
+| Strange upload limit | A number is taken and kept, also after a restart; other text is refused and changes nothing | | `wrong-answer`, `setting-lost` | see below |
 | Pause | Quiet after 60 s, or 300 s while UDP requests are repeated. Without faults, no tracker has it in the swarm after 60 s | Any request or announce later | `paused-but-active`, `still-in-swarm` | pause that only changes the answer; pause without `stopped` |
 | Delete | Not listed after 20 s; sessions, peers, request slots and descriptors are given back. Without faults, no tracker has it in the swarm after 60 s | Any traffic later; `stopped` to a tracker that does not have it, in runs without faults and strange requests | `torrent-not-deleted`, `deleted-but-active`, `not-given-back`, `still-in-swarm`, `left-twice` | delete that keeps the session; peers not freed |
 | Restart, kill, power cut: torrents | Within 20 s each torrent is listed as before: path, upload limit, tags, stopped or running. This holds for a change that was answered before a clean stop, or 10 s before a kill | A deleted torrent comes back | `torrent-lost`, `torrent-not-deleted`, `wrong-run-state`, `wrong-path`, `setting-lost` | see below |
@@ -113,7 +133,7 @@ or a real bug, that makes the check fail.
 | Delete with files | The files are gone at the end | | `file-not-deleted` | see below |
 | IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
 
-**Runs in which nothing happens do not pass.** Each run counts 44 kinds of events
+**Runs in which nothing happens do not pass.** Each run counts 62 kinds of events
 (`World.Counter`): completed downloads, restarts, kills, each fault, each API
 operation, checked files. `--require` fails a batch in which one of them never
 happened.
@@ -169,6 +189,26 @@ These ran in the second round with seeds 1 to 150, which pass without them:
 | Cut a name, or a category, at 10 bytes | `setting-lost` 2; `text-changed` 3 |
 | An empty answer called JSON; a ratio of `nan` accepted | `api-bad-json` 9; 2 |
 | A recheck starts a stopped torrent that has an error | `paused-but-active` 1 of the seeds 1001 to 1800 |
+
+These ran in the third round with seeds 1 to 150, or 1 to 400 where it says so.
+Both pass without them:
+
+| Breakage | Check |
+|---|---|
+| Nobody is banned for wrong data | `liar-not-banned` 8 |
+| The peer that sends the last block is blamed | `honest-peer-banned` 1 of 400 |
+| A banned peer stays connected | `banned-peer-used` 4 of 400 |
+| PEX is offered for private torrents | `private-leaked` 89 |
+| Private torrents are searched in the DHT | `private-leaked` 6 |
+| Peers from PEX are used for private torrents | `private-peer-source` 13 |
+| Any v2 piece, or any v1 piece, is taken | `wrong-content` 19 and 40, `liar-not-banned` 2 and 1 |
+| Wrong metadata is taken | `not-completed` 1 |
+| Padding files are files | `padding-on-disk` 41 |
+| Text counts as an upload limit of 0; numbers above 2^31 are refused | `wrong-answer` 1; 1 |
+| A wrong piece is shared again the next time | `asked-again` 1 of 400 |
+| Sequential mode skips pieces for good | `not-completed` 1 |
+| A peer that dials and says nothing is kept | `not-given-back` 1 of 400 |
+| The ban reaches only one torrent; a peer that dialed may owe blocks for ever; the DHT engine is used after its end | none of 400. Each was found on an older commit, see below. The first two have tests in `tests/peer_rules_test.zig` and `src/io/peer_policy.zig` |
 
 No answer header contains text from a request today, so `injected-header` was seen
 to fail only for trackers.
@@ -234,10 +274,19 @@ stops the daemon at every write.
 | One block is requested again and again: 91 times the size of a torrent downloaded | fixed | 2, 4, 5 |
 | A piece is fetched again while it is hashed or written | fixed | 2, 5, 61 on 676e497, with its switch |
 | A pause or delete for a torrent that is still restored after a start is answered with 200 and forgotten | fixed | 73, 354 |
+| A peer that dials the daemon and says nothing keeps its slot for ever | fixed | 165 without the fix |
 | A tag or limit that is removed right after the torrent was added comes back (`adoptStarted`) | fixed | 725 on 746e093 |
 | A torrent that a disk error stopped and the user then stopped starts after a recheck | fixed | 1066 without the fix |
 | `max_ratio` of `nan`, `inf` or `1e999` is accepted, and `/app/preferences` is no longer JSON | fixed | 43, 46 without the fix |
 | `banPeers` calls its empty answer JSON | fixed | 6, 26, 35 without the fix |
+| An honest peer is banned: the peer that sends the last block of a shared piece was blamed for it | fixed | 69 on 40f17a2 without the fix |
+| A banned peer stays connected for other torrents | fixed | 60, the same |
+| A piece that one bad peer spoils each time is shared each time, so nobody is to blame and it never completes | fixed | 173 on 4246098 |
+| Two peers that dialed the daemon and send nothing block a piece for ever | fixed | 682 on 4246098 |
+| Sequential download stops for ever when a peer lacks earlier pieces | fixed | 177 on 40f17a2 |
+| The DHT engine is used after it was freed at exit | fixed | 16, 83 without the fix |
+| A hash request for a hybrid torrent crashes the daemon | fixed by 43dc8ee | 331 before the merge of 43dc8ee |
+| A move renames a file, then the sync of the folder fails: the torrent goes on at the old path without the file | fixed by `daemon/move-errors` | 94 on 1e87774 with `--all` |
 | The transfer totals keep a statement open, so pieces are not saved | fixed | 40, 56, 66 |
 | Pieces of the last 30 s are lost at a pause or exit | fixed | 154 |
 | Adding a known torrent with another path counts as complete | fixed | 754 before the last merges |
@@ -256,14 +305,14 @@ stops the daemon at every write.
 
 Roughly by value:
 
-1. Peers that send wrong data, and private torrents.
-2. v2 and hybrid torrents; this reaches part (a) of B3.
-3. uTP and DHT. Both are off.
-4. Web seeds, and seeds with encryption.
-5. SQLite after a power cut, and on a broken or full disk. It is in `/dev/shm`,
+1. uTP.
+2. Web seeds, and seeds with encryption.
+3. Hash requests of BEP 52. The daemon uses another format than the standard, see
+   the report of round three.
+4. SQLite after a power cut, and on a broken or full disk. It is in `/dev/shm`,
    outside the simulated disk.
-6. Hostile parameters for torrents that exist, where the right result needs a
-   model of the endpoint.
+5. Hostile parameters for torrents that exist, other than the upload limit. The
+   right result needs a model of the endpoint.
 
 ## Ideas That Were Rejected
 

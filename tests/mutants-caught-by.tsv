@@ -8,12 +8,14 @@ any-spelling-of-all	tests.all	api_categories_test.test.only the exact word all s
 api-body-not-awaited	tests.all	rpc_server_sim_test.test.a request that comes during a large answer is answered next
 api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
 ban-only-by-the-last-range	src.root	net.ban_list.test.a range that starts later does not hide a longer one
+banned-peer-kept-on-other-torrents	tests.all	peer_rules_test.test.a banned peer loses its other connections too
 bencode-dict-depth-off1	src.root	torrent.bencode.test.containers may nest to the limit and no deeper
 bencode-encoder-drops-empty-keys	tests.properties.all	bencode.test.encoded bencode parses to the same value
 bencode-length-wrap	src.root	torrent.bencode.test.byte-string length near maxInt(usize) does not wrap
 bencode-parser-takes-other-numbers	src.root	torrent.bencode.test.an integer has only digits and a minus sign
 bencode-scanner-less-deep	tests.properties.all	torrents.test.a torrent file parses to what was written in it
 bencode-skip-unbounded-length	src.root	torrent.info_hash.test.a string length past the end of the address space is an error
+blame-the-last-sender	tests.all	peer_rules_test.test.the peer that ends a shared piece is not blamed for the block of another one
 block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a peer is not sent to the next one in its slot
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
@@ -28,6 +30,7 @@ dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that st
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
+dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
@@ -93,7 +96,6 @@ mse-forced-rejects-inbound	tests.all	peer_rules_test.test.a handshake that follo
 mse-initial-payload-ignored	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 mse-key-in-pieces	src.root	crypto.mse.test.MseInitiator and MseResponder full async handshake completes
 mse-key-taken-for-plaintext	src.root	crypto.mse.test.only the whole protocol name is proof of a plaintext handshake
-mse-keyA-keyB-swapped	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 mse-rc4-discard-768	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
@@ -155,6 +157,7 @@ scrape-stats-type-trusted	src.root	tracker.scrape.test.fuzz tracker scrape respo
 scrape-word-in-the-query	src.root	tracker.scrape.test.a slash in the query does not hide the word to replace
 second-copy-of-piece-is-used	src.root	torrent.piece_tracker.test.a claimed piece is not claimed again
 seed-announces-completed	tests.all	restore_test.test.a seed that comes back tells its tracker that it started, not that it completed
+sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential mode comes back to pieces that the last peer did not have
 serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verified is never served
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
@@ -221,3 +224,4 @@ web-seed-refused-piece-kept	src.root	io.web_seed_handler.test.a web seed piece t
 web-seed-repeats-the-work-of-peers	tests.all	received_once_test.test.a web seed takes the pieces that peers are slow with or have left
 web-seed-v2-pieces-as-v1	tests.all	received_once_test.test.a web seed gives the files of a v2 torrent, each from its first piece on
 webseed-skip-hash	src.root	io.web_seed_handler.test.a corrupt piece from a web seed is not written
+wrong-piece-shared-again	src.root	io.peer_policy.test.a piece that was wrong is not shared the next time
