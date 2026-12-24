@@ -92,6 +92,12 @@ pub const PeerCandidateList = struct {
         }
     }
 
+    /// We had a connection over uTP with this peer already.
+    pub fn dialOverUtpFirst(self: *PeerCandidateList, address: net.Address, swarm_hash: [20]u8) void {
+        const entry = &self.entries.items[self.find(address, swarm_hash) orelse return];
+        entry.transport = .utp;
+    }
+
     /// Another peer has a connection over uTP with this one.
     pub fn answersOverUtp(self: *PeerCandidateList, address: net.Address, swarm_hash: [20]u8) void {
         const entry = &self.entries.items[self.find(address, swarm_hash) orelse return];

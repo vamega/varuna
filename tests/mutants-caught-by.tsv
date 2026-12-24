@@ -114,11 +114,14 @@ dht-speed-without-maximum	tests.all	dht_many_torrents_test.test.the user limits 
 dht-token-in-a-copy	src.root	dht.lookup.test.the token of a node lies in the lookup
 dht-waiting-search-forgotten	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
 dht-without-packet-limit	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
+diagnostics-without-metadata-connections	tests.all	magnet_test.test.the diagnostics of a magnet link count the connections that do not exist yet
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permanently
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
+download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
+download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
 edit-without-goodbye	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 empty-part-sent-alone	src.root	io.buffer_pools.test.an empty part at the end is not left to send alone
@@ -182,6 +185,7 @@ ipv6-ban-lost-in-preferences	src.root	net.ban_list.test.the list of manual bans 
 ipv6-off-for-good	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
 join-ignores-bitfield	tests.all	peer_rules_test.test.a peer is only asked for pieces it has
 json-text-keeps-bad-bytes	src.root	rpc.json_body.test.any bytes become a JSON string
+known-utp-peer-ignores-the-settings	tests.all	utp_peer_test.test.a peer that is known to answer over uTP is dialed there first, unless the settings forbid it
 krpc-text-past-the-end	tests.properties.all	parsers.test.any DHT message is survived
 last-of-equal-keys	tests.properties.all	torrents.test.the info-hash is of the dictionary that was parsed
 last-sync-ignores-earlier-error	tests.all	torrent_sync_test.test.the last sync of a removed torrent reports its pieces only if no sync failed
@@ -199,8 +203,10 @@ many-torrents-added-in-one-pass	tests.all	api_endpoints_test.test.many torrents 
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
 metadata-asks-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata
 metadata-blames-the-peer-for-our-network	tests.all	metadata_utp_test.test.a magnet link waits while the VPN is down, and then asks the same peers
+metadata-connection-stays-half-open	tests.all	metadata_utp_test.test.each connection of a magnet link counts as half open until it exists or ends
 metadata-connections-not-counted	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
 metadata-dials-without-network	tests.all	metadata_utp_test.test.a magnet link waits while the VPN is down, and then asks the same peers
+metadata-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 metadata-half-open-not-counted	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
 metadata-ignores-the-limits	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
 metadata-keeps-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata

@@ -446,3 +446,84 @@ test "a uTP connection that takes the slot of one that timed out keeps its own t
     try testing.expectEqual(2, w.fetch().active_slots);
     try testing.expect(!chain.third_ended);
 }
+
+/// How the connections of a magnet link can end.
+const End = enum { success, refused, reset, timeout, banned, no_udp, removed, shutdown };
+
+test "each connection of a magnet link counts as half open until it exists or ends" {
+    for (std.enums.values(End)) |how| for ([_]bool{ false, true }) |over_tcp| {
+        // Only TCP can be refused by the socket, and only uTP needs UDP.
+        if (over_tcp and (how == .reset or how == .no_udp or how == .success)) continue;
+        if (!over_tcp and how == .refused) continue;
+        errdefer std.debug.print("{t}, over TCP: {}\n", .{ how, over_tcp });
+        var bans: BanList = .init(a);
+        defer bans.deinit();
+        var w: World = undefined;
+        const answers = how == .success;
+        try w.init(.{ .seeds = @intFromBool(answers), .silent = if (answers) 2 else 3, .transport = if (over_tcp) .tcp_only else .utp_only });
+        defer w.deinit();
+        w.el.ban_list = &bans;
+        if (how != .refused) w.el.io.config.faults = .{ .connect_latency_ns = 60 * std.time.ns_per_s };
+        // The peers of torrents count too.
+        const id = try w.el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(1), .peer_id = @splat(2) });
+        const peer = try w.el.addUtpPeer(.initIp4(.{ 10, 0, 2, 1 }, 3000), id);
+        try testing.expectEqual(1, w.el.halfOpenCount());
+        try w.start();
+        try testing.expectEqual(4, w.el.halfOpenCount());
+        w.el.removePeer(peer);
+        try testing.expectEqual(3, w.el.halfOpenCount());
+
+        switch (how) {
+            .success => {
+                for (0..100) |_| {
+                    if (w.el.halfOpenCount() < 3) break;
+                    try w.step();
+                } else return error.NotConnected;
+                // This one has a connection, and the others wait.
+                try testing.expectEqual(2, w.el.halfOpenCount());
+                try testing.expectEqual(3, w.fetch().active_slots);
+                try w.expectMetadata(20);
+            },
+            .refused => try w.finish(5),
+            .timeout => try w.finish(60),
+            .reset => {
+                const queue = &w.el.utp_send_queue;
+                var syns: [3]@TypeOf(queue.items[0]) = undefined;
+                var n: usize = 0;
+                for (queue.items) |packet| {
+                    if (packet.remote.eql(.initIp4(.{ 10, 0, 2, 1 }, 3000))) continue;
+                    syns[n] = packet;
+                    n += 1;
+                }
+                try testing.expectEqual(3, n);
+                for (&syns, 0..) |*syn, i| {
+                    const header = Header.decode(syn.data[0..syn.len]).?;
+                    varuna.io.utp_handler.handleDatagram(&w.el, &(Header{
+                        .packet_type = .st_reset,
+                        .extension = .none,
+                        .connection_id = header.connection_id,
+                        .timestamp_us = 0,
+                        .timestamp_diff_us = 0,
+                        .wnd_size = 0,
+                        .seq_nr = 1,
+                        .ack_nr = header.seq_nr,
+                    }).encode(), syn.remote);
+                    try testing.expectEqual(2 - i, w.el.halfOpenCount());
+                }
+            },
+            .banned => {
+                for (w.peers) |address| _ = try bans.banIp(address, null, .manual);
+                w.el.enforceBans();
+                // A connect ends when the kernel says so.
+                for (0..100) |_| try w.step();
+            },
+            .no_udp => w.el.stopUtpListener(),
+            .removed => w.el.endMetadataFetch(w.fetch()),
+            .shutdown => w.el.cancelAllMetadataFetches(),
+        }
+        try testing.expectEqual(0, w.el.halfOpenCount());
+        // All room is there again.
+        w.el.max_half_open = 1;
+        try testing.expect(w.el.hasRoomForHalfOpen());
+    };
+}

@@ -48,8 +48,8 @@ test "addPeersToEventLoop honors uTP-only transport for tracker peers" {
     // Keep the fixture from matching the self-announcement filter or a live daemon port.
     el.port = 0;
 
-    const pending = try allocator.alloc(net.Address, 1);
-    pending[0] = try net.Address.parseIp4("127.0.0.1", 6882);
+    const pending = try allocator.alloc(TorrentSession.PendingPeer, 1);
+    pending[0] = .{ .address = try net.Address.parseIp4("127.0.0.1", 6882) };
     const empty_fds = [_]posix.fd_t{};
 
     var session = TorrentSession{

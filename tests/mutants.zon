@@ -3069,4 +3069,40 @@
         .old = ") |*c| {\n            if (std.mem.eql(u8, &c.info.id, &id) and c.token_len > 0)",
         .new = ") |c| {\n            if (std.mem.eql(u8, &c.info.id, &id) and c.token_len > 0)",
     },
+    .{
+        .name = "metadata-forgets-who-has-utp",
+        .file = "src/io/metadata_handler.zig",
+        .old = "self.utp_peers.append(self.allocator, address) catch {};",
+        .new = "_ = &address;",
+    },
+    .{
+        .name = "download-forgets-who-has-utp",
+        .file = "src/daemon/torrent_session.zig",
+        .old = ".answers_over_utp = peer.answers_over_utp }",
+        .new = ".answers_over_utp = false }",
+    },
+    .{
+        .name = "download-dials-all-over-utp-first",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (peer.answers_over_utp) sel.dialOverUtpFirst",
+        .new = "if (true or peer.answers_over_utp) sel.dialOverUtpFirst",
+    },
+    .{
+        .name = "known-utp-peer-ignores-the-settings",
+        .file = "src/io/event_loop.zig",
+        .old = "if (disp.outgoing_tcp and disp.outgoing_utp) candidate.transport else",
+        .new = "if (true or disp.outgoing_tcp and disp.outgoing_utp) candidate.transport else",
+    },
+    .{
+        .name = "diagnostics-without-metadata-connections",
+        .file = "src/daemon/session_manager.zig",
+        .old = "@min(el.halfOpenCount(), std.math.maxInt(u16))",
+        .new = "@min(el.half_open_count, std.math.maxInt(u16))",
+    },
+    .{
+        .name = "metadata-connection-stays-half-open",
+        .file = "src/io/metadata_handler.zig",
+        .old = "n += @intFromBool(slot.isConnecting());",
+        .new = "n += @intFromBool(slot.state != .free);",
+    },
 }

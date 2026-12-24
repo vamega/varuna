@@ -323,7 +323,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         tracker_executor: ?*HttpExecutor = null,
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
         torrent_id_in_shared: ?TorrentId = null,
-        pending_peers: ?[]net.Address = null, // peers waiting for main thread to add
+        pending_peers: ?[]PendingPeer = null, // peers waiting for main thread to add
         pending_seed_setup: bool = false, // signals main thread to set up seed mode
         /// What the start worker made. The worker writes it before
         /// `start_job` is done; after that it belongs to the main thread.
@@ -527,10 +527,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             from_tracker: bool,
             /// The running fetch has it.
             asked: bool = false,
+            answers_over_utp: bool = false,
             failures: u5 = 0,
             retry_time: i64 = 0,
         };
         const max_magnet_peers = 512;
+
+        /// For the download, once the torrent is loaded.
+        pub const PendingPeer = struct { address: net.Address, answers_over_utp: bool = false };
 
         /// Seconds until the first retry of an announce without an answer. It
         /// doubles from there up to the announce interval.
@@ -1183,7 +1187,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             if (self.pending_peers == null) {
-                self.pending_peers = self.allocator.alloc(net.Address, 0) catch null;
+                self.pending_peers = self.allocator.alloc(PendingPeer, 0) catch null;
             }
             return true;
         }
@@ -1249,12 +1253,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.applyFirstLastPiecePrio();
 
             var added: u32 = 0;
-            for (peers) |addr| {
+            for (peers) |peer| {
                 self.conn_attempts += 1;
-                _ = sel.enqueuePeerCandidate(addr, tid, .tracker) catch {
+                _ = sel.enqueuePeerCandidate(peer.address, tid, .tracker) catch {
                     self.conn_failures += 1;
                     continue;
                 };
+                if (peer.answers_over_utp) sel.dialOverUtpFirst(peer.address, tid);
                 added += 1;
             }
             sel.processPeerCandidates();
@@ -1370,7 +1375,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Set pending_peers so main loop calls addPeersToEventLoop, which
             // registers the torrent context and schedules the initial announce.
             if (self.pending_peers == null) {
-                self.pending_peers = self.allocator.alloc(net.Address, 0) catch null;
+                self.pending_peers = self.allocator.alloc(PendingPeer, 0) catch null;
             }
         }
 
@@ -2653,7 +2658,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             switch (self.state) {
                 .metadata_fetching => _ = self.addMagnetPeers(addrs, true),
                 // The metadata came first. The download starts with these.
-                .checking => self.addPendingPeers(addrs) catch {},
+                .checking => {
+                    const pending = self.allocator.alloc(PendingPeer, addrs.len) catch return;
+                    defer self.allocator.free(pending);
+                    for (pending, addrs) |*peer, addr| peer.* = .{ .address = addr };
+                    self.addPendingPeers(pending) catch {};
+                },
                 .downloading, .seeding, .paused, .stopped, .queued, .@"error" => {},
             }
         }
@@ -2672,9 +2682,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.next_announce_time.store(Clock.realClock().now() + delay, .release);
         }
 
-        fn addPendingPeers(self: *Self, addrs: []const net.Address) !void {
+        fn addPendingPeers(self: *Self, new: []const PendingPeer) !void {
             const old = self.pending_peers orelse &.{};
-            const all = try std.mem.concat(self.allocator, net.Address, &.{ old, addrs });
+            const all = try std.mem.concat(self.allocator, PendingPeer, &.{ old, new });
             if (self.pending_peers) |peers| self.allocator.free(peers);
             self.pending_peers = all;
         }
@@ -2884,6 +2894,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             defer self.shared_event_loop.?.endMetadataFetch(fetch);
+            for (fetch.utp_peers.items) |address| {
+                for (self.magnet_peers.items) |*peer| if (peer.address.eql(address)) {
+                    peer.answers_over_utp = true;
+                };
+            }
 
             const info_bytes = fetch.result_bytes orelse {
                 const now = Clock.realClock().now();
@@ -2946,14 +2961,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             std.log.info("magnet {s}: got the metadata of {s} ({d} bytes)", .{ self.info_hash_hex, self.name, self.total_size });
 
             // Whoever had the metadata has the data too.
-            var addrs: std.ArrayList(net.Address) = .empty;
-            defer addrs.deinit(self.allocator);
+            var peers: std.ArrayList(PendingPeer) = .empty;
+            defer peers.deinit(self.allocator);
             for (self.magnet_peers.items) |peer| {
                 if (self.is_private and !peer.from_tracker) continue;
-                try addrs.append(self.allocator, peer.address);
+                try peers.append(self.allocator, .{ .address = peer.address, .answers_over_utp = peer.answers_over_utp });
             }
             self.magnet_peers.clearAndFree(self.allocator);
-            try self.addPendingPeers(addrs.items);
+            try self.addPendingPeers(peers.items);
             self.startLoading();
         }
 

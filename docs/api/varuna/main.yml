@@ -433,6 +433,7 @@ components:
           type: integer
         peers_half_open:
           type: integer
+          description: Connections of all torrents that are still being set up, also those for the metadata of magnet links.
 
     SyncMaindata:
       type: object
