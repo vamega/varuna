@@ -41,6 +41,10 @@ the primary workload (uploading blocks to peers).
 Seeding (uploading blocks to remote peers) **never** consults piece hashes. The downloading
 peer verifies with their own copy.
 
+> Changed on 2026-12-24: a torrent that was added with `skip_checking` checks each piece before
+> the first upload. `Session.pieceHash` reads its hash from the .torrent bytes, which stay in
+> memory for as long as the torrent is loaded, so the table is freed as for any other seed.
+
 ---
 
 ## Proposed lifecycle

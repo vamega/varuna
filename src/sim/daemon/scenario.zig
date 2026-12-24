@@ -914,6 +914,7 @@ pub const Run = struct {
                 },
                 else => {},
             }
+            if (what == .recheck) e.unchecked = false;
             // These may read or lose files, so nothing is certain about pieces.
             if (what != .reannounce and what != .pause and what != .@"resume") {
                 @memset(e.have_since, 0);
@@ -1048,7 +1049,8 @@ pub const Run = struct {
             disk.putFile(path, if (is_odd and kind == 1) bytes[0 .. bytes.len - 1] else bytes);
         }
         w.count(.unchecked_adds);
-        e.unchecked = true;
+        // Without hashes the daemon has to check it at once.
+        e.unchecked = !t.comesWithoutHashes();
         w.after(w.between(sec, 30 * sec), e, takePieces);
         return true;
     }
@@ -1090,7 +1092,11 @@ pub const Run = struct {
     /// A wrong piece that nobody asked for is still there. A check finds it.
     fn recheckDamaged(self: *Run) void {
         for (self.entries, self.daemons, self.clients, 0..) |list, d, c, di| for (list, self.torrents, 0..) |*e, t, ti| {
-            if (!e.present or e.damaged == null or filesAreRight(d, e, t)) continue;
+            if (!e.present or e.damaged == null) continue;
+            if (filesAreRight(d, e, t)) {
+                if (e.unchecked) self.world.count(.damage_found);
+                continue;
+            }
             self.change(di, ti, false, .recheck);
             e.complete = false;
             c.post("/api/v2/torrents/recheck", "hashes={s}", .{&t.hex});
@@ -1411,7 +1417,6 @@ pub const Run = struct {
             if (w.now < e.changed + 20 * sec) continue;
             const done = e.progress == 1 and (std.mem.eql(u8, state, "uploading") or std.mem.eql(u8, state, "stalledUP") or std.mem.eql(u8, state, "queuedUP"));
             if (done and !e.complete) w.count(.completions);
-            if (e.complete and e.progress < 1 and e.damaged != null) w.count(.damage_found);
             e.complete = done;
             if (e.progress > 0 and !e.paused) client.call(.{
                 .method = "GET",
@@ -1548,7 +1553,10 @@ pub const Run = struct {
         // After failures a daemon waits longer before each announce, at most 30
         // minutes, and a request times out after 2.
         const limit: u64 = if (self.quiet) 300 else 2400;
-        if (self.spin(limit * sec, allComplete) and !self.spin(120 * sec, noDamage)) self.recheckDamaged();
+        if (self.spin(limit * sec, allComplete)) {
+            _ = self.spin(120 * sec, noDamage);
+            self.recheckDamaged();
+        }
         if (!self.spin(limit * sec, allComplete)) {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;

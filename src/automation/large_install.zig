@@ -64,7 +64,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     // A torrent of many pieces would fill the disk.
     if (options.pieces > 1 and !options.stopped and !options.existing) return error.InvalidArgument;
     if (options.skip_checking and !options.existing) return error.InvalidArgument;
-    if (options.existing and (options.stopped or options.queueing or size(options) > 1 << 30)) return error.InvalidArgument;
+    if (options.existing and (options.stopped or options.queueing or dataSize(options) > 1 << 30)) return error.InvalidArgument;
 
     const dir = try shell.createTempDir("varuna-large-install");
     errdefer std.debug.print("logs: {s}\n", .{dir});
@@ -323,13 +323,13 @@ const boundary = "varuna-large-install";
 
 const piece_length = 16 * 1024;
 
-fn size(options: Options) usize {
+fn dataSize(options: Options) usize {
     return (options.pieces - 1) * piece_length + 100;
 }
 
 /// The files of all torrents have the same bytes under other names.
 fn writeFiles(shell: *Shell, dir: []const u8, options: Options) !void {
-    const bytes = try shell.allocator.alloc(u8, size(options));
+    const bytes = try shell.allocator.alloc(u8, dataSize(options));
     defer shell.allocator.free(bytes);
     @memset(bytes, 'd');
     for (0..options.torrents) |i| try shell.writeFile(try shell.fmt("{s}/" ++ name_format, .{ dir, i }), bytes);
@@ -360,7 +360,7 @@ fn addBody(allocator: std.mem.Allocator, first: usize, count: usize, options: Op
         try w.print("--{s}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"{d}.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n", .{ boundary, i });
         const tracker = "https://tracker.example.org/0123456789abcdef0123456789abcdef/announce";
         try w.print("d8:announce{d}:{s}4:infod6:lengthi{d}e4:name48:" ++ name_format ++ "12:piece lengthi{d}e6:pieces{d}:", .{
-            tracker.len, tracker, size(options), i, piece_length, options.pieces * 20,
+            tracker.len, tracker, dataSize(options), i, piece_length, options.pieces * 20,
         });
         for (1..options.pieces) |_| try w.writeAll(&whole);
         try w.writeAll(&last);

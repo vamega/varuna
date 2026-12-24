@@ -31,7 +31,9 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 
 - One `torrents/add` request adds its torrents a few at a time. It adds all of them, also when the client leaves early.
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
-- `skip_checking`, `contentLayout`, `autoTMM`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored. Existing files are not checked on add, so start a recheck to use them.
+- `contentLayout`, `autoTMM`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored.
+- The first start of an added torrent looks for its files. If some are there, all of the torrent is checked before it downloads or seeds.
+- `skip_checking=true` in `torrents/add` skips that check, as in qBittorrent. The torrent is complete at once, and each piece is checked before the first part of it is sent. A wrong piece is never sent: all of the torrent is then checked, and what is missing is downloaded. If a file is missing or too short, the usual check runs instead. Magnet links ignore the parameter, and so do v2 torrents without the hashes of their pieces.
 - `torrents/delete` gives 409 while the files of the torrent are moving.
 - A saved torrent that this version cannot load is in the `error` state, and `error_msg` says why. A request to start, check or change it gives 409 `TorrentUnloadable`, except with `hashes=all`, which skips it. Only `torrents/delete` and the queue take it. `deleteFiles` leaves its files if varuna does not know for sure which they are.
 - `torrents/add` works at once after a `torrents/delete` with `deleteFiles`. The new torrent has the state `checkingDL` until the old files are gone, and only then uses the disk. It also waits if it is another torrent with files in the same folder. qBittorrent does not wait.

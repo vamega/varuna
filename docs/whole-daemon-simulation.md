@@ -75,7 +75,7 @@ Simulated by `World` and `WorldIO`:
   still refers to is found at once, and so are double frees and leaks.
 - **Trackers** (HTTP and UDP), **seeds** and **API clients** are written for the
   simulator and are strict: they fail the run when a daemon breaks the protocol.
-  Leechers are the other daemons.
+  Leechers are the other daemons, and one peer that asks for one block of each piece.
 
 `WorldIO` is not `SimIO`, because several daemons share disks, network and
 clock, and because their worker threads must take turns. Both keep to
@@ -122,6 +122,12 @@ lost connection alone is no failure. Every uTP connection must belong to a peer,
 metadata fetch.
 Some hostile peers dial over uTP.
 
+**Torrents added with `skip_checking`** are about one in five of those from a file. Their
+files are there. Half of these have one wrong byte, and some lack a file or its end. A
+peer that has nothing (`Seed.takes`) dials the daemon and asks for every piece. At the
+end a damaged torrent must be right again. A piece that nobody asked for may still be
+wrong then, so the operator starts a check.
+
 **v1, v2 and hybrid torrents** (`content.zig`) have their own file trees, piece
 layers and padding files. A hybrid is in both swarms. Magnet links of hybrids
 have the v1 hash and sometimes the v2 hash as well. Half of the v2 torrents come
@@ -143,6 +149,7 @@ or a real bug, that makes the check fail.
 | Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | the same bugs; request twice the block length |
 | Verify | | An honest peer is banned | `honest-peer-banned` | stale pieces, recheck during a download; two real bugs |
 | Wrong data | A peer that sent more than 40 wrong blocks is banned. Blocks that it sends after the ban do not count, because it does not know yet that the connection ended. The download completes in the same time as without it | A daemon opens a connection to a peer 30 s after it banned it, for any torrent. A ban is gone after a restart; a kill may lose those of the last 10 s | `liar-not-banned`, `not-completed`, `banned-peer-used`, `ban-lost` | see below |
+| Upload | | A block with other bytes than the torrent has, also to a hostile peer, and also from a torrent added with `skip_checking` over damaged files | `bad-block-sent` | see below |
 | Private torrent | | PEX offered or sent, a search in the DHT, a peer that no tracker told about | `private-leaked`, `private-peer-source` | see below |
 | Hybrid torrent | It is in both swarms, and complete from either | A padding file on the disk | `not-in-swarm`, `still-in-swarm`, `padding-on-disk` | see below |
 | Strange upload limit | A number is taken and kept, also after a restart; other text is refused and changes nothing | | `wrong-answer`, `setting-lost` | see below |
@@ -162,7 +169,7 @@ or a real bug, that makes the check fail.
 | Delete with files | The files are gone at the end | | `file-not-deleted` | see below |
 | IO operation | | Memory freed or a completion reused while in flight; a descriptor closed twice; rearm after submit | `freed-in-flight`, `freed-twice`, `completion-reused`, `completion-overwritten`, `closed-twice`, `rearm-after-submit` | send buffers and API answers freed in flight; see below |
 
-**Runs in which nothing happens do not pass.** Each run counts 68 kinds of events
+**Runs in which nothing happens do not pass.** Each run counts 78 kinds of events
 (`World.Counter`): completed downloads, restarts, kills, each fault, each API
 operation, checked files. `--require` fails a batch in which one of them never
 happened.
@@ -238,6 +245,12 @@ Both pass without them:
 | Sequential mode skips pieces for good | `not-completed` 1 |
 | A peer that dials and says nothing is kept | `not-given-back` 1 of 400 |
 | The ban reaches only one torrent; a peer that dialed may owe blocks for ever; the DHT engine is used after its end | none of 400. Each was found on an older commit, see below. The first two have tests in `tests/peer_rules_test.zig` and `src/io/peer_policy.zig` |
+
+This ran on 2026-12-24 with seeds 1 to 150, which pass without it:
+
+| Breakage | Check |
+|---|---|
+| Pieces of a torrent added with `skip_checking` are sent without a check | `bad-block-sent` 13, `honest-peer-banned` 3, `liar-not-banned` 1 |
 
 No answer header contains text from a request today, so `injected-header` was seen
 to fail only for trackers.
@@ -344,7 +357,7 @@ Roughly by value:
    outside the simulated disk.
 3. Hostile parameters for torrents that exist, other than the upload limit. The
    right result needs a model of the endpoint.
-4. Simulated peers that download over uTP. Now only daemons do.
+4. Simulated peers that download a whole torrent. Now only daemons do.
 
 ## Ideas That Were Rejected
 
