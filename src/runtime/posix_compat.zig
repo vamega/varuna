@@ -170,9 +170,10 @@ pub fn observeClose(fd: fd_t) bool {
 /// still have to be written, so sync first. Only Linux can do this.
 pub fn dropCleanPages(fd: fd_t) void {
     if (comptime sim) |s| return s.dropCleanPages(fd);
-    if (builtin.os.tag != .linux or fd < 0) return;
-    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+    if (fd < 0) return;
     if (builtin.is_test and fd < page_drops.len) page_drops[@intCast(fd)].store(true, .release);
+    if (builtin.os.tag != .linux) return;
+    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
 }
 
 /// Differs after each reboot. Empty if the system has nothing like it.

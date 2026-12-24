@@ -304,6 +304,18 @@
         .new = "=> |op| _ = op.mapping,\n            else => {},",
     },
     .{
+        .name = "file-pool-queue-bounded",
+        .file = "src/io/posix_file_pool.zig",
+        .old = "self.pending.append(self.allocator, .init(op, c)) catch return error.PendingQueueFull;",
+        .new = "self.pending.appendBounded(.init(op, c)) catch return error.PendingQueueFull;",
+    },
+    .{
+        .name = "file-pool-cancels-wrong-operation",
+        .file = "src/io/posix_file_pool.zig",
+        .old = "self.pending.orderedRemove(self.taken + index)",
+        .new = "self.pending.orderedRemove(index)",
+    },
+    .{
         .name = "simultaneous-mappings-leak",
         .file = "src/io/epoll_mmap_io.zig",
         .old = "if (self.file_mappings.get(fd)) |other| {",

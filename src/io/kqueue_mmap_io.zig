@@ -182,7 +182,6 @@ pub const Config = struct {
     /// copy, and socket setup syscalls must not run on the event-loop thread.
     /// `init` rejects 0: file operations would never complete.
     file_pool_workers: u32 = 4,
-    file_pool_pending_capacity: u32 = 256,
 };
 
 // ── Completed entries ────────────────────
@@ -248,7 +247,6 @@ pub const KqueueMmapIO = struct {
 
         const pool = try BlockingOpPool.create(allocator, .{
             .worker_count = cfg.file_pool_workers,
-            .pending_capacity = cfg.file_pool_pending_capacity,
         });
         errdefer pool.deinit();
         // `init` returns by value, so workers get the kqueue fd, not `self`.
