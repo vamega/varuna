@@ -158,6 +158,7 @@ const Download = struct {
         if (opts.web_seed) {
             const port = try self.server.start(&self.el.io);
             self.executor = try HttpExecutor.create(a, &self.el.io, .{});
+            self.executor.?.clock = self.el.clock;
             self.el.http_executor = self.executor;
             const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}", .{ port, if (self.sizes.len > 0) "" else "f" });
             const seeds = try a.create(WebSeedManager); // owned by the event loop
@@ -213,6 +214,9 @@ const Download = struct {
     fn pass(self: *Download) !void {
         try self.el.tick();
         self.el.clock.advanceNs(pass_ns);
+        // Its own clock is the real one, and a slow machine needs longer than
+        // the timeout of a request.
+        if (self.executor) |executor| executor.clock = self.el.clock;
         try self.el.io.advance(pass_ns);
     }
 

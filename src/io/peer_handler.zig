@@ -118,6 +118,8 @@ fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: net.Address) 
         .state = .inbound_handshake_recv,
         .mode = .inbound,
         .address = peer_address,
+        // Without it, a peer that says nothing keeps its slot for ever.
+        .last_activity = self.clock.now(),
     };
     peer.handshake_offset = 0;
     self.peer_count += 1;
