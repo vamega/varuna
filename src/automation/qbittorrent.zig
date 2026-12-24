@@ -75,7 +75,8 @@ const cells = [_]Cell{
 const stall_seconds = 25;
 const transfer_timeout_seconds = 180;
 /// When to print what both sides know while nothing moves. A stalled connection may
-/// close itself long before the test gives up.
+/// close itself long before the test gives up. The first one is left out until
+/// something moved, because to connect takes about that long.
 const quiet_reports = [_]f64{ 1.5, 4, 10 };
 /// Slow enough to see the peers while they transfer, and to restart midway.
 const speed_limit_kib = 8 * 1024;
@@ -149,9 +150,12 @@ const peers_question = "sync/torrentPeers?rid=0&";
 
 fn printUdpSocket(shell: *Shell, name: []const u8, port: u16) void {
     for ([_][]const u8{ "/proc/net/udp", "/proc/net/udp6" }) |path| {
-        const table = fs.cwd().readFileAlloc(shell.allocator, path, 16 * 1024 * 1024) catch continue;
+        // Such a file has no size, so it cannot be read as others are.
+        var file = fs.cwd().openFile(path, .{}) catch continue;
+        defer file.close();
+        const table = shell.allocator.alloc(u8, 1024 * 1024) catch return;
         defer shell.allocator.free(table);
-        const socket = udpSocket(table, port) orelse continue;
+        const socket = udpSocket(table[0 .. file.readAll(table) catch continue], port) orelse continue;
         std.debug.print("{s} UDP socket: {d} bytes wait to be read, {d} datagrams dropped\n", .{ name, socket.unread, socket.dropped });
     }
 }
@@ -246,7 +250,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     var next_report: f64 = 0;
     var best_progress: f64 = 0;
     var last_change = begin;
-    var reports: usize = 0;
+    var reports: usize = 1;
     while (true) {
         const progress = switch (cell.varuna) {
             .seeds => (try qbt.torrent()).progress,
@@ -272,7 +276,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             restarted = true;
             last_change = Shell.nowSeconds();
             best_progress = 0;
-            reports = 0;
+            reports = 1;
         }
         const now = Shell.nowSeconds();
         if (progress > best_progress) {
