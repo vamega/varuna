@@ -50,6 +50,8 @@ pub const PieceTracker = struct {
     /// Pieces that claimPiece tries before all others, in this order. Used for
     /// the first and last pieces of each file. Owned; empty for no preference.
     preferred: []const u32 = &.{},
+    /// If set, only these pieces can be checked, and no other is claimed.
+    checkable: ?*const Bitfield = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -276,6 +278,20 @@ pub const PieceTracker = struct {
         return true;
     }
 
+    fn mayClaim(self: *const PieceTracker, index: u32) bool {
+        if (self.checkable) |checkable| if (!checkable.has(index)) return false;
+        return self.isEligible(index);
+    }
+
+    /// Sets `checkable`, or tells that it has more pieces than before.
+    pub fn setCheckable(self: *PieceTracker, checkable: ?*const Bitfield) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.checkable = checkable;
+        self.scan_hint = 0;
+        self.min_availability = 0;
+    }
+
     /// Claim an uncompleted, unassigned piece that the given peer has.
     ///
     /// Selection strategy depends on `sequential`:
@@ -291,7 +307,7 @@ pub const PieceTracker = struct {
         defer self.mutex.unlock();
 
         for (self.preferred) |index| {
-            if (!self.isEligible(index) or self.in_progress.has(index)) continue;
+            if (!self.mayClaim(index) or self.in_progress.has(index)) continue;
             if (peer_has) |bf| {
                 if (!bf.has(index)) continue;
             }
@@ -314,7 +330,7 @@ pub const PieceTracker = struct {
 
         var index: u32 = self.scan_hint;
         while (index < self.piece_count) : (index += 1) {
-            if (!self.isEligible(index)) continue;
+            if (!self.mayClaim(index)) continue;
             if (!self.in_progress.has(index)) {
                 if (index < new_hint) new_hint = index;
                 has_unassigned = true;
@@ -339,7 +355,7 @@ pub const PieceTracker = struct {
             self.in_progress.set(idx) catch return null;
             if (idx == new_hint) {
                 var next = idx + 1;
-                while (next < self.piece_count and (!self.isEligible(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
+                while (next < self.piece_count and (!self.mayClaim(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
                 self.scan_hint = next;
             } else {
                 self.scan_hint = new_hint;
@@ -360,7 +376,7 @@ pub const PieceTracker = struct {
         // The first piece that this peer does not have, but others may.
         var skipped: ?u32 = null;
         while (index < self.piece_count) : (index += 1) {
-            if (!self.isEligible(index)) continue;
+            if (!self.mayClaim(index)) continue;
             if (self.in_progress.has(index)) continue;
 
             if (peer_has) |bf| {
@@ -377,7 +393,7 @@ pub const PieceTracker = struct {
             }
             // Advance scan_hint past this piece.
             var next = index + 1;
-            while (next < self.piece_count and (!self.isEligible(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
+            while (next < self.piece_count and (!self.mayClaim(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
             self.scan_hint = next;
             return index;
         }
@@ -393,7 +409,7 @@ pub const PieceTracker = struct {
         defer self.mutex.unlock();
 
         if (piece_index >= self.piece_count) return false;
-        if (!self.isEligible(piece_index)) return false;
+        if (!self.mayClaim(piece_index)) return false;
         if (self.in_progress.has(piece_index)) return false;
 
         self.in_progress.set(piece_index) catch return false;

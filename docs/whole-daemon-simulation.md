@@ -97,7 +97,9 @@ about it for every torrent. The DHT has 10 nodes, and uTP stays off.
 
 **v1, v2 and hybrid torrents** (`content.zig`) have their own file trees, piece
 layers and padding files. A hybrid is in both swarms. Magnet links of hybrids
-have the v1 hash and sometimes the v2 hash as well.
+have the v1 hash and sometimes the v2 hash as well. Half of the v2 torrents come
+without the hashes of their pieces, so the daemon has to ask for them (BEP 52). A
+seed answers, rejects, says nothing, or gives wrong ones.
 
 ## Promises
 
@@ -307,11 +309,9 @@ Roughly by value:
 
 1. uTP.
 2. Web seeds, and seeds with encryption.
-3. Hash requests of BEP 52. The daemon uses another format than the standard, see
-   the report of round three.
-4. SQLite after a power cut, and on a broken or full disk. It is in `/dev/shm`,
+3. SQLite after a power cut, and on a broken or full disk. It is in `/dev/shm`,
    outside the simulated disk.
-5. Hostile parameters for torrents that exist, other than the upload limit. The
+4. Hostile parameters for torrents that exist, other than the upload limit. The
    right result needs a model of the endpoint.
 
 ## Ideas That Were Rejected

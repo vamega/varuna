@@ -8,7 +8,6 @@ const crypto = @import("../crypto/root.zig");
 const Sha1 = crypto.Sha1;
 const Sha256 = crypto.Sha256;
 const HashType = @import("../storage/verify.zig").HashType;
-const Layout = @import("../torrent/layout.zig").Layout;
 const merkle = @import("../torrent/merkle.zig");
 
 const default_thread_count = 4;
@@ -78,25 +77,27 @@ pub const RealHasher = struct {
         slot_generation: u16 = 0,
     };
 
-    /// A job to build SHA-256 piece hashes for an entire file (BEP 52 Merkle tree).
-    /// The worker thread reads piece data from disk via pread and computes hashes.
-    /// The layout and shared_fds pointers are valid for the lifetime of the torrent.
+    /// Hashes of the tree of a file (BEP 52) from what is on the disk. The files
+    /// of a torrent stay open until its job ends, see `closeStore`.
     pub const MerkleJob = struct {
         torrent_id: u32,
         file_index: u32,
-        first_piece: u32,
-        piece_count: u32,
-        layout: *const Layout,
-        shared_fds: []const posix.fd_t,
+        fd: posix.fd_t,
+        file_length: u64,
+        piece_length: u32,
+        /// Only the hashes of these blocks. Otherwise those of all pieces.
+        blocks: ?BlockRange = null,
     };
 
-    /// Result of a Merkle tree building job. On success, `piece_hashes` is an
-    /// allocated slice of SHA-256 hashes (one per piece) that the event loop
-    /// must free after building and caching the Merkle tree.
+    /// It may go beyond the end of the file, where the hashes are zero.
+    pub const BlockRange = struct { first: u32, count: u32 };
+
     pub const MerkleResult = struct {
         torrent_id: u32,
         file_index: u32,
-        piece_hashes: ?[][32]u8,
+        blocks: ?BlockRange,
+        /// The caller frees them. Null if the file could not be read.
+        hashes: ?[][32]u8,
     };
 
     /// Create a heap-allocated RealHasher. Must be heap-allocated because
@@ -171,7 +172,7 @@ pub const RealHasher = struct {
         // Clean up Merkle job/result queues
         self.merkle_jobs.deinit(self.allocator);
         for (self.merkle_results.items) |result| {
-            if (result.piece_hashes) |hashes| {
+            if (result.hashes) |hashes| {
                 self.allocator.free(hashes);
             }
         }
@@ -281,29 +282,11 @@ pub const RealHasher = struct {
         };
     }
 
-    /// Submit a Merkle tree building job (BEP 52). The worker thread reads
-    /// piece data from disk and computes SHA-256 hashes for the file's pieces.
     /// Called from the event loop thread. Does not block.
-    pub fn submitMerkleJob(
-        self: *RealHasher,
-        torrent_id: u32,
-        file_index: u32,
-        first_piece: u32,
-        piece_count: u32,
-        layout: *const Layout,
-        shared_fds: []const posix.fd_t,
-    ) !void {
+    pub fn submitMerkleJob(self: *RealHasher, job: MerkleJob) !void {
         self.queue_mutex.lock();
         defer self.queue_mutex.unlock();
-
-        try self.merkle_jobs.append(self.allocator, .{
-            .torrent_id = torrent_id,
-            .file_index = file_index,
-            .first_piece = first_piece,
-            .piece_count = piece_count,
-            .layout = layout,
-            .shared_fds = shared_fds,
-        });
+        try self.merkle_jobs.append(self.allocator, job);
         self.queue_cond.signal();
     }
 
@@ -439,57 +422,50 @@ pub const RealHasher = struct {
         }
     }
 
-    /// Process a Merkle tree building job: read piece data from disk and
-    /// compute SHA-256 hashes for every piece in the file's range.
-    /// Runs on a worker thread -- disk I/O via pread is acceptable here
-    /// (not on the event loop thread).
+    /// Runs on a worker thread, so it may wait for the disk.
     fn processMerkleJob(self: *RealHasher, job: MerkleJob) void {
-        const hashes = self.allocator.alloc([32]u8, job.piece_count) catch {
-            self.pushMerkleResult(.{
-                .torrent_id = job.torrent_id,
-                .file_index = job.file_index,
-                .piece_hashes = null,
-            });
-            return;
-        };
-
-        var success = true;
-        for (0..job.piece_count) |i| {
-            const global_piece = job.first_piece + @as(u32, @intCast(i));
-            hashes[i] = hashFilePiece(self.allocator, job, global_piece) catch {
-                success = false;
-                break;
-            };
-        }
-
-        if (!success) {
-            self.allocator.free(hashes);
-            self.pushMerkleResult(.{
-                .torrent_id = job.torrent_id,
-                .file_index = job.file_index,
-                .piece_hashes = null,
-            });
-            return;
-        }
-
         self.pushMerkleResult(.{
             .torrent_id = job.torrent_id,
             .file_index = job.file_index,
-            .piece_hashes = hashes,
+            .blocks = job.blocks,
+            .hashes = hashFile(self.allocator, job, &self.running) catch null,
         });
     }
 
-    /// The v2 hash of a piece on the disk. It covers one file, without the
-    /// padding that the piece of a hybrid torrent has after its end.
-    fn hashFilePiece(allocator: std.mem.Allocator, job: MerkleJob, piece_index: u32) ![32]u8 {
-        var span_buf: [8]Layout.Span = undefined;
-        const spans = try job.layout.mapPiece(piece_index, &span_buf);
-        if (spans.len != 1 or spans[0].file_index >= job.shared_fds.len) return error.NotOneFile;
-        const span = spans[0];
-        const buf = try allocator.alloc(u8, span.length);
+    /// A file can take minutes, and an exit does not wait for it.
+    fn hashFile(allocator: std.mem.Allocator, job: MerkleJob, running: *const std.atomic.Value(bool)) ![][32]u8 {
+        const block_size = merkle.block_size;
+        const buf = try allocator.alloc(u8, @max(job.piece_length, block_size));
         defer allocator.free(buf);
-        if (try posix.pread(job.shared_fds[span.file_index], buf, span.file_offset) != buf.len) return error.EndOfFile;
-        return merkle.pieceHash(buf, try job.layout.v2LeafCount(piece_index));
+        if (job.blocks) |range| {
+            const hashes = try allocator.alloc([32]u8, range.count);
+            errdefer allocator.free(hashes);
+            @memset(hashes, merkle.zero_hash);
+            const per_read = buf.len / block_size;
+            var done: usize = 0;
+            while (done < range.count) : (done += per_read) {
+                const count = @min(per_read, range.count - done);
+                const bytes = try readFile(job, (@as(u64, range.first) + done) * block_size, buf[0 .. count * block_size]);
+                if (bytes.len == 0) break;
+                for (hashes[done..][0..count], 0..) |*hash, i| hash.* = merkle.blockHash(bytes, i);
+            }
+            return hashes;
+        }
+        const leaf_count = merkle.leavesPerPiece(job.piece_length, job.file_length);
+        const hashes = try allocator.alloc([32]u8, @intCast(try std.math.divCeil(u64, job.file_length, job.piece_length)));
+        errdefer allocator.free(hashes);
+        for (hashes, 0..) |*hash, i| {
+            if (!running.load(.acquire)) return error.Canceled;
+            hash.* = merkle.pieceHash(try readFile(job, @as(u64, i) * job.piece_length, buf[0..job.piece_length]), leaf_count);
+        }
+        return hashes;
+    }
+
+    /// What the file has at `offset`: all of `buf`, or less at its end.
+    fn readFile(job: MerkleJob, offset: u64, buf: []u8) ![]const u8 {
+        const bytes = buf[0..@intCast(@min(buf.len, job.file_length -| offset))];
+        if (bytes.len > 0 and try posix.pread(job.fd, bytes, offset) != bytes.len) return error.EndOfFile;
+        return bytes;
     }
 
     /// Push a Merkle result onto the result queue (called from worker thread).
@@ -497,7 +473,7 @@ pub const RealHasher = struct {
         self.result_mutex.lock();
         self.merkle_results.append(self.allocator, result) catch {
             // OOM: free hashes if present
-            if (result.piece_hashes) |h| self.allocator.free(h);
+            if (result.hashes) |h| self.allocator.free(h);
             std.log.err("hasher: OOM appending merkle result for file {d}", .{result.file_index});
             self.result_mutex.unlock();
             return;
@@ -582,9 +558,9 @@ pub const SimHasher = struct {
     drain_tick: u64 = 0,
 
     pub const FaultConfig = struct {
-        /// Probability ([0.0, 1.0]) that a given pread call inside a
+        /// Probability ([0.0, 1.0]) that the reads of a
         /// Merkle build job is treated as failed. The job returns
-        /// `piece_hashes = null` in the result, mirroring the real
+        /// `hashes = null` in the result, mirroring the real
         /// hasher's behaviour when a pread fails. 0 disables.
         merkle_pread_fault_prob: f32 = 0.0,
 
@@ -625,7 +601,7 @@ pub const SimHasher = struct {
         self.delayed_results.deinit(self.allocator);
 
         for (self.merkle_results.items) |result| {
-            if (result.piece_hashes) |hashes| {
+            if (result.hashes) |hashes| {
                 self.allocator.free(hashes);
             }
         }
@@ -702,66 +678,15 @@ pub const SimHasher = struct {
         }
     }
 
-    pub fn submitMerkleJob(
-        self: *SimHasher,
-        torrent_id: u32,
-        file_index: u32,
-        first_piece: u32,
-        piece_count: u32,
-        layout: *const Layout,
-        shared_fds: []const posix.fd_t,
-    ) !void {
-        const job = RealHasher.MerkleJob{
-            .torrent_id = torrent_id,
-            .file_index = file_index,
-            .first_piece = first_piece,
-            .piece_count = piece_count,
-            .layout = layout,
-            .shared_fds = shared_fds,
-        };
-        // Run the same body the real worker runs, just on the caller's
-        // thread. The fault knob is consulted before each pread.
-        const result = self.processMerkleJob(job);
-        try self.merkle_results.append(self.allocator, result);
-        if (self.waker) |waker| waker.wake();
-    }
-
-    fn processMerkleJob(self: *SimHasher, job: RealHasher.MerkleJob) RealHasher.MerkleResult {
-        const hashes = self.allocator.alloc([32]u8, job.piece_count) catch {
-            return .{
-                .torrent_id = job.torrent_id,
-                .file_index = job.file_index,
-                .piece_hashes = null,
-            };
-        };
-
-        var success = true;
-        for (0..job.piece_count) |i| {
-            const global_piece = job.first_piece + @as(u32, @intCast(i));
-            if (self.shouldInjectMerklePreadFault()) {
-                success = false;
-                break;
-            }
-            hashes[i] = RealHasher.hashFilePiece(self.allocator, job, global_piece) catch {
-                success = false;
-                break;
-            };
-        }
-
-        if (!success) {
-            self.allocator.free(hashes);
-            return .{
-                .torrent_id = job.torrent_id,
-                .file_index = job.file_index,
-                .piece_hashes = null,
-            };
-        }
-
-        return .{
+    pub fn submitMerkleJob(self: *SimHasher, job: RealHasher.MerkleJob) !void {
+        try self.merkle_results.ensureUnusedCapacity(self.allocator, 1);
+        self.merkle_results.appendAssumeCapacity(.{
             .torrent_id = job.torrent_id,
             .file_index = job.file_index,
-            .piece_hashes = hashes,
-        };
+            .blocks = job.blocks,
+            .hashes = if (self.shouldInjectMerklePreadFault()) null else RealHasher.hashFile(self.allocator, job, &.init(true)) catch null,
+        });
+        if (self.waker) |waker| waker.wake();
     }
 
     fn shouldInjectMerklePreadFault(self: *SimHasher) bool {
@@ -860,6 +785,7 @@ pub const Hasher = union(enum) {
     pub const MerkleResult = RealHasher.MerkleResult;
     pub const Job = RealHasher.Job;
     pub const MerkleJob = RealHasher.MerkleJob;
+    pub const BlockRange = RealHasher.BlockRange;
     pub const VerifyOptions = RealHasher.VerifyOptions;
 
     /// Checks a piece on the thread of the caller.
@@ -979,18 +905,10 @@ pub const Hasher = union(enum) {
         }
     }
 
-    pub fn submitMerkleJob(
-        self: *Hasher,
-        torrent_id: u32,
-        file_index: u32,
-        first_piece: u32,
-        piece_count: u32,
-        layout: *const Layout,
-        shared_fds: []const posix.fd_t,
-    ) !void {
+    pub fn submitMerkleJob(self: *Hasher, job: MerkleJob) !void {
         switch (self.*) {
-            .real => |h| return h.submitMerkleJob(torrent_id, file_index, first_piece, piece_count, layout, shared_fds),
-            .sim => |h| return h.submitMerkleJob(torrent_id, file_index, first_piece, piece_count, layout, shared_fds),
+            .real => |h| return h.submitMerkleJob(job),
+            .sim => |h| return h.submitMerkleJob(job),
         }
     }
 
@@ -1098,182 +1016,88 @@ test "hasher pool thread count" {
     try std.testing.expectEqual(@as(usize, 8), hasher.threadCount());
 }
 
-test "merkle job hashes file pieces from disk" {
-    const allocator = std.testing.allocator;
-
-    var hasher = RealHasher.create(allocator, 2) catch return error.SkipZigTest;
-    defer {
-        hasher.deinit();
-        allocator.destroy(hasher);
-    }
-
-    // Create a temp file with 2 pieces of known data, in a tmpDir so
-    // parallel test runs (and stale leftovers in /tmp) don't collide.
-    const piece_len: u32 = 64;
-    const piece0_data = &@as([piece_len]u8, @splat('A'));
-    const piece1_data = &@as([piece_len]u8, @splat('B'));
-
-    var tmp_dir = fs.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    // Read access is required because the merkle worker reads back via
-    // pread on the same fd. Default createFile opens write-only, which
-    // returned error.NotOpenForReading from the worker.
-    const file = tmp_dir.dir.createFile("merkle_test", .{ .truncate = true, .read = true }) catch
-        return error.SkipZigTest;
-    defer file.close();
-    file.writeAll(piece0_data) catch return error.SkipZigTest;
-    file.writeAll(piece1_data) catch return error.SkipZigTest;
-    const fd = file.handle;
-
-    // Build a minimal v2 layout for 1 file, 2 pieces
-    const metainfo_mod = @import("../torrent/metainfo.zig");
-    var files = [_]Layout.File{
-        .{
-            .length = piece_len * 2,
-            .torrent_offset = 0,
-            .first_piece = 0,
-            .end_piece_exclusive = 2,
-            .path = &.{},
-            .v2_piece_offset = 0,
-        },
-    };
-    var v2_files = [_]metainfo_mod.V2File{
-        .{ .path = &.{}, .length = piece_len * 2, .pieces_root = @as([32]u8, @splat(0)) },
-    };
-    var layout = Layout{
-        .piece_length = piece_len,
-        .piece_count = 2,
-        .total_size = piece_len * 2,
-        .files = &files,
-        .piece_hashes = "",
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    const shared_fds = [_]posix.fd_t{fd};
-
-    // Submit a Merkle job
-    try hasher.submitMerkleJob(0, 0, 0, 2, &layout, &shared_fds);
-
-    // Wait for results
-    var swap_buf = std.ArrayList(RealHasher.MerkleResult).empty;
-    defer swap_buf.deinit(allocator);
-
-    var attempts: u32 = 0;
-    var got_result = false;
-    while (attempts < 100) : (attempts += 1) {
-        thread.sleep(10 * std.time.ns_per_ms);
-        const results = hasher.drainMerkleResultsInto(&swap_buf);
-        if (results.len > 0) {
-            try std.testing.expectEqual(@as(usize, 1), results.len);
-            const result = results[0];
-            try std.testing.expectEqual(@as(u32, 0), result.torrent_id);
-            try std.testing.expectEqual(@as(u32, 0), result.file_index);
-            try std.testing.expect(result.piece_hashes != null);
-
-            const hashes = result.piece_hashes.?;
-            defer allocator.free(hashes);
-            try std.testing.expectEqual(@as(usize, 2), hashes.len);
-
-            // Verify the hashes match SHA-256 of the piece data
-            var expected0: [32]u8 = undefined;
-            Sha256.hash(piece0_data, &expected0, .{});
-            try std.testing.expectEqual(expected0, hashes[0]);
-
-            var expected1: [32]u8 = undefined;
-            Sha256.hash(piece1_data, &expected1, .{});
-            try std.testing.expectEqual(expected1, hashes[1]);
-
-            got_result = true;
-            break;
-        }
-        swap_buf.clearRetainingCapacity();
-    }
-    try std.testing.expect(got_result);
-}
-
-test "the v2 hash of a hybrid torrent does not cover the padding" {
-    var tmp_dir = fs.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const file = try tmp_dir.dir.createFile("a", .{ .read = true });
-    defer file.close();
+/// A file of 2 blocks and 10 bytes, and what its jobs must give.
+const HashedFile = struct {
     const block = 16 * 1024;
     const content: [2 * block + 10]u8 = @splat('A');
-    try file.writeAll(&content);
-    var files = [_]Layout.File{.{ .length = content.len, .torrent_offset = 0, .first_piece = 0, .end_piece_exclusive = 1, .path = &.{} }};
-    const layout = Layout{ .piece_length = 4 * block, .piece_count = 1, .total_size = 4 * block, .files = &files, .version = .hybrid };
-    const hash = try RealHasher.hashFilePiece(std.testing.allocator, .{
-        .torrent_id = 0,
-        .file_index = 0,
-        .first_piece = 0,
-        .piece_count = 1,
-        .layout = &layout,
-        .shared_fds = &.{file.handle},
-    }, 0);
-    // BEP 52: the leaves after the end of the file are zero, not hashes of zeros.
-    var leaves: [4][32]u8 = @splat(@splat(0));
-    for (leaves[0..3], 0..) |*leaf, i| leaf.* = merkle.hashLeaf(content[i * block .. @min((i + 1) * block, content.len)]);
-    var tree = try merkle.MerkleTree.fromPieceHashes(std.testing.allocator, &leaves);
-    defer tree.deinit();
-    try std.testing.expectEqual(tree.root(), hash);
+
+    dir: std.testing.TmpDir,
+    fd: posix.fd_t,
+
+    fn init() !HashedFile {
+        var dir = std.testing.tmpDir(.{});
+        const file = try dir.dir.createFile(std.testing.io, "a", .{ .read = true });
+        try file.writeStreamingAll(std.testing.io, &content);
+        return .{ .dir = dir, .fd = file.handle };
+    }
+
+    fn deinit(self: *HashedFile) void {
+        posix.close(self.fd);
+        self.dir.cleanup();
+    }
+
+    fn job(self: HashedFile, piece_length: u32, blocks: ?Hasher.BlockRange) Hasher.MerkleJob {
+        return .{ .torrent_id = 1, .file_index = 2, .fd = self.fd, .file_length = content.len, .piece_length = piece_length, .blocks = blocks };
+    }
+
+    /// BEP 52: the leaves after the end of the file are zero, not hashes of zeros.
+    fn leaves() [4][32]u8 {
+        return .{ merkle.hashLeaf(content[0..block]), merkle.hashLeaf(content[0..block]), merkle.hashLeaf(content[0..10]), @splat(0) };
+    }
+};
+
+test "a merkle job hashes the pieces or the blocks of a file" {
+    var file = try HashedFile.init();
+    defer file.deinit();
+    const block = HashedFile.block;
+    const leaves = HashedFile.leaves();
+    const pairs = [_][32]u8{ merkle.hashPair(leaves[0], leaves[1]), merkle.hashPair(leaves[2], leaves[3]) };
+    const allocator = std.testing.allocator;
+    for ([_]Hasher{ .{ .real = try RealHasher.create(allocator, 1) }, .{ .sim = try SimHasher.create(allocator, 0) } }) |backend| {
+        var hasher = backend;
+        defer hasher.deinit();
+        for ([_]struct { Hasher.MerkleJob, []const [32]u8 }{
+            .{ file.job(block, null), leaves[0..3] },
+            .{ file.job(2 * block, null), &pairs },
+            // One piece, which is smaller than the pieces of the torrent.
+            .{ file.job(8 * block, null), &.{merkle.hashPair(pairs[0], pairs[1])} },
+            .{ file.job(block, .{ .first = 0, .count = 4 }), &leaves },
+            .{ file.job(8 * block, .{ .first = 0, .count = 4 }), &leaves },
+            .{ file.job(2 * block, .{ .first = 2, .count = 2 }), leaves[2..4] },
+            .{ file.job(2 * block, .{ .first = 4, .count = 2 }), &.{ @splat(0), @splat(0) } },
+        }) |case| {
+            const result = try waitForMerkleResult(&hasher, case[0]);
+            defer allocator.free(result.hashes.?);
+            try std.testing.expectEqual(1, result.torrent_id);
+            try std.testing.expectEqual(2, result.file_index);
+            try std.testing.expectEqual(case[0].blocks, result.blocks);
+            try std.testing.expectEqualSlices([32]u8, case[1], result.hashes.?);
+        }
+        // A file that is not open, and one that is too short.
+        var no_file = file.job(block, null);
+        no_file.fd = -1;
+        try std.testing.expectEqual(null, (try waitForMerkleResult(&hasher, no_file)).hashes);
+        var short = file.job(block, .{ .first = 2, .count = 2 });
+        short.file_length += 1;
+        try std.testing.expectEqual(null, (try waitForMerkleResult(&hasher, short)).hashes);
+    }
 }
 
-test "merkle job returns null hashes on bad fd" {
-    const allocator = std.testing.allocator;
+test "an exit does not wait until a whole file is hashed" {
+    var file = try HashedFile.init();
+    defer file.deinit();
+    try std.testing.expectError(error.Canceled, RealHasher.hashFile(std.testing.allocator, file.job(HashedFile.block, null), &.init(false)));
+}
 
-    var hasher = RealHasher.create(allocator, 1) catch return error.SkipZigTest;
-    defer {
-        hasher.deinit();
-        allocator.destroy(hasher);
+fn waitForMerkleResult(hasher: *Hasher, job: Hasher.MerkleJob) !Hasher.MerkleResult {
+    var results: std.ArrayList(Hasher.MerkleResult) = .empty;
+    defer results.deinit(std.testing.allocator);
+    try hasher.submitMerkleJob(job);
+    for (0..2000) |_| {
+        if (hasher.drainMerkleResultsInto(&results).len > 0) return results.items[0];
+        thread.sleep(std.time.ns_per_ms);
     }
-
-    const metainfo_mod = @import("../torrent/metainfo.zig");
-    var files = [_]Layout.File{
-        .{
-            .length = 64,
-            .torrent_offset = 0,
-            .first_piece = 0,
-            .end_piece_exclusive = 1,
-            .path = &.{},
-            .v2_piece_offset = 0,
-        },
-    };
-    var v2_files = [_]metainfo_mod.V2File{
-        .{ .path = &.{}, .length = 64, .pieces_root = @as([32]u8, @splat(0)) },
-    };
-    var layout = Layout{
-        .piece_length = 64,
-        .piece_count = 1,
-        .total_size = 64,
-        .files = &files,
-        .piece_hashes = "",
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    // Use an invalid fd
-    const shared_fds = [_]posix.fd_t{-1};
-    try hasher.submitMerkleJob(0, 0, 0, 1, &layout, &shared_fds);
-
-    var swap_buf = std.ArrayList(RealHasher.MerkleResult).empty;
-    defer swap_buf.deinit(allocator);
-
-    var attempts: u32 = 0;
-    var got_result = false;
-    while (attempts < 100) : (attempts += 1) {
-        thread.sleep(10 * std.time.ns_per_ms);
-        const results = hasher.drainMerkleResultsInto(&swap_buf);
-        if (results.len > 0) {
-            try std.testing.expectEqual(@as(usize, 1), results.len);
-            // Should fail with null piece_hashes due to bad fd
-            try std.testing.expect(results[0].piece_hashes == null);
-            got_result = true;
-            break;
-        }
-        swap_buf.clearRetainingCapacity();
-    }
-    try std.testing.expect(got_result);
+    return error.NoResult;
 }
 
 // ── SimHasher tests ─────────────────────────────────────────
@@ -1433,140 +1257,13 @@ test "SimHasher: deinit defensively frees outstanding piece bufs" {
     std.testing.allocator.destroy(hasher);
 }
 
-test "SimHasher: merkle build hashes file pieces synchronously" {
-    const allocator = std.testing.allocator;
-
-    var hasher = try SimHasher.create(allocator, 0);
-    defer {
-        hasher.deinit();
-        allocator.destroy(hasher);
-    }
-
-    // Reuse the same fixture shape as the RealHasher merkle test: 1
-    // file, 2 pieces, written to a tmpDir-backed file.
-    const piece_len: u32 = 64;
-    const piece0_data = &@as([piece_len]u8, @splat('A'));
-    const piece1_data = &@as([piece_len]u8, @splat('B'));
-
-    var tmp_dir = fs.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file = tmp_dir.dir.createFile(
-        "sim_merkle_test",
-        .{ .truncate = true, .read = true },
-    ) catch return error.SkipZigTest;
-    defer file.close();
-    file.writeAll(piece0_data) catch return error.SkipZigTest;
-    file.writeAll(piece1_data) catch return error.SkipZigTest;
-    const fd = file.handle;
-
-    const metainfo_mod = @import("../torrent/metainfo.zig");
-    var files = [_]Layout.File{
-        .{
-            .length = piece_len * 2,
-            .torrent_offset = 0,
-            .first_piece = 0,
-            .end_piece_exclusive = 2,
-            .path = &.{},
-            .v2_piece_offset = 0,
-        },
-    };
-    var v2_files = [_]metainfo_mod.V2File{
-        .{ .path = &.{}, .length = piece_len * 2, .pieces_root = @as([32]u8, @splat(0)) },
-    };
-    var layout = Layout{
-        .piece_length = piece_len,
-        .piece_count = 2,
-        .total_size = piece_len * 2,
-        .files = &files,
-        .piece_hashes = "",
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    const shared_fds = [_]posix.fd_t{fd};
-    try hasher.submitMerkleJob(0, 0, 0, 2, &layout, &shared_fds);
-
-    var swap_buf = std.ArrayList(RealHasher.MerkleResult).empty;
-    defer swap_buf.deinit(allocator);
-
-    // Submit is synchronous — drain immediately fires the result.
-    const results = hasher.drainMerkleResultsInto(&swap_buf);
-    try std.testing.expectEqual(@as(usize, 1), results.len);
-    const result = results[0];
-    try std.testing.expect(result.piece_hashes != null);
-
-    const hashes = result.piece_hashes.?;
-    defer allocator.free(hashes);
-    try std.testing.expectEqual(@as(usize, 2), hashes.len);
-
-    var expected0: [32]u8 = undefined;
-    Sha256.hash(piece0_data, &expected0, .{});
-    try std.testing.expectEqual(expected0, hashes[0]);
-
-    var expected1: [32]u8 = undefined;
-    Sha256.hash(piece1_data, &expected1, .{});
-    try std.testing.expectEqual(expected1, hashes[1]);
-}
-
 test "SimHasher: merkle pread fault knob fails the job" {
-    const allocator = std.testing.allocator;
-
-    var hasher = try SimHasher.create(allocator, 0);
-    defer {
-        hasher.deinit();
-        allocator.destroy(hasher);
-    }
-
-    // Pin fault probability to 1.0 so EVERY pread is treated as failed.
-    hasher.setFaults(.{ .merkle_pread_fault_prob = 1.0 });
-
-    const piece_len: u32 = 64;
-    const piece0_data = &@as([piece_len]u8, @splat('A'));
-
-    var tmp_dir = fs.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const file = tmp_dir.dir.createFile(
-        "sim_merkle_fault_test",
-        .{ .truncate = true, .read = true },
-    ) catch return error.SkipZigTest;
-    defer file.close();
-    file.writeAll(piece0_data) catch return error.SkipZigTest;
-
-    const metainfo_mod = @import("../torrent/metainfo.zig");
-    var files = [_]Layout.File{
-        .{
-            .length = piece_len,
-            .torrent_offset = 0,
-            .first_piece = 0,
-            .end_piece_exclusive = 1,
-            .path = &.{},
-            .v2_piece_offset = 0,
-        },
-    };
-    var v2_files = [_]metainfo_mod.V2File{
-        .{ .path = &.{}, .length = piece_len, .pieces_root = @as([32]u8, @splat(0)) },
-    };
-    var layout = Layout{
-        .piece_length = piece_len,
-        .piece_count = 1,
-        .total_size = piece_len,
-        .files = &files,
-        .piece_hashes = "",
-        .version = .v2,
-        .v2_files = &v2_files,
-    };
-
-    const shared_fds = [_]posix.fd_t{file.handle};
-    try hasher.submitMerkleJob(0, 0, 0, 1, &layout, &shared_fds);
-
-    var swap_buf = std.ArrayList(RealHasher.MerkleResult).empty;
-    defer swap_buf.deinit(allocator);
-    const results = hasher.drainMerkleResultsInto(&swap_buf);
-    try std.testing.expectEqual(@as(usize, 1), results.len);
-    // Forced fault → null piece_hashes (mirrors the real hasher's
-    // bad-fd path).
-    try std.testing.expect(results[0].piece_hashes == null);
+    var file = try HashedFile.init();
+    defer file.deinit();
+    var hasher: Hasher = .{ .sim = try .create(std.testing.allocator, 0) };
+    defer hasher.deinit();
+    hasher.sim.setFaults(.{ .merkle_pread_fault_prob = 1.0 });
+    try std.testing.expectEqual(null, (try waitForMerkleResult(&hasher, file.job(HashedFile.block, null))).hashes);
 }
 
 test "SimHasher: same seed produces same fault sequence" {
