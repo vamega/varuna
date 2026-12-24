@@ -82,6 +82,43 @@ const World = struct {
         try sqlite.exec(db.?, text);
     }
 
+    /// Everything that the database has about torrents, except the order of the
+    /// queue.
+    fn dumpTorrents(self: *World) ![]const u8 {
+        const db = try varuna.storage.schema.open(self.db_path);
+        defer _ = sqlite.sqlite3_close(db);
+        const lists = [_][]const u8{
+            "info_hash, added_on, magnet, name, save_path, move_target, run_state, error_message, needs_recheck, unverified_pieces, " ++
+                "files_created, sequential_download, first_last_piece_prio, super_seeding, file_priorities, seeding_time, last_activity FROM torrents",
+            "info_hash, bytes FROM torrent_metainfo",
+            "info_hash, category FROM torrent_categories",
+            "info_hash, tag FROM torrent_tags",
+            "info_hash, url, tier, action FROM tracker_overrides",
+            "info_hash, dl_limit, ul_limit FROM rate_limits",
+            "info_hash, ratio_limit, seeding_time_limit, completion_on FROM share_limits",
+            "info_hash, total_uploaded, total_downloaded FROM transfer_stats",
+            "info_hash, first_piece, bits FROM piece_sets",
+        };
+        var text: std.Io.Writer.Allocating = .init(self.arena.allocator());
+        for (lists) |list| {
+            const from = std.mem.find(u8, list, " FROM ").?;
+            var query: std.Io.Writer.Allocating = .init(self.arena.allocator());
+            try query.writer.writeAll("SELECT ");
+            var names = std.mem.splitSequence(u8, list[0..from], ", ");
+            while (names.next()) |name| try query.writer.print("{s}quote({s})", .{ if (query.written().len > 7) "||' '||" else "", name });
+            try query.writer.print("{s} ORDER BY 1", .{list[from..]});
+            try query.writer.writeByte(0);
+            const sql_text = query.written();
+            const stmt = try sqlite.prepare(db, sql_text[0 .. sql_text.len - 1 :0]);
+            defer _ = sqlite.sqlite3_finalize(stmt);
+            while (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+                const bytes = sqlite.sqlite3_column_blob(stmt, 0).?;
+                try text.writer.print("{s}\n", .{bytes[0..@intCast(sqlite.sqlite3_column_bytes(stmt, 0))]});
+            }
+        }
+        return text.written();
+    }
+
     fn countDeletions(self: *World) !usize {
         var store = try TorrentStore.open(self.db_path);
         defer store.close();
@@ -477,13 +514,217 @@ test "a damaged torrent does not stop the others and stays in the database" {
 
     const daemon = try Daemon.start(&world);
     try daemon.settle();
-    try testing.expectEqual(1, daemon.sm.count());
+    try testing.expectEqual(3, daemon.sm.count());
     try testing.expectEqualStrings("good", (try daemon.sm.getStats(&good.hex)).name);
-    // The user can add it again.
+    try testing.expectEqual(.paused, (try daemon.sm.getStats(&good.hex)).state);
+    // The user can add it again after a removal.
+    try daemon.sm.removeTorrent(&bad.hex);
     _ = try daemon.sm.addTorrent(bad.metainfo, world.path("data"), .{ .stopped = true });
     daemon.stop();
     try testing.expectEqualStrings("other", (try world.saved(@splat(9))).name);
     try testing.expectEqualStrings(bad.metainfo, (try world.saved(bad.info_hash)).source.metainfo);
+}
+
+fn expectUnloadable(result: anyerror!void) !void {
+    if (result) |_| return error.WasAccepted else |err| try testing.expectEqual(@as(anyerror, error.TorrentUnloadable), err);
+}
+
+test "a saved torrent that cannot be loaded stays in the list, unchanged, until the user deletes it" {
+    const Damage = struct {
+        sql: [:0]const u8,
+        message: []const u8,
+        name: []const u8 = "My film",
+        category: []const u8 = "films",
+        has_path: bool = true,
+        /// The list of its files can be trusted.
+        files_known: bool = true,
+    };
+    const cases = [_]Damage{
+        .{ .sql = "UPDATE torrent_metainfo SET bytes = x'6a756e6b'", .message = "UnexpectedByte", .files_known = false },
+        .{ .sql = "UPDATE torrent_metainfo SET bytes = x''", .message = "'metainfo'", .files_known = false },
+        .{ .sql = "DELETE FROM torrent_metainfo", .message = "'metainfo'", .files_known = false },
+        // The metainfo is valid, but the hash is of another torrent.
+        .{
+            .sql = "UPDATE torrent_metainfo SET bytes = CAST('d4:infod6:lengthi4e4:name2:zz12:piece lengthi16384e6:pieces20:xxxxxxxxxxxxxxxxxxxxee' AS BLOB)",
+            .message = "another torrent",
+            .files_known = false,
+        },
+        .{ .sql = "UPDATE torrents SET save_path = ''", .message = "'save_path'", .has_path = false, .files_known = false },
+        .{ .sql = "UPDATE torrents SET move_target = x'01'", .message = "'move_target'", .files_known = false },
+        .{ .sql = "UPDATE torrents SET name = x'00'", .message = "'name'", .name = "bad" },
+        .{ .sql = "UPDATE torrents SET run_state = 3", .message = "'run_state'" },
+        .{ .sql = "UPDATE torrents SET file_priorities = x'0101'", .message = "'file_priorities'" },
+        .{ .sql = "UPDATE torrents SET files_created = 7", .message = "'files_created'" },
+        .{ .sql = "UPDATE torrent_categories SET category = x'01'", .message = "'category'", .category = "" },
+        .{ .sql = "UPDATE torrent_tags SET tag = x'01'", .message = "'tags'" },
+        .{ .sql = "UPDATE rate_limits SET dl_limit = -1", .message = "'dl_limit'" },
+        // The category and the tag of the torrent are gone from the lists.
+        .{ .sql = "UPDATE rate_limits SET dl_limit = -1; DELETE FROM categories; DELETE FROM global_tags", .message = "'dl_limit'", .category = "" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("after: {s}\n", .{case.sql});
+        var world = try World.init();
+        defer world.deinit();
+        const content = try Content.init(world.arena.allocator(), "bad");
+        const hash = &content.hex;
+        var daemon = try Daemon.start(&world);
+        try daemon.addSeed(&world, content, "data", .{ .category = "films", .tags = "a", .name = "My film", .dl_limit = 1000 });
+        daemon.stop();
+        try world.tmp.dir.writeFile(.{ .sub_path = "data/bad/mine", .data = "not of the torrent" });
+        try world.sql(case.sql);
+        const before = try world.dumpTorrents();
+
+        for (0..2) |_| {
+            daemon = try Daemon.start(&world);
+            {
+                defer daemon.stop();
+                try daemon.settle();
+                const sm = &daemon.sm;
+                try expectUnloadable(sm.resumeTorrent(hash));
+                try expectUnloadable(sm.forceRecheck(hash));
+                try expectUnloadable(sm.setForceStart(hash, true));
+                try expectUnloadable(sm.pauseTorrent(hash));
+                try expectUnloadable(sm.setLocation(hash, "/elsewhere"));
+                try expectUnloadable(sm.setTorrentCategory(hash, ""));
+                try expectUnloadable(sm.renameTorrent(hash, "x"));
+                try expectUnloadable(sm.addTrackers(hash, &.{"http://127.0.0.1:1/announce"}));
+                try expectUnloadable(sm.forceReannounce(hash));
+                try testing.expectError(error.TorrentAlreadyExists, sm.addTorrent(content.metainfo, "/elsewhere", .{}));
+                try daemon.settle();
+                const stats = try sm.getStats(hash);
+                try testing.expectEqual(.@"error", stats.state);
+                try testing.expectEqualStrings(case.name, stats.name);
+                try testing.expectEqualStrings(if (case.has_path) world.path("data") else "", stats.save_path);
+                try testing.expectEqualStrings(case.category, stats.category);
+                try testing.expect(std.mem.find(u8, stats.error_msg.?, case.message) != null);
+                try testing.expect(!daemon.checks_seen);
+                try testing.expectEqual(null, (try daemon.get(content)).torrent_id_in_shared);
+                try testing.expectEqual(0, daemon.el.torrent_count);
+            }
+            try testing.expectEqualStrings(before, try world.dumpTorrents());
+            try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "data"));
+        }
+
+        daemon = try Daemon.start(&world);
+        try daemon.settle();
+        try daemon.sm.removeTorrentEx(hash, true);
+        try daemon.settle();
+        try testing.expectEqual(@as(usize, if (case.files_known) 0 else files_per_torrent), try content.countFiles(world.tmp.dir, "data"));
+        try testing.expect(world.exists("data/bad/mine"));
+        try testing.expectError(error.TorrentNotFound, daemon.sm.getStats(hash));
+        daemon.stop();
+        try testing.expectEqual(0, try world.countDeletions());
+
+        // It is a new torrent now, and finds what is left.
+        daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try testing.expectEqual(0, daemon.sm.count());
+        _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+        try daemon.settle();
+        const stats = try daemon.sm.getStats(hash);
+        try testing.expectEqual(@as(State, if (case.files_known) .downloading else .seeding), stats.state);
+    }
+}
+
+test "a torrent that a stricter version refuses names the reason, and works again in one that accepts it" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const file = "eee12:meta versioni2e4:name1:a12:piece lengthi";
+    const root = "4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r'));
+    const good = "d" ++ root ++ file ++ "16384eee";
+    // Pieces of 1 KiB, which BEP 52 forbids.
+    const strict = "d" ++ root ++ file ++ "1024eee";
+    var hash_v2: [32]u8 = undefined;
+    varuna.crypto.Sha256.hash(good["d4:info".len .. good.len - 1], &hash_v2, .{});
+    const info_hash = hash_v2[0..20].*;
+    const hex = std.fmt.bytesToHex(info_hash, .lower);
+    try world.apply(&.{.{ .add = .{ .torrent = .{
+        .info_hash = info_hash,
+        .source = .{ .metainfo = strict },
+        .name = "old",
+        .save_path = world.path("data"),
+        .added_on = 1,
+    } } }});
+
+    var daemon = try Daemon.start(&world);
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&hex);
+    try testing.expectEqual(.@"error", stats.state);
+    try testing.expect(std.mem.find(u8, stats.error_msg.?, "InvalidPieceLength") != null);
+    daemon.stop();
+
+    // As if this version accepted it.
+    try world.sql(try std.fmt.allocPrintSentinel(arena, "UPDATE torrent_metainfo SET bytes = x'{x}'", .{good}, 0));
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(.paused, (try daemon.sm.getStats(&hex)).state);
+    try testing.expectEqual(null, (try daemon.sm.getStats(&hex)).error_msg);
+}
+
+test "the files of an unloadable torrent are read from the disk by the next one" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "seed");
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.stop();
+    try world.sql("UPDATE torrents SET run_state = 3");
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expect(!daemon.sm.suspect_files.has(world.path("data"), "seed/0"));
+    try daemon.sm.removeTorrent(&content.hex);
+    try testing.expect(daemon.sm.suspect_files.has(world.path("data"), "seed/0"));
+}
+
+test "a torrent whose saved move cannot be repeated shows that, and can be deleted" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "moving");
+    var daemon = try Daemon.start(&world);
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.stop();
+    try world.sql("UPDATE torrents SET move_target = 'not/absolute'");
+    const before = try world.dumpTorrents();
+    for (0..2) |_| {
+        daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        const stats = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqual(.@"error", stats.state);
+        try testing.expect(std.mem.find(u8, stats.error_msg.?, "not/absolute") != null);
+        try testing.expectEqualStrings(before, try world.dumpTorrents());
+    }
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    try daemon.settle();
+    try testing.expectEqual(0, try content.countFiles(world.tmp.dir, "data"));
+}
+
+test "a saved magnet link that cannot be loaded asks nobody" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "link");
+    const uri = try std.fmt.allocPrint(world.arena.allocator(), "magnet:?xt=urn:btih:{s}&dn=Link", .{content.hex});
+    for ([_][:0]const u8{ "UPDATE torrents SET magnet = 'magnet:?dn=x'", "UPDATE torrents SET run_state = 9" }) |damage| {
+        try world.apply(&.{.{ .add = .{ .torrent = .{ .info_hash = content.info_hash, .source = .{ .magnet = uri }, .name = "Link", .save_path = world.path("data"), .added_on = 1, .run_state = .running } } }});
+        try world.sql(damage);
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        try expectUnloadable(daemon.sm.resumeTorrent(&content.hex));
+        if (daemon.sm.addManualPeers(&content.hex, &.{try net.Address.parseIp4("127.0.0.1", 1)})) |_| return error.WasAccepted else |_| {}
+        try daemon.settle();
+        const stats = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqual(.@"error", stats.state);
+        try testing.expectEqualStrings("Link", stats.name);
+        try testing.expectEqual(0, daemon.el.metadata_fetches.items.len);
+        try daemon.sm.removeTorrentEx(&content.hex, true);
+    }
 }
 
 test "a missing disk stops the torrent, and the next start finds everything" {

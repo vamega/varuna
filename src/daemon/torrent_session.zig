@@ -388,6 +388,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         suspect_files: ?*SuspectFiles = null,
         /// The resume DB has this torrent. Until then nothing is saved.
         stored: bool = false,
+        /// The resume DB has this torrent, but it cannot be used. `error_message`
+        /// says why. Nothing starts or changes it, and nothing of it is saved, so
+        /// that a later version may still load it. The user can only remove it.
+        is_unloadable: bool = false,
         /// What the resume DB knew has been taken over. From now on this
         /// session is newer.
         resume_loaded: bool = false,
@@ -646,6 +650,35 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .tracker_key = tracker.announce.Request.generateKey(random),
                 .is_private = meta.private,
                 .info_hash_v2 = meta.info_hash_v2,
+            };
+        }
+
+        /// For a saved torrent of which nothing but the hash is known. See
+        /// `is_unloadable`.
+        pub fn createUnknown(
+            allocator: std.mem.Allocator,
+            random: *@import("../runtime/random.zig").Random,
+            info_hash: [20]u8,
+            save_path: []const u8,
+            masquerade_as: ?[]const u8,
+        ) !Self {
+            const hex = std.fmt.bytesToHex(info_hash, .lower);
+            const owned_save_path = try allocator.dupe(u8, save_path);
+            errdefer allocator.free(owned_save_path);
+            const name = try allocator.dupe(u8, &hex);
+            errdefer allocator.free(name);
+            return .{
+                .allocator = allocator,
+                .torrent_bytes = &.{},
+                .save_path = owned_save_path,
+                .info_hash = info_hash,
+                .info_hash_hex = hex,
+                .name = name,
+                .total_size = 0,
+                .piece_count = 0,
+                .added_on = 0,
+                .peer_id = try peer_id_mod.generate(random, masquerade_as),
+                .tracker_key = tracker.announce.Request.generateKey(random),
             };
         }
 

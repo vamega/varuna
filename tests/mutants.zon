@@ -3105,4 +3105,58 @@
         .old = "n += @intFromBool(slot.isConnecting());",
         .new = "n += @intFromBool(slot.state != .free);",
     },
+    .{
+        .name = "unloadable-torrent-not-shown",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "            const field = self.store.damaged_field;\n",
+        .new = "            if (info_hash.len == 20) return error.OutOfMemory;\n            const field = self.store.damaged_field;\n",
+    },
+    .{
+        .name = "unloadable-torrent-saved",
+        .file = "src/daemon/session_manager.zig",
+        .old = "session.stored = !session.is_unloadable;",
+        .new = "session.stored = true;",
+    },
+    .{
+        .name = "unloadable-torrent-changed",
+        .file = "src/daemon/session_manager.zig",
+        .old = "return if (session.is_unloadable) error.TorrentUnloadable else session;",
+        .new = "return if (session.is_unloadable and hash.len == 0) error.TorrentUnloadable else session;",
+    },
+    .{
+        .name = "unloadable-torrent-deletes-files-of-other",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "&info_hash)) return error.OtherTorrent;",
+        .new = "&info_hash) and save_path.len == 0) return error.OtherTorrent;",
+    },
+    .{
+        .name = "unloadable-torrent-deletes-during-move",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = " and !remains.may_be_moving) {",
+        .new = ") {",
+    },
+    .{
+        .name = "unloadable-torrent-pages-trusted",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "            session.bypass_page_cache = true;\n",
+        .new = "",
+    },
+    .{
+        .name = "unloadable-torrent-stops-changes-of-all",
+        .file = "src/rpc/handlers.zig",
+        .old = " or (is_all and reason == error.TorrentUnloadable)) continue;",
+        .new = ") continue;",
+    },
+    .{
+        .name = "unloadable-torrent-padding-deleted",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (session.is_unloadable) return error.TorrentNotRestored;",
+        .new = "",
+    },
+    .{
+        .name = "saved-move-drops-torrent",
+        .file = "src/daemon/session_manager.zig",
+        .old = "self.repeatMoveLocked(session, run) catch |err|\n                    session.setError(\"the files cannot be moved to '{s}': {t}\", .{ session.move_target, err });",
+        .new = "try self.repeatMoveLocked(session, run);",
+    },
 }

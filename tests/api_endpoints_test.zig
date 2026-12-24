@@ -518,6 +518,31 @@ test "many torrents in one request are added a few at a time" {
     }
 }
 
+test "a torrent that cannot be loaded refuses changes, but not those of all torrents" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    try addStoppedMagnets(&ctx, 2);
+    var bad: [40]u8 = @splat('0');
+    bad[39] = '1';
+    ctx.sm.sessions.get(&bad).?.is_unloadable = true;
+    for ([_][]const u8{ "start", "stop", "recheck", "toggleSequentialDownload" }) |action| {
+        errdefer std.debug.print("{s}\n", .{action});
+        var path: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&path, "/api/v2/torrents/{s}", .{action});
+        try std.testing.expectEqual(200, ctx.handle("POST", url, "hashes=all").status);
+        const response = ctx.handle("POST", url, "hashes=" ++ @as([39]u8, @splat('0')) ++ "1");
+        defer if (response.owned_body) |body| std.testing.allocator.free(body);
+        try std.testing.expectEqual(409, response.status);
+        try std.testing.expectEqualStrings("{\"error\":\"TorrentUnloadable\"}", response.body);
+    }
+}
+
 test "turning the queue off lets go of what waits in it" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;

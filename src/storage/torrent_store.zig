@@ -204,6 +204,18 @@ pub const PendingDeletion = struct {
     metainfo: []const u8,
 };
 
+/// What can be read of a torrent that `load` refuses. Empty means unknown.
+pub const Remains = struct {
+    source: ?Source = null,
+    name: []const u8 = "",
+    save_path: []const u8 = "",
+    category: []const u8 = "",
+    tags: []const []const u8 = &.{},
+    added_on: i64 = 0,
+    /// The files may be in two places.
+    may_be_moving: bool = true,
+};
+
 pub const LoadError = error{ TorrentNotFound, TorrentDamaged, OutOfMemory } || sqlite.Error;
 
 pub const TorrentStore = struct {
@@ -295,6 +307,51 @@ pub const TorrentStore = struct {
         });
         torrent.trackers = trackers.items;
         return torrent;
+    }
+
+    /// Read what is readable of a torrent. Errors only leave gaps.
+    pub fn loadRemains(self: *TorrentStore, arena: std.mem.Allocator, info_hash: InfoHash) Remains {
+        var remains: Remains = .{};
+        self.loadRemainsOf(arena, info_hash, &remains) catch |err| {
+            log.warn("torrent {x}: a part of its row cannot be read: {t}", .{ info_hash, err });
+        };
+        return remains;
+    }
+
+    fn loadRemainsOf(self: *TorrentStore, arena: std.mem.Allocator, info_hash: InfoHash, remains: *Remains) !void {
+        var magnet: []const u8 = "";
+        {
+            const rows = self.begin(.load_remains, .{info_hash});
+            defer rows.end();
+            if (!try rows.next()) return;
+            remains.added_on = self.column(rows, 0, i64, "") catch 0;
+            magnet = try arena.dupe(u8, self.column(rows, 1, []const u8, "") catch "");
+            remains.name = try arena.dupe(u8, self.column(rows, 2, []const u8, "") catch "");
+            const save_path = self.column(rows, 3, []const u8, "") catch "";
+            if (std.mem.findScalar(u8, save_path, 0) == null) remains.save_path = try arena.dupe(u8, save_path);
+            remains.may_be_moving = if (self.column(rows, 4, []const u8, "")) |target| target.len > 0 else |_| true;
+        }
+        {
+            const rows = self.begin(.load_category, .{info_hash});
+            defer rows.end();
+            if (try rows.next()) remains.category = try arena.dupe(u8, self.column(rows, 0, []const u8, "") catch "");
+        }
+        {
+            var tags: std.ArrayList([]const u8) = .empty;
+            const rows = self.begin(.load_tags, .{info_hash});
+            defer rows.end();
+            while (try rows.next()) try tags.append(arena, try arena.dupe(u8, self.column(rows, 0, []const u8, "") catch continue));
+            remains.tags = tags.items;
+        }
+        if (magnet.len > 0) {
+            remains.source = .{ .magnet = magnet };
+            return;
+        }
+        const rows = self.begin(.load_metainfo, .{info_hash});
+        defer rows.end();
+        if (!try rows.next()) return;
+        const bytes = (self.column(rows, 0, Blob, "") catch return).bytes;
+        if (bytes.len > 0) remains.source = .{ .metainfo = try arena.dupe(u8, bytes) };
     }
 
     fn loadRow(self: *TorrentStore, arena: std.mem.Allocator, info_hash: InfoHash) LoadError!Torrent {
@@ -738,6 +795,8 @@ const Rows = struct {
 const Query = enum {
     list,
     load_torrent,
+    load_remains,
+    load_metainfo,
     load_category,
     load_tags,
     load_rate_limits,
@@ -794,6 +853,8 @@ const Query = enum {
             .list => "SELECT info_hash FROM torrents ORDER BY queue_rank, info_hash",
             .load_torrent => "SELECT added_on, magnet, bytes" ++ column_list ++
                 " FROM torrents LEFT JOIN torrent_metainfo USING (info_hash) WHERE info_hash = ?1",
+            .load_remains => "SELECT added_on, magnet, name, save_path, move_target FROM torrents WHERE info_hash = ?1",
+            .load_metainfo => "SELECT bytes FROM torrent_metainfo WHERE info_hash = ?1",
             .load_category => "SELECT category FROM torrent_categories WHERE info_hash = ?1",
             .load_tags => "SELECT tag FROM torrent_tags WHERE info_hash = ?1 ORDER BY tag",
             .load_rate_limits => "SELECT dl_limit, ul_limit FROM rate_limits WHERE info_hash = ?1",

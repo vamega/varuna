@@ -209,8 +209,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// The only writer of the resume DB. null without a `resume_db_path`.
         store_writer: ?*TorrentStoreWriter = null,
         suspect_files: suspect_files.SuspectFiles,
-        /// Some torrents of the resume DB are not in `sessions`, and nobody knows
-        /// their files.
+        /// There was not enough memory for some torrents of the resume DB. They
+        /// are not in `sessions`, and nobody knows their files.
         has_unusable_torrents: bool = false,
         /// DHT searches since the last save. A crash loses them, and then those
         /// torrents have their next turn too early.
@@ -350,11 +350,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     const info_hash = session.info_hash;
                     defer _ = self.restoring.remove(info_hash);
                     defer self.allocator.free(restored.move_target);
-                    self.adoptTorrent(restored) catch |err| {
-                        log.warn("torrent {s} is not restored: {t}. It is still in the resume DB", .{ session.info_hash_hex, err });
+                    self.adoptTorrent(restored) catch |err| self.showUnloadable(session, err) catch |put_err| {
+                        log.warn("torrent {s} is not restored: {t}. It is still in the resume DB", .{ session.info_hash_hex, put_err });
                         self.has_unusable_torrents = true;
                         self.queue_manager.removeTorrent(session.info_hash_hex);
-                        _ = self.sessions.remove(&session.info_hash_hex);
                         session.deinit();
                         self.allocator.destroy(session);
                     };
@@ -383,10 +382,19 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
+        /// The torrent is fine, but this run of the daemon cannot use it.
+        fn showUnloadable(self: *Self, session: *TorrentSession, reason: anyerror) !void {
+            try self.sessions.put(&session.info_hash_hex, session);
+            session.is_unloadable = true;
+            session.stored = false;
+            session.setError("varuna cannot load this torrent: {t}", .{reason});
+            log.warn("torrent {s} is not restored: {t}", .{ session.info_hash_hex, reason });
+        }
+
         fn adoptTorrent(self: *Self, restored: Restorer.Restored) !void {
             const session = restored.session;
             try self.configureManagedSession(session);
-            session.stored = true;
+            session.stored = !session.is_unloadable;
             session.from_last_run = true;
             if (restored.move_target.len > 0) {
                 session.move_target = try self.allocator.dupe(u8, restored.move_target);
@@ -402,7 +410,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const run = restored.run_state != .stopped;
             session.continues_last_run = run;
             if (restored.move_target.len > 0) {
-                try self.repeatMoveLocked(session, run);
+                self.repeatMoveLocked(session, run) catch |err|
+                    session.setError("the files cannot be moved to '{s}': {t}", .{ session.move_target, err });
             } else if (run) {
                 session.state = .queued;
                 self.starts_waiting = true;
@@ -1099,7 +1108,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         fn prepareDeleteFilesJobLocked(self: *Self, session: *TorrentSession) !?DeleteJobId {
             _ = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
-            if (session.torrent_bytes.len == 0 and session.session == null) return null;
+            if (session.torrent_bytes.len == 0 and session.session == null) {
+                if (session.is_unloadable and !session.is_magnet) log.warn("torrent {s} ({s}) is removed, but its files stay in '{s}', because it is not known for sure which they are", .{
+                    session.info_hash_hex, session.name, session.save_path,
+                });
+                return null;
+            }
 
             var fallback_session: ?session_mod.Session = null;
             defer if (fallback_session) |fallback| fallback.deinit(self.allocator);
@@ -1230,6 +1244,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var iter = self.sessions.valueIterator();
             while (iter.next()) |entry| {
                 const session = entry.*;
+                if (session.is_unloadable) return error.TorrentNotRestored;
                 const loaded = &(session.session orelse {
                     // A magnet link has no files before its metadata is there.
                     if (session.torrent_bytes.len == 0) continue;
@@ -1331,12 +1346,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
+        /// A torrent that the user may start or change.
+        fn getLoaded(self: *Self, hash: []const u8) error{ TorrentNotFound, TorrentUnloadable }!*TorrentSession {
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            return if (session.is_unloadable) error.TorrentUnloadable else session;
+        }
+
         /// Pause a torrent.
         pub fn pauseTorrent(self: *Self, hash: []const u8) !void {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.resume_after_move = false;
             session.stopped_by_user = true;
             session.pause();
@@ -1352,7 +1373,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.stopped_by_user = false;
             session.savePatch(.{ .run_state = .running });
             if (self.hasUnfinishedMove(session)) {
@@ -1451,7 +1472,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.sequential_download = enabled;
             // Propagate to the piece tracker so claimPiece() uses the right strategy.
             session.applySequentialMode();
@@ -1464,7 +1485,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             const meta = if (session.session) |*s| s.metainfo else return error.TorrentNotReady;
             const file_count = meta.files.len;
 
@@ -1493,7 +1514,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.setSuperSeeding(enabled);
             session.savePatch(.{ .super_seeding = enabled });
         }
@@ -1502,7 +1523,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn addTrackers(self: *Self, hash: []const u8, urls: []const []const u8) !void {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             for (urls) |url| {
                 if (!session.hasTracker(url)) try session.addTrackerUrls(&.{url});
             }
@@ -1515,7 +1536,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             for (urls) |url| {
                 if (session.hasTracker(url)) try session.removeTrackerUrls(&.{url});
             }
@@ -1526,7 +1547,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn editTracker(self: *Self, hash: []const u8, orig_url: []const u8, new_url: []const u8) !void {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             if (std.mem.eql(u8, orig_url, new_url)) return;
             if (!session.hasTracker(orig_url)) return error.TrackerNotFound;
             if (session.hasTracker(new_url)) return error.TrackerAlreadyExists;
@@ -1554,7 +1575,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             if (!mayAnnounce(session)) return;
             session.scheduleReannounce() catch |err| switch (err) {
                 error.NoTrackers => {},
@@ -1603,7 +1624,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
 
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) return error.TorrentBusy;
             // A stopped torrent is checked, and then stays stopped.
@@ -1765,7 +1786,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
 
             // Validate that the category exists (unless clearing)
             if (category_name.len > 0) {
@@ -1789,7 +1810,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
 
             var iter = std.mem.splitScalar(u8, tag_names, ',');
             while (iter.next()) |raw_tag| {
@@ -1822,7 +1843,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             {
                 self.mutex.lock();
                 defer self.mutex.unlock();
-                const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+                const session = try self.getLoaded(hash);
                 for (session.tags.items) |tag| {
                     self.allocator.free(tag);
                 }
@@ -1837,7 +1858,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
 
             var iter = std.mem.splitScalar(u8, tag_names, ',');
             while (iter.next()) |raw_tag| {
@@ -1874,7 +1895,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             return self.startMoveJobLocked(session, new_path);
         }
 
@@ -1998,7 +2019,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             {
                 self.mutex.lock();
                 defer self.mutex.unlock();
-                const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+                const session = try self.getLoaded(hash);
                 if (!fs.path.isAbsolute(new_path)) return error.DstPathNotAbsolute;
                 if (std.mem.eql(u8, session.save_path, new_path) and !(session.move_split and self.hasUnfinishedMove(session))) {
                     if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
@@ -2359,7 +2380,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.dl_limit = limit;
 
             // Apply to event loop if running
@@ -2378,7 +2399,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.ul_limit = limit;
 
             // Apply to event loop if running
@@ -2400,7 +2421,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.ratio_limit = ratio_limit;
             session.seeding_time_limit = seeding_time_limit;
 
@@ -3012,7 +3033,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             const owned_name = try self.allocator.dupe(u8, new_name);
             self.allocator.free(session.name);
             session.name = owned_name;
@@ -3025,7 +3046,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.sequential_download = !session.sequential_download;
             session.applySequentialMode();
             session.savePatch(.{ .sequential_download = session.sequential_download });
@@ -3036,7 +3057,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.first_last_piece_prio = !session.first_last_piece_prio;
             session.applyFirstLastPiecePrio();
             session.savePatch(.{ .first_last_piece_prio = session.first_last_piece_prio });
@@ -3047,7 +3068,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             session.stopped_by_user = false;
             session.savePatch(.{ .run_state = if (enabled) .forced else .running });
             if (self.hasUnfinishedMove(session)) {
@@ -3145,7 +3166,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const session = try self.getLoaded(hash);
             const el = self.shared_event_loop orelse return 0;
             if (session.state == .metadata_fetching) return session.addMagnetPeers(peers, false);
             const tid = session.torrent_id_in_shared orelse return 0;
