@@ -1790,7 +1790,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
     const sid = try apiLogin(shell, api_port);
 
     // `at_root`: the URL is only the directory that holds the payload.
-    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64, at_root: bool = false, multi_file: bool = false, small_files: u32 = 0 }{
+    const scenarios = [_]struct { name: []const u8, bytes: u64, max_request: u64, at_root: bool = false, multi_file: bool = false, small_files: u32 = 0, prefix: []const u8 = "" }{
         .{ .name = "one file.bin", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true },
         .{ .name = "many files", .bytes = 300_000, .max_request = 1024 * 1024, .at_root = true, .multi_file = true },
         // Over 100 files in each piece.
@@ -1798,6 +1798,9 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         .{ .name = "scenario1.bin", .bytes = 1 * 1024 * 1024, .max_request = 8 * 1024 * 1024 },
         .{ .name = "scenario2.bin", .bytes = 4 * 1024 * 1024, .max_request = 1 * 1024 * 1024 },
         .{ .name = "scenario3.bin", .bytes = 8 * 1024 * 1024, .max_request = 512 * 1024 },
+        .{ .name = "moved.bin", .bytes = 4 * 1024 * 1024, .max_request = 1024 * 1024, .prefix = "moved/" },
+        .{ .name = "moved files", .bytes = 2048, .max_request = 1024 * 1024, .at_root = true, .multi_file = true, .small_files = 100, .prefix = "moved/" },
+        .{ .name = "whole files", .bytes = 2048, .max_request = 16 * 1024 * 1024, .at_root = true, .multi_file = true, .small_files = 100, .prefix = "whole/" },
     };
     const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
 
@@ -1811,7 +1814,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
             for (0..scenario.small_files) |i| try createPatternFile(try shell.path(&.{ payload, "sub dir", try shell.fmt("{d}", .{i}) }), 1 + i * 7);
         } else try createPatternFile(payload, scenario.bytes);
         const torrent = try shell.path(&.{ work_dir, try shell.fmt("{s}.torrent", .{fs.path.stem(scenario.name)}) });
-        const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}", .{ web_seed_port, if (scenario.at_root) "" else scenario.name });
+        const web_seed_url = try shell.fmt("http://127.0.0.1:{d}/{s}{s}", .{ web_seed_port, scenario.prefix, if (scenario.at_root) "" else scenario.name });
         try createTorrent(shell, payload, torrent, tracker_url, web_seed_url, 262144);
         const info_hash = try torrentInfoHash(shell, torrent);
         const tracker_dir = try shell.path(&.{ work_dir, try shell.fmt("tracker-{s}", .{fs.path.stem(scenario.name)}) });
