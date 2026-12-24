@@ -48,6 +48,4 @@ All 5,000 requests used three connections. With 20 ms for each answer, three at 
 
 - Only more requests at a time would make small files from a distant server faster. HTTP pipelining over the three connections would do that without more connections.
 - BEP 17 (`httpseeds`) is read and shown in the API, but nothing is downloaded from such a seed.
-- A redirect is not followed, so web seeds that answer with one fail (archive.org does this).
-- A server that ignores `Range` and sends the whole file (200) is refused, even if the whole file was wanted.
-- A 404 for one file disables the seed for the whole torrent.
+- Redirects, servers that ignore `Range`, and single missing files: done since, see [2026-12-24-web-seed-answers.md](2026-12-24-web-seed-answers.md).
