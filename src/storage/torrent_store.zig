@@ -795,7 +795,7 @@ const Query = enum {
             .load_trackers => "SELECT url, tier, action, orig_url FROM tracker_overrides WHERE info_hash = ?1 ORDER BY tier, url",
             .load_stats => "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1",
             .pending_deletions => "SELECT id, info_hash, save_path, metainfo FROM pending_deletions ORDER BY id",
-            .suspects => "SELECT info_hash, path, boot_id FROM suspect_files",
+            .suspects => "SELECT info_hash, path, boot_id FROM suspect_files ORDER BY info_hash, path",
             .rank => "SELECT queue_rank FROM torrents WHERE info_hash = ?1",
 
             // Only the order of the ranks counts. Gaps are fine, and adding or
