@@ -552,6 +552,11 @@ pub const Run = struct {
                 self.change(di, ti, all, .delete);
                 client.post("/api/v2/torrents/delete", "hashes={s}&deleteFiles={}", .{ hash, files });
                 w.count(.deletes);
+                // To start afresh. The daemon may still delete the old files.
+                if (files and r.boolean()) {
+                    self.said(i, "{s} adds {s} again", .{ d.host.name, t.name });
+                    self.add(di, ti, e.path, false);
+                }
             },
             .recheck => {
                 if (!e.present) return;

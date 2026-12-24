@@ -279,8 +279,13 @@ const counters = std.meta.fieldNames(World.Counter);
 const Covered = struct { seed: u64, cost: u64, happened: [counters.len]bool = undefined };
 
 /// Take the seed with the most missing kinds of events for its cost, until
-/// each kind happens in two seeds.
+/// each kind happens in two seeds. Rare kinds break the list most easily.
 fn pick(runs: []Covered) void {
+    for (counters, 0..) |name, i| {
+        var seeds: usize = 0;
+        for (runs) |run| seeds += @intFromBool(run.happened[i]);
+        if (seeds * 50 < runs.len) std.debug.print("rare: {s} in {d} of {d} seeds\n", .{ name, seeds, runs.len });
+    }
     var missing: [counters.len]u8 = @splat(2);
     std.debug.print("--seeds ", .{});
     var first = true;
