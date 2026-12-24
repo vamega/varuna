@@ -180,6 +180,7 @@ hybrid-end-padding-not-checked	src.root	torrent.metainfo.test.both parts of a hy
 hybrid-files-not-aligned	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
 hybrid-files-not-compared	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
 hybrid-recheck-checks-v1-only	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
+idle-utp-peer-sent-again	src.root	rpc.sync.test.peer hash changes when peer fields change
 incomplete-list-accepted	tests.all	restore_test.test.categories and tags that cannot be read stop the start and stay on the torrents
 ipv6-ban-lost-in-preferences	src.root	net.ban_list.test.the list of manual bans comes back whole
 ipv6-off-for-good	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
@@ -456,6 +457,7 @@ utp-sack-off1	src.root	net.utp.test.incoming selective ACK frees non-contiguous 
 utp-sack-too-long	tests.properties.all	parsers.test.any uTP packet is survived
 utp-second-loss-not-seen	src.root	net.utp.test.a packet that is lost twice waits for the timeout, though later ones arrive
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound
+utp-snapshot-shows-wrong-packet	src.root	net.utp.test.a snapshot shows what a stalled connection waits for
 utp-timeout-no-resend	src.root	net.utp.test.timeout marks oldest unacked packet for retransmission
 utp-timeout-of-the-connection-before	tests.all	metadata_utp_test.test.a uTP connection that takes the slot of one that timed out keeps its own time
 v2-bad-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others
