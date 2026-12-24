@@ -775,7 +775,7 @@
         .name = "hash-result-charged-to-next-peer",
         .file = "src/io/peer_policy.zig",
         .old = "result.slot_generation == self.slot_generations[result.slot]",
-        .new = "contributor.torrent_id == torrent_id",
+        .new = "self.peers[result.slot].torrent_id == torrent_id",
     },
     .{
         .name = "block-read-sent-to-next-peer",

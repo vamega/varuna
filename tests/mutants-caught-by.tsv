@@ -15,8 +15,8 @@ bencode-length-wrap	src.root	torrent.bencode.test.byte-string length near maxInt
 bencode-parser-takes-other-numbers	src.root	torrent.bencode.test.an integer has only digits and a minus sign
 bencode-scanner-less-deep	tests.properties.all	torrents.test.a torrent file parses to what was written in it
 bencode-skip-unbounded-length	src.root	torrent.info_hash.test.a string length past the end of the address space is an error
-block-gets-new-memory	src.root	io.buffer_pools.test.message buffers are used again, and long messages get their own
 blame-the-last-sender	tests.all	peer_rules_test.test.the peer that ends a shared piece is not blamed for the block of another one
+block-gets-new-memory	src.root	io.buffer_pools.test.message buffers are used again, and long messages get their own
 block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a peer is not sent to the next one in its slot
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
@@ -31,6 +31,14 @@ dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that st
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
+dht-always-starts-with-the-first	src.root	dht.dht.test.DhtEngine announcePeer fans out to v1 and v2 hashes
+dht-keeps-a-stopped-torrent	tests.all	magnet_test.test.the DHT knows the active public torrents, and which of them want peers
+dht-late-answer-for-another-torrent	tests.all	dht_many_torrents_test.test.a late answer to a search that ended gives no peers to the next one
+dht-new-torrents-always-first	tests.all	dht_many_torrents_test.test.new torrents do not keep the others from their turn
+dht-peerless-torrents-always-first	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
+dht-peerless-torrents-wait-as-long	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
+dht-search-goes-on-while-others-wait	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
+dht-without-packet-limit	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
@@ -64,7 +72,7 @@ goodbye-without-announce	tests.all	magnet_test.test.a tracker does not hear of a
 half-open-counted-off-twice	tests.all	peer_rules_test.test.a failed connect is no longer half-open, but the others still are
 hash-always-valid	src.root	io.hasher.test.hasher pool verifies pieces correctly
 hash-does-not-wake-loop	tests.all	io_backend_parity_test.test.a finished hash wakes a loop that waits for something else
-hash-result-charged-to-next-peer	tests.all	peer_rules_test.test.a hash result does not count against the next peer in the slot
+hash-result-charged-to-next-peer	tests.all	peer_rules_test.test.a hash result does not count for or against the next peer in the slot
 have-counted-again	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 have-not-counted	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 host-header-without-brackets	src.root	net.url.test.Url.parse splits valid URLs
@@ -107,6 +115,7 @@ mse-forced-rejects-inbound	tests.all	peer_rules_test.test.a handshake that follo
 mse-initial-payload-ignored	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 mse-key-in-pieces	src.root	crypto.mse.test.MseInitiator and MseResponder full async handshake completes
 mse-key-taken-for-plaintext	src.root	crypto.mse.test.only the whole protocol name is proof of a plaintext handshake
+mse-keyA-keyB-swapped	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 mse-rc4-discard-768	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
@@ -186,6 +195,7 @@ short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not 
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent tracker holds up nobody but itself
 silent-tracker-takes-all-slots	src.root	io.request_queue.test.servers take turns, and a silent one gets one request
+silent-utp-peer-keeps-slot	src.root	io.utp_handler.test.a uTP peer that connects and says nothing loses its slot
 simultaneous-mappings-leak	tests.all	io_backend_parity_test.test.two first reads of a file leave one mapping
 smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-attr-missing-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
