@@ -36,17 +36,25 @@ delete-files-before-saved	tests.all	restore_test.test.a kill during a removal de
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
 dht-always-starts-with-the-first	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
+dht-asked-while-off	tests.all	dht_bootstrap_test.test.without the DHT, or while it is off, nobody is asked
+dht-bootstrap-asked-every-minute	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
+dht-bootstrap-asked-once	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
+dht-bootstrap-asked-with-nodes	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
+dht-bootstrap-waits-for-old-clock	tests.all	dht_bootstrap_test.test.a clock that is set back does not delay the next attempt
+dht-dead-nodes-asked-first	src.root	dht.routing_table.test.findClosest puts nodes that do not answer last
 dht-engine-used-after-exit	tests.all	event_loop_health_test.test.a DHT message that arrives during the exit does not reach the engine
 dht-future-search-counts	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-hybrid-saved-after-one-swarm	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-integration-makes-old-torrents-new	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-keeps-a-stopped-torrent	tests.all	magnet_test.test.the DHT knows the active public torrents, and which of them want peers
 dht-late-answer-for-another-torrent	tests.all	dht_many_torrents_test.test.a late answer to a search that ended gives no peers to the next one
+dht-lost-nodes-not-noticed	tests.all	dht_bootstrap_test.test.a daemon that lost all its nodes finds new ones
 dht-new-torrents-always-first	tests.all	dht_many_torrents_test.test.new torrents do not keep the others from their turn
 dht-peerless-torrents-always-first	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-peerless-torrents-wait-as-long	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 dht-restart-forgets-the-turns	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dht-resumed-torrent-waits-its-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+dht-saved-nodes-not-waited-for	tests.all	dht_bootstrap_test.test.saved nodes get a minute before the bootstrap nodes are asked
 dht-search-goes-on-while-others-wait	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-searches-of-magnets-not-saved	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dht-searches-saved-at-exit-only	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
@@ -102,6 +110,7 @@ http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer
 http-status-past-the-end	src.root	io.http_parse.test.a status line that ends before the code has none
 incomplete-list-accepted	tests.all	restore_test.test.categories and tags that cannot be read stop the start and stay on the torrents
 ipv6-ban-lost-in-preferences	src.root	net.ban_list.test.the list of manual bans comes back whole
+ipv6-off-for-good	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
 join-ignores-bitfield	tests.all	peer_rules_test.test.a peer is only asked for pieces it has
 json-text-keeps-bad-bytes	src.root	rpc.json_body.test.any bytes become a JSON string
 krpc-text-past-the-end	tests.properties.all	parsers.test.any DHT message is survived
