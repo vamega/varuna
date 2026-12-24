@@ -748,7 +748,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.leaveTrackers();
             self.detachFromSharedEventLoop(.sync_pieces);
             // Wait for background thread to exit
-            self.start_job.wait();
+            self.start_job.cancel();
         }
 
         /// Whether nothing is left to download, as far as is known. A torrent that
@@ -797,7 +797,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn unpause(self: *Self) void {
             self.pause_requested = false;
             if (self.state != .paused and self.state != .@"error") return;
-            self.start_job.wait();
+            self.start_job.cancel();
             self.stopInternal();
             self.start();
         }
@@ -927,7 +927,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn stop(self: *Self) void {
-            self.start_job.wait();
+            self.start_job.cancel();
             self.detachFromSharedEventLoop(.drop_pieces);
             self.stopInternal();
             self.state = .stopped;
@@ -1875,7 +1875,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Take over what the worker made. Caller must hold `self.mutex`.
         fn adoptStarted(self: *Self) !void {
-            self.start_job.wait();
             self.start_job.reset();
             const result = self.started orelse return;
             self.started = null;
@@ -3609,7 +3608,7 @@ test "unpause preserves shared event loop mode" {
     };
 
     session.unpause();
-    session.start_job.wait();
+    session.start_job.cancel();
 
     try std.testing.expect(session.shared_event_loop == &el);
 

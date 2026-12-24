@@ -98,9 +98,21 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     phase.end("add", 0);
     std.debug.print("  slowest request: {d:.1} ms\n", .{slowest_add * 1000});
 
+    if (!options.stopped and !options.queueing) {
+        phase = .begin(&prober);
+        const last = try shell.fmt("/api/v2/torrents/info?hashes={x}", .{&try infoHash(shell.allocator, options.torrents - 1, options)});
+        while (true) : (thread.sleep(50 * std.time.ns_per_ms)) {
+            try client.send("GET", last, "", "");
+            const reply = client.body.items;
+            if (std.mem.indexOf(u8, reply, "\"state\"") == null) return error.TorrentNotAdded;
+            if (std.mem.indexOf(u8, reply, "\"queued") == null and std.mem.indexOf(u8, reply, "\"checking") == null) break;
+        }
+        phase.end("until the last one runs", 0);
+    }
+
     phase = .begin(&prober);
     thread.sleep(5 * std.time.ns_per_s);
-    phase.end("5 s after the last add", 0);
+    phase.end("5 s after that", 0);
 
     for ([_][]const u8{
         "/api/v2/torrents/info",
@@ -305,6 +317,16 @@ fn addBody(allocator: std.mem.Allocator, first: usize, count: usize, options: Op
     }
     try w.writeAll("--" ++ boundary ++ "--\r\n");
     return out.toOwnedSlice();
+}
+
+/// Of one torrent that `addBody` makes.
+fn infoHash(allocator: std.mem.Allocator, index: usize, options: Options) ![20]u8 {
+    const body = try addBody(allocator, index, 1, options);
+    defer allocator.free(body);
+    const start = std.mem.indexOf(u8, body, "4:infod").? + "4:info".len;
+    var hash: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(body[start .. std.mem.lastIndexOf(u8, body, "ee\r\n").? + 1], &hash, .{});
+    return hash;
 }
 
 test "a request holds torrents that a daemon can read" {

@@ -44,13 +44,15 @@ pub fn WorkerPoolOf(comptime IO: type) type {
                 return self.state.load(.acquire) == .done;
             }
 
-            /// Returns at once if the job is idle or done.
-            pub fn wait(self: *Job) void {
+            /// Take the job back, or if a thread has begun it, wait for its end.
+            /// Then it is done, or it was idle.
+            pub fn cancel(self: *Job) void {
                 if (self.state.load(.acquire) != .submitted) return;
                 // The pool finishes all jobs before it goes away.
                 const pool = self.pool.?;
                 pool.mutex.lock();
                 defer pool.mutex.unlock();
+                if (pool.withdraw(self)) return self.state.store(.done, .release);
                 while (self.state.load(.acquire) == .submitted) pool.done_cond.wait(&pool.mutex);
             }
 
@@ -147,6 +149,21 @@ pub fn WorkerPoolOf(comptime IO: type) type {
             }
         }
 
+        /// Whether the job was still waiting for a thread.
+        fn withdraw(self: *Self, job: *Job) bool {
+            var before: ?*Job = null;
+            var next = self.first;
+            while (next) |one| : (next = one.next) {
+                if (one == job) {
+                    if (before) |b| b.next = job.next else self.first = job.next;
+                    if (self.last == job) self.last = before;
+                    return true;
+                }
+                before = one;
+            }
+            return false;
+        }
+
         fn takeJob(self: *Self) ?*Job {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -161,4 +178,36 @@ pub fn WorkerPoolOf(comptime IO: type) type {
             }
         }
     };
+}
+
+test "a job that has not begun is taken back without a wait for the others" {
+    const Pool = WorkerPoolOf(backend.RealIO);
+    const Item = struct {
+        job: Pool.Job = .{},
+        may_end: std.atomic.Value(bool) = .init(true),
+        began: std.atomic.Value(bool) = .init(false),
+
+        fn run(job: *Pool.Job, _: *Pool.Worker) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("job", job));
+            self.began.store(true, .release);
+            while (!self.may_end.load(.acquire)) std.Thread.yield() catch {};
+        }
+    };
+    const pool = try Pool.create(std.testing.allocator, 1);
+    var items: [4]Item = @splat(.{});
+    {
+        defer pool.destroy();
+        items[0].may_end.store(false, .release);
+        for (&items) |*item| try pool.submit(&item.job, Item.run);
+        while (!items[0].began.load(.acquire)) std.Thread.yield() catch {};
+
+        for ([_]usize{ 1, 3 }) |i| items[i].job.cancel();
+        items[3].job.reset();
+        try pool.submit(&items[3].job, Item.run);
+        items[0].may_end.store(true, .release);
+    }
+    for (&items, [_]bool{ true, false, true, true }) |*item, began| {
+        try std.testing.expect(item.job.isDone());
+        try std.testing.expectEqual(began, item.began.load(.acquire));
+    }
 }

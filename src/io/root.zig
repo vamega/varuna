@@ -29,6 +29,7 @@ pub const have = @import("have.zig");
 pub const peer_policy = @import("peer_policy.zig");
 pub const utp_handler = @import("utp_handler.zig");
 pub const hasher = @import("hasher.zig");
+pub const worker_pool = @import("worker_pool.zig");
 pub const http_parse = @import("http_parse.zig");
 pub const http_chunked = @import("http_chunked.zig");
 pub const http_executor = @import("http_executor.zig");

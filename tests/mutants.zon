@@ -1455,4 +1455,10 @@
         .old = "if (self.disable_trackers and !self.is_private) return false;\n            const now = Clock.realClock().now();\n            const scrape_interval",
         .new = "const now = Clock.realClock().now();\n            const scrape_interval",
     },
+    .{
+        .name = "cancelled-start-waits-for-others",
+        .file = "src/io/worker_pool.zig",
+        .old = "if (pool.withdraw(self)) return self.state.store(.done, .release);",
+        .new = "",
+    },
 }
