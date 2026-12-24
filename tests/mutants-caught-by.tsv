@@ -35,6 +35,7 @@ delete-files-before-saved	tests.all	restore_test.test.a kill during a removal de
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
 dht-always-starts-with-the-first	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
+dht-engine-used-after-exit	tests.all	event_loop_health_test.test.a DHT message that arrives during the exit does not reach the engine
 dht-future-search-counts	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-hybrid-saved-after-one-swarm	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-integration-makes-old-torrents-new	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
@@ -145,11 +146,19 @@ no-completed-after-recheck	tests.all	disk_failure_test.test.a download that ends
 no-padding-at-the-end	src.root	torrent.create.test.a torrent has padding only when it was asked for and has several files
 no-sync-at-exit	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 no-sync-at-pause	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
+old-padding-stays	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
+old-padding-stays-after-a-kill	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
+one-silence-drops-all-requests	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 one-tracker-takes-all-announces	tests.all	magnet_test.test.removing a tracker leaves the announce to another one alone
 outbound-infohash-unchecked	tests.all	peer_rules_test.test.a peer we dialed must answer with our info-hash
+padding-deleted-without-knowing-all-torrents	tests.all	restore_test.test.old padding files stay if a torrent is not restored
 padding-is-a-file	src.root	torrent.metainfo.test.padding files are not files
 padding-is-not-hashed	src.root	torrent.create.test.each file of a padded torrent starts at a piece
+padding-longer-than-a-piece-deleted	src.root	storage.manifest.test.the padding files of a torrent, without those that nobody should delete
 padding-not-zeroed	tests.all	padding_files_test.test.a peer gets pieces with padding, and does not write the padding
+padding-of-another-torrent-deleted	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
+padding-of-any-size-deleted	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
+padding-with-data-deleted	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
 page-cache-kept-after-disk-failure	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 pause-without-goodbye	tests.all	magnet_test.test.a tracker hears that a torrent was paused, before it hears that it runs again
 peer-length-in-pieces	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken
@@ -219,6 +228,8 @@ silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent
 silent-tracker-takes-all-slots	src.root	io.request_queue.test.servers take turns, and a silent one gets one request
 silent-utp-peer-keeps-slot	src.root	io.utp_handler.test.a uTP peer that connects and says nothing loses its slot
 simultaneous-mappings-leak	tests.all	io_backend_parity_test.test.two first reads of a file leave one mapping
+small-dht-bootstraps-all-the-time	tests.all	dht_few_nodes_test.test.a DHT with less than eight nodes is searched, and is not asked for more all the time
+small-dht-never-searched	tests.all	dht_few_nodes_test.test.a DHT with less than eight nodes is searched, and is not asked for more all the time
 smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-attr-missing-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-inverted	src.root	net.smart_ban.test.smart ban: records and matches block hashes for failed then passed piece
@@ -252,6 +263,7 @@ tracker-order-ignored	src.root	io.request_queue.test.requests with the same orde
 tracker-requests-in-one-pass	src.root	daemon.session_manager.test.torrents that are due together ask their trackers a part in each pass
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
+udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 unchoke-slowest	src.root	io.peer_policy.test.recalculateUnchokes unchokes top peers by download speed
 undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 unsent-request-keeps-block	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again

@@ -1,6 +1,7 @@
 const std = @import("std");
 const torrent_session_mod = @import("torrent_session.zig");
 const fs = @import("fs_compat");
+const manifest_mod = @import("../storage/manifest.zig");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
 const DefaultTorrentSession = torrent_session_mod.TorrentSession;
@@ -209,6 +210,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// The only writer of the resume DB. null without a `resume_db_path`.
         store_writer: ?*TorrentStoreWriter = null,
+        /// Some torrents of the resume DB are not in `sessions`, and nobody knows
+        /// their files.
+        has_unusable_torrents: bool = false,
         /// DHT searches since the last save. A crash loses them, and then those
         /// torrents have their next turn too early.
         unsaved_dht_searches: std.ArrayList(torrent_store.Change.Search) = .empty,
@@ -346,6 +350,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     defer self.allocator.free(restored.move_target);
                     self.adoptTorrent(restored) catch |err| {
                         log.warn("torrent {s} is not restored: {t}. It is still in the resume DB", .{ session.info_hash_hex, err });
+                        self.has_unusable_torrents = true;
                         self.queue_manager.removeTorrent(session.info_hash_hex);
                         _ = self.sessions.remove(&session.info_hash_hex);
                         session.deinit();
@@ -354,6 +359,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 },
                 // The restorer has logged why.
                 .unusable => |info_hash| {
+                    self.has_unusable_torrents = true;
                     _ = self.restoring.remove(info_hash);
                     self.queue_manager.removeTorrent(std.fmt.bytesToHex(info_hash, .lower));
                 },
@@ -1086,14 +1092,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (session.torrent_bytes.len == 0 and session.session == null) return null;
 
             var fallback_session: ?session_mod.Session = null;
-            defer if (fallback_session) |loaded| loaded.deinit(self.allocator);
+            defer if (fallback_session) |fallback| fallback.deinit(self.allocator);
 
-            const manifest_files_src = if (session.session) |loaded_session|
-                loaded_session.manifest.files
-            else blk: {
+            const loaded = if (session.session) |*loaded_session| loaded_session else blk: {
                 fallback_session = try session_mod.Session.loadForSeeding(self.allocator, session.torrent_bytes, session.save_path);
-                break :blk fallback_session.?.manifest.files;
+                break :blk &fallback_session.?;
             };
+            const manifest_files_src = loaded.manifest.files;
             if (manifest_files_src.len == 0) return null;
 
             const manifest_files = try self.allocator.alloc(DeleteJob.File, manifest_files_src.len);
@@ -1107,6 +1112,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const job = try DeleteJob.createForFiles(self.allocator, id, session.save_path, manifest_files);
             errdefer job.destroy();
+            if (loaded.metainfo.hasPadding() and session.torrent_bytes.len > 0) {
+                var arena: std.heap.ArenaAllocator = .init(self.allocator);
+                defer arena.deinit();
+                try job.addPadding(try manifest_mod.paddingFiles(arena.allocator(), session.torrent_bytes));
+            }
             try self.deleting.put(session.info_hash, {});
             errdefer _ = self.deleting.remove(session.info_hash);
             try self.delete_jobs.put(id, .{
@@ -1154,10 +1164,65 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     return;
                 },
             };
+            deletion.job.owner = .{ .context = self, .spare = spareSharedPadding };
             deletion.job.startOnEventLoop(null, null) catch |err| {
                 self.dropDeletionLocked(id);
                 std.log.err("failed to start delete job {d}: {s}", .{ id, @errorName(err) });
             };
+        }
+
+        /// See `DeleteJob.Owner`. Runs in `tickDeleteJobs`, with the mutex held.
+        fn spareSharedPadding(context: *anyopaque, job: *DeleteJob) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            // The files of some torrents are not known yet.
+            if (self.restorer != null) return false;
+            self.keepSharedPadding(job) catch |err| {
+                log.info("old padding files in {s} stay, because another torrent may have files there: {t}", .{ job.root, err });
+                for (job.padding) |*file| file.is_ours = false;
+            };
+            return true;
+        }
+
+        fn keepSharedPadding(self: *Self, job: *DeleteJob) !void {
+            if (self.has_unusable_torrents) return error.TorrentNotRestored;
+            var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var ours: std.StringHashMapUnmanaged(*DeleteJob.Padding) = .empty;
+            for (job.padding) |*file| {
+                if (file.is_ours) try ours.put(arena, try fs.path.resolve(arena, &.{ job.root, file.relative_path }), file);
+            }
+            const first = job.padding[0].relative_path;
+            const folder = try fs.path.resolve(arena, &.{ job.root, first[0..std.mem.findScalar(u8, first, '/').?] });
+
+            var buffer: [4 * fs.max_path_bytes]u8 = undefined;
+            var iter = self.sessions.valueIterator();
+            while (iter.next()) |entry| {
+                const session = entry.*;
+                const loaded = &(session.session orelse {
+                    // A magnet link has no files before its metadata is there.
+                    if (session.torrent_bytes.len == 0) continue;
+                    return error.TorrentNotLoaded;
+                });
+                for ([_][]const u8{ session.save_path, session.move_target }) |root| {
+                    if (root.len == 0 or loaded.manifest.files.len == 0) continue;
+                    var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
+                    // All files of a torrent are below one name, so most torrents
+                    // need only one comparison.
+                    const path = loaded.manifest.files[0].relative_path;
+                    const top = try fs.path.resolve(scratch.allocator(), &.{ root, path[0 .. std.mem.findScalar(u8, path, '/') orelse path.len] });
+                    if (!isInside(folder, top) and !isInside(top, folder)) continue;
+                    for (loaded.manifest.files) |file| {
+                        scratch.reset();
+                        const shared = ours.get(try fs.path.resolve(scratch.allocator(), &.{ root, file.relative_path })) orelse continue;
+                        shared.is_ours = false;
+                    }
+                }
+            }
+        }
+
+        fn isInside(path: []const u8, folder: []const u8) bool {
+            return std.mem.startsWith(u8, path, folder) and (path.len == folder.len or path[folder.len] == '/');
         }
 
         // ── Ban list management ──────────────────────────────

@@ -2,10 +2,11 @@
 //! so that a server that is down holds up nobody but itself:
 //!
 //! - Each server has its own line, and the servers take turns.
-//! - A server that has not answered yet gets one request at a time. Once it
+//! - A server that has not answered yet gets one request first. Once it
 //!   answers it gets up to `limit`.
-//! - When a request ends without a sign of life from the server, and no other
-//!   request got one meanwhile, all that wait for this server fail with it.
+//! - When a server cannot be reached, all that wait for it fail at once.
+//! - When it can be reached but does not answer, that may be about this one
+//!   torrent. So a few others are tried, and then the rest fail too.
 //! - Requests with the same `order` go to a server one after the other, as they
 //!   came: the next one starts when the one before has ended. Over two
 //!   connections a server could see them the other way round.
@@ -39,7 +40,30 @@ pub fn RequestQueueOf(comptime Job: type) type {
             active: u16 = 0,
             /// Signs of life since it came into the queue.
             answers: u32 = 0,
+            /// Requests without an answer since the last sign of life.
+            unanswered: u16 = 0,
+
+            pub fn answered(self: *Server) void {
+                self.answers +%= 1;
+                self.unanswered = 0;
+            }
+
+            /// A request got no answer. True if those that wait for the server
+            /// need not try.
+            pub fn notAnswered(self: *Server) bool {
+                self.unanswered += 1;
+                return self.unanswered >= max_unanswered;
+            }
+
+            /// One that has shown no life gets few at a time, because each of
+            /// them holds a slot until it times out.
+            fn room(self: *const Server, limit: u16) u16 {
+                if (self.answers > 0) return limit;
+                return if (self.unanswered > 0) @min(limit, max_unanswered - 1) else 1;
+            }
         };
+
+        const max_unanswered = 3;
 
         const Entry = struct {
             node: std.DoublyLinkedList.Node = .{},
@@ -94,7 +118,7 @@ pub fn RequestQueueOf(comptime Job: type) type {
             for (0..self.servers.items.len) |i| {
                 const at = (self.next + i) % self.servers.items.len;
                 const server = self.servers.items[at];
-                if (server.active >= if (server.answers > 0) self.limit else 1) continue;
+                if (server.active >= server.room(self.limit)) continue;
                 const entry = self.firstReady(server) orelse continue;
                 if (entry.job.order != 0) self.running.append(allocator, .{ .server = server, .order = entry.job.order }) catch return null;
                 const job = self.remove(allocator, entry);
@@ -189,7 +213,7 @@ test "servers take turns, and a silent one gets one request" {
     try testing.expectEqual(7, takeHandle(&queue));
     try testing.expectEqual(null, takeHandle(&queue));
 
-    b.server.answers += 1;
+    b.server.answered();
     try testing.expectEqual(5, takeHandle(&queue));
     try testing.expectEqual(null, takeHandle(&queue));
     queue.finished(testing.allocator, b.server, 0);
@@ -203,7 +227,7 @@ test "a server that answers does not go before the others" {
     for (4..6) |i| try addTestJob(&queue, "b", 1, i);
     for ([_]u64{ 1, 4, 2, 5, 3 }) |expected| {
         const turn = queue.take(testing.allocator).?;
-        turn.server.answers += 1;
+        turn.server.answered();
         try testing.expectEqual(expected, @backingInt(turn.job.handle));
     }
 }
@@ -230,7 +254,7 @@ test "requests with the same order go to a server one after the other" {
     }) |job| try queue.add(testing.allocator, job[0], 1, &.{ .handle = @fromBackingInt(job[1]), .order = job[2] });
 
     const first = queue.take(testing.allocator).?;
-    first.server.answers += 1;
+    first.server.answered();
     try testing.expectEqual(1, @backingInt(first.job.handle));
     // Another server does not wait for this one, nor does another order.
     try testing.expectEqual(3, takeHandle(&queue));

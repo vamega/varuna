@@ -81,23 +81,17 @@ pub const Header = struct {
     }
 };
 
-/// Selective ACK extension header. Follows immediately after the main
-/// header when extension == selective_ack. The bitmask indicates which
-/// packets after ack_nr+2 have been received (ack_nr+1 is implicitly
-/// not received -- that is the gap being NACKed).
-/// Maximum SACK bitmask size we are willing to accept on the wire.
-/// BEP 29 allows a u8 length, but the in-memory `bitmask` array is fixed
-/// at 32 bytes (256 sequence numbers). Anything larger is either a
-/// malformed peer or an adversarial input designed to trigger an
-/// out-of-bounds `@memcpy` panic in `SelectiveAck.decode`.
-pub const sack_bitmask_max: u8 = 32;
+/// How much of a received SACK bitmask is kept: enough for all packets that can
+/// be outstanding (`max_outbuf`). A longer one is valid, its rest is ignored.
+/// libtorrent writes as many bytes as its reorder buffer spans, not a multiple of
+/// four, and more than 32 when it misses an old packet.
+pub const sack_bitmask_max: u8 = 64;
 
 pub const SelectiveAck = struct {
     /// Next extension type.
     next_extension: Extension,
-    /// Bitmask length in bytes (must be a multiple of 4, BEP 29).
+    /// Bitmask length in bytes. BEP 29 asks for a multiple of 4, and we send that.
     len: u8,
-    /// Bitmask data (up to 32 bytes = 256 sequence numbers).
     bitmask: [sack_bitmask_max]u8 = @as([sack_bitmask_max]u8, @splat(0)),
 
     /// Minimum overhead: 2 bytes header + 4 bytes bitmask.
@@ -114,20 +108,13 @@ pub const SelectiveAck = struct {
     pub fn decode(buf: []const u8) ?SelectiveAck {
         if (buf.len < 2) return null;
         const len = buf[1];
-        // The on-wire `len` is u8, so up to 252 is "valid" per the
-        // length encoding alone, but the in-memory `bitmask` is only
-        // 32 bytes. A peer-controlled `len` of 36/40/.../252 (multiple
-        // of 4, > 32) would bypass the BEP 29 multiple-of-4 check and
-        // panic the `@memcpy` below with "index out of bounds". Cap to
-        // the local capacity. (Also defends `setBit`/`isAcked`, both
-        // of which compare `byte_idx >= self.len` against `bitmask[byte_idx]`.)
-        if (len == 0 or len > sack_bitmask_max or len % 4 != 0) return null;
+        if (len == 0) return null;
         if (buf.len < 2 + @as(usize, len)) return null;
         var sack = SelectiveAck{
             .next_extension = @fromBackingInt(@intCast(buf[0])),
-            .len = len,
+            .len = @min(len, sack_bitmask_max),
         };
-        @memcpy(sack.bitmask[0..len], buf[2 .. 2 + len]);
+        @memcpy(sack.bitmask[0..sack.len], buf[2..][0..sack.len]);
         return sack;
     }
 
@@ -152,7 +139,7 @@ pub const SelectiveAck = struct {
 
 /// SACK bitmask bytes carried by ACK packets we generate. Thirty-two bytes
 /// cover the full local reorder window (`ack_nr + 2` through `ack_nr + 257`).
-pub const ack_sack_bytes: u8 = sack_bitmask_max;
+pub const ack_sack_bytes: u8 = 32;
 pub const max_ack_size: usize = Header.size + 2 + ack_sack_bytes;
 
 /// Circular sequence number comparison (16-bit wrapping).
@@ -195,6 +182,14 @@ pub const default_recv_window: u32 = 1024 * 1024;
 const default_min_rto_us: u32 = 500_000; // 500 ms
 const max_rto_us: u32 = 60_000_000; // 60 s
 const initial_rto_us: u32 = 1_000_000; // 1 s
+/// How long a closed window stays without a probe. Nobody else may tell that it
+/// is open again: libtorrent sends no window update when its reader catches up.
+const max_probe_interval_us: u32 = 5_000_000;
+/// So many later packets arrived, or duplicate ACKs, that a packet counts as lost.
+const loss_threshold = 3;
+/// A window from a packet that seems older counts after all when the one we have
+/// is as old as this. The timestamps wrap around after 71 minutes.
+const window_lifetime_us: u32 = 10_000_000;
 pub const default_connect_timeout_us: u32 = 3_000_000; // 3 s, matching libtorrent's default
 
 /// Maximum payload size per uTP packet (MTU - IP - UDP - uTP header).
@@ -213,7 +208,8 @@ pub const OutPacket = struct {
     send_time_us: u32 = 0,
     retransmit_count: u8 = 0,
     acked: bool = false,
-    /// Whether this packet needs retransmission (set on timeout/loss detection).
+    /// Whether this packet counts as lost and waits to be sent again. It is not in
+    /// flight then.
     needs_resend: bool = false,
 
     pub fn datagram(self: *OutPacket) ?[]u8 {
@@ -262,6 +258,9 @@ pub const UtpSocket = struct {
 
     /// Remote peer's advertised receive window in bytes.
     peer_wnd_size: u32 = default_recv_window,
+    /// When the peer sent that, by its clock, and when it arrived, by ours.
+    peer_wnd_sent_us: u32 = 0,
+    peer_wnd_time_us: ?u32 = null,
 
     /// Our advertised receive window.
     recv_wnd_size: u32 = default_recv_window,
@@ -312,6 +311,20 @@ pub const UtpSocket = struct {
 
     /// Duplicate ACK counter for fast retransmit.
     dup_ack_count: u8 = 0,
+    /// The next sequence number when the congestion window was last cut for a loss.
+    /// Losses before it belong to the same event.
+    window_cut_at: ?u16 = null,
+
+    /// Since when we wait for an ACK of the first packet that is outstanding, or for
+    /// the peer to open its window. A timeout starts it again.
+    timer_start_us: u32 = 0,
+    /// Timeouts in a row without an ACK of something new.
+    timeouts: u8 = 0,
+    /// Those of them that count against the resend limit. While its window is
+    /// closed, a peer that answers is alive although it accepts nothing.
+    unanswered_timeouts: u8 = 0,
+    /// The window is closed, and one byte may go out to ask if it still is.
+    may_probe: bool = false,
 
     /// Timestamp of the last packet we sent.
     last_send_time_us: u32 = 0,
@@ -441,9 +454,7 @@ pub const UtpSocket = struct {
         // Update timestamps for delay measurement.
         self.last_recv_timestamp = hdr.timestamp_us;
         self.last_recv_time = now_us;
-        self.peer_wnd_size = hdr.wnd_size;
-
-        const ack_delay_us = hdr.timestamp_diff_us;
+        self.updatePeerWindow(hdr, now_us);
 
         switch (hdr.packet_type) {
             .st_reset => {
@@ -467,14 +478,14 @@ pub const UtpSocket = struct {
                     self.state = .connected;
                     self.connect_started_us = null;
                 }
-                self.processAck(hdr.ack_nr, sack, ack_delay_us, now_us);
+                self.processAck(hdr, sack, now_us);
                 return result;
             },
             .st_data => {
                 if (self.state != .connected and self.state != .fin_sent) return result;
 
                 // Process ACK piggy-backed on data.
-                self.processAck(hdr.ack_nr, sack, ack_delay_us, now_us);
+                self.processAck(hdr, sack, now_us);
 
                 // Check if this is the next expected sequence number.
                 if (hdr.seq_nr == self.ack_nr +% 1) {
@@ -496,7 +507,7 @@ pub const UtpSocket = struct {
             .st_fin => {
                 if (self.state != .connected) return result;
 
-                self.processAck(hdr.ack_nr, sack, ack_delay_us, now_us);
+                self.processAck(hdr, sack, now_us);
                 // Data sent before the FIN may still be missing. Then only ACK what
                 // we have: the peer sends the lost data and the FIN again.
                 if (hdr.seq_nr == self.ack_nr +% 1) {
@@ -624,15 +635,24 @@ pub const UtpSocket = struct {
         return hdr.encode();
     }
 
-    /// Returns estimated bytes currently in flight (unacknowledged).
-    pub fn bytesInFlight(self: *const UtpSocket) u32 {
-        var total: u32 = 0;
+    const Outstanding = struct { in_flight: u32 = 0, waits_for_resend: bool = false };
+
+    fn outstanding(self: *const UtpSocket) Outstanding {
+        var result: Outstanding = .{};
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
-            if (!pkt.acked) {
-                total += @as(u32, pkt.payload_len) + @as(u32, Header.size);
+            if (pkt.acked) continue;
+            if (pkt.needs_resend) {
+                result.waits_for_resend = true;
+            } else {
+                result.in_flight += @as(u32, pkt.payload_len) + @as(u32, Header.size);
             }
         }
-        return total;
+        return result;
+    }
+
+    /// Returns estimated bytes currently in flight (neither acknowledged nor lost).
+    pub fn bytesInFlight(self: *const UtpSocket) u32 {
+        return self.outstanding().in_flight;
     }
 
     /// Maximum DATA payload that can be packetized right now without
@@ -641,19 +661,28 @@ pub const UtpSocket = struct {
         if (self.state != .connected) return 0;
         if (@as(usize, self.outBufCount()) >= max_outbuf) return 0;
 
-        const bytes_in_flight = self.bytesInFlight();
+        const now_outstanding = self.outstanding();
+        // The peer needs those first, and they take the window too.
+        if (now_outstanding.waits_for_resend) return 0;
+        if (self.isWindowClosed()) return @intFromBool(self.may_probe and self.outBufCount() == 0);
         const effective_wnd = @min(self.ledbat.window(), self.peer_wnd_size);
-        if (bytes_in_flight >= effective_wnd) return 0;
+        if (now_outstanding.in_flight >= effective_wnd) return 0;
 
-        const available = effective_wnd - bytes_in_flight;
+        const available = effective_wnd - now_outstanding.in_flight;
         return @intCast(@min(@as(u32, max_payload), available));
     }
 
-    /// Check if a retransmission timeout has elapsed.
+    /// The peer has no space for the next packet that it needs.
+    fn isWindowClosed(self: *const UtpSocket) bool {
+        const needed = if (self.outBufCount() > 0) self.out_buf.items[self.out_buf_head].payload_len else 1;
+        return self.peer_wnd_size < needed;
+    }
+
+    /// Check if a retransmission timeout has elapsed. An idle connection has none.
     pub fn isTimedOut(self: *const UtpSocket, now_us: u32) bool {
-        if (self.last_send_time_us == 0) return false;
         if (self.state == .idle or self.state == .closed or self.state == .reset) return false;
-        return (now_us -% self.last_send_time_us) >= self.rto;
+        const waits = self.outBufCount() > 0 or (self.hasPendingSend() and self.isWindowClosed());
+        return waits and (now_us -% self.timer_start_us) >= self.rto;
     }
 
     /// True when an outbound SYN has not been confirmed inside the
@@ -672,26 +701,37 @@ pub const UtpSocket = struct {
     pub fn shouldCloseAfterTimeout(self: *UtpSocket) bool {
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
             if (pkt.acked) continue;
-            if (pkt.retransmit_count >= self.resendLimitForPacket(pkt)) return true;
+            return self.unanswered_timeouts >= self.resendLimitForPacket(pkt);
         }
-        return false;
+        // Only a probe is due.
+        return self.unanswered_timeouts >= self.settings.data_resends;
     }
 
     /// Handle a retransmission timeout event. Marks outstanding unacked
     /// packets for retransmission and applies exponential backoff.
-    pub fn handleTimeout(self: *UtpSocket) void {
+    pub fn handleTimeout(self: *UtpSocket, now_us: u32) void {
         if (self.shouldCloseAfterTimeout()) {
             self.timeout_close_pending = true;
             self.state = .reset;
             return;
         }
 
-        self.ledbat.onTimeout();
-        // Double the RTO (exponential backoff).
-        self.rto = @min(self.rto *| 2, max_rto_us);
+        const is_window_closed = self.isWindowClosed();
+        // A closed window is not congestion.
+        if (self.timeouts == 0 and !is_window_closed) self.ledbat.onTimeout();
+        self.timeouts +|= 1;
+        self.unanswered_timeouts +|= 1;
+        self.rto = @min(self.rto *| 2, if (is_window_closed) max_probe_interval_us else max_rto_us);
+        self.timer_start_us = now_us;
+        self.may_probe = is_window_closed;
+        self.dup_ack_count = 0;
+        self.window_cut_at = self.seq_nr;
+        self.markAllLost();
+    }
 
-        // Mark every outstanding packet. Congestion/window checks still govern
-        // how many retransmits are emitted on this tick.
+    /// Nothing of what we sent is in flight any more. `collectRetransmits` sends it
+    /// again as fast as the window allows.
+    fn markAllLost(self: *UtpSocket) void {
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
             if (!pkt.acked) {
                 pkt.needs_resend = true;
@@ -703,10 +743,18 @@ pub const UtpSocket = struct {
     /// packets written to `out`. Each entry is the packet buffer slice
     /// that should be re-sent over UDP.
     pub fn collectRetransmits(self: *UtpSocket, out: []RetransmitEntry, now_us: u32) u16 {
+        const window = @min(self.ledbat.window(), self.peer_wnd_size);
+        const now_outstanding = self.outstanding();
+        if (!now_outstanding.waits_for_resend) return 0;
+        var in_flight = now_outstanding.in_flight;
         var count: u16 = 0;
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
             if (count >= out.len) break;
             if (pkt.needs_resend and !pkt.acked) {
+                const size = @as(u32, pkt.payload_len) + @as(u32, Header.size);
+                // The first may always go: everything waits for it.
+                const is_first = pkt.seq_nr == self.out_seq_start;
+                if (!is_first and in_flight > 0 and in_flight + size > window) break;
                 if (pkt.datagram()) |buf| {
                     // Refresh mutable header fields before retransmitting so
                     // resent DATA carries current ACK/window state.
@@ -716,8 +764,10 @@ pub const UtpSocket = struct {
                     std.mem.writeInt(u16, buf[18..20], self.ack_nr, .big);
                     out[count] = .{ .data = buf, .seq_nr = pkt.seq_nr };
                     pkt.needs_resend = false;
-                    pkt.retransmit_count += 1;
+                    pkt.retransmit_count +|= 1;
                     pkt.send_time_us = now_us;
+                    if (is_first) self.timer_start_us = now_us;
+                    in_flight += size;
                     count += 1;
                 }
             }
@@ -730,66 +780,115 @@ pub const UtpSocket = struct {
 
     // ── Internal ─────────────────────────────────────────
 
-    fn processAck(self: *UtpSocket, ack_nr: u16, sack: ?SelectiveAck, delay_us: u32, now_us: u32) void {
+    /// Late packets must not bring back an old window: when it was closed, nothing
+    /// might open it again.
+    fn updatePeerWindow(self: *UtpSocket, hdr: Header, now_us: u32) void {
+        if (hdr.packet_type == .st_reset) return;
+        if (self.peer_wnd_time_us) |time| {
+            const is_older = @as(i32, @bitCast(hdr.timestamp_us -% self.peer_wnd_sent_us)) < 0;
+            if (is_older and now_us -% time < window_lifetime_us) return;
+        }
+        const was_closed = self.isWindowClosed();
+        self.peer_wnd_size = hdr.wnd_size;
+        self.peer_wnd_sent_us = hdr.timestamp_us;
+        self.peer_wnd_time_us = now_us;
+        if (self.isWindowClosed()) {
+            self.unanswered_timeouts = 0;
+        } else if (was_closed and self.timeouts > 0) {
+            // It dropped what we sent meanwhile, so do not wait for the timeout.
+            self.endBackoff();
+            self.timer_start_us = now_us;
+            self.markAllLost();
+        }
+    }
+
+    fn endBackoff(self: *UtpSocket) void {
+        self.timeouts = 0;
+        self.unanswered_timeouts = 0;
+        self.may_probe = false;
+        self.rto = self.estimatedRto();
+    }
+
+    fn processAck(self: *UtpSocket, hdr: Header, sack: ?SelectiveAck, now_us: u32) void {
+        const ack_nr = hdr.ack_nr;
+        // It cannot have what we have not sent.
+        if (seqLessThan(self.seq_nr -% 1, ack_nr)) return;
+
         // Walk through outbuf and mark acked packets.
         var newly_acked_bytes: u32 = 0;
-        var advanced = false;
+        var newest_send_time_us: u32 = 0;
+        var has_rtt = true;
+        for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
+            const is_acked = if (!seqLessThan(ack_nr, pkt.seq_nr))
+                true
+            else if (sack) |*s| is_acked: {
+                const bit_index = seqDiff(pkt.seq_nr, ack_nr +% 2);
+                break :is_acked bit_index >= 0 and s.isAcked(@intCast(bit_index));
+            } else break;
+            if (!is_acked or pkt.acked) continue;
 
-        while (self.outBufCount() > 0) {
-            var pkt = &self.out_buf.items[self.out_buf_head];
-
-            if (seqLessThan(ack_nr, pkt.seq_nr)) break;
-
-            // This packet is acknowledged.
-            if (!pkt.acked) {
-                pkt.acked = true;
-                newly_acked_bytes += @as(u32, pkt.payload_len) + @as(u32, Header.size);
-
-                // RTT sample (skip retransmitted packets per Karn's algorithm).
-                if (pkt.retransmit_count == 0) {
-                    self.updateRtt(now_us -% pkt.send_time_us);
-                }
-            }
-
+            pkt.acked = true;
+            newly_acked_bytes += @as(u32, pkt.payload_len) + @as(u32, Header.size);
+            // Karn: the answer to a packet that was sent twice tells nothing. The
+            // others in the same ACK may have waited for that one.
+            if (pkt.retransmit_count > 0 or pkt.needs_resend) has_rtt = false;
+            newest_send_time_us = pkt.send_time_us;
             // Free the owned packet buffer now that it is acked.
             pkt.deinit(self.packet_pool);
-
-            self.out_seq_start +%= 1;
-            self.out_buf_head += 1;
-            advanced = true;
         }
-        self.compactOutBuf();
-
-        if (sack) |s| {
-            for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
-                if (pkt.acked) continue;
-                const sack_offset = seqDiff(pkt.seq_nr, ack_nr +% 2);
-                if (sack_offset < 0) continue;
-                const bit_index: u16 = @intCast(sack_offset);
-                if (!s.isAcked(bit_index)) continue;
-
-                pkt.acked = true;
-                newly_acked_bytes += @as(u32, pkt.payload_len) + @as(u32, Header.size);
-                if (pkt.retransmit_count == 0) {
-                    self.updateRtt(now_us -% pkt.send_time_us);
-                }
-                pkt.deinit(self.packet_pool);
-            }
-        }
+        const first_unacked = self.out_seq_start;
+        self.dropAcked();
+        // An ACK of later packets does not start it again: when the first one is
+        // lost twice, only the timeout finds that.
+        if (self.out_seq_start != first_unacked) self.timer_start_us = now_us;
 
         if (newly_acked_bytes > 0) {
-            self.ledbat.onAck(newly_acked_bytes, delay_us, now_us);
+            if (has_rtt) self.updateRtt(now_us -% newest_send_time_us);
+            self.ledbat.onAck(newly_acked_bytes, hdr.timestamp_diff_us, now_us);
             self.dup_ack_count = 0;
-        } else if (advanced == false and self.outBufCount() > 0) {
-            // Duplicate ACK.
-            self.dup_ack_count += 1;
-            if (self.dup_ack_count >= 3) {
-                // Mark oldest unacked for fast retransmit.
-                self.out_buf.items[self.out_buf_head].needs_resend = true;
+            self.endBackoff();
+        } else if (hdr.packet_type == .st_state and self.outBufCount() > 0 and ack_nr +% 1 == self.out_seq_start) {
+            // DATA does not count: a peer that sends us a lot repeats its ACK in
+            // each packet, whatever happens to ours.
+            self.dup_ack_count +|= 1;
+        }
+        if (sack != null or self.dup_ack_count >= loss_threshold) self.detectLosses();
+    }
+
+    fn dropAcked(self: *UtpSocket) void {
+        while (self.outBufCount() > 0 and self.out_buf.items[self.out_buf_head].acked) {
+            self.out_seq_start +%= 1;
+            self.out_buf_head += 1;
+        }
+        self.compactOutBuf();
+        if (self.window_cut_at) |cut_at| {
+            if (!seqLessThan(self.out_seq_start, cut_at)) self.window_cut_at = null;
+        }
+    }
+
+    /// Find packets that later ones have overtaken. Each is sent again only once
+    /// for that; if it is lost once more, the timeout finds it.
+    fn detectLosses(self: *UtpSocket) void {
+        const packets = self.out_buf.items[self.out_buf_head..];
+        var arrived_later: u32 = 0;
+        var i = packets.len;
+        while (i > 0) {
+            i -= 1;
+            const pkt = &packets[i];
+            if (pkt.acked) {
+                arrived_later += 1;
+                continue;
+            }
+            const is_lost = arrived_later >= loss_threshold or (i == 0 and self.dup_ack_count >= loss_threshold);
+            if (!is_lost or pkt.needs_resend or pkt.retransmit_count > 0) continue;
+            pkt.needs_resend = true;
+            const is_same_event = if (self.window_cut_at) |cut_at| seqLessThan(pkt.seq_nr, cut_at) else false;
+            if (!is_same_event) {
                 self.ledbat.onLoss();
-                self.dup_ack_count = 0;
+                self.window_cut_at = self.seq_nr;
             }
         }
+        if (self.dup_ack_count >= loss_threshold) self.dup_ack_count = 0;
     }
 
     fn updateRtt(self: *UtpSocket, rtt_us: u32) void {
@@ -804,8 +903,13 @@ pub const UtpSocket = struct {
             self.srtt = @intCast((7 * @as(u64, self.srtt) + rtt_us) / 8);
         }
 
-        // RTO = SRTT + 4 * RTTVAR, clamped.
-        self.rto = @min(@max(self.srtt +| 4 *| self.rttvar, self.settings.minTimeoutUs()), max_rto_us);
+        self.rto = self.estimatedRto();
+    }
+
+    /// RTO = SRTT + 4 * RTTVAR, clamped.
+    fn estimatedRto(self: *const UtpSocket) u32 {
+        if (!self.rtt_initialized) return @max(initial_rto_us, self.settings.minTimeoutUs());
+        return @min(@max(self.srtt +| 4 *| self.rttvar, self.settings.minTimeoutUs()), max_rto_us);
     }
 
     pub fn makeAck(self: *UtpSocket, now_us: u32) [Header.size]u8 {
@@ -889,6 +993,7 @@ pub const UtpSocket = struct {
             self.out_buf.clearRetainingCapacity();
             self.out_buf_head = 0;
             self.out_seq_start = seq_nr;
+            self.timer_start_us = now_us;
         }
 
         const handle = try pool.alloc(header_data.len);
@@ -903,6 +1008,7 @@ pub const UtpSocket = struct {
             .send_time_us = now_us,
         };
         try self.out_buf.append(alloc, packet);
+        self.may_probe = false;
     }
 
     fn compactOutBuf(self: *UtpSocket) void {
@@ -1724,8 +1830,15 @@ test "timeout detection" {
     // timeout sweep. The test must put the socket in an "alive" state
     // for the timing comparison to actually run.
     sock.state = .connected;
-    sock.last_send_time_us = 1_000_000;
+    sock.allocator = std.testing.allocator;
+    var pool = try initTestPacketPool();
+    defer pool.deinit();
+    sock.packet_pool = &pool;
+    defer sock.deinit();
     sock.rto = 500_000;
+    // It waits for nothing.
+    try std.testing.expect(!sock.isTimedOut(1_600_000));
+    try sock.bufferSentPacket(1, &@as([Header.size]u8, @splat(0)), 0, 1_000_000);
 
     // Not timed out yet.
     try std.testing.expect(!sock.isTimedOut(1_400_000));
@@ -1767,8 +1880,8 @@ test "uTP selective ack decode edge cases" {
     try std.testing.expect(SelectiveAck.decode(&[_]u8{0}) == null);
     // len=0 (invalid)
     try std.testing.expect(SelectiveAck.decode(&[_]u8{ 0, 0 }) == null);
-    // len not multiple of 4
-    try std.testing.expect(SelectiveAck.decode(&[_]u8{ 0, 3, 0, 0, 0 }) == null);
+    // libtorrent sends any length.
+    try std.testing.expectEqual(3, SelectiveAck.decode(&[_]u8{ 0, 3, 0, 0, 0 }).?.len);
     // len=4 but buffer too short
     try std.testing.expect(SelectiveAck.decode(&[_]u8{ 0, 4, 0 }) == null);
     // Valid: len=4 with enough data
@@ -1885,7 +1998,7 @@ test "timeout marks oldest unacked packet for retransmission" {
     try sock.bufferSentPacket(10, &datagram, 50, 1_000_000);
 
     // Trigger timeout.
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
 
     try std.testing.expect(sock.outPacketForSeq(10).?.needs_resend);
 
@@ -1984,14 +2097,14 @@ test "SYN resend limit resets socket after configured retries" {
     var rng = Random.simRandom(0x510);
     _ = try sock.connect(&rng, 1_000_000);
 
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
     try std.testing.expect(!sock.timeout_close_pending);
 
     var entries: [1]RetransmitEntry = undefined;
     try std.testing.expectEqual(@as(u16, 1), sock.collectRetransmits(&entries, 2_000_000));
     try std.testing.expectEqual(@as(u8, 1), sock.outPacketForSeq(sock.out_seq_start).?.retransmit_count);
 
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
     try std.testing.expect(sock.timeout_close_pending);
     try std.testing.expectEqual(State.reset, sock.state);
 }
@@ -2011,14 +2124,14 @@ test "FIN resend limit resets socket after configured retries" {
 
     _ = try sock.createFinPacket(1_000_000);
 
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
     try std.testing.expect(!sock.timeout_close_pending);
 
     var entries: [1]RetransmitEntry = undefined;
     try std.testing.expectEqual(@as(u16, 1), sock.collectRetransmits(&entries, 2_000_000));
     try std.testing.expectEqual(@as(u8, 1), sock.outPacketForSeq(10).?.retransmit_count);
 
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
     try std.testing.expect(sock.timeout_close_pending);
     try std.testing.expectEqual(State.reset, sock.state);
 }
@@ -2042,14 +2155,14 @@ test "DATA resend limit resets socket after configured retries" {
     @memset(datagram[Header.size..], 0xaa);
     try sock.bufferSentPacket(10, &datagram, 100, 1_000_000);
 
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
     try std.testing.expect(!sock.timeout_close_pending);
 
     var entries: [1]RetransmitEntry = undefined;
     try std.testing.expectEqual(@as(u16, 1), sock.collectRetransmits(&entries, 2_000_000));
     try std.testing.expectEqual(@as(u8, 1), sock.outPacketForSeq(10).?.retransmit_count);
 
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
     try std.testing.expect(sock.timeout_close_pending);
     try std.testing.expectEqual(State.reset, sock.state);
 }
@@ -2066,7 +2179,7 @@ test "unconfirmed connect timeout uses original SYN timestamp" {
     _ = try sock.connect(&rng, 1_000_000);
     try std.testing.expect(!sock.unconfirmedConnectTimedOut(3_999_999));
 
-    sock.handleTimeout();
+    sock.handleTimeout(1_500_000);
     var entries: [1]RetransmitEntry = undefined;
     const count = sock.collectRetransmits(&entries, 2_000_000);
     try std.testing.expectEqual(@as(u16, 1), count);
@@ -2400,4 +2513,202 @@ test "bytesInFlight tracks actual payload sizes" {
     try sock.bufferSentPacket(10, &d, 100, 1_000_000);
 
     try std.testing.expectEqual(@as(u32, 100 + Header.size), sock.bytesInFlight());
+}
+
+// ── Loss and timeouts ─────────────────────────────────
+
+/// A connection that has sent `count` packets of 100 bytes, from 10 on, at 1 s.
+const TestSender = struct {
+    pool: UtpPacketPool,
+    sock: UtpSocket,
+
+    fn create(count: u16) !*TestSender {
+        const self = try std.testing.allocator.create(TestSender);
+        self.* = .{ .pool = try initTestPacketPool(), .sock = .{ .allocator = std.testing.allocator, .state = .connected, .recv_id = 41, .send_id = 42, .seq_nr = 10, .out_seq_start = 10, .ack_nr = 0 } };
+        self.sock.packet_pool = &self.pool;
+        self.sock.ledbat.cwnd = 100_000;
+        for (0..count) |_| try self.sock.bufferSentPacket(self.sock.seq_nr, &@as([Header.size + 100]u8, @splat(1)), 100, 1_000_000);
+        return self;
+    }
+
+    fn destroy(self: *TestSender) void {
+        self.sock.deinit();
+        self.pool.deinit();
+        std.testing.allocator.destroy(self);
+    }
+
+    const Ack = struct { ack_nr: u16, sacked: []const u16 = &.{}, at: u32, sent_at: ?u32 = null, window: u32 = 1 << 20, packet_type: PacketType = .st_state };
+
+    fn receive(self: *TestSender, ack: Ack) void {
+        var sack: SelectiveAck = .{ .next_extension = .none, .len = 4 };
+        for (ack.sacked) |seq_nr| sack.setBit(seq_nr -% ack.ack_nr -% 2);
+        _ = self.sock.processPacketWithSack(.{
+            .packet_type = ack.packet_type,
+            .extension = .none,
+            .connection_id = 41,
+            .timestamp_us = ack.sent_at orelse ack.at,
+            .timestamp_diff_us = 1000,
+            .wnd_size = ack.window,
+            .seq_nr = 1,
+            .ack_nr = ack.ack_nr,
+        }, if (ack.packet_type == .st_data) "x" else "", ack.at, if (ack.sacked.len > 0) sack else null);
+    }
+
+    /// What goes out again.
+    fn expectResent(self: *TestSender, now_us: u32, expected: []const u16) !void {
+        var entries: [16]RetransmitEntry = undefined;
+        var seq_nrs: [16]u16 = undefined;
+        const count = self.sock.collectRetransmits(&entries, now_us);
+        for (entries[0..count], seq_nrs[0..count]) |entry, *seq_nr| seq_nr.* = entry.seq_nr;
+        try std.testing.expectEqualSlices(u16, expected, seq_nrs[0..count]);
+    }
+};
+
+test "packets that later ones overtake are sent again once, and cut the window once" {
+    const sender = try TestSender.create(10);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    sender.receive(.{ .ack_nr = 9, .sacked = &.{ 11, 13 }, .at = 1_100_000 });
+    try sender.expectResent(1_100_000, &.{});
+    sender.receive(.{ .ack_nr = 9, .sacked = &.{ 11, 13, 14, 15 }, .at = 1_100_000 });
+    const window = sock.ledbat.window();
+    try std.testing.expect(window < 60_000);
+    try sender.expectResent(1_100_000, &.{ 10, 12 });
+    for (0..20) |_| sender.receive(.{ .ack_nr = 9, .sacked = &.{ 11, 13, 14, 15, 16 }, .at = 1_200_000 });
+    try sender.expectResent(1_200_000, &.{});
+    try std.testing.expect(sock.ledbat.window() >= window);
+}
+
+test "a packet that is lost twice waits for the timeout, though later ones arrive" {
+    const sender = try TestSender.create(10);
+    defer sender.destroy();
+    sender.receive(.{ .ack_nr = 9, .sacked = &.{ 11, 12, 13 }, .at = 1_100_000 });
+    try sender.expectResent(1_100_000, &.{10});
+    var now_us: u32 = 1_100_000;
+    for (14..19) |last| {
+        now_us += 90_000;
+        sender.receive(.{ .ack_nr = 9, .sacked = &.{ 11, 12, 13, @intCast(last) }, .at = now_us });
+        try std.testing.expect(!sender.sock.isTimedOut(now_us));
+    }
+    try std.testing.expect(sender.sock.isTimedOut(1_100_000 + sender.sock.rto));
+}
+
+test "duplicate ACKs do not use up the resends that a connection has" {
+    const sender = try TestSender.create(2);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    for (0..30) |i| {
+        sender.receive(.{ .ack_nr = 9, .at = 1_100_000 });
+        try sender.expectResent(1_100_000, if (i == loss_threshold - 1) &.{10} else &.{});
+    }
+    for (0..sock.settings.data_resends) |_| {
+        sock.handleTimeout(2_000_000);
+        try std.testing.expect(!sock.timeout_close_pending);
+        try sender.expectResent(2_000_000, &.{ 10, 11 });
+    }
+    sock.handleTimeout(2_000_000);
+    try std.testing.expect(sock.timeout_close_pending);
+}
+
+test "DATA from the peer is no duplicate ACK" {
+    const sender = try TestSender.create(2);
+    defer sender.destroy();
+    for (0..10) |_| sender.receive(.{ .ack_nr = 9, .at = 1_100_000, .packet_type = .st_data });
+    try sender.expectResent(1_100_000, &.{});
+}
+
+test "after a timeout, the window limits what is sent again" {
+    const sender = try TestSender.create(40);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    sock.handleTimeout(2_000_000);
+    try std.testing.expectEqual(0, sock.bytesInFlight());
+    try std.testing.expectEqual(0, sock.availablePayloadWindow());
+    try sender.expectResent(2_000_000, &.{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 });
+    // The others follow when those are acknowledged.
+    try sender.expectResent(2_000_000, &.{});
+    sender.receive(.{ .ack_nr = 12, .at = 2_100_000 });
+    try sender.expectResent(2_100_000, &.{ 21, 22, 23, 24, 25, 26 });
+}
+
+test "an ACK ends the backoff" {
+    const sender = try TestSender.create(2);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    for (0..3) |_| sock.handleTimeout(2_000_000);
+    try std.testing.expectEqual(8 * initial_rto_us, sock.rto);
+    sender.receive(.{ .ack_nr = 10, .at = 2_100_000 });
+    try std.testing.expectEqual(initial_rto_us, sock.rto);
+    for (0..sock.settings.data_resends) |_| sock.handleTimeout(3_000_000);
+    try std.testing.expect(!sock.timeout_close_pending);
+}
+
+test "an idle connection keeps its window" {
+    const sender = try TestSender.create(1);
+    defer sender.destroy();
+    sender.receive(.{ .ack_nr = 10, .at = 1_100_000 });
+    try std.testing.expect(!sender.sock.isTimedOut(500_000_000));
+}
+
+test "a packet that waited for another one gives no round-trip time" {
+    const sender = try TestSender.create(5);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    sock.updateRtt(100_000);
+    sender.receive(.{ .ack_nr = 9, .sacked = &.{ 11, 12, 13 }, .at = 1_100_000 });
+    try sender.expectResent(1_100_000, &.{10});
+    // The SACK for 14 was lost.
+    sender.receive(.{ .ack_nr = 14, .at = 9_000_000 });
+    try std.testing.expect(sock.srtt < 200_000);
+}
+
+test "an ACK for what we have not sent is ignored" {
+    const sender = try TestSender.create(2);
+    defer sender.destroy();
+    sender.receive(.{ .ack_nr = 12, .at = 1_100_000 });
+    try std.testing.expectEqual(2, sender.sock.outBufCount());
+    sender.receive(.{ .ack_nr = 11, .at = 1_100_000 });
+    try std.testing.expectEqual(0, sender.sock.outBufCount());
+}
+
+test "a late packet does not bring back an old window" {
+    const sender = try TestSender.create(1);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    sender.receive(.{ .ack_nr = 10, .at = 1_200_000, .window = 50_000 });
+    sender.receive(.{ .ack_nr = 9, .at = 1_210_000, .sent_at = 1_100_000, .window = 0 });
+    try std.testing.expectEqual(50_000, sock.peer_wnd_size);
+    // The clock of the peer may jump.
+    sender.receive(.{ .ack_nr = 10, .at = 1_200_000 + window_lifetime_us, .sent_at = 5, .window = 60_000 });
+    try std.testing.expectEqual(60_000, sock.peer_wnd_size);
+}
+
+test "a closed window is probed with one byte until it opens" {
+    const sender = try TestSender.create(1);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    sender.receive(.{ .ack_nr = 10, .at = 1_100_000, .window = 0 });
+    const window = sock.ledbat.window();
+    _ = try sock.queueSendBytes("something");
+    try std.testing.expectEqual(0, sock.availablePayloadWindow());
+    var now_us: u32 = 1_100_000;
+    for (0..10) |i| {
+        now_us += sock.rto;
+        try std.testing.expect(sock.isTimedOut(now_us));
+        sock.handleTimeout(now_us);
+        try std.testing.expect(sock.rto <= max_probe_interval_us);
+        if (i == 0) {
+            try std.testing.expectEqual(1, sock.availablePayloadWindow());
+            try sock.bufferSentPacket(11, &@as([Header.size + 1]u8, @splat(1)), 1, now_us);
+            sock.consumePendingSend(1);
+            try std.testing.expectEqual(0, sock.availablePayloadWindow());
+        } else try sender.expectResent(now_us, &.{11});
+        // The peer is alive, so this may go on.
+        sender.receive(.{ .ack_nr = 10, .at = now_us, .window = 0 });
+    }
+    try std.testing.expect(!sock.timeout_close_pending);
+    try std.testing.expectEqual(window, sock.ledbat.window());
+    // The byte that it dropped goes at once.
+    sender.receive(.{ .ack_nr = 10, .at = now_us + 1000, .window = 50_000 });
+    try sender.expectResent(now_us + 1000, &.{11});
 }

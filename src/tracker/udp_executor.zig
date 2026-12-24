@@ -214,14 +214,18 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 scraping, // BEP 15 scrape
             };
 
-            /// The request failed because the tracker cannot be reached or says
-            /// nothing. Nothing is wrong with the request, or on this side.
-            fn isSilent(self: *const RequestSlot, err: anyerror) bool {
+            /// The tracker cannot be reached, or has not answered a few requests
+            /// now. Nothing is wrong with the request, or on this side.
+            fn showsServerDown(self: *const RequestSlot, err: anyerror) bool {
                 const server = self.server orelse return false;
                 if (server.answers != self.answers_before) return false;
                 return switch (err) {
                     error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory => false,
-                    else => true,
+                    else => switch (self.state) {
+                        // It gave a connection id to an earlier request.
+                        .announcing, .scraping => server.notAnswered(),
+                        else => true,
+                    },
                 };
             }
 
@@ -860,7 +864,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
 
             slot.recv_len = n;
-            if (slot.server) |server| server.answers +%= 1;
+            if (slot.server) |server| server.answered();
 
             // Check for error response
             if (udp.isErrorResponse(slot.recv_buf[0..n])) {
@@ -1011,7 +1015,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
             if (slot.state == .free or slot.state == .closing) return;
 
-            const server_is_down = if (result.err) |err| slot.isSilent(err) else false;
+            const server_is_down = if (result.err) |err| slot.showsServerDown(err) else false;
             slot.state = .closing;
             // `result` may point into `recv_buf`, so report before closing.
             var report = result;
