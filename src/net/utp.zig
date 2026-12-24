@@ -2673,18 +2673,16 @@ test "an ACK ends the backoff" {
 }
 
 test "a snapshot shows what a stalled connection waits for" {
-    var sock: UtpSocket = .{ .allocator = std.testing.allocator, .state = .connected, .seq_nr = 7, .out_seq_start = 7, .ack_nr = 3, .last_recv_time = 1_000_000 };
-    defer sock.deinit();
-    for (0..2) |_| {
-        const header = sock.createDataPacket(10, 2_000_000).?;
-        try sock.bufferSentPacket(sock.seq_nr -% 1, &(header ++ @as([10]u8, @splat(1))), 10, 2_000_000);
-    }
-    sock.peer_wnd_size = 1234;
+    const sender = try TestSender.create(2);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    sender.receive(.{ .ack_nr = 9, .at = 1_000_000, .window = 1234 });
+    sock.ack_nr = 3;
     sock.handleTimeout(5_000_000);
     try std.testing.expectEqual(UtpSocket.Snapshot{
         .state = .connected,
-        .next_seq = 9,
-        .first_unacked = 7,
+        .next_seq = 12,
+        .first_unacked = 10,
         .taken_seq = 3,
         .peer_window = 1234,
         .timeouts = 1,
