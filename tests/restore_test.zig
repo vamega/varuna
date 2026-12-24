@@ -2212,3 +2212,76 @@ test "categories and tags that cannot be read stop the start and stay on the tor
     try testing.expectEqualStrings("films", stats.category);
     try testing.expectEqualStrings("a", stats.tags);
 }
+
+test "the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt" {
+    const merkle = varuna.torrent.merkle;
+    const size = 16 * 1024;
+    const file_pieces = 4;
+    for ([_]enum { kill, exit, pause }{ .kill, .exit, .pause }) |ending| {
+        errdefer std.debug.print("ending: {t}\n", .{ending});
+        var world = try World.init();
+        defer world.deinit();
+        const arena = world.arena.allocator();
+
+        const data = try arena.alloc(u8, 2 * file_pieces * size);
+        for (data, 0..) |*byte, i| byte.* = @truncate(i * 31 >> 3);
+        var hashes: [2][file_pieces][32]u8 = undefined;
+        var roots: [2][32]u8 = undefined;
+        for (&hashes, &roots, 0..) |*layer, *root, file| {
+            for (layer, 0..) |*hash, i| hash.* = merkle.hashLeaf(data[(file * file_pieces + i) * size ..][0..size]);
+            root.* = merkle.hashPair(merkle.hashPair(layer[0], layer[1]), merkle.hashPair(layer[2], layer[3]));
+        }
+        const info = try std.fmt.allocPrint(arena, "d9:file treed1:ad0:d6:lengthi65536e11:pieces root32:{s}ee1:bd0:d6:lengthi65536e11:pieces root32:{s}eee4:name2:v212:piece lengthi16384ee", .{ &roots[0], &roots[1] });
+        const metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info});
+        var hash_v2: [32]u8 = undefined;
+        varuna.crypto.Sha256.hash(info, &hash_v2, .{});
+        const info_hash = hash_v2[0..20].*;
+        const hex = std.fmt.bytesToHex(info_hash, .lower);
+        try world.tmp.dir.makePath("data/v2");
+        try world.tmp.dir.writeFile(.{ .sub_path = "data/v2/a", .data = data[0 .. file_pieces * size] });
+        try world.tmp.dir.writeFile(.{ .sub_path = "data/v2/b", .data = data[file_pieces * size ..] });
+        try world.apply(&.{ .{ .add = .{ .torrent = .{
+            .info_hash = info_hash,
+            .source = .{ .metainfo = metainfo },
+            .name = "v2",
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .run_state = .running,
+            .files_created = true,
+        } } }, .{ .pieces_added = .{ .info_hash = info_hash, .pieces = &.{0} } } });
+
+        var daemon = try Daemon.start(&world);
+        try daemon.settle();
+        var session = daemon.sm.sessions.get(&hex).?;
+        const id = session.torrent_id_in_shared.?;
+        const missing = daemon.el.getTorrentContext(id).?.missing_hashes.?;
+        missing.store(.{ .file_index = 0, .first = 0 }, &hashes[0]);
+        // After a kill, only what was saved during the download counts.
+        if (ending == .kill) missing.store(.{ .file_index = 1, .first = 0 }, &hashes[1]);
+        _ = session.piece_tracker.?.completePiece(1, size);
+        try daemon.el.markPieceAwaitingDurability(id, 1);
+        switch (ending) {
+            .kill => {
+                session.persistNewCompletions();
+                daemon.sm.store_writer.?.flush();
+                daemon.kill();
+            },
+            .exit => daemon.stop(),
+            .pause => {
+                try daemon.sm.pauseTorrent(&hex);
+                try daemon.sm.resumeTorrent(&hex);
+            },
+        }
+        if (ending != .pause) daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        session = daemon.sm.sessions.get(&hex).?;
+        try testing.expectEqual(.downloading, session.state);
+        const tracker = &session.piece_tracker.?;
+        try testing.expectEqual(2, tracker.completedCount());
+        try testing.expect(tracker.isPieceComplete(0) and tracker.isPieceComplete(1));
+        const still_missing = daemon.el.getTorrentContext(session.torrent_id_in_shared.?).?.missing_hashes;
+        if (ending == .kill) try testing.expectEqual(null, still_missing) else try testing.expectEqual(hashes[0][1], try session.session.?.layout.v2PieceHash(1));
+        try testing.expectEqual(info_hash, session.info_hash);
+    }
+}

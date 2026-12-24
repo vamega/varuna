@@ -1011,8 +1011,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                         action = .recheck;
                     } else if (self.unverified_pieces) |*pieces| {
                         action = .recheck;
-                        // A v2 file is verified as a whole.
-                        if (self.session.?.layout.version != .v2) candidates = pieces;
+                        candidates = pieces;
                     } else {
                         // The resume DB is right about files that this torrent
                         // created, and a new torrent without files has no piece.
@@ -3228,6 +3227,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// torrent that is not attached to the event loop has none, and
         /// detaching saves what is left.
         pub fn persistNewCompletions(self: *Self) void {
+            self.saveHashes(.if_all_known);
             const sel = self.shared_event_loop orelse return;
             const tid = self.torrent_id_in_shared orelse return;
             sel.drainDurableResumePieces(tid, self.allocator, &self.unsaved_pieces) catch return;
@@ -3255,6 +3255,23 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (!self.save(.{ .transfer_stats = .{ .info_hash = self.info_hash, .totals = totals } })) return;
             self.saved_totals = totals;
             if (self.last_activity > 0) self.savePatch(.{ .last_activity = self.last_activity });
+        }
+
+        /// Puts the hashes of v2 pieces that peers gave into the .torrent file. The
+        /// next start needs them to check the pieces in doubt, and asks no peer.
+        pub fn saveHashes(self: *Self, when: enum { if_all_known, what_is_known }) void {
+            const sel = self.shared_event_loop orelse return;
+            const tc = sel.getTorrentContext(self.torrent_id_in_shared orelse return) orelse return;
+            const missing = tc.missing_hashes orelse return;
+            if (!missing.hasUnsaved()) return;
+            if (when == .if_all_known and missing.known.count < self.piece_count) return;
+            const bytes = missing.addToTorrent(self.allocator, self.torrent_bytes) catch |err| {
+                std.log.warn("torrent {s}: the hashes of its pieces are not saved: {t}", .{ self.info_hash_hex, err });
+                return;
+            };
+            self.allocator.free(self.torrent_bytes);
+            self.torrent_bytes = bytes;
+            self.savePatch(.{ .metainfo = bytes });
         }
 
         /// The pieces that finished shortly before a pause are on the disk now.
@@ -3332,6 +3349,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.torrent_id_in_shared) |tid| {
                 self.persistNewCompletions();
                 self.flushResume();
+                self.saveHashes(.what_is_known);
                 if (sel.getTorrentContext(tid)) |tc| self.noteUnverified(tc.pending_resume_durability.items);
                 const totals = sel.getSpeedStats(tid);
                 self.baseline_uploaded += totals.ul_total;

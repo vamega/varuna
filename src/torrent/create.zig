@@ -739,9 +739,9 @@ fn computeMultiFileMerkleRoots(
 /// Compute per-file piece layer data for the `piece layers` dictionary.
 /// Returns a list of (pieces_root, concatenated_sha256_hashes) pairs.
 /// Files with <= 1 piece are excluded from piece layers (their root IS the piece hash).
-const PieceLayerEntry = struct {
+pub const PieceLayerEntry = struct {
     pieces_root: [32]u8,
-    layer_data: []u8,
+    layer_data: []const u8,
 };
 
 fn computePieceLayers(
@@ -927,7 +927,7 @@ fn emitFileTreeMulti(
 /// Keys are the pieces_root hashes (32-byte binary), values are concatenated
 /// SHA-256 piece hashes. Only files with >= 2 pieces are included, and files
 /// with the same content once.
-fn emitPieceLayers(
+pub fn emitPieceLayers(
     allocator: std.mem.Allocator,
     output: *std.ArrayList(u8),
     entries: []const PieceLayerEntry,

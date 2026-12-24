@@ -3,6 +3,8 @@ const merkle = @import("merkle.zig");
 const Layout = @import("layout.zig").Layout;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const hash_exchange = @import("../net/hash_exchange.zig");
+const create = @import("create.zig");
+const Scanner = @import("../net/bencode_scanner.zig").BencodeScanner(error{InvalidBencode});
 
 /// The hashes of the pieces of a v2 torrent that came without them, in part or
 /// at all. Peers have them, and the roots of the files prove them.
@@ -15,6 +17,8 @@ pub const MissingHashes = struct {
     /// Nobody is asked for these. The last is the next.
     waiting: std.ArrayList(Range) = .empty,
     asked: std.ArrayList(Asked) = .empty,
+    /// How many were known when `addToTorrent` ran last.
+    saved_count: usize = 0,
 
     /// The hashes of one request.
     pub const Range = struct {
@@ -60,6 +64,7 @@ pub const MissingHashes = struct {
                 try self.waiting.append(allocator, .{ .file_index = @intCast(i), .first = first });
             }
         }
+        self.saved_count = self.known.count;
         return self;
     }
 
@@ -80,6 +85,47 @@ pub const MissingHashes = struct {
         const file = self.layout.files[file_index];
         for (file.first_piece..file.end_piece_exclusive) |piece| if (!self.known.has(@intCast(piece))) return null;
         return self.hashes[file.first_piece..file.end_piece_exclusive];
+    }
+
+    pub fn hasUnsaved(self: *const MissingHashes) bool {
+        return self.known.count > self.saved_count;
+    }
+
+    /// A copy of the .torrent file that has the hashes of each file of which all
+    /// are known. The info-hash stays the same. Without them a restart could not
+    /// check the pieces of an unfinished file.
+    pub fn addToTorrent(self: *MissingHashes, allocator: std.mem.Allocator, torrent_bytes: []const u8) ![]u8 {
+        var layers: std.ArrayList(create.PieceLayerEntry) = .empty;
+        defer layers.deinit(allocator);
+        for (self.layout.files, self.layout.v2_files.?, 0..) |file, v2_file, i| {
+            if (file.length <= self.layout.piece_length) continue;
+            const hashes = v2_file.piece_layer orelse self.ofFile(@intCast(i)) orelse continue;
+            try layers.append(allocator, .{ .pieces_root = v2_file.pieces_root, .layer_data = std.mem.sliceAsBytes(hashes) });
+        }
+
+        const name = "piece layers";
+        var result: std.ArrayList(u8) = .empty;
+        errdefer result.deinit(allocator);
+        try result.append(allocator, 'd');
+        var scanner: Scanner = .init(torrent_bytes);
+        try scanner.expectByte('d');
+        var is_added = false;
+        while (scanner.peek() != 'e') {
+            const start = scanner.pos;
+            const key = try scanner.parseBytes();
+            try scanner.skipValue();
+            // The keys are sorted.
+            if (!is_added and std.mem.order(u8, key, name) != .lt) {
+                try create.emitPieceLayers(allocator, &result, layers.items);
+                is_added = true;
+            }
+            if (!std.mem.eql(u8, key, name)) try result.appendSlice(allocator, torrent_bytes[start..scanner.pos]);
+        }
+        if (!is_added) try create.emitPieceLayers(allocator, &result, layers.items);
+        try result.append(allocator, 'e');
+        const bytes = try result.toOwnedSlice(allocator);
+        self.saved_count = self.known.count;
+        return bytes;
     }
 
     pub fn request(self: *const MissingHashes, range: Range) hash_exchange.Request {
@@ -222,4 +268,56 @@ test "each range of the missing hashes is asked for until it is there" {
     try std.testing.expectEqual(1100, missing.ofFile(0).?.len);
     try std.testing.expectEqual(1104, missing.known.count);
     try std.testing.expectEqual(null, try missing.takeFor(&all, 3, 20));
+}
+
+test "the hashes from peers go into the .torrent file" {
+    const allocator = std.testing.allocator;
+    const Session = @import("session.zig").Session;
+    const a = [_][32]u8{ @splat(1), @splat(2) };
+    const b = [_][32]u8{ @splat(3), @splat(4) };
+    const root_a = merkle.hashPair(a[0], a[1]);
+    const root_b = merkle.hashPair(b[0], b[1]);
+    const info = "4:infod9:file treed1:ad0:d6:lengthi32768e11:pieces root32:" ++ root_a ++ "ee1:bd0:d6:lengthi32768e11:pieces root32:" ++ root_b ++
+        "eee4:name1:t12:piece lengthi16384ee";
+    const torrents = [_][]const u8{
+        "d8:announce3:url" ++ info ++ "e",
+        "d8:announce3:url" ++ info ++ "12:piece layersde8:url-list0:e",
+        "d8:announce3:url" ++ info ++ "8:url-list0:e",
+    };
+    for (torrents) |bytes| {
+        const session: Session = try .load(allocator, bytes, "/srv");
+        defer session.deinit(allocator);
+        var missing = (try MissingHashes.init(allocator, &session.layout)).?;
+        defer missing.deinit();
+        try std.testing.expect(!missing.hasUnsaved());
+
+        // First only those of the second file.
+        missing.store(.{ .file_index = 1, .first = 0 }, &b);
+        try std.testing.expect(missing.hasUnsaved());
+        const half = try missing.addToTorrent(allocator, bytes);
+        defer allocator.free(half);
+        try std.testing.expect(!missing.hasUnsaved());
+        const second: Session = try .load(allocator, half, "/srv");
+        defer second.deinit(allocator);
+        try std.testing.expectEqual(session.metainfo.info_hash, second.metainfo.info_hash);
+        try std.testing.expectEqual(null, second.layout.v2_files.?[0].piece_layer);
+        try std.testing.expectEqual(b[1], try second.layout.v2PieceHash(3));
+
+        var rest = (try MissingHashes.init(allocator, &second.layout)).?;
+        defer rest.deinit();
+        try std.testing.expect(!rest.hasUnsaved());
+        rest.store(.{ .file_index = 0, .first = 0 }, &a);
+        const whole = try rest.addToTorrent(allocator, half);
+        defer allocator.free(whole);
+        const end = if (bytes.ptr == torrents[0].ptr) "e" else "8:url-list0:e";
+        const layer_a = "32:" ++ root_a ++ "64:" ++ a[0] ++ a[1];
+        const layer_b = "32:" ++ root_b ++ "64:" ++ b[0] ++ b[1];
+        const layers = if (std.mem.order(u8, &root_a, &root_b) == .lt) layer_a ++ layer_b else layer_b ++ layer_a;
+        const expected = try std.mem.concat(allocator, u8, &.{ "d8:announce3:url" ++ info ++ "12:piece layersd" ++ layers ++ "e", end });
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, whole);
+        const last: Session = try .load(allocator, whole, "/srv");
+        defer last.deinit(allocator);
+        try std.testing.expectEqual(null, try MissingHashes.init(allocator, &last.layout));
+    }
 }
