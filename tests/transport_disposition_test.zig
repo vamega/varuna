@@ -222,46 +222,7 @@ test "tcp_and_utp auto transport starts with tcp" {
     try std.testing.expectEqual(@as(u16, 1), activePeerCountByTransport(&el, .tcp));
 }
 
-test "silent utp connect falls back to tcp after connect timeout" {
-    const EL = event_loop_mod.EventLoopOf(SimIO);
-    const sim_io = try SimIO.init(std.testing.allocator, .{ .seed = 0x7471 });
-    var el = try EL.initBareWithIO(std.testing.allocator, sim_io, 0);
-    defer el.deinit();
-
-    const fake_udp_fd = posix.socket(
-        posix.AF.INET,
-        posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-        posix.IPPROTO.UDP,
-    ) catch |err| {
-        if (err == error.SystemResources) return error.SkipZigTest;
-        return err;
-    };
-    el.udp_fd = fake_udp_fd;
-    const mgr = try std.testing.allocator.create(UtpManager);
-    mgr.* = UtpManager.init(std.testing.allocator);
-    el.utp_manager = mgr;
-    el.clock = Clock.simAtMs(1000);
-    el.transport_disposition = TransportDisposition.tcp_and_utp;
-
-    const empty_fds = [_]posix.fd_t{};
-    const tid = try el.addTorrentContext(.{
-        .shared_fds = empty_fds[0..],
-        .info_hash = @as([20]u8, @splat(0x56)),
-        .peer_id = "-VR0001-test00000003".*,
-    });
-    const addr = try net.Address.parseIp4("127.0.0.1", 6883);
-
-    _ = try el.addUtpPeer(addr, tid);
-    try std.testing.expectEqual(@as(u16, 1), activePeerCountByTransport(&el, .utp));
-
-    el.clock.advanceMs(3000);
-    utp_handler.utpTick(&el);
-
-    try std.testing.expectEqual(@as(u16, 0), activePeerCountByTransport(&el, .utp));
-    try std.testing.expectEqual(@as(u16, 1), activePeerCountByTransport(&el, .tcp));
-}
-
-test "utp connect fallback is not starved by frequent ticks" {
+test "the time limit of a uTP connect holds with frequent ticks" {
     const EL = event_loop_mod.EventLoopOf(SimIO);
     const sim_io = try SimIO.init(std.testing.allocator, .{ .seed = 0x7472 });
     var el = try EL.initBareWithIO(std.testing.allocator, sim_io, 0);
@@ -302,7 +263,6 @@ test "utp connect fallback is not starved by frequent ticks" {
     }
 
     try std.testing.expectEqual(@as(u16, 0), activePeerCountByTransport(&el, .utp));
-    try std.testing.expectEqual(@as(u16, 1), activePeerCountByTransport(&el, .tcp));
 }
 
 test "outbound tcp peer connect carries a deadline" {

@@ -256,8 +256,7 @@ pub const Config = struct {
         /// Maximum number of simultaneous outbound connections (SYN queue protection).
         max_half_open: u32 = 50,
         /// TCP peer connect timeout in milliseconds. Applies to outbound
-        /// BitTorrent TCP peers, including TCP fallback after an unconfirmed
-        /// uTP connect. Default: 3 seconds.
+        /// BitTorrent TCP peers. Default: 3 seconds.
         peer_connect_timeout_ms: u32 = 3000,
         /// Global download speed limit in bytes/sec. 0 = unlimited.
         dl_limit: u64 = 0,
