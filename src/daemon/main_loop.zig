@@ -69,6 +69,7 @@ pub fn MainLoopOf(comptime IO: type) type {
             self.session_manager.tickRestore();
             self.session_manager.tickStarts();
             _ = self.session_manager.tickSessions();
+            self.session_manager.tickTorrentUrlFetches();
             // A download that became a seed frees a place in the queue.
             const now_ms = self.event_loop.clock.nowMs();
             if (@abs(now_ms - self.queue_checked_ms) >= 5 * std.time.ms_per_s) {

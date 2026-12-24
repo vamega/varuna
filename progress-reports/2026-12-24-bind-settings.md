@@ -49,4 +49,3 @@ says what holds now.
 
 - The default DNS backend cannot be bound.
 - `bind_device` also holds for the WebAPI, which makes it unreachable over `localhost`.
-- A torrent that is added by its URL while the VPN is down is not tried again.
