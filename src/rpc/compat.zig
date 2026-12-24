@@ -56,7 +56,8 @@ pub fn buildContentPath(allocator: std.mem.Allocator, save_path: []const u8, nam
 /// Build a magnet URI. `size` is left out if it is null.
 pub fn buildMagnetUri(
     allocator: std.mem.Allocator,
-    info_hash_hex: []const u8,
+    info_hash_v1: []const u8,
+    info_hash_v2: []const u8,
     name: []const u8,
     size: ?u64,
     trackers: []const []const u8,
@@ -65,7 +66,10 @@ pub fn buildMagnetUri(
     errdefer uri.deinit();
     const w = &uri.writer;
 
-    try w.print("magnet:?xt=urn:btih:{s}", .{info_hash_hex});
+    try w.writeAll("magnet:?");
+    if (info_hash_v1.len > 0) try w.print("xt=urn:btih:{s}", .{info_hash_v1});
+    if (info_hash_v1.len > 0 and info_hash_v2.len > 0) try w.writeByte('&');
+    if (info_hash_v2.len > 0) try w.print("xt=urn:btmh:1220{s}", .{info_hash_v2});
     if (name.len > 0) {
         try w.writeAll("&dn=");
         try http_text.percentEncode(w, name);
@@ -89,8 +93,12 @@ pub fn formatInfoHashV2(v2: ?[32]u8) ?[64]u8 {
 }
 
 /// Empty for a torrent that has only a v2 hash, which starts with its name.
-pub fn infoHashV1(info_hash_hex: *const [40]u8, v2_hex: []const u8) []const u8 {
-    return if (std.mem.startsWith(u8, v2_hex, info_hash_hex)) "" else info_hash_hex;
+/// `torrent` is a pointer to stats or properties.
+pub fn infoHashV1(torrent: anytype, buffer: *[40]u8) []const u8 {
+    const v2 = torrent.info_hash_v2 orelse return &torrent.info_hash_hex;
+    buffer.* = std.fmt.bytesToHex(torrent.info_hash_v1 orelse v2[0..20].*, .lower);
+    if (torrent.info_hash_v1 != null) return buffer;
+    return if (std.mem.eql(u8, buffer, &torrent.info_hash_hex)) "" else &torrent.info_hash_hex;
 }
 
 fn writeField(writer: anytype, key: []const u8, value: anytype) !void {
@@ -104,6 +112,7 @@ const TorrentJsonBody = struct {
     content_path: []const u8,
     root_path: []const u8,
     magnet_uri: []const u8,
+    infohash_v1: []const u8,
     infohash_v2: []const u8,
     time_active: i64,
     wanted_size: u64,
@@ -116,7 +125,7 @@ const TorrentJsonBody = struct {
         try writer.beginObject();
         try writeField(writer, "name", json_body.text(stat.name));
         try writeField(writer, "hash", stat.info_hash_hex[0..]);
-        try writeField(writer, "infohash_v1", infoHashV1(&stat.info_hash_hex, self.infohash_v2));
+        try writeField(writer, "infohash_v1", self.infohash_v1);
         try writeField(writer, "infohash_v2", self.infohash_v2);
         try writeField(writer, "state", torrentStateString(stat));
         // Varuna extension: why the torrent is in the "error" state.
@@ -212,11 +221,12 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
     defer allocator.free(root_path);
 
     const magnet_size = if (stat.has_metadata) stat.total_size else null;
-    const magnet_uri = try buildMagnetUri(allocator, &stat.info_hash_hex, stat.name, magnet_size, stat.trackers);
-    defer allocator.free(magnet_uri);
-
+    var v1_buffer: [40]u8 = undefined;
+    const v1_str = infoHashV1(&stat, &v1_buffer);
     const v2_hex = formatInfoHashV2(stat.info_hash_v2);
     const v2_str: []const u8 = if (v2_hex) |*hex| hex else "";
+    const magnet_uri = try buildMagnetUri(allocator, v1_str, v2_str, stat.name, magnet_size, stat.trackers);
+    defer allocator.free(magnet_uri);
 
     try json_body.append(allocator, json, TorrentJsonBody{
         .stat = stat,
@@ -224,6 +234,7 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
         .content_path = content_path,
         .root_path = root_path,
         .magnet_uri = magnet_uri,
+        .infohash_v1 = v1_str,
         .infohash_v2 = v2_str,
         .time_active = time_active,
         .wanted_size = size,
@@ -319,7 +330,7 @@ test "buildContentPath is empty without a name" {
 test "buildMagnetUri generates valid magnet link" {
     const allocator = std.testing.allocator;
     const hash_hex = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
-    const uri = try buildMagnetUri(allocator, hash_hex, "Test File", 5, &.{ "http://tracker.example.com/announce", "udp://b" });
+    const uri = try buildMagnetUri(allocator, hash_hex, "", "Test File", 5, &.{ "http://tracker.example.com/announce", "udp://b" });
     defer allocator.free(uri);
 
     try std.testing.expect(std.mem.startsWith(u8, uri, "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709"));
@@ -330,7 +341,7 @@ test "buildMagnetUri generates valid magnet link" {
 test "buildMagnetUri without tracker" {
     const allocator = std.testing.allocator;
     const hash_hex = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
-    const uri = try buildMagnetUri(allocator, hash_hex, "Test", null, &.{});
+    const uri = try buildMagnetUri(allocator, hash_hex, "", "Test", null, &.{});
     defer allocator.free(uri);
 
     try std.testing.expectEqualStrings("magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709&dn=Test", uri);

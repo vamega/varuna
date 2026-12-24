@@ -50,6 +50,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         allocator: std.mem.Allocator,
         io: *IO,
         info_hash: [20]u8,
+        /// If the metadata must have this hash, of which `info_hash` is the start.
+        info_hash_v2: ?[32]u8 = null,
         peer_id: [20]u8,
         port: u16,
         is_private: bool,
@@ -502,6 +504,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 .is_plaintext = is_plaintext,
                 .assembler = .init(self.allocator, self.info_hash),
             };
+            slot.assembler.?.expected_hash_v2 = self.info_hash_v2;
             self.active_slots += 1;
 
             // Allocate buffers up front so they're guaranteed available

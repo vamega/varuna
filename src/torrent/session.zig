@@ -338,7 +338,7 @@ test "loadPiecesForRecheck restores the hash table from torrent_bytes" {
 
 test "pure v2 sessions have no piece hashes regardless of load mode" {
     const pr = @as([32]u8, @splat(0xAA));
-    const input = "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee4:name4:test12:piece lengthi16384eee";
+    const input = "d4:infod9:file treed8:test.bind0:d6:lengthi5e11:pieces root32:" ++ pr ++ "eee12:meta versioni2e4:name4:test12:piece lengthi16384eee";
 
     var sess = try Session.loadForDownload(std.testing.allocator, input, "/srv/torrents");
     defer sess.deinit(std.testing.allocator);

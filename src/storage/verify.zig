@@ -22,7 +22,39 @@ pub const RecheckState = struct {
 pub const HashType = enum {
     sha1, // v1: SHA-1 (20 bytes)
     sha256, // v2: SHA-256 (32 bytes)
+    both, // hybrid
 };
+
+pub const Check = struct {
+    valid: bool,
+    /// Only one of the two hashes of a hybrid torrent is right. Then the data is
+    /// what a creator hashed, and no peer can send a better piece.
+    is_contradiction: bool = false,
+    actual_hash_v2: [32]u8 = @splat(0),
+};
+
+/// Compares `data` with what a `PiecePlan` or `Hasher.Job` expects.
+pub fn checkPiece(data: []const u8, expected: anytype) Check {
+    const v1_right = expected.hash_type != .sha256 and right: {
+        var actual: [20]u8 = undefined;
+        Sha1.hash(data, &actual, .{});
+        break :right std.mem.eql(u8, &actual, &expected.expected_hash);
+    };
+    if (expected.hash_type == .sha1) return .{ .valid = v1_right };
+
+    const v2_length = if (expected.hash_type == .both) expected.v2_length else data.len;
+    const actual_v2 = torrent.merkle.pieceHash(data[0..v2_length], expected.v2_leaf_count);
+    const v2_right = std.mem.eql(u8, &actual_v2, &expected.expected_hash_v2);
+    if (expected.hash_type == .sha256) return .{ .valid = v2_right, .actual_hash_v2 = actual_v2 };
+
+    // The v2 hash does not cover the padding, so a peer can spoil the v1 hash alone.
+    const is_spoiled = v2_right and !std.mem.allEqual(u8, data[v2_length..], 0);
+    return .{
+        .valid = v1_right and v2_right,
+        .is_contradiction = v1_right != v2_right and !is_spoiled,
+        .actual_hash_v2 = actual_v2,
+    };
+}
 
 pub const PiecePlan = struct {
     piece_index: u32,
@@ -34,6 +66,8 @@ pub const PiecePlan = struct {
     spans_owned: bool = true,
     /// See `merkle.pieceHash`.
     v2_leaf_count: u32 = 1,
+    /// See `Layout.v2Length`. Only for `both`.
+    v2_length: u32 = 0,
     /// True when only the root of the whole v2 file is known, so that its
     /// pieces are accepted together. `expected_hash_v2` is the root then.
     requires_v2_merkle_verification: bool = false,
@@ -138,7 +172,8 @@ pub fn planPieceVerificationWithScratch(
         };
     }
 
-    // v1 or hybrid: use v1 SHA-1 hashes
+    // The v2 hash is not known for a large file from a magnet link.
+    const v2_hash = if (version == .hybrid) try session.layout.v2PieceHash(piece_index) else null;
     const piece_hash = try session.layout.pieceHash(piece_index);
     var expected_hash: [20]u8 = undefined;
     @memcpy(expected_hash[0..], piece_hash);
@@ -147,6 +182,10 @@ pub fn planPieceVerificationWithScratch(
         .piece_index = piece_spans.piece_index,
         .piece_length = piece_spans.piece_length,
         .expected_hash = expected_hash,
+        .expected_hash_v2 = v2_hash orelse @splat(0),
+        .hash_type = if (v2_hash != null) .both else .sha1,
+        .v2_leaf_count = if (v2_hash != null) try session.layout.v2LeafCount(piece_index) else 1,
+        .v2_length = if (v2_hash != null) try session.layout.v2Length(piece_index) else 0,
         .spans = piece_spans.spans,
         .spans_owned = piece_spans.spans_owned,
     };
@@ -169,15 +208,9 @@ pub fn verifyPieceBuffer(plan: PiecePlan, piece_data: []const u8) !bool {
         return error.InvalidPieceDataLength;
     }
 
-    if (plan.hash_type == .sha256) {
-        if (plan.requires_v2_merkle_verification) return error.DeferredMerkleVerificationRequired;
-        const actual = torrent.merkle.pieceHash(piece_data, plan.v2_leaf_count);
-        return std.mem.eql(u8, &actual, &plan.expected_hash_v2);
-    }
-
-    var actual: [20]u8 = undefined;
-    Sha1.hash(piece_data, &actual, .{});
-    return std.mem.eql(u8, actual[0..], plan.expected_hash[0..]);
+    if (plan.requires_v2_merkle_verification) return error.DeferredMerkleVerificationRequired;
+    const check = checkPiece(piece_data, plan);
+    return if (check.is_contradiction) error.ContradictoryHashes else check.valid;
 }
 
 /// Whether these are the hashes of all pieces of the file with this root.
@@ -487,7 +520,7 @@ fn buildV2PlanTestTorrent(
     try buf.print(allocator, "{d}", .{total_len});
     try buf.appendSlice(allocator, "e11:pieces root32:");
     try buf.appendSlice(allocator, &pieces_root);
-    try buf.appendSlice(allocator, "eee4:name");
+    try buf.appendSlice(allocator, "eee12:meta versioni2e4:name");
     try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi");
     try buf.print(allocator, "{d}", .{piece_len});
@@ -498,7 +531,7 @@ fn buildV2PlanTestTorrent(
 
 test "plan verification for v2 multi-piece file exposes deferred Merkle marker" {
     const pieces_root = @as([32]u8, @splat(0xA7));
-    const input = try buildV2PlanTestTorrent(std.testing.allocator, pieces_root, "plan.bin", 8, 4);
+    const input = try buildV2PlanTestTorrent(std.testing.allocator, pieces_root, "plan.bin", 32 * 1024, 16 * 1024);
     defer std.testing.allocator.free(input);
 
     const loaded = try torrent.session.Session.load(std.testing.allocator, input, "/srv/torrents");

@@ -334,8 +334,11 @@ pub fn generate(w: *World.World, index: usize, trackers: []const []const u8, nam
     out.append(gpa, 'e') catch @panic("OOM");
 
     var magnet: std.ArrayList(u8) = .empty;
-    magnet.print(gpa, "magnet:?xt=urn:btih:{s}", .{hex}) catch @panic("OOM");
-    // The multihash of SHA-256 (BEP 52).
+    // A multihash of SHA-256 is the only hash in the link of a v2 torrent (BEP 52).
+    if (version == .v2)
+        magnet.print(gpa, "magnet:?xt=urn:btmh:1220{x}", .{&sha256}) catch @panic("OOM")
+    else
+        magnet.print(gpa, "magnet:?xt=urn:btih:{s}", .{hex}) catch @panic("OOM");
     if (version == .hybrid and r.boolean()) magnet.print(gpa, "&xt=urn:btmh:1220{x}", .{&sha256}) catch @panic("OOM");
     magnet.appendSlice(gpa, "&dn=") catch @panic("OOM");
     percent(&magnet, name);

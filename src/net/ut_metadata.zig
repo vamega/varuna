@@ -2,6 +2,7 @@ const std = @import("std");
 const bencode = @import("../torrent/bencode.zig");
 const bencode_encode = @import("../torrent/bencode_encode.zig");
 const Sha1 = @import("../crypto/root.zig").Sha1;
+const Sha256 = @import("../crypto/root.zig").Sha256;
 
 /// BEP 9: Extension for Peers to Send Metadata Files (ut_metadata).
 ///
@@ -176,6 +177,8 @@ const Scanner = @import("bencode_scanner.zig").BencodeScanner(error{InvalidMessa
 pub const MetadataAssembler = struct {
     allocator: std.mem.Allocator,
     expected_hash: [20]u8,
+    /// Checked instead of `expected_hash`, for a link with only a v2 hash.
+    expected_hash_v2: ?[32]u8 = null,
     total_size: u32 = 0,
     piece_count: u32 = 0,
     buffer: ?[]u8 = null,
@@ -271,12 +274,16 @@ pub const MetadataAssembler = struct {
 
         const buf = self.buffer orelse return error.MetadataIncomplete;
 
-        var digest: [20]u8 = undefined;
-        Sha1.hash(buf[0..self.total_size], &digest, .{});
-
-        if (!std.mem.eql(u8, &digest, &self.expected_hash)) {
-            return error.InfoHashMismatch;
-        }
+        const is_right = if (self.expected_hash_v2) |expected| right: {
+            var digest: [32]u8 = undefined;
+            Sha256.hash(buf[0..self.total_size], &digest, .{});
+            break :right std.mem.eql(u8, &digest, &expected);
+        } else right: {
+            var digest: [20]u8 = undefined;
+            Sha1.hash(buf[0..self.total_size], &digest, .{});
+            break :right std.mem.eql(u8, &digest, &self.expected_hash);
+        };
+        if (!is_right) return error.InfoHashMismatch;
 
         return buf[0..self.total_size];
     }
@@ -490,4 +497,19 @@ test "decode rejects deeply-nested adversarial bencode" {
         error.InvalidMessage,
         decode(std.testing.allocator, &buf),
     );
+}
+
+test "the metadata of a link with a v2 hash is checked with SHA-256" {
+    var assembler = MetadataAssembler.init(std.testing.allocator, @splat(0));
+    defer assembler.deinit();
+    try assembler.setSize(5);
+    _ = try assembler.addPiece(0, "hello");
+    var hash: [32]u8 = undefined;
+    Sha256.hash("hello", &hash, .{});
+    assembler.expected_hash_v2 = hash;
+    try std.testing.expectEqualStrings("hello", try assembler.verify());
+    // Also beyond the 20 bytes that peers and trackers see.
+    hash[31] ^= 1;
+    assembler.expected_hash_v2 = hash;
+    try std.testing.expectError(error.InfoHashMismatch, assembler.verify());
 }

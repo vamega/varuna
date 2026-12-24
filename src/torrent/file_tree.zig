@@ -47,8 +47,12 @@ fn walkFileTree(
     path_stack: *std.ArrayList([]const u8),
     files: *std.ArrayList(metainfo.V2File),
 ) !void {
-    for (entries) |entry| {
+    for (entries, 0..) |entry, index| {
+        // The order of the names is that of the files. No name comes twice.
+        if (index > 0 and !std.mem.lessThan(u8, entries[index - 1].key, entry.key)) return error.UnsortedFileTree;
         if (entry.key.len == 0) {
+            // It has a name, and is not a folder too.
+            if (path_stack.items.len == 0 or entries.len != 1) return error.InvalidFileTreeEntry;
             // Empty-string key: this is a file leaf marker.
             // The value is a dict containing "length" and optionally "pieces root".
             const file_dict = switch (entry.value) {
@@ -56,7 +60,12 @@ fn walkFileTree(
                 else => return error.InvalidFileTreeEntry,
             };
 
-            const length = blk: {
+            const attributes = if (bencode.dictGet(file_dict, "attr")) |attr| (if (attr == .bytes) attr.bytes else "") else "";
+            // Each file begins with a piece anyway.
+            if (std.mem.findScalar(u8, attributes, 'p') != null) return error.PaddingInFileTree;
+            const is_link = std.mem.findScalar(u8, attributes, 'l') != null;
+
+            const length = if (is_link) 0 else blk: {
                 const v = bencode.dictGet(file_dict, "length") orelse return error.MissingFileLength;
                 break :blk switch (v) {
                     .integer => |i| {
@@ -77,9 +86,8 @@ fn walkFileTree(
                 };
                 if (pr_bytes.len != 32) return error.InvalidPiecesRootLength;
                 @memcpy(&pieces_root, pr_bytes);
-            } else if (length > 0) {
-                return error.MissingPiecesRoot;
             }
+            if (length > 0 and std.mem.allEqual(u8, &pieces_root, 0)) return error.MissingPiecesRoot;
 
             // Build the path from the stack (excluding the empty-string key)
             const path = try allocator.alloc([]const u8, path_stack.items.len);
@@ -214,4 +222,22 @@ test "parse empty file tree" {
     defer freeV2Files(std.testing.allocator, files);
 
     try std.testing.expectEqual(@as(usize, 0), files.len);
+}
+
+test "a file tree whose names cannot be files is refused" {
+    const root = "11:pieces root32:" ++ @as([32]u8, @splat('r'));
+    const file = "d0:d6:lengthi1e" ++ root ++ "ee";
+    for ([_]struct { []const u8, anyerror }{
+        // A file that is also a folder.
+        .{ "d1:ad0:d6:lengthi1e" ++ root ++ "e1:b" ++ file ++ "ee", error.InvalidFileTreeEntry },
+        .{ "d0:d6:lengthi1e" ++ root ++ "ee", error.InvalidFileTreeEntry },
+        .{ "d1:a" ++ file ++ "1:a" ++ file ++ "e", error.UnsortedFileTree },
+        .{ "d1:b" ++ file ++ "1:a" ++ file ++ "e", error.UnsortedFileTree },
+        .{ "d1:ad0:d4:attr1:p6:lengthi1e" ++ root ++ "eee", error.PaddingInFileTree },
+        .{ "d1:ad0:d6:lengthi1e11:pieces root32:" ++ @as([32]u8, @splat(0)) ++ "eee", error.MissingPiecesRoot },
+    }) |case| {
+        const parsed = try bencode.parse(std.testing.allocator, case[0]);
+        defer bencode.freeValue(std.testing.allocator, parsed);
+        try std.testing.expectError(case[1], parseFileTree(std.testing.allocator, parsed.dict));
+    }
 }

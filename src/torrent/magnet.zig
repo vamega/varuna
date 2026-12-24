@@ -6,10 +6,14 @@ const http_text = @import("../net/http_text.zig");
 /// A magnet URI has the form:
 ///   magnet:?xt=urn:btih:<info-hash>&dn=<display-name>&tr=<tracker-url>&...
 ///
-/// The info-hash may be 40 hex characters (SHA-1) or 32 base32 characters.
+/// The info-hash may be 40 hex characters (SHA-1) or 32 base32 characters. A v2
+/// hash comes as `urn:btmh:1220` and 64 hex characters.
 pub const MagnetUri = struct {
-    /// 20-byte SHA-1 info hash.
+    /// SHA-1, or the start of `info_hash_v2`.
     info_hash: [20]u8,
+    /// Only if the link has no other hash. The metadata of a hybrid torrent says
+    /// what its v2 hash is.
+    info_hash_v2: ?[32]u8,
     /// Display name (percent-decoded). Null if not present.
     display_name: ?[]const u8,
     /// Tracker URLs (percent-decoded). Empty if none present.
@@ -26,6 +30,7 @@ pub const ParseError = error{
     InvalidMagnetPrefix,
     MissingInfoHash,
     InvalidInfoHashLength,
+    UnsupportedInfoHash,
     InvalidHexCharacter,
     InvalidBase32Character,
     OutOfMemory,
@@ -41,6 +46,7 @@ pub fn parse(allocator: std.mem.Allocator, uri: []const u8) ParseError!MagnetUri
     const params = uri["magnet:?".len..];
 
     var info_hash: ?[20]u8 = null;
+    var info_hash_v2: ?[32]u8 = null;
     var display_name: ?[]const u8 = null;
     var trackers = std.ArrayList([]const u8).empty;
     errdefer {
@@ -58,11 +64,15 @@ pub fn parse(allocator: std.mem.Allocator, uri: []const u8) ParseError!MagnetUri
         const value = param[eq_pos + 1 ..];
 
         if (std.mem.eql(u8, key, "xt")) {
-            // xt=urn:btih:<hash>
-            const prefix = "urn:btih:";
-            if (std.mem.startsWith(u8, value, prefix)) {
-                const hash_str = value[prefix.len..];
-                info_hash = try parseInfoHash(hash_str);
+            const v1_prefix = "urn:btih:";
+            const v2_prefix = "urn:btmh:";
+            if (std.mem.startsWith(u8, value, v1_prefix)) {
+                info_hash = try parseInfoHash(value[v1_prefix.len..]);
+            } else if (std.mem.startsWith(u8, value, v2_prefix)) {
+                // A multihash: SHA-256, 32 bytes long.
+                const hash_str = value[v2_prefix.len..];
+                if (!std.mem.startsWith(u8, hash_str, "1220")) return error.UnsupportedInfoHash;
+                info_hash_v2 = try hexDecode(32, hash_str[4..]);
             }
         } else if (std.mem.eql(u8, key, "dn")) {
             if (display_name) |old| allocator.free(old);
@@ -75,12 +85,10 @@ pub fn parse(allocator: std.mem.Allocator, uri: []const u8) ParseError!MagnetUri
         }
     }
 
-    if (info_hash == null) {
-        return error.MissingInfoHash;
-    }
-
+    if (info_hash != null) info_hash_v2 = null;
     return .{
-        .info_hash = info_hash.?,
+        .info_hash = info_hash orelse (info_hash_v2 orelse return error.MissingInfoHash)[0..20].*,
+        .info_hash_v2 = info_hash_v2,
         .display_name = display_name,
         .trackers = try trackers.toOwnedSlice(allocator),
     };
@@ -89,7 +97,7 @@ pub fn parse(allocator: std.mem.Allocator, uri: []const u8) ParseError!MagnetUri
 /// Parse info hash from hex (40 chars) or base32 (32 chars).
 fn parseInfoHash(hash_str: []const u8) ParseError![20]u8 {
     if (hash_str.len == 40) {
-        return hexDecode(hash_str);
+        return hexDecode(20, hash_str);
     } else if (hash_str.len == 32) {
         return base32Decode(hash_str);
     } else {
@@ -97,10 +105,10 @@ fn parseInfoHash(hash_str: []const u8) ParseError![20]u8 {
     }
 }
 
-/// Decode a 40-character hex string into 20 bytes.
-fn hexDecode(hex: []const u8) ParseError![20]u8 {
-    var result: [20]u8 = undefined;
-    for (0..20) |i| {
+fn hexDecode(comptime size: usize, hex: []const u8) ParseError![size]u8 {
+    if (hex.len != 2 * size) return error.InvalidInfoHashLength;
+    var result: [size]u8 = undefined;
+    for (0..size) |i| {
         const hi = hexVal(hex[i * 2]) orelse return error.InvalidHexCharacter;
         const lo = hexVal(hex[i * 2 + 1]) orelse return error.InvalidHexCharacter;
         result[i] = (hi << 4) | lo;
@@ -245,4 +253,24 @@ test "parse magnet with empty parameters" {
 
     // Empty dn should give empty string, empty tr should give empty string
     try std.testing.expectEqualStrings("", result.display_name.?);
+}
+
+test "a link may have only a v2 hash" {
+    const v2 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1F";
+    const link = try parse(std.testing.allocator, "magnet:?xt=urn:btmh:1220" ++ v2 ++ "&dn=t");
+    defer link.deinit(std.testing.allocator);
+    for (link.info_hash_v2.?, 0..) |byte, i| try std.testing.expectEqual(i, byte);
+    try std.testing.expectEqual(link.info_hash_v2.?[0..20].*, link.info_hash);
+
+    const v1 = "xt=urn:btih:0000000000000000000000000000000000000000";
+    for ([_][]const u8{ "magnet:?" ++ v1 ++ "&xt=urn:btmh:1220" ++ v2, "magnet:?xt=urn:btmh:1220" ++ v2 ++ "&" ++ v1 }) |uri| {
+        const both = try parse(std.testing.allocator, uri);
+        defer both.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as([20]u8, @splat(0)), both.info_hash);
+        try std.testing.expectEqual(null, both.info_hash_v2);
+    }
+
+    try std.testing.expectError(error.UnsupportedInfoHash, parse(std.testing.allocator, "magnet:?xt=urn:btmh:1114" ++ v2));
+    try std.testing.expectError(error.InvalidInfoHashLength, parse(std.testing.allocator, "magnet:?xt=urn:btmh:1220" ++ v2[2..]));
+    try std.testing.expectError(error.InvalidHexCharacter, parse(std.testing.allocator, "magnet:?xt=urn:btmh:1220zz" ++ v2[2..]));
 }

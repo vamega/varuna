@@ -55,6 +55,7 @@ test "AsyncMetadataFetchOf(SimIO): no peers finishes immediately" {
     const peers = [_]net.Address{};
     try el.startMetadataFetch(
         @as([20]u8, @splat(0xAA)),
+        null,
         @as([20]u8, @splat(0xBB)),
         6881,
         false,
@@ -116,6 +117,7 @@ test "AsyncMetadataFetchOf(SimIO): connect-error fault drains all peers and fini
 
     el.startMetadataFetch(
         @as([20]u8, @splat(0xAA)),
+        null,
         @as([20]u8, @splat(0xBB)),
         6881,
         false,
@@ -187,6 +189,7 @@ test "AsyncMetadataFetchOf(SimIO): legacy-fd send path causes all peers to fail"
 
     el.startMetadataFetch(
         @as([20]u8, @splat(0xAA)),
+        null,
         @as([20]u8, @splat(0xBB)),
         6881,
         false,
@@ -246,6 +249,7 @@ test "AsyncMetadataFetchOf(SimIO): cancel drains parked recv before freeing fetc
 
     try el.startMetadataFetch(
         @as([20]u8, @splat(0xAA)),
+        null,
         @as([20]u8, @splat(0xBB)),
         6881,
         false,
@@ -396,6 +400,7 @@ test "AsyncMetadataFetchOf(SimIO): happy-path scripted peer delivers verified in
 
     el.startMetadataFetch(
         info_hash,
+        null,
         @as([20]u8, @splat(0xBB)),
         6881,
         false,
@@ -495,6 +500,7 @@ test "AsyncMetadataFetchOf(SimIO): completion drains parked peers after callback
 
     try el.startMetadataFetch(
         info_hash,
+        null,
         @as([20]u8, @splat(0xBB)),
         6881,
         false,
