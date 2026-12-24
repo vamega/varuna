@@ -12,7 +12,7 @@
 
 ## Evidence
 
-- `seed-restart-utp-plain` on Nexus, four at once: 11 of 80 runs stalled without the fix, 0 of 84 with it. All six stalls that were captured contain a SACK over 32 bytes, and so do all 20 captured runs with the fix.
+- `seed-restart-utp-plain` on Nexus, four at once: 16 of 108 runs stalled without the fix, 0 of 116 with it. All six stalls that were captured contain a SACK over 32 bytes, and so do all 20 captured runs with the fix.
 - With `tc netem loss 1%`, seeding takes 11 to 15 s, before 74 to 87 s. With 3%, all eight runs failed before, and seven of eight pass.
 - `tests/utp_link_test.zig` joins two event loops with a simulated link. Without the fix, 50 of 300 seeds failed. With it, 5000 seeds had no stall.
 - A clean simulated link gives the same speed as before (5 MiB in 290 ms).
