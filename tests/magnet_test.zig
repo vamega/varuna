@@ -569,7 +569,8 @@ test "metadata is asked for with the encryption that is set" {
 }
 
 test "a peer that hangs up because of the key is dialed again with another one" {
-    // libtorrent does that for one key in 256. The next regular try is 30 s later.
+    // libtorrent does that for one key in 256. The next regular try is
+    // 5 s later for the metadata, and 30 s later for the download.
     const w = try World.create(.{});
     defer w.destroy();
     w.el.encryption_mode = .forced;
@@ -579,6 +580,9 @@ test "a peer that hangs up because of the key is dialed again with another one" 
     peer.short_secrets = 0b101;
     w.tracker.peers = w.ports[0..1];
     try w.add();
+    try w.waitFor(&peer.server.accepted, 2);
+    // At once, not as the regular try after a failure.
+    try testing.expectEqual(0, w.session().magnet_peers.items[0].failures);
     try w.waitForState(.downloading);
     try w.expectMetadata();
     try w.waitFor(&peer.encrypted, 2);
