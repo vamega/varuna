@@ -58,6 +58,25 @@ pub const DownloadingPiece = struct {
     peer_count: u16 = 0,
     /// Second at which the download of this piece began.
     started_at: i64 = 0,
+    /// The piece was wrong before. Only one peer at a time may work on it, so
+    /// that it is clear who sent the bad blocks.
+    one_peer_only: bool = false,
+
+    /// A peer begins to work on this piece. If it has to be from one peer, the
+    /// blocks from others are forgotten. Returns how many these were.
+    pub fn addPeer(self: *DownloadingPiece, address: net.Address) u16 {
+        self.peer_count += 1;
+        if (!self.one_peer_only) return 0;
+        var forgotten: u16 = 0;
+        for (self.block_infos) |*bi| {
+            if (bi.state != .received or (bi.delivered_address != null and bi.delivered_address.?.eql(address))) continue;
+            bi.* = .{};
+            forgotten += 1;
+        }
+        self.blocks_received -= forgotten;
+        self.blocks_requested -= forgotten;
+        return forgotten;
+    }
 
     /// Return the index of the next unrequested block, or null if all
     /// blocks have been requested or received.
@@ -435,4 +454,22 @@ test "peer_count tracks references" {
     try testing.expectEqual(@as(u8, 2), dp.peer_count);
     dp.peer_count -= 1;
     try testing.expectEqual(@as(u8, 1), dp.peer_count);
+}
+
+test "a piece for one peer only keeps no blocks of another peer" {
+    const a = try net.Address.parseIp4("10.0.0.1", 1);
+    const b = try net.Address.parseIp4("10.0.0.2", 1);
+    for ([_]bool{ false, true }) |one_peer_only| {
+        const dp = try createDownloadingPiece(std.testing.allocator, 0, 0, 4, 2);
+        defer destroyDownloadingPieceFull(std.testing.allocator, dp);
+        dp.one_peer_only = one_peer_only;
+        try std.testing.expectEqual(0, dp.addPeer(a));
+        try std.testing.expect(dp.markBlockRequested(0, 0));
+        try std.testing.expect(dp.markBlockReceived(0, 0, a, 0, "ab"));
+        try std.testing.expectEqual(0, dp.addPeer(a));
+        const forgotten: u16 = if (one_peer_only) 1 else 0;
+        try std.testing.expectEqual(forgotten, dp.addPeer(b));
+        try std.testing.expectEqual(1 + forgotten, dp.unrequestedCount());
+        try std.testing.expectEqual(1 - forgotten, dp.blocks_received);
+    }
 }

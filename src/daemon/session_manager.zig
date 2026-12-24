@@ -373,7 +373,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = restored.session;
             try self.configureManagedSession(session);
             session.stored = true;
-            session.move_saved = restored.move_target.len > 0;
+            if (restored.move_target.len > 0) {
+                session.move_target = try self.allocator.dupe(u8, restored.move_target);
+                session.move_split = true;
+            }
             try self.dropRemovedLabels(session);
             session.force_start = restored.run_state == .forced;
             session.stopped_by_user = restored.run_state == .stopped;
@@ -383,9 +386,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (session.state == .@"error") return;
             const run = restored.run_state != .stopped;
             if (restored.move_target.len > 0) {
-                _ = try self.startMoveJobLocked(session, restored.move_target);
-                session.commit_move = true;
-                session.resume_after_move = run;
+                try self.repeatMoveLocked(session, run);
             } else if (run) {
                 session.state = .queued;
                 self.starts_waiting = true;
@@ -1233,7 +1234,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.stopped_by_user = false;
             session.savePatch(.{ .run_state = .running });
-            if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
+            if (self.hasUnfinishedMove(session)) {
+                session.force_start = false;
+                return self.repeatMoveLocked(session, true);
+            }
             self.startSessionLocked(session, false);
         }
 
@@ -1373,27 +1377,19 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.savePatch(.{ .super_seeding = enabled });
         }
 
-        /// Add tracker URLs to a torrent (user override). Triggers re-announce.
+        /// Add tracker URLs to a torrent (user override), and announce to them.
         pub fn addTrackers(self: *Self, hash: []const u8, urls: []const []const u8) !void {
             self.mutex.lock();
-            const session = self.sessions.get(hash) orelse {
-                self.mutex.unlock();
-                return error.TorrentNotFound;
-            };
+            defer self.mutex.unlock();
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             for (urls) |url| {
-                if (session.hasTracker(url)) continue;
-                session.addTrackerUrls(&.{url}) catch |err| {
-                    self.mutex.unlock();
-                    return err;
-                };
+                if (!session.hasTracker(url)) try session.addTrackerUrls(&.{url});
             }
-            self.mutex.unlock();
-
-            // Trigger a re-announce on the background thread
-            self.forceReannounce(hash) catch {};
+            announceToNewTrackers(session);
         }
 
         /// Remove tracker URLs from a torrent (user override). Persists removal.
+        /// A tracker that knows the torrent hears that it leaves.
         pub fn removeTrackers(self: *Self, hash: []const u8, urls: []const []const u8) !void {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -1404,33 +1400,32 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
-        /// Replace one tracker URL with another (user override). Triggers re-announce.
+        /// Replace one tracker URL with another (user override). The old one hears
+        /// that the torrent leaves, and only the new one gets an announce.
         pub fn editTracker(self: *Self, hash: []const u8, orig_url: []const u8, new_url: []const u8) !void {
             self.mutex.lock();
-            const session = self.sessions.get(hash) orelse {
-                self.mutex.unlock();
-                return error.TorrentNotFound;
-            };
-            if (std.mem.eql(u8, orig_url, new_url)) {
-                self.mutex.unlock();
-                return;
-            }
-            if (!session.hasTracker(orig_url)) {
-                self.mutex.unlock();
-                return error.TrackerNotFound;
-            }
-            if (session.hasTracker(new_url)) {
-                self.mutex.unlock();
-                return error.TrackerAlreadyExists;
-            }
-            session.editTrackerUrl(orig_url, new_url) catch |err| {
-                self.mutex.unlock();
-                return err;
-            };
-            self.mutex.unlock();
+            defer self.mutex.unlock();
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            if (std.mem.eql(u8, orig_url, new_url)) return;
+            if (!session.hasTracker(orig_url)) return error.TrackerNotFound;
+            if (session.hasTracker(new_url)) return error.TrackerAlreadyExists;
+            try session.editTrackerUrl(orig_url, new_url);
+            announceToNewTrackers(session);
+        }
 
-            // Trigger a re-announce on the background thread
-            self.forceReannounce(hash) catch {};
+        /// Whether it is time for a tracker to hear of this torrent.
+        fn mayAnnounce(session: *const TorrentSession) bool {
+            return switch (session.state) {
+                .downloading, .seeding, .metadata_fetching => true,
+                .checking, .paused, .stopped, .queued, .@"error" => false,
+            };
+        }
+
+        fn announceToNewTrackers(session: *TorrentSession) void {
+            if (!mayAnnounce(session)) return;
+            session.announceToNewTrackers() catch |err| switch (err) {
+                error.NoTrackers => {},
+            };
         }
 
         /// Force re-announce to tracker for a torrent.
@@ -1439,11 +1434,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            // A stopped torrent does not announce.
-            switch (session.state) {
-                .downloading, .seeding, .metadata_fetching => {},
-                .checking, .paused, .stopped, .queued, .@"error" => return,
-            }
+            if (!mayAnnounce(session)) return;
             session.scheduleReannounce() catch |err| switch (err) {
                 error.NoTrackers => {},
             };
@@ -1495,22 +1486,32 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // A stopped torrent is checked, and then stays stopped.
             const stopped = session.stopped_by_user or session.state == .paused or session.pause_requested;
 
+            if (self.hasUnfinishedMove(session)) {
+                // A check at the old place would miss the files that moved. The
+                // move may have stopped the torrent, and not the user.
+                try self.repeatMoveLocked(session, !session.stopped_by_user);
+                session.recheck_after_move = true;
+                return;
+            }
+
             const took_live = session.forceRecheckLive() catch |err| blk: {
                 std.log.warn("forceRecheck: live path failed ({s}), falling back to stop+start", .{@errorName(err)});
                 break :blk false;
             };
             if (took_live) return;
 
-            // Heavyweight fallback: full session teardown + re-init. The user
-            // asks for a fresh look, so missing files are created again, and a
-            // move that was cut short is given up.
+            self.recheckFromStart(session, stopped);
+        }
+
+        /// Full session teardown + re-init. The user asks for a fresh look, so
+        /// missing files are created again.
+        fn recheckFromStart(_: *Self, session: *TorrentSession, stopped: bool) void {
+            session.forgetMove();
             session.stop();
             session.startup_recheck_requested = true;
             session.recreate_files = true;
-            session.move_saved = false;
             session.savePatch(.{
                 .needs_recheck = true,
-                .move_target = "",
                 .run_state = if (stopped) .stopped else if (session.force_start) .forced else .running,
             });
             session.start();
@@ -1754,6 +1755,19 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return self.startMoveJobLocked(session, new_path);
         }
 
+        fn hasUnfinishedMove(self: *Self, session: *TorrentSession) bool {
+            return session.move_target.len > 0 and !self.torrent_move_jobs.contains(session.info_hash_hex);
+        }
+
+        /// Do the rest of a move that did not end well.
+        fn repeatMoveLocked(self: *Self, session: *TorrentSession, run: bool) !void {
+            _ = try self.startMoveJobLocked(session, session.move_target);
+            if (session.error_message != null) session.savePatch(.{ .error_message = "" });
+            session.clearError();
+            session.commit_move = true;
+            session.resume_after_move = run;
+        }
+
         fn startMoveJobLocked(self: *Self, session: *TorrentSession, new_path: []const u8) !MoveJobId {
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) {
                 return error.TorrentBusy;
@@ -1764,6 +1778,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             // The files are in use during a check, which cannot be stopped.
             if (session.state == .checking) return error.TorrentBusy;
+
+            // Until the files of the last move are together again, a job could
+            // not find them all.
+            const back = session.move_split and std.mem.eql(u8, new_path, session.save_path);
+            if (session.move_split and !back and !std.mem.eql(u8, new_path, session.move_target)) return error.MoveUnfinished;
 
             const old_path = try self.allocator.dupe(u8, session.save_path);
             errdefer self.allocator.free(old_path);
@@ -1802,9 +1821,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 };
             }
 
-            const job = try MoveJob.createForFiles(self.allocator, id, old_path, new_path, manifest_files);
+            const target = try self.allocator.dupe(u8, if (back) session.move_target else new_path);
+            errdefer self.allocator.free(target);
             // After hand-off MoveJob owns its own copies of the paths.
+            const job = try MoveJob.createForFiles(self.allocator, id, if (back) target else old_path, new_path, manifest_files);
             errdefer job.destroy();
+            job.back = back;
+            job.split.store(session.move_split, .release);
 
             try self.move_jobs.put(id, job);
             errdefer _ = self.move_jobs.remove(id);
@@ -1817,16 +1840,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 try self.moves_saved_first.ensureUnusedCapacity(1);
                 break :blk try writer.submit(.{ .update = .{
                     .info_hash = session.info_hash,
-                    .patch = .{ .move_target = new_path },
+                    .patch = .{ .move_target = target },
                 } });
             } else null;
 
             // Pause the torrent so the move doesn't race ongoing writes.
             const was_active = session.state == .downloading or session.state == .seeding;
             if (was_active) session.pause();
-            session.resume_after_move = was_active;
+            // An error may have stopped it, and not the user.
+            session.resume_after_move = was_active or (session.move_split and !session.stopped_by_user);
             session.commit_move = false;
-            session.move_saved = true;
+            session.recheck_after_move = false;
 
             // Start on the shared event loop. No completion callback —
             // clients poll for the terminal state and then call commitMoveJob
@@ -1837,6 +1861,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             else
                 try job.startOnEventLoop(null, null);
 
+            if (session.move_target.len > 0) self.allocator.free(session.move_target);
+            session.move_target = target;
             // The temporary `old_path` was duped into the job; free our copy.
             self.allocator.free(old_path);
             return id;
@@ -1851,7 +1877,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
                 if (!fs.path.isAbsolute(new_path)) return error.DstPathNotAbsolute;
-                if (std.mem.eql(u8, session.save_path, new_path)) {
+                if (std.mem.eql(u8, session.save_path, new_path) and !(session.move_split and self.hasUnfinishedMove(session))) {
                     if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
                     return;
                 }
@@ -1926,8 +1952,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
                     _ = self.torrent_move_jobs.remove(hash);
                     session.commit_move = false;
-                    session.move_saved = false;
-                    if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
+                    session.forgetMove();
+                    if (session.recheck_after_move)
+                        self.recheckFromStart(session, !session.resume_after_move)
+                    else if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
+                    session.recheck_after_move = false;
                     session.resume_after_move = false;
                     return;
                 }
@@ -1966,7 +1995,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (entry.value_ptr.* == id) {
                     const hash = entry.key_ptr.*;
                     _ = self.torrent_move_jobs.remove(hash);
-                    if (self.sessions.get(&hash)) |session| session.forgetMove();
+                    if (self.sessions.get(&hash)) |session| {
+                        if (p.state == .succeeded) session.forgetMove() else noteFailedMove(session, job);
+                    }
                     break;
                 }
             }
@@ -2002,9 +2033,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
-        /// Resume the torrent of a job that moved nothing. If some files did
-        /// move, the torrent gets an error, because it would download those
-        /// again. The user can repeat the move, or resume after a recheck.
+        /// Keep the target if files may be there or are missing.
+        fn noteFailedMove(session: *TorrentSession, job: *MoveJob) void {
+            if (job.split.load(.acquire)) {
+                session.move_split = true;
+            } else if (countMissingFiles(session, job) == 0) session.forgetMove();
+        }
+
+        /// Resume the torrent of a job that moved nothing. Otherwise the torrent
+        /// gets an error, because it would download the moved files again. The
+        /// target stays saved, and a resume repeats the move.
         fn endMoveJob(self: *Self, id: MoveJobId) void {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -2016,24 +2054,30 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const session = self.sessions.get(&hash) orelse return;
                 const job = self.move_jobs.get(id) orelse return;
                 const p = job.progress();
-                if (countMissingFiles(session, job) > 0) {
-                    // The target stays saved: the next run repeats the move, and
-                    // the disk may be there by then. If the user starts the
-                    // torrent where it is, that ends.
+                noteFailedMove(session, job);
+                const recheck = session.recheck_after_move;
+                session.recheck_after_move = false;
+                const missing = countMissingFiles(session, job);
+                if (missing > 0 and recheck) {
+                    // The files are not coming back. Start with what is there.
+                    self.recheckFromStart(session, !session.resume_after_move);
                     session.resume_after_move = false;
-                    session.setError("{d} files are neither in {s} nor in {s}. If a disk is missing, connect it and move the torrent again", .{
-                        countMissingFiles(session, job), job.src_root, job.dst_root,
+                    return;
+                }
+                if (missing > 0) {
+                    // The disk may be there at the next try.
+                    session.resume_after_move = false;
+                    session.setError("{d} files are neither in {s} nor in {s}. If a disk is missing, connect it and resume the torrent. A recheck downloads them again", .{
+                        missing, job.src_root, job.dst_root,
                     });
                     return;
                 }
-                session.forgetMove();
-                if (p.files_done > 0) {
+                if (session.move_split) {
                     session.resume_after_move = false;
-                    session.startup_recheck_requested = true;
-                    session.setError("only {d} of {d} files were moved to {s}, the others are still in {s}: {s}", .{
-                        p.files_done, p.total_files, job.dst_root, job.src_root, p.error_message orelse @tagName(p.state),
+                    session.setError("the move to {s} stopped after {d} of {d} files: {s}. Resume the torrent to move the rest, or move it to {s} to undo it", .{
+                        session.move_target, p.files_done, p.total_files, p.error_message orelse @tagName(p.state), session.save_path,
                     });
-                    session.savePatch(.{ .error_message = session.error_message orelse "a move failed", .needs_recheck = true });
+                    session.savePatch(.{ .error_message = session.error_message orelse "a move failed" });
                     return;
                 }
                 if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
@@ -2077,20 +2121,26 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 entry.value_ptr.*.tickOnEventLoop(&el.io);
             }
 
-            // A client that started a job itself sees how it ended. The next
-            // start must not repeat it. `endMoveJob` handles the others.
-            var hashes = self.torrent_move_jobs.iterator();
-            while (hashes.next()) |entry| {
-                const session = self.sessions.get(entry.key_ptr) orelse continue;
-                if (session.commit_move or !session.move_saved) continue;
-                const p = self.move_jobs.get(entry.value_ptr.*).?.progress();
-                if (p.state != .failed and p.state != .canceled) continue;
-                session.forgetMove();
-                if (p.files_done == 0) continue;
-                // Some files are at the new place.
-                session.startup_recheck_requested = true;
-                session.savePatch(.{ .needs_recheck = true });
+            // A client that started a job itself sees how it ended. The torrent
+            // is free for the next try. `endMoveJob` handles the others.
+            while (self.takeFailedMove()) |hash| {
+                const id = self.torrent_move_jobs.fetchRemove(hash).?.value;
+                const session = self.sessions.get(&hash).?;
+                noteFailedMove(session, self.move_jobs.get(id).?);
+                session.resume_after_move = false;
             }
+        }
+
+        fn takeFailedMove(self: *Self) ?[40]u8 {
+            var iter = self.torrent_move_jobs.iterator();
+            while (iter.next()) |entry| {
+                const session = self.sessions.get(entry.key_ptr) orelse continue;
+                if (session.commit_move) continue;
+                const job = self.move_jobs.get(entry.value_ptr.*) orelse continue;
+                const state = job.progress().state;
+                if (state == .failed or state == .canceled) return entry.key_ptr.*;
+            }
+            return null;
         }
 
         fn startSavedMove(self: *Self, id: MoveJobId, job: *MoveJob) void {
@@ -2388,6 +2438,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.flushResume();
                 if (requests < tracker_requests_max) requests += @intFromBool(session.maybeAnnounce());
                 if (requests < tracker_requests_max) requests += @intFromBool(session.maybeScrape());
+                session.tellDhtOfPeers();
             }
         }
 
@@ -2853,7 +2904,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             session.stopped_by_user = false;
             session.savePatch(.{ .run_state = if (enabled) .forced else .running });
-            if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
+            if (self.hasUnfinishedMove(session)) {
+                session.force_start = enabled;
+                return self.repeatMoveLocked(session, true);
+            }
             self.startSessionLocked(session, enabled);
         }
 
@@ -3386,7 +3440,9 @@ test "a move that ends halfway shows which files moved" {
         .tracker_key = @splat(0),
         .state = .paused,
         .resume_after_move = true,
+        .move_target = try allocator.dupe(u8, "/new"),
     };
+    defer allocator.free(session.move_target);
     defer if (session.error_message) |msg| allocator.free(msg);
     var sm = SessionManager.init(allocator);
     defer sm.deinit();
@@ -3395,6 +3451,7 @@ test "a move that ends halfway shows which files moved" {
 
     const job = try MoveJob.create(allocator, 1, "/old", "/new");
     job.files_done.store(2, .release);
+    job.split.store(true, .release);
     job.total_files.store(5, .release);
     job.state_atomic.store(@backingInt(move_job_mod.State.canceled), .release);
     try sm.move_jobs.put(1, job);
@@ -3402,9 +3459,10 @@ test "a move that ends halfway shows which files moved" {
 
     sm.endMoveJob(1);
     try std.testing.expectEqual(.@"error", session.state);
-    try std.testing.expect(session.startup_recheck_requested);
+    try std.testing.expect(session.move_split);
+    try std.testing.expect(!session.resume_after_move);
     try std.testing.expectEqualStrings(
-        "only 2 of 5 files were moved to /new, the others are still in /old: canceled",
+        "the move to /new stopped after 2 of 5 files: canceled. Resume the torrent to move the rest, or move it to /old to undo it",
         session.error_message.?,
     );
     try sm.forgetMoveJob(1);
