@@ -33,6 +33,14 @@ dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that st
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
+dht-always-starts-with-the-first	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
+dht-future-search-counts	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
+dht-hybrid-saved-after-one-swarm	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
+dht-integration-makes-old-torrents-new	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
+dht-restart-forgets-the-turns	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+dht-resumed-torrent-waits-its-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+dht-searches-of-magnets-not-saved	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+dht-searches-saved-at-exit-only	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
