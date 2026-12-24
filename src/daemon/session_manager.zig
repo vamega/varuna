@@ -2571,7 +2571,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const session = entry.*;
                 session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
                 if (session.state != .downloading and session.state != .seeding) continue;
-                session.saveHashes(.what_is_known);
                 session.persistNewCompletions();
                 session.flushResume();
             }

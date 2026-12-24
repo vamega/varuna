@@ -3303,7 +3303,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Puts the hashes of v2 pieces that peers gave into the .torrent file. The
         /// next start needs them to check the pieces in doubt, and asks no peer.
-        pub fn saveHashes(self: *Self, when: enum { if_all_known, what_is_known }) void {
+        fn saveHashes(self: *Self, when: enum { if_all_known, what_is_known }) void {
             const sel = self.shared_event_loop orelse return;
             const tc = sel.getTorrentContext(self.torrent_id_in_shared orelse return) orelse return;
             const missing = tc.missing_hashes orelse return;

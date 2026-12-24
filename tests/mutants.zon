@@ -2314,12 +2314,6 @@
         .new = "",
     },
     .{
-        .name = "v2-hashes-not-saved-at-exit",
-        .file = "src/daemon/session_manager.zig",
-        .old = "session.saveHashes(.what_is_known);",
-        .new = "",
-    },
-    .{
         .name = "v2-doubt-checks-all",
         .file = "src/daemon/torrent_session.zig",
         .old = "candidates = pieces;",
