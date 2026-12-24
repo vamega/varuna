@@ -671,6 +671,18 @@ fn runMultishotAccept(comptime IO: type, io: *IO) !void {
     }
 }
 
+/// The send of a peer that is gone fails, and the process goes on.
+fn runSendToClosed(comptime IO: type, io: *IO) !void {
+    const fds = try socketpair();
+    defer io.closeSocket(fds[0]);
+    posix.close(fds[1]);
+    var c = Completion{};
+    var counter = Counter{};
+    try io.send(.{ .fd = fds[0], .buf = "x" }, &c, &counter, counterCallback);
+    try tickUntil(io, &counter.fires, 1);
+    try testing.expectError(error.BrokenPipe, counter.last_result.?.send);
+}
+
 fn socketpair() ![2]posix.fd_t {
     const fds = try posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0);
     for (fds) |fd| try posix.setNonblocking(fd);
@@ -799,6 +811,25 @@ test "a socket closed by one callback is not used for the next" {
     var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
     defer io.deinit();
     try runCloseInCallback(RealIO, &io);
+}
+
+test "a send to a peer that is gone does not end the process" {
+    // The test program ignores the signal already, and a daemon does not.
+    const default: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+    var before: posix.Sigaction = undefined;
+    posix.sigaction(posix.SIG.PIPE, &default, &before);
+    defer posix.sigaction(posix.SIG.PIPE, &before, null);
+    if (is_linux) {
+        var io = RealIO.init(.{ .entries = 16 }) catch return error.SkipZigTest;
+        defer io.deinit();
+        try runSendToClosed(RealIO, &io);
+    }
+    inline for (ready_backends) |IO| {
+        posix.sigaction(posix.SIG.PIPE, &default, null);
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runSendToClosed(IO, &io);
+    }
 }
 
 test "closing a listener ends its multishot accept once" {
