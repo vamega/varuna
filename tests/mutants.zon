@@ -1590,7 +1590,7 @@
     .{
         .name = "dht-without-packet-limit",
         .file = "src/dht/dht.zig",
-        .old = "if (lk.kind == .get_peers) self.packets_left -= 1;",
+        .old = "if (lk.kind == .get_peers) self.spendCredit();",
         .new = "",
     },
     .{
@@ -2096,5 +2096,83 @@
         .file = "src/daemon/torrent_session.zig",
         .old = "if (self.dht_registered) _ = self.dhtForceRequery(engine);",
         .new = "_ = self.dhtForceRequery(engine);",
+    },
+    .{
+        .name = "dht-speed-does-not-follow",
+        .file = "src/dht/dht.zig",
+        .old = "@max(wanted, least_packets_per_second)",
+        .new = "@min(wanted, least_packets_per_second)",
+    },
+    .{
+        .name = "dht-speed-without-maximum",
+        .file = "src/dht/dht.zig",
+        .old = "@min(@max(wanted, least_packets_per_second), self.max_packets_per_second)",
+        .new = "@max(wanted, least_packets_per_second)",
+    },
+    .{
+        .name = "dht-few-torrents-send-more",
+        .file = "src/dht/dht.zig",
+        .old = "const least_packets_per_second: u32 = 20;",
+        .new = "const least_packets_per_second: u32 = 60;",
+    },
+    .{
+        .name = "dht-speed-forgets-extra-turns",
+        .file = "src/dht/dht.zig",
+        .old = " + (turns_of_wanting - 1) * self.wanting_count",
+        .new = "",
+    },
+    .{
+        .name = "dht-packets-in-one-burst",
+        .file = "src/dht/dht.zig",
+        .old = "self.pass_packets_left = rate / 10 + lookup.alpha;",
+        .new = "self.pass_packets_left = 2 * rate;",
+    },
+    .{
+        .name = "dht-few-searches-at-high-speed",
+        .file = "src/dht/dht.zig",
+        .old = "packets_per_second * 3 / 4",
+        .new = "0",
+    },
+    .{
+        .name = "dht-waiting-search-forgotten",
+        .file = "src/dht/dht.zig",
+        .old = "                self.noteReady(index);\n                continue;\n",
+        .new = "                continue;\n",
+    },
+    .{
+        .name = "dht-gone-search-still-waits",
+        .file = "src/dht/dht.zig",
+        .old = "        if (lk.is_ready) self.ready_lookups.remove(&lk.ready_node);\n",
+        .new = "",
+    },
+    .{
+        .name = "dht-queries-lost-when-more-wait",
+        .file = "src/dht/dht.zig",
+        .old = "            self.at(query.transaction_id).* = query;\n        };\n",
+        .new = "            _ = query;\n        };\n",
+    },
+    .{
+        .name = "dht-queries-take-more-and-more-room",
+        .file = "src/dht/dht.zig",
+        .old = "if (self.slots.len > 0 and self.at(self.first).* == null)",
+        .new = "if (false)",
+    },
+    .{
+        .name = "dht-queries-wait-for-old-clock",
+        .file = "src/dht/dht.zig",
+        .old = "            if (query.sent_at > now) self.restart(now);\n",
+        .new = "",
+    },
+    .{
+        .name = "dht-new-node-id-stops-search",
+        .file = "src/dht/dht.zig",
+        .old = "            if (is_other) lk.markFailed(pending.target_id);\n",
+        .new = "",
+    },
+    .{
+        .name = "dht-no-packets-accepted",
+        .file = "src/config.zig",
+        .old = "config.network.dht_max_packets_per_second == 0 or\n        ",
+        .new = "",
     },
 }

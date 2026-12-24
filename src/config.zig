@@ -1,6 +1,7 @@
 const std = @import("std");
 const toml = @import("toml");
 const mse = @import("crypto/mse.zig");
+const dht_engine = @import("dht/dht.zig");
 
 const fs = @import("fs_compat");
 const posix = @import("posix_compat");
@@ -307,6 +308,22 @@ pub const Config = struct {
         web_seed_max_request_bytes: u32 = 16 * 1024 * 1024,
         /// Enable DHT (BEP 5) for distributed peer discovery.
         dht: bool = true,
+        /// The most packets per second that the DHT searches for all torrents
+        /// send together, from 1 to 2000. Varuna searches each torrent every 15
+        /// minutes, and one without peers to download from every 5 minutes. It
+        /// sends only what that needs: up to 20 packets per second for some 360
+        /// torrents, and 200 for some 3,600. With more torrents each has to wait
+        /// longer for its turn. Other clients find a torrent on the DHT for about
+        /// 30 minutes after its turn, so 200 is enough to keep some 8,000 there.
+        /// A hybrid torrent counts as two, a private one not at all.
+        ///
+        /// The packets go to thousands of different addresses, 200 per second to
+        /// some 6,000 in 30 seconds. A NAT router keeps each in a table, and one
+        /// with a small table may then drop other connections. If the network gets
+        /// slow or unreliable with many torrents, lower this. Each packet per
+        /// second also takes up to 65 KB of memory for the searches that run.
+        /// `dht = false` turns the DHT off.
+        dht_max_packets_per_second: u32 = dht_engine.default_max_packets_per_second,
         /// Enable PEX (BEP 11) for peer exchange between connected peers.
         pex: bool = true,
         /// Legacy toggle for uTP (BEP 29) transport for peer connections.
@@ -413,7 +430,7 @@ pub const Config = struct {
         switch (@typeInfo(FieldType)) {
             .int => {
                 switch (value) {
-                    .integer => |x| @field(dest.*, name) = @intCast(x),
+                    .integer => |x| @field(dest.*, name) = std.math.cast(FieldType, x) orelse return error.InvalidValueType,
                     else => return error.InvalidValueType,
                 }
             },
@@ -570,6 +587,11 @@ pub fn validateConfig(config: Config) !void {
         config.network.min_announce_interval == 0)
     {
         return error.InvalidAnnounceInterval;
+    }
+    if (config.network.dht_max_packets_per_second == 0 or
+        config.network.dht_max_packets_per_second > dht_engine.highest_max_packets_per_second)
+    {
+        return error.InvalidDhtMaxPacketsPerSecond;
     }
 }
 
@@ -1026,6 +1048,7 @@ test "load transport array with other network fields" {
         \\min_announce_interval = 600
         \\encryption = "forced"
         \\dht = false
+        \\dht_max_packets_per_second = 50
         \\
         ,
     });
@@ -1046,4 +1069,25 @@ test "load transport array with other network fields" {
     try std.testing.expectEqual(@as(u32, 600), net.min_announce_interval);
     try std.testing.expectEqualSlices(u8, "forced", net.encryption);
     try std.testing.expect(!net.dht);
+    try std.testing.expectEqual(50, net.dht_max_packets_per_second);
+}
+
+test "senseless DHT speeds are refused" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd = try fs.cwd().openDir(".", .{});
+    defer cwd.close();
+    try tmp.dir.setAsCwd();
+    defer cwd.setAsCwd() catch unreachable;
+    for ([_][]const u8{ "0", "2001", "-1", "5000000000" }, 0..) |value, i| {
+        var buf: [100]u8 = undefined;
+        try tmp.dir.writeFile(.{
+            .sub_path = "speed.toml",
+            .data = try std.fmt.bufPrint(&buf, "[network]\ndht_max_packets_per_second = {s}\n", .{value}),
+        });
+        const wanted = if (i < 2) error.InvalidDhtMaxPacketsPerSecond else error.InvalidValueType;
+        try std.testing.expectError(wanted, load(std.testing.allocator, "speed.toml"));
+    }
+    try validateConfig(.{ .network = .{ .dht_max_packets_per_second = 1 } });
+    try validateConfig(.{ .network = .{ .dht_max_packets_per_second = 2000 } });
 }

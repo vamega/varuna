@@ -51,6 +51,11 @@ pub const Lookup = struct {
     state: State = .in_progress,
     /// Type of lookup.
     kind: Kind = .find_node,
+    /// Its place in `DhtEngine.active_lookups`.
+    index: usize = 0,
+    /// Whether it is in `DhtEngine.ready_lookups`.
+    is_ready: bool = false,
+    ready_node: std.DoublyLinkedList.Node = .{},
 
     pub const State = enum { in_progress, done };
     pub const Kind = enum { find_node, get_peers };
