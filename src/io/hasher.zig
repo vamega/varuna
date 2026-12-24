@@ -438,11 +438,12 @@ pub const RealHasher = struct {
             .torrent_id = job.torrent_id,
             .file_index = job.file_index,
             .blocks = job.blocks,
-            .hashes = hashFile(self.allocator, job) catch null,
+            .hashes = hashFile(self.allocator, job, &self.running) catch null,
         });
     }
 
-    fn hashFile(allocator: std.mem.Allocator, job: MerkleJob) ![][32]u8 {
+    /// A file can take minutes, and an exit does not wait for it.
+    fn hashFile(allocator: std.mem.Allocator, job: MerkleJob, running: *const std.atomic.Value(bool)) ![][32]u8 {
         const block_size = merkle.block_size;
         const buf = try allocator.alloc(u8, @max(job.piece_length, block_size));
         defer allocator.free(buf);
@@ -464,6 +465,7 @@ pub const RealHasher = struct {
         const hashes = try allocator.alloc([32]u8, @intCast(try std.math.divCeil(u64, job.file_length, job.piece_length)));
         errdefer allocator.free(hashes);
         for (hashes, 0..) |*hash, i| {
+            if (!running.load(.acquire)) return error.Canceled;
             hash.* = merkle.pieceHash(try readFile(job, @as(u64, i) * job.piece_length, buf[0..job.piece_length]), leaf_count);
         }
         return hashes;
@@ -689,7 +691,7 @@ pub const SimHasher = struct {
             .torrent_id = job.torrent_id,
             .file_index = job.file_index,
             .blocks = job.blocks,
-            .hashes = if (self.shouldInjectMerklePreadFault()) null else RealHasher.hashFile(self.allocator, job) catch null,
+            .hashes = if (self.shouldInjectMerklePreadFault()) null else RealHasher.hashFile(self.allocator, job, &.init(true)) catch null,
         });
     }
 
@@ -1083,6 +1085,12 @@ test "a merkle job hashes the pieces or the blocks of a file" {
         short.file_length += 1;
         try std.testing.expectEqual(null, (try waitForMerkleResult(&hasher, short)).hashes);
     }
+}
+
+test "an exit does not wait until a whole file is hashed" {
+    var file = try HashedFile.init();
+    defer file.deinit();
+    try std.testing.expectError(error.Canceled, RealHasher.hashFile(std.testing.allocator, file.job(HashedFile.block, null), &.init(false)));
 }
 
 fn waitForMerkleResult(hasher: *Hasher, job: Hasher.MerkleJob) !Hasher.MerkleResult {
