@@ -326,6 +326,9 @@ pub const ManagedProcess = struct {
     /// Where to count faults, or null if the process may end in any way.
     faults: ?*usize,
     stop_timeout_seconds: u32,
+    /// Set when the process was told to end, so that `stop` sends no signal and
+    /// waits for it.
+    asked_to_end: bool = false,
     alive: bool,
     joined: bool,
 
@@ -376,15 +379,17 @@ pub const ManagedProcess = struct {
             const seconds = nowSeconds() - begin;
             if (seconds > 3) std.debug.print("{s} took {d:.1} s to stop\n  log: {s}\n", .{ self.name, seconds, self.stderr_log });
         }
-        if (self.hasExited()) {
+        if (self.hasExited() and !self.asked_to_end) {
             self.reportFault(faults, "ended by itself", .{});
         } else {
-            self.thaw() catch {};
-            std.posix.kill(self.child.id.?, .TERM) catch {};
+            if (!self.asked_to_end) {
+                self.thaw() catch {};
+                std.posix.kill(self.child.id.?, .TERM) catch {};
+            }
             const deadline = wallMilliTimestampFor(self.io) + @as(i64, self.stop_timeout_seconds) * std.time.ms_per_s;
             while (!self.hasExited()) {
                 if (wallMilliTimestampFor(self.io) > deadline) {
-                    self.reportFault(faults, "still running {d} s after SIGTERM", .{self.stop_timeout_seconds});
+                    self.reportFault(faults, "still running {d} s after it was told to end", .{self.stop_timeout_seconds});
                     std.posix.kill(self.child.id.?, .KILL) catch {};
                     break;
                 }

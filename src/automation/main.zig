@@ -1880,6 +1880,7 @@ fn runCtl(shell: *Shell) !void {
         }
     }
     try ctlExpect(shell, work_dir, &.{ "shutdown", "--timeout", "0" }, "Shutdown initiated");
+    daemon.asked_to_end = true;
     std.debug.print("varuna-ctl scenarios PASSED\n", .{});
 }
 
