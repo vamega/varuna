@@ -40,5 +40,5 @@ The time without a check does not depend on the size of the torrents.
 
 - A request for a wrong piece gets no answer. varuna does not have the reject message of BEP 6.
 - A piece is checked once. If the disk damages it later, varuna sends it, as it does for every other torrent.
-- Adding many torrents whose files must be checked makes the API wait for up to a second.
+- Adding many torrents whose files must be checked made the API wait for up to a second. Fixed since, see [2026-12-24-check-pause.md](2026-12-24-check-pause.md).
 - The database has version 5, so an older varuna refuses it.
