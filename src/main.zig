@@ -321,14 +321,13 @@ fn runDaemonWithBackend(
     // Listen socket for accepting inbound peer connections (created once, shared across torrents).
     // Created at startup so both downloading and seeding torrents can receive inbound connections.
     if (transport_disp.incoming_tcp) {
-        // The second socket from systemd is the one for peers.
-        if (systemd_fds) |fds| if (fds.len > 1) {
+        if (varuna.daemon.systemd.peerSocket(systemd_fds)) |fd| {
             if (shared_el.source.isSet()) {
                 std.log.warn("the peer socket of systemd is not used, because network.bind_device or network.bind_address is set", .{});
             } else {
-                try shared_el.ensureAccepting(fds[1]);
+                try shared_el.ensureAccepting(fd);
             }
-        };
+        }
         shared_el.startTcpListener() catch |err| {
             try stdout.print("warning: failed to start TCP listener: {s}\n", .{@errorName(err)});
             try stdout.flush();
