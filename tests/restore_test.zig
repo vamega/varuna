@@ -2301,7 +2301,7 @@ test "the hashes of v2 pieces that peers gave are kept, so a restart can check w
             for (layer, 0..) |*hash, i| hash.* = merkle.hashLeaf(data[(file * file_pieces + i) * size ..][0..size]);
             root.* = merkle.hashPair(merkle.hashPair(layer[0], layer[1]), merkle.hashPair(layer[2], layer[3]));
         }
-        const info = try std.fmt.allocPrint(arena, "d9:file treed1:ad0:d6:lengthi65536e11:pieces root32:{s}ee1:bd0:d6:lengthi65536e11:pieces root32:{s}eee4:name2:v212:piece lengthi16384ee", .{ &roots[0], &roots[1] });
+        const info = try std.fmt.allocPrint(arena, "d9:file treed1:ad0:d6:lengthi65536e11:pieces root32:{s}ee1:bd0:d6:lengthi65536e11:pieces root32:{s}eee12:meta versioni2e4:name2:v212:piece lengthi16384ee", .{ &roots[0], &roots[1] });
         const metainfo = try std.fmt.allocPrint(arena, "d4:info{s}e", .{info});
         var hash_v2: [32]u8 = undefined;
         varuna.crypto.Sha256.hash(info, &hash_v2, .{});
