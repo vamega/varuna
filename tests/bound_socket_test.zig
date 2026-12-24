@@ -106,7 +106,7 @@ const World = struct {
                 self.el.peers[slot].address = remote;
                 peer_handler.redial(&self.el, slot);
             },
-            .metadata => try self.el.startMetadataFetch(@splat('m'), @splat('p'), 1, false, &.{remote}, null, null),
+            .metadata => try self.el.startMetadataFetch(@splat('m'), null, @splat('p'), 1, false, &.{remote}, null, null),
             .http => {
                 var url: [64]u8 = undefined;
                 _ = try self.http.submit(try .init(self, httpEnded, try .parse(try std.fmt.bufPrint(&url, "http://{f}/x", .{remote}))));
