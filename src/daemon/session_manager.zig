@@ -57,6 +57,8 @@ const starts_max = 16;
 pub const start_walk_part = 512;
 /// Torrents that announce or scrape on their schedule in one pass.
 pub const tracker_requests_max = 32;
+/// How long the URL of a torrent waits for the VPN of the user.
+const url_wait_max_ms = std.time.ms_per_day;
 /// Hundreds of torrents are searched in this time, and share one write.
 const dht_save_interval_ms = 10 * std.time.ms_per_min;
 /// Main-loop time for torrents that come back, per pass.
@@ -132,6 +134,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
             url: []u8,
             save_path: []u8,
             options: AddOptions,
+            added_ms: i64,
+            /// Until `network.bind_device` or `network.bind_address` works.
+            waiting: bool = false,
         };
 
         allocator: std.mem.Allocator,
@@ -724,13 +729,42 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn queueTorrentUrlFetch(self: *Self, url: []const u8, save_path: []const u8, options: AddOptions) !void {
-            const tracker_executor = try self.ensureTrackerExecutor();
-
             const ctx = try self.createTorrentUrlFetchContext(url, save_path, options);
             errdefer self.retireTorrentUrlFetchContext(ctx);
+            try self.fetchTorrentUrl(ctx);
+        }
 
+        fn fetchTorrentUrl(self: *Self, ctx: *TorrentUrlFetchContext) !void {
+            const executor = try self.ensureTrackerExecutor();
             const job = try Self.buildTorrentUrlFetchJob(ctx);
-            _ = try tracker_executor.submit(job);
+            if (self.shared_event_loop.?.source.trouble != null) return waitForSource(ctx);
+            _ = try executor.submit(job);
+        }
+
+        fn waitForSource(ctx: *TorrentUrlFetchContext) void {
+            ctx.waiting = true;
+            log.warn("{s} waits until {f} works", .{ ctx.url, ctx.manager.shared_event_loop.?.source });
+        }
+
+        /// Go on with the torrent files that wait for the VPN, one in each pass.
+        pub fn tickTorrentUrlFetches(self: *Self) void {
+            // Only this thread changes the map.
+            if (self.remote_torrent_fetches.count() == 0) return;
+            const works = self.shared_event_loop.?.source.trouble == null;
+            const now_ms = self.nowMs();
+            var iter = self.remote_torrent_fetches.keyIterator();
+            const ctx = while (iter.next()) |key| {
+                if (key.*.waiting and (works or now_ms - key.*.added_ms > url_wait_max_ms)) break key.*;
+            } else return;
+            if (!works) {
+                log.warn("{s} is not added: {f} did not work for a day", .{ ctx.url, self.shared_event_loop.?.source });
+                return self.retireTorrentUrlFetchContext(ctx);
+            }
+            ctx.waiting = false;
+            self.fetchTorrentUrl(ctx) catch |err| {
+                log.warn("torrent URL fetch failed for {s}: {t}", .{ ctx.url, err });
+                self.retireTorrentUrlFetchContext(ctx);
+            };
         }
 
         fn createTorrentUrlFetchContext(
@@ -754,6 +788,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .url = owned_url,
                 .save_path = owned_save_path,
                 .options = owned_options,
+                .added_ms = self.nowMs(),
             };
 
             self.mutex.lock();
@@ -778,6 +813,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         fn handleTorrentUrlFetchComplete(self: *Self, ctx: *TorrentUrlFetchContext, result: HttpExecutor.RequestResult) void {
             if (result.err) |err| {
+                if (self.shared_event_loop.?.source.trouble != null) return waitForSource(ctx);
                 log.warn("torrent URL fetch failed for {s}: {s}", .{ ctx.url, @errorName(err) });
                 self.retireTorrentUrlFetchContext(ctx);
                 return;
@@ -1257,6 +1293,27 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .created_at = Clock.realClock().now(),
             };
             self.saveShared(.{ .bans = .{ .addresses = addresses, .ranges = ranges } });
+        }
+
+        /// Save the bans of peers that sent bad data. One row each, because the
+        /// list can have many thousands of ranges.
+        fn saveNewBans(self: *Self) void {
+            const el = self.shared_event_loop orelse return;
+            if (el.unsaved_bans.items.len == 0) return;
+            defer el.unsaved_bans.clearRetainingCapacity();
+            const bl = self.ban_list orelse return;
+            for (el.unsaved_bans.items) |ban| {
+                // The user may have lifted it meanwhile.
+                if (!bl.isBanned(ban.address)) continue;
+                const text = BanList.addressText(self.allocator, ban.address) catch continue;
+                defer self.allocator.free(text);
+                self.saveShared(.{ .ban_added = .{
+                    .address = text,
+                    .source = @backingInt(BanList.BanSource.manual),
+                    .reason = ban.reason,
+                    .created_at = Clock.realClock().now(),
+                } });
+            }
         }
 
         /// Pause a torrent.
@@ -2435,6 +2492,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn tickSessions(self: *Self) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
+            self.saveNewBans();
             var new_seed = false;
             var i = self.busy.count();
             while (i > 0) {
@@ -2513,6 +2571,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn saveProgress(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
+            self.saveNewBans();
             var iter = self.sessions.valueIterator();
             while (iter.next()) |entry| {
                 const session = entry.*;

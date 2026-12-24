@@ -303,6 +303,53 @@ test "the executors of the daemon get the settings" {
     try testing.expectEqual(&w.el.source, (try sm.ensureUdpTrackerExecutor()).source.?);
 }
 
+test "a torrent that is added by its URL waits for the VPN, but not for ever" {
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    const url: Manager.TorrentAddUrl = .{ .kind = .remote_torrent, .value = "http://127.0.0.5:7000/a.torrent" };
+    for ([_]enum { down_before, goes_down, stays_down }{ .down_before, .goes_down, .stays_down }) |case| {
+        errdefer std.debug.print("{t}\n", .{case});
+        var w: World = undefined;
+        try w.init(try .init(null, vpn));
+        defer w.deinit();
+        var sm = Manager.init(a);
+        defer sm.deinit();
+        sm.shared_event_loop = &w.el;
+        sm.tracker_executor = w.http;
+        defer sm.tracker_executor = null;
+
+        w.el.io.vpn_down = true;
+        if (case != .goes_down) {
+            try testing.expectError(error.BindAddressUnavailable, w.el.startUtpListener());
+            try testing.expectError(error.InvalidUrl, sm.addTorrentUrl(.{ .kind = .remote_torrent, .value = "http://" }, "/", .{}));
+        }
+        // Nobody knows yet that it is down when it `goes_down`.
+        try testing.expect(try sm.addTorrentUrl(url, "/", .{}));
+        // The executor would first look up the name.
+        try testing.expectEqual(@intFromBool(case == .goes_down), w.http.last_handle);
+        for (0..60) |_| {
+            try w.run(1);
+            sm.tickTorrentUrlFetches();
+        }
+        try testing.expect(w.el.source.trouble != null);
+        try testing.expectEqual(1, sm.remote_torrent_fetches.count());
+        try testing.expectEqual(0, try w.connections(far.getPort()));
+
+        if (case == .stays_down) {
+            w.now += 24 * 60 * 60;
+            w.setClock();
+            sm.tickTorrentUrlFetches();
+            try testing.expectEqual(0, sm.remote_torrent_fetches.count());
+            continue;
+        }
+        w.el.io.vpn_down = false;
+        for (0..12) |_| {
+            try w.run(1);
+            sm.tickTorrentUrlFetches();
+        }
+        try testing.expectEqual(1, try w.connections(far.getPort()));
+    }
+}
+
 test "the DHT waits for the VPN, and then asks at once" {
     var w: World = undefined;
     try w.init(try .init(null, vpn));

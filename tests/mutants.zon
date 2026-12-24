@@ -1889,9 +1889,9 @@
     },
     .{
         .name = "banned-peer-kept-on-other-torrents",
-        .file = "src/io/peer_policy.zig",
-        .old = "                        self.ban_list_dirty.store(true, .release);\n                    }",
-        .new = "                    }",
+        .file = "src/io/event_loop.zig",
+        .old = "self.ban_list_dirty.store(true, .release);\n            if (is_new)",
+        .new = "if (is_new)",
     },
     .{
         .name = "wrong-piece-shared-again",
@@ -2912,5 +2912,47 @@
         .file = "src/net/web_seed.zig",
         .old = "        seed.refused_file = file_index;\n        return false;",
         .new = "        seed.refused_file = file_index;\n        return true;",
+    },
+    .{
+        .name = "ban-of-bad-peer-not-saved",
+        .file = "src/daemon/session_manager.zig",
+        .old = "            self.saveNewBans();\n            var new_seed",
+        .new = "            var new_seed",
+    },
+    .{
+        .name = "ban-of-bad-peer-lost-at-the-end",
+        .file = "src/daemon/session_manager.zig",
+        .old = "            self.saveNewBans();\n            var iter",
+        .new = "            var iter",
+    },
+    .{
+        .name = "lifted-ban-saved",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (!bl.isBanned(ban.address)) continue;",
+        .new = "_ = bl;",
+    },
+    .{
+        .name = "torrent-url-fetched-without-vpn",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (self.shared_event_loop.?.source.trouble != null) return waitForSource(ctx);\n            _ =",
+        .new = "_ =",
+    },
+    .{
+        .name = "torrent-url-lost-when-vpn-goes-down",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (self.shared_event_loop.?.source.trouble != null) return waitForSource(ctx);\n                log",
+        .new = "log",
+    },
+    .{
+        .name = "torrent-url-waits-for-ever",
+        .file = "src/daemon/session_manager.zig",
+        .old = "(works or now_ms - key.*.added_ms > url_wait_max_ms)",
+        .new = "(works or now_ms < key.*.added_ms)",
+    },
+    .{
+        .name = "systemd-peer-socket-is-the-first",
+        .file = "src/daemon/systemd.zig",
+        .old = "all[1] else null",
+        .new = "all[0] else null",
     },
 }

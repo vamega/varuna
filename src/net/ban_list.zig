@@ -417,6 +417,11 @@ pub const BanList = struct {
 
     // ── Address normalization helpers ──────────────────────────
 
+    /// How this address is written in lists and in the resume DB.
+    pub fn addressText(allocator: std.mem.Allocator, addr: net.Address) ![]const u8 {
+        return keyToIpStr(allocator, addrToKey(addr));
+    }
+
     /// Convert a net.Address to a normalized AddrKey.
     /// IPv4-mapped IPv6 (::ffff:x.x.x.x) is normalized to plain IPv4.
     pub fn addrToKey(addr: net.Address) AddrKey {

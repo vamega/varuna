@@ -17,7 +17,8 @@ const log = std.log.scoped(.bind);
 /// Room for the name of an interface and a zero.
 const max_device_len = 16;
 
-/// Where the traffic of the daemon may come from. Used by one thread.
+/// Where the traffic of the daemon may come from. The thread of the event loop
+/// uses it, also from the callbacks of c-ares, which run inside our calls to it.
 pub const Source = struct {
     /// Borrowed.
     device: ?[]const u8 = null,
@@ -26,6 +27,10 @@ pub const Source = struct {
     /// Why `device` or `address` cannot be used now. The VPN is down, for
     /// example. Whoever wants to connect should wait until this is null.
     trouble: ?anyerror = null,
+    /// The thread that uses it. Checked in debug builds.
+    thread: if (is_debug) ?std.Thread.Id else void = if (is_debug) null else {},
+
+    const is_debug = builtin.mode == .debug;
 
     pub fn init(device: ?[]const u8, address: ?[]const u8) error{ InvalidBindDevice, InvalidBindAddress }!Source {
         if (device) |name| {
@@ -56,6 +61,11 @@ pub const Source = struct {
 
     /// Tell whether the device and the address work. Only changes are logged.
     fn report(self: *Source, trouble: ?anyerror) void {
+        if (is_debug) {
+            const current = std.Thread.getCurrentId();
+            if (self.thread == null) self.thread = current;
+            std.debug.assert(self.thread.? == current);
+        }
         if (trouble == null and self.trouble == null) return;
         if (trouble != null and self.trouble != null and trouble.? == self.trouble.?) return;
         self.trouble = trouble;
