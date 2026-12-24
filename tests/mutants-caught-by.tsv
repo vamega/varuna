@@ -196,7 +196,23 @@ magnet-metainfo-not-saved	tests.all	restore_test.test.magnet links come back, an
 magnet-peer-asked-again-at-once	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
 many-torrents-added-in-one-pass	tests.all	api_endpoints_test.test.many torrents in one request are added a few at a time
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
+metadata-asks-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata
+metadata-blames-the-peer-for-our-network	tests.all	metadata_utp_test.test.a magnet link waits while the VPN is down, and then asks the same peers
+metadata-connections-not-counted	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
+metadata-dials-without-network	tests.all	metadata_utp_test.test.a magnet link waits while the VPN is down, and then asks the same peers
+metadata-half-open-not-counted	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
+metadata-ignores-the-limits	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
+metadata-keeps-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata
+metadata-makes-no-udp-socket	tests.all	metadata_utp_test.test.a magnet link starts the UDP socket that it needs, and survives its end
+metadata-new-key-over-tcp	src.root	io.utp_handler.test.a uTP peer that would hang up because of the key is asked again for metadata
+metadata-no-utp-after-tcp	tests.all	metadata_utp_test.test.a magnet link gets its metadata over uTP when TCP fails
 metadata-plaintext-though-forced	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
+metadata-tcp-although-forbidden	src.root	io.utp_handler.test.a uTP peer that would hang up because of the key is asked again for metadata
+metadata-utp-although-forbidden	tests.all	metadata_fetch_test.test.AsyncMetadataFetchOf(SimIO): connect-error fault drains all peers and finishes
+metadata-utp-outlives-the-socket	tests.all	metadata_utp_test.test.a magnet link starts the UDP socket that it needs, and survives its end
+metadata-utp-timeout-not-told	tests.all	metadata_utp_test.test.a magnet link gives up when nobody answers over TCP or uTP
+metadata-waits-for-a-full-daemon	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
+metadata-waits-for-a-udp-socket	tests.all	metadata_utp_test.test.a magnet link gives up when there can be no UDP socket
 metainfo-seeds-of-one-kind	src.root	torrent.metainfo.test.parse httpseeds
 misplaced-file-trusted	tests.all	restore_test.test.a torrent whose file is outside its folder stops and names both paths
 missing-disk-ignored	tests.all	restore_test.test.a missing disk stops a download that has no finished piece yet
@@ -393,6 +409,7 @@ utp-64-timeouts	tests.all	utp_link_test.test.each of many silent peers loses its
 utp-ack-of-unsent	src.root	net.utp.test.an ACK for what we have not sent is ignored
 utp-backoff-stays	src.root	net.utp.test.an ACK ends the backoff
 utp-banned-peer-accepted	tests.all	utp_peer_test.test.a banned peer cannot connect over uTP
+utp-bytes-for-the-next-connection	src.root	io.utp_handler.test.bytes of a uTP connection that has ended do not reach the next one in its slot
 utp-data-is-duplicate-ack	src.root	net.utp.test.DATA from the peer is no duplicate ACK
 utp-dial-always-at-once	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
 utp-dial-before-new-peers	tests.all	utp_peer_test.test.a dial over uTP waits for peers that nobody dialed yet, and for the limits
@@ -433,6 +450,7 @@ utp-sack-too-long	tests.properties.all	parsers.test.any uTP packet is survived
 utp-second-loss-not-seen	src.root	net.utp.test.a packet that is lost twice waits for the timeout, though later ones arrive
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound
 utp-timeout-no-resend	src.root	net.utp.test.timeout marks oldest unacked packet for retransmission
+utp-timeout-of-the-connection-before	tests.all	metadata_utp_test.test.a uTP connection that takes the slot of one that timed out keeps its own time
 v2-bad-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others
 v2-doubt-checks-all	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
 v2-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others

@@ -38,7 +38,11 @@ const Transport = enum { tcp_and_utp, utp_only };
 /// What a daemon does. One that has both transports prefers TCP.
 fn allKinds(transport: Transport) std.EnumSet(Kind) {
     var set: std.EnumSet(Kind) = .full;
-    set.remove(if (transport == .utp_only) .tcp_peer else .utp_peer);
+    switch (transport) {
+        .tcp_and_utp => set.remove(.utp_peer),
+        // Nobody answers over uTP, so nobody sees for what the connection was.
+        .utp_only => for ([_]Kind{ .tcp_peer, .metadata }) |kind| set.remove(kind),
+    }
     return set;
 }
 
@@ -164,6 +168,13 @@ const Witness = struct {
         }
         std.debug.print("everything was contacted after {d:.1} s\n", .{Shell.nowSeconds() - begin});
         if (source) |own| if (self.printContacts(own) > 0) return error.WrongSourceAddress;
+    }
+
+    fn saw(self: *Witness, kind: Kind) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.contacts.items) |contact| if (contact.kind == kind) return true;
+        return false;
     }
 
     /// Print each contact that did not come from `source`.
@@ -337,7 +348,11 @@ fn runInside(shell: *Shell, dir: []const u8) !void {
         try witness.expect(allKinds(transport), source);
         if (source != null) try daemon.waitForLog("is not contacted: BindAddressFamily", 2);
         if (try daemon.logged(trouble) > 0) return error.UnexpectedTrouble;
-        if (transport == .utp_only) continue;
+        if (transport == .utp_only) {
+            try daemon.waitForLog("metadata: uTP connection to", 1);
+            if (witness.saw(.tcp_peer) or witness.saw(.metadata)) return error.PeerDialedOverTcp;
+            continue;
+        }
         if (address != null and accepts(ip4)) {
             std.debug.print("LEAK: peers can connect to another address than {s}\n", .{address.?});
             return error.WrongListenAddress;

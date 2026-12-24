@@ -431,7 +431,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         queued_responses: std.ArrayList(QueuedBlockResponse),
         deferred_piece_buffers: std.ArrayList(DeferredPieceBuffer),
 
-        // Connection limits
+        // Connection limits. Those of metadata fetches count too, but a fetch that has
+        // none may always open one.
         max_connections: u32 = 500,
         max_peers_per_torrent: u32 = 100,
         max_half_open: u32 = 50,
@@ -744,6 +745,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             }
 
+            self.cancelAllMetadataFetches();
             self.resetAllUtpConnections();
 
             // ── Phase 1: Close all file descriptors ──────────────────
@@ -797,7 +799,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             self.http_executor = null;
             self.udp_tracker_executor = null;
-            self.cancelAllMetadataFetches();
             self.cancelAllRechecks();
             self.drainRemainingCqes();
 
@@ -1160,6 +1161,18 @@ pub fn EventLoopOf(comptime IO: type) type {
             return count;
         }
 
+        pub fn hasRoomForConnection(self: *const Self) bool {
+            var count = self.peer_count;
+            for (self.metadata_fetches.items) |fetch| count += fetch.active_slots;
+            return count < self.max_connections;
+        }
+
+        pub fn hasRoomForHalfOpen(self: *const Self) bool {
+            var count = self.half_open_count;
+            for (self.metadata_fetches.items) |fetch| count += fetch.halfOpenCount();
+            return count < self.max_half_open;
+        }
+
         /// Return the current half-open (connecting) peer count.
         pub fn halfOpenCount(self: *const Self) u16 {
             return @intCast(@min(self.half_open_count, std.math.maxInt(u16)));
@@ -1466,7 +1479,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         /// Returns whether a limit leaves a candidate waiting.
         fn processPeerCandidatesForTorrent(self: *Self, torrent_id: TorrentId) bool {
-            while (self.peer_count < self.max_connections and self.half_open_count < self.max_half_open) {
+            while (self.hasRoomForConnection() and self.hasRoomForHalfOpen()) {
                 if (self.establishedPeerCountForTorrent(torrent_id) >= self.max_peers_per_torrent) return true;
                 const now = self.clock.now();
                 const candidate = blk: {
@@ -1587,7 +1600,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const selected_hash = try self.normalizeOutboundSwarmHash(torrent_id, swarm_hash);
 
             // Enforce global connection limit
-            if (self.peer_count >= self.max_connections) {
+            if (!self.hasRoomForConnection()) {
                 log.warn("global connection limit reached ({d}/{d})", .{ self.peer_count, self.max_connections });
                 return error.ConnectionLimitReached;
             }
@@ -1604,7 +1617,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             // Enforce half-open connection limit
-            if (self.half_open_count >= self.max_half_open) {
+            if (!self.hasRoomForHalfOpen()) {
                 return error.HalfOpenLimitReached;
             }
 
@@ -1678,7 +1691,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             swarm_hash: [20]u8,
         ) !u16 {
             const selected_hash = try self.normalizeOutboundSwarmHash(torrent_id, swarm_hash);
-            if (self.peer_count >= self.max_connections) return error.ConnectionLimitReached;
+            if (!self.hasRoomForConnection()) return error.ConnectionLimitReached;
 
             const slot = self.allocSlot() orelse return error.TooManyPeers;
             const peer = &self.peers[slot];
@@ -1717,7 +1730,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             peer_addr: net.Address,
         ) !u16 {
             if (self.getTorrentContext(torrent_id) == null) return error.TorrentNotFound;
-            if (self.peer_count >= self.max_connections) return error.ConnectionLimitReached;
+            if (!self.hasRoomForConnection()) return error.ConnectionLimitReached;
 
             const slot = self.allocSlot() orelse return error.TooManyPeers;
             const peer = &self.peers[slot];
@@ -1862,13 +1875,13 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             const mgr = self.utp_manager orelse return error.NoUtpManager;
 
-            if (self.peer_count >= self.max_connections) {
+            if (!self.hasRoomForConnection()) {
                 return error.ConnectionLimitReached;
             }
             if (self.establishedPeerCountForTorrent(torrent_id) >= self.max_peers_per_torrent) {
                 return error.TorrentConnectionLimitReached;
             }
-            if (self.half_open_count >= self.max_half_open) {
+            if (!self.hasRoomForHalfOpen()) {
                 return error.HalfOpenLimitReached;
             }
 
@@ -2017,6 +2030,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.utp_send_queue.clearRetainingCapacity();
             const fd = self.udp_fd;
             self.udp_fd = -1;
+            // Now, because they dial again at once.
+            var i = self.metadata_fetches.items.len;
+            while (i > 0) {
+                i -= 1;
+                self.metadata_fetches.items[i].utpStopped();
+            }
 
             self.io.closeSocket(fd);
 
@@ -3011,6 +3030,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 on_complete,
                 caller_ctx,
             );
+            fetch.event_loop = self;
             fetch.info_hash_v2 = info_hash_v2;
             fetch.source = &self.source;
             fetch.encryption_mode = self.encryption_mode;
@@ -3048,6 +3068,19 @@ pub fn EventLoopOf(comptime IO: type) type {
         fn tickMetadataFetches(self: *Self) void {
             // A tick can end the fetch, which moves the last one to its place.
             var i = self.metadata_fetches.items.len;
+            // Not when they dial, because that can be in the callback of an operation.
+            const wants_udp = for (self.metadata_fetches.items) |fetch| {
+                if (fetch.wantsUdp()) break true;
+            } else false;
+            if (wants_udp) self.startUtpListener() catch |err| {
+                log.warn("metadata: no uTP without a UDP socket: {t}", .{err});
+                i = self.metadata_fetches.items.len;
+                while (i > 0 and self.source.trouble == null) {
+                    i -= 1;
+                    self.metadata_fetches.items[i].giveUpUdp();
+                }
+            };
+            i = self.metadata_fetches.items.len;
             while (i > 0) {
                 i -= 1;
                 self.metadata_fetches.items[i].tick(self.clock.now());
@@ -3077,6 +3110,11 @@ pub fn EventLoopOf(comptime IO: type) type {
                     log.info("disconnecting banned peer: {f}", .{peer.address});
                     self.removePeer(@intCast(i));
                 }
+            }
+            var i = self.metadata_fetches.items.len;
+            while (i > 0) {
+                i -= 1;
+                self.metadata_fetches.items[i].dropBannedPeers();
             }
         }
 

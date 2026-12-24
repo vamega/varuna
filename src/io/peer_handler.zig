@@ -96,7 +96,7 @@ fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: net.Address) 
     }
 
     // Enforce global connection limit on inbound connections
-    if (self.peer_count >= self.max_connections) {
+    if (!self.hasRoomForConnection()) {
         log.warn("rejecting inbound connection: global limit reached ({d}/{d})", .{
             self.peer_count,
             self.max_connections,

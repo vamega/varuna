@@ -346,6 +346,7 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
 
     // Process the packet through the UtpManager
     const result = mgr.processPacket(data, remote, now_us) orelse return;
+    const generation = mgr.generations[result.slot];
 
     // Send response packet if any
     if (result.response) |resp| {
@@ -355,6 +356,7 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
     if (result.closed) {
         // Else the next connection in this slot would be taken for this peer.
         if (findPeerByUtpSlot(self, result.slot)) |peer_slot| peerClosedUtp(self, peer_slot);
+        if (findFetchByUtpSlot(self, result.slot)) |at| at.fetch.utpEnded(at.slot);
         return;
     }
 
@@ -375,15 +377,14 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
 
     // Handle delivered data for existing connections.
     if (result.data) |utp_data| {
-        deliverUtpData(self, result.slot, utp_data);
+        deliverUtpData(self, result.slot, generation, utp_data);
     }
     // Drain any payloads that the reorder buffer flushed in this call
-    // (out-of-order packets whose gap was just filled). Slices reference
-    // socket-owned storage that's freed on the next processPacket call;
-    // deliverUtpData copies into the peer's body buffer immediately.
+    // (out-of-order packets whose gap was just filled). The connection owns
+    // them, so they are gone when it ends.
     for (0..result.reorder_delivered) |i| {
         if (result.reorder_data[i]) |buf| {
-            deliverUtpData(self, result.slot, buf);
+            deliverUtpData(self, result.slot, generation, buf);
         }
     }
 }
@@ -431,13 +432,16 @@ fn rememberUdpSendError(self: anytype, err: anyerror, original_family: posix.sa_
 /// handshake (peer was in .connecting state, socket is now .connected).
 /// If so, begin the peer wire protocol handshake over uTP.
 fn checkOutboundUtpConnect(self: anytype, utp_slot: u16, mgr: *utp_mgr.UtpManager) void {
-    const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse return;
-    const peer = &self.peers[peer_slot];
-
-    if (peer.state != .connecting) return;
-
     const sock = mgr.getSocket(utp_slot) orelse return;
     if (sock.state != .connected) return;
+
+    const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse {
+        const at = findFetchByUtpSlot(self, utp_slot) orelse return;
+        if (at.fetch.slots[at.slot].state == .connecting) at.fetch.utpConnected(at.slot);
+        return;
+    };
+    const peer = &self.peers[peer_slot];
+    if (peer.state != .connecting) return;
 
     // uTP handshake complete -- connection is established.
     self.endHalfOpen(peer);
@@ -604,7 +608,7 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
         };
 
         // Enforce global connection limit
-        if (self.peer_count >= self.max_connections) {
+        if (!self.hasRoomForConnection()) {
             log.warn("rejecting inbound uTP connection: global limit reached", .{});
             resetUtpConnection(self, utp_slot);
             continue;
@@ -641,15 +645,27 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
 }
 
 /// Hands the bytes that a uTP socket got in order to the steps that TCP takes, too.
-fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
-    const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse return;
+/// When their connection has ended, they are nobody's, and perhaps freed.
+fn deliverUtpData(self: anytype, utp_slot: u16, utp_generation: u32, data: []const u8) void {
+    const mgr = self.utp_manager orelse return;
+    const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse {
+        var rest = data;
+        while (rest.len > 0 and mgr.generations[utp_slot] == utp_generation) {
+            // It may have ended, or moved the connection to another slot.
+            const at = findFetchByUtpSlot(self, utp_slot) orelse return;
+            const n = at.fetch.utpReceived(at.slot, rest);
+            if (n == 0) return;
+            rest = rest[n..];
+        }
+        return;
+    };
     const peer = &self.peers[peer_slot];
     const generation = self.slot_generations[peer_slot];
     peer.last_activity = self.clock.now();
 
     var rest = data;
-    // A message may end the connection.
-    while (rest.len > 0 and self.slot_generations[peer_slot] == generation) {
+    // A message may end the connection, or replace it by a new one.
+    while (rest.len > 0 and self.slot_generations[peer_slot] == generation and mgr.generations[utp_slot] == utp_generation) {
         if (peer.state == .mse_handshake_recv or peer.state == .mse_resp_recv) {
             rest = rest[receiveMseData(self, peer_slot, rest)..];
             continue;
@@ -690,14 +706,31 @@ pub fn redial(self: anytype, peer_slot: u16) void {
     resetUtpConnection(self, peer.utp_slot.?);
     // Its number may go to another peer.
     peer.utp_slot = null;
-    const connection = self.utp_manager.?.connect(&self.random, peer.address, self.clock.nowUs32()) catch {
+    peer.utp_slot = dial(self, peer.address) catch {
         self.removePeer(peer_slot);
         return;
     };
-    peer.utp_slot = connection.slot;
     peer.state = .connecting;
     self.startHalfOpen(peer);
-    utpSendPacket(self, &connection.syn_packet, peer.address);
+}
+
+/// Start a connection. Returns its slot.
+pub fn dial(self: anytype, address: net.Address) !u16 {
+    const mgr = self.utp_manager orelse return error.NoUtpManager;
+    const connection = try mgr.connect(&self.random, address, self.clock.nowUs32());
+    utpSendPacket(self, &connection.syn_packet, address);
+    return connection.slot;
+}
+
+/// Send bytes of a connection that has no peer.
+pub fn sendBytes(self: anytype, utp_slot: u16, data: []const u8) !void {
+    const mgr = self.utp_manager orelse return error.NoUtpManager;
+    const sock = mgr.getSocket(utp_slot) orelse return error.NoSocket;
+    _ = try sock.queueSendBytes(data);
+    // The data is in the stream now. What cannot be sent yet follows later.
+    flushUtpPendingData(self, utp_slot) catch |err| {
+        log.debug("uTP flush failed for uTP slot {d}: {t}", .{ utp_slot, err });
+    };
 }
 
 /// Send data over a uTP connection (wraps it in uTP DATA packets).
@@ -784,8 +817,17 @@ pub fn findPeerByUtpSlot(self: anytype, utp_slot: u16) ?u16 {
     return null;
 }
 
+/// The metadata fetch that has a uTP connection. No peer has it then.
+pub fn findFetchByUtpSlot(self: anytype, utp_slot: u16) ?struct { fetch: *@TypeOf(self.*).AsyncMetadataFetch, slot: u8 } {
+    for (self.metadata_fetches.items) |fetch| {
+        if (fetch.slotOfUtp(utp_slot)) |slot| return .{ .fetch = fetch, .slot = slot };
+    }
+    return null;
+}
+
 fn failUnconfirmedUtpConnect(self: anytype, utp_slot: u16) void {
     const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse {
+        if (findFetchByUtpSlot(self, utp_slot)) |at| return at.fetch.utpEnded(at.slot);
         resetUtpConnection(self, utp_slot);
         return;
     };
@@ -803,6 +845,9 @@ pub fn utpTick(self: anytype) void {
     var connect_timeout_buf: [utp_mgr.max_connections]u16 = undefined;
     const connect_timeout_count = mgr.checkUnconfirmedConnectTimeouts(now_us, &connect_timeout_buf);
     for (connect_timeout_buf[0..connect_timeout_count]) |utp_slot| {
+        // The end of one may have ended another, and a new one may have its slot.
+        const sock = mgr.getSocket(utp_slot) orelse continue;
+        if (!sock.unconfirmedConnectTimedOut(now_us)) continue;
         failUnconfirmedUtpConnect(self, utp_slot);
     }
 
@@ -817,6 +862,10 @@ pub fn utpTick(self: anytype) void {
         if (!sock.timeout_close_pending) continue;
 
         log.debug("uTP connection to {f} ended: no answer to packet {d}", .{ sock.remote_addr, sock.out_seq_start });
+        if (findFetchByUtpSlot(self, utp_slot)) |at| {
+            at.fetch.utpEnded(at.slot);
+            continue;
+        }
         resetUtpConnection(self, utp_slot);
         // Remove the associated peer.
         if (findPeerByUtpSlot(self, utp_slot)) |peer_slot| {
@@ -863,6 +912,7 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
         .peer_id = peer_id,
     });
 
+    const utp_slot = try connectTestUtp(&el);
     const slot: u16 = 0;
     const peer = &el.peers[slot];
     peer.* = Peer{
@@ -871,7 +921,7 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
         .mode = .outbound,
         .transport = .utp,
         .torrent_id = torrent_id,
-        .utp_slot = 7,
+        .utp_slot = utp_slot,
     };
     el.peer_count = 1;
     el.markActivePeer(slot);
@@ -879,9 +929,36 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
 
     var handshake = pw.serializeHandshake(info_hash, peer_id);
     handshake[1] = 'X';
-    deliverUtpData(&el, 7, &handshake);
+    deliverUtpData(&el, utp_slot, 0, &handshake);
 
     try std.testing.expectEqual(event_loop_mod.PeerState.free, el.peers[slot].state);
+}
+
+/// A connection of which no packet leaves, in a slot that no other had.
+fn connectTestUtp(el: anytype) !u16 {
+    const manager = try el.allocator.create(utp_mgr.UtpManager); // owned by the event loop
+    manager.* = .init(el.allocator);
+    el.utp_manager = manager;
+    return (try manager.connect(&el.random, .initIp4(.{ 10, 0, 0, 1 }, 1000), 0)).slot;
+}
+
+test "bytes of a uTP connection that has ended do not reach the next one in its slot" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    const utp_slot = el.peers[0].utp_slot.?;
+    const generation = el.utp_manager.?.generations[utp_slot];
+    el.removePeer(0);
+    receiveTestPacket(el, TestClient.remote, .st_syn, 200, 1, 0, "");
+    try std.testing.expectEqual(utp_slot, el.peers[0].utp_slot.?);
+
+    const hello = pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q'));
+    deliverUtpData(el, utp_slot, generation, &hello);
+    try std.testing.expectEqual(0, el.peers[0].handshake_offset);
+    try std.testing.expectEqual(0, el.peerCountForTorrent(seeder.torrent_id));
+    deliverUtpData(el, utp_slot, generation + 1, &hello);
+    try std.testing.expectEqual(1, el.peerCountForTorrent(seeder.torrent_id));
 }
 
 /// A seeder of one piece. All that it sends stays in the queue.
@@ -1069,6 +1146,36 @@ test "a uTP peer that would hang up because of the key is dialed again, once" {
     try std.testing.expectEqual(.mse_handshake_recv, el.peers[slot].state);
 }
 
+test "a uTP peer that would hang up because of the key is asked again for metadata" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    el.encryption_mode = .forced;
+    el.transport_disposition = .utp_only;
+    try el.startMetadataFetch(@splat('i'), null, @splat('p'), 1, false, &.{TestClient.remote}, null, null);
+    const slot = &el.metadata_fetches.items[0].slots[0];
+    var dials: usize = 0;
+    while (el.utp_send_queue.items.len > 0 and dials < 5) : (dials += 1) {
+        const syn = utp_mod.Header.decode(el.utp_send_queue.getLast().data[0..utp_mod.Header.size]).?;
+        try std.testing.expectEqual(.st_syn, syn.packet_type);
+        el.utp_send_queue.clearRetainingCapacity();
+        receiveTestPacket(el, TestClient.remote, .st_state, syn.connection_id, 7, syn.seq_nr, "");
+        const key = keyForShortSecret(slot.mse_handshake.?.public_key);
+        el.utp_send_queue.clearRetainingCapacity();
+        // The rest of the key came first, so it waits when the key ends the connection.
+        receiveTestPacket(el, TestClient.remote, .st_data, syn.connection_id, 8, syn.seq_nr, key[50..]);
+        receiveTestPacket(el, TestClient.remote, .st_data, syn.connection_id, 9, syn.seq_nr, "more");
+        el.utp_send_queue.clearRetainingCapacity();
+        receiveTestPacket(el, TestClient.remote, .st_data, syn.connection_id, 7, syn.seq_nr, key[0..50]);
+        if (slot.state != .connecting) break;
+    }
+    // It goes on with the second connection.
+    try std.testing.expectEqual(1, dials);
+    try std.testing.expectEqual(.utp, slot.transport);
+    try std.testing.expectEqual(.mse_handshake, slot.state);
+    try std.testing.expectEqual(1, el.utp_manager.?.connectionCount());
+}
+
 /// A public key for a shared secret with a zero byte in front.
 fn keyForShortSecret(other_public: [mse.dh_key_size]u8) [mse.dh_key_size]u8 {
     const prime: mse.U768 = .fromBytes(mse.dh_prime_bytes);
@@ -1226,6 +1333,7 @@ test "uTP body delivery does not re-arm a slot removed by message processing" {
         .peer_id = @as([20]u8, @splat(0)),
     });
 
+    const utp_slot = try connectTestUtp(&el);
     const slot: u16 = 0;
     const peer = &el.peers[slot];
     peer.* = Peer{
@@ -1234,14 +1342,14 @@ test "uTP body delivery does not re-arm a slot removed by message processing" {
         .mode = .outbound,
         .transport = .utp,
         .torrent_id = torrent_id,
-        .utp_slot = 7,
+        .utp_slot = utp_slot,
     };
     el.peer_count = 1;
     el.markActivePeer(slot);
     el.attachPeerToTorrent(torrent_id, slot);
 
     const invalid_bitfield_frame = [_]u8{ 0, 0, 0, 2, 5, 0x80 };
-    deliverUtpData(&el, 7, &invalid_bitfield_frame);
+    deliverUtpData(&el, utp_slot, 0, &invalid_bitfield_frame);
 
     try std.testing.expectEqual(event_loop_mod.PeerState.free, el.peers[slot].state);
 }

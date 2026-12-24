@@ -98,15 +98,15 @@ about it for every torrent. The DHT has 3 nodes, fewer than a bucket holds.
 **uTP** (`utp.zig`). Of 8 daemons, 4 use only TCP, 1 takes both, 1 uses only uTP and
 2 dial only over uTP. If all daemons of a run can dial over uTP, two of three seeds
 take no TCP: they refuse it or never answer. Then some daemons dial over TCP first
-and must go on over uTP. Such a run has no magnet links, because varuna gets their
-metadata only over TCP. The seeds
+and must go on over uTP, also for the metadata of magnet links. The seeds
 have their own implementation of BEP 29, without code of the daemon, and with
 habits of other clients: late ACKs, selective ACKs that are missing, short or longer
 than 40 bytes, an unknown extension, small windows, and sequence numbers that
 soon wrap. Each pair of hosts has a fixed delay. A run loses 0, 1, 3 or 10% of the
 packets; 2% come twice and 3% late, up to 4 times the delay. This stops with the
 other faults. varuna ends a connection after 3 resends and dials again later, so a
-lost connection alone is no failure. Every uTP connection must belong to a peer.
+lost connection alone is no failure. Every uTP connection must belong to a peer, or to a
+metadata fetch.
 Some hostile peers dial over uTP.
 
 **v1, v2 and hybrid torrents** (`content.zig`) have their own file trees, piece
@@ -332,7 +332,6 @@ Roughly by value:
 3. Hostile parameters for torrents that exist, other than the upload limit. The
    right result needs a model of the endpoint.
 4. Simulated peers that download over uTP. Now only daemons do.
-5. Magnet links when seeds take only uTP. The daemon cannot do that yet.
 
 ## Ideas That Were Rejected
 

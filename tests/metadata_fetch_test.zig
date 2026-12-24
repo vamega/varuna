@@ -44,6 +44,7 @@ test "AsyncMetadataFetchOf(SimIO): no peers finishes immediately" {
     };
     defer el.deinit();
     el.encryption_mode = .disabled; // the scripted peers know no other
+    el.transport_disposition = .tcp_only;
 
     const Ctx = struct {
         completed: bool = false,
@@ -97,6 +98,7 @@ test "AsyncMetadataFetchOf(SimIO): connect-error fault drains all peers and fini
     };
     defer el.deinit();
     el.encryption_mode = .disabled; // the scripted peers know no other
+    el.transport_disposition = .tcp_only;
 
     const Ctx = struct {
         completed: bool = false,
@@ -174,6 +176,7 @@ test "AsyncMetadataFetchOf(SimIO): legacy-fd send path causes all peers to fail"
     };
     defer el.deinit();
     el.encryption_mode = .disabled; // the scripted peers know no other
+    el.transport_disposition = .tcp_only;
 
     const Ctx = struct {
         completed: bool = false,
@@ -242,6 +245,7 @@ test "AsyncMetadataFetchOf(SimIO): cancel drains parked recv before freeing fetc
     };
     defer el.deinit();
     el.encryption_mode = .disabled; // the scripted peers know no other
+    el.transport_disposition = .tcp_only;
 
     const peers = [_]net.Address{
         net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
@@ -384,6 +388,7 @@ test "AsyncMetadataFetchOf(SimIO): happy-path scripted peer delivers verified in
     };
     defer el.deinit();
     el.encryption_mode = .disabled; // the scripted peers know no other
+    el.transport_disposition = .tcp_only;
 
     const Ctx = struct {
         completed: bool = false,
@@ -483,6 +488,7 @@ test "AsyncMetadataFetchOf(SimIO): completion drains parked peers after callback
     };
     defer el.deinit();
     el.encryption_mode = .disabled; // the scripted peers know no other
+    el.transport_disposition = .tcp_only;
 
     const Ctx = struct {
         el: *EL_SimIO,
