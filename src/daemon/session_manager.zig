@@ -28,6 +28,7 @@ const TorrentStoreWriter = writer_mod.TorrentStoreWriter;
 const TorrentRestorerOf = @import("torrent_restorer.zig").TorrentRestorerOf;
 const BanList = @import("../net/ban_list.zig").BanList;
 const SmartBan = @import("../net/smart_ban.zig").SmartBan;
+const UtpSocket = @import("../net/utp.zig").UtpSocket;
 const http_executor_mod = @import("../io/http_executor.zig");
 const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
 const session_mod = @import("../torrent/session.zig");
@@ -3247,6 +3248,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             utp_out_buf_count: u16 = 0,
             utp_pending_send_bytes: u32 = 0,
             utp_rto_us: u32 = 0,
+            utp: ?UtpSocket.Snapshot = null,
         };
 
         pub fn freePeerInfos(allocator: std.mem.Allocator, infos: []const PeerInfo) void {
@@ -3344,6 +3346,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 var utp_out_buf_count: u16 = 0;
                 var utp_pending_send_bytes: u32 = 0;
                 var utp_rto_us: u32 = 0;
+                var utp: ?UtpSocket.Snapshot = null;
                 if (peer.transport == .utp) {
                     if (peer.utp_slot) |utp_slot| {
                         if (el.utp_manager) |mgr| {
@@ -3356,6 +3359,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                                     std.math.maxInt(u32),
                                 ));
                                 utp_rto_us = sock.rto;
+                                utp = sock.snapshot(el.clock.nowUs32());
                             }
                         }
                     }
@@ -3412,6 +3416,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     .utp_out_buf_count = utp_out_buf_count,
                     .utp_pending_send_bytes = utp_pending_send_bytes,
                     .utp_rto_us = utp_rto_us,
+                    .utp = utp,
                 });
             }
 
