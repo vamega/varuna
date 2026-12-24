@@ -9,6 +9,9 @@ const Stats = torrent_session_mod.Stats;
 const TorrentState = torrent_session_mod.State;
 const categories_mod = @import("categories.zig");
 pub const CategoryStore = categories_mod.CategoryStore;
+const suspect_files = @import("suspect_files.zig");
+const topOf = suspect_files.topOf;
+const isInside = suspect_files.isInside;
 pub const TagStore = categories_mod.TagStore;
 pub const QueueManager = @import("queue_manager.zig").QueueManager;
 pub const QueueConfig = @import("queue_manager.zig").QueueConfig;
@@ -207,6 +210,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// The only writer of the resume DB. null without a `resume_db_path`.
         store_writer: ?*TorrentStoreWriter = null,
+        suspect_files: suspect_files.SuspectFiles,
         /// Some torrents of the resume DB are not in `sessions`, and nobody knows
         /// their files.
         has_unusable_torrents: bool = false,
@@ -260,6 +264,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .delete_jobs = .init(allocator),
                 .moves_saved_first = .init(allocator),
                 .unread_deletions = .init(allocator),
+                .suspect_files = .{ .allocator = allocator },
                 .restoring = .init(allocator),
                 .removed = .init(allocator),
                 .remote_torrent_fetches = std.AutoHashMap(*TorrentUrlFetchContext, void).init(allocator),
@@ -279,9 +284,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const arena = arena_state.allocator();
 
             var store = try TorrentStore.open(db_path);
-            const hashes, const deletions = blk: {
+            const hashes, const deletions, const suspects = blk: {
                 errdefer store.close();
-                break :blk .{ try store.list(arena), try store.pendingDeletions(arena) };
+                break :blk .{ try store.list(arena), try store.pendingDeletions(arena), try store.suspects(arena) };
             };
             {
                 errdefer store.close();
@@ -292,6 +297,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 for (deletions) |deletion| try self.unread_deletions.put(deletion.info_hash, {});
                 self.store_writer = try .create(self.allocator, store, self.store_options);
             }
+            self.suspect_files.boot_id = .read();
+            try self.suspect_files.restore(suspects, self.store_writer.?);
             if (hashes.len + deletions.len == 0) return;
             if (hashes.len > 0) log.info("restoring {d} torrents", .{hashes.len});
             self.restorer = try .create(self.allocator, .{
@@ -501,6 +508,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.relocating_torrents.deinit();
             self.moves_saved_first.deinit();
             self.unread_deletions.deinit();
+            self.suspect_files.deinit();
             self.restoring.deinit();
             self.removed.deinit();
             if (self.store_writer) |writer| {
@@ -898,6 +906,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.max_peers = self.max_peers;
             session.hasher_threads = self.hasher_threads;
             session.store_writer = self.store_writer;
+            session.suspect_files = &self.suspect_files;
             const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
             session.shared_event_loop = el;
             // Not in `init`, which returns the manager by value.
@@ -1063,6 +1072,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.mutex.unlock();
                 return error.TorrentNotFound;
             };
+            // Before the removal, because the daemon may die between the two.
+            if (!delete_files and session_for_delete.hasSuspectPages()) session_for_delete.noteSuspectFiles();
             const delete_job_id = self.saveRemovalLocked(session_for_delete, delete_files) catch |err| {
                 self.mutex.unlock();
                 return err;
@@ -1183,12 +1194,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return isInside(ours, old) or isInside(old, ours);
         }
 
-        /// All files of a torrent are at or below this path.
-        fn topOf(allocator: std.mem.Allocator, root: []const u8, relative_path: []const u8) ![]u8 {
-            const end = std.mem.findScalar(u8, relative_path, '/') orelse relative_path.len;
-            return fs.path.resolve(allocator, &.{ root, relative_path[0..end] });
-        }
-
         fn startPreparedDeleteJob(self: *Self, id: DeleteJobId) void {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -1265,10 +1270,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     }
                 }
             }
-        }
-
-        fn isInside(path: []const u8, folder: []const u8) bool {
-            return std.mem.startsWith(u8, path, folder) and (path.len == folder.len or path[folder.len] == '/');
         }
 
         // ── Ban list management ──────────────────────────────
@@ -2081,6 +2082,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     const session = self.sessions.get(hash[0..]) orelse return error.TorrentNotFound;
                     if (countMissingFiles(session, job) > 0) return error.FilesMissing;
                     const owned_new_path = try self.allocator.dupe(u8, job.dst_root);
+                    self.suspect_files.move(session.info_hash, session.save_path, owned_new_path, job.files[0].relative_path);
                     self.allocator.free(session.save_path);
                     session.save_path = owned_new_path;
                     // The error was about the old place. The torrent stays
@@ -2352,6 +2354,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 } else {
                     // A file that could not be deleted now would not be later either.
                     self.saveShared(.{ .deletion_done = .{ .info_hash = deletion.info_hash, .save_path = deletion.job.root } });
+                    if (p.errors_seen == 0 and p.state == .succeeded) self.suspect_files.forget(deletion.info_hash, deletion.job.root, deletion.job.files[0].relative_path);
                 }
                 self.dropDeletionLocked(id);
             }

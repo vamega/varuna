@@ -96,7 +96,10 @@ DHT on, a stranger is known only from there: seeds and DHT nodes (`dht.zig`) tel
 about it for every torrent. The DHT has 3 nodes, fewer than a bucket holds.
 
 **uTP** (`utp.zig`). Of 8 daemons, 4 use only TCP, 1 takes both, 1 uses only uTP and
-2 dial only over uTP. With outgoing TCP on, varuna never dials over uTP. The seeds
+2 dial only over uTP. If all daemons of a run can dial over uTP, two of three seeds
+take no TCP: they refuse it or never answer. Then some daemons dial over TCP first
+and must go on over uTP. Such a run has no magnet links, because varuna gets their
+metadata only over TCP. The seeds
 have their own implementation of BEP 29, without code of the daemon, and with
 habits of other clients: late ACKs, selective ACKs that are missing, short or longer
 than 40 bytes, an unknown extension, small windows, and sequence numbers that
@@ -126,7 +129,7 @@ or a real bug, that makes the check fail.
 | Download limit, no faults and no changes | | Seeds send more than the limit allows since the torrent was added: a second at once, the rest over time, and four blocks | `limit-exceeded` | requests that do not count |
 | Request | | One peer is asked more than 10 times for a block; a request outside the piece | `asked-again`, `bad-peer-message` | the same bugs; request twice the block length |
 | Verify | | An honest peer is banned | `honest-peer-banned` | stale pieces, recheck during a download; two real bugs |
-| Wrong data | A peer that sent more than 40 wrong blocks is banned. The download completes in the same time as without it | A daemon opens a connection to a peer 30 s after it banned it, for any torrent | `liar-not-banned`, `not-completed`, `banned-peer-used` | see below |
+| Wrong data | A peer that sent more than 40 wrong blocks is banned. Blocks that it sends after the ban do not count, because it does not know yet that the connection ended. The download completes in the same time as without it | A daemon opens a connection to a peer 30 s after it banned it, for any torrent | `liar-not-banned`, `not-completed`, `banned-peer-used` | see below |
 | Private torrent | | PEX offered or sent, a search in the DHT, a peer that no tracker told about | `private-leaked`, `private-peer-source` | see below |
 | Hybrid torrent | It is in both swarms, and complete from either | A padding file on the disk | `not-in-swarm`, `still-in-swarm`, `padding-on-disk` | see below |
 | Strange upload limit | A number is taken and kept, also after a restart; other text is refused and changes nothing | | `wrong-answer`, `setting-lost` | see below |
@@ -306,8 +309,8 @@ stops the daemon at every write.
 | A peer that sends all of a bad piece and leaves before its hash is known crashes the daemon, over TCP too | fixed | 533, 658 without the fix |
 | A banned peer may connect again over uTP | fixed | 40, 49 without the fix |
 | Over uTP, a peer without encryption is never tried again in plaintext | fixed | 18 without the fix |
-| Files of a deleted torrent that a failed sync lost count as good when it is added again | open | 438 on 9b0d935, `--only 0,1,10` |
-| A piece from before a restart is asked for again | open | 981 on 19e2550 with the fix of the bad piece |
+| Files of a deleted torrent that a failed sync lost count as good when it is added again | fixed | 438 on 9b0d935, `--only 0,1,10` |
+| After a restart, a v2 torrent without piece hashes loses all pieces of an unfinished file, if one of them was not synced | fixed | 981 on 19e2550 with the fix of the bad piece |
 
 ## What It Cannot Find
 
@@ -329,6 +332,7 @@ Roughly by value:
 3. Hostile parameters for torrents that exist, other than the upload limit. The
    right result needs a model of the endpoint.
 4. Simulated peers that download over uTP. Now only daemons do.
+5. Magnet links when seeds take only uTP. The daemon cannot do that yet.
 
 ## Ideas That Were Rejected
 

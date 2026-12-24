@@ -110,6 +110,7 @@ dht-waiting-search-forgotten	tests.all	dht_many_torrents_test.test.every torrent
 dht-without-packet-limit	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
+disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permanently
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
@@ -129,7 +130,11 @@ failed-piece-not-released	tests.all	peer_rules_test.test.a piece that fails its 
 failed-rearm-lost	tests.all	io_backend_parity_test.test.an operation whose rearm fails ends with the error
 failed-unlink-deletes-the-copy	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fails to send does not count against the download limit
+failed-web-seed-keeps-limit-of-the-rest	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
+failed-web-seed-run-goes-on	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
+file-pool-cancels-wrong-operation	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
+file-pool-queue-bounded	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
 followers-of-read-forgotten	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
@@ -243,6 +248,8 @@ pex-flags-not-bounded	src.root	net.pex.test.fuzz PEX message parser
 pex-offered-on-private	tests.all	peer_rules_test.test.a private torrent neither offers PEX nor learns peers from it
 pex-port-swap-255820a	src.root	net.pex.test.CompactPeer roundtrip IPv4
 pex-private-gate	src.root	io.event_loop.test.private torrents reject DHT and PEX peer candidates
+pex-utp-flag-before-tcp	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
+pex-utp-flag-ignored	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
 picker-hint-not-restored	src.root	torrent.piece_tracker.test.release returns piece to pool
 picker-not-rarest	src.root	torrent.piece_tracker.test.rarest-first selects piece with lowest availability
 picker-stale-minimum	tests.all	piece_tracker_property_test.test.PieceTracker follows its model
@@ -335,6 +342,13 @@ super-seed-ends-with-pause	tests.all	skipped_files_test.test.super-seeding goes 
 super-seed-forgotten-over-utp	src.root	io.utp_handler.test.a uTP peer is shown one piece after the other while we super-seed
 super-seed-shown-what-it-has	tests.all	peer_rules_test.test.super-seeding goes on with a peer that has the pieces that it was shown
 super-seed-with-missing-pieces	tests.all	peer_rules_test.test.a torrent that is not complete does not super-seed
+suspect-files-lost-in-move	src.root	daemon.suspect_files.test.a place is suspect for every torrent with files there, until its own torrent looked
+suspect-files-never-cleared	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-not-noted-at-error	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-not-noted-at-removal	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-survive-reboot	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-trusted	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-trusted-by-recheck	tests.all	restore_test.test.a suspect file is forgotten when it is deleted
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
@@ -353,6 +367,14 @@ utp-ack-of-unsent	src.root	net.utp.test.an ACK for what we have not sent is igno
 utp-backoff-stays	src.root	net.utp.test.an ACK ends the backoff
 utp-banned-peer-accepted	tests.all	utp_peer_test.test.a banned peer cannot connect over uTP
 utp-data-is-duplicate-ack	src.root	net.utp.test.DATA from the peer is no duplicate ACK
+utp-dial-always-at-once	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-before-new-peers	tests.all	utp_peer_test.test.a dial over uTP waits for peers that nobody dialed yet, and for the limits
+utp-dial-learns-without-network	tests.all	utp_peer_test.test.no dial over uTP to a banned peer, or without the network that all must use
+utp-dial-never-after-tcp	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-never-back-to-tcp	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-stays-without-connections	tests.all	utp_peer_test.test.a peer goes back to TCP if we have no connection over uTP left
+utp-dial-waits-the-first-time	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
+utp-dial-with-tcp-only	tests.all	utp_peer_test.test.a peer that does not answer is dialed over TCP and uTP in turns, and hardly more often
 utp-end-not-told	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-end-of-one-hides-another	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-fast-resend-ends-connection	src.root	net.utp.test.duplicate ACKs do not use up the resends that a connection has
@@ -373,6 +395,7 @@ utp-peer-outlives-connection	src.root	io.utp_handler.test.one uTP peer after the
 utp-pending-waits-for-ack	tests.all	utp_link_test.test.every byte arrives over a bad link, and never late
 utp-plaintext-retry-although-forced	tests.all	utp_peer_test.test.a uTP peer without encryption is tried again without, unless encryption is a must
 utp-probe-ends-connection	src.root	net.utp.test.a closed window is probed with one byte until it opens
+utp-refusal-not-noticed	tests.all	utp_peer_test.test.a peer that refuses uTP too is not dialed again at once
 utp-reorder-index-9ed7200	src.root	net.utp.test.reorder buffer delivers buffered packets when gap is filled
 utp-resend-ignores-window	src.root	net.utp.test.after a timeout, the window limits what is sent again
 utp-resend-lost-in-full-batch	src.root	net.utp_manager.test.manager gives out every packet that is to be sent again
@@ -383,8 +406,13 @@ utp-sack-too-long	tests.properties.all	parsers.test.any uTP packet is survived
 utp-second-loss-not-seen	src.root	net.utp.test.a packet that is lost twice waits for the timeout, though later ones arrive
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound
 utp-timeout-no-resend	src.root	net.utp.test.timeout marks oldest unacked packet for retransmission
+v2-bad-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others
+v2-doubt-checks-all	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
+v2-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others
 v2-empty-file-takes-a-piece	src.root	torrent.layout.test.an empty file between two others takes no v2 piece
 v2-empty-piece-is-zero	src.root	torrent.merkle.test.piece hash is the root over its blocks
+v2-hashes-not-saved	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
+v2-hashes-not-saved-at-pause	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
 v2-last-block-without-padding	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 v2-merkle-always-valid	src.root	storage.verify.test.verifyV2MerkleRoot matches correct piece hashes
 v2-piece-hashed-whole	src.root	torrent.merkle.test.piece hash is the root over its blocks
@@ -393,11 +421,16 @@ v2-root-of-a-short-tree	tests.properties.all	torrents.test.the v2 hashes of a to
 v2-torrent-named-by-sha1	src.root	torrent.metainfo.test.parse pure v2 torrent
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
+web-seed-bytes-count-as-right	src.root	net.web_seed.test.requests that fail side by side are one failure
+web-seed-failures-side-by-side-add-up	src.root	net.web_seed.test.requests that fail side by side are one failure
 web-seed-ignores-limit	tests.all	received_once_test.test.a web seed keeps to the download limit
+web-seed-never-forgiven	tests.all	web_seed_files_test.test.a web seed with wrong bytes is asked less and less
 web-seed-outlives-torrent	tests.all	executor_lifetime_test.test.the web seed requests of a removed torrent end at once
-web-seed-range-ignores-padding	src.root	net.web_seed.test.ranges leave out the padding between files
+web-seed-range-ignores-padding	src.root	net.web_seed.test.the ranges of a run of pieces, file by file
 web-seed-refused-piece-kept	src.root	io.web_seed_handler.test.a web seed piece that the hasher refuses is released, and the next one keeps its data
 web-seed-repeats-the-work-of-peers	tests.all	received_once_test.test.a web seed takes the pieces that peers are slow with or have left
+web-seed-run-ends-early	src.root	io.web_seed_handler.test.web seed fake server validates requested Range header through handler flow
 web-seed-v2-pieces-as-v1	tests.all	received_once_test.test.a web seed gives the files of a v2 torrent, each from its first piece on
 webseed-skip-hash	src.root	io.web_seed_handler.test.a corrupt piece from a web seed is not written
 wrong-piece-shared-again	src.root	io.peer_policy.test.a piece that was wrong is not shared the next time
+wrong-web-seed-asked-at-once	tests.all	web_seed_files_test.test.a web seed with wrong bytes is asked less and less

@@ -9,7 +9,7 @@ const std = @import("std");
 const piece_sets = @import("piece_sets.zig");
 const sqlite = @import("sqlite3.zig");
 
-pub const version = 3;
+pub const version = 4;
 
 /// Several connections write to this file. Without a timeout, a write that
 /// meets another one fails at once, and the caller loses it.
@@ -65,8 +65,9 @@ fn upgrade(db: *sqlite.Db) !void {
     if (found < 3) {
         sqlite.exec(db, "ALTER TABLE torrents ADD COLUMN dht_searched_on INTEGER NOT NULL DEFAULT 0") catch return error.SqliteSchemaFailed;
     }
-    comptime std.debug.assert(version == 3);
-    sqlite.exec(db, "PRAGMA user_version = 3") catch return error.SqliteSchemaFailed;
+    if (found < 4) sqlite.exec(db, suspect_files) catch return error.SqliteSchemaFailed;
+    comptime std.debug.assert(version == 4);
+    sqlite.exec(db, "PRAGMA user_version = 4") catch return error.SqliteSchemaFailed;
     sqlite.exec(db, "COMMIT") catch return error.SqliteSchemaFailed;
 }
 
@@ -77,6 +78,16 @@ fn addWastedColumn(db: *sqlite.Db) !void {
         if (std.mem.find(u8, message, "duplicate column name") == null) return error.SqliteSchemaFailed;
     };
 }
+
+/// See `src/daemon/suspect_files.zig`.
+const suspect_files =
+    \\CREATE TABLE suspect_files (
+    \\  info_hash BLOB NOT NULL,
+    \\  path TEXT NOT NULL,
+    \\  boot_id TEXT NOT NULL,
+    \\  PRIMARY KEY (info_hash, path)
+    \\)
+;
 
 /// The tables of version 1.
 const tables = [_][*:0]const u8{

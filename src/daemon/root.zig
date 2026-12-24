@@ -3,6 +3,7 @@ pub const main_loop = @import("main_loop.zig");
 pub const queue_manager = @import("queue_manager.zig");
 pub const session_manager = @import("session_manager.zig");
 pub const session_scan = @import("session_scan.zig");
+pub const suspect_files = @import("suspect_files.zig");
 pub const torrent_restorer = @import("torrent_restorer.zig");
 pub const systemd = @import("systemd.zig");
 pub const torrent_session = @import("torrent_session.zig");
@@ -16,6 +17,7 @@ test {
     _ = queue_manager;
     _ = session_manager;
     _ = session_scan;
+    _ = suspect_files;
     _ = systemd;
     _ = torrent_restorer;
     _ = torrent_session;

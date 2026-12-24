@@ -160,6 +160,8 @@ pub const Run = struct {
     /// Of torrents that the model does not know: their states, to see a change.
     strangers: []u64,
     polling: bool = true,
+    /// The daemon gets the metadata of a magnet link only over TCP.
+    has_magnets: bool = true,
     last_silence: u64 = 0,
     /// Since when every tracker request gets an answer.
     calm_since: u64 = std.math.maxInt(u64),
@@ -279,6 +281,7 @@ pub const Run = struct {
             s.*.observe = onObserved;
             if (self.stranger != null) s.*.rumour = rumour;
         }
+        self.closeTcpPorts();
         for (self.liars, 0..) |*s, i| {
             const name = std.fmt.allocPrint(gpa, "liar{d}", .{i}) catch @panic("OOM");
             s.* = seed_mod.Seed.create(w, name, .{ 10, 0, 4, @intCast(i + 1) }, if (r.boolean()) 0 else 5, w.between(ms, 400 * ms));
@@ -334,6 +337,20 @@ pub const Run = struct {
         self.settle();
         self.clean();
         self.stop();
+    }
+
+    /// If all daemons can dial over uTP, some seeds take nothing else.
+    fn closeTcpPorts(self: *Run) void {
+        for (self.daemons) |d| if (!d.settings.transport.outgoing_utp) return;
+        var own: std.Random.DefaultPrng = .init(self.world.seed);
+        const r = own.random();
+        for (self.daemons) |d| if (d.settings.transport.incoming_tcp and r.boolean()) {
+            d.settings.transport = .tcp_and_utp;
+        };
+        for (self.seeds) |s| {
+            s.host.tcp = r.enumValue(@TypeOf(s.host.tcp));
+            if (s.host.tcp != .open) self.has_magnets = false;
+        }
     }
 
     fn joinSwarms(tracker: *tracker_mod.Tracker, t: *const Torrent, s: *const seed_mod.Seed) void {
@@ -498,7 +515,7 @@ pub const Run = struct {
             .add, .add_magnet => {
                 if (e.present) return;
                 // The daemon knows only the magnet links of v1 and hybrid torrents.
-                const magnet = kind == .add_magnet and t.version != .v2;
+                const magnet = kind == .add_magnet and t.version != .v2 and self.has_magnets;
                 self.said(i, "{s} adds torrent {d} ({s}{d} pieces)", .{ d.host.name, ti, if (magnet) "magnet, " else "", t.pieceCount() });
                 self.add(di, ti, if (self.hostile and r.boolean()) self.oddPath(r) else daemon_mod.save_root, magnet);
             },
@@ -1042,12 +1059,13 @@ pub const Run = struct {
         const self = run_state;
         const e, const d, const t = self.entryOf(ip, &torrent.hash) orelse return;
         if (self.liarOf(seed)) |i| {
-            const wrong = &self.wrong_blocks[d.index][i];
-            if (what == .wrong_block and what.wrong_block) wrong.* += 1;
-            if (wrong.* > 40) self.world.fail("liar-not-banned", "{s} took {d} wrong blocks from {s}", .{ d.host.name, wrong.*, seed.host.name });
             // The user may have lifted the ban since the last look.
             const bans = if (d.program) |p| (if (d.stopping) null else p.sessions.ban_list) else null;
             const banned = if (bans) |list| list.isBanned(.initIp4(seed.host.ip, 0)) else false;
+            const wrong = &self.wrong_blocks[d.index][i];
+            // After a ban it still sends until it learns that the connection ended.
+            if (what == .wrong_block and what.wrong_block and !banned) wrong.* += 1;
+            if (wrong.* > 40) self.world.fail("liar-not-banned", "{s} took {d} wrong blocks from {s}", .{ d.host.name, wrong.*, seed.host.name });
             const since = if (banned) self.banned_since[d.index][i] else 0;
             if ((what == .handshake or what == .request) and since != 0 and since + 30 * sec < self.world.now)
                 self.world.fail("banned-peer-used", "{s} sends a {s} to {s}, which it banned {d} s ago", .{ d.host.name, @tagName(what), seed.host.name, (self.world.now - since) / sec });
@@ -1064,6 +1082,7 @@ pub const Run = struct {
         if (seed == self.stranger and what == .handshake and self.knowsPrivate(e, t))
             self.world.fail("private-peer-source", "{s} connects to a peer that no tracker told for torrent {d}, which is private", .{ d.host.name, t.index });
         if (what == .block) {
+            if (seed.host.tcp != .open and d.settings.transport.outgoing_tcp) self.world.count(.utp_blocks_after_tcp);
             e.received += what.block;
             if (self.quiet and !e.disturbed and e.down_limit > 0) {
                 // A second's worth may come at once, and the last blocks from
@@ -1480,8 +1499,11 @@ pub const Run = struct {
             const name = d.host.name;
             if (p.sessions.sessions.count() != 0) w.fail("not-given-back", "{s}: a session remains", .{name});
             // A hostile peer may have dialed just now.
-            for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free and p.event_loop.clock.now() - peer.last_activity > 120)
-                w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
+            var just_dialed: usize = 0;
+            for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free) {
+                just_dialed += @intFromBool(peer.mode == .inbound and peer.transport == .tcp);
+                if (p.event_loop.clock.now() - peer.last_activity > 120) w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
+            };
             if (p.event_loop.utp_manager) |m| for (0..m.connections.len) |i| {
                 const socket = m.getSocket(@intCast(i)) orelse continue;
                 if (varuna.io.utp_handler.findPeerByUtpSlot(p.event_loop, @intCast(i)) == null)
@@ -1504,7 +1526,7 @@ pub const Run = struct {
                 else => {},
             };
             const others = d.host.openFdCount() - kept;
-            if (others > 3 or kept > 3 * self.trackers.len)
+            if (others > 3 + just_dialed or kept > 3 * self.trackers.len)
                 w.fail("not-given-back", "{s}: {d} descriptors are open, and {d} connections to trackers", .{ name, others, kept });
         }
     }

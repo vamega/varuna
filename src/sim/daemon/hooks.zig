@@ -78,6 +78,10 @@ pub const Hooks = struct {
         Disk.dropCleanPages(fd);
     }
 
+    pub fn bootNumber() u32 {
+        return disk().power_cuts;
+    }
+
     pub fn randomBytes(buf: []u8) void {
         World.world.rng().bytes(buf);
     }

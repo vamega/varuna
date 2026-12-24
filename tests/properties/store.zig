@@ -98,8 +98,9 @@ const AnyChange = struct {
     pub fn generate(_: AnyChange, tc: *TestCase) hegel.DrawError!Change {
         const info_hash = try tc.draw(Hash{});
         switch (try tc.draw(gen.sampledFrom(std.meta.Tag(Change), &.{
-            .add,          .add,            .update,         .update,         .remove,         .deletion_done,    .move_in_queue, .swap_in_queue,
-            .pieces_added, .pieces_checked, .transfer_stats, .transfer_stats, .transfer_stats, .category_removed, .tag_removed,   .dht_searches,
+            .add,           .add,            .update,          .update,                          .remove,         .deletion_done,    .move_in_queue, .swap_in_queue,
+            .pieces_added,  .pieces_checked, .transfer_stats,  .transfer_stats,                  .transfer_stats, .category_removed, .tag_removed,   .dht_searches,
+            .suspect_added, .suspect_added,  .suspect_removed, .suspects_of_other_boots_removed,
         }))) {
             .add => {
                 var torrent: Torrent = .{ .info_hash = info_hash, .source = undefined, .name = "", .save_path = "", .added_on = 0 };
@@ -134,10 +135,17 @@ const AnyChange = struct {
                 for (searches) |*search| search.* = .{ .info_hash = try tc.draw(Hash{}), .time = try drawField(tc, "", i64) };
                 return .{ .dht_searches = searches };
             },
+            .suspect_added => return .{ .suspect_added = try suspect(tc, info_hash) },
+            .suspect_removed => return .{ .suspect_removed = try suspect(tc, info_hash) },
+            .suspects_of_other_boots_removed => return .{ .suspects_of_other_boots_removed = try tc.draw(gen.sampledFrom([]const u8, &.{ "a", "b" })) },
             .category_removed => return .{ .category_removed = try tc.draw(Name{}) },
             .tag_removed => return .{ .tag_removed = try tc.draw(Name{}) },
             .category_saved, .tag_saved, .bans, .ban_added => unreachable,
         }
+    }
+
+    fn suspect(tc: *TestCase, info_hash: InfoHash) hegel.DrawError!store_mod.Suspect {
+        return .{ .info_hash = info_hash, .path = try drawField(tc, "save_path", []const u8), .boot_id = try tc.draw(gen.sampledFrom([]const u8, &.{ "a", "b" })) };
     }
 
     fn pieces(tc: *TestCase) hegel.DrawError![]const u32 {
@@ -150,6 +158,8 @@ const Model = struct {
     /// In the order of the queue.
     torrents: std.ArrayList(Entry) = .empty,
     deletions: std.ArrayList(store_mod.PendingDeletion) = .empty,
+    /// In the order of info-hash and path.
+    suspects: std.ArrayList(store_mod.Suspect) = .empty,
 
     const Entry = struct {
         torrent: Torrent,
@@ -222,6 +232,19 @@ const Model = struct {
             .dht_searches => |searches| for (searches) |search| {
                 self.torrents.items[self.find(search.info_hash) orelse continue].torrent.dht_searched_on = search.time;
             },
+            .suspect_added => |added| {
+                self.removeSuspect(added);
+                var i: usize = 0;
+                while (i < self.suspects.items.len and orderOf(self.suspects.items[i], added) == .lt) i += 1;
+                inputs.oom(self.suspects.insert(self.a, i, added));
+            },
+            .suspect_removed => |removed| self.removeSuspect(removed),
+            .suspects_of_other_boots_removed => |boot_id| {
+                var i: usize = 0;
+                while (i < self.suspects.items.len) {
+                    if (std.mem.eql(u8, self.suspects.items[i].boot_id, boot_id)) i += 1 else _ = self.suspects.orderedRemove(i);
+                }
+            },
             .category_removed => |name| for (self.torrents.items) |*entry| {
                 if (std.mem.eql(u8, entry.torrent.category, name)) entry.torrent.category = "";
             },
@@ -237,6 +260,18 @@ const Model = struct {
             },
             .category_saved, .tag_saved, .bans, .ban_added => unreachable,
         }
+    }
+
+    fn orderOf(a: store_mod.Suspect, b: store_mod.Suspect) std.math.Order {
+        const by_hash = std.mem.order(u8, &a.info_hash, &b.info_hash);
+        return if (by_hash == .eq) std.mem.order(u8, a.path, b.path) else by_hash;
+    }
+
+    fn removeSuspect(self: *Model, removed: store_mod.Suspect) void {
+        for (self.suspects.items, 0..) |suspect, i| if (orderOf(suspect, removed) == .eq) {
+            _ = self.suspects.orderedRemove(i);
+            return;
+        };
     }
 
     fn forgetDeletions(self: *Model, info_hash: InfoHash, save_path: ?[]const u8) void {
@@ -263,6 +298,7 @@ const Model = struct {
             for (0..piece_count) |i| try tc.expectEqual(entry.pieces.isSet(i), found.has(@intCast(i)));
         }
         try std.testing.expectEqualDeep(self.deletions.items, try store.pendingDeletions(arena.allocator()));
+        try std.testing.expectEqualDeep(self.suspects.items, try store.suspects(arena.allocator()));
     }
 };
 

@@ -170,10 +170,34 @@ pub fn observeClose(fd: fd_t) bool {
 /// still have to be written, so sync first. Only Linux can do this.
 pub fn dropCleanPages(fd: fd_t) void {
     if (comptime sim) |s| return s.dropCleanPages(fd);
-    if (builtin.os.tag != .linux or fd < 0) return;
-    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+    if (fd < 0) return;
     if (builtin.is_test and fd < page_drops.len) page_drops[@intCast(fd)].store(true, .release);
+    if (builtin.os.tag != .linux) return;
+    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
 }
+
+/// Differs after each reboot. Empty if the system has nothing like it.
+pub const BootId = struct {
+    buffer: [36]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(self: *const BootId) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    pub fn read() BootId {
+        var self: BootId = .{};
+        if (comptime sim) |s| {
+            self.len = (std.fmt.bufPrint(&self.buffer, "{d}", .{s.bootNumber()}) catch unreachable).len;
+            return self;
+        }
+        if (builtin.os.tag != .linux) return self;
+        const fd = std.posix.openat(std.posix.AT.FDCWD, "/proc/sys/kernel/random/boot_id", .{ .CLOEXEC = true }, 0) catch return self;
+        defer close(fd);
+        self.len = std.posix.read(fd, &self.buffer) catch 0;
+        return self;
+    }
+};
 
 /// The daemon drops pages of real files on a worker thread, while a test keeps
 /// their content in `SimIO`.

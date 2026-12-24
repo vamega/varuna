@@ -895,33 +895,20 @@ fn release(pool: *BlockingOpPool) void {
     pool.held_op.store(std.math.maxInt(u8), .release);
 }
 
-/// Fills the only place in the queue of the pool, then asks to go again.
-fn Refiller(comptime IO: type) type {
+/// Asks to go again when the pool takes nothing more.
+fn Rearmer(comptime IO: type) type {
     return struct {
         io: *IO,
-        fd: posix.fd_t,
-        fillers: [2]Completion = @splat(.{}),
-        filled: Counter = .{},
         c: Completion = .{},
         fires: u32 = 0,
         last: anyerror!void = {},
-
-        fn mode(self: *@This(), c: *Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
-            try self.io.fchmod(.{ .fd = self.fd, .mode = 0o600 }, c, ud, cb);
-        }
 
         fn done(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
             const self: *@This() = @ptrCast(@alignCast(ud.?));
             self.fires += 1;
             self.last = result.fchmod;
             if (self.fires > 1) return .disarm;
-            const pool = self.io.pool;
-            hold(pool, .fchmod);
-            // One runs, and one waits.
-            for (&self.fillers) |*filler| {
-                self.mode(filler, &self.filled, counterCallback) catch unreachable;
-                while (pool.in_flight.load(.acquire) == 0) thread.sleep(std.time.ns_per_ms);
-            }
+            self.io.pool.no_memory = true;
             return .rearm;
         }
     };
@@ -933,18 +920,15 @@ fn runRearmWithoutRoom(comptime IO: type, io: *IO) !void {
     const file = try tmp.dir.createFile("f", .{});
     defer file.close();
 
-    defer release(io.pool); // or `deinit` waits for the worker
-    var r: Refiller(IO) = .{ .io = io, .fd = file.handle };
-    try r.mode(&r.c, &r, Refiller(IO).done);
+    var r: Rearmer(IO) = .{ .io = io };
+    try io.fchmod(.{ .fd = file.handle, .mode = 0o600 }, &r.c, &r, Rearmer(IO).done);
     while (r.fires == 0) try io.tick(1);
-    release(io.pool);
     // The operation ends with the reason. It does not just disappear.
     for (0..200) |_| {
-        if (r.fires > 1 and r.filled.fires == 2) break;
+        if (r.fires > 1) break;
         try io.tick(0);
         thread.sleep(std.time.ns_per_ms);
     }
-    try testing.expectEqual(2, r.filled.fires);
     try testing.expectEqual(2, r.fires);
     try testing.expectError(error.PendingQueueFull, r.last);
 }
@@ -982,12 +966,12 @@ test "a finished hash wakes a loop that waits for something else" {
 
 test "an operation whose rearm fails ends with the error" {
     inline for (ready_backends) |IO| {
-        var io = try IO.init(testing.allocator, .{ .file_pool_workers = 1, .file_pool_pending_capacity = 1 });
+        var io = try IO.init(testing.allocator, .{ .file_pool_workers = 1 });
         defer io.deinit();
         try runRearmWithoutRoom(IO, &io);
     }
     if (!is_linux) return;
-    var io = RealIO.init(.{ .entries = 16, .file_pool_workers = 1, .file_pool_pending_capacity = 1 }) catch return;
+    var io = RealIO.init(.{ .entries = 16, .file_pool_workers = 1 }) catch return;
     defer io.deinit();
     try runRearmWithoutRoom(RealIO, &io);
 }
