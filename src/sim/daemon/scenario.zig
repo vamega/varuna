@@ -1514,9 +1514,18 @@ pub const Run = struct {
             if (p.sessions.udp_tracker_executor) |x| for (x.slots) |*slot| {
                 if (slot.state != .free) w.fail("not-given-back", "{s}: a UDP request slot is {s}", .{ name, @tagName(slot.state) });
             };
-            // The listeners, and connections to trackers that are kept.
-            const open = d.host.openFdCount();
-            if (open > 8) w.fail("not-given-back", "{s}: {d} descriptors are open", .{ name, open });
+            // What stays open: two listeners, the UDP socket, and connections to
+            // trackers, which the daemon keeps for the next request.
+            var kept: usize = 0;
+            for (d.host.fds.items) |slot| switch (slot orelse continue) {
+                .tcp => |x| for (self.trackers) |t| {
+                    kept += @intFromBool(x.state == .open and std.mem.eql(u8, &x.remote_ip, &t.host.ip));
+                },
+                else => {},
+            };
+            const others = d.host.openFdCount() - kept;
+            if (others > 3 or kept > 3 * self.trackers.len)
+                w.fail("not-given-back", "{s}: {d} descriptors are open, and {d} connections to trackers", .{ name, others, kept });
         }
     }
 
