@@ -117,9 +117,16 @@ next-request-over-this-one	tests.properties.all	fragments.test.requests to the A
 no-completed-after-recheck	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 no-sync-at-exit	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 no-sync-at-pause	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
+old-padding-stays	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
+old-padding-stays-after-a-kill	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
 outbound-infohash-unchecked	tests.all	peer_rules_test.test.a peer we dialed must answer with our info-hash
+padding-deleted-without-knowing-all-torrents	tests.all	restore_test.test.old padding files stay if a torrent is not restored
 padding-is-a-file	src.root	torrent.metainfo.test.padding files are not files
+padding-longer-than-a-piece-deleted	src.root	storage.manifest.test.the padding files of a torrent, without those that nobody should delete
 padding-not-zeroed	tests.all	padding_files_test.test.a peer gets pieces with padding, and does not write the padding
+padding-of-another-torrent-deleted	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
+padding-of-any-size-deleted	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
+padding-with-data-deleted	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
 page-cache-kept-after-disk-failure	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 pause-without-goodbye	tests.all	magnet_test.test.a tracker hears that a torrent was paused, before it hears that it runs again
 peer-length-in-pieces	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken
