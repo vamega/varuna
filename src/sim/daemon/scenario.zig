@@ -949,11 +949,12 @@ pub const Run = struct {
             return;
         }
         self.world.count(.torrents_added);
+        const file = if (t.comesWithoutHashes()) t.bytes_without_hashes else t.bytes;
         if (!with_settings and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
             // Some programs send only the file. No text in it is a parameter.
             e.down_limit = 0;
             const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
-            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = t.bytes, .ctx = again, .done = addAnswered });
+            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = file, .ctx = again, .done = addAnswered });
             return;
         }
         const line = "--simulatedboundary";
@@ -965,7 +966,7 @@ pub const Run = struct {
         }
         if (e.down_limit > 0) body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"dlLimit\"\r\n\r\n{d}\r\n", .{e.down_limit}) catch @panic("OOM");
         body.appendSlice(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n") catch @panic("OOM");
-        body.appendSlice(gpa, t.bytes) catch @panic("OOM");
+        body.appendSlice(gpa, file) catch @panic("OOM");
         body.appendSlice(gpa, "\r\n" ++ line ++ "--\r\n") catch @panic("OOM");
         self.clients[di].call(.{
             .method = "POST",
@@ -1448,7 +1449,10 @@ pub const Run = struct {
             if (t.private) w.count(.private_downloads);
             switch (t.version) {
                 .v1 => {},
-                .v2 => w.count(.v2_downloads),
+                .v2 => {
+                    w.count(.v2_downloads);
+                    if (t.comesWithoutHashes()) w.count(.hashless_downloads);
+                },
                 .hybrid => w.count(if (e.magnet) .hybrid_magnet_downloads else .hybrid_downloads),
             }
             if (self.quiet and !e.disturbed and self.liars.len == 0) {
