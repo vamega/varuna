@@ -658,8 +658,28 @@ fn receiveMseData(self: anytype, peer_slot: u16, data: []const u8) usize {
 
     const is_initiator = peer.state == .mse_handshake_recv;
     const action = if (is_initiator) peer.mse_initiator.?.feedRecv(n) else peer.mse_responder.?.feedRecv(n);
+    if (is_initiator and peer_steps.redialForNewKey(self, peer_slot)) return n;
     executeUtpMseAction(self, peer_slot, action, is_initiator);
     return n;
+}
+
+/// Replaces the connection of an outbound peer during its MSE handshake.
+pub fn redial(self: anytype, peer_slot: u16) void {
+    const peer = &self.peers[peer_slot];
+    self.allocator.destroy(peer.mse_initiator.?);
+    peer.mse_initiator = null;
+    peer.mse_recv_remaining = &.{};
+    resetUtpConnection(self, peer.utp_slot.?);
+    // Its number may go to another peer.
+    peer.utp_slot = null;
+    const connection = self.utp_manager.?.connect(&self.random, peer.address, self.clock.nowUs32()) catch {
+        self.removePeer(peer_slot);
+        return;
+    };
+    peer.utp_slot = connection.slot;
+    peer.state = .connecting;
+    self.startHalfOpen(peer);
+    utpSendPacket(self, &connection.syn_packet, peer.address);
 }
 
 /// Send data over a uTP connection (wraps it in uTP DATA packets).
@@ -1016,6 +1036,48 @@ test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
         try std.testing.expectEqualSlices(u8, &pw.serializeHandshake(info_hash, @splat('p')), &hello);
         try std.testing.expectEqual(1, seeder.el.peerCountForTorrent(seeder.torrent_id));
     }
+}
+
+test "a uTP peer that would hang up because of the key is dialed again, once" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    el.encryption_mode = .forced;
+    const slot = try el.addUtpPeer(TestClient.remote, seeder.torrent_id);
+    var dials: usize = 0;
+    var last: u16 = 0;
+    for (0..3) |_| {
+        for (el.utp_send_queue.items) |*packet| {
+            const syn = utp_mod.Header.decode(packet.data[0..packet.len]).?;
+            if (syn.packet_type != .st_syn) continue;
+            dials += 1;
+            last = syn.connection_id;
+            el.utp_send_queue.clearRetainingCapacity();
+            receiveTestPacket(el, TestClient.remote, .st_state, last, 7, syn.seq_nr, "");
+            const key = el.peers[slot].mse_initiator.?.public_key;
+            receiveTestPacket(el, TestClient.remote, .st_data, last, 7, syn.seq_nr, &keyForShortSecret(key));
+            break;
+        }
+    }
+    try std.testing.expectEqual(2, dials);
+    try std.testing.expectEqual(1, el.peer_count);
+    try std.testing.expectEqual(1, el.utp_manager.?.connectionCount());
+    // It goes on with the second connection.
+    try std.testing.expectEqual(.mse_handshake_recv, el.peers[slot].state);
+}
+
+/// A public key for a shared secret with a zero byte in front.
+fn keyForShortSecret(other_public: [mse.dh_key_size]u8) [mse.dh_key_size]u8 {
+    const prime: mse.U768 = .fromBytes(mse.dh_prime_bytes);
+    const other: mse.U768 = .fromBytes(other_public);
+    // The private key is 1, 2, 3 and so on.
+    var public: mse.U768 = .fromU64(2);
+    var secret = other;
+    while (secret.toBytes()[0] != 0) {
+        public = mse.U768.mulMod(public, .fromU64(2), prime);
+        secret = mse.U768.mulMod(secret, other, prime);
+    }
+    return public.toBytes();
 }
 
 /// The other end of a uTP connection to a `TestSeeder`.

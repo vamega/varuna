@@ -787,13 +787,7 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
         .mse_handshake_recv => {
             if (peer.mse_initiator) |mi| {
                 const action = mi.feedRecv(n);
-                // Only once, because the peer can cause it with its own key.
-                if (mi.needsNewKey() and !peer.mse_has_new_key) {
-                    log.debug("slot {d}: dialing again for another MSE key", .{slot});
-                    peer.mse_has_new_key = true;
-                    redial(self, slot);
-                    return;
-                }
+                if (peer_steps.redialForNewKey(self, slot)) return;
                 executeMseAction(self, slot, action, true);
             } else {
                 self.removePeer(slot);
@@ -936,7 +930,7 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
 }
 
 /// Replaces the connection of an outbound peer during its MSE handshake.
-fn redial(self: anytype, slot: u16) void {
+pub fn redial(self: anytype, slot: u16) void {
     const peer = &self.peers[slot];
     const address = peer.address;
     const torrent_id = peer.torrent_id;

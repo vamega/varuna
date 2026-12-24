@@ -173,6 +173,20 @@ fn rememberHandshake(peer: *Peer) void {
     peer.extensions_supported = ext.supportsExtensions(peer.handshake_buf[20..28].*);
 }
 
+/// Ends the connection and dials again if libtorrent would hang up on our MSE key.
+/// Only once, because the peer can cause it with its own key.
+pub fn redialForNewKey(self: anytype, slot: u16) bool {
+    const peer = &self.peers[slot];
+    if (peer.mse_has_new_key or !peer.mse_initiator.?.needsNewKey()) return false;
+    log.debug("slot {d}: dialing again for another MSE key", .{slot});
+    peer.mse_has_new_key = true;
+    switch (peer.transport) {
+        .tcp => peer_handler.redial(self, slot),
+        .utp => utp_handler.redial(self, slot),
+    }
+    return true;
+}
+
 // ── What we send ──────────────────────────────────────────
 
 /// Our handshake for a peer that we connected to.

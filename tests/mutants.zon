@@ -2123,9 +2123,15 @@
     },
     .{
         .name = "mse-peer-not-dialed-again-for-a-new-key",
-        .file = "src/io/peer_handler.zig",
-        .old = "if (mi.needsNewKey() and !peer.mse_has_new_key) {",
-        .new = "if (mi.needsNewKey() and peer.mse_has_new_key) {",
+        .file = "src/io/peer_steps.zig",
+        .old = "if (peer.mse_has_new_key or !peer.mse_initiator.?.needsNewKey()) return false;",
+        .new = "if (!peer.mse_has_new_key or !peer.mse_initiator.?.needsNewKey()) return false;",
+    },
+    .{
+        .name = "mse-utp-peer-not-dialed-again-for-a-new-key",
+        .file = "src/io/utp_handler.zig",
+        .old = "    if (is_initiator and peer_steps.redialForNewKey(self, peer_slot)) return n;\n",
+        .new = "",
     },
     .{
         .name = "mse-metadata-peer-not-dialed-again-for-a-new-key",
