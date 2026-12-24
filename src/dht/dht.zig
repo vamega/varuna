@@ -20,10 +20,23 @@ const Random = @import("../runtime/random.zig").Random;
 /// Maximum number of concurrent lookups.
 const max_lookups: usize = 16;
 
-/// Maximum registered auto-search hashes. This is dynamic storage, not
-/// the old fixed 16-hash slate; the cap is a defensive ceiling so an
-/// unbounded number of public torrents cannot grow DHT memory forever.
-const max_registered_searches: usize = 4096;
+/// Lookups for torrents that run at once. The others are for the routing table.
+const max_searches_running: usize = max_lookups - 2;
+
+/// Packets per second for all torrents together: `get_peers` and
+/// `announce_peer`. A search takes about 45, so 1,700 torrents have a turn in an
+/// hour: 5,000 take 3 hours, and 50,000 take 30. A node forgets an announce
+/// after 30 minutes (BEP 5), so with more than about 800 torrents, peers find
+/// each of them on the DHT only some of the time. 50,000 would need 1,250
+/// packets per second for that. libtorrent sends even more: it searches for
+/// each torrent every 15 minutes. We stay polite, and slow.
+const search_packets_per_second: i64 = 20;
+
+/// Shortest time between two searches for a torrent. libtorrent has 15 minutes
+/// for all of them.
+const search_interval_secs: i64 = 15 * 60;
+/// The same for one that has no peers to download from.
+const wanting_interval_secs: i64 = 5 * 60;
 
 /// Maximum pending outbound queries.
 const max_pending: usize = 256;
@@ -53,12 +66,36 @@ const PendingQuery = struct {
     target_addr: net.Address,
     sent_at: i64,
     lookup_idx: ?usize = null, // index into active_lookups
+    /// What that lookup is for. Its slot may have another one by now.
+    lookup_target: NodeId = @splat(0),
     method: krpc.Method,
 };
 
-const SearchRegistration = struct {
+/// A torrent, or one swarm of a hybrid one, that is searched again and again.
+const Search = struct {
     hash: [20]u8,
-    done: bool = false,
+    /// When the last search began, or when it was asked for if it is new.
+    waiting_since: i64,
+    wants_peers: bool = false,
+    queue: Queue = .new,
+    node: std.DoublyLinkedList.Node = .{},
+
+    /// Each is in the order in which its torrents have their turn.
+    const Queue = enum {
+        /// Not searched yet, or asked for again.
+        new,
+        /// Wanted peers at its last search.
+        wanting,
+        rest,
+
+        fn interval(self: Queue) i64 {
+            return switch (self) {
+                .new => 0,
+                .wanting => wanting_interval_secs,
+                .rest => search_interval_secs,
+            };
+        }
+    };
 };
 
 /// An outbound packet queued for sending via io_uring.
@@ -264,6 +301,8 @@ pub const DhtEngine = struct {
     /// generation (bucket refresh, lookup target seeding) and token
     /// rotation. Same source for production and sim.
     random: *Random,
+    /// Tests set a simulated one, and give its time to `tick`.
+    clock: Clock = .real,
     own_id: NodeId,
     table: RoutingTable,
     tokens: TokenManager,
@@ -283,10 +322,14 @@ pub const DhtEngine = struct {
     /// Bootstrapping state.
     bootstrapped: bool = false,
     bootstrap_pending: bool = false,
-    /// Auto-search: info hashes to search for once bootstrapped.
-    /// get_peers will be called for each once the routing table has nodes.
-    pending_searches: std.ArrayListUnmanaged(SearchRegistration),
-    last_requery_time: i64 = 0,
+    /// All torrents that are searched. Each is also in one queue.
+    searches: std.AutoHashMapUnmanaged([20]u8, *Search) = .empty,
+    queues: std.EnumArray(Search.Queue, std.DoublyLinkedList) = .initFill(.{}),
+    /// New torrents take only every second turn when others wait longer.
+    last_turn_was_new: bool = false,
+    /// Packets that searches may still send. See `search_packets_per_second`.
+    packets_left: i64 = 0,
+    packets_left_time: i64 = 0,
     /// Timing.
     last_refresh_check: i64 = 0,
     last_save_time: i64 = 0,
@@ -318,15 +361,14 @@ pub const DhtEngine = struct {
         var done_count: usize = 0;
         var search_registered = false;
         var search_done = false;
-        for (self.pending_searches.items) |search| {
-            if (search.done) done_count += 1;
-            if (hash) |h| {
-                if (std.mem.eql(u8, &search.hash, &h)) {
-                    search_registered = true;
-                    search_done = search.done;
-                }
-            }
+        var searches = self.searches.valueIterator();
+        while (searches.next()) |search| {
+            if (search.*.queue != .new) done_count += 1;
         }
+        if (hash) |h| if (self.searches.get(h)) |search| {
+            search_registered = true;
+            search_done = search.queue != .new;
+        };
 
         var active_count: usize = 0;
         var active_lookup_for_hash = false;
@@ -351,7 +393,7 @@ pub const DhtEngine = struct {
             .bootstrapped = self.bootstrapped,
             .bootstrap_pending = self.bootstrap_pending,
             .node_count = self.table.nodeCount(),
-            .registered_searches = self.pending_searches.items.len,
+            .registered_searches = self.searches.count(),
             .registered_searches_done = done_count,
             .active_lookups = active_count,
             .pending_queries = pending_count,
@@ -397,7 +439,6 @@ pub const DhtEngine = struct {
             .send_queue = std.ArrayList(OutboundPacket).empty,
             .peer_results = std.ArrayList(PeerResult).empty,
             .peer_store = PeerStore.init(allocator),
-            .pending_searches = .empty,
         };
     }
 
@@ -414,6 +455,7 @@ pub const DhtEngine = struct {
         const self = try allocator.create(DhtEngine);
         self.allocator = allocator;
         self.random = random;
+        self.clock = .real;
         self.own_id = own_id;
         // Initialize the routing table in place (160 KBuckets).
         self.table.own_id = own_id;
@@ -434,8 +476,11 @@ pub const DhtEngine = struct {
         self.listen_port = 6881;
         self.bootstrapped = false;
         self.bootstrap_pending = false;
-        self.pending_searches = .empty;
-        self.last_requery_time = 0;
+        self.searches = .empty;
+        self.queues = .initFill(.{});
+        self.last_turn_was_new = false;
+        self.packets_left = 0;
+        self.packets_left_time = 0;
         self.last_refresh_check = 0;
         self.last_save_time = 0;
         self.enabled = true;
@@ -454,7 +499,9 @@ pub const DhtEngine = struct {
         }
         self.peer_results.deinit(self.allocator);
         self.send_queue.deinit(self.allocator);
-        self.pending_searches.deinit(self.allocator);
+        var searches = self.searches.valueIterator();
+        while (searches.next()) |search| self.allocator.destroy(search.*);
+        self.searches.deinit(self.allocator);
         self.peer_store.deinit(self.allocator);
     }
 
@@ -490,6 +537,8 @@ pub const DhtEngine = struct {
         // Check for query timeouts
         self.checkTimeouts(now);
 
+        self.refillPackets(now);
+
         // Drive active lookups forward
         self.driveLookups(now);
 
@@ -518,27 +567,80 @@ pub const DhtEngine = struct {
             }
         }
 
-        // Start pending searches once bootstrapped, and re-query every 5 minutes
-        const requery_interval: i64 = 5 * 60;
-        if (self.bootstrapped and self.pending_searches.items.len > 0) {
-            const should_requery = (now - self.last_requery_time >= requery_interval);
-            for (self.pending_searches.items) |*search| {
-                // Start new searches immediately; requery old ones on the interval
-                if (!search.done or should_requery) {
-                    self.getPeers(search.hash) catch |err| {
-                        log.debug("getPeers for {x} failed: {s}", .{ search.hash[0..4].*, @errorName(err) });
-                        continue;
-                    };
-                    search.done = true;
-                }
-            }
-            if (should_requery) self.last_requery_time = now;
+        if (self.bootstrapped) self.startSearches(now);
+    }
+
+    fn refillPackets(self: *DhtEngine, now: i64) void {
+        // The clock may go back.
+        const elapsed = std.math.clamp(now -| self.packets_left_time, 0, 2);
+        self.packets_left_time = now;
+        self.packets_left = @min(self.packets_left + elapsed * search_packets_per_second, 2 * search_packets_per_second);
+    }
+
+    fn startSearches(self: *DhtEngine, now: i64) void {
+        var running: usize = 0;
+        for (self.active_lookups) |maybe_lookup| {
+            const lk = maybe_lookup orelse continue;
+            if (lk.kind == .get_peers) running += 1;
+        }
+        while (running < max_searches_running and self.packets_left >= lookup.alpha) : (running += 1) {
+            const search = self.nextSearch(now) orelse return;
+            self.getPeers(search.hash) catch |err| {
+                log.debug("getPeers for {x} failed: {s}", .{ search.hash[0..4].*, @errorName(err) });
+                return;
+            };
+            self.last_turn_was_new = search.queue == .new;
+            search.waiting_since = now;
+            self.enqueue(search, if (search.wants_peers) .wanting else .rest);
         }
     }
 
-    /// Register an info_hash for peer search. The DHT engine will start
-    /// get_peers lookups automatically once bootstrapped, and re-query
-    /// periodically. Call this before or after the engine is bootstrapped.
+    /// Whose turn it is, if anyone may be searched now.
+    fn nextSearch(self: *DhtEngine, now: i64) ?*Search {
+        const waiting = self.longestWaiting(now);
+        const new = self.firstOf(.new) orelse return waiting;
+        // Those that began to wait first are not kept waiting by new ones. After
+        // a start with many torrents, this lets each have its first turn before
+        // the second one of anybody.
+        if (waiting) |search| {
+            if (self.last_turn_was_new and search.waiting_since < new.waiting_since) return search;
+        }
+        return new;
+    }
+
+    /// One that wants peers waits a third as long as the others. Each waits
+    /// longer when there are many, but nobody is passed over for good.
+    fn longestWaiting(self: *DhtEngine, now: i64) ?*Search {
+        var best: ?*Search = null;
+        var longest: i64 = 0;
+        for ([_]Search.Queue{ .wanting, .rest }) |queue| {
+            const search = self.firstOf(queue) orelse continue;
+            const waited = now - search.waiting_since;
+            // Do not wait for a clock that was set back.
+            if (waited >= 0 and waited < queue.interval()) continue;
+            const weighted = @max(waited, 0) * @divExact(search_interval_secs, queue.interval());
+            if (best != null and weighted <= longest) continue;
+            best = search;
+            longest = weighted;
+        }
+        return best;
+    }
+
+    fn firstOf(self: *DhtEngine, queue: Search.Queue) ?*Search {
+        const node = self.queues.getPtr(queue).first orelse return null;
+        return @fieldParentPtr("node", node);
+    }
+
+    /// Move a search to the end of a queue.
+    fn enqueue(self: *DhtEngine, search: *Search, queue: Search.Queue) void {
+        self.queues.getPtr(search.queue).remove(&search.node);
+        search.queue = queue;
+        self.queues.getPtr(queue).append(&search.node);
+    }
+
+    /// Search for the peers of a torrent, and announce us to them, from now on
+    /// until `cancelPeers`. All torrents take turns. Works before the engine is
+    /// bootstrapped too.
     ///
     /// BEP 52: for hybrid torrents, pass the v2 info_hash truncated to its
     /// first 20 bytes as `info_hash_v2_truncated`. Both hashes are
@@ -553,9 +655,9 @@ pub const DhtEngine = struct {
         if (info_hash_v2_truncated) |v2| self.registerSearch(v2);
     }
 
-    /// Force an immediate requery for an already-registered info hash.
-    /// Used when a torrent is integrated into the event loop after the
-    /// initial get_peers results were dropped (torrent wasn't registered yet).
+    /// Search for a torrent again as soon as for a new one. Used when a torrent
+    /// is integrated into the event loop after the initial get_peers results
+    /// were dropped (torrent wasn't registered yet).
     ///
     /// BEP 52: pass the truncated v2 hash for hybrid torrents so both
     /// hashes are requeried. See `requestPeers` for the v2 truncation rule.
@@ -568,6 +670,32 @@ pub const DhtEngine = struct {
         if (info_hash_v2_truncated) |v2| self.requerySearch(v2);
     }
 
+    /// Whether this torrent downloads and has nobody to download from. Then its
+    /// turn comes sooner.
+    pub fn setWantsPeers(self: *DhtEngine, info_hash: [20]u8, info_hash_v2_truncated: ?[20]u8, wants_peers: bool) void {
+        for ([_]?[20]u8{ info_hash, info_hash_v2_truncated }) |hash| {
+            const search = self.searches.get(hash orelse continue) orelse continue;
+            search.wants_peers = wants_peers;
+            // Otherwise its next search moves it.
+            if (!wants_peers or search.queue != .rest) continue;
+            const waited = self.clock.now() - search.waiting_since;
+            if (waited >= wanting_interval_secs) {
+                self.enqueueNew(search);
+                continue;
+            }
+            // Only those that were searched in the last minutes are after it.
+            var after = self.queues.getPtr(.wanting).last;
+            while (after) |node| : (after = node.prev) {
+                const other: *Search = @fieldParentPtr("node", node);
+                if (other.waiting_since <= search.waiting_since) break;
+            }
+            self.queues.getPtr(.rest).remove(&search.node);
+            search.queue = .wanting;
+            const wanting = self.queues.getPtr(.wanting);
+            if (after) |node| wanting.insertAfter(node, &search.node) else wanting.prepend(&search.node);
+        }
+    }
+
     /// Forget the searches of `requestPeers`, and stop the lookups that run for
     /// them. A lookup also announces us, so a torrent that stops needs this.
     pub fn cancelPeers(self: *DhtEngine, info_hash: [20]u8, info_hash_v2_truncated: ?[20]u8) void {
@@ -576,10 +704,9 @@ pub const DhtEngine = struct {
     }
 
     fn cancelSearch(self: *DhtEngine, hash: [20]u8) void {
-        for (self.pending_searches.items, 0..) |search, i| {
-            if (!std.mem.eql(u8, &search.hash, &hash)) continue;
-            _ = self.pending_searches.orderedRemove(i);
-            break;
+        if (self.searches.fetchRemove(hash)) |entry| {
+            self.queues.getPtr(entry.value.queue).remove(&entry.value.node);
+            self.allocator.destroy(entry.value);
         }
         for (&self.active_lookups) |*slot| {
             const lk = slot.* orelse continue;
@@ -589,39 +716,30 @@ pub const DhtEngine = struct {
         }
     }
 
-    /// Append a single hash to the pending-search slate. Idempotent.
     fn registerSearch(self: *DhtEngine, hash: [20]u8) void {
-        for (self.pending_searches.items) |search| {
-            if (std.mem.eql(u8, &search.hash, &hash)) return;
-        }
-        if (self.pending_searches.items.len >= max_registered_searches) {
-            log.warn("DHT search registry full at {d} hashes; dropping search for {x}", .{
-                max_registered_searches,
-                hash[0..4].*,
-            });
-            return;
-        }
-        self.pending_searches.append(self.allocator, .{
-            .hash = hash,
-            .done = false,
-        }) catch |err| {
-            log.warn("DHT search registry allocation failed for {x}: {s}", .{
-                hash[0..4].*,
-                @errorName(err),
-            });
+        self.addSearch(hash) catch |err| {
+            log.warn("cannot search for {x}: {s}", .{ hash[0..4].*, @errorName(err) });
         };
     }
 
-    /// Mark a previously-registered hash as needing immediate requery, or
-    /// register it fresh if absent.
+    fn enqueueNew(self: *DhtEngine, search: *Search) void {
+        search.waiting_since = self.clock.now();
+        self.enqueue(search, .new);
+    }
+
+    fn addSearch(self: *DhtEngine, hash: [20]u8) !void {
+        const entry = try self.searches.getOrPut(self.allocator, hash);
+        if (entry.found_existing) return;
+        errdefer _ = self.searches.remove(hash);
+        const search = try self.allocator.create(Search);
+        search.* = .{ .hash = hash, .waiting_since = self.clock.now() };
+        entry.value_ptr.* = search;
+        self.queues.getPtr(.new).append(&search.node);
+    }
+
     fn requerySearch(self: *DhtEngine, hash: [20]u8) void {
-        for (self.pending_searches.items) |*search| {
-            if (std.mem.eql(u8, &search.hash, &hash)) {
-                search.done = false; // triggers immediate search on next tick
-                return;
-            }
-        }
-        self.registerSearch(hash);
+        const search = self.searches.get(hash) orelse return self.registerSearch(hash);
+        if (search.queue != .new) self.enqueueNew(search);
     }
 
     /// Start a get_peers lookup for a torrent info-hash.
@@ -648,45 +766,12 @@ pub const DhtEngine = struct {
         self.sendLookupQueries(idx);
     }
 
-    /// Announce to the DHT that we have a torrent on the given port.
-    /// Performs a get_peers lookup first to collect tokens, then
-    /// sends announce_peer to the K closest nodes.
-    ///
-    /// BEP 52: for hybrid torrents, pass the v2 info_hash truncated to its
-    /// first 20 bytes as `info_hash_v2_truncated`. Both hashes are
-    /// announced so v1-only and v2-only peers can find us. Pure-v1
-    /// callers pass `null`.
-    ///
-    /// If a v2 lookup cannot be started (e.g. no nodes for that hash yet),
-    /// we still try the v1 announce so the v1 swarm benefits — and vice
-    /// versa. The function only surfaces an error when both attempts fail.
-    pub fn announcePeer(
-        self: *DhtEngine,
-        info_hash: [20]u8,
-        info_hash_v2_truncated: ?[20]u8,
-        port: u16,
-    ) !void {
-        if (!self.enabled) return error.DhtDisabled;
-
-        // For now, just start a get_peers lookup. When it completes,
-        // we'll send announce_peer messages using the collected tokens.
-        // This is handled in completeLookup().
+    /// Announce soon that we have a torrent on this port. A search does it when
+    /// it ends, because an announce needs the tokens that the nodes give.
+    /// Both hashes of a hybrid torrent are announced: see `requestPeers`.
+    pub fn announcePeer(self: *DhtEngine, info_hash: [20]u8, info_hash_v2_truncated: ?[20]u8, port: u16) void {
         self.listen_port = port;
-
-        const v1_err: ?anyerror = if (self.getPeers(info_hash)) |_| null else |e| e;
-        const v2_err: ?anyerror = if (info_hash_v2_truncated) |v2|
-            (if (self.getPeers(v2)) |_| null else |e| e)
-        else
-            null;
-
-        // If both attempts errored, surface one (prefer v1).
-        if (v1_err) |e1| {
-            if (info_hash_v2_truncated == null) return e1;
-            if (v2_err != null) return e1;
-        } else if (v2_err) |e2| {
-            // v1 succeeded, v2 failed — log but don't fail the call.
-            log.debug("DHT announce v2 failed: {s}", .{@errorName(e2)});
-        }
+        self.forceRequery(info_hash, info_hash_v2_truncated);
     }
 
     /// Drain the outbound send queue. Returns packets for the event loop to send.
@@ -725,15 +810,15 @@ pub const DhtEngine = struct {
         return self.table.nodeCount();
     }
 
-    /// Number of auto-search hashes registered for periodic get_peers.
+    /// Number of hashes that are searched again and again.
     pub fn registeredSearchCount(self: *const DhtEngine) usize {
-        return self.pending_searches.items.len;
+        return self.searches.count();
     }
 
     // ── Query handling ──────────────────────────────────
 
     fn handleQuery(self: *DhtEngine, q: krpc.Query, sender: net.Address) void {
-        const now = Clock.realClock().now();
+        const now = self.clock.now();
 
         // Add the querying node to our routing table
         _ = self.table.addNode(.{
@@ -811,7 +896,7 @@ pub const DhtEngine = struct {
         // appropriate `values` / `values6` fields, then always include
         // the closest known nodes so well-behaved clients can continue
         // iterating if they want more breadth.
-        const now = Clock.realClock().now();
+        const now = self.clock.now();
         // Sweep expired peers lazily on each lookup so the announce table
         // does not accumulate entries past their BEP 5 TTL.
         self.peer_store.sweep(self.allocator, now);
@@ -895,7 +980,7 @@ pub const DhtEngine = struct {
             peer_addr.setPort(announced_port);
         }
 
-        const now = Clock.realClock().now();
+        const now = self.clock.now();
         self.peer_store.announce(self.allocator, info_hash, peer_addr, now);
 
         // BEP 5: a successful announce_peer is acknowledged by a `ping`-
@@ -916,7 +1001,7 @@ pub const DhtEngine = struct {
     // ── Response handling ───────────────────────────────
 
     fn handleResponse(self: *DhtEngine, r: krpc.Response, sender: net.Address) void {
-        const now = Clock.realClock().now();
+        const now = self.clock.now();
 
         // Find and remove the pending query
         const pending = self.findAndRemovePending(r.transaction_id, sender) orelse {
@@ -942,69 +1027,67 @@ pub const DhtEngine = struct {
         }
 
         // If this was part of a lookup, feed the response
-        if (pending.lookup_idx) |idx| {
-            if (self.active_lookups[idx]) |lk| {
-                // Decode compact IPv4 nodes (26 bytes each: 20 ID + 4 IP + 2 port)
-                var new_nodes_buf: [routing_table.K * 2]NodeInfo = undefined;
-                var new_node_count: usize = 0;
-                if (r.nodes) |nodes_data| {
-                    if (nodes_data.len % 26 == 0) {
-                        const count = nodes_data.len / 26;
-                        for (0..@min(count, routing_table.K)) |i| {
-                            if (new_node_count >= new_nodes_buf.len) break;
-                            new_nodes_buf[new_node_count] = node_id.decodeCompactNode(
-                                nodes_data[i * 26 ..][0..26],
-                            );
-                            new_node_count += 1;
-                        }
+        if (self.lookupOf(&pending)) |lk| {
+            // Decode compact IPv4 nodes (26 bytes each: 20 ID + 4 IP + 2 port)
+            var new_nodes_buf: [routing_table.K * 2]NodeInfo = undefined;
+            var new_node_count: usize = 0;
+            if (r.nodes) |nodes_data| {
+                if (nodes_data.len % 26 == 0) {
+                    const count = nodes_data.len / 26;
+                    for (0..@min(count, routing_table.K)) |i| {
+                        if (new_node_count >= new_nodes_buf.len) break;
+                        new_nodes_buf[new_node_count] = node_id.decodeCompactNode(
+                            nodes_data[i * 26 ..][0..26],
+                        );
+                        new_node_count += 1;
                     }
                 }
-                // Decode compact IPv6 nodes (BEP 32, 38 bytes each: 20 ID + 16 IP + 2 port)
-                if (r.nodes6) |nodes_data| {
-                    if (nodes_data.len % 38 == 0) {
-                        const count = nodes_data.len / 38;
-                        for (0..@min(count, routing_table.K)) |i| {
-                            if (new_node_count >= new_nodes_buf.len) break;
-                            new_nodes_buf[new_node_count] = node_id.decodeCompactNode6(
-                                nodes_data[i * 38 ..][0..38],
-                            );
-                            new_node_count += 1;
-                        }
+            }
+            // Decode compact IPv6 nodes (BEP 32, 38 bytes each: 20 ID + 16 IP + 2 port)
+            if (r.nodes6) |nodes_data| {
+                if (nodes_data.len % 38 == 0) {
+                    const count = nodes_data.len / 38;
+                    for (0..@min(count, routing_table.K)) |i| {
+                        if (new_node_count >= new_nodes_buf.len) break;
+                        new_nodes_buf[new_node_count] = node_id.decodeCompactNode6(
+                            nodes_data[i * 38 ..][0..38],
+                        );
+                        new_node_count += 1;
                     }
                 }
+            }
 
-                // Add discovered nodes to routing table too
-                for (new_nodes_buf[0..new_node_count]) |info| {
-                    _ = self.table.addNode(info, now);
-                }
+            // Add discovered nodes to routing table too
+            for (new_nodes_buf[0..new_node_count]) |info| {
+                _ = self.table.addNode(info, now);
+            }
 
-                // Parse compact peers from "values" (IPv4, 6 bytes each) and
-                // "values6" (IPv6, 18 bytes each, BEP 32).
-                var peer_addrs: [50]net.Address = undefined;
-                var peer_count: usize = 0;
+            // Parse compact peers from "values" (IPv4, 6 bytes each) and
+            // "values6" (IPv6, 18 bytes each, BEP 32).
+            var peer_addrs: [50]net.Address = undefined;
+            var peer_count: usize = 0;
 
-                // IPv4 peers: 4-byte IP + 2-byte port. The element-length
-                // prefix is bounded to MTU-sized values to defend against
-                // adversarial digit floods that would overflow `dlen` in
-                // safe-mode (panic) or wrap in release-mode (UB).
-                if (r.values_raw) |raw| {
-                    parseCompactPeers(raw, .v4, &peer_addrs, &peer_count);
-                }
+            // IPv4 peers: 4-byte IP + 2-byte port. The element-length
+            // prefix is bounded to MTU-sized values to defend against
+            // adversarial digit floods that would overflow `dlen` in
+            // safe-mode (panic) or wrap in release-mode (UB).
+            if (r.values_raw) |raw| {
+                parseCompactPeers(raw, .v4, &peer_addrs, &peer_count);
+            }
 
-                // IPv6 peers (BEP 32): 16-byte IP + 2-byte port.
-                if (r.values6_raw) |raw| {
-                    parseCompactPeers(raw, .v6, &peer_addrs, &peer_count);
-                }
+            // IPv6 peers (BEP 32): 16-byte IP + 2-byte port.
+            if (r.values6_raw) |raw| {
+                parseCompactPeers(raw, .v6, &peer_addrs, &peer_count);
+            }
 
-                lk.handleResponse(
-                    r.sender_id,
-                    if (new_node_count > 0) new_nodes_buf[0..new_node_count] else null,
-                    if (peer_count > 0) peer_addrs[0..peer_count] else null,
-                    r.token,
-                );
-                if (peer_count > 0) {
-                    self.emitPeerResultCopy(lk.target, peer_addrs[0..peer_count]);
-                }
+            lk.handleResponse(
+                r.sender_id,
+                if (new_node_count > 0) new_nodes_buf[0..new_node_count] else null,
+                if (peer_count > 0) peer_addrs[0..peer_count] else null,
+                r.token,
+            );
+            if (peer_count > 0) {
+                self.emitPeerResultCopy(lk.target, peer_addrs[0..peer_count]);
             }
         }
     }
@@ -1018,14 +1101,31 @@ pub const DhtEngine = struct {
 
     fn driveLookups(self: *DhtEngine, now: i64) void {
         for (0..max_lookups) |i| {
-            if (self.active_lookups[i]) |lk| {
-                if (lk.isDone()) {
-                    self.completeLookup(i, now);
-                    continue;
-                }
-                self.sendLookupQueries(i);
+            const lk = self.active_lookups[i] orelse continue;
+            if (lk.isDone() or self.isGoodEnough(lk, now)) {
+                self.completeLookup(i, now);
+                continue;
             }
+            // Nobody is passed over for long: a new search begins only when
+            // packets are left after all that run have sent theirs.
+            if (lk.kind == .get_peers and self.packets_left < lookup.alpha) continue;
+            self.sendLookupQueries(i);
         }
+    }
+
+    /// The nodes that are closest to a torrent know its peers. Nodes farther
+    /// away may know more of them, so a torrent that wants peers asks those too,
+    /// unless others wait for their turn.
+    fn isGoodEnough(self: *DhtEngine, lk: *const Lookup, now: i64) bool {
+        if (lk.kind != .get_peers or !lk.closestAnswered()) return false;
+        const search = self.searches.get(lk.target) orelse return true;
+        return !search.wants_peers or self.nextSearch(now) != null;
+    }
+
+    /// The lookup that sent a query, if it still runs.
+    fn lookupOf(self: *DhtEngine, query: *const PendingQuery) ?*Lookup {
+        const lk = self.active_lookups[query.lookup_idx orelse return null] orelse return null;
+        return if (std.mem.eql(u8, &lk.target, &query.lookup_target)) lk else null;
     }
 
     fn sendLookupQueries(self: *DhtEngine, lookup_idx: usize) void {
@@ -1048,13 +1148,15 @@ pub const DhtEngine = struct {
                 .transaction_id = txn_id,
                 .target_id = info.id,
                 .target_addr = info.address,
-                .sent_at = Clock.realClock().now(),
+                .sent_at = self.clock.now(),
                 .lookup_idx = lookup_idx,
+                .lookup_target = lk.target,
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
                 lk.markPending(info.id);
                 break;
             }
+            if (lk.kind == .get_peers) self.packets_left -= 1;
             self.queueSend(pkt_buf[0..len], info.address);
         }
     }
@@ -1082,8 +1184,9 @@ pub const DhtEngine = struct {
                 .transaction_id = txn_id,
                 .target_id = info.id,
                 .target_addr = info.address,
-                .sent_at = Clock.realClock().now(),
+                .sent_at = self.clock.now(),
                 .lookup_idx = lookup_idx,
+                .lookup_target = lk.target,
                 .method = if (lk.kind == .find_node) .find_node else .get_peers,
             })) {
                 lk.markPending(info.id);
@@ -1115,6 +1218,7 @@ pub const DhtEngine = struct {
                     tok,
                     true, // implied_port
                 ) catch continue;
+                self.packets_left -= 1;
                 self.queueSend(buf[0..len], closest[i].address);
             }
 
@@ -1170,7 +1274,7 @@ pub const DhtEngine = struct {
     /// Add bootstrap nodes to the routing table. Called by the event loop
     /// after resolving bootstrap hostnames (blocking DNS on startup is OK).
     pub fn addBootstrapNodes(self: *DhtEngine, addrs: []const net.Address) void {
-        const now = Clock.realClock().now();
+        const now = self.clock.now();
         for (addrs) |addr| {
             // Send a ping to each bootstrap node
             const txn_id = self.allocTxnId();
@@ -1220,12 +1324,7 @@ pub const DhtEngine = struct {
                     // Mark as failed in routing table
                     self.table.markFailed(pending.target_id);
 
-                    // Notify lookup if applicable
-                    if (pending.lookup_idx) |idx| {
-                        if (self.active_lookups[idx]) |lk| {
-                            lk.markFailed(pending.target_id);
-                        }
-                    }
+                    if (self.lookupOf(&pending)) |lk| lk.markFailed(pending.target_id);
 
                     slot.* = null;
                 }
@@ -1674,8 +1773,7 @@ test "DhtEngine requestPeers registers both v1 and v2 hashes for hybrid torrents
 
     engine.requestPeers(v1_hash, v2_truncated);
     try std.testing.expectEqual(@as(usize, 2), engine.registeredSearchCount());
-    try std.testing.expectEqualSlices(u8, &v1_hash, &engine.pending_searches.items[0].hash);
-    try std.testing.expectEqualSlices(u8, &v2_truncated, &engine.pending_searches.items[1].hash);
+    try std.testing.expect(engine.searches.contains(v1_hash) and engine.searches.contains(v2_truncated));
 
     // Re-registering is idempotent.
     engine.requestPeers(v1_hash, v2_truncated);
@@ -1691,7 +1789,7 @@ test "DhtEngine requestPeers v1-only (null v2) registers only one hash" {
     const v1_hash: [20]u8 = @as([20]u8, @splat(0xAA));
     engine.requestPeers(v1_hash, null);
     try std.testing.expectEqual(@as(usize, 1), engine.registeredSearchCount());
-    try std.testing.expectEqualSlices(u8, &v1_hash, &engine.pending_searches.items[0].hash);
+    try std.testing.expect(engine.searches.contains(v1_hash));
 }
 
 test "DhtEngine diagnostics reports registered search state" {
@@ -1702,7 +1800,7 @@ test "DhtEngine diagnostics reports registered search state" {
 
     const v1_hash: [20]u8 = @as([20]u8, @splat(0xAA));
     engine.requestPeers(v1_hash, null);
-    engine.pending_searches.items[0].done = true;
+    engine.enqueue(engine.searches.get(v1_hash).?, .rest);
 
     const diag = engine.diagnostics(v1_hash);
     try std.testing.expect(diag.enabled);
@@ -1712,7 +1810,7 @@ test "DhtEngine diagnostics reports registered search state" {
     try std.testing.expect(diag.search_done);
 }
 
-test "DhtEngine forceRequery toggles search-done flag for both hashes" {
+test "DhtEngine forceRequery makes both hashes new again" {
     const allocator = std.testing.allocator;
     var rng = Random.simRandom(0x307);
     var engine = DhtEngine.init(allocator, &rng, node_id.generateRandom(&rng));
@@ -1723,12 +1821,10 @@ test "DhtEngine forceRequery toggles search-done flag for both hashes" {
 
     engine.requestPeers(v1_hash, v2_truncated);
     // Pretend both have already been queried at least once.
-    engine.pending_searches.items[0].done = true;
-    engine.pending_searches.items[1].done = true;
+    for ([_][20]u8{ v1_hash, v2_truncated }) |hash| engine.enqueue(engine.searches.get(hash).?, .rest);
 
     engine.forceRequery(v1_hash, v2_truncated);
-    try std.testing.expect(!engine.pending_searches.items[0].done);
-    try std.testing.expect(!engine.pending_searches.items[1].done);
+    for ([_][20]u8{ v1_hash, v2_truncated }) |hash| try std.testing.expectEqual(.new, engine.searches.get(hash).?.queue);
 }
 
 test "DhtEngine announcePeer fans out to v1 and v2 hashes" {
@@ -1748,7 +1844,8 @@ test "DhtEngine announcePeer fans out to v1 and v2 hashes" {
 
     const v1_hash: [20]u8 = @as([20]u8, @splat(0xAA));
     const v2_truncated: [20]u8 = @as([20]u8, @splat(0xBB));
-    try engine.announcePeer(v1_hash, v2_truncated, 6881);
+    engine.announcePeer(v1_hash, v2_truncated, 6881);
+    engine.tick(now);
 
     // Two active lookups should now be running, one for each hash.
     var v1_seen = false;
