@@ -1647,4 +1647,34 @@
         .old = "if (skipped == null) skipped = index;",
         .new = "if (skipped == null and index > 99999) skipped = index;",
     },
+    .{
+        .name = "next-header-forgotten",
+        .file = "src/io/peer_handler.zig",
+        .old = "            peer.header_offset = next.len;",
+        .new = "            peer.header_offset = 0;",
+    },
+    .{
+        .name = "header-received-alone",
+        .file = "src/io/protocol.zig",
+        .old = "buf.ptr[peer.body_offset .. peer.body_expected + next_header_len]",
+        .new = "buf.ptr[peer.body_offset..peer.body_expected]",
+    },
+    .{
+        .name = "no-room-for-next-header",
+        .file = "src/io/event_loop.zig",
+        .old = "peer.body_is_heap = len > types.small_body_len;",
+        .new = "peer.body_is_heap = len > types.small_body_len + types.next_header_len;",
+    },
+    .{
+        .name = "flush-enters-for-nothing",
+        .file = "src/io/real_io.zig",
+        .old = "if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0) try self.tick(0);",
+        .new = "try self.tick(0);",
+    },
+    .{
+        .name = "delayed-hash-lets-loop-sleep",
+        .file = "src/io/hasher.zig",
+        .old = "        if (self.delayed_results.items.len > 0) if (self.waker) |waker| waker.wake();",
+        .new = "",
+    },
 }
