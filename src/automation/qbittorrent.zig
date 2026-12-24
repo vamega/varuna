@@ -515,7 +515,12 @@ const Client = struct {
     fn connectedPeers(self: *Client) ![]const std.json.Value {
         const hash = (try self.torrent()).hash;
         if (hash.len == 0) return &.{};
-        const response = try self.get(try self.shell.fmt("/api/v2/sync/torrentPeers?rid=0&hash={s}", .{hash}));
+        const response = self.get(try self.shell.fmt("/api/v2/sync/torrentPeers?rid=0&hash={s}", .{hash})) catch |err| switch (err) {
+            // "Not Found": the ID of a magnet link can change when its metadata
+            // arrives.
+            error.SyntaxError => return &.{},
+            else => return err,
+        };
         if (response != .object) return &.{};
         const list = response.object.get("peers") orelse return &.{};
         return list.object.values();
