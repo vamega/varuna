@@ -90,7 +90,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 | `GET /api/v2/torrents/downloadLimit` | Full (object from hash to limit) |
 | `GET /api/v2/torrents/uploadLimit` | Full (object from hash to limit) |
 | `POST /api/v2/torrents/reannounce`, `forceReannounce` | Full |
-| `GET /api/v2/torrents/webseeds` | Full |
+| `GET /api/v2/torrents/webseeds` | Full. Shows the seeds of `url-list` (BEP 19), which varuna downloads from, and those of `httpseeds` (BEP 17), which it does not use. |
 | `POST /api/v2/torrents/toggleFirstLastPiecePrio` | Full |
 | `POST /api/v2/torrents/recheck` | Full |
 | `POST /api/v2/torrents/setLocation` | Full. Starts the move and returns, as in qBittorrent. The path changes when the move is done. For progress and cancellation use `POST /api/v2/varuna/torrents/move` (see [Varuna Extensions](#varuna-extensions) below). |
