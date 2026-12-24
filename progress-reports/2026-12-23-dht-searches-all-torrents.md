@@ -35,7 +35,7 @@ A node forgets an announce after 30 minutes (BEP 5; libtorrent keeps it for 45).
 
 ## Remaining Issues
 
-- After a restart all torrents are new, and are searched in the order in which they were loaded. A daemon with 50,000 torrents that restarts every day never gets to the last ones. To fix it, the time of the last search must be saved.
+- Fixed on [2026-12-24](2026-12-24-dht-searches-after-restart.md): after a restart all torrents were new, so a daemon with 50,000 torrents that restarts every day never got to the last ones.
 - A lookup waits 15 seconds for a node that is dead.
 - The rate of the public DHT was not measured.
 
