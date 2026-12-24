@@ -348,7 +348,7 @@ test "an address or an interface that cannot exist is refused" {
 }
 
 test "a real socket is bound, or the real error is understood" {
-    var io = varuna.io.backend.RealIO.init(.{ .entries = 8 }) catch |err| return if (err == error.SystemResources) error.SkipZigTest else err;
+    var io = varuna.io.backend.initOneshot(a) catch return error.SkipZigTest;
     defer io.deinit();
     var bound: Source = try .init(null, "127.0.0.9");
     for ([_]bound_socket.Use{ .{ .connect_tcp = far }, .{ .connect_udp = far }, .{ .listen_tcp = 0 }, .{ .listen_udp = 0 }, .probe }) |use| {

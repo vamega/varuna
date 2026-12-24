@@ -95,7 +95,8 @@ pub const Source = struct {
         if (self.device == null or builtin.os.tag != .linux) return false;
         var name: [max_device_len]u8 = undefined;
         var len: u32 = name.len;
-        return posix.errno(std.os.linux.getsockopt(fd, posix.SOL.SOCKET, posix.bind_to_device, &name, &len)) == .NODEV;
+        const linux = std.os.linux;
+        return linux.errno(linux.getsockopt(fd, posix.SOL.SOCKET, posix.bind_to_device, &name, &len)) == .NODEV;
     }
 };
 
