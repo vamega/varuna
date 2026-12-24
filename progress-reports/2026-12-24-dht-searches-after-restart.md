@@ -2,7 +2,7 @@
 
 ## What Was Wrong
 
-After a restart all torrents were new for the DHT, and had their turn in the order of loading. A round takes 30 hours for 50,000 torrents, so with a restart every day the last ones never had a turn. In a test with 60 torrents and 8 short runs, the same 11 were searched each time.
+After a restart all torrents were new for the DHT, and had their turn in the order of loading. A round takes 30 hours for 50,000 torrents, so with a restart every day the last ones never had a turn. In a test with 60 torrents and 8 short runs, only the same 11 were searched.
 
 ## What Changed
 

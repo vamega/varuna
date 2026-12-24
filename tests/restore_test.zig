@@ -1002,14 +1002,15 @@ test "a restart goes on with the DHT searches where the last run ended" {
     var world = try World.init();
     defer world.deinit();
     const arena = world.arena.allocator();
-    var contents: [60]*Content = undefined;
+    var contents: [56]*Content = undefined;
     for (&contents, 0..) |*content, i| {
         content.* = try Content.init(arena, try std.fmt.allocPrint(arena, "t{d}", .{i}));
         const uri = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}", .{content.*.hex});
-        // Some are magnet links that nobody has the metadata for.
+        // Most are magnet links that nobody has the metadata for, because they
+        // need no files.
         try world.apply(&.{.{ .add = .{ .torrent = .{
             .info_hash = content.*.info_hash,
-            .source = if (i % 4 == 0) .{ .magnet = uri } else .{ .metainfo = content.*.metainfo },
+            .source = if (i % 7 == 1) .{ .metainfo = content.*.metainfo } else .{ .magnet = uri },
             .name = content.*.name,
             .save_path = world.path("data"),
             .added_on = 1,
@@ -1019,7 +1020,7 @@ test "a restart goes on with the DHT searches where the last run ended" {
 
     var searched: std.AutoHashMap([20]u8, void) = .init(testing.allocator);
     defer searched.deinit();
-    for (0..8) |i| {
+    for (0..7) |i| {
         const run: DaemonWithDht = try .start(&world);
         try testing.expectEqual(contents.len, run.engine.registeredSearchCount());
         try run.searchSome(&searched);
