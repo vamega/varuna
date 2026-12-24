@@ -133,6 +133,8 @@ failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fa
 failed-web-seed-keeps-limit-of-the-rest	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
 failed-web-seed-run-goes-on	tests.all	web_seed_files_test.test.what a web seed fails to give comes from peers
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
+file-pool-cancels-wrong-operation	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
+file-pool-queue-bounded	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
 followers-of-read-forgotten	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
