@@ -74,6 +74,9 @@ const cells = [_]Cell{
 /// first number is the longest wait for any progress, the second for all of it.
 const stall_seconds = 25;
 const transfer_timeout_seconds = 180;
+/// When to print what both sides know while nothing moves. A stalled connection may
+/// close itself long before the test gives up.
+const quiet_reports = [_]f64{ 1.5, 4, 10 };
 /// Slow enough to see the peers while they transfer, and to restart midway.
 const speed_limit_kib = 8 * 1024;
 
@@ -119,16 +122,16 @@ fn runCell(shell: *Shell, cell: Cell) !void {
     shell.removeTree(dir);
 }
 
-/// Prints what both sides know of the tracker and of each other. varuna logs at
-/// which step it closed a connection, but not what qBittorrent knows.
-fn printConnections(shell: *Shell, qbt: *Client, node: *Node) void {
+/// Prints both answers to each of these questions, and the UDP sockets: how much
+/// waits there to be read, and how many datagrams the kernel dropped.
+fn printState(shell: *Shell, qbt: *Client, node: *Node, questions: []const []const u8) void {
     const qbt_hash = if (qbt.torrent()) |torrent| torrent.hash else |_| "";
     const sides = [_]struct { name: []const u8, port: u16, sid: []const u8, hash: []const u8 }{
         .{ .name = "varuna", .port = node.config.ports.api, .sid = node.sid, .hash = node.info_hash },
         .{ .name = "qBittorrent", .port = qbt.port, .sid = "", .hash = qbt_hash },
     };
     for (sides) |side| {
-        for ([_][]const u8{ "torrents/trackers?", "sync/torrentPeers?rid=0&" }) |what| {
+        for (questions) |what| {
             const path = shell.fmt("/api/v2/{s}hash={s}", .{ what, side.hash }) catch return;
             const answer = harness.apiGet(shell, side.port, side.sid, path) catch |err| {
                 std.debug.print("{s} {s}: {t}\n", .{ side.name, path, err });
@@ -138,6 +141,57 @@ fn printConnections(shell: *Shell, qbt: *Client, node: *Node) void {
             std.debug.print("{s} {s}: {s}\n", .{ side.name, path, answer });
         }
     }
+    printUdpSocket(shell, "varuna", node.config.ports.peer);
+    printUdpSocket(shell, "qBittorrent", qbt.peer_port);
+}
+
+const peers_question = "sync/torrentPeers?rid=0&";
+
+fn printUdpSocket(shell: *Shell, name: []const u8, port: u16) void {
+    for ([_][]const u8{ "/proc/net/udp", "/proc/net/udp6" }) |path| {
+        const table = fs.cwd().readFileAlloc(shell.allocator, path, 16 * 1024 * 1024) catch continue;
+        defer shell.allocator.free(table);
+        const socket = udpSocket(table, port) orelse continue;
+        std.debug.print("{s} UDP socket: {d} bytes wait to be read, {d} datagrams dropped\n", .{ name, socket.unread, socket.dropped });
+    }
+}
+
+const UdpSocket = struct { unread: u64, dropped: u64 };
+
+/// Finds a socket in the format of /proc/net/udp.
+fn udpSocket(table: []const u8, port: u16) ?UdpSocket {
+    var lines = std.mem.tokenizeScalar(u8, table, '\n');
+    _ = lines.next();
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = fields.next();
+        const local = fields.next() orelse continue;
+        const colon = std.mem.indexOfScalar(u8, local, ':') orelse continue;
+        if (port != std.fmt.parseInt(u16, local[colon + 1 ..], 16) catch continue) continue;
+        // The other end, the state, then the two queues.
+        _ = fields.next();
+        _ = fields.next();
+        const queues = fields.next() orelse continue;
+        const middle = std.mem.indexOfScalar(u8, queues, ':') orelse continue;
+        var last: []const u8 = "";
+        while (fields.next()) |field| last = field;
+        return .{
+            .unread = std.fmt.parseInt(u64, queues[middle + 1 ..], 16) catch continue,
+            .dropped = std.fmt.parseInt(u64, last, 10) catch continue,
+        };
+    }
+    return null;
+}
+
+test "udpSocket reads the queue and the drops of the right port" {
+    const table =
+        \\   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+        \\  214: 0100007F:2C5B 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 1111 2 0000000000000000 0
+        \\  215: 0100007F:2C5A 00000000:0000 07 00000000:00000A00 00:00000000 00000000  1000        0 2222 2 0000000000000000 17
+        \\
+    ;
+    try std.testing.expectEqual(UdpSocket{ .unread = 0xA00, .dropped = 17 }, udpSocket(table, 0x2C5A).?);
+    try std.testing.expectEqual(null, udpSocket(table, 0x2C5C));
 }
 
 fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
@@ -192,6 +246,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     var next_report: f64 = 0;
     var best_progress: f64 = 0;
     var last_change = begin;
+    var reports: usize = 0;
     while (true) {
         const progress = switch (cell.varuna) {
             .seeds => (try qbt.torrent()).progress,
@@ -217,16 +272,23 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             restarted = true;
             last_change = Shell.nowSeconds();
             best_progress = 0;
+            reports = 0;
         }
         const now = Shell.nowSeconds();
         if (progress > best_progress) {
             best_progress = progress;
             last_change = now;
+            reports = 0;
+        } else if (reports < quiet_reports.len and now - last_change > quiet_reports[reports]) {
+            std.debug.print("nothing moved for {d:.1} s, the leecher is at {d:.3}\n", .{ quiet_reports[reports], progress });
+            printState(shell, &qbt, &node, &.{peers_question});
+            reports += 1;
         }
         if (now - last_change > stall_seconds or now - begin > transfer_timeout_seconds) {
             std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
             node.process.?.printLogs();
-            printConnections(shell, &qbt, &node);
+            qbt.process.printLogs();
+            printState(shell, &qbt, &node, &.{ "torrents/trackers?", peers_question });
             return if (now - last_change > stall_seconds) error.Stalled else error.Timeout;
         }
         thread.sleep(20 * std.time.ns_per_ms);
@@ -346,6 +408,7 @@ const Client = struct {
     dir: []const u8,
     data_dir: []const u8,
     port: u16,
+    peer_port: u16,
     process: Shell.ManagedProcess,
     saw_expected_peer: bool = false,
 
@@ -356,6 +419,7 @@ const Client = struct {
         try shell.makePath(data_dir);
         try shell.makePath(config_dir);
         const port = try shell.portOrFree(null);
+        const peer_port = try shell.portOrFree(null);
         // Written before the start, because it would use the network at once.
         try shell.writeFile(try shell.path(&.{ config_dir, "qBittorrent.conf" }), try shell.fmt(
             \\[LegalNotice]
@@ -386,7 +450,7 @@ const Client = struct {
             \\
         , .{
             port,
-            try shell.portOrFree(null),
+            peer_port,
             data_dir,
             @as(u8, if (cell.encryption == .required) 1 else 2),
             if (cell.transport == .tcp) "TCP" else "UTP",
@@ -405,7 +469,7 @@ const Client = struct {
         });
         errdefer process.stop();
         try shell.waitForService(&process, port, 30_000);
-        return .{ .shell = shell, .dir = dir, .data_dir = data_dir, .port = port, .process = process };
+        return .{ .shell = shell, .dir = dir, .data_dir = data_dir, .port = port, .peer_port = peer_port, .process = process };
     }
 
     fn get(self: *Client, path: []const u8) !std.json.Value {
