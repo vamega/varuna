@@ -118,6 +118,8 @@ const PendingQueries = struct {
                 self.first +%= 1;
             } else try self.grow(allocator);
         }
+        // The IDs went once around while the oldest query waited.
+        if (self.at(query.transaction_id).* != null) return error.TooManyQueries;
         self.at(query.transaction_id).* = query;
         self.count += 1;
     }
@@ -2186,6 +2188,19 @@ test "queries are found while their number grows and the IDs start again" {
         id +%= 1;
     }
     try std.testing.expectEqual(length, queries.slots.len);
+}
+
+test "no query takes the place of another when the IDs go once around" {
+    const allocator = std.testing.allocator;
+    var queries: PendingQueries = .{};
+    defer queries.deinit(allocator);
+    for (0..(1 << 16) + 100) |i| {
+        const result = queries.add(allocator, testQuery(@truncate(i), 100));
+        if (i < max_pending) try result else try std.testing.expectError(error.TooManyQueries, result);
+    }
+    try std.testing.expectEqual(max_pending, queries.count);
+    for (0..max_pending) |_| try std.testing.expect(queries.removeExpired(100 + query_timeout_secs) != null);
+    try std.testing.expect(queries.removeExpired(100 + query_timeout_secs) == null);
 }
 
 test "queries still time out when the clock is set back" {

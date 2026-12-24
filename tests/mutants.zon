@@ -2295,4 +2295,10 @@
         .old = "self.encryption_mode == .preferred and !peer.mse_fallback;",
         .new = "!peer.mse_fallback;",
     },
+    .{
+        .name = "dht-query-overwritten",
+        .file = "src/dht/dht.zig",
+        .old = "if (self.at(query.transaction_id).* != null) return error.TooManyQueries;",
+        .new = "",
+    },
 }
