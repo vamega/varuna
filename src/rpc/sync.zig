@@ -5,6 +5,7 @@ const SessionManager = @import("../daemon/session_manager.zig").SessionManager;
 const compat = @import("compat.zig");
 const disk_space = @import("../storage/disk_space.zig");
 const json_body = @import("json_body.zig");
+const UtpSocket = @import("../net/utp.zig").UtpSocket;
 const BodyStream = @import("body_stream.zig").BodyStream;
 
 /// What clients of /api/v2/sync/maindata know.
@@ -652,6 +653,12 @@ fn peerHash(peer: anytype) u64 {
     hasher.update(std.mem.asBytes(&peer.utp_out_buf_count));
     hasher.update(std.mem.asBytes(&peer.utp_pending_send_bytes));
     hasher.update(std.mem.asBytes(&peer.utp_rto_us));
+    if (peer.utp) |utp| {
+        var steady = utp;
+        steady.timer_age_ms = 0;
+        steady.silence_ms = 0;
+        std.hash.autoHash(&hasher, steady);
+    }
     return hasher.final();
 }
 
@@ -707,6 +714,7 @@ const PeerJson = struct {
     utp_out_buf_count: u16,
     utp_pending_send_bytes: u32,
     utp_rto_us: u32,
+    utp: ?UtpSocket.Snapshot,
 };
 
 fn peerJson(peer: anytype) PeerJson {
@@ -749,6 +757,7 @@ fn peerJson(peer: anytype) PeerJson {
         .utp_out_buf_count = peer.utp_out_buf_count,
         .utp_pending_send_bytes = peer.utp_pending_send_bytes,
         .utp_rto_us = peer.utp_rto_us,
+        .utp = peer.utp,
     };
 }
 
@@ -1024,4 +1033,14 @@ test "peer hash changes when peer fields change" {
     var changed = base;
     changed.dl_speed = 99;
     try std.testing.expect(peerHash(base) != peerHash(changed));
+
+    // Ages rise all the time, and would send every idle peer again.
+    var utp = base;
+    utp.utp = .{ .state = .connected, .next_seq = 9, .first_unacked = 7, .taken_seq = 3, .peer_window = 0, .timeouts = 1, .timer_age_ms = 10, .silence_ms = 20 };
+    changed = utp;
+    changed.utp.?.timer_age_ms = 30;
+    changed.utp.?.silence_ms = 40;
+    try std.testing.expectEqual(peerHash(utp), peerHash(changed));
+    changed.utp.?.timeouts = 2;
+    try std.testing.expect(peerHash(utp) != peerHash(changed));
 }

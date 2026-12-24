@@ -365,7 +365,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(4, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(5, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their

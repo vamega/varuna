@@ -3237,4 +3237,16 @@
         .old = "                seed_handler.dropChecks(self);\n",
         .new = "",
     },
+    .{
+        .name = "idle-utp-peer-sent-again",
+        .file = "src/rpc/sync.zig",
+        .old = "steady.silence_ms = 0;",
+        .new = "",
+    },
+    .{
+        .name = "utp-snapshot-shows-wrong-packet",
+        .file = "src/net/utp.zig",
+        .old = ".first_unacked = self.out_seq_start,",
+        .new = ".first_unacked = self.seq_nr,",
+    },
 }

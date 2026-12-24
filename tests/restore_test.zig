@@ -2872,6 +2872,30 @@ test "skip_checking is ignored if a file is missing or too short" {
     };
 }
 
+test "no file is created until the database knows that skip_checking is dropped" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "partial");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+
+    // Someone else holds the database.
+    var other: ?*sqlite.Db = null;
+    try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(world.db_path, &other, sqlite.SQLITE_OPEN_READWRITE, null));
+    defer _ = sqlite.sqlite3_close(other.?);
+    try sqlite.exec(other.?, "BEGIN IMMEDIATE");
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{ .skip_checking = true });
+    const session = daemon.sm.sessions.get(&content.hex).?;
+    while (session.unchecked != null) try daemon.pass();
+    for (0..200) |_| try daemon.pass();
+    try testing.expectEqual(.checking, session.state);
+    try testing.expectEqual(0, sizeOf(&world, "data/partial/1"));
+
+    try sqlite.exec(other.?, "COMMIT");
+    try daemon.settle();
+    try testing.expectEqual(file_size, sizeOf(&world, "data/partial/1"));
+}
+
 test "a check that the user asks for ends skip_checking" {
     var world = try World.init();
     defer world.deinit();

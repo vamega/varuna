@@ -544,6 +544,28 @@ components:
         upload_only:
           type: boolean
           description: "[Varuna extension] BEP 21 upload-only flag"
+        utp:
+          type: [object, "null"]
+          description: >-
+            [Varuna extension] What the uTP connection waits for; null over TCP.
+            A peer is not sent again when only the two ages change.
+          properties:
+            state:
+              type: string
+            next_seq:
+              type: integer
+            first_unacked:
+              type: integer
+            taken_seq:
+              type: integer
+            peer_window:
+              type: integer
+            timeouts:
+              type: integer
+            timer_age_ms:
+              type: integer
+            silence_ms:
+              type: integer
 
     BanInfo:
       type: object
