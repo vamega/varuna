@@ -1777,7 +1777,7 @@
         .name = "super-seed-with-missing-pieces",
         .file = "src/io/have.zig",
         .old = "if (pieces.count < pieces.piece_count) return false;",
-        .new = "",
+        .new = "_ = pieces;",
     },
     .{
         .name = "super-seed-ends-with-pause",
@@ -1789,7 +1789,7 @@
         .name = "super-seed-end-not-told",
         .file = "src/io/have.zig",
         .old = "if (!pieces.has(piece) or shown.has(piece)) continue;",
-        .new = "if (pieces.has(piece)) continue;",
+        .new = "if (pieces.has(piece) or shown.has(piece)) continue;",
     },
     .{
         .name = "super-seed-shown-what-it-has",

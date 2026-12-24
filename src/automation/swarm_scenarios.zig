@@ -53,6 +53,7 @@ const scenarios = [_]Scenario{
         .name = "empty-file",
         .run = runEmptyFile,
     },
+    .{ .name = "super-seed", .run = runSuperSeed },
 };
 
 const mib = 1024 * 1024;
@@ -261,6 +262,38 @@ fn runChain(shell: *Shell, dir: []const u8) !void {
     for ([_]*Node{ &relay, &last }) |node| {
         try node.waitForProgress(1, 20);
         try fixture.expectIn(shell, node.data_dir);
+    }
+}
+
+/// The seeder shows each leecher only what it should fetch next. It goes on only
+/// when a leecher says that it has a piece.
+fn runSuperSeed(shell: *Shell, dir: []const u8) !void {
+    const fixture = try Fixture.create(shell, dir, unused_tracker, 4);
+    for ([_][]const u8{ "tcp_only", "utp_only" }, 0..) |transport, i| {
+        const run_dir = try shell.path(&.{ dir, transport });
+        try fs.cwd().makePath(run_dir);
+        var seeder: Node = try .create(shell, run_dir, "seeder", fixture, .{ .has = .everything, .bind_address = "127.0.0.61", .disable_trackers = true, .transport = transport });
+        defer seeder.stop();
+        var a: Node = try .create(shell, run_dir, "a", fixture, .{ .bind_address = "127.0.0.62", .disable_trackers = true, .transport = transport });
+        defer a.stop();
+        var b: Node = try .create(shell, run_dir, "b", fixture, .{ .bind_address = "127.0.0.63", .disable_trackers = true, .transport = transport });
+        defer b.stop();
+        try seeder.start();
+        try seeder.addAndCheck(fixture, 1);
+        try seeder.post("/api/v2/torrents/setSuperSeeding", try shell.fmt("hashes={s}&value=true", .{seeder.info_hash}));
+        for ([_]*Node{ &a, &b }) |node| {
+            try node.start();
+            try node.add(fixture);
+            try node.waitUntilActive();
+        }
+        // One that it dials and one that dials it.
+        try seeder.connectTo(&a);
+        try b.connectTo(&seeder);
+        if (i == 0) try a.connectTo(&b);
+        for ([_]*Node{ &a, &b }) |node| {
+            try node.waitForProgress(1, 40);
+            try fixture.expectIn(shell, node.data_dir);
+        }
     }
 }
 

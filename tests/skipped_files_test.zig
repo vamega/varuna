@@ -463,7 +463,7 @@ test "a recheck of a running torrent tells the peers what it finds" {
     try testing.expect(try w.session.forceRecheckLive());
     try w.pump(10);
     try w.expectPieces(&.{ 0, 1, 2, 3, 4, 5, 6, 7 });
-    try testing.expectEqual(0b1111_1110, peer.told.mask);
+    try testing.expectEqual(0b1111_1111, peer.told.mask);
     try testing.expectEqual(1, w.el.peer_count);
 }
 
