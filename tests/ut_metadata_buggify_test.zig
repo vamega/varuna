@@ -216,46 +216,19 @@ test "ut_metadata.decode data message records correct data_offset" {
 
 // ── Layer 1: uTP SelectiveAck adversarial decode ──────────────
 
-test "BUGGIFY: SelectiveAck.decode rejects every out-of-cap len" {
-    // Probe every `len` byte in [0, 255]. Synthetic buffer has 257
-    // bytes (more than any valid declared len) so the size check
-    // never fails before the cap check runs. Accepted shapes are
-    // exactly the BEP 29 multiples of 4 in [4, 32].
+test "BUGGIFY: SelectiveAck.decode takes every len and never overflows" {
+    // The bitmask of the struct is shorter than what a peer may send.
     var buf: [257]u8 = undefined;
     @memset(&buf, 0xAA);
     buf[0] = 0; // next_extension = none
 
-    var len: u16 = 0;
-    while (len <= 255) : (len += 1) {
+    try testing.expect(utp.SelectiveAck.decode(&.{ 0, 0 }) == null);
+    for (1..256) |len| {
         buf[1] = @intCast(len);
-        const result = utp.SelectiveAck.decode(&buf);
-        const should_accept = (len > 0) and (len <= 32) and (len % 4 == 0);
-        if (should_accept) {
-            try testing.expect(result != null);
-            try testing.expectEqual(@as(u8, @intCast(len)), result.?.len);
-        } else {
-            try testing.expect(result == null);
-        }
+        const sack = utp.SelectiveAck.decode(buf[0 .. 2 + len]) orelse return error.DecodeFailed;
+        try testing.expectEqual(@min(len, utp.sack_bitmask_max), sack.len);
+        try testing.expect(utp.SelectiveAck.decode(buf[0 .. 1 + len]) == null);
     }
-}
-
-test "SelectiveAck.decode rejects out-of-cap len without truncation panic" {
-    // Pre-hardening killer input: len=36 is a multiple of 4, the
-    // buffer-size check `buf.len < 2 + 36` passes, but then
-    // `@memcpy(sack.bitmask[0..36], ...)` panics because the bitmask
-    // is only 32 bytes. Post-hardening, the cap-check rejects first.
-    var buf: [40]u8 = undefined;
-    @memset(&buf, 0);
-    buf[0] = 0;
-    buf[1] = 36;
-    try testing.expect(utp.SelectiveAck.decode(&buf) == null);
-
-    // 252 = max u8 multiple of 4. Same shape.
-    var big: [255]u8 = undefined;
-    @memset(&big, 0);
-    big[0] = 0;
-    big[1] = 252;
-    try testing.expect(utp.SelectiveAck.decode(&big) == null);
 }
 
 test "SelectiveAck.decode roundtrip survives the cap rewrite" {

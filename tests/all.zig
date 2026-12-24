@@ -36,6 +36,7 @@ test {
     _ = @import("piece_tracker_property_test.zig");
     _ = @import("property.zig");
     _ = @import("utp_property_test.zig");
+    _ = @import("utp_link_test.zig");
     _ = @import("dht_many_torrents_test.zig");
     _ = @import("private_torrent_dht_test.zig");
     _ = @import("private_tracker_test.zig");

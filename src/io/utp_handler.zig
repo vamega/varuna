@@ -333,7 +333,7 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
     handleDatagram(self, data, remote);
 }
 
-fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void {
+pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void {
     // Demux DHT vs uTP: bencode dicts start with 'd' (0x64), uTP starts with version nibble 0x01
     if (data[0] == 'd') {
         const dht_handler = @import("dht_handler.zig");
@@ -1130,7 +1130,8 @@ pub fn utpTick(self: anytype) void {
         failUnconfirmedUtpConnect(self, utp_slot);
     }
 
-    var timeout_buf: [64]u16 = undefined;
+    // One that is left out here would stay for ever.
+    var timeout_buf: [utp_mgr.max_connections]u16 = undefined;
     const timeout_count = mgr.checkTimeouts(now_us, &timeout_buf);
 
     // Close connections whose configured SYN/FIN/DATA resend limit was
@@ -1139,6 +1140,7 @@ pub fn utpTick(self: anytype) void {
         const sock = mgr.getSocket(utp_slot) orelse continue;
         if (!sock.timeout_close_pending) continue;
 
+        log.debug("uTP connection to {f} ended: no answer to packet {d}", .{ sock.remote_addr, sock.out_seq_start });
         resetUtpConnection(self, utp_slot);
         // Remove the associated peer.
         if (findPeerByUtpSlot(self, utp_slot)) |peer_slot| {
@@ -1148,9 +1150,22 @@ pub fn utpTick(self: anytype) void {
 
     // Collect and retransmit packets marked for resend.
     var retransmit_buf: [32]utp_mgr.RetransmitResult = undefined;
-    const retransmit_count = mgr.collectRetransmits(now_us, &retransmit_buf);
-    for (retransmit_buf[0..retransmit_count]) |entry| {
-        utpSendPacket(self, entry.data, entry.remote);
+    while (true) {
+        const retransmit_count = mgr.collectRetransmits(now_us, &retransmit_buf);
+        if (retransmit_count == 0) break;
+        for (retransmit_buf[0..retransmit_count]) |entry| {
+            utpSendPacket(self, entry.data, entry.remote);
+        }
+    }
+
+    // Mostly an ACK makes space and sends what waits. But a closed window needs a
+    // probe, and the packet pool may have been empty.
+    for (&mgr.connections, 0..) |maybe_sock, i| {
+        const sock = maybe_sock orelse continue;
+        if (!sock.hasPendingSend()) continue;
+        flushUtpPendingData(self, @intCast(i)) catch |err| {
+            log.debug("uTP flush failed for uTP slot {d}: {s}", .{ i, @errorName(err) });
+        };
     }
 }
 
