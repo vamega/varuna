@@ -333,7 +333,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             inline for (.{
                 "added_on",      "files_created",      "sequential_download", "first_last_piece_prio",
                 "super_seeding", "last_activity",      "dl_limit",            "ul_limit",
-                "ratio_limit",   "seeding_time_limit",
+                "ratio_limit",   "seeding_time_limit", "dht_searched_on",
             }) |field| @field(session, field) = @field(saved, field);
             session.completion_on = saved.completed_on;
             session.stopped_seeding_time = saved.seeding_time;

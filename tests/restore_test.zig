@@ -18,6 +18,7 @@ const SessionManager = manager_mod.SessionManager;
 const State = varuna.daemon.torrent_session.State;
 const TorrentSession = varuna.daemon.torrent_session.TorrentSession;
 const EventLoop = varuna.io.event_loop.EventLoop;
+const DhtEngine = varuna.dht.DhtEngine;
 const store_mod = varuna.storage.torrent_store;
 const TorrentStore = store_mod.TorrentStore;
 const Sha1 = varuna.crypto.Sha1;
@@ -947,6 +948,120 @@ test "many torrents come back a few at a time and in the order of the queue" {
     daemon.sm.setQueueing(false);
     try daemon.settle();
     for (contents) |content| try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+}
+
+/// A daemon that knows DHT nodes, none of which answers.
+const DaemonWithDht = struct {
+    daemon: *Daemon,
+    engine: *DhtEngine,
+
+    fn start(world: *World) !DaemonWithDht {
+        const daemon = try Daemon.create(world);
+        errdefer daemon.stop();
+        const engine = try DhtEngine.create(testing.allocator, &daemon.el.random, @splat(0xbb));
+        for (0..20) |i| {
+            const id = varuna.dht.node_id.generateRandom(&daemon.el.random);
+            _ = engine.table.addNode(.{ .id = id, .address = .initIp4(.{ 127, 0, 0, 1 }, @intCast(i + 1)) }, 1);
+        }
+        daemon.el.dht_engine = engine;
+        // The searches begin when all torrents are there.
+        engine.enabled = false;
+        try daemon.sm.restoreTorrents();
+        try daemon.settle();
+        try daemon.pass();
+        engine.enabled = true;
+        return .{ .daemon = daemon, .engine = engine };
+    }
+
+    fn stop(self: DaemonWithDht) void {
+        self.daemon.stop();
+        self.free();
+    }
+
+    fn kill(self: DaemonWithDht) void {
+        self.daemon.kill();
+        self.free();
+    }
+
+    fn free(self: DaemonWithDht) void {
+        self.engine.deinit();
+        testing.allocator.destroy(self.engine);
+    }
+
+    /// The torrents that are searched at once. There are always fewer than 15.
+    fn searchSome(self: DaemonWithDht, searched: *std.AutoHashMap([20]u8, void)) !void {
+        try self.daemon.pass();
+        for (self.engine.active_lookups) |maybe_lookup| {
+            const lookup = maybe_lookup orelse continue;
+            if (lookup.kind == .get_peers) try searched.put(lookup.target, {});
+        }
+    }
+};
+
+test "a restart goes on with the DHT searches where the last run ended" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    var contents: [60]*Content = undefined;
+    for (&contents, 0..) |*content, i| {
+        content.* = try Content.init(arena, try std.fmt.allocPrint(arena, "t{d}", .{i}));
+        const uri = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}", .{content.*.hex});
+        // Some are magnet links that nobody has the metadata for.
+        try world.apply(&.{.{ .add = .{ .torrent = .{
+            .info_hash = content.*.info_hash,
+            .source = if (i % 4 == 0) .{ .magnet = uri } else .{ .metainfo = content.*.metainfo },
+            .name = content.*.name,
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .run_state = .running,
+        } } }});
+    }
+
+    var searched: std.AutoHashMap([20]u8, void) = .init(testing.allocator);
+    defer searched.deinit();
+    for (0..8) |i| {
+        const run: DaemonWithDht = try .start(&world);
+        try testing.expectEqual(contents.len, run.engine.registeredSearchCount());
+        try run.searchSome(&searched);
+        if (i % 2 == 0) {
+            run.stop();
+            continue;
+        }
+        // Most is saved also if the daemon is killed, but not for each search.
+        const sm = &run.daemon.sm;
+        sm.active_scan.period_ms = 0;
+        sm.dht_searches_saved_ms = run.daemon.el.clock.nowMs();
+        sm.tickActiveSessions();
+        try testing.expect(sm.unsaved_dht_searches.items.len > 0);
+        sm.dht_searches_saved_ms -= 11 * std.time.ms_per_min;
+        sm.tickActiveSessions();
+        sm.store_writer.?.flush();
+        run.kill();
+    }
+    try testing.expectEqual(contents.len, searched.count());
+
+    // A new torrent does not wait for those that came back.
+    const run: DaemonWithDht = try .start(&world);
+    defer run.stop();
+    const added = try Content.init(arena, "added");
+    _ = try run.daemon.sm.addTorrent(added.metainfo, world.path("data"), .{});
+    run.engine.enabled = false;
+    try run.daemon.settle();
+    run.engine.enabled = true;
+    searched.clearRetainingCapacity();
+    try run.searchSome(&searched);
+    try testing.expect(searched.contains(added.info_hash));
+
+    // Nor does one that the user stops and starts.
+    const search = run.engine.searches.get(contents[1].info_hash).?;
+    try testing.expect(search.queue != .new);
+    try run.daemon.sm.pauseTorrent(&contents[1].hex);
+    try run.daemon.settle();
+    try run.daemon.sm.resumeTorrent(&contents[1].hex);
+    run.engine.enabled = false;
+    try run.daemon.settle();
+    try run.daemon.pass();
+    try testing.expectEqual(.new, run.engine.searches.get(contents[1].info_hash).?.queue);
 }
 
 test "a seed that comes back tells its tracker that it started, not that it completed" {
