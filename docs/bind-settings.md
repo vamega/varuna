@@ -57,7 +57,9 @@ over `localhost`.
   seeds do not count these attempts as failures. The daemon looks again every 10
   seconds, starts its listeners when it can, and logs `works again`. It does the
   same when the VPN goes down later. A torrent that is added by its URL meanwhile
-  is not tried again. The interface must exist at the start if the WebAPI is to
+  is fetched when the setting works again, if that is within a day. Until then it
+  is not in the list of torrents; the log says that it waits. A restart of the
+  daemon forgets it. The interface must exist at the start if the WebAPI is to
   listen, because it is bound to it as well.
 - An interface that was removed and made again is a new one for the kernel. varuna
   notices and makes its listeners again.

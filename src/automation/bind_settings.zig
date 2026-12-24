@@ -225,6 +225,10 @@ const Daemon = struct {
 
     fn start(self: *Daemon) !void {
         try self.spawn();
+        try self.logIn();
+    }
+
+    fn logIn(self: *Daemon) !void {
         errdefer self.process.stop();
         try self.shell.waitForService(&self.process, api_port, 20_000);
         self.sid = try harness.apiLogin(self.shell, api_port);
@@ -342,15 +346,82 @@ fn runInside(shell: *Shell, dir: []const u8) !void {
     };
     try runMissingDevice(shell, dir, witness);
     try runMissingAddress(shell, dir, witness);
+    try runSystemdSockets(shell, dir);
 }
 
 fn accepts(where: net.Address) bool {
+    return acceptsAt(where, daemon_port);
+}
+
+fn acceptsAt(where: net.Address, at: u16) bool {
     var address = where;
-    address.setPort(daemon_port);
+    address.setPort(at);
     const fd = posix.socket(address.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch unreachable;
     defer posix.close(fd);
     posix.connect(fd, &address.any, address.getOsSockLen()) catch return false;
     return true;
+}
+
+/// systemd makes the sockets of the WebAPI and of the peers, and the daemon gets
+/// them as descriptors 3 and 4.
+fn runSystemdSockets(shell: *Shell, dir: []const u8) !void {
+    const peer_port = 7011;
+    const inherited = [_]posix.fd_t{ 40, 41 };
+    for ([_]u16{ api_port, peer_port }, inherited) |at, fd| {
+        const listener = try Witness.bound(ip4, at, posix.SOCK.STREAM);
+        defer posix.close(listener);
+        try posix.listen(listener, 16);
+        // The copy stays open in a child.
+        if (std.os.linux.errno(std.os.linux.dup2(listener, fd)) != .SUCCESS) return error.DuplicateFailed;
+    }
+    defer for (inherited) |fd| posix.close(fd);
+    const as_systemd = [_][]const u8{ "bash", "-c", "exec 3<&40 4<&41 40<&- 41<&-; LISTEN_PID=$$ LISTEN_FDS=2 exec \"$@\"", "systemd" };
+
+    for ([_]?[]const u8{ null, "127.0.0.2" }) |address| {
+        var daemon: Daemon = try .create(shell, dir, if (address == null) "systemd" else "systemd-bound", .{ .address = address });
+        try harness.writeDaemonConfig(shell, daemon.dir, daemon.config);
+        daemon.process = try harness.startDaemon(shell, daemon.dir, "daemon", &as_systemd);
+        defer daemon.process.stop();
+        errdefer daemon.process.printLogs();
+        try daemon.logIn();
+        const info = "d6:lengthi16384e4:name7:systemd12:piece lengthi16384e6:pieces20:xxxxxxxxxxxxxxxxxxxxe";
+        const file = try shell.path(&.{ daemon.dir, "add.torrent" });
+        try shell.writeFile(file, "d4:info" ++ info ++ "e");
+        try harness.apiPostTorrent(shell, api_port, daemon.sid, file, try harness.urlEncode(shell, daemon.config.data_dir));
+        // The kernel takes connections that the daemon never looks at, so ask
+        // for an answer.
+        if (address == null) {
+            const deadline = Shell.nowSeconds() + 30;
+            while (!try greets(peer_port, info)) {
+                if (Shell.nowSeconds() > deadline) return error.PeerSocketUnused;
+            }
+            if (accepts(ip4)) return error.ListensTwice;
+        } else {
+            try daemon.waitForLog("the peer socket of systemd is not used", 1);
+            if (!accepts(net.Address.initIp4(.{ 127, 0, 0, 2 }, 0))) return error.DoesNotListen;
+            if (try greets(peer_port, info)) return error.UnboundSocketUsed;
+        }
+        std.debug.print("the peer socket of systemd is {s}\n", .{if (address == null) "used" else "not used, as it should be"});
+    }
+}
+
+/// Whether a daemon with the torrent of `info` answers a handshake in a second.
+fn greets(at: u16, info: []const u8) !bool {
+    var address = ip4;
+    address.setPort(at);
+    const fd = try posix.socket(address.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(fd);
+    try posix.connect(fd, &address.any, address.getOsSockLen());
+    const timeout: posix.timeval = .{ .sec = 1, .usec = 0 };
+    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+    var hash: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(info, &hash, .{});
+    const greeting = "\x13BitTorrent protocol".* ++ @as([8]u8, @splat(0)) ++ hash ++ @as([20]u8, @splat('p'));
+    _ = try posix.send(fd, &greeting, posix.MSG.NOSIGNAL);
+    var answer: [68]u8 = undefined;
+    const n = posix.recv(fd, &answer, 0) catch 0;
+    if (n == 0) thread.sleep(100 * std.time.ns_per_ms);
+    return n >= 20 and std.mem.eql(u8, answer[0..20], greeting[0..20]);
 }
 
 /// The same torrents, but on an interface that leads to nobody. The WebAPI is on
@@ -389,10 +460,7 @@ fn runMissingAddress(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     try witness.expectNothing(12);
 
     try shell.exec(&.{ "ip", "address", "add", address, "dev", "lo" }, .{});
-    // To add a torrent by its URL failed for good. The rest is tried again.
-    var retried = allKinds(.tcp_and_utp);
-    retried.remove(.torrent_url);
-    try witness.expect(retried, source);
+    try witness.expect(allKinds(.tcp_and_utp), source);
     if (!accepts(source) or accepts(ip4)) return error.WrongListenAddress;
 
     try shell.exec(&.{ "ip", "address", "del", address, "dev", "lo" }, .{});
@@ -402,9 +470,13 @@ fn runMissingAddress(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     try witness.expectNothing(12);
 
     try shell.exec(&.{ "ip", "address", "add", address, "dev", "lo" }, .{});
-    try witness.expect(retried, source);
-    try daemon.addBatch();
     try witness.expect(allKinds(.tcp_and_utp), source);
+    witness.forget();
+    try daemon.addBatch();
+    // The DHT nodes have just been asked, and new torrents do not change that.
+    var kinds = allKinds(.tcp_and_utp);
+    kinds.remove(.dht);
+    try witness.expect(kinds, source);
 }
 
 fn mountOver(what: []const u8, where: [:0]const u8) !void {

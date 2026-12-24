@@ -148,6 +148,11 @@ pub const Run = struct {
     /// For each daemon and liar: since when it is banned, and how many wrong
     /// blocks it sent since then that the daemon had asked for.
     banned_since: [][]u64,
+    /// The daemon stopped while this liar was banned, so it must be banned after
+    /// the start.
+    stays_banned: [][]bool,
+    /// For each daemon: when the user last lifted all bans.
+    bans_lifted_at: []u64,
     wrong_blocks: [][]u32,
     torrents: []*Torrent,
     entries: [][]Entry,
@@ -208,6 +213,8 @@ pub const Run = struct {
             .stranger = null,
             .dht = null,
             .banned_since = undefined,
+            .stays_banned = undefined,
+            .bans_lifted_at = undefined,
             .wrong_blocks = undefined,
             .torrents = alloc(*Torrent, r.intRangeAtMost(usize, 1, 5)),
             .entries = undefined,
@@ -239,8 +246,13 @@ pub const Run = struct {
             }
         }
         self.banned_since = alloc([]u64, self.daemons.len);
+        self.stays_banned = alloc([]bool, self.daemons.len);
+        self.bans_lifted_at = alloc(u64, self.daemons.len);
+        @memset(self.bans_lifted_at, 0);
         self.wrong_blocks = alloc([]u32, self.daemons.len);
-        for (self.banned_since, self.wrong_blocks) |*a, *b| {
+        for (self.banned_since, self.wrong_blocks, self.stays_banned) |*a, *b, *c| {
+            c.* = alloc(bool, self.liars.len);
+            @memset(c.*, false);
             a.* = alloc(u64, self.liars.len);
             b.* = alloc(u32, self.liars.len);
             @memset(a.*, 0);
@@ -388,6 +400,7 @@ pub const Run = struct {
         const di = d.index;
         self.stop_by[di] = null;
         const unanswered = self.clients[di].forget();
+        if (unanswered) |at| if (self.bans_lifted_at[di] >= at) @memset(self.stays_banned[di], false);
         for (self.entries[di]) |*e| {
             if (unanswered) |at| if (e.changed >= at) {
                 e.unsure = true;
@@ -401,9 +414,12 @@ pub const Run = struct {
         self.daemons[i].start();
         _ = self.spin(10 * ms, null);
         self.forgetFlips(i);
-        // A ban for wrong data holds until the daemon stops.
-        @memset(self.banned_since[i], 0);
-        @memset(self.wrong_blocks[i], 0);
+        // How bad a peer is that is not banned yet, the daemon forgets.
+        for (self.stays_banned[i], self.banned_since[i], self.wrong_blocks[i]) |stays, *since, *wrong| {
+            if (stays) continue;
+            since.* = 0;
+            wrong.* = 0;
+        }
         const now = self.world.now;
         for (self.entries[i]) |*e| {
             if (e.present and !e.unsure) self.world.count(.torrents_restored);
@@ -611,6 +627,7 @@ pub const Run = struct {
             .restart => {
                 self.said(i, "{s} is stopped and starts again", .{d.host.name});
                 self.keepPieces(di, 0);
+                self.keepBans(di, 0);
                 d.askToStop();
                 self.stop_by[di] = w.now + 45 * sec;
                 self.restart_at[di] = w.now + 46 * sec;
@@ -625,6 +642,7 @@ pub const Run = struct {
                 }
                 self.said(i, "{s} is killed{s}, and starts again", .{ d.host.name, if (power) " by a power cut" else "" });
                 self.keepPieces(di, 60 * sec);
+                self.keepBans(di, 10 * sec);
                 for (self.entries[di]) |*x| if (x.changed + 10 * sec > w.now) {
                     x.unsure = true;
                 };
@@ -1001,6 +1019,16 @@ pub const Run = struct {
         // And all bans.
         @memset(self.banned_since[di], 0);
         @memset(self.wrong_blocks[di], 0);
+        @memset(self.stays_banned[di], false);
+        self.bans_lifted_at[di] = self.world.now;
+    }
+
+    /// The daemon is about to stop. A kill may lose a ban of the last moments.
+    fn keepBans(self: *Run, di: usize, age: u64) void {
+        const now = self.world.now;
+        // The call that lifts the bans may still be on its way.
+        const settled = self.bans_lifted_at[di] + 10 * sec <= now;
+        for (self.banned_since[di], self.stays_banned[di]) |since, *stays| stays.* = settled and since != 0 and since + age <= now;
     }
 
     fn keepPieces(self: *Run, di: usize, age: u64) void {
@@ -1167,8 +1195,14 @@ pub const Run = struct {
                     } else false;
                     if (!liar) w.fail("honest-peer-banned", "{s} banned {s}, which never sent anything wrong", .{ d.host.name, h.name });
                 };
-                for (self.liars, self.banned_since[d.index]) |s, *since| {
-                    if (!bans.isBanned(.initIp4(s.host.ip, 0))) {
+                for (self.liars, self.banned_since[d.index], self.stays_banned[d.index]) |s, *since, *stays| {
+                    const banned = bans.isBanned(.initIp4(s.host.ip, 0));
+                    if (stays.*) {
+                        stays.* = false;
+                        if (!banned) w.fail("ban-lost", "{s} does not ban {s} any more after a restart", .{ d.host.name, s.host.name });
+                        w.count(.bans_kept);
+                    }
+                    if (!banned) {
                         since.* = 0;
                     } else if (since.* == 0) {
                         since.* = w.now;

@@ -114,6 +114,7 @@ pub const Counter = enum {
     noise,
     wrong_metadata,
     liars_banned,
+    bans_kept,
     /// Connections that a hostile peer opened to a daemon.
     dialed_in,
     /// Peers that a daemon told about, and requests to its DHT node.

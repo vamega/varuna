@@ -458,6 +458,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         ban_list: ?*BanList = null,
         // Atomic flag set by API handlers when bans change; checked in tick()
         ban_list_dirty: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        /// Bans that varuna decided on itself. The session manager saves them.
+        unsaved_bans: std.ArrayList(UnsavedBan) = .empty,
 
         // Smart Ban: per-block SHA-1 attribution for detecting peers that send
         // corrupt data without false-positive-banning other peers on the same piece.
@@ -803,6 +805,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             for (self.retired_stores.items) |*s| s.deinit();
             self.retired_stores.deinit(self.allocator);
+            self.unsaved_bans.deinit(self.allocator);
             self.file_space.deinit(self.allocator);
             // One that is left here waits for an fsync that the kernel still
             // holds, so its memory must stay.
@@ -3049,6 +3052,17 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         // ── Peer banning ────────────────────────────────────
+
+        pub const UnsavedBan = struct { address: net.Address, reason: []const u8 };
+
+        /// Ban the address of a peer that sent bad data, for all torrents.
+        pub fn banBadPeer(self: *Self, address: net.Address, reason: []const u8) void {
+            const bl = self.ban_list orelse return;
+            const is_new = bl.banIp(address, reason, .manual) catch return;
+            // Other torrents may use the same peer.
+            self.ban_list_dirty.store(true, .release);
+            if (is_new) self.unsaved_bans.append(self.allocator, .{ .address = address, .reason = reason }) catch {};
+        }
 
         /// Scan all connected peers and disconnect any that are banned.
         /// Called from tick() when the ban_list_dirty flag is set.

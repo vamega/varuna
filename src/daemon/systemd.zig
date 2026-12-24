@@ -53,6 +53,18 @@ pub fn notifyStopping() void {
 /// The starting file descriptor for socket activation (SD_LISTEN_FDS_START).
 pub const listen_fds_start: posix.fd_t = 3;
 
+/// The socket for peers. The first one is that of the WebAPI.
+pub fn peerSocket(fds: ?[]const posix.fd_t) ?posix.fd_t {
+    const all = fds orelse return null;
+    return if (all.len > 1) all[1] else null;
+}
+
+test "the second socket of systemd is the one for peers" {
+    try std.testing.expectEqual(4, peerSocket(&.{ 3, 4 }));
+    try std.testing.expectEqual(null, peerSocket(&.{3}));
+    try std.testing.expectEqual(null, peerSocket(null));
+}
+
 /// Check for systemd socket activation. Returns a slice of inherited file
 /// descriptors if $LISTEN_FDS and $LISTEN_PID indicate that systemd passed
 /// sockets to this process. Returns null if socket activation is not active.
