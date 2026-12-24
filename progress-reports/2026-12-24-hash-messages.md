@@ -41,3 +41,7 @@
 - A magnet link with only a v2 hash is still refused. The hashes were one thing it lacked; the metadata has to be checked with SHA-256 too.
 - A hybrid torrent is checked by its v1 hashes only. One from a magnet link can give v2 hashes only for files that are complete.
 - A v2 torrent whose piece length is not a power of two, or is below 16 KiB, is accepted. BEP 52 forbids it. It gets no hash messages.
+
+## Also found
+
+Simulator seed 663 failed with "9 descriptors are open". The daemon was right: it kept six connections to two trackers, three per host, as it may. The check had one limit of 8 for everything. It now counts connections to trackers apart (at most three per tracker) and allows three other descriptors, so it is stricter for all the rest.
