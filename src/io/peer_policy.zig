@@ -1224,7 +1224,12 @@ pub fn processHashResults(self: anytype) void {
             // The peer that sent the last block is to blame only if it sent
             // all the others too. In a shared piece, smart ban finds the bad
             // block when the piece is right the next time.
-            const contributor: ?*Peer = if (isWebSeedSentinelSlot(result.slot)) null else &self.peers[result.slot];
+            const contributor: ?*Peer = if (isWebSeedSentinelSlot(result.slot)) null else peer: {
+                // It may have left by now, and another peer may have its slot.
+                const p = &self.peers[result.slot];
+                const stayed = p.state != .free and result.slot_generation == self.slot_generations[result.slot];
+                break :peer if (stayed) p else null;
+            };
             const alone = if (contributor) |p|
                 (if (self.smart_ban) |sb| sb.sentAlone(torrent_id, result.piece_index, result.piece_buf, p.address) else true)
             else
@@ -1248,19 +1253,17 @@ pub fn processHashResults(self: anytype) void {
             // WebSeedManager.markFailure with its own backoff.
             if (alone) {
                 const peer = contributor.?;
-                if (peer.state != .free and result.slot_generation == self.slot_generations[result.slot]) {
-                    const should_ban = penalizePeerTrust(peer);
-                    if (should_ban) {
-                        log.warn("banning peer {f} (slot {d}): trust_points={d}, hashfails={d}", .{
-                            peer.address, result.slot, peer.trust_points, peer.hashfails,
-                        });
-                        if (self.ban_list) |bl| {
-                            _ = bl.banIp(peer.address, "smart ban: too many hash failures", .manual) catch {};
-                            // Other torrents may use the same peer.
-                            self.ban_list_dirty.store(true, .release);
-                        }
-                        self.removePeer(result.slot);
+                const should_ban = penalizePeerTrust(peer);
+                if (should_ban) {
+                    log.warn("banning peer {f} (slot {d}): trust_points={d}, hashfails={d}", .{
+                        peer.address, result.slot, peer.trust_points, peer.hashfails,
+                    });
+                    if (self.ban_list) |bl| {
+                        _ = bl.banIp(peer.address, "smart ban: too many hash failures", .manual) catch {};
+                        // Other torrents may use the same peer.
+                        self.ban_list_dirty.store(true, .release);
                     }
+                    self.removePeer(result.slot);
                 }
             }
         }

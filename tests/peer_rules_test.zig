@@ -1234,6 +1234,19 @@ test "a hash result does not count for or against the next peer in the slot" {
     }
 }
 
+test "a peer that sent all of a bad piece may leave before its hash is known" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 400, .verify_result_delay_ticks_max = 400 });
+    const gone = try seeder(s);
+    try s.deliver(gone, 0, 0, .corrupt);
+    try s.deliver(gone, 0, 1, .good);
+    try s.hangUp(gone);
+    try testing.expectEqual(.free, s.el.peers[gone.slot].state);
+    for (0..50) |_| try s.run();
+    try testing.expect(s.el.getTorrentContext(s.tid).?.wasted_bytes > 0);
+}
+
 test "a block read for a peer is not sent to the next one in its slot" {
     const s = try Swarm.create(.{ .pieces = 1, .have = &.{0} });
     defer s.destroy();

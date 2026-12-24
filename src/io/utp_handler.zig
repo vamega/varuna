@@ -354,7 +354,7 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
 
     if (result.closed) {
         // Else the next connection in this slot would be taken for this peer.
-        if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);
+        if (findPeerByUtpSlot(self, result.slot)) |peer_slot| peerClosedUtp(self, peer_slot);
         return;
     }
 
@@ -566,6 +566,18 @@ fn handleUtpMseFailure(self: anytype, peer_slot: u16, is_initiator: bool) void {
     self.removePeer(peer_slot);
 }
 
+/// A peer without encryption closes when our MSE handshake comes. Then try again
+/// without, as over TCP.
+fn peerClosedUtp(self: anytype, peer_slot: u16) void {
+    const peer = &self.peers[peer_slot];
+    const has_no_mse = peer.mode == .outbound and peer.state == .mse_handshake_recv and
+        self.encryption_mode == .preferred and !peer.mse_fallback;
+    if (!has_no_mse or self.draining) return self.removePeer(peer_slot);
+    peer.mse_rejected = true;
+    peer.mse_fallback = true;
+    redial(self, peer_slot);
+}
+
 /// Accept pending inbound uTP connections and create Peer entries.
 fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
     while (mgr.accept()) |utp_slot| {
@@ -583,6 +595,13 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
             continue;
         }
 
+        const remote_addr = mgr.getRemoteAddress(utp_slot) orelse continue;
+        if (self.ban_list) |bl| if (bl.isBanned(remote_addr)) {
+            log.debug("rejected banned inbound uTP peer", .{});
+            resetUtpConnection(self, utp_slot);
+            continue;
+        };
+
         // Enforce global connection limit
         if (self.peer_count >= self.max_connections) {
             log.warn("rejecting inbound uTP connection: global limit reached", .{});
@@ -596,7 +615,6 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
             continue;
         };
 
-        const remote_addr = mgr.getRemoteAddress(utp_slot) orelse continue;
         const peer = &self.peers[peer_slot];
         peer.* = Peer{
             .fd = -1, // uTP peers don't have a direct fd

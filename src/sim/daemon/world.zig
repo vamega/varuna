@@ -17,6 +17,7 @@ const posix = @import("posix_compat");
 const net = @import("net_compat");
 const linux = std.os.linux;
 const ifc = varuna.io.io_interface;
+const utp = @import("utp.zig");
 const Memory = @import("memory.zig").Memory;
 const Disk = @import("disk.zig").Disk;
 const Known = @import("known.zig").Known;
@@ -31,6 +32,9 @@ pub const epoch_ns: u64 = 1_700_000_000 * sec;
 /// Memory of the simulator itself, outside the checked memory of the daemons.
 pub const gpa = std.heap.c_allocator;
 
+/// Every peer and every daemon listens here, for TCP and uTP.
+pub const peer_port = 6881;
+
 pub var world: *World = undefined;
 
 /// What kinds of trouble the run has. All of it stops when `faults` is false.
@@ -43,6 +47,8 @@ pub const Trouble = struct {
     lossy_datagrams: bool = false,
     /// Disk operations sometimes take seconds.
     slow_disk: bool = false,
+    /// How many of 100 uTP packets are lost. Some are also repeated or late.
+    utp_loss: u8 = 0,
 };
 
 pub const Counter = enum {
@@ -73,7 +79,8 @@ pub const Counter = enum {
     kills,
     torrents_restored,
     unsure_restarts,
-    adds_refused,
+    /// Of torrents whose old files were not deleted yet.
+    adds_during_deletion,
     announces,
     announces_ignored,
     announces_failed,
@@ -125,6 +132,12 @@ pub const Counter = enum {
     hybrid_downloads,
     hybrid_magnet_downloads,
     files_verified,
+    /// Connections of the simulated peers over uTP, and blocks that they sent there.
+    utp_connections,
+    utp_blocks,
+    /// Packets with data between two daemons.
+    utp_between_daemons,
+    utp_lost,
     shutdowns,
     /// Exits with no operation of a tracker request in flight. Only these are
     /// checked for leaks.
@@ -255,6 +268,8 @@ pub const Tcp = struct {
     last_arrival: u64 = 0,
     /// What arrived while one of the hosts was silent, in order.
     held: std.ArrayList(Arrival) = .empty,
+    /// Set if the bytes go over uTP and not over TCP.
+    stream: ?*utp.Stream = null,
     sent: u64 = 0,
     arrived: u64 = 0,
     latency: u64 = ms,
@@ -289,6 +304,7 @@ pub const Tcp = struct {
     /// For programs that are not daemons: send all of it.
     pub fn write(self: *Tcp, bytes: []const u8) void {
         if (!self.isOpen()) return;
+        if (self.stream) |s| return s.write(bytes);
         var rest = bytes;
         while (rest.len > 0) {
             const n = if (world.rng().boolean()) rest.len else world.between(1, rest.len);
@@ -303,6 +319,7 @@ pub const Tcp = struct {
 
     pub fn reset(self: *Tcp) void {
         if (self.state == .open) {
+            if (self.stream) |s| s.reset();
             if (self.peer) |p| world.sendSegment(self, p, &.{}, false, true);
         }
         self.state = .closed;
@@ -679,7 +696,9 @@ pub const World = struct {
             },
             else => {},
         }
+        const stream = if (t.state == .open) t.stream else null;
         t.state = .closed;
+        if (stream) |s| s.finish();
         t.rx.clearAndFree(gpa);
         t.rx_off = 0;
     }
@@ -897,6 +916,9 @@ pub const World = struct {
     pub fn sendDatagram(self: *World, host: *Host, from_port: u16, to: net.Address, data: []const u8) void {
         host.datagrams_sent += 1;
         const ip = ip4Of(to) orelse return;
+        if (host.silent) return;
+        const is_utp = from_port == peer_port and to.getPort() == peer_port and data.len > 0 and data[0] != 'd';
+        if (is_utp) return self.sendUtp(host, ip, data);
         var copies: u8 = 1;
         if (self.faults and self.trouble.lossy_datagrams) {
             if (self.chance(15)) {
@@ -908,6 +930,32 @@ pub const World = struct {
             .from = net.Address.initIp4(host.ip, from_port),
             .to_ip = ip,
             .to_port = to.getPort(),
+            .data = gpa.dupe(u8, data) catch @panic("OOM"),
+        } });
+    }
+
+    /// Packets of one connection take the same way, so most keep their order.
+    fn sendUtp(self: *World, host: *Host, ip: [4]u8, data: []const u8) void {
+        const a = std.mem.readInt(u32, &host.ip, .big);
+        const b = std.mem.readInt(u32, &ip, .big);
+        var way: std.Random.DefaultPrng = .init(self.seed ^ (@as(u64, @min(a, b)) << 32 | @max(a, b)));
+        var delay = way.random().intRangeAtMost(u64, 100 * us, if (way.random().boolean()) 20 * ms else 150 * ms);
+        if (data[0] >> 4 == 0 and host.memory != null) {
+            const other = self.hostAt(ip);
+            if (other != null and other.?.memory != null) self.count(.utp_between_daemons);
+        }
+        var copies: u8 = 1;
+        if (self.faults and self.trouble.utp_loss > 0) {
+            if (self.chance(self.trouble.utp_loss)) {
+                self.count(.utp_lost);
+                copies = 0;
+            } else if (self.chance(2)) copies = 2;
+            if (self.chance(3)) delay *= self.between(1, 4);
+        }
+        for (0..copies) |_| self.push(self.now + delay, .{ .datagram = .{
+            .from = .initIp4(host.ip, peer_port),
+            .to_ip = ip,
+            .to_port = peer_port,
             .data = gpa.dupe(u8, data) catch @panic("OOM"),
         } });
     }

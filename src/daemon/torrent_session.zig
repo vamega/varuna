@@ -273,6 +273,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         const Self = @This();
         const EventLoop = event_loop_mod.EventLoopOf(IO);
         const StartWorkers = EventLoop.StartWorkers;
+
+        /// Whoever deletes the files of removed torrents.
+        pub const OldFiles = struct {
+            context: *anyopaque,
+            /// Whether files may be deleted at the places where `session` has
+            /// its own. It must not touch them before that is over.
+            in_way: *const fn (context: *anyopaque, session: *const Self) bool,
+        };
         const PieceStore = storage.writer.PieceStoreOf(IO);
         pub const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
         const UdpTrackerExecutor = udp_tracker_executor_mod.UdpTrackerExecutorOf(IO);
@@ -321,6 +329,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         resume_pieces: ?Bitfield = null,
         dht_registered: bool = false, // whether DHT requestPeers has been called
         start_job: StartWorkers.Job = .{},
+        /// `start_job` is not submitted yet, see `old_files`.
+        waits_for_old_files: bool = false,
+        old_files: ?OldFiles = null,
         dht_wants_peers: bool = false, // as the DHT engine knows it
         /// The last search on the DHT, as the resume DB knows it. 0 for none.
         dht_searched_on: i64 = 0,
@@ -431,6 +442,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// A stop that came while the torrent was being checked. The main loop
         /// applies it when the check ends, before any announce.
         pause_requested: bool = false,
+
+        /// The restorer made it.
+        from_last_run: bool = false,
 
         /// Start again when the running move ends.
         resume_after_move: bool = false,
@@ -696,6 +710,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.state = .@"error";
                 return;
             };
+            self.waits_for_old_files = true;
+            self.submitStart();
+            if (self.waits_for_old_files) std.log.info("torrent {s} waits until the files of a removed torrent are deleted", .{self.info_hash_hex});
+        }
+
+        /// The next `advance` tries again if old files are in the way.
+        fn submitStart(self: *Self) void {
+            if (self.old_files) |old| if (old.in_way(old.context, self)) return;
+            self.waits_for_old_files = false;
             const workers = self.shared_event_loop.?.getStartWorkers() catch {
                 self.state = .@"error";
                 return;
@@ -718,7 +741,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn advance(self: *Self) void {
             if (self.checkDiskFailure()) return;
             switch (self.state) {
-                .checking => _ = self.integrateIntoEventLoop(),
+                .checking => if (self.waits_for_old_files) self.submitStart() else {
+                    _ = self.integrateIntoEventLoop();
+                },
                 .metadata_fetching => self.advanceMagnet(),
                 .downloading, .seeding, .paused, .stopped, .queued, .@"error" => {},
             }
@@ -754,7 +779,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     return;
                 },
                 .checking => {
-                    self.pause_requested = true;
+                    if (self.waits_for_old_files) self.state = .paused else self.pause_requested = true;
                     return;
                 },
                 .paused, .stopped, .@"error" => return,

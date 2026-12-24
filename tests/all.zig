@@ -40,6 +40,7 @@ test {
     _ = @import("dht_bootstrap_test.zig");
     _ = @import("dht_few_nodes_test.zig");
     _ = @import("utp_link_test.zig");
+    _ = @import("utp_peer_test.zig");
     _ = @import("dht_many_torrents_test.zig");
     _ = @import("private_torrent_dht_test.zig");
     _ = @import("private_tracker_test.zig");

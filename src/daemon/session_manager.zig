@@ -196,8 +196,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Move jobs that wait for the resume DB to know about them.
         moves_saved_first: std.AutoHashMap(MoveJobId, writer_mod.Ticket),
-        /// Torrents whose files are being deleted. Adding one again must wait.
-        deleting: std.AutoHashMap([20]u8, void),
+        /// Torrents that the last run removed, whose files are to be deleted. The
+        /// restorer has not made a job for them yet.
+        unread_deletions: std.AutoHashMap([20]u8, void),
 
         /// The only writer of the resume DB. null without a `resume_db_path`.
         store_writer: ?*TorrentStoreWriter = null,
@@ -253,7 +254,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .torrent_move_jobs = std.AutoHashMap([40]u8, MoveJobId).init(allocator),
                 .delete_jobs = .init(allocator),
                 .moves_saved_first = .init(allocator),
-                .deleting = .init(allocator),
+                .unread_deletions = .init(allocator),
                 .restoring = .init(allocator),
                 .removed = .init(allocator),
                 .remote_torrent_fetches = std.AutoHashMap(*TorrentUrlFetchContext, void).init(allocator),
@@ -283,7 +284,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     try self.restoring.put(info_hash, {});
                     _ = try self.queue_manager.addTorrent(std.fmt.bytesToHex(info_hash, .lower));
                 }
-                for (deletions) |deletion| try self.deleting.put(deletion.info_hash, {});
+                for (deletions) |deletion| try self.unread_deletions.put(deletion.info_hash, {});
                 self.store_writer = try .create(self.allocator, store, self.store_options);
             }
             if (hashes.len + deletions.len == 0) return;
@@ -362,12 +363,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     .files_expected = false,
                 }) catch {
                     deletion.job.destroy();
-                    _ = self.deleting.remove(deletion.info_hash);
+                    _ = self.unread_deletions.remove(deletion.info_hash);
                 },
-                .deletion_postponed => |info_hash| _ = self.deleting.remove(info_hash),
-                .deletion_void => |info_hash| {
-                    _ = self.deleting.remove(info_hash);
-                    self.saveShared(.{ .deletion_done = info_hash });
+                .deletion_postponed => |info_hash| _ = self.unread_deletions.remove(info_hash),
+                .deletion_void => |deletion| {
+                    _ = self.unread_deletions.remove(deletion.info_hash);
+                    self.saveShared(.{ .deletion_done = deletion });
                 },
             }
         }
@@ -376,6 +377,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const session = restored.session;
             try self.configureManagedSession(session);
             session.stored = true;
+            session.from_last_run = true;
             if (restored.move_target.len > 0) {
                 session.move_target = try self.allocator.dupe(u8, restored.move_target);
                 session.move_split = true;
@@ -493,7 +495,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.queue_manager.deinit();
             self.relocating_torrents.deinit();
             self.moves_saved_first.deinit();
-            self.deleting.deinit();
+            self.unread_deletions.deinit();
             self.restoring.deinit();
             self.removed.deinit();
             if (self.store_writer) |writer| {
@@ -874,6 +876,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.shared_event_loop = el;
             // Not in `init`, which returns the manager by value.
             el.magnet_peers = .{ .context = self, .found = foundMagnetPeers };
+            session.old_files = .{ .context = self, .in_way = areOldFilesInWay };
             session.tracker_executor = try self.ensureTrackerExecutor();
             session.udp_tracker_executor = try self.ensureUdpTrackerExecutor();
             session.disable_trackers = self.disable_trackers;
@@ -890,7 +893,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
                 if (self.sessions.contains(hash)) return error.TorrentAlreadyExists;
                 if (self.restoring.contains(session.info_hash)) return error.TorrentAlreadyExists;
-                if (self.deleting.contains(session.info_hash)) return error.TorrentBusy;
                 try session.loadMetainfo();
                 if (self.removed.contains(session.info_hash))
                     session.resume_loaded = true
@@ -1108,8 +1110,6 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 defer arena.deinit();
                 try job.addPadding(try manifest_mod.paddingFiles(arena.allocator(), session.torrent_bytes));
             }
-            try self.deleting.put(session.info_hash, {});
-            errdefer _ = self.deleting.remove(session.info_hash);
             try self.delete_jobs.put(id, .{
                 .job = job,
                 .info_hash = session.info_hash,
@@ -1125,13 +1125,42 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.next_delete_job_id += 1;
             deletion.job.id = id;
             try self.delete_jobs.put(id, deletion);
+            _ = self.unread_deletions.remove(deletion.info_hash);
             self.startDeletionLocked(id);
         }
 
         fn dropDeletionLocked(self: *Self, id: DeleteJobId) void {
             const kv = self.delete_jobs.fetchRemove(id) orelse return;
-            _ = self.deleting.remove(kv.value.info_hash);
             kv.value.job.destroy();
+        }
+
+        /// See `TorrentSession.OldFiles`. Empty folders are deleted too, so a file
+        /// anywhere in the folder of a torrent that is being deleted has to wait.
+        fn areOldFilesInWay(context: *anyopaque, session: *const TorrentSession) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            // The restorer spares the files of the torrents that it restores, but
+            // does not know of others.
+            if (self.unread_deletions.count() > 0 and !session.from_last_run) return true;
+            var iter = self.delete_jobs.valueIterator();
+            while (iter.next()) |deletion| {
+                if (sharesFolder(deletion.job, session) catch true) return true;
+            }
+            return false;
+        }
+
+        fn sharesFolder(job: *const DeleteJob, session: *const TorrentSession) !bool {
+            var buffer: [4 * fs.max_path_bytes]u8 = undefined;
+            var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
+            const loaded = session.session orelse return error.TorrentNotLoaded;
+            const ours = try topOf(scratch.allocator(), session.save_path, loaded.manifest.files[0].relative_path);
+            const old = try topOf(scratch.allocator(), job.root, job.files[0].relative_path);
+            return isInside(ours, old) or isInside(old, ours);
+        }
+
+        /// All files of a torrent are at or below this path.
+        fn topOf(allocator: std.mem.Allocator, root: []const u8, relative_path: []const u8) ![]u8 {
+            const end = std.mem.findScalar(u8, relative_path, '/') orelse relative_path.len;
+            return fs.path.resolve(allocator, &.{ root, relative_path[0..end] });
         }
 
         fn startPreparedDeleteJob(self: *Self, id: DeleteJobId) void {
@@ -1201,7 +1230,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     // All files of a torrent are below one name, so most torrents
                     // need only one comparison.
                     const path = loaded.manifest.files[0].relative_path;
-                    const top = try fs.path.resolve(scratch.allocator(), &.{ root, path[0 .. std.mem.findScalar(u8, path, '/') orelse path.len] });
+                    const top = try topOf(scratch.allocator(), root, path);
                     if (!isInside(folder, top) and !isInside(top, folder)) continue;
                     for (loaded.manifest.files) |file| {
                         scratch.reset();
@@ -2274,7 +2303,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     });
                 } else {
                     // A file that could not be deleted now would not be later either.
-                    self.saveShared(.{ .deletion_done = deletion.info_hash });
+                    self.saveShared(.{ .deletion_done = .{ .info_hash = deletion.info_hash, .save_path = deletion.job.root } });
                 }
                 self.dropDeletionLocked(id);
             }

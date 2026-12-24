@@ -33,6 +33,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
 - `skip_checking`, `contentLayout`, `autoTMM`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored. Existing files are not checked on add, so start a recheck to use them.
 - `torrents/delete` gives 409 while the files of the torrent are moving.
+- `torrents/add` works at once after a `torrents/delete` with `deleteFiles`. The new torrent has the state `checkingDL` until the old files are gone, and only then uses the disk. It also waits if it is another torrent with files in the same folder. qBittorrent does not wait.
 - A magnet link that fetches its metadata. `zig build test-magnets` downloads from magnet links, also from and to qBittorrent.
 - qBittorrent 5.3.1 (WebAPI 2.16) was compared once. It differs further: a login gives 204, a wrong password 401, a duplicate torrent 409, and there are new fields for tracker errors and share limit actions.
 

@@ -1020,7 +1020,7 @@
     .{
         .name = "utp-peer-outlives-connection",
         .file = "src/io/utp_handler.zig",
-        .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| self.removePeer(peer_slot);",
+        .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| peerClosedUtp(self, peer_slot);",
         .new = "",
     },
     .{
@@ -1830,8 +1830,8 @@
     .{
         .name = "banned-peer-kept-on-other-torrents",
         .file = "src/io/peer_policy.zig",
-        .old = "                            self.ban_list_dirty.store(true, .release);\n                        }",
-        .new = "                        }",
+        .old = "                        self.ban_list_dirty.store(true, .release);\n                    }",
+        .new = "                    }",
     },
     .{
         .name = "wrong-piece-shared-again",
@@ -2162,5 +2162,59 @@
         .file = "src/io/epoll_mmap_io.zig",
         .old = "posix.ignoreBrokenPipes();",
         .new = "",
+    },
+    .{
+        .name = "add-uses-files-being-deleted",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.old_files) |old| if (old.in_way(old.context, self)) return;",
+        .new = "",
+    },
+    .{
+        .name = "add-ignores-deletions-of-the-last-run",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (self.unread_deletions.count() > 0 and !session.from_last_run) return true;",
+        .new = "",
+    },
+    .{
+        .name = "add-waits-for-deletions-elsewhere",
+        .file = "src/daemon/session_manager.zig",
+        .old = "return isInside(ours, old) or isInside(old, ours);",
+        .new = "return ours.len > 0 or isInside(old, ours);",
+    },
+    .{
+        .name = "stop-waits-for-a-deletion",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.waits_for_old_files) self.state = .paused else self.pause_requested = true;",
+        .new = "self.pause_requested = true;",
+    },
+    .{
+        .name = "deletion-elsewhere-forgotten",
+        .file = "src/storage/torrent_store.zig",
+        .old = "WHERE info_hash = ?1 AND save_path = ?2",
+        .new = "WHERE info_hash = ?1 AND ?2 = ?2",
+    },
+    .{
+        .name = "bad-piece-blamed-on-empty-slot",
+        .file = "src/io/peer_policy.zig",
+        .old = "break :peer if (stayed) p else null;",
+        .new = "break :peer if (stayed or true) p else null;",
+    },
+    .{
+        .name = "utp-banned-peer-accepted",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (bl.isBanned(remote_addr)) {",
+        .new = "if (false and bl.isBanned(remote_addr)) {",
+    },
+    .{
+        .name = "utp-no-plaintext-retry",
+        .file = "src/io/utp_handler.zig",
+        .old = "|peer_slot| peerClosedUtp(self, peer_slot);",
+        .new = "|peer_slot| self.removePeer(peer_slot);",
+    },
+    .{
+        .name = "utp-plaintext-retry-although-forced",
+        .file = "src/io/utp_handler.zig",
+        .old = "self.encryption_mode == .preferred and !peer.mse_fallback;",
+        .new = "!peer.mse_fallback;",
     },
 }
