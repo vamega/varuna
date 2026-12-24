@@ -18,6 +18,4 @@
 
 `verify -- --full` runs only one plain transfer with the epoll backends (`test-swarm-backends`). Tests in which peers and clients leave run with io_uring only. macOS runs them with kqueue, and so found a bug of both.
 
-## Left
-
-Run `test-restart-e2e` with an epoll backend in `verify -- --full`. `auto` falls back to `epoll_posix` where io_uring is blocked, so users get it without asking.
+Now `test-restart-e2e` also runs once with each epoll backend. `auto` falls back to `epoll_posix` where io_uring is blocked, so users get it without asking.
