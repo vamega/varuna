@@ -1352,3 +1352,127 @@ test "pieces in doubt of a v2 file without its hashes do not cost the others" {
         try std.testing.expectEqual(case.expected.len * size, result.bytes);
     }
 }
+
+/// Rechecks of one torrent, as many as if thousands of torrents were added.
+const ManyRechecks = struct {
+    const EL = event_loop_mod.EventLoopOf(SimIO);
+    const good_fd: posix.fd_t = 50;
+    const short_fd: posix.fd_t = 51;
+
+    arena: std.heap.ArenaAllocator,
+    tmp: fs.TmpDir,
+    session: Session,
+    el: EL,
+    /// The rechecks that ended, by `torrent_id`.
+    ended: std.ArrayList(u32) = .empty,
+    good_pieces: u32 = 0,
+
+    fn create() !*ManyRechecks {
+        const allocator = std.testing.allocator;
+        const self = try allocator.create(ManyRechecks);
+        errdefer allocator.destroy(self);
+        self.* = .{ .arena = .init(allocator), .tmp = fs.tmpDir(.{}), .session = undefined, .el = undefined };
+        errdefer self.arena.deinit();
+        errdefer self.tmp.cleanup();
+
+        const file_bytes: [sim_total_bytes]u8 = @splat(7);
+        var piece_hashes: [sim_piece_count][20]u8 = undefined;
+        for (&piece_hashes, 0..) |*hash, i| Sha1.hash(file_bytes[i * sim_piece_size ..][0..sim_piece_size], hash, .{});
+        const torrent_bytes = try buildMultiPieceTorrent(self.arena.allocator(), &piece_hashes);
+        const data_root = try self.tmp.dir.realpathAlloc(self.arena.allocator(), ".");
+        self.session = try Session.load(allocator, torrent_bytes, data_root);
+        errdefer self.session.deinit(allocator);
+
+        self.el = EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0) catch |err|
+            return if (err == error.SystemResources) error.SkipZigTest else err;
+        errdefer self.el.deinit();
+        self.el.hasher = try Hasher.simInit(allocator, 1);
+        try self.el.io.setFileBytes(good_fd, &file_bytes);
+        try self.el.io.setFileBytes(short_fd, file_bytes[0..0]);
+        return self;
+    }
+
+    fn destroy(self: *ManyRechecks) void {
+        const allocator = std.testing.allocator;
+        self.el.deinit();
+        self.session.deinit(allocator);
+        self.ended.deinit(allocator);
+        self.tmp.cleanup();
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+
+    fn start(self: *ManyRechecks, id: u32, fds: []const posix.fd_t) !void {
+        try self.el.startRecheck(&self.session, fds, id, null, onEnd, self);
+    }
+
+    fn onEnd(rc: *EL.AsyncRecheck) void {
+        const self: *ManyRechecks = @ptrCast(@alignCast(rc.caller_ctx.?));
+        self.ended.append(std.testing.allocator, rc.torrent_id) catch @panic("OOM");
+        self.good_pieces += rc.complete_pieces.count;
+        self.el.cancelRecheckForTorrent(rc.torrent_id);
+    }
+
+    /// Pieces that are read or hashed. The next pass has at most this many
+    /// results to handle.
+    fn inFlight(self: *const ManyRechecks) u32 {
+        var n: u32 = 0;
+        for (self.el.rechecks.items) |rc| n += rc.in_flight_reads + rc.in_flight_hashes;
+        return n;
+    }
+
+    /// Returns the most pieces that were in flight between two passes.
+    fn run(self: *ManyRechecks) !u32 {
+        var most = self.inFlight();
+        for (0..2000) |_| {
+            if (self.el.rechecks.items.len == 0) return most;
+            try self.el.tick();
+            most = @max(most, self.inFlight());
+        }
+        return error.RecheckStuck;
+    }
+};
+
+test "the rechecks of many torrents share a limit of pieces for each pass" {
+    const w = try ManyRechecks.create();
+    defer w.destroy();
+    for (0..200) |i| try w.start(@intCast(i), &.{ManyRechecks.good_fd});
+
+    try std.testing.expectEqual(64, try w.run());
+    try std.testing.expectEqual(200 * sim_piece_count, w.good_pieces);
+    // The first torrents are ready first, but those that read together end in any order.
+    try std.testing.expectEqual(200, w.ended.items.len);
+    for (w.ended.items, 0..) |id, i| try std.testing.expect(id < i + 2 * 64 / sim_piece_count);
+    try std.testing.expectEqual(0, w.el.recheck_budget.reads);
+    try std.testing.expectEqual(0, w.el.recheck_budget.bytes);
+}
+
+test "a limit of bytes holds for the rechecks of many torrents, but any piece can be checked" {
+    for ([_]struct { u64, u32 }{ .{ 3 * sim_piece_size, 3 }, .{ sim_piece_size + 1, 2 }, .{ 1, 1 } }) |case| {
+        const max_bytes, const pieces = case;
+        const w = try ManyRechecks.create();
+        defer w.destroy();
+        w.el.recheck_budget.max_bytes = max_bytes;
+        for (0..20) |i| try w.start(@intCast(i), &.{ManyRechecks.good_fd});
+        try std.testing.expectEqual(pieces, try w.run());
+        try std.testing.expectEqual(20 * sim_piece_count, w.good_pieces);
+    }
+}
+
+test "rechecks that end early leave their room to the ones that wait" {
+    const w = try ManyRechecks.create();
+    defer w.destroy();
+    // The first ones use all the room.
+    for (0..20) |i| try w.start(@intCast(i), &.{ManyRechecks.good_fd});
+    for (20..40) |i| try w.start(@intCast(i), if (i % 2 == 0) &.{ManyRechecks.short_fd} else &.{-1});
+    for (40..60) |i| try w.start(@intCast(i), &.{ManyRechecks.good_fd});
+    // Cancel all that read, and some that wait.
+    for (0..20) |i| w.el.cancelRecheckForTorrent(@intCast(i));
+    for (50..60) |i| w.el.cancelRecheckForTorrent(@intCast(i));
+
+    _ = try w.run();
+    try std.testing.expectEqual(30, w.ended.items.len);
+    try std.testing.expectEqual(10 * sim_piece_count, w.good_pieces);
+    try std.testing.expectEqual(0, w.el.recheck_budget.reads);
+    try std.testing.expectEqual(0, w.el.recheck_budget.bytes);
+}

@@ -3357,4 +3357,46 @@
         .old = ".first_unacked = self.out_seq_start,",
         .new = ".first_unacked = self.seq_nr,",
     },
+    .{
+        .name = "rechecks-read-without-limit",
+        .file = "src/io/recheck.zig",
+        .old = "if (!budget.hasRoom()) return false;",
+        .new = "if (!budget.hasRoom() and budget.max_reads == 0) return false;",
+    },
+    .{
+        .name = "recheck-buffers-without-limit",
+        .file = "src/io/recheck.zig",
+        .old = "self.reads < self.max_reads and self.bytes < self.max_bytes;",
+        .new = "self.reads < self.max_reads;",
+    },
+    .{
+        .name = "ended-recheck-keeps-its-room",
+        .file = "src/io/recheck.zig",
+        .old = "if (self.budget) |budget| budget.give(slot.taken_reads, slot.taken_bytes);",
+        .new = "if (self.budget) |budget| if (!self.destroy_requested) budget.give(slot.taken_reads, slot.taken_bytes);",
+    },
+    .{
+        .name = "waiting-recheck-never-reads",
+        .file = "src/io/event_loop.zig",
+        .old = "            self.fillRechecks();\n",
+        .new = "",
+    },
+    .{
+        .name = "last-recheck-overtakes",
+        .file = "src/io/event_loop.zig",
+        .old = "const rc = self.rechecks.orderedRemove(i);",
+        .new = "const rc = self.rechecks.swapRemove(i);",
+    },
+    .{
+        .name = "all-busy-torrents-in-each-pass",
+        .file = "src/daemon/session_manager.zig",
+        .old = "for (0..@min(self.busy.count(), busy_walk_part)) |_| {",
+        .new = "for (0..self.busy.count()) |_| {",
+    },
+    .{
+        .name = "busy-walk-begins-again",
+        .file = "src/daemon/session_manager.zig",
+        .old = "defer self.busy_next = i;",
+        .new = "defer self.busy_next = 0;",
+    },
 }

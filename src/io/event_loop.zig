@@ -482,7 +482,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         hashes_asked_at: i64 = 0,
 
         // Async piece recheck state machines (multiple rechecks can run in parallel)
+        /// In the order in which they get to read.
         rechecks: std.ArrayList(*AsyncRecheck) = std.ArrayList(*AsyncRecheck).empty,
+        recheck_budget: recheck_mod.Budget = .{},
 
         /// Running BEP 9 metadata fetches, at most one per magnet link.
         metadata_fetches: std.ArrayList(*AsyncMetadataFetch) = .empty,
@@ -2311,6 +2313,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.http_executor) |he| he.tick();
             if (self.udp_tracker_executor) |ute| ute.tick();
             self.tickMetadataFetches();
+            self.fillRechecks();
 
             // Block on the io_interface ring — every active op type lives
             // there (peer recv/send/connect/socket, accept, disk r/w,
@@ -2964,6 +2967,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             rc.id = self.next_recheck_id;
             self.next_recheck_id +%= 1;
             rc.candidates = candidates;
+            rc.budget = &self.recheck_budget;
             rc.open_count = &self.open_rechecks;
             self.open_rechecks += 1;
             self.rechecks.append(self.allocator, rc) catch |err| {
@@ -2971,6 +2975,17 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return err;
             };
             rc.start();
+        }
+
+        /// Give the room in the budget to the first rechecks that want it.
+        fn fillRechecks(self: *Self) void {
+            var i: usize = 0;
+            while (i < self.rechecks.items.len and self.recheck_budget.hasRoom()) {
+                const rc = self.rechecks.items[i];
+                rc.fill();
+                // It may have ended, and then the next one is in its place.
+                if (i < self.rechecks.items.len and self.rechecks.items[i] == rc) i += 1;
+            }
         }
 
         /// Whether a recheck of the torrent of `session` still runs.
@@ -2986,7 +3001,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             var i: usize = 0;
             while (i < self.rechecks.items.len) {
                 if (self.rechecks.items[i].caller_ctx == caller_ctx) {
-                    self.rechecks.swapRemove(i).destroy();
+                    self.rechecks.orderedRemove(i).destroy();
                     cancelled = true;
                 } else {
                     i += 1;
@@ -3001,9 +3016,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             var i: usize = 0;
             while (i < self.rechecks.items.len) {
                 if (self.rechecks.items[i].torrent_id == torrent_id) {
-                    const rc = self.rechecks.swapRemove(i);
+                    const rc = self.rechecks.orderedRemove(i);
                     rc.destroy();
-                    // Don't increment i — swapRemove moved the last element here
                 } else {
                     i += 1;
                 }
