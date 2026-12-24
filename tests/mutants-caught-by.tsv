@@ -64,6 +64,8 @@ cidr-prefix-too-long	tests.properties.all	bans.test.any filter file and any list
 cleared-setting-comes-back	tests.all	restore_test.test.a setting that is cleared while a new torrent starts stays cleared
 closed-peer-dialed-late	src.root	io.event_loop.test.a peer that closes the connection is dialed again after 30 seconds
 completion-lost-behind-announce	tests.all	tracker_announce_test.test.the trackers hear of a completion that comes while another announce is in flight
+contradictory-torrent-blames-peers	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
+contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
@@ -162,6 +164,12 @@ header-received-alone	tests.all	peer_rules_test.test.a stream of messages needs 
 host-header-without-brackets	src.root	net.url.test.Url.parse splits valid URLs
 http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer means the same in any pieces
 http-status-past-the-end	src.root	io.http_parse.test.a status line that ends before the code has none
+hybrid-added-twice	tests.all	restore_test.test.a link with only a v2 hash becomes a torrent that keeps this hash
+hybrid-download-checks-v1-only	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
+hybrid-end-padding-not-checked	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
+hybrid-files-not-aligned	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
+hybrid-files-not-compared	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
+hybrid-recheck-checks-v1-only	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 incomplete-list-accepted	tests.all	restore_test.test.categories and tags that cannot be read stop the start and stay on the torrents
 ipv6-ban-lost-in-preferences	src.root	net.ban_list.test.the list of manual bans comes back whole
 ipv6-off-for-good	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
@@ -316,6 +324,7 @@ space-of-wanted-file-not-taken	tests.all	restore_test.test.a file that is skippe
 space-taken-twice	tests.all	restore_test.test.a file that is skipped takes its space when it is wanted, and moves without its holes
 space-unsupported-stops-torrent	tests.all	skipped_files_test.test.a file system that reserves no space does not stop a download
 speed-limit-forgets-debt	src.root	io.rate_limiter.test.what was spent beyond the tokens is paid back first
+spoiled-padding-stops-hybrid	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 sqlite-replace-no-delete	src.root	storage.state_db.test.resume db replaceCompletePieces drops stale entries (recheck pruning)
 stalled-send-forgotten	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
 stalled-send-overtaken	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
@@ -346,6 +355,7 @@ suspect-files-survive-reboot	tests.all	restore_test.test.files that a removed to
 suspect-files-trusted	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted-by-recheck	tests.all	restore_test.test.a suspect file is forgotten when it is deleted
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
+torrent-file-ends-with-newline	tests.all	bep52_torrents_test.test.v2 and hybrid torrents load or fail as in libtorrent
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
 tracker-order-ignored	src.root	io.request_queue.test.requests with the same order go to a server one after the other
@@ -398,14 +408,21 @@ v2-doubt-checks-all	tests.all	restore_test.test.the hashes of v2 pieces that pee
 v2-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others
 v2-empty-file-takes-a-piece	src.root	torrent.layout.test.an empty file between two others takes no v2 piece
 v2-empty-piece-is-zero	src.root	torrent.merkle.test.piece hash is the root over its blocks
+v2-file-is-also-a-folder	src.root	torrent.file_tree.test.a file tree whose names cannot be files is refused
+v2-file-tree-unsorted	src.root	torrent.file_tree.test.a file tree whose names cannot be files is refused
 v2-hashes-not-saved	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
 v2-hashes-not-saved-at-pause	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
 v2-last-block-without-padding	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
+v2-link-forgets-the-v1-swarm	tests.all	restore_test.test.a link with only a v2 hash becomes a torrent that keeps this hash
 v2-merkle-always-valid	src.root	storage.verify.test.verifyV2MerkleRoot matches correct piece hashes
+v2-metadata-checked-by-its-start	src.root	net.ut_metadata.test.the metadata of a link with a v2 hash is checked with SHA-256
 v2-piece-hashed-whole	src.root	torrent.merkle.test.piece hash is the root over its blocks
 v2-piece-layer-unchecked	src.root	torrent.metainfo.test.the piece layer of a v2 file must lead to its root
+v2-pieces-below-a-block	src.root	torrent.metainfo.test.a v2 piece is a power of two of at least 16 KiB
+v2-pieces-of-any-length	src.root	torrent.metainfo.test.a v2 piece is a power of two of at least 16 KiB
 v2-root-of-a-short-tree	tests.properties.all	torrents.test.the v2 hashes of a torrent that we make are those of its pieces
 v2-torrent-named-by-sha1	src.root	torrent.metainfo.test.parse pure v2 torrent
+v2-zero-root-accepted	src.root	torrent.file_tree.test.a file tree whose names cannot be files is refused
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 web-seed-bytes-count-as-right	src.root	net.web_seed.test.requests that fail side by side are one failure
