@@ -409,6 +409,25 @@ test "findClosest returns sorted results" {
     }
 }
 
+test "findClosest puts nodes that do not answer last" {
+    var table = RoutingTable.init(@splat(0));
+    for ([_]u8{ 1, 2, 3 }) |i| {
+        _ = table.addNode(.{
+            .id = @splat(i),
+            .address = net.Address.initIp4(.{ 10, 0, 0, i }, 6881),
+            .failed_queries = if (i == 1) 2 else 0,
+        }, 1000);
+    }
+    var buf: [3]NodeInfo = undefined;
+    // The dead one is the closest to the target.
+    try std.testing.expectEqual(2, table.findClosest(@splat(1), 2, &buf));
+    try std.testing.expectEqual(3, buf[0].id[0]);
+    try std.testing.expectEqual(2, buf[1].id[0]);
+    // With nothing better it is still tried.
+    try std.testing.expectEqual(3, table.findClosest(@splat(1), 3, &buf));
+    try std.testing.expectEqual(1, buf[2].id[0]);
+}
+
 test "findClosest clamps after collecting more than 255 nodes" {
     var rng = Random.simRandom(0x406);
     const own_id = node_id.generateRandom(&rng);
