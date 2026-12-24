@@ -24,7 +24,7 @@ turns up three live places where a hostname becomes an `std.net.Address`:
 
 | # | File:line | Caller / code path | Hostname source | Sync vs async | Where it runs | Notes |
 |---|-----------|--------------------|-----------------|---------------|---------------|-------|
-| 1 | `src/dht/bootstrap.zig:29` | `resolveBootstrapNodes` | 4 hard-coded bootstrap nodes (`router.bittorrent.com`, `dht.transmissionbt.com`, `router.utorrent.com`, `dht.libtorrent.org`) | **blocking `getAddressList`** | startup, main thread, **before** event loop runs (`src/main.zig:152`) | A/AAAA collected; one of each kept (BEP 32 dual-stack). Skipped if persisted DHT table already has ≥ 8 nodes. |
+| 1 | `src/io/dht_handler.zig` (`askBootstrapNodes`) | DHT bootstrap | 4 hard-coded bootstrap nodes (`router.bittorrent.com`, `dht.transmissionbt.com`, `router.utorrent.com`, `dht.libtorrent.org`) | `DnsResolver.resolveAsync`, as a `resolve` job of `UdpTrackerExecutor` | event-loop thread | One address of each. At the start, and again when no DHT node answers. |
 | 2 | `src/io/http_executor.zig:437` | Tracker HTTP / HTTPS announces + web seed range fetches | tracker URL host or BEP 19 web-seed URL host | **`DnsResolver.resolveAsync`** with eventfd notify | event-loop thread (the threadpool runs on background threads, eventfd wakes the ring) | One shared `DnsResolver` per `HttpExecutor`. Cached results re-used by every announce / scrape / web-seed range. |
 | 3 | `src/daemon/udp_tracker_executor.zig:327` | UDP tracker (BEP 15) connect + announce + scrape | UDP tracker URL host | **`DnsResolver.resolveAsync`** with eventfd notify | event-loop thread (same shape as HttpExecutor) | One `DnsResolver` per `UdpTrackerExecutor`. |
 

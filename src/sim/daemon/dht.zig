@@ -21,6 +21,7 @@ pub const Dht = struct {
     nodes: [count]Node,
     /// Address and port of the peer.
     peer: [6]u8,
+    silent_until: u64 = 0,
     /// Of all nodes, compact: ID, address and port.
     known: std.ArrayList([26]u8) = .empty,
     /// A daemon looks for peers of a torrent, or says that it has it.
@@ -38,15 +39,19 @@ pub const Dht = struct {
         return self;
     }
 
-    /// Where a daemon asks first.
-    pub fn first(self: *const Dht) net.Address {
-        return .initIp4(self.nodes[0].host.ip, port);
+    /// Where a daemon asks first. The address of the first node.
+    pub const first = [_]varuna.dht.bootstrap.BootstrapEntry{.{ .host = "10.0.6.1", .port = port }};
+
+    /// No node answers for a time, as if the daemons had no network yet.
+    pub fn silence(self: *Dht, time: u64) void {
+        self.silent_until = self.world.now + time;
     }
 
     fn onDatagram(ctx: *anyopaque, from: net.Address, data: []const u8) void {
         const node: *Node = @ptrCast(@alignCast(ctx));
         const self = node.dht;
         const w = self.world;
+        if (w.now < self.silent_until) return;
         const root = bencode.parse(gpa, data) catch w.fail("bad-dht-message", "not bencode: {x}", .{data});
         defer bencode.freeValue(gpa, root);
         const kind = (bencode.dictGet(root.dict, "y") orelse w.fail("bad-dht-message", "no y: {x}", .{data})).bytes;
@@ -71,7 +76,7 @@ pub const Dht = struct {
             for (list) |*o| out.appendSlice(gpa, o) catch @panic("OOM");
         }
         if (searches) out.print(gpa, "5:token4:abcd6:valuesl6:{s}e", .{&self.peer}) catch @panic("OOM");
-        if (searches) w.count(.dht_searches);
+        if (searches) w.count(if (self.silent_until > 0) .dht_late_searches else .dht_searches);
         if (searches or std.mem.eql(u8, query, "announce_peer")) {
             const hash = bencode.dictGet(args, "info_hash").?.bytes;
             self.onSearch(ip, hash[0..20].*);

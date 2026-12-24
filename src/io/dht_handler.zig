@@ -20,12 +20,47 @@ pub fn dhtTick(self: anytype) void {
     const engine = self.dht_engine orelse return;
     const now = self.clock.now();
     engine.tick(now);
+    askBootstrapNodes(self, engine, now);
 
     // Drain outbound packets
     drainDhtSendQueue(self);
 
     // Collect discovered peers and feed them into the peer pipeline
     drainDhtPeerResults(self);
+}
+
+/// Without nodes that answer, find the addresses of the bootstrap nodes. The
+/// executor of UDP trackers does that, so the event loop does not wait for DNS.
+fn askBootstrapNodes(self: anytype, engine: *DhtEngine, now: i64) void {
+    const executor = self.udp_tracker_executor orelse return;
+    if (self.draining or self.dht_bootstrap_nodes.len == 0 or !engine.needsBootstrapNodes(now)) return;
+    log.info("DHT: nobody answers, asking the bootstrap nodes", .{});
+    // There may have been no network when it was found unreachable.
+    self.udp_ipv6_unreachable = false;
+    for (self.dht_bootstrap_nodes) |node| {
+        var job = @TypeOf(executor.*).Job{
+            .context = self,
+            .on_complete = bootstrapNodeResolved(@TypeOf(self.*)),
+            .kind = .resolve,
+            .port = node.port,
+        };
+        job.setHost(node.host) catch continue;
+        _ = executor.submit(job) catch |err| log.warn("DHT: cannot resolve {s}: {s}", .{ node.host, @errorName(err) });
+    }
+}
+
+fn bootstrapNodeResolved(comptime EL: type) EL.UdpTrackerExecutor.CompletionFn {
+    return struct {
+        fn cb(context: *anyopaque, result: EL.UdpTrackerExecutor.RequestResult) void {
+            const self: *EL = @ptrCast(@alignCast(context));
+            const engine = self.dht_engine orelse return;
+            const address = result.address orelse {
+                log.info("DHT: a bootstrap node has no address: {s}", .{@errorName(result.err orelse error.DnsResolutionFailed)});
+                return;
+            };
+            engine.addBootstrapNodes(&.{address});
+        }
+    }.cb;
 }
 
 /// Drain the DHT engine's outbound send queue and send packets via

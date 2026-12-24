@@ -32,7 +32,7 @@ pub const save_root = "/data";
 pub const Settings = struct {
     encryption: varuna.crypto.mse.EncryptionMode = .preferred,
     /// The nodes to ask first. Without any, the DHT is off.
-    dht: []const net.Address = &.{},
+    dht: []const varuna.dht.bootstrap.BootstrapEntry = &.{},
     utp: bool = false,
     pex: bool = true,
     listen_for_peers: bool = true,
@@ -145,7 +145,6 @@ pub const Daemon = struct {
             el.dht_engine = engine;
         }
         if (self.settings.dht.len > 0 or self.settings.utp) try el.startUtpListener();
-        if (p.dht_engine) |engine| engine.addBootstrapNodes(self.settings.dht);
 
         p.sessions = SessionManager.init(a);
         p.sessions.shared_event_loop = el;
@@ -157,6 +156,10 @@ pub const Daemon = struct {
         p.sessions.queue_manager.config = .{ .enabled = self.settings.queueing, .max_active_downloads = 2, .max_active_uploads = 2 };
         try p.sessions.loadCategoriesAndTags();
         try p.sessions.restoreTorrents();
+        if (p.dht_engine != null) {
+            el.dht_bootstrap_nodes = self.settings.dht;
+            _ = try p.sessions.ensureUdpTrackerExecutor();
+        }
 
         p.handler = .{
             .session_manager = &p.sessions,

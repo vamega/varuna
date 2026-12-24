@@ -345,6 +345,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         // Shares the UDP socket with uTP. Incoming datagrams starting with 'd'
         // (bencode dict) are routed to DHT; others go to uTP.
         dht_engine: ?*@import("../dht/dht.zig").DhtEngine = null,
+        /// Asked when no DHT node answers. Empty in tests, so that they contact
+        /// nobody. Needs `udp_tracker_executor`.
+        dht_bootstrap_nodes: []const @import("../dht/bootstrap.zig").BootstrapEntry = &.{},
 
         // API server (shares the event loop's ring)
         api_server: ?*ApiServer = null,
