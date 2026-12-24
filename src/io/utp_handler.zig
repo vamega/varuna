@@ -724,6 +724,7 @@ fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
                     // Keep-alive
                     peer.last_activity = self.clock.now();
                     peer.header_offset = 0;
+                    if (to_copy < data.len) deliverUtpData(self, utp_slot, data[to_copy..]);
                     return;
                 }
                 if (msg_len > pw.max_message_length) {
@@ -1264,6 +1265,16 @@ test "one uTP peer after the other gets our metadata size and bitfield" {
         receiveTestPacket(el, remote, end, id + 1, 3, 0, "");
         try std.testing.expectEqual(0, el.peer_count);
     }
+}
+
+test "a uTP peer may send a keep-alive and a message in one packet" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    var client: TestClient = .{ .el = &seeder.el };
+    receiveTestPacket(client.el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    client.send(&pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q')));
+    client.send("\x00\x00\x00\x00" ++ "\x00\x00\x00\x01\x02");
+    try std.testing.expect(seeder.el.peers[0].peer_interested);
 }
 
 test "a uTP peer that connects and says nothing loses its slot" {
