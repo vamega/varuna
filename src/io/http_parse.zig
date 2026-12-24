@@ -158,6 +158,13 @@ test "parseStatusCode" {
     try std.testing.expectEqual(@as(?u16, null), parseStatusCode("garbage"));
 }
 
+test "a status line that ends before the code has none" {
+    // The first space comes late, and the text ends right after it.
+    const text = "HTTP/1.1\r\n\r\n 200";
+    for (12..text.len) |len| try std.testing.expectEqual(null, parseStatusCode(text[0..len]));
+    try std.testing.expectEqual(200, parseStatusCode(text));
+}
+
 test "findBodyStart" {
     try std.testing.expectEqual(@as(?usize, 19), findBodyStart("HTTP/1.1 200 OK\r\n\r\nbody"));
     try std.testing.expectEqual(@as(?usize, null), findBodyStart("no separator"));

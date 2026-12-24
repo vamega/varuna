@@ -270,7 +270,7 @@ Token = HMAC-truncated(secret, querier_ip). Accept tokens generated with either 
 3. Perform a `find_node` lookup for our own node ID (populates nearby buckets).
 4. Perform 3-5 `find_node` lookups for random IDs (populates distant buckets).
 
-**DNS resolution for bootstrap:** DNS resolution is a blocking operation. Per the io_uring policy, use `std.net.Address.resolveIp` on a background thread (same pattern as SQLite -- spawn a short-lived thread for the blocking work). Alternatively, resolve once at startup before the event loop starts, which is acceptable for one-time setup.
+**DNS resolution for bootstrap:** the event loop asks the DNS resolver of the UDP tracker executor (`src/io/dht_handler.zig`), at the start and again whenever no node answers.
 
 ### 1.10 Routing Table Persistence (`src/dht/persistence.zig`)
 

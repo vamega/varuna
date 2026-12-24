@@ -29,7 +29,7 @@ pub const NodeStatus = enum {
 
 /// Classify a node's status per BEP 5 section 2.
 pub fn classifyNode(n: *const NodeInfo, now: i64) NodeStatus {
-    if (n.failed_queries >= 2) return .bad;
+    if (n.isBad()) return .bad;
     if (n.ever_responded and (now - n.last_seen) < good_timeout_secs) return .good;
     return .questionable;
 }
@@ -159,7 +159,8 @@ pub const RoutingTable = struct {
     }
 
     /// Find the K closest nodes to a target ID.
-    /// Returns nodes sorted by XOR distance to target.
+    /// Returns nodes sorted by XOR distance to target. Bad nodes come last:
+    /// after a time without a network all are bad, and are worth a try.
     pub fn findClosest(self: *const RoutingTable, target: NodeId, count: u8, buf: []NodeInfo) u8 {
         // Collect candidate nodes from all buckets
         var candidates_buf: [160 * K]NodeInfo = undefined;
@@ -178,6 +179,7 @@ pub const RoutingTable = struct {
         const candidates = candidates_buf[0..candidate_count];
         std.mem.sort(NodeInfo, candidates, target, struct {
             fn lessThan(ctx: NodeId, a: NodeInfo, b: NodeInfo) bool {
+                if (a.isBad() != b.isBad()) return b.isBad();
                 return node_id.isCloser(ctx, a.id, b.id);
             }
         }.lessThan);
@@ -207,6 +209,15 @@ pub const RoutingTable = struct {
         var count: usize = 0;
         for (&self.buckets) |*bucket| {
             count += bucket.count;
+        }
+        return count;
+    }
+
+    /// Without those that do not answer any more.
+    pub fn usableNodeCount(self: *const RoutingTable) usize {
+        var count: usize = 0;
+        for (&self.buckets) |*bucket| {
+            for (bucket.getNodes()) |*n| count += @intFromBool(!n.isBad());
         }
         return count;
     }
@@ -396,6 +407,25 @@ test "findClosest returns sorted results" {
     for (1..count) |i| {
         try std.testing.expect(!node_id.isCloser(target, buf[i].id, buf[i - 1].id));
     }
+}
+
+test "findClosest puts nodes that do not answer last" {
+    var table = RoutingTable.init(@splat(0));
+    for ([_]u8{ 1, 2, 3 }) |i| {
+        _ = table.addNode(.{
+            .id = @splat(i),
+            .address = net.Address.initIp4(.{ 10, 0, 0, i }, 6881),
+            .failed_queries = if (i == 1) 2 else 0,
+        }, 1000);
+    }
+    var buf: [3]NodeInfo = undefined;
+    // The dead one is the closest to the target.
+    try std.testing.expectEqual(2, table.findClosest(@splat(1), 2, &buf));
+    try std.testing.expectEqual(3, buf[0].id[0]);
+    try std.testing.expectEqual(2, buf[1].id[0]);
+    // With nothing better it is still tried.
+    try std.testing.expectEqual(3, table.findClosest(@splat(1), 3, &buf));
+    try std.testing.expectEqual(1, buf[2].id[0]);
 }
 
 test "findClosest clamps after collecting more than 255 nodes" {

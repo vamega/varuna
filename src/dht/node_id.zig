@@ -13,6 +13,11 @@ pub const NodeInfo = struct {
     last_seen: i64 = 0, // unix timestamp
     ever_responded: bool = false, // "good" node qualifier
     failed_queries: u8 = 0, // consecutive failures
+
+    /// It does not answer any more.
+    pub fn isBad(self: *const NodeInfo) bool {
+        return self.failed_queries >= 2;
+    }
 };
 
 /// Generate a random 160-bit node ID.

@@ -787,6 +787,13 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
         .mse_handshake_recv => {
             if (peer.mse_initiator) |mi| {
                 const action = mi.feedRecv(n);
+                // Only once, because the peer can cause it with its own key.
+                if (mi.needsNewKey() and !peer.mse_has_new_key) {
+                    log.debug("slot {d}: dialing again for another MSE key", .{slot});
+                    peer.mse_has_new_key = true;
+                    redial(self, slot);
+                    return;
+                }
                 executeMseAction(self, slot, action, true);
             } else {
                 self.removePeer(slot);
@@ -919,14 +926,20 @@ fn handleMseFailure(self: anytype, slot: u16, is_initiator: bool) void {
 /// Attempt to reconnect to a peer without MSE (plaintext fallback).
 fn attemptMseFallback(self: anytype, slot: u16) void {
     const peer = &self.peers[slot];
-    const address = peer.address;
-    const torrent_id = peer.torrent_id;
-
     log.info("slot {d}: MSE failed, attempting plaintext fallback", .{slot});
 
     // Mark that this peer rejected MSE so we don't retry
     // We need to remember this across the reconnect
     peer.mse_rejected = true;
+    peer.mse_fallback = true;
+    redial(self, slot);
+}
+
+/// Replaces the connection of an outbound peer during its MSE handshake.
+fn redial(self: anytype, slot: u16) void {
+    const peer = &self.peers[slot];
+    const address = peer.address;
+    const torrent_id = peer.torrent_id;
 
     // Close the current connection. Route through `self.io.closeSocket`
     // so SimIO's synthetic-fd path stays sound (raw `posix.close` panics
@@ -937,9 +950,9 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
         self.io.closeSocket(peer.fd);
         peer.fd = -1;
     }
-    // Clean up MSE state. Safe here because attemptMseFallback is
-    // only entered from the recv/send error path: the failing op's
-    // CQE just fired, and the MSE state machine never has more than
+    // Clean up MSE state. Safe here because redial is only
+    // entered from the recv/send completion path: the op's CQE just
+    // fired, and the MSE state machine never has more than
     // one op in flight at a time (it alternates send / recv per
     // phase). So the kernel is no longer holding a pointer into
     // the about-to-be-freed `mi` / `mr` buffers.
@@ -954,7 +967,6 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
 
     // Reset peer state for reconnect
     peer.state = .connecting;
-    peer.mse_fallback = true;
     peer.crypto = mse.PeerCrypto.plaintext;
     peer.handshake_offset = 0;
 

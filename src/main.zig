@@ -215,7 +215,7 @@ fn runDaemonWithBackend(
     // Initialize the reusable piece cache. A zero size means the default 64 MB.
     shared_el.initHugePageCache(cfg.performance.piece_cache_size);
 
-    // Initialize DHT engine (BEP 5), persistence DB, and bootstrap nodes.
+    // Initialize DHT engine (BEP 5) and its persistence DB.
     shared_el.port = cfg.network.port_min;
     shared_el.pex_enabled = cfg.network.pex;
     const transport_disp = cfg.network.resolveTransportDisposition();
@@ -252,20 +252,6 @@ fn runDaemonWithBackend(
         };
     }
 
-    // Resolve bootstrap node hostnames (blocking DNS, after UDP socket is ready).
-    // Skip if we loaded enough persisted nodes (table already warm).
-    const need_bootstrap = if (dht_state.engine) |e| e.table.nodeCount() < 8 else false;
-    const bootstrap_addrs = if (need_bootstrap)
-        (varuna.dht.bootstrap.resolveBootstrapNodes(allocator) catch &.{})
-    else
-        &.{};
-    defer if (bootstrap_addrs.len > 0) allocator.free(bootstrap_addrs);
-    if (dht_state.engine) |engine| {
-        if (shared_el.dht_engine != null and bootstrap_addrs.len > 0) {
-            engine.addBootstrapNodes(bootstrap_addrs);
-        }
-    }
-
     // Session manager
     var session_manager = initSessionManager(IO, allocator, shared_el, cfg, resume_db_path);
     defer session_manager.deinit();
@@ -278,6 +264,13 @@ fn runDaemonWithBackend(
         });
         return err;
     };
+    if (shared_el.dht_engine != null) {
+        // The event loop asks these, now and whenever nobody answers any more.
+        shared_el.dht_bootstrap_nodes = &varuna.dht.bootstrap.bootstrap_nodes;
+        _ = session_manager.ensureUdpTrackerExecutor() catch |err| {
+            std.log.warn("the DHT cannot resolve its bootstrap nodes: {s}", .{@errorName(err)});
+        };
+    }
 
     // API handler
     var api_handler = ApiHandler{

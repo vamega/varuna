@@ -31,6 +31,8 @@ pub const QueueManager = struct {
     /// Index in `queue` of each torrent. Empty after a removal, until the next
     /// search builds it again.
     index: std.AutoHashMapUnmanaged([40]u8, u32) = .empty,
+    /// Changes when a torrent may have come nearer to the front.
+    reorders: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) QueueManager {
         return .{
@@ -65,6 +67,7 @@ pub const QueueManager = struct {
             std.mem.copyForwards([40]u8, items[from..to], items[from + 1 .. to + 1]);
         }
         items[to] = moved;
+        self.reorders +%= 1;
         for (@min(from, to)..@max(from, to) + 1) |i| {
             if (self.index.getPtr(items[i])) |index| index.* = @intCast(i);
         }
@@ -84,6 +87,7 @@ pub const QueueManager = struct {
     pub fn removeTorrent(self: *QueueManager, info_hash_hex: [40]u8) void {
         const i = self.find(info_hash_hex) orelse return;
         _ = self.queue.orderedRemove(i);
+        self.reorders +%= 1;
         self.index.clearRetainingCapacity();
     }
 

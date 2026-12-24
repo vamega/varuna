@@ -22,6 +22,7 @@ block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a p
 blocks-hashed-as-they-are	src.root	io.hash_messages.test.blocks that changed on the disk are not given as the right ones
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
+cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
 checking-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 choking-peer-keeps-piece	tests.all	peer_rules_test.test.a peer that waits gets the block of one that leaves or chokes us
 chunk-ends-with-its-piece	src.root	io.http_chunked.test.chunked bodies decode the same however they are split
@@ -35,17 +36,25 @@ delete-files-before-saved	tests.all	restore_test.test.a kill during a removal de
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
 dht-always-starts-with-the-first	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
+dht-asked-while-off	tests.all	dht_bootstrap_test.test.without the DHT, or while it is off, nobody is asked
+dht-bootstrap-asked-every-minute	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
+dht-bootstrap-asked-once	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
+dht-bootstrap-asked-with-nodes	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
+dht-bootstrap-waits-for-old-clock	tests.all	dht_bootstrap_test.test.a clock that is set back does not delay the next attempt
+dht-dead-nodes-asked-first	src.root	dht.routing_table.test.findClosest puts nodes that do not answer last
 dht-engine-used-after-exit	tests.all	event_loop_health_test.test.a DHT message that arrives during the exit does not reach the engine
 dht-future-search-counts	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-hybrid-saved-after-one-swarm	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-integration-makes-old-torrents-new	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-keeps-a-stopped-torrent	tests.all	magnet_test.test.the DHT knows the active public torrents, and which of them want peers
 dht-late-answer-for-another-torrent	tests.all	dht_many_torrents_test.test.a late answer to a search that ended gives no peers to the next one
+dht-lost-nodes-not-noticed	tests.all	dht_bootstrap_test.test.a daemon that lost all its nodes finds new ones
 dht-new-torrents-always-first	tests.all	dht_many_torrents_test.test.new torrents do not keep the others from their turn
 dht-peerless-torrents-always-first	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-peerless-torrents-wait-as-long	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 dht-restart-forgets-the-turns	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dht-resumed-torrent-waits-its-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+dht-saved-nodes-not-waited-for	tests.all	dht_bootstrap_test.test.saved nodes get a minute before the bootstrap nodes are asked
 dht-search-goes-on-while-others-wait	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-searches-of-magnets-not-saved	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dht-searches-saved-at-exit-only	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
@@ -99,9 +108,10 @@ have-not-counted	tests.all	peer_rules_test.test.availability is the number of co
 header-received-alone	tests.all	peer_rules_test.test.a stream of messages needs one receive for each
 host-header-without-brackets	src.root	net.url.test.Url.parse splits valid URLs
 http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer means the same in any pieces
-http-status-past-the-end	tests.properties.all	parsers.test.any HTTP head is survived
+http-status-past-the-end	src.root	io.http_parse.test.a status line that ends before the code has none
 incomplete-list-accepted	tests.all	restore_test.test.categories and tags that cannot be read stop the start and stay on the torrents
 ipv6-ban-lost-in-preferences	src.root	net.ban_list.test.the list of manual bans comes back whole
+ipv6-off-for-good	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
 join-ignores-bitfield	tests.all	peer_rules_test.test.a peer is only asked for pieces it has
 json-text-keeps-bad-bytes	src.root	rpc.json_body.test.any bytes become a JSON string
 krpc-text-past-the-end	tests.properties.all	parsers.test.any DHT message is survived
@@ -109,6 +119,7 @@ last-of-equal-keys	tests.properties.all	torrents.test.the info-hash is of the di
 last-sync-ignores-earlier-error	tests.all	torrent_sync_test.test.the last sync of a removed torrent reports its pieces only if no sync failed
 late-mapping-installed	tests.all	io_backend_parity_test.test.closeSocket ends a read whose mapping is not installed yet
 layout-piece-offset-0	tests.properties.all	torrents.test.every byte of every file is in one piece, at one place
+ledbat-zero-delay	src.root	net.ledbat.test.ledbat takes no base delay from a peer that has not measured one
 limited-request-dropped	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 lone-file-without-folder	src.root	storage.manifest.test.a files list means a folder, also with one entry
 lost-piece-counts-as-arrived	tests.all	peer_rules_test.test.a piece that fails its hash is downloaded again
@@ -138,6 +149,9 @@ mse-initial-payload-ignored	tests.all	peer_rules_test.test.an encrypted connecti
 mse-key-in-pieces	src.root	crypto.mse.test.MseInitiator and MseResponder full async handshake completes
 mse-key-taken-for-plaintext	src.root	crypto.mse.test.only the whole protocol name is proof of a plaintext handshake
 mse-keyA-keyB-swapped	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
+mse-metadata-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
+mse-peer-dialed-for-ever-for-a-new-key	tests.all	magnet_test.test.a peer that spoils every key is not dialed for ever
+mse-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
 mse-rc4-discard-768	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
@@ -214,12 +228,14 @@ restored-torrent-queued-twice	src.root	daemon.queue_manager.test.a torrent that 
 resume-before-fsync	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 resume-durable-on-fsync-error	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 resume-forgets-a-move	tests.all	restore_test.test.the next start does not repeat a move that was given up
+ring-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 rpc-auth-bypass	tests.all	api_endpoints_test.test.only the session cookie we issued is accepted
 rpc-failed-pause-drops-the-rest	tests.all	rpc_server_sim_test.test.all torrents of a request are added after the client has left
 same-file-twice-in-the-layers	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those
 scrape-entry-past-the-end	tests.properties.all	parsers.test.any answer of a UDP tracker is survived
 scrape-stats-type-trusted	src.root	tracker.scrape.test.fuzz tracker scrape response parser
+scrape-with-trackers-off	src.root	daemon.session_manager.test.torrents that are due together ask their trackers a part in each pass
 scrape-word-in-the-query	src.root	tracker.scrape.test.a slash in the query does not hide the word to replace
 second-copy-of-piece-is-used	src.root	torrent.piece_tracker.test.a claimed piece is not claimed again
 seed-announces-completed	tests.all	restore_test.test.a seed that comes back tells its tracker that it started, not that it completed
@@ -248,6 +264,8 @@ speed-limit-forgets-debt	src.root	io.rate_limiter.test.what was spent beyond the
 sqlite-replace-no-delete	src.root	storage.state_db.test.resume db replaceCompletePieces drops stale entries (recheck pruning)
 stalled-send-forgotten	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
 stalled-send-overtaken	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
+start-walk-in-one-pass	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
+start-walk-misses-moved	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
 stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stop-without-waiting-for-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stopped-seed-counts-as-download	tests.all	disk_failure_test.test.a finished torrent counts as finished while it is loaded again
@@ -258,9 +276,11 @@ storage-failed-start-keeps-files	src.root	storage.writer.test.a torrent that doe
 storage-free-space-unchecked	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-skipped-file-shrinks	src.root	storage.writer.test.a skipped file has its length, takes no space, and keeps what it has
 store-stats-lost-when-added-again	tests.all	torrent_store_test.test.a database from before torrents were kept opens with its data
+thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
 tracker-order-ignored	src.root	io.request_queue.test.requests with the same order go to a server one after the other
+tracker-requests-in-one-pass	src.root	daemon.session_manager.test.torrents that are due together ask their trackers a part in each pass
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
@@ -269,18 +289,36 @@ undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fa
 unsent-request-keeps-block	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 upgrade-loses-pieces	tests.all	torrent_store_test.test.the upgrade keeps the finished pieces and makes the file small
 ut-metadata-negative-piece	tests.all	ut_metadata_buggify_test.test.ut_metadata.decode rejects negative piece
+utp-64-timeouts	tests.all	utp_link_test.test.each of many silent peers loses its connection
+utp-ack-of-unsent	src.root	net.utp.test.an ACK for what we have not sent is ignored
+utp-backoff-stays	src.root	net.utp.test.an ACK ends the backoff
+utp-data-is-duplicate-ack	src.root	net.utp.test.DATA from the peer is no duplicate ACK
 utp-end-not-told	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
 utp-end-of-one-hides-another	src.root	io.utp_handler.test.the other side of a uTP connection learns that we end it
+utp-fast-resend-ends-connection	src.root	net.utp.test.duplicate ACKs do not use up the resends that a connection has
+utp-fast-resend-for-ever	src.root	net.utp.test.packets that later ones overtake are sent again once, and cut the window once
 utp-fin-before-data	tests.all	utp_property_test.test.uTP delivers every byte in order over a bad network
 utp-first-byte-of-a-key-lost	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 utp-foreign-reset-ignored	src.root	net.utp_manager.test.a connection ends when the other side has forgotten it
+utp-idle-times-out	src.root	net.utp.test.timeout detection
+utp-late-ack-is-rtt	src.root	net.utp.test.an ACK ends the backoff
 utp-late-ack-overflow	src.root	net.utp.test.an ACK that is an hour late does not overflow the RTT estimate
+utp-late-window	src.root	net.utp.test.a late packet does not bring back an old window
+utp-long-sack-dropped	src.root	net.utp_manager.test.manager takes a selective ACK of any length
+utp-loss-waits-for-timeout	src.root	net.utp.test.packets that later ones overtake are sent again once, and cut the window once
+utp-no-window-probe	src.root	net.utp.test.a closed window is probed with one byte until it opens
+utp-odd-sack-ignored	src.root	net.utp.test.uTP selective ack decode edge cases
 utp-peer-outlives-connection	src.root	io.utp_handler.test.one uTP peer after the other gets our metadata size and bitfield
+utp-pending-waits-for-ack	tests.all	utp_link_test.test.every byte arrives over a bad link, and never late
+utp-probe-ends-connection	src.root	net.utp.test.a closed window is probed with one byte until it opens
 utp-reorder-index-9ed7200	src.root	net.utp.test.reorder buffer delivers buffered packets when gap is filled
+utp-resend-ignores-window	src.root	net.utp.test.after a timeout, the window limits what is sent again
+utp-resend-lost-in-full-batch	src.root	net.utp_manager.test.manager gives out every packet that is to be sent again
 utp-reset-answers-reset	src.root	net.utp_manager.test.manager does not answer a reset of an unknown connection
 utp-rest-of-packet-lost	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 utp-sack-off1	src.root	net.utp.test.incoming selective ACK frees non-contiguous outbound packets
-utp-sack-too-long	tests.all	ut_metadata_buggify_test.test.BUGGIFY: SelectiveAck.decode rejects every out-of-cap len
+utp-sack-too-long	tests.properties.all	parsers.test.any uTP packet is survived
+utp-second-loss-not-seen	src.root	net.utp.test.a packet that is lost twice waits for the timeout, though later ones arrive
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound
 utp-timeout-no-resend	src.root	net.utp.test.timeout marks oldest unacked packet for retransmission
 v2-empty-file-takes-a-piece	src.root	torrent.layout.test.an empty file between two others takes no v2 piece

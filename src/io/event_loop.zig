@@ -11,6 +11,7 @@ const session_mod = @import("../torrent/session.zig");
 const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
 const Hasher = @import("hasher.zig").Hasher;
+const WorkerPoolOf = @import("worker_pool.zig").WorkerPoolOf;
 const RateLimiter = @import("rate_limiter.zig").RateLimiter;
 const TokenBucket = @import("rate_limiter.zig").TokenBucket;
 const pex_mod = @import("../net/pex.zig");
@@ -91,6 +92,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         const Self = @This();
 
         pub const small_send_capacity: usize = 256;
+        pub const StartWorkers = WorkerPoolOf(IO);
+        const start_threads_max = 8;
         const small_send_slots: usize = max_peers * 2;
         const default_torrent_capacity: usize = 64;
         const PieceStore = @import("../storage/writer.zig").PieceStoreOf(IO);
@@ -343,6 +346,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         // Shares the UDP socket with uTP. Incoming datagrams starting with 'd'
         // (bencode dict) are routed to DHT; others go to uTP.
         dht_engine: ?*@import("../dht/dht.zig").DhtEngine = null,
+        /// Asked when no DHT node answers. Empty in tests, so that they contact
+        /// nobody. Needs `udp_tracker_executor`.
+        dht_bootstrap_nodes: []const @import("../dht/bootstrap.zig").BootstrapEntry = &.{},
 
         // API server (shares the event loop's ring)
         api_server: ?*ApiServer = null,
@@ -455,6 +461,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         last_unchoke_recalc: i64 = 0,
         last_optimistic_unchoke: i64 = 0,
         hasher: ?*Hasher = null,
+        start_workers: ?*StartWorkers = null,
         hash_result_swap: std.ArrayList(Hasher.Result) = std.ArrayList(Hasher.Result).empty,
         merkle_result_swap: std.ArrayList(Hasher.MerkleResult) = std.ArrayList(Hasher.MerkleResult).empty,
         /// Jobs that read files of a torrent, which may be gone by now.
@@ -574,6 +581,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             };
         }
 
+        /// The threads that load torrents and open their files.
+        pub fn getStartWorkers(self: *Self) !*StartWorkers {
+            if (self.start_workers == null) self.start_workers = try StartWorkers.create(self.allocator, start_threads_max);
+            return self.start_workers.?;
+        }
+
         /// Create a signalfd for SIGINT/SIGTERM and arm a one-shot
         /// `io.poll(POLL_IN)` against it. When a signal arrives, the
         /// completion fires and `signalPollComplete` decides between graceful
@@ -661,6 +674,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             // `peer_policy.completePieceDownload` submits no hash from here on.
             self.is_deiniting = true;
+            if (self.start_workers) |workers| workers.destroy();
+            self.start_workers = null;
 
             // ── Phase -1: Drain hasher → pending_writes ──────────────
             // Before tearing down the hasher, give any verified piece
@@ -2164,6 +2179,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn removePeer(self: *Self, slot: u16) void {
             const peer = &self.peers[slot];
             if (peer.state == .disconnecting) return;
+            // Tells how far a peer came that is in no list when somebody looks.
+            log.debug("slot {d}: closing the {t} {t} connection with {f} in {t}", .{ slot, peer.mode, peer.transport, peer.address, peer.state });
             self.slot_generations[slot] +%= 1;
             self.endHalfOpen(peer);
             // Detach from DownloadingPiece (releases requested blocks, manages lifecycle)

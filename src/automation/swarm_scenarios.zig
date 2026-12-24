@@ -271,7 +271,7 @@ fn runSuperSeed(shell: *Shell, dir: []const u8) !void {
     const fixture = try Fixture.create(shell, dir, unused_tracker, 4);
     for ([_][]const u8{ "tcp_only", "utp_only" }, 0..) |transport, i| {
         const run_dir = try shell.path(&.{ dir, transport });
-        try fs.cwd().makePath(run_dir);
+        try shell.makePath(run_dir);
         var seeder: Node = try .create(shell, run_dir, "seeder", fixture, .{ .has = .everything, .bind_address = "127.0.0.61", .disable_trackers = true, .transport = transport });
         defer seeder.stop();
         var a: Node = try .create(shell, run_dir, "a", fixture, .{ .bind_address = "127.0.0.62", .disable_trackers = true, .transport = transport });

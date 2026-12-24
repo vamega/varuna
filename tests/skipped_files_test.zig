@@ -128,7 +128,7 @@ const World = struct {
 
     fn attach(self: *World) !void {
         for (0..60_000) |_| {
-            if (self.session.background_init_done.load(.acquire)) break;
+            if (self.session.start_job.isDone()) break;
             thread.sleep(std.time.ns_per_ms);
         }
         const started = try self.session.started.?;
@@ -214,7 +214,7 @@ const World = struct {
         const s = &self.session;
         for (0..n) |_| {
             _ = s.checkDiskFailure();
-            if (s.background_init_done.load(.acquire) and s.state == .checking) _ = s.integrateIntoEventLoop();
+            if (s.start_job.isDone() and s.state == .checking) _ = s.integrateIntoEventLoop();
             if (s.pending_peers != null) _ = s.addPeersToEventLoop();
             _ = s.checkSeedTransition();
             if (s.pending_seed_setup) _ = s.integrateSeedIntoEventLoop();

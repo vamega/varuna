@@ -120,6 +120,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             /// What this peer has sent of the info dictionary.
             assembler: ?ut_metadata.MetadataAssembler = null,
             is_plaintext: bool = false,
+            /// Whether this is the second connection, because of `needsNewKey`.
+            has_new_key: bool = false,
             /// Until the MSE handshake is over.
             mse_handshake: ?*mse.MseInitiatorHandshake = null,
             crypto: mse.PeerCrypto = .plaintext,
@@ -606,6 +608,18 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             }
         }
 
+        fn redialWithNewKey(self: *Self, slot: *Slot, slot_idx: u8) void {
+            const peer_idx = slot.peer_idx;
+            log.debug("metadata: dialing {f} again for another MSE key", .{self.peers.items[peer_idx]});
+            // Without a handshake, `releaseSlot` does not blame the encryption.
+            self.allocator.destroy(slot.mse_handshake.?);
+            slot.mse_handshake = null;
+            self.releaseSlot(slot_idx);
+            if (slot.state != .free) return;
+            self.connectPeer(slot_idx, peer_idx, false);
+            slot.has_new_key = true;
+        }
+
         fn sendHandshake(self: *Self, slot: *Slot, slot_idx: u8) void {
             const send_buf = slot.send_buf orelse {
                 self.releaseSlot(slot_idx);
@@ -681,7 +695,9 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             const bytes_received: u32 = @intCast(res);
             if (slot.mse_handshake) |handshake| {
-                self.continueMseHandshake(slot, slot_idx, handshake.feedRecv(bytes_received));
+                const action = handshake.feedRecv(bytes_received);
+                if (handshake.needsNewKey() and !slot.has_new_key) return self.redialWithNewKey(slot, slot_idx);
+                self.continueMseHandshake(slot, slot_idx, action);
                 return;
             }
             slot.crypto.decryptBuf(slot.recv_buf.?[slot.recv_len..][0..bytes_received]);

@@ -56,6 +56,14 @@ pub const tick_interval_secs: i64 = 5;
 /// With fewer nodes than a bucket holds, look for more after this time.
 const bootstrap_interval_secs: i64 = 60;
 
+/// Even without torrents each bucket is refreshed every 15 minutes. If nobody
+/// has answered for longer than that, the nodes that we know are of no use.
+const silence_secs: i64 = 20 * 60;
+
+/// Between two attempts to reach the bootstrap nodes. It doubles each time.
+const first_bootstrap_retry_secs: i64 = 60;
+const last_bootstrap_retry_secs: i64 = 15 * 60;
+
 /// Announce refresh interval (seconds).
 const announce_refresh_secs: i64 = 30 * 60;
 
@@ -347,6 +355,11 @@ pub const DhtEngine = struct {
     /// When the last bootstrap began, and how many nodes we knew then.
     last_bootstrap: i64 = 0,
     nodes_at_bootstrap: usize = 0,
+    /// When a node last answered us.
+    last_answer: ?i64 = null,
+    /// When to ask the bootstrap nodes, if nobody has answered until then.
+    ask_bootstrap_at: i64 = 0,
+    bootstrap_retry_secs: i64 = first_bootstrap_retry_secs,
     /// All torrents that are searched. Each is also in one queue.
     searches: std.AutoHashMapUnmanaged([20]u8, *Search) = .empty,
     queues: std.EnumArray(Search.Queue, Search.Turns) = .initFill(.{}),
@@ -452,6 +465,8 @@ pub const DhtEngine = struct {
         // If we loaded enough nodes, skip the slow bootstrap process
         if (self.table.nodeCount() >= 8) {
             self.bootstrapped = true;
+            // They may all be gone, but give them the time to answer.
+            self.ask_bootstrap_at = self.clock.now() + first_bootstrap_retry_secs;
         }
     }
 
@@ -504,6 +519,9 @@ pub const DhtEngine = struct {
         self.bootstrap_pending = false;
         self.last_bootstrap = 0;
         self.nodes_at_bootstrap = 0;
+        self.last_answer = null;
+        self.ask_bootstrap_at = 0;
+        self.bootstrap_retry_secs = first_bootstrap_retry_secs;
         self.searches = .empty;
         self.queues = .initFill(.{});
         self.turns_given = 0;
@@ -583,7 +601,8 @@ pub const DhtEngine = struct {
             }
         }
         if (!self.bootstrap_pending) {
-            const known = self.table.nodeCount();
+            const known = self.table.usableNodeCount();
+            self.nodes_at_bootstrap = @min(self.nodes_at_bootstrap, known);
             if (known >= routing_table.K) {
                 self.bootstrapped = true;
             } else if (known > self.nodes_at_bootstrap or @abs(now - self.last_bootstrap) >= bootstrap_interval_secs) {
@@ -1061,6 +1080,7 @@ pub const DhtEngine = struct {
             log.debug("response for unknown txn from {f}", .{sender});
             return;
         };
+        self.last_answer = now;
 
         // Mark node as good in routing table
         self.table.markResponded(r.sender_id, now);
@@ -1073,7 +1093,7 @@ pub const DhtEngine = struct {
         }, now);
 
         // If this was part of a bootstrap, check if we're done
-        if (self.bootstrap_pending and self.table.nodeCount() >= routing_table.K) {
+        if (self.bootstrap_pending and self.table.usableNodeCount() >= routing_table.K) {
             self.bootstrapped = true;
             self.bootstrap_pending = false;
             log.info("DHT bootstrap complete: {d} nodes", .{self.table.nodeCount()});
@@ -1290,10 +1310,11 @@ pub const DhtEngine = struct {
     // ── Bootstrap ───────────────────────────────────────
 
     fn startBootstrap(self: *DhtEngine, now: i64) void {
-        if (self.table.nodeCount() == 0) return;
+        const known = self.table.usableNodeCount();
+        if (known == 0) return;
         self.bootstrap_pending = true;
         self.last_bootstrap = now;
-        self.nodes_at_bootstrap = self.table.nodeCount();
+        self.nodes_at_bootstrap = known;
 
         // Strategy: launch multiple parallel find_node lookups to populate
         // the routing table as fast as possible.
@@ -1326,8 +1347,24 @@ pub const DhtEngine = struct {
         }
     }
 
-    /// Add bootstrap nodes to the routing table. Called by the event loop
-    /// after resolving bootstrap hostnames (blocking DNS on startup is OK).
+    /// Whether the caller has to resolve the names of the bootstrap nodes now,
+    /// and to give their addresses to `addBootstrapNodes`. This is so at the
+    /// start, and when nobody answers any more. The next attempts come later
+    /// and later. The clock may be set at any time, also back.
+    pub fn needsBootstrapNodes(self: *DhtEngine, now: i64) bool {
+        if (!self.enabled) return false;
+        if (self.last_answer) |answered| if (@abs(now - answered) < silence_secs) {
+            self.ask_bootstrap_at = 0;
+            self.bootstrap_retry_secs = first_bootstrap_retry_secs;
+            return false;
+        };
+        if (now < self.ask_bootstrap_at and self.ask_bootstrap_at - now <= last_bootstrap_retry_secs) return false;
+        self.ask_bootstrap_at = now + self.bootstrap_retry_secs;
+        self.bootstrap_retry_secs = @min(2 * self.bootstrap_retry_secs, last_bootstrap_retry_secs);
+        return true;
+    }
+
+    /// Ping bootstrap nodes. Those that answer come into the routing table.
     pub fn addBootstrapNodes(self: *DhtEngine, addrs: []const net.Address) void {
         const now = self.clock.now();
         for (addrs) |addr| {

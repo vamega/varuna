@@ -94,12 +94,16 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             handle: Handle = undefined,
             body: ?[]const u8 = null,
             body_len: usize = 0,
+            /// For `resolve`.
+            address: ?net.Address = null,
             err: ?anyerror = null,
         };
 
         pub const JobKind = enum {
             announce,
             scrape,
+            /// Only find the address. Nothing is sent to the host.
+            resolve,
         };
 
         pub const max_host_len: usize = 253;
@@ -657,6 +661,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── UDP request flow ─────────────────────────────────────
 
         fn startUdpRequest(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
+            if (slot.job.kind == .resolve) return self.completeSlot(slot_idx, .{ .address = slot.address });
             // Submit async socket creation via io_interface — udpSocketComplete
             // will set the destination and start the BEP 15 flow.
             const family: u32 = slot.address.any.family;
@@ -706,6 +711,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 switch (slot.job.kind) {
                     .announce => self.startAnnounce(slot, slot_idx),
                     .scrape => self.startScrape(slot, slot_idx),
+                    .resolve => unreachable, // sends nothing
                 }
             } else {
                 self.startConnect(slot, slot_idx);
@@ -913,6 +919,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             switch (slot.job.kind) {
                 .announce => self.startAnnounce(slot, slot_idx),
                 .scrape => self.startScrape(slot, slot_idx),
+                .resolve => unreachable, // sends nothing
             }
         }
 

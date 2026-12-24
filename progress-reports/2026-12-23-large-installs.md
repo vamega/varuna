@@ -25,7 +25,7 @@ varuna works with 50,000 torrents, and its resume database stays small.
 | CPU, 35 s without other requests | 99 % | 3 % | 5 % |
 | Memory | 330 MiB | 313 MiB | 749 MiB |
 
-- 2,000 torrents in one request: longest pause 111 ms before, 23 ms now. For stopped torrents it is 56 ms and 3 ms, so what is left comes from starting torrents. The request itself takes 0.7 s, before 0.1 s.
+- 2,000 torrents in one request: longest pause 111 ms before, 23 ms now. For stopped torrents it is 56 ms and 3 ms, so what is left comes from starting torrents (see `2026-12-24-start-pauses.md`). The request itself takes 0.7 s, before 0.1 s.
 - Four torrents of 150,000 pieces: longest pause 41 ms before, 29 ms now.
 - Database of 5,000 torrents with 1,500 pieces each: 671 MiB before, 149 MiB now, nearly all of it torrent files. A start reads the finished pieces in 34 ms, before 1.3 s.
 - Upgrade of 7.5 million finished pieces: 14 s at the first start, and the file goes from 525 MiB to 1.3 MiB (without torrent files).
