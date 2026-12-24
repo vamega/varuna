@@ -1466,8 +1466,9 @@ pub const Run = struct {
             if (self.quiet and !e.disturbed and self.liars.len == 0) {
                 w.count(.clean_downloads);
                 if (e.down_limit > 0) w.count(.limited_downloads);
-                // The last blocks may come from several peers at once.
-                const allowed = t.data.len + t.data.len / 10 + 4 * @as(usize, t.piece_length);
+                // The last blocks may come from two peers each, and a small torrent
+                // has no others.
+                const allowed = t.data.len + t.data.len / 10 + @max(4 * @as(usize, t.piece_length), 8 * 16 * 1024);
                 if (e.received > allowed)
                     w.fail("downloaded-too-much", "{s} received {d} bytes from seeds for the {d} bytes of torrent {d}, though nothing went wrong", .{ d.host.name, e.received, t.data.len, t.index });
             }
