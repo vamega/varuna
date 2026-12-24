@@ -74,6 +74,8 @@ pub const AddOptions = struct {
     name: []const u8 = "",
     /// Add the torrent without starting it.
     stopped: bool = false,
+    /// Believe that the files are complete and right. See `skipCheck`.
+    skip_checking: bool = false,
     sequential_download: bool = false,
     first_last_piece_prio: bool = false,
     top_of_queue: bool = false,
@@ -913,6 +915,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.stopped_by_user = options.stopped;
                 session.sequential_download = options.sequential_download;
                 session.first_last_piece_prio = options.first_last_piece_prio;
+                if (options.skip_checking) try session.skipCheck();
                 try self.sessions.put(hash, session);
                 errdefer _ = self.sessions.remove(hash);
                 _ = try self.queue_manager.addTorrent(session.info_hash_hex);

@@ -77,6 +77,7 @@ canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJ
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
 cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
 carrier-network-is-public	src.root	net.address.test.local addresses are known in every form
+checked-piece-checked-again	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
 checking-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 choking-peer-keeps-piece	tests.all	peer_rules_test.test.a peer that waits gets the block of one that leaves or chokes us
 chunk-ends-with-its-piece	src.root	io.http_chunked.test.chunked bodies decode the same however they are split
@@ -152,6 +153,7 @@ existing-files-check-forgotten	tests.all	restore_test.test.a kill during an add 
 existing-files-not-checked	tests.all	restore_test.test.a torrent added again at another path has only the pieces that are there
 exit-asks-for-more-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
 exit-drops-late-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
+exit-waits-for-dead-checks	src.root	io.seed_handler.test.the end of the event loop does not wait for a check that ended with the hasher
 failed-move-forgets-moved-files	tests.all	restore_test.test.a move that stops halfway can be finished or undone
 failed-piece-not-released	tests.all	peer_rules_test.test.a piece that fails its hash is downloaded again
 failed-rearm-lost	tests.all	io_backend_parity_test.test.an operation whose rearm fails ends with the error
@@ -162,6 +164,7 @@ failed-web-seed-run-goes-on	tests.all	web_seed_files_test.test.what a web seed f
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
 file-pool-cancels-wrong-operation	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
 file-pool-queue-bounded	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
+files-created-before-skip-is-forgotten	tests.all	restore_test.test.no file is created until the database knows that skip_checking is dropped
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
 followers-of-read-forgotten	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
@@ -323,6 +326,7 @@ ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
 recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop while the hasher holds a recheck piece
 recheck-forgets-written-pieces	tests.all	disk_failure_test.test.a recheck keeps what was downloaded before it and during it
+recheck-keeps-pieces-unchecked	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
 redirect-gives-cookie-to-others	tests.all	redirects_test.test.a redirected request keeps its headers, but not its cookie on another server
 redirect-home-over-an-open-connection	tests.all	redirects_test.test.a public server cannot send us to the home network
 redirect-into-the-home-network	tests.all	redirects_test.test.a public server cannot send us to the home network
@@ -365,10 +369,14 @@ serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verifi
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
+short-unchecked-file-is-disk-error	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
 silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent tracker holds up nobody but itself
 silent-tracker-takes-all-slots	src.root	io.request_queue.test.servers take turns, and a silent one gets one request
 silent-utp-peer-keeps-slot	src.root	io.utp_handler.test.a uTP peer that connects and says nothing loses its slot
 simultaneous-mappings-leak	tests.all	io_backend_parity_test.test.two first reads of a file leave one mapping
+skip-checking-ignored	tests.all	api_endpoints_test.test.torrents/add takes skip_checking for torrent files, and ignores it for magnet links
+skip-checking-with-missing-files	tests.all	restore_test.test.skip_checking is ignored if a file is missing or too short
+skip-checking-without-hashes	tests.all	restore_test.test.a v2 torrent without the hashes of its pieces is checked in spite of skip_checking
 small-dht-bootstraps-all-the-time	tests.all	dht_few_nodes_test.test.a DHT with less than eight nodes is searched, and is not asked for more all the time
 small-dht-never-searched	tests.all	dht_few_nodes_test.test.a DHT with less than eight nodes is searched, and is not asked for more all the time
 smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
@@ -426,6 +434,9 @@ tracker-requests-in-one-pass	src.root	daemon.session_manager.test.torrents that 
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
+unchecked-piece-sent-at-once	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
+unchecked-pieces-not-restored	tests.all	restore_test.test.a torrent added with skip_checking seeds at once and checks each piece before the first upload
+unchecked-pieces-not-saved	tests.all	restore_test.test.a torrent added with skip_checking seeds at once and checks each piece before the first upload
 unchoke-slowest	src.root	io.peer_policy.test.recalculateUnchokes unchokes top peers by download speed
 undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 unloadable-torrent-changed	tests.all	api_endpoints_test.test.a torrent that cannot be loaded refuses changes, but not those of all torrents
@@ -535,4 +546,6 @@ web-seed-v2-pieces-as-v1	tests.all	received_once_test.test.a web seed gives the 
 web-seed-whole-file-refused	src.root	io.web_seed_handler.test.web seed fake server may ignore the Range of a whole file
 webseed-skip-hash	src.root	io.web_seed_handler.test.a corrupt piece from a web seed is not written
 wrong-piece-shared-again	src.root	io.peer_policy.test.a piece that was wrong is not shared the next time
+wrong-unchecked-piece-forgotten	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
+wrong-unchecked-piece-sent	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
 wrong-web-seed-asked-at-once	tests.all	web_seed_files_test.test.a web seed with wrong bytes is asked less and less

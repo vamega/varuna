@@ -11,6 +11,9 @@ const Layout = @import("../torrent/layout.zig").Layout;
 const LayoutSpan = Layout.Span;
 const utp_handler = @import("utp_handler.zig");
 const disk_io = @import("disk_io.zig");
+const peer_policy = @import("peer_policy.zig");
+const Hasher = @import("hasher.zig").Hasher;
+const TorrentContext = @import("types.zig").TorrentContext;
 
 // ── Piece upload (seed mode) ─────────────────────────
 
@@ -380,7 +383,7 @@ fn ReadSpanDone(comptime EL: type) type {
 }
 
 /// Called once per span. When the last span is done the block
-/// is sent, or dropped if any span could not be read.
+/// is sent or checked, or dropped if any span could not be read.
 fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
     const entry = &self.pending_reads.items[idx];
@@ -388,15 +391,68 @@ fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     entry.spans_remaining -= 1;
     if (entry.spans_remaining > 0) return;
 
-    const pending = self.pending_reads.swapRemove(idx);
-    if (pending.read_failed or self.getTorrentContext(pending.torrent_id) == null) {
-        self.releasePieceBuffer(pending.piece_buffer);
-        var i: usize = 0;
-        while (i < self.read_followers.items.len) {
-            if (self.read_followers.items[i].read_id == read_id) _ = self.read_followers.swapRemove(i) else i += 1;
-        }
-        return;
+    const tc = self.getTorrentContext(entry.torrent_id) orelse return dropRead(self, read_id);
+    if (entry.read_failed) return dropRead(self, read_id);
+    if (tc.unchecked) |unchecked| if (unchecked.pieces.has(entry.piece_index)) return startCheck(self, tc, entry);
+    answerRead(self, read_id);
+}
+
+/// Compare the piece with its hash before a peer gets any of it. Its requests
+/// wait with the read.
+fn startCheck(self: anytype, tc: *TorrentContext, read: anytype) void {
+    const read_id = read.read_id;
+    // `deinit` takes the hasher down, while reads still end.
+    if (self.is_deiniting) return dropRead(self, read_id);
+    const hash, var options = peer_policy.expectedHash(tc, read.piece_index) orelse {
+        tc.unchecked.?.markWrong(read.piece_index);
+        return dropRead(self, read_id);
+    };
+    options.read_id = read_id;
+    const size = tc.session.?.layout.pieceSize(read.piece_index) catch unreachable; // it was read
+    const piece = read.piece_buffer.buf[0..size];
+    const hasher = self.hasher orelse return takeCheck(self, read_id, Hasher.check(piece, hash, options));
+    read.is_checking = true;
+    // The result can be there before this returns, but nobody takes it yet.
+    hasher.submitVerifyEx(0, read.piece_index, piece, hash, read.torrent_id, options) catch dropRead(self, read_id);
+}
+
+/// The hasher is done with the piece of this read.
+pub fn takeCheck(self: anytype, read_id: u32, check: storage.verify.Check) void {
+    const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
+    const read = &self.pending_reads.items[idx];
+    const tc = self.getTorrentContext(read.torrent_id) orelse return dropRead(self, read_id);
+    if (check.is_contradiction) {
+        peer_policy.stopContradictoryTorrent(self, read.torrent_id, read.piece_index);
+        return dropRead(self, read_id);
     }
+    // A check of the whole torrent may have ended this meanwhile.
+    if (tc.unchecked) |unchecked| {
+        if (check.valid) unchecked.markRight(read.piece_index) else unchecked.markWrong(read.piece_index);
+    }
+    if (check.valid) answerRead(self, read_id) else dropRead(self, read_id);
+}
+
+/// Forget the checks that the hasher took with it.
+pub fn dropChecks(self: anytype) void {
+    var i = self.pending_reads.items.len;
+    while (i > 0) {
+        i -= 1;
+        // Dropping a read moves the last one to its place.
+        if (self.pending_reads.items[i].is_checking) dropRead(self, self.pending_reads.items[i].read_id);
+    }
+}
+
+fn dropRead(self: anytype, read_id: u32) void {
+    const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
+    self.releasePieceBuffer(self.pending_reads.swapRemove(idx).piece_buffer);
+    var i: usize = 0;
+    while (i < self.read_followers.items.len) {
+        if (self.read_followers.items[i].read_id == read_id) _ = self.read_followers.swapRemove(i) else i += 1;
+    }
+}
+
+fn answerRead(self: anytype, read_id: u32) void {
+    const pending = self.pending_reads.swapRemove(findPendingSeedReadIndex(self.pending_reads.items, read_id).?);
 
     // Update cache
     if (self.cached_piece_buffer) |old| {
@@ -624,6 +680,93 @@ test "findPendingSeedReadIndex matches by unique read id" {
     try std.testing.expectEqual(@as(?usize, 0), findPendingSeedReadIndex(reads[0..], 11));
     try std.testing.expectEqual(@as(?usize, 1), findPendingSeedReadIndex(reads[0..], 12));
     try std.testing.expectEqual(@as(?usize, null), findPendingSeedReadIndex(reads[0..], 99));
+}
+
+test "a v2 piece that nobody checked is sent only if its hash is right" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const SimEventLoop = @import("event_loop.zig").EventLoopOf(SimIO);
+    const Session = @import("../torrent/session.zig").Session;
+    const Bitfield = @import("../bitfield.zig").Bitfield;
+    const UncheckedPieces = @import("unchecked_pieces.zig").UncheckedPieces;
+    const allocator = std.testing.allocator;
+    const root = @import("../torrent/merkle.zig").pieceHash("hello", 1);
+    const wrong_root: [32]u8 = @splat('r');
+
+    for ([_]bool{ true, false }) |is_right| for ([_]bool{ true, false }) |has_hasher| {
+        const metainfo = try std.mem.concat(allocator, u8, &.{
+            "d4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:", if (is_right) &root else &wrong_root,
+            "eee12:meta versioni2e4:name1:a12:piece lengthi32768eee",
+        });
+        defer allocator.free(metainfo);
+        const session = try Session.load(allocator, metainfo, "/tmp");
+        defer session.deinit(allocator);
+        var complete = try Bitfield.init(allocator, 1);
+        defer complete.deinit(allocator);
+        try complete.set(0);
+        var unchecked: UncheckedPieces = .{ .pieces = try Bitfield.init(allocator, 1) };
+        defer unchecked.pieces.deinit(allocator);
+        try unchecked.pieces.set(0);
+
+        var el = SimEventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0) catch |err|
+            return if (err == error.SystemResources) error.SkipZigTest else err;
+        defer el.deinit();
+        if (has_hasher) el.hasher = try Hasher.simInit(allocator, 0);
+        try el.io.setFileBytes(50, "hello");
+        const torrent_id = try el.addTorrentContext(.{
+            .session = &session,
+            .shared_fds = &.{50},
+            .complete_pieces = &complete,
+            .unchecked = &unchecked,
+            .info_hash = session.metainfo.info_hash,
+            .peer_id = @splat('p'),
+        });
+        el.peers[0].torrent_id = torrent_id;
+
+        // The second request waits with the first one.
+        var request: [12]u8 = @splat(0);
+        std.mem.writeInt(u32, request[8..12], 5, .big);
+        servePieceRequest(&el, 0, &request);
+        servePieceRequest(&el, 0, &request);
+        for (0..8) |_| try el.tick();
+        try std.testing.expectEqual(is_right, el.cached_piece != null);
+        try std.testing.expectEqual(@as(?u32, if (is_right) null else 0), unchecked.wrong_piece);
+        try std.testing.expectEqual(@as(u32, @intFromBool(!is_right)), unchecked.pieces.count);
+        try std.testing.expectEqual(0, el.pending_reads.items.len + el.read_followers.items.len);
+    };
+}
+
+test "the end of the event loop does not wait for a check that ended with the hasher" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const SimEventLoop = @import("event_loop.zig").EventLoopOf(SimIO);
+    const allocator = std.testing.allocator;
+    var el = SimEventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0) catch |err|
+        return if (err == error.SystemResources) error.SkipZigTest else err;
+    el.hasher = try Hasher.simInit(allocator, 0);
+    el.hasher.?.simInner().?.setFaults(.{ .verify_result_delay_ticks_min = 1000, .verify_result_delay_ticks_max = 1000 });
+    const buffer = try el.createPieceBuffer(4);
+    try el.pending_reads.append(allocator, .{
+        .read_id = 1,
+        .torrent_id = 0,
+        .slot = 0,
+        .slot_generation = 0,
+        .piece_index = 0,
+        .block_offset = 0,
+        .block_length = 4,
+        .piece_buffer = buffer,
+        .spans_remaining = 0,
+        .is_checking = true,
+    });
+    try el.hasher.?.submitVerifyEx(0, 0, buffer.buf, @splat(0), 0, .{ .read_id = 1 });
+    // A real ring would block for ever.
+    var ticks: u32 = 0;
+    el.io.pre_tick_ctx = &ticks;
+    el.io.pre_tick_hook = struct {
+        fn count(_: *SimIO, ctx: ?*anyopaque) void {
+            @as(*u32, @ptrCast(@alignCast(ctx.?))).* += 1;
+        }
+    }.count;
+    el.deinit();
+    try std.testing.expect(ticks < 1000);
 }
 
 test "the last block of a v2 file is served with its padding" {

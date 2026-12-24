@@ -9,7 +9,7 @@ const std = @import("std");
 const piece_sets = @import("piece_sets.zig");
 const sqlite = @import("sqlite3.zig");
 
-pub const version = 4;
+pub const version = 5;
 
 /// Several connections write to this file. Without a timeout, a write that
 /// meets another one fails at once, and the caller loses it.
@@ -66,8 +66,11 @@ fn upgrade(db: *sqlite.Db) !void {
         sqlite.exec(db, "ALTER TABLE torrents ADD COLUMN dht_searched_on INTEGER NOT NULL DEFAULT 0") catch return error.SqliteSchemaFailed;
     }
     if (found < 4) sqlite.exec(db, suspect_files) catch return error.SqliteSchemaFailed;
-    comptime std.debug.assert(version == 4);
-    sqlite.exec(db, "PRAGMA user_version = 4") catch return error.SqliteSchemaFailed;
+    if (found < 5) {
+        sqlite.exec(db, "ALTER TABLE torrents ADD COLUMN unchecked_pieces BLOB NOT NULL DEFAULT x''") catch return error.SqliteSchemaFailed;
+    }
+    comptime std.debug.assert(version == 5);
+    sqlite.exec(db, "PRAGMA user_version = 5") catch return error.SqliteSchemaFailed;
     sqlite.exec(db, "COMMIT") catch return error.SqliteSchemaFailed;
 }
 

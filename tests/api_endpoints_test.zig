@@ -461,6 +461,49 @@ test "a torrent that goes while a list is made does not spoil the list" {
     }
 }
 
+test "torrents/add takes skip_checking for torrent files, and ignores it for magnet links" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+
+    for ([_]struct { field: []const u8, skips: bool }{
+        .{ .field = "", .skips = false },
+        .{ .field = "--b\r\nContent-Disposition: form-data; name=\"skip_checking\"\r\n\r\nfalse\r\n", .skips = false },
+        .{ .field = "--b\r\nContent-Disposition: form-data; name=\"skip_checking\"\r\n\r\ntrue\r\n", .skips = true },
+    }) |case| {
+        const body = try std.mem.concat(std.testing.allocator, u8, &.{
+            "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n",
+            "d4:infod6:lengthi4e4:name2:aa12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\nmagnet:?xt=urn:btih:c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4\r\n",
+            case.field,
+            "--b\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n--b--\r\n",
+        });
+        defer std.testing.allocator.free(body);
+        const response = ctx.handler.handle(std.testing.allocator, .{
+            .method = "POST",
+            .path = "/api/v2/torrents/add",
+            .content_type = "multipart/form-data; boundary=b",
+            .body = body,
+            .cookie_sid = &ctx.sid,
+        });
+        defer if (response.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(200, response.status);
+        try std.testing.expectEqual(2, ctx.sm.sessions.count());
+        var iter = ctx.sm.sessions.valueIterator();
+        while (iter.next()) |session| {
+            try std.testing.expectEqual(case.skips and !session.*.is_magnet, session.*.unchecked != null);
+        }
+        const hashes = try ctx.sm.listTorrents(std.testing.allocator);
+        defer std.testing.allocator.free(hashes);
+        for (hashes) |*hash| try ctx.sm.removeTorrent(hash);
+    }
+}
+
 test "many torrents in one request are added a few at a time" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;

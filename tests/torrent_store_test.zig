@@ -87,6 +87,7 @@ const full: Torrent = .{
     .error_message = "disk full",
     .needs_recheck = true,
     .unverified_pieces = "\x00\x80\x01",
+    .unchecked_pieces = "\x00\x40\x02",
     .files_created = true,
     .sequential_download = true,
     .first_last_piece_prio = true,
@@ -278,6 +279,7 @@ test "the end of a check replaces the pieces and settles the doubt" {
     var torrent = simple(1);
     torrent.needs_recheck = true;
     torrent.unverified_pieces = "\x40";
+    torrent.unchecked_pieces = "\x80";
     try testing.expect(torrent.mustBypassPageCache());
     try store.apply(&.{ add(torrent), .{ .pieces_added = .{ .info_hash = hash(1), .pieces = &.{ 0, 2 } } } });
     try store.apply(&.{.{ .pieces_checked = .{ .info_hash = hash(1), .pieces = &.{ 1, 2 } } }});
@@ -363,7 +365,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(4, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(5, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -412,7 +414,7 @@ test "DHT searches are saved, also in a database from before that" {
         defer store.close();
         try store.apply(&.{ add(simple(1)), add(simple(2)) });
     }
-    try fixture.sql("ALTER TABLE torrents DROP COLUMN dht_searched_on; DROP TABLE suspect_files; PRAGMA user_version = 2");
+    try fixture.sql("ALTER TABLE torrents DROP COLUMN dht_searched_on; ALTER TABLE torrents DROP COLUMN unchecked_pieces; DROP TABLE suspect_files; PRAGMA user_version = 2");
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
     try testing.expectEqualDeep(simple(1), try store.load(arena, hash(1)));

@@ -3,6 +3,7 @@
 //! and goes away.
 //!
 //! With a `Lie` it is a hostile peer instead, and it never gets better.
+//! With `takes` it has nothing, and downloads.
 
 const std = @import("std");
 const varuna = @import("varuna");
@@ -63,6 +64,8 @@ pub const Seed = struct {
     wrong: u8 = 0,
     /// It also gives wrong metadata for magnet links.
     wrong_metadata: bool = false,
+    /// It downloads from the daemons that it dials.
+    takes: bool = false,
     /// It tells every daemon about this peer, also for private torrents.
     rumour: ?Rumour = null,
 
@@ -145,6 +148,9 @@ const Connection = struct {
     metadata_id: u8 = 0,
     /// Changes when a choke drops the requests that were not answered.
     round: u32 = 0,
+    /// The pieces that the daemon has, and those of which it sent something.
+    offered: std.DynamicBitSetUnmanaged = .{},
+    took: std.DynamicBitSetUnmanaged = .{},
     /// How often this connection was asked for each block (piece and offset).
     asked: std.AutoHashMapUnmanaged([2]u32, u32) = .empty,
 
@@ -344,6 +350,12 @@ const Connection = struct {
                 ext.print(gpa, "d1:md11:ut_metadatai3e6:ut_pexi{d}ee13:metadata_sizei{d}e1:pi{d}ee", .{ pex_id, t.info.len, port }) catch @panic("OOM");
                 self.message(20, ext.items);
             }
+            if (self.seed.takes) {
+                self.offered = std.DynamicBitSetUnmanaged.initEmpty(gpa, t.pieceCount()) catch @panic("OOM");
+                self.took = std.DynamicBitSetUnmanaged.initEmpty(gpa, t.pieceCount()) catch @panic("OOM");
+                self.message(2, &.{});
+                return 68;
+            }
             self.bitfield(t);
             if (self.seed.rumour != null) self.later(w.between(0, 10 * sec), .rumour);
             switch (self.seed.lie) {
@@ -393,10 +405,44 @@ const Connection = struct {
                 if (body.len != 48) self.broken("hash request with {d} bytes", .{body.len});
                 if (self.seed.lie != .promises) self.later(w.between(ms, self.seed.delay), .{ .hashes = body[0..48].* });
             },
-            0, 1, 4, 5, 7, 8, 9, 14, 15, 16, 17, 22, 23 => {},
+            1 => if (self.seed.takes) self.askForPieces(t),
+            4 => if (self.seed.takes) self.offered.set(std.mem.readInt(u32, body[0..4], .big)),
+            5 => if (self.seed.takes) for (0..t.pieceCount()) |i| {
+                if (body[i / 8] & @as(u8, 0x80) >> @intCast(i % 8) != 0) self.offered.set(i);
+            },
+            7 => self.checkBlock(t, body),
+            0, 8, 9, 14, 15, 16, 17, 22, 23 => {},
             else => |id| self.broken("message with id {d}", .{id}),
         }
         return 4 + len;
+    }
+
+    /// One block of each piece is enough: the daemon reads and checks whole
+    /// pieces. A choke drops these requests, and the next unchoke repeats them.
+    fn askForPieces(self: *Connection, t: *const Torrent) void {
+        for (0..t.pieceCount()) |i| {
+            if (!self.offered.isSet(i) or self.took.isSet(i)) continue;
+            const len = t.piece(@intCast(i)).len;
+            const begin = self.seed.world.between(0, (len - 1) / 16384) * 16384;
+            var request: [12]u8 = undefined;
+            for ([_]usize{ i, begin, @min(16384, len - begin) }, 0..) |n, k| std.mem.writeInt(u32, request[4 * k ..][0..4], @intCast(n), .big);
+            self.message(6, &request);
+        }
+    }
+
+    fn checkBlock(self: *Connection, t: *const Torrent, body: []const u8) void {
+        const w = self.seed.world;
+        // The noise of a hostile peer has requests in it.
+        if ((!self.seed.takes and self.seed.lie == .none) or body.len < 8) self.broken("a block that nobody asked for", .{});
+        const index = std.mem.readInt(u32, body[0..4], .big);
+        const begin = std.mem.readInt(u32, body[4..8], .big);
+        if (index >= t.pieceCount() or begin + body.len - 8 > t.piece(index).len) self.broken("a block outside piece {d}", .{index});
+        const ip = self.tcp.remote_ip;
+        if (!std.mem.eql(u8, t.piece(index)[begin..][0 .. body.len - 8], body[8..]))
+            w.fail("bad-block-sent", "{d}.{d}.{d}.{d} sent wrong bytes of torrent {d}, piece {d}, offset {d}", .{ ip[0], ip[1], ip[2], ip[3], t.index, index, begin });
+        if (!self.seed.takes) return;
+        self.took.set(index);
+        w.count(.blocks_taken);
     }
 
     fn extended(self: *Connection, t: *Torrent, id: u8, payload: []const u8) void {

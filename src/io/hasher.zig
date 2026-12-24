@@ -65,6 +65,8 @@ pub const RealHasher = struct {
         is_recheck: bool = false,
         /// See `EventLoop.slot_generations`.
         slot_generation: u16 = 0,
+        /// For the check of a read, see `seed_handler`. It keeps `piece_buf`.
+        read_id: u32 = 0,
     };
 
     pub const Result = struct {
@@ -79,6 +81,8 @@ pub const RealHasher = struct {
         is_recheck: bool = false,
         /// See `EventLoop.slot_generations`.
         slot_generation: u16 = 0,
+        /// For the check of a read, see `seed_handler`. It keeps `piece_buf`.
+        read_id: u32 = 0,
     };
 
     /// Hashes of the tree of a file (BEP 52) from what is on the disk. The files
@@ -153,7 +157,7 @@ pub const RealHasher = struct {
         self.allocator.free(self.threads);
 
         for (self.pending_jobs.items) |job| {
-            self.allocator.free(job.piece_buf);
+            if (job.read_id == 0) self.allocator.free(job.piece_buf);
         }
         self.pending_jobs.deinit(self.allocator);
 
@@ -169,7 +173,7 @@ pub const RealHasher = struct {
         // Losing the verified data on disk is acceptable in shutdown;
         // leaking the buffer is not.
         for (self.completed_results.items) |result| {
-            self.allocator.free(result.piece_buf);
+            if (result.read_id == 0) self.allocator.free(result.piece_buf);
         }
         self.completed_results.deinit(self.allocator);
 
@@ -193,6 +197,8 @@ pub const RealHasher = struct {
         is_recheck: bool = false,
         /// See `EventLoop.slot_generations`.
         slot_generation: u16 = 0,
+        /// For the check of a read, see `seed_handler`. It keeps `piece_buf`.
+        read_id: u32 = 0,
     };
 
     /// Submit a piece for background SHA verification.
@@ -231,6 +237,7 @@ pub const RealHasher = struct {
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
             .slot_generation = opts.slot_generation,
+            .read_id = opts.read_id,
         };
 
         if (self.isInline()) {
@@ -250,6 +257,7 @@ pub const RealHasher = struct {
                 .torrent_id = job.torrent_id,
                 .is_recheck = job.is_recheck,
                 .slot_generation = job.slot_generation,
+                .read_id = job.read_id,
             });
             if (self.waker) |waker| waker.wake();
             return;
@@ -394,11 +402,12 @@ pub const RealHasher = struct {
                 .torrent_id = job.torrent_id,
                 .is_recheck = job.is_recheck,
                 .slot_generation = job.slot_generation,
+                .read_id = job.read_id,
             }) catch {
                 // OOM: free the piece buffer to avoid leaking it. The piece
                 // will appear stuck in-progress; the peer timeout mechanism
                 // will eventually reclaim it, but at least we don't leak memory.
-                self.allocator.free(job.piece_buf);
+                if (job.read_id == 0) self.allocator.free(job.piece_buf);
                 std.log.err("hasher: OOM appending result for piece {d}, buffer freed", .{job.piece_index});
                 self.result_mutex.unlock();
                 _ = self.in_flight.fetchSub(1, .acq_rel);
@@ -580,12 +589,12 @@ pub const SimHasher = struct {
         // Mirror RealHasher's defensive cleanup: free EVERY
         // outstanding piece_buf in case shutdown beat the EL drain.
         for (self.completed_results.items) |result| {
-            self.allocator.free(result.piece_buf);
+            if (result.read_id == 0) self.allocator.free(result.piece_buf);
         }
         self.completed_results.deinit(self.allocator);
 
         for (self.delayed_results.items) |delayed| {
-            self.allocator.free(delayed.result.piece_buf);
+            if (delayed.result.read_id == 0) self.allocator.free(delayed.result.piece_buf);
         }
         self.delayed_results.deinit(self.allocator);
 
@@ -643,6 +652,7 @@ pub const SimHasher = struct {
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
             .slot_generation = opts.slot_generation,
+            .read_id = opts.read_id,
         };
         const outcome = RealHasher.computeOutcome(job);
         const result = RealHasher.Result{
@@ -655,6 +665,7 @@ pub const SimHasher = struct {
             .torrent_id = torrent_id,
             .is_recheck = opts.is_recheck,
             .slot_generation = opts.slot_generation,
+            .read_id = opts.read_id,
         };
 
         const delay_ticks = self.verifyResultDelayTicks();

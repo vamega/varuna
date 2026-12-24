@@ -30,6 +30,9 @@ const Cell = struct {
     restart: bool = false,
     /// varuna shows its pieces one by one.
     super_seeding: bool = false,
+    /// varuna gets its torrent with skip_checking=true. With one damaged piece,
+    /// the leecher must get all others, and that one after a repair.
+    unchecked: enum { no, right, damaged } = .no,
     /// Why the cell fails today.
     known_bug: ?checks.KnownBug = null,
 };
@@ -68,11 +71,19 @@ const cells = [_]Cell{
     .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off },
     .{ .name = "seed-super", .varuna = .seeds, .super_seeding = true, .restart = true },
     .{ .name = "seed-super-utp", .varuna = .seeds, .super_seeding = true, .restart = true, .transport = .utp },
+    .{ .name = "seed-unchecked", .varuna = .seeds, .unchecked = .right, .restart = true },
+    .{ .name = "seed-unchecked-v2", .varuna = .seeds, .unchecked = .right, .version = .v2 },
+    .{ .name = "seed-unchecked-hybrid", .varuna = .seeds, .unchecked = .right, .version = .hybrid },
+    .{ .name = "seed-unchecked-damaged", .varuna = .seeds, .unchecked = .damaged },
 };
 
 /// A transfer without a problem takes about 4 s at qBittorrent's speed limit. The
 /// first number is the longest wait for any progress, the second for all of it.
 const stall_seconds = 25;
+/// After a check that found a wrong piece varuna drops its peers, because it
+/// cannot take back that it has the piece. Both sides wait up to 60 s before
+/// they connect again.
+const stall_seconds_after_check = 90;
 const transfer_timeout_seconds = 180;
 /// When to print what both sides know while nothing moves. A stalled connection may
 /// close itself long before the test gives up. The first one is left out until
@@ -224,7 +235,11 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     // The seeder first, so that its announce is there for the leecher.
     switch (cell.varuna) {
         .seeds => {
-            try node.addAndCheck(fixture, 1);
+            if (cell.unchecked == .damaged) try Fixture.damage(shell, node.data_dir, isDamaged);
+            if (cell.unchecked == .no) try node.addAndCheck(fixture, 1) else {
+                try node.addUnchecked(fixture);
+                try node.waitForProgress(1, 30);
+            }
             if (cell.super_seeding) try node.post("/api/v2/torrents/setSuperSeeding", try shell.fmt("hashes={s}&value=true", .{node.info_hash}));
             if (cell.source == .magnet) try qbt.addMagnet(magnet) else try qbt.addTorrent(torrent);
         },
@@ -245,8 +260,10 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         },
     }
 
+    const longest_stall: f64 = if (cell.unchecked == .damaged) stall_seconds_after_check else stall_seconds;
     const begin = Shell.nowSeconds();
     var restarted = false;
+    var repaired = false;
     var next_report: f64 = 0;
     var best_progress: f64 = 0;
     var last_change = begin;
@@ -278,6 +295,22 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             best_progress = 0;
             reports = 1;
         }
+        if (cell.unchecked == .damaged and !repaired and progress > 0.9) {
+            const ours = try node.progress();
+            const snapshots = try harness.apiTorrentSnapshots(shell, node.config.ports.api, node.sid);
+            defer harness.freeSnapshots(shell.allocator, snapshots);
+            const state = snapshots[0].state;
+            if (ours < 1 and @abs(ours - progress) < 1e-4 and !std.mem.startsWith(u8, state, "checking")) {
+                std.debug.print("both have {d:.4}; repairing the damaged piece\n", .{ours});
+                // It counts a piece with a wrong hash as wasted.
+                const wasted = harness.jsonU64((try qbt.get(try shell.fmt("/api/v2/torrents/properties?hash={s}", .{(try qbt.torrent()).hash}))).object.get("total_wasted"));
+                if (wasted >= Fixture.piece_length) return error.GotDamagedPiece;
+                try fixture.repair(shell, node.data_dir);
+                try node.post("/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{node.info_hash}));
+                try node.waitForProgress(1, 30);
+                repaired = true;
+            }
+        }
         const now = Shell.nowSeconds();
         if (progress > best_progress) {
             best_progress = progress;
@@ -288,12 +321,12 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             printState(shell, &qbt, &node, &.{peers_question});
             reports += 1;
         }
-        if (now - last_change > stall_seconds or now - begin > transfer_timeout_seconds) {
+        if (now - last_change > longest_stall or now - begin > transfer_timeout_seconds) {
             std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
             node.process.?.printLogs();
             qbt.process.printLogs();
             printState(shell, &qbt, &node, &.{ "torrents/trackers?", peers_question });
-            return if (now - last_change > stall_seconds) error.Stalled else error.Timeout;
+            return if (now - last_change > longest_stall) error.Stalled else error.Timeout;
         }
         thread.sleep(20 * std.time.ns_per_ms);
     }
@@ -308,6 +341,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     }
     try fixture.expectIn(shell, if (cell.varuna == .seeds) qbt.data_dir else node.data_dir);
     if (!qbt.saw_expected_peer) return error.ProtocolNotObserved;
+    if (cell.unchecked == .damaged and !repaired) return error.DamageNotFound;
     if (cell.restart and !restarted) return error.FinishedBeforeRestart;
     try expectCounts(&qbt, &node, cell);
 }
@@ -317,6 +351,8 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
 /// a third again.
 fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
     const size = Fixture.total_size;
+    // What was on its way when varuna ended the connection is sent again.
+    const loses_blocks = cell.restart or cell.unchecked == .damaged;
     // Both clients publish their counts a moment after the last block. A count
     // that still rises passes through the right value, so wait until it stands.
     const deadline = Shell.nowSeconds() + 30;
@@ -328,7 +364,7 @@ fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
         const now: [2]u64 = .{ theirs_moved, ours_moved };
         const stands = std.mem.eql(u64, &now, &before);
         before = now;
-        const good = stands and isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or cell.restart);
+        const good = stands and isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or loses_blocks);
         const is_late = Shell.nowSeconds() > deadline;
         if (good or is_late or (stands and theirs_moved > size)) {
             std.debug.print("bytes moved: payload {d}, qBittorrent counted {d}, varuna counted {d}\n", .{ size, theirs_moved, ours_moved });
@@ -337,6 +373,10 @@ fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
         }
         thread.sleep(2 * std.time.ns_per_s);
     }
+}
+
+fn isDamaged(piece: u64) bool {
+    return piece == 200;
 }
 
 fn isAbout(count: u64, size: u64) bool {
@@ -611,6 +651,8 @@ const Client = struct {
             if (harness.jsonU64(object.get("downloaded")) + harness.jsonU64(object.get("uploaded")) == 0) continue;
             const connection = object.get("connection").?.string;
             const flags = object.get("flags").?.string;
+            // It connects again. The counts are still those of the last connection.
+            if (cell.unchecked == .damaged and flags.len == 0) continue;
             // Not at the end: then it has seen everything.
             if (cell.super_seeding and (try self.torrent()).progress < 0.9 and harness.jsonFloat(object.get("progress")) > 0.95) return error.PeerLooksComplete;
             const is_utp = std.mem.indexOf(u8, flags, "P") != null;

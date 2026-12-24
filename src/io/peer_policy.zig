@@ -13,6 +13,7 @@ const protocol = @import("protocol.zig");
 const Hasher = @import("hasher.zig").Hasher;
 const utp_handler = @import("utp_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
+const seed_handler = @import("seed_handler.zig");
 const have = @import("have.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
 const disk_io = @import("disk_io.zig");
@@ -969,9 +970,10 @@ pub fn promoteNextPieceOrMarkIdle(self: anytype, slot: u16) void {
 
 /// What the hasher needs to check a piece.
 pub fn expectedHash(tc: *const TorrentContext, piece_index: u32) ?struct { [20]u8, Hasher.VerifyOptions } {
-    const layout = &(tc.session orelse return null).layout;
+    const session = tc.session orelse return null;
+    const layout = &session.layout;
     if (layout.version != .v2) {
-        const v1_hash = (layout.pieceHash(piece_index) catch return null)[0..20].*;
+        const v1_hash = session.pieceHash(piece_index) catch return null;
         const v2_hash = (if (layout.version == .hybrid) layout.v2PieceHash(piece_index) catch null else null) orelse
             return .{ v1_hash, .{} };
         return .{
@@ -1190,6 +1192,10 @@ pub fn processHashResults(self: anytype) void {
     const h = self.hasher orelse return;
     const results = h.drainResultsInto(&self.hash_result_swap);
     for (results) |result| {
+        if (result.read_id != 0) {
+            seed_handler.takeCheck(self, result.read_id, .{ .valid = result.valid, .is_contradiction = result.is_contradiction });
+            continue;
+        }
         // Route recheck results to the correct async recheck state machine
         if (result.is_recheck) {
             var found = false;

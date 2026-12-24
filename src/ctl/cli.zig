@@ -64,7 +64,7 @@ const rid = Option{ .flag = "--rid", .param = "rid", .default = "0" };
 
 pub const commands = [_]Command{
     .{ .name = "list", .help = "list all torrents", .method = .GET, .path = "/api/v2/torrents/info" },
-    .{ .name = "add", .args = "<torrent-file|magnet> [--save-path <dir>]", .help = "add a torrent (also: --magnet <uri>)", .path = "/api/v2/torrents/add", .params = &.{""}, .min_args = 0, .options = &.{ .{ .flag = "--save-path" }, .{ .flag = "--magnet" } }, .build = buildAdd },
+    .{ .name = "add", .args = "<torrent-file|magnet> [--save-path <dir>] [--skip-checking]", .help = "add a torrent (also: --magnet <uri>); --skip-checking seeds complete files at once", .path = "/api/v2/torrents/add", .params = &.{""}, .min_args = 0, .options = &.{ .{ .flag = "--save-path" }, .{ .flag = "--magnet" }, .{ .flag = "--skip-checking", .on = "true" } }, .build = buildAdd },
     .{ .name = "status", .args = "<hash>", .help = "torrent details", .method = .GET, .path = "/api/v2/torrents/info", .params = hashes },
     .{ .name = "pause", .args = "<hash>", .help = "pause torrent", .path = "/api/v2/torrents/pause", .params = hashes },
     .{ .name = "resume", .args = "<hash>", .help = "resume torrent", .path = "/api/v2/torrents/resume", .params = hashes },
@@ -222,6 +222,7 @@ fn buildAdd(in: Input) !Request {
     var fields = std.ArrayList(Field).empty;
     if (magnet) |uri| try fields.append(in.arena, .{ "urls", uri });
     if (save_path) |dir| try fields.append(in.arena, .{ "savepath", dir });
+    if (in.options[2]) |value| try fields.append(in.arena, .{ "skip_checking", value });
     if (magnet != null) return request(in.arena, .POST, in.command.path, fields.items);
 
     if (in.args.len == 0) return error.MissingArgument;
@@ -305,6 +306,7 @@ test "each command builds its request" {
         .{ "add magnet:?xt=urn:btih:aa&dn=N&tr=http%3A%2F%2Ft", .POST, "/api/v2/torrents/add", "urls=magnet%3A%3Fxt%3Durn%3Abtih%3Aaa%26dn%3DN%26tr%3Dhttp%253A%252F%252Ft" },
         .{ "add --save-path /a+b&c --magnet magnet:?x", .POST, "/api/v2/torrents/add", "urls=magnet%3A%3Fx&savepath=%2Fa%2Bb%26c" },
         .{ "add file --save-path /a+b&c", .POST, "/api/v2/torrents/add?savepath=%2Fa%2Bb%26c", "AT&T:1.0.0.0-1.0.0.255\n" },
+        .{ "add --skip-checking file --save-path /a", .POST, "/api/v2/torrents/add?savepath=%2Fa&skip_checking=true", "AT&T:1.0.0.0-1.0.0.255\n" },
         .{ "add file", .POST, "/api/v2/torrents/add", "AT&T:1.0.0.0-1.0.0.255\n" },
         .{ "delete aa", .POST, "/api/v2/torrents/delete", "hashes=aa&deleteFiles=false" },
         .{ "delete --delete-files aa", .POST, "/api/v2/torrents/delete", "hashes=aa&deleteFiles=true" },

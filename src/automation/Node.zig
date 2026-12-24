@@ -71,6 +71,19 @@ pub fn add(self: *Node, fixture: Fixture) !void {
     try harness.apiPostTorrent(self.shell, self.config.ports.api, self.sid, fixture.torrent, save_path);
 }
 
+/// Adds the torrent as complete, without a check of the data on disk.
+pub fn addUnchecked(self: *Node, fixture: Fixture) !void {
+    const shell = self.shell;
+    try shell.exec(&.{
+        "curl",                                                                              "-sf",
+        "-b",                                                                                try shell.fmt("SID={s}", .{self.sid}),
+        "-F",                                                                                try shell.fmt("torrents=@{s}", .{fixture.torrent}),
+        "-F",                                                                                try shell.fmt("savepath={s}", .{self.data_dir}),
+        "-F",                                                                                "skip_checking=true",
+        try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/add", .{self.config.ports.api}),
+    }, .{});
+}
+
 /// Adds the torrent and checks the data that is already on disk.
 pub fn addAndCheck(self: *Node, fixture: Fixture, expected_progress: f64) !void {
     try self.add(fixture);

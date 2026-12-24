@@ -843,6 +843,10 @@ paths:
                   type: string
                 category:
                   type: string
+                skip_checking: &skip_checking
+                  type: string
+                  enum: ['true', 'false']
+                  description: Seed the existing files at once, and check each piece before it is sent for the first time. Has no effect on magnet links, or if a file is missing or too short.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -854,6 +858,7 @@ paths:
                   type: string
                 category:
                   type: string
+                skip_checking: *skip_checking
       responses:
         '200':
           content:
