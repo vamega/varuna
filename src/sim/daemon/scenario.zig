@@ -186,6 +186,7 @@ pub const Run = struct {
             .short_transfers = r.boolean(),
             .lossy_datagrams = r.boolean(),
             .slow_disk = r.boolean(),
+            .utp_loss = ([_]u8{ 0, 1, 3, 10 })[r.uintLessThan(usize, 4)],
         };
         w.onFail = report;
 
@@ -248,7 +249,12 @@ pub const Run = struct {
                 .encryption = encryption,
                 .pex = r.boolean(),
                 .listen_for_peers = r.uintLessThan(u8, 4) != 0,
-                .utp = false,
+                .transport = switch (r.uintLessThan(u8, 8)) {
+                    0...3 => .tcp_only,
+                    4 => .tcp_and_utp,
+                    5 => .utp_only,
+                    else => .{ .outgoing_tcp = false },
+                },
                 .queueing = r.uintLessThan(u8, 4) == 0,
                 .dht = if (self.dht != null) &Dht.first else &.{},
             }, options.db_dir);
@@ -1009,7 +1015,7 @@ pub const Run = struct {
         const t = self.torrents[w.rng().uintLessThan(usize, self.torrents.len)];
         if (d.running and !liar.connectedTo(d.host.ip, t)) {
             w.count(.dialed_in);
-            liar.dial(d.host.ip, daemon_mod.peer_port, t);
+            liar.dial(d.host.ip, daemon_mod.peer_port, t, if (d.settings.transport.incoming_utp and w.rng().boolean()) .utp else .tcp);
         }
         w.after(w.between(sec, 120 * sec), liar, dialIn);
     }
@@ -1190,6 +1196,8 @@ pub const Run = struct {
                 e.left_at = null;
                 e.present = true;
                 e.paused = stopped_now;
+                // A move that did not end yet leads to the other place.
+                e.old_path = if (std.mem.eql(u8, save_path, e.path)) e.next_path else e.path;
                 e.path = gpa.dupe(u8, save_path) catch @panic("OOM");
                 e.up_limit = @intCast(row.get("up_limit").?.integer);
                 const tags = row.get("tags").?.string;
@@ -1472,6 +1480,11 @@ pub const Run = struct {
             // A hostile peer may have dialed just now.
             for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free and p.event_loop.clock.now() - peer.last_activity > 120)
                 w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
+            if (p.event_loop.utp_manager) |m| for (0..m.connections.len) |i| {
+                const socket = m.getSocket(@intCast(i)) orelse continue;
+                if (varuna.io.utp_handler.findPeerByUtpSlot(p.event_loop, @intCast(i)) == null)
+                    w.fail("not-given-back", "{s}: a uTP connection to {f} belongs to no peer: {t}", .{ name, socket.remote_addr, socket.state });
+            };
             if (p.event_loop.active_torrent_ids.items.len != 0) w.fail("not-given-back", "{s}: the event loop has a torrent", .{name});
             if (p.sessions.tracker_executor) |x| for (x.slots) |*slot| {
                 if (slot.state != .free) w.fail("not-given-back", "{s}: an HTTP request slot is {s}", .{ name, @tagName(slot.state) });
@@ -1510,7 +1523,7 @@ fn report() void {
     std.debug.print("\n{d} daemons, {d} trackers, {d} seeds, {d} torrents{s}\n", .{
         self.daemons.len, self.trackers.len, self.seeds.len, self.torrents.len, if (self.quiet) ", no faults" else "",
     });
-    for (self.daemons) |d| std.debug.print("{s}: encryption {s}, PEX {}, listens {}, queueing {}\n", .{ d.host.name, @tagName(d.settings.encryption), d.settings.pex, d.settings.listen_for_peers, d.settings.queueing });
+    for (self.daemons) |d| std.debug.print("{s}: encryption {s}, PEX {}, listens {}, queueing {}, transport {}\n", .{ d.host.name, @tagName(d.settings.encryption), d.settings.pex, d.settings.listen_for_peers, d.settings.queueing, d.settings.transport.toBitfield() });
     for (self.liars, 0..) |s, i| {
         std.debug.print("{s}: {s}", .{ s.host.name, @tagName(s.lie) });
         if (s.wrong_metadata) std.debug.print(", wrong metadata", .{});

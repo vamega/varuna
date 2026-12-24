@@ -26,14 +26,14 @@ const turn_limit = 5 * sec;
 const exit_limit = 40 * sec;
 
 pub const api_port = 8080;
-pub const peer_port = 6881;
+pub const peer_port = World.peer_port;
 pub const save_root = "/data";
 
 pub const Settings = struct {
     encryption: varuna.crypto.mse.EncryptionMode = .preferred,
     /// The nodes to ask first. Without any, the DHT is off.
     dht: []const varuna.dht.bootstrap.BootstrapEntry = &.{},
-    utp: bool = false,
+    transport: varuna.config.TransportDisposition = .tcp_only,
     pex: bool = true,
     listen_for_peers: bool = true,
     queueing: bool = false,
@@ -120,6 +120,14 @@ pub const Daemon = struct {
         self.exit();
     }
 
+    fn listensForTcp(self: *const Daemon) bool {
+        return self.settings.listen_for_peers and self.settings.transport.incoming_tcp;
+    }
+
+    fn usesUtp(self: *const Daemon) bool {
+        return self.settings.transport.incoming_utp or self.settings.transport.outgoing_utp;
+    }
+
     fn setUp(self: *Daemon) !void {
         const w = self.world;
         const a = self.memory.allocator();
@@ -131,8 +139,8 @@ pub const Daemon = struct {
         el.encryption_mode = self.settings.encryption;
         el.port = peer_port;
         el.pex_enabled = self.settings.pex;
-        el.transport_disposition = if (self.settings.utp) .tcp_and_utp else .tcp_only;
-        el.transport_disposition.incoming_tcp = self.settings.listen_for_peers;
+        el.transport_disposition = self.settings.transport;
+        el.transport_disposition.incoming_tcp = self.listensForTcp();
         el.peer_connect_timeout_ns = 3 * sec;
         el.shutdown_timeout = 10;
         el.utp_settings.packet_pool_initial_bytes = 1 << 20;
@@ -144,7 +152,7 @@ pub const Daemon = struct {
             p.dht_engine = engine;
             el.dht_engine = engine;
         }
-        if (self.settings.dht.len > 0 or self.settings.utp) try el.startUtpListener();
+        if (self.settings.dht.len > 0 or self.usesUtp()) try el.startUtpListener();
 
         p.sessions = SessionManager.init(a);
         p.sessions.shared_event_loop = el;
@@ -175,7 +183,7 @@ pub const Daemon = struct {
         try el.submitTimeout(100 * World.ms);
         el.startPeriodicSync();
         p.listen_fd = -1;
-        if (self.settings.listen_for_peers) {
+        if (self.listensForTcp()) {
             try el.startTcpListener();
             p.listen_fd = el.listen_fd;
         }
