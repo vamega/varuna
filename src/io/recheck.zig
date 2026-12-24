@@ -14,6 +14,32 @@ const RealIO = backend.RealIO;
 const io_interface = @import("io_interface.zig");
 const disk_failure = @import("disk_failure.zig");
 
+/// What the rechecks of all torrents may have in flight together. Without it
+/// thousands of added torrents fill the queue of the disk, and then the kernel
+/// blocks the event loop in `io_uring_enter` until there is room.
+pub const Budget = struct {
+    max_reads: u32 = 64,
+    max_bytes: u64 = 64 * 1024 * 1024,
+    /// Of the pieces that are read or hashed. The last piece may go beyond the
+    /// limits, so that a piece of any size can be checked.
+    reads: u32 = 0,
+    bytes: u64 = 0,
+
+    pub fn hasRoom(self: *const Budget) bool {
+        return self.reads < self.max_reads and self.bytes < self.max_bytes;
+    }
+
+    fn take(self: *Budget, reads: u32, bytes: u64) void {
+        self.reads += reads;
+        self.bytes += bytes;
+    }
+
+    fn give(self: *Budget, reads: u32, bytes: u64) void {
+        self.reads -= reads;
+        self.bytes -= bytes;
+    }
+};
+
 /// Asynchronous piece recheck state machine, parameterised over the IO
 /// backend.
 ///
@@ -32,6 +58,8 @@ const disk_failure = @import("disk_failure.zig");
 ///   2. `start()` — submits the initial batch of reads to fill the pipeline.
 ///   3. Read callbacks hand full pieces to the hasher, and the event loop
 ///      calls `handleHashResult()` for each completed hash verification.
+///      It also calls `fill()` in each pass, for a recheck that had to wait
+///      for room in the `budget`.
 ///   4. When all pieces are processed, the `on_complete` callback fires.
 ///      It must check `failure` first: a recheck that could not read the
 ///      disk stops early, and its result says nothing about the pieces.
@@ -82,6 +110,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         done: bool = false,
         destroy_requested: bool = false,
         lifecycle_depth: u32 = 0,
+        /// Shared with the other rechecks. It outlives this.
+        budget: ?*Budget = null,
         /// Decremented when the last read is done and this is freed.
         open_count: ?*u32 = null,
         on_complete: ?*const fn (*Self) void = null,
@@ -100,6 +130,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             read_failed: bool = false,
             read_ops: std.ArrayList(*ReadOp) = .empty,
             closing: bool = false,
+            /// What it took from the budget.
+            taken_reads: u32 = 0,
+            taken_bytes: u64 = 0,
 
             pub const SlotState = enum { free, reading, hashing };
         };
@@ -313,16 +346,28 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self.planV2Files();
 
             // Skip known-complete pieces at the front and fill pipeline
-            var submitted: u32 = 0;
-            while (submitted < max_in_flight and !self.done) {
-                if (!self.submitNextPiece()) break;
-                submitted += 1;
-            }
+            self.submitPieces();
 
             // If all pieces were known-complete, we may already be done
             if (!self.done and self.pieces_done == self.piece_count) {
                 self.done = true;
                 if (self.on_complete) |cb| cb(self);
+            }
+        }
+
+        /// Read more pieces if there is room. `on_complete` may destroy the
+        /// recheck.
+        pub fn fill(self: *Self) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            self.submitPieces();
+        }
+
+        fn submitPieces(self: *Self) void {
+            var submitted: u32 = 0;
+            while (submitted < max_in_flight and !self.done) {
+                if (!self.submitNextPiece()) break;
+                submitted += 1;
             }
         }
 
@@ -663,12 +708,14 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 slot.buf = null;
             }
             slot.read_ops.deinit(self.allocator);
+            if (self.budget) |budget| budget.give(slot.taken_reads, slot.taken_bytes);
             slot.* = .{};
         }
 
         /// Find a free slot, get the next piece that needs verification,
         /// and submit io_uring reads for each span. Returns true if a piece
-        /// was submitted, false if no work remains or no free slot.
+        /// was submitted, false if no work remains, no slot is free or the
+        /// budget is used up.
         fn submitNextPiece(self: *Self) bool {
             // Find a free slot
             const slot_idx = self.findFreeSlot() orelse return false;
@@ -684,6 +731,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             }
 
             if (self.next_piece >= self.piece_count) return false;
+            if (self.budget) |budget| if (!budget.hasRoom()) return false;
 
             const piece_index = self.next_piece;
             self.next_piece += 1;
@@ -715,7 +763,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .buf = buf,
                 .reads_remaining = 0,
                 .read_failed = false,
+                .taken_reads = @intCast(@max(1, plan.spans.len)),
+                .taken_bytes = buf.len,
             };
+            if (self.budget) |budget| budget.take(slot.taken_reads, slot.taken_bytes);
             Layout.zeroPadding(plan.spans, buf);
 
             // Submit io_uring reads for each span via the io_interface backend.
