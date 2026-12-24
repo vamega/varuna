@@ -1187,8 +1187,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Gating on `is_private` (BEP 27) lives inside `dhtForceRequery` so
             // the privacy invariant is enforced in one place — see also
             // `tests/private_torrent_dht_test.zig`.
+            // If the start was quick, `advance` has yet to register the torrent.
+            // A requery would register it as a new one, and it would lose its
+            // place among the searches of the last run.
             if (sel.dht_engine) |engine| {
-                _ = self.dhtForceRequery(engine);
+                if (self.dht_registered) _ = self.dhtForceRequery(engine);
             }
 
             // Schedule initial announce now that the torrent is registered.

@@ -2037,4 +2037,10 @@
         .old = "slot.has_new_key = true;",
         .new = "slot.has_new_key = false;",
     },
+    .{
+        .name = "quick-start-loses-dht-turn",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.dht_registered) _ = self.dhtForceRequery(engine);",
+        .new = "_ = self.dhtForceRequery(engine);",
+    },
 }

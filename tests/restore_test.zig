@@ -976,6 +976,16 @@ const DaemonWithDht = struct {
         // The searches begin when all torrents are there.
         engine.enabled = false;
         try daemon.sm.restoreTorrents();
+        // The files of a torrent may be open before the main loop looks at it.
+        while (daemon.sm.isBusyStarting()) {
+            daemon.sm.tickRestore();
+            daemon.sm.tickStarts();
+            var iter = daemon.sm.sessions.valueIterator();
+            while (iter.next()) |session| {
+                const job = &session.*.start_job;
+                while (!job.isIdle() and !job.isDone()) std.Thread.yield() catch {};
+            }
+        }
         try daemon.settle();
         try daemon.pass();
         engine.enabled = true;
