@@ -67,10 +67,6 @@ const Entry = struct {
     added_before: bool = false,
     /// Rises with each `add`.
     number: u32 = 0,
-    /// The daemon refused it, because it still deletes the old files. The user
-    /// tries again soon.
-    retrying: bool = false,
-    files_deleted_at: u64 = 0,
     /// Settings that must stay, also over a restart.
     up_limit: u64 = 0,
     tag: ?u32 = null,
@@ -163,7 +159,6 @@ pub const Run = struct {
     crafted: std.ArrayList(Crafted) = .empty,
     /// Of torrents that the model does not know: their states, to see a change.
     strangers: []u64,
-    disk_error_at: []u64,
     polling: bool = true,
     last_silence: u64 = 0,
     /// Since when every tracker request gets an answer.
@@ -218,7 +213,6 @@ pub const Run = struct {
             .hostile = r.boolean(),
             .bad_disks = !quiet and r.boolean(),
             .strangers = undefined,
-            .disk_error_at = undefined,
             .restart_at = undefined,
             .stop_by = undefined,
         };
@@ -228,9 +222,7 @@ pub const Run = struct {
         self.restart_at = alloc(?u64, self.daemons.len);
         self.stop_by = alloc(?u64, self.daemons.len);
         self.strangers = alloc(u64, self.daemons.len);
-        self.disk_error_at = alloc(u64, self.daemons.len);
         @memset(self.strangers, 0);
-        @memset(self.disk_error_at, 0);
         @memset(self.restart_at, null);
         @memset(self.stop_by, null);
         var rumour: seed_mod.Rumour = .{ 10, 0, 5, 1, 0, 0 };
@@ -374,10 +366,7 @@ pub const Run = struct {
         self.stop_by[di] = null;
         const unanswered = self.clients[di].forget();
         for (self.entries[di]) |*e| {
-            if (e.retrying) {
-                e.retrying = false;
-                e.present = false;
-            } else if (unanswered) |at| if (e.changed >= at) {
+            if (unanswered) |at| if (e.changed >= at) {
                 e.unsure = true;
             };
             if (e.unsure) @memset(e.kept, false);
@@ -395,7 +384,6 @@ pub const Run = struct {
         const now = self.world.now;
         for (self.entries[i]) |*e| {
             if (e.present and !e.unsure) self.world.count(.torrents_restored);
-            if (e.files_deleted_at != 0) e.files_deleted_at = now;
             e.changed = now;
             e.queued = null;
             e.active_since = null;
@@ -527,9 +515,6 @@ pub const Run = struct {
                 const files = r.boolean();
                 self.said(i, "{s} deletes {s}{s}", .{ d.host.name, if (all) "all" else t.name, if (files) " with files" else "" });
                 self.change(di, ti, all, .delete);
-                if (files) for (self.entries[di], 0..) |*x, k| if (all or k == ti) {
-                    x.files_deleted_at = w.now;
-                };
                 client.post("/api/v2/torrents/delete", "hashes={s}&deleteFiles={}", .{ hash, files });
                 w.count(.deletes);
             },
@@ -802,7 +787,6 @@ pub const Run = struct {
         const self = run_state;
         const now = self.world.now;
         for (self.daemons, 0..) |d, i| if (d.disk == disk) {
-            if (err != null) self.disk_error_at[i] = now;
             for (self.entries[i], self.torrents) |*e, t| {
                 const what = owns(e, t, path);
                 if (what == .no) continue;
@@ -912,7 +896,6 @@ pub const Run = struct {
         e.disturbed = e.added_before;
         e.added_before = true;
         e.number += 1;
-        e.retrying = false;
         e.shown = null;
         e.old_path = "";
         e.next_path = "";
@@ -935,8 +918,6 @@ pub const Run = struct {
         e.magnet = magnet;
         e.known_since = 0;
         e.announces.clearRetainingCapacity();
-        const again = gpa.create(Again) catch @panic("OOM");
-        again.* = .{ .run = self, .di = di, .ti = ti, .path = path, .magnet = magnet, .number = e.number };
         if (magnet) {
             self.world.count(.magnets_added);
             var body: std.ArrayList(u8) = .empty;
@@ -946,7 +927,7 @@ pub const Run = struct {
             if (e.down_limit > 0) body.print(gpa, "&dlLimit={d}", .{e.down_limit}) catch @panic("OOM");
             body.appendSlice(gpa, "&urls=") catch @panic("OOM");
             content.percent(&body, t.magnet);
-            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = again, .done = addAnswered });
+            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .body = body.items, .ctx = t, .done = addAnswered });
             return;
         }
         self.world.count(.torrents_added);
@@ -955,7 +936,7 @@ pub const Run = struct {
             // Some programs send only the file. No text in it is a parameter.
             e.down_limit = 0;
             const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
-            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = file, .ctx = again, .done = addAnswered });
+            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = file, .ctx = t, .done = addAnswered });
             return;
         }
         const line = "--simulatedboundary";
@@ -974,38 +955,18 @@ pub const Run = struct {
             .path = "/api/v2/torrents/add",
             .content_type = "multipart/form-data; boundary=simulatedboundary",
             .body = body.items,
-            .ctx = again,
+            .ctx = t,
             .done = addAnswered,
         });
     }
 
-    const Again = struct { run: *Run, di: usize, ti: usize, path: []const u8, magnet: bool, number: u32 };
-
-    fn addAgain(again: *Again) void {
-        const e = &again.run.entries[again.di][again.ti];
-        if (!e.retrying or e.number != again.number) return;
-        again.run.add(again.di, again.ti, again.path, again.magnet);
-    }
-
     fn addAnswered(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
-        const again: *Again = @ptrCast(@alignCast(call.ctx.?));
-        const e = &again.run.entries[again.di][again.ti];
-        const w = client.world;
-        // The files of the same torrent must be gone first.
+        const t: *const Torrent = @ptrCast(@alignCast(call.ctx.?));
         // A magnet link is refused with 200 and "Fails.", as in qBittorrent.
-        const refused = status == 409 or std.mem.eql(u8, body, "Fails.");
-        // A broken disk may delay that.
-        const deleted_at = if (e.files_deleted_at == 0) 0 else @max(e.files_deleted_at, again.run.disk_error_at[again.di]);
-        if (refused and deleted_at != 0 and w.now < deleted_at + 60 * sec) {
-            w.count(.adds_refused);
-            // Someone deleted it again meanwhile, or the daemon has it already.
-            if (e.number != again.number or !e.present) return;
-            e.retrying = true;
-            e.changed = w.now;
-            w.after(2 * sec, again, addAgain);
-            return;
-        }
-        if (status >= 300 or refused) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
+        if (status >= 300 or std.mem.eql(u8, body, "Fails.")) client.world.fail("add-rejected", "{s}: a valid torrent was rejected: {d} {s}", .{ client.daemon.host.name, status, body });
+        const program = client.daemon.program orelse return;
+        const session = program.sessions.sessions.get(&t.hex) orelse return;
+        if (session.waits_for_old_files) client.world.count(.adds_during_deletion);
     }
 
     fn undoHostile(self: *Run, di: usize) void {

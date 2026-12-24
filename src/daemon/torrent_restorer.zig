@@ -61,7 +61,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             /// The disk is missing. The next run tries again.
             deletion_postponed: InfoHash,
             /// Other torrents have all of the files.
-            deletion_void: InfoHash,
+            deletion_void: store_mod.Change.Deletion,
         };
 
         allocator: std.mem.Allocator,
@@ -246,7 +246,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             };
             const job = made orelse {
                 log.info("other torrents have the files of removed torrent {x} in {s}, so they stay", .{ deletion.info_hash, deletion.save_path });
-                return .{ .deletion_void = deletion.info_hash };
+                return .{ .deletion_void = .{ .info_hash = deletion.info_hash, .save_path = deletion.save_path } };
             };
             log.info("deleting the files of removed torrent {x} in {s}", .{ deletion.info_hash, deletion.save_path });
             return .{ .deletion = .{ .info_hash = deletion.info_hash, .job = job } };

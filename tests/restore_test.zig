@@ -162,6 +162,8 @@ const Daemon = struct {
     el: EventLoop,
     sm: SessionManager,
     checks_seen: bool,
+    /// As if the disk were very slow.
+    deletions_halted: bool,
     /// They answer in `pass`.
     peers: []fake_swarm.Peer,
 
@@ -176,6 +178,7 @@ const Daemon = struct {
         const self = try testing.allocator.create(Daemon);
         errdefer testing.allocator.destroy(self);
         self.checks_seen = false;
+        self.deletions_halted = false;
         self.peers = &.{};
         self.el = EventLoop.initBare(testing.allocator, 1) catch |err| {
             if (err == error.SystemResources) return error.SkipZigTest;
@@ -214,7 +217,7 @@ const Daemon = struct {
         self.sm.tickStarts();
         _ = self.sm.tickSessions();
         self.sm.tickMoveJobs();
-        self.sm.tickDeleteJobs();
+        if (!self.deletions_halted) self.sm.tickDeleteJobs();
         self.checks_seen = self.checks_seen or self.el.rechecks.items.len > 0;
         try self.el.submitTimeout(std.time.ns_per_ms);
         try self.el.tick();
@@ -816,24 +819,120 @@ test "a recheck does not start a torrent that the user stopped after a disk erro
     try testing.expectEqual(.paused, (try daemon.sm.getStats(&content.hex)).state);
 }
 
-test "a removed torrent leaves nothing behind for when it is added again" {
-    var world = try World.init();
-    defer world.deinit();
-    const content = try Content.init(world.arena.allocator(), "again");
-    const daemon = try Daemon.start(&world);
-    defer daemon.stop();
-    try daemon.addSeed(&world, content, "data", .{ .category = "films" });
-    try daemon.sm.removeTorrentEx(&content.hex, true);
-    try testing.expectError(error.TorrentBusy, daemon.sm.addTorrent(content.metainfo, world.path("data"), .{}));
-    try daemon.settle();
-    try testing.expect(!world.exists("data/again"));
-
-    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+/// The files of the torrent that was just added, not of the one before it.
+fn expectFresh(daemon: *Daemon, world: *World, content: *const Content) !void {
     try daemon.settle();
     const stats = try daemon.sm.getStats(&content.hex);
     try testing.expectEqual(.downloading, stats.state);
     try testing.expectEqual(0, stats.pieces_have);
     try testing.expectEqualStrings("", stats.category);
+    for ([_][]const u8{ "0", "1", "2" }) |file| {
+        const bytes = try world.tmp.dir.readFileAlloc(testing.allocator, try std.fmt.allocPrint(world.arena.allocator(), "data/again/{s}", .{file}), file_size + 1);
+        defer testing.allocator.free(bytes);
+        try testing.expect(std.mem.allEqual(u8, bytes, 0));
+        try testing.expectEqual(file_size, bytes.len);
+    }
+    try testing.expectEqual(0, try world.countDeletions());
+}
+
+test "a torrent can be added again while its old files are being deleted" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "again");
+    const variant = try Content.initVariant(arena, "again", "6:source1:x");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "data", .{ .category = "films" });
+
+    // The same torrent, and then another one with files at the same places.
+    for ([_]*Content{ content, variant }) |added| {
+        daemon.deletions_halted = true;
+        try daemon.sm.removeTorrentEx(&content.hex, true);
+        _ = try daemon.sm.addTorrent(added.metainfo, world.path("data"), .{});
+        for (0..20) |_| try daemon.pass();
+        try testing.expectEqual(.checking, (try daemon.sm.getStats(&added.hex)).state);
+        daemon.deletions_halted = false;
+        try expectFresh(daemon, &world, added);
+    }
+}
+
+test "a magnet link can be added while the files of the same torrent are being deleted" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const content = try Content.init(arena, "again");
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.peers = &peers;
+    daemon.deletions_halted = true;
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    _ = try daemon.sm.addMagnet(try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}", .{content.hex}), world.path("data"), .{});
+    try daemon.introduce(content, &peers[0]);
+    for (0..5_000) |_| {
+        if ((try daemon.sm.getStats(&content.hex)).state != .metadata_fetching) break;
+        try daemon.pass();
+    } else return error.NoMetadata;
+    for (0..20) |_| try daemon.pass();
+    try testing.expectEqual(.checking, (try daemon.sm.getStats(&content.hex)).state);
+    daemon.deletions_halted = false;
+    try expectFresh(daemon, &world, content);
+}
+
+test "a torrent that waits for a deletion can be stopped, removed and added again" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "again");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.deletions_halted = true;
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+    try daemon.pass();
+    try daemon.sm.pauseTorrent(&content.hex);
+    try testing.expectEqual(.paused, (try daemon.sm.getStats(&content.hex)).state);
+    try daemon.sm.resumeTorrent(&content.hex);
+    try testing.expectEqual(.checking, (try daemon.sm.getStats(&content.hex)).state);
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+
+    // Nothing is in the way at another place.
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("elsewhere"), .{});
+    for (0..5_000) |_| {
+        if ((try daemon.sm.getStats(&content.hex)).state == .downloading) break;
+        try daemon.pass();
+    } else return error.WaitsForNothing;
+    try daemon.sm.removeTorrentEx(&content.hex, true);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+    daemon.deletions_halted = false;
+    try expectFresh(daemon, &world, content);
+    try testing.expect(!world.exists("elsewhere/again"));
+}
+
+test "a torrent added right after a start waits for the deletions of the last run" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "again");
+    try content.write(world.tmp.dir, "data");
+    try world.apply(&.{
+        .{ .add = .{ .torrent = .{
+            .info_hash = content.info_hash,
+            .source = .{ .metainfo = content.metainfo },
+            .name = content.name,
+            .save_path = world.path("data"),
+            .added_on = 1,
+            .files_created = true,
+        } } },
+        .{ .remove = .{ .info_hash = content.info_hash, .delete_files = true } },
+    });
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
+    try testing.expect((try daemon.get(content)).waits_for_old_files);
+    try expectFresh(daemon, &world, content);
 }
 
 test "a torrent added again at another path has only the pieces that are there" {

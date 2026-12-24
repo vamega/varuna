@@ -146,9 +146,8 @@ pub const Change = union(enum) {
     add: Add,
     update: Update,
     remove: Remove,
-    /// The files of a removed torrent are gone. Must not come while a second
-    /// deletion of the same torrent waits.
-    deletion_done: InfoHash,
+    /// The files of a removed torrent are gone.
+    deletion_done: Deletion,
     move_in_queue: MoveInQueue,
     swap_in_queue: [2]InfoHash,
     /// These pieces are finished and on the disk.
@@ -172,6 +171,8 @@ pub const Change = union(enum) {
     pub const Add = struct { torrent: Torrent, top_of_queue: bool = false };
     pub const Update = struct { info_hash: InfoHash, patch: Patch };
     pub const Remove = struct { info_hash: InfoHash, delete_files: bool = false };
+    /// The same torrent may have been removed in several folders.
+    pub const Deletion = struct { info_hash: InfoHash, save_path: []const u8 };
     pub const MoveInQueue = struct { info_hash: InfoHash, to: enum { top, bottom } };
     pub const Pieces = struct { info_hash: InfoHash, pieces: []const u32 };
     pub const Stats = struct { info_hash: InfoHash, totals: TransferStats };
@@ -446,7 +447,7 @@ pub const TorrentStore = struct {
             .add => |a| try self.addTorrent(a.torrent, a.top_of_queue),
             .update => |u| if (try self.exists(u.info_hash)) try self.patchTorrent(u.info_hash, u.patch),
             .remove => |r| try self.removeTorrent(r.info_hash, r.delete_files),
-            .deletion_done => |info_hash| try self.run(.delete_deletion, .{info_hash}),
+            .deletion_done => |d| try self.run(.delete_deletion, .{ d.info_hash, Text{ .bytes = d.save_path } }),
             .move_in_queue => |m| try self.run(switch (m.to) {
                 .top => .queue_top,
                 .bottom => .queue_bottom,
@@ -484,7 +485,7 @@ pub const TorrentStore = struct {
         // elsewhere, so only a check can say what is there.
         try self.finished.clear(&torrent.info_hash);
         // The files belong to this torrent now.
-        try self.run(.delete_deletion, .{torrent.info_hash});
+        try self.run(.delete_deletions, .{torrent.info_hash});
 
         const magnet: []const u8 = switch (torrent.source) {
             .magnet => |uri| uri,
@@ -724,6 +725,7 @@ const Query = enum {
     set_dht_search,
     add_deletion,
     delete_deletion,
+    delete_deletions,
     delete_torrent,
     delete_metainfo,
     delete_stats,
@@ -796,7 +798,8 @@ const Query = enum {
 
             .add_deletion => "INSERT INTO pending_deletions (info_hash, save_path, metainfo) SELECT info_hash, save_path, bytes " ++
                 "FROM torrents JOIN torrent_metainfo USING (info_hash) WHERE info_hash = ?1",
-            .delete_deletion => "DELETE FROM pending_deletions WHERE info_hash = ?1",
+            .delete_deletion => "DELETE FROM pending_deletions WHERE info_hash = ?1 AND save_path = ?2",
+            .delete_deletions => "DELETE FROM pending_deletions WHERE info_hash = ?1",
             .delete_torrent => "DELETE FROM torrents WHERE info_hash = ?1",
             .delete_metainfo => "DELETE FROM torrent_metainfo WHERE info_hash = ?1",
             .delete_stats => "DELETE FROM transfer_stats WHERE info_hash = ?1",

@@ -2163,4 +2163,34 @@
         .old = "posix.ignoreBrokenPipes();",
         .new = "",
     },
+    .{
+        .name = "add-uses-files-being-deleted",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.old_files) |old| if (old.in_way(old.context, self)) return;",
+        .new = "",
+    },
+    .{
+        .name = "add-ignores-deletions-of-the-last-run",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (self.unread_deletions.count() > 0 and !session.from_last_run) return true;",
+        .new = "",
+    },
+    .{
+        .name = "add-waits-for-deletions-elsewhere",
+        .file = "src/daemon/session_manager.zig",
+        .old = "return isInside(ours, old) or isInside(old, ours);",
+        .new = "return ours.len > 0 or isInside(old, ours);",
+    },
+    .{
+        .name = "stop-waits-for-a-deletion",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.waits_for_old_files) self.state = .paused else self.pause_requested = true;",
+        .new = "self.pause_requested = true;",
+    },
+    .{
+        .name = "deletion-elsewhere-forgotten",
+        .file = "src/storage/torrent_store.zig",
+        .old = "WHERE info_hash = ?1 AND save_path = ?2",
+        .new = "WHERE info_hash = ?1 AND ?2 = ?2",
+    },
 }
