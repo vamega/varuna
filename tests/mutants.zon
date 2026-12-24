@@ -864,8 +864,38 @@
     .{
         .name = "silent-tracker-takes-all-slots",
         .file = "src/io/request_queue.zig",
-        .old = "if (server.active >= if (server.answers > 0) self.limit else 1) continue;",
+        .old = "if (server.active >= server.room(self.limit)) continue;",
         .new = "",
+    },
+    .{
+        .name = "dht-engine-used-after-exit",
+        .file = "src/io/event_loop.zig",
+        .old = "// Its owner has freed it already, and datagrams still arrive below.\n            self.dht_engine = null;",
+        .new = "",
+    },
+    .{
+        .name = "one-silence-drops-all-requests",
+        .file = "src/io/request_queue.zig",
+        .old = "return self.unanswered >= max_unanswered;",
+        .new = "return true;",
+    },
+    .{
+        .name = "udp-silence-means-tracker-down",
+        .file = "src/tracker/udp_executor.zig",
+        .old = ".announcing, .scraping => server.notAnswered(),",
+        .new = ".announcing, .scraping => true,",
+    },
+    .{
+        .name = "small-dht-never-searched",
+        .file = "src/dht/dht.zig",
+        .old = "self.bootstrapped = self.table.nodeCount() > 0;",
+        .new = "",
+    },
+    .{
+        .name = "small-dht-bootstraps-all-the-time",
+        .file = "src/dht/dht.zig",
+        .old = ">= bootstrap_interval_secs",
+        .new = ">= 0",
     },
     .{
         .name = "silent-tracker-asked-for-each-torrent",
