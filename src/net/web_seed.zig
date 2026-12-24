@@ -215,8 +215,10 @@ pub const WebSeedManager = struct {
         }
         const has = &seed.has.?;
         for (pieces.first..pieces.end) |i| has.clear(@intCast(i));
-        if (has.count == 0) seed.state = .disabled;
-        if (seed.state == .disabled) return;
+        if (has.count == 0 or seed.state == .disabled) {
+            seed.state = .disabled;
+            return;
+        }
         seed.consecutive_failures = 0;
         // Perhaps they are all missing. That is no reason to ask for thousands
         // of them without a break, but also none to give up.
