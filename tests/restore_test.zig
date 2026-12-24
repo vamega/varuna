@@ -29,6 +29,10 @@ const file_size = 2 * piece_size;
 const files_per_torrent = 3;
 const piece_count = files_per_torrent * file_size / piece_size;
 
+fn nowMs() i64 {
+    return varuna.runtime.Clock.realClock().nowMs();
+}
+
 /// A directory with a database and the places where torrents are.
 const World = struct {
     tmp: fs.TmpDir,
@@ -236,8 +240,13 @@ const Daemon = struct {
         return true;
     }
 
+    /// Not a number of passes: they say little about the syncs of a real disk.
+    /// With other programs that write, a move of three small files took 20 s.
+    const patience_ms = 120_000;
+
     fn settle(self: *Daemon) !void {
-        for (0..5_000) |_| {
+        const begun = nowMs();
+        while (nowMs() - begun < patience_ms) {
             try self.pass();
             if (self.isIdle()) return self.sm.store_writer.?.flush();
         }
@@ -1933,10 +1942,8 @@ test "a file that is skipped takes its space when it is wanted, and moves withou
     try daemon.settle();
     try testing.expectEqual(.sparse, session.file_space[1].state);
     try daemon.sm.setFilePriority(hash, &.{1}, 1);
-    for (0..1000) |_| {
-        if (session.file_space[1].state == .allocated) break;
-        try daemon.pass();
-    }
+    const begun = nowMs();
+    while (session.file_space[1].state != .allocated and nowMs() - begun < Daemon.patience_ms) try daemon.pass();
     try testing.expectEqual(.allocated, session.file_space[1].state);
     try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
 }
