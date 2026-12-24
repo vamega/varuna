@@ -224,7 +224,7 @@ pub const UtpManager = struct {
             const slot: u16 = @intCast(i);
             const sock = self.connections[slot].?;
             if (sock.isTimedOut(now_us)) {
-                sock.handleTimeout();
+                sock.handleTimeout(now_us);
                 if (count < out_buf.len) {
                     out_buf[count] = slot;
                     count += 1;
@@ -262,9 +262,9 @@ pub const UtpManager = struct {
             const sock = self.connections[slot].?;
 
             var entries: [8]utp.RetransmitEntry = undefined;
-            const n = sock.collectRetransmits(&entries, now_us);
+            // What a socket gives out must be sent: it counts as in flight then.
+            const n = sock.collectRetransmits(entries[0..@min(entries.len, out.len - count)], now_us);
             for (entries[0..n]) |entry| {
-                if (count >= out.len) return count;
                 out[count] = .{
                     .slot = slot,
                     .data = entry.data,
@@ -383,15 +383,6 @@ pub const UtpManager = struct {
             if (remaining.len < 2) return null;
             const next_ext: utp.Extension = @fromBackingInt(@intCast(remaining[0]));
             const ext_len: usize = remaining[1];
-            // Bound the per-extension length by the SACK cap so a
-            // peer-controlled `len` of 36/.../252 (multiple of 4, > 32)
-            // can't sneak past as an unknown-extension skip — keeps the
-            // wire-side bound consistent with `SelectiveAck.decode`.
-            // For truly unknown extensions (`_`), still trust the
-            // declared length since we don't know its semantics —
-            // the truncation check on `remaining.len < 2 + ext_len`
-            // is the only safety net there.
-            if (current_ext == .selective_ack and ext_len > utp.sack_bitmask_max) return null;
             if (remaining.len < 2 + ext_len) return null;
             remaining = remaining[2 + ext_len ..];
             current_ext = next_ext;
@@ -864,15 +855,71 @@ test "stripExtensions: missing per-extension header is rejected" {
     try std.testing.expect(UtpManager.stripExtensions(.selective_ack, &one_byte) == null);
 }
 
-test "stripExtensions: SACK len > sack_bitmask_max is rejected" {
-    // The decoder's bound (sack_bitmask_max = 32) is enforced here
-    // too, so a peer can't sneak a 252-byte SACK past as a generic
-    // "skip 252 bytes" extension and confuse downstream framing.
-    var datagram: [256]u8 = undefined;
-    datagram[0] = 0; // next_ext = .none
-    datagram[1] = 36; // len = 36 (multiple of 4, > 32)
-    @memset(datagram[2..38], 0);
-    try std.testing.expect(UtpManager.stripExtensions(.selective_ack, datagram[0..38]) == null);
+test "manager takes a selective ACK of any length" {
+    // libtorrent sends as many bytes as its reorder buffer spans.
+    for ([_]u8{ 1, 5, 32, 33, 34, 64, 120, 255 }) |len| {
+        var mgr = UtpManager.init(std.testing.allocator);
+        defer mgr.deinit();
+        const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+        const slot = (try mgr.connect(&utp_test_rng, remote, 1_000_000)).slot;
+        const sock = mgr.getSocket(slot).?;
+        sock.state = .connected;
+        const first = sock.out_seq_start;
+        for (0..3) |_| try sock.bufferSentPacket(sock.seq_nr, &@as([Header.size + 10]u8, @splat(1)), 10, 1_000_000);
+
+        // The first of the four is missing, the third has arrived.
+        var packet: [Header.size + 2 + 255]u8 = @splat(0);
+        packet[0..Header.size].* = (Header{
+            .packet_type = .st_state,
+            .extension = .selective_ack,
+            .connection_id = sock.recv_id,
+            .timestamp_us = 1,
+            .timestamp_diff_us = 1,
+            .wnd_size = 4321,
+            .seq_nr = 1,
+            .ack_nr = first -% 1,
+        }).encode();
+        packet[Header.size + 1] = len;
+        packet[Header.size + 2] = 0b10;
+        try std.testing.expect(mgr.processPacket(packet[0 .. Header.size + 2 + @as(usize, len)], remote, 1_100_000) != null);
+        try std.testing.expectEqual(4321, sock.peer_wnd_size);
+        try std.testing.expect(!sock.outPacketForSeq(first +% 1).?.acked);
+        try std.testing.expect(sock.outPacketForSeq(first +% 2).?.acked);
+        try std.testing.expect(!sock.outPacketForSeq(first +% 3).?.acked);
+    }
+}
+
+test "manager gives out every packet that is to be sent again" {
+    var mgr = UtpManager.init(std.testing.allocator);
+    defer mgr.deinit();
+    for (0..10) |i| {
+        const slot = (try mgr.connect(&utp_test_rng, .initIp4(.{ 10, 0, 0, 1 }, @intCast(1000 + i)), 1_000_000)).slot;
+        const sock = mgr.getSocket(slot).?;
+        sock.state = .connected;
+        for (0..4) |_| try sock.bufferSentPacket(sock.seq_nr, &@as([Header.size + 10]u8, @splat(1)), 10, 1_000_000);
+    }
+    var timeouts: [max_connections]u16 = undefined;
+    try std.testing.expectEqual(10, mgr.checkTimeouts(3_000_000, &timeouts));
+    var out: [7]RetransmitResult = undefined;
+    var total: usize = 0;
+    while (true) {
+        const count = mgr.collectRetransmits(3_000_000, &out);
+        if (count == 0) break;
+        total += count;
+    }
+    try std.testing.expectEqual(50, total);
+}
+
+test "stripExtensions: an extension of any kind and length leaves the payload" {
+    var datagram: [2 + 255 + 3]u8 = @splat(0xAA);
+    datagram[0] = 0;
+    for (0..256) |len| {
+        datagram[1] = @intCast(len);
+        for (1..256) |kind| {
+            const payload = UtpManager.stripExtensions(@fromBackingInt(@as(u8, @intCast(kind))), datagram[0 .. 2 + len + 3]).?;
+            try std.testing.expectEqual(3, payload.len);
+        }
+    }
 }
 
 test "stripExtensions: chain bounded by datagram length" {

@@ -79,7 +79,7 @@ const Network = struct {
     fn timeout(self: *Network) !void {
         for (&self.socks, 0..) |*sock, i| {
             self.now +%= sock.rto;
-            if (sock.isTimedOut(self.now)) sock.handleTimeout();
+            if (sock.isTimedOut(self.now)) sock.handleTimeout(self.now);
             var out: [64]utp.RetransmitEntry = undefined;
             const n = sock.collectRetransmits(&out, self.now);
             for (out[0..n]) |entry| try self.post(@as(u1, @intCast(i)) ^ 1, entry.data);
