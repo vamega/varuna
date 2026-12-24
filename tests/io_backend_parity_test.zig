@@ -50,6 +50,7 @@ fn requireBackendMethods(comptime IO: type) void {
         const required = [_][]const u8{
             "init",                    "deinit",
             "tick",                    "closeSocket",
+            "flush",                   "waker",
             "recv",                    "send",
             "recvmsg",                 "sendmsg",
             "read",                    "write",
@@ -917,6 +918,37 @@ fn runRearmWithoutRoom(comptime IO: type, io: *IO) !void {
     try testing.expectError(error.PendingQueueFull, r.last);
 }
 
+fn runHashWakesLoop(comptime IO: type) !void {
+    const EventLoop = varuna.io.event_loop.EventLoopOf(IO);
+    const el = try testing.allocator.create(EventLoop);
+    defer testing.allocator.destroy(el);
+    el.* = try EventLoop.initBare(testing.allocator, 1);
+    defer el.deinit();
+    try el.submitTimeout(1);
+    try el.tick();
+    while (el.timeout_pending) try el.tick();
+
+    // From here on, the loop waits for nothing but this.
+    try el.submitTimeout(5 * std.time.ns_per_s);
+    const hasher = el.hasher.?;
+    var results: std.ArrayList(varuna.io.hasher.Hasher.Result) = .empty;
+    defer results.deinit(testing.allocator);
+    for (0..20) |i| {
+        const piece = try testing.allocator.alloc(u8, @as(usize, 1024) << @intCast(i % 11));
+        defer testing.allocator.free(piece);
+        @memset(piece, 0);
+        try hasher.submitVerify(0, 0, piece, @splat(0), 1);
+        while (hasher.drainResultsInto(&results).len == 0) try el.io.tick(1);
+        results.clearRetainingCapacity();
+        try testing.expect(el.timeout_pending);
+    }
+}
+
+test "a finished hash wakes a loop that waits for something else" {
+    if (is_linux) try runHashWakesLoop(RealIO);
+    inline for (ready_backends) |IO| try runHashWakesLoop(IO);
+}
+
 test "an operation whose rearm fails ends with the error" {
     inline for (ready_backends) |IO| {
         var io = try IO.init(testing.allocator, .{ .file_pool_workers = 1, .file_pool_pending_capacity = 1 });
@@ -934,7 +966,7 @@ test "RealIO ticks with a full submission queue" {
     var io = RealIO.init(.{ .entries = 4 }) catch return error.SkipZigTest;
     defer io.deinit();
     // The pool has woken the ring, so the next tick has to listen again.
-    io.pool_wakeup_armed = false;
+    io.wakeup_armed = false;
     while (io.ring.sq_ready() < io.ring.sq.sqes.len) _ = try io.ring.nop(std.math.maxInt(u64) - 2);
     try io.tick(0);
 }

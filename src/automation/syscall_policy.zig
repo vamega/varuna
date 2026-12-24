@@ -260,6 +260,10 @@ fn work(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
     @import("thread_compat").sleep(2 * std.time.ns_per_s);
 }
 
+/// The ring wakes the loop, so it has little to read by itself. A read in every
+/// pass would be several for each block that is transferred.
+const max_loop_reads = 50;
+
 fn judge(arena: std.mem.Allocator, calls: []const Call) !void {
     // An empty or cut trace would pass every rule.
     var counts: [rules.len]usize = @splat(0);
@@ -281,12 +285,20 @@ fn judge(arena: std.mem.Allocator, calls: []const Call) !void {
         return error.TraceIsIncomplete;
     }
 
+    var loop_reads: usize = 0;
+    for (calls) |call| {
+        if (call.thread == .event_loop and std.mem.eql(u8, call.name, "read") and rules[ruleAbout("eventfd")].matches(call)) loop_reads += 1;
+    }
     for (rules, counts) |rule, count| std.debug.print("{d:>7} calls: {s}\n", .{ count, rule.reason });
     for (violations.keys(), violations.values()) |key, group| {
         std.debug.print("error: {d} calls outside io_uring: {s}, for example\n  {s}\n", .{ group.count, key, group.example.line });
         for (group.example.stack) |function| std.debug.print("    {s}\n", .{function});
     }
     if (violations.count() > 0) return error.IoPolicyViolation;
+    if (loop_reads > max_loop_reads) {
+        std.debug.print("error: the event loop read an eventfd or a signalfd {d} times; does it do so in every pass?\n", .{loop_reads});
+        return error.LoopPolls;
+    }
 }
 
 fn ruleAbout(comptime word: []const u8) usize {
@@ -321,4 +333,5 @@ test "a call without a rule breaks the policy" {
         .{ .name = "sendto", .target = "TCP:[1->2]", .line = "", .stack = &.{"io.peer_handler.send"}, .thread = .other },
     }) |bad| try std.testing.expectError(error.IoPolicyViolation, judge(arena.allocator(), &(usual ++ .{bad})));
     try std.testing.expectError(error.TraceIsIncomplete, judge(arena.allocator(), usual[0..1]));
+    try std.testing.expectError(error.LoopPolls, judge(arena.allocator(), &(@as([max_loop_reads]Call, @splat(usual[0])) ++ usual)));
 }

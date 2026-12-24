@@ -997,6 +997,27 @@ test "a block read for a peer is not sent to the next one in its slot" {
     try testing.expectEqual(null, heir.heard(.piece, 0));
 }
 
+test "a piece is read once for all requests that wait for it" {
+    const blocks = 4;
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = blocks * block_size, .have = &.{0} });
+    defer s.destroy();
+    const peers = [_]*Remote{ try s.connect(.they_dialed), try s.connect(.they_dialed), try s.connect(.they_dialed) };
+    for (peers) |r| try s.say(r, .interested, &.{});
+    s.el.io.config.faults.read_latency_ns = std.time.ns_per_s;
+    for (0..blocks) |b| for (peers) |r| try s.request(r, 0, @intCast(b * block_size), block_size);
+    try testing.expectEqual(1, s.el.pending_reads.items.len);
+    // The first one asked first, but it does not wait for the answer.
+    try s.hangUp(peers[0]);
+    try s.el.io.advance(2 * std.time.ns_per_s);
+    try s.run();
+    for (peers[1..]) |r| for (0..blocks) |b| {
+        const answer = r.heard(.piece, b) orelse return error.RequestIgnored;
+        try testing.expectEqualSlices(u8, &be(@intCast(b * block_size)), answer[4..8]);
+        try testing.expectEqualSlices(u8, s.data[b * block_size ..][0..block_size], answer[8..]);
+    };
+    try testing.expectEqual(0, s.el.read_followers.items.len);
+}
+
 // ── Smart ban ────────────────────────────────────────────────
 
 /// Connects a peer that has the only piece and lets us download.
@@ -1035,9 +1056,59 @@ test "every peer that sent a bad block for a piece is banned, and no other" {
     try s.deliver(also_bad, 0, 1, .corrupt);
     try s.deliver(honest, 0, 2, .good);
     try testing.expect(!s.tracker.isPieceComplete(0));
+    try s.hangUp(bad);
+    try s.hangUp(also_bad);
     for (0..3) |block| try s.deliver(honest, 0, @intCast(block), .good);
     try testing.expect(s.tracker.isPieceComplete(0));
     try testing.expect(s.isBanned(bad));
     try testing.expect(s.isBanned(also_bad));
+    try testing.expect(!s.isBanned(honest));
+}
+
+test "the peer that ends a shared piece is not blamed for the block of another one" {
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * block_size });
+    defer s.destroy();
+    const bad = try seeder(s);
+    const honest = try seeder(s);
+    try s.deliver(bad, 0, 0, .corrupt);
+    try s.deliver(honest, 0, 1, .good);
+    try testing.expect(!s.tracker.isPieceComplete(0));
+    try testing.expectEqual(0, s.el.peers[honest.slot].hashfails);
+}
+
+test "a banned peer loses its other connections too" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    const bad = try seeder(s);
+    // For another torrent it would come from the same address.
+    const again = try s.connect(.they_dialed);
+    s.el.peers[again.slot].address = bad.address;
+    for (0..4) |_| try s.deliver(bad, 0, 0, .corrupt);
+    try s.run();
+    try testing.expect(s.isBanned(bad));
+    try testing.expect(!s.isConnected(again));
+}
+
+test "a peer that always sends bad blocks cannot spoil a shared piece for good" {
+    // Before, the piece was shared every time, was wrong every time, and
+    // nobody was to blame.
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 4 * block_size });
+    defer s.destroy();
+    const bad = try seeder(s);
+    const honest = try seeder(s);
+    try s.deliver(bad, 0, 0, .corrupt);
+    for (1..4) |block| try s.deliver(honest, 0, @intCast(block), .good);
+    try testing.expect(!s.tracker.isPieceComplete(0));
+
+    var next = [_]usize{ 0, 0 };
+    for (0..100) |_| for ([_]*Remote{ bad, honest }, &next) |r, *n| {
+        if (s.isBanned(r) or s.tracker.isPieceComplete(0)) break;
+        const msg = r.heard(.request, n.*) orelse continue;
+        n.* += 1;
+        const block = std.mem.readInt(u32, msg[4..8], .big) / block_size;
+        try s.deliver(r, 0, block, if (r == bad) .corrupt else .good);
+    };
+    try testing.expect(s.tracker.isPieceComplete(0));
+    try testing.expect(s.isBanned(bad));
     try testing.expect(!s.isBanned(honest));
 }

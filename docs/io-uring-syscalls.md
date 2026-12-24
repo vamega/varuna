@@ -30,6 +30,7 @@ This document tracks which syscalls the `varuna` **daemon** uses, which are rout
 | `sendmsg()` | `IORING_OP_SENDMSG` | uTP handler, DHT handler, UDP tracker executor, API server | Done |
 | `recvmsg()` | `IORING_OP_RECVMSG` | uTP handler, DHT handler, UDP tracker executor | Done |
 | `read()` (timerfd) | `IORING_OP_READ` | Event loop timerfd for scheduled callbacks | Done |
+| `read()` (eventfd) | `IORING_OP_READ` | `RealIO.armWakeup`: the blocking-op pool and the hasher threads wake the loop | Done |
 | `pread()` (recheck) | `IORING_OP_READ` | `AsyncRecheck` piece verification reads | Done |
 | `connect()` (metadata) | `IORING_OP_CONNECT` | `AsyncMetadataFetch` BEP 9 peer connections | Done |
 | `send()` (metadata) | `IORING_OP_SEND` | `AsyncMetadataFetch` handshake/request sends | Done |

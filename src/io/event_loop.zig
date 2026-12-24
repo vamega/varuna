@@ -213,6 +213,14 @@ pub fn EventLoopOf(comptime IO: type) type {
             slot_generation: u16,
         };
 
+        const ReadFollower = struct {
+            read_id: u32,
+            slot: u16,
+            slot_generation: u16,
+            block_offset: u32,
+            block_length: u32,
+        };
+
         pub const AnnounceResult = struct {
             torrent_id: TorrentId,
             /// The swarm that the peers are in.
@@ -389,6 +397,8 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         // Pending piece reads: async disk reads for seed piece serving.
         pending_reads: std.ArrayList(PendingPieceRead),
+        /// Requests for a piece that is being read already.
+        read_followers: std.ArrayList(ReadFollower) = .empty,
         next_seed_read_id: u32 = 1,
 
         // Piece read cache for seed mode (avoid re-reading from disk per block)
@@ -401,6 +411,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         huge_page_cache: ?HugePageCache = null,
         piece_buffer_pool: PieceBufferPool = .{},
         vectored_send_pool: VectoredSendPool = .{},
+        message_buffers: bp.MessageBufferPool = .{},
 
         // Queued piece block responses (batched per tick, flushed after CQE dispatch)
         queued_responses: std.ArrayList(QueuedBlockResponse),
@@ -642,6 +653,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             // calling deinit directly didn't, which left the picker
             // thinking new work was acceptable.
             self.draining = true;
+            // Its owner has freed it already, and datagrams still arrive below.
+            self.dht_engine = null;
             // `peer_policy.completePieceDownload` submits no hash from here on.
             self.is_deiniting = true;
 
@@ -800,6 +813,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.releasePieceBuffer(pr.piece_buffer);
             }
             self.pending_reads.deinit(self.allocator);
+            self.read_followers.deinit(self.allocator);
             for (self.deferred_piece_buffers.items) |piece_buf| {
                 self.releasePieceBuffer(piece_buf.piece_buffer);
             }
@@ -826,9 +840,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.merkle_result_swap.deinit(self.allocator);
             for (self.peers) |*peer| {
                 // fd already closed in Phase 1; free remaining heap buffers
-                if (peer.body_is_heap) {
-                    if (peer.body_buf) |buf| self.allocator.free(buf);
-                }
+                self.releaseBody(peer);
                 // piece_buf/next_piece_buf: only free if NOT owned by a DownloadingPiece
                 // (DownloadingPiece buffers are freed in the downloading_pieces cleanup above)
                 if (peer.downloading_piece == null) {
@@ -854,6 +866,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (peer.mse_responder) |mr| self.allocator.destroy(mr);
             }
             self.allocator.free(self.peers);
+            self.message_buffers.deinit(self.allocator);
             // Clean up torrent PEX state and web seed managers
             for (self.active_torrent_ids.items) |torrent_id| {
                 if (self.getTorrentContext(torrent_id)) |tc| {
@@ -2286,6 +2299,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.enforceBans();
             }
 
+            // Not earlier, because the backend must not move from here on.
+            if (self.hasher) |h| if (!h.hasWaker()) h.setWaker(self.io.waker());
             self.closeRetiredStores();
             file_space_mod.step(self);
             self.retryStalledSends();
@@ -2323,7 +2338,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Drain any io_interface CQEs that were produced by callbacks
             // re-arming during the dispatch above (e.g. submitHeaderRecv
             // chained from a body-recv callback).
-            self.io.tick(0) catch |err| {
+            self.io.flush() catch |err| {
                 log.warn("io tick (post-flush): {s}", .{@errorName(err)});
             };
 
@@ -3464,6 +3479,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .owned => |owned| {
                     if (owned.small_slot) |small_slot| {
                         self.small_send_pool.release(small_slot);
+                    } else if (owned.pooled) {
+                        self.message_buffers.release(self.allocator, owned.buf);
                     } else {
                         self.allocator.free(owned.buf);
                     }
@@ -3634,6 +3651,15 @@ pub fn EventLoopOf(comptime IO: type) type {
             });
         }
 
+        /// Takes a buffer of `message_buffers`, unless it fails.
+        pub fn trackPendingSendPooled(self: *Self, slot: u16, send_id: u32, buf: []u8) !*PendingSend {
+            return try self.appendPendingSend(.{
+                .slot = slot,
+                .send_id = send_id,
+                .storage = .{ .owned = .{ .buf = buf, .pooled = true } },
+            });
+        }
+
         pub fn trackPendingSendVectored(self: *Self, slot: u16, send_id: u32, state: *VectoredSendState) !*PendingSend {
             errdefer self.releaseVectoredSendState(state);
             return try self.appendPendingSend(.{
@@ -3729,6 +3755,20 @@ pub fn EventLoopOf(comptime IO: type) type {
             return null;
         }
 
+        /// Room for the message that `peer` starts to send.
+        pub fn acquireBody(self: *Self, peer: *Peer, len: u32) !void {
+            peer.body_is_heap = len > peer.small_body_buf.len;
+            peer.body_buf = if (peer.body_is_heap) try self.message_buffers.acquire(self.allocator, len) else peer.small_body_buf[0..len];
+            peer.body_offset = 0;
+            peer.body_expected = len;
+        }
+
+        pub fn releaseBody(self: *Self, peer: *Peer) void {
+            if (peer.body_is_heap) if (peer.body_buf) |buf| self.message_buffers.release(self.allocator, buf);
+            peer.body_buf = null;
+            peer.body_is_heap = false;
+        }
+
         fn cleanupPeer(self: *Self, peer: *Peer) void {
             // Clean up uTP slot if this is a uTP peer
             if (peer.transport == .utp) {
@@ -3742,9 +3782,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
                 self.io.closeSocket(peer.fd);
             }
-            if (peer.body_is_heap) {
-                if (peer.body_buf) |buf| self.allocator.free(buf);
-            }
+            self.releaseBody(peer);
             // piece_buf/next_piece_buf: only free if NOT owned by a DownloadingPiece
             if (peer.downloading_piece == null) {
                 if (peer.piece_buf) |buf| self.allocator.free(buf);

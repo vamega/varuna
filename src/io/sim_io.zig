@@ -814,6 +814,8 @@ pub const SimIO = struct {
     /// Re-entrancy guard for `tick`. Callbacks may submit new operations,
     /// but they may not call `tick` recursively.
     in_tick: bool = false,
+    /// See `ifc.Waker`.
+    woken: bool = false,
 
     /// Pool of socket slots. Allocated at init; never reclaimed mid-life.
     sockets: []SimSocket,
@@ -1212,8 +1214,25 @@ pub const SimIO = struct {
                 const ready_idx = self.findReadyPendingIndex() orelse break;
                 try self.deliver(ready_idx);
             }
-            if (ops > 0 or wait_at_least == 0 or !self.isHoldingBack()) return;
+            if (wait_at_least == 0) return;
+            const woken = self.woken;
+            self.woken = false;
+            if (ops > 0 or woken or !self.isHoldingBack()) return;
         }
+    }
+
+    pub fn flush(self: *SimIO) !void {
+        return self.tick(0);
+    }
+
+    /// Only for the thread of the loop: a simulation has no other.
+    pub fn waker(self: *SimIO) ifc.Waker {
+        return .{ .ctx = self, .wake_fn = struct {
+            fn wake(ctx: ?*anyopaque) void {
+                const io: *SimIO = @ptrCast(@alignCast(ctx.?));
+                io.woken = true;
+            }
+        }.wake };
     }
 
     /// Whether something is due but has to wait for a later tick.

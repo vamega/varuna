@@ -288,8 +288,8 @@
     .{
         .name = "full-ring-stops-tick",
         .file = "src/io/real_io.zig",
-        .old = "        try self.reserveSqe();\n        const sqe = try self.ring.poll_add(pool_wakeup",
-        .new = "        const sqe = try self.ring.poll_add(pool_wakeup",
+        .old = "        try self.reserveSqe();\n        _ = try self.ring.read(wakeup",
+        .new = "        _ = try self.ring.read(wakeup",
     },
     .{
         .name = "late-mapping-installed",
@@ -780,8 +780,8 @@
     .{
         .name = "block-read-sent-to-next-peer",
         .file = "src/io/seed_handler.zig",
-        .old = "self.slot_generations[pending.slot] != pending.slot_generation",
-        .new = "self.peers[pending.slot].torrent_id != pending.torrent_id",
+        .old = "    if (self.slot_generations[slot] != slot_generation) return;\n",
+        .new = "    _ = slot_generation;\n",
     },
     .{
         .name = "recheck-forgets-written-pieces",
@@ -1438,6 +1438,54 @@
         .new = "",
     },
     .{
+        .name = "dht-always-starts-with-the-first",
+        .file = "src/dht/dht.zig",
+        .old = "self.enqueue(search, if (search.wants_peers) .wanting else .rest);",
+        .new = "search.queue = if (search.wants_peers) .wanting else .rest;",
+    },
+    .{
+        .name = "dht-new-torrents-always-first",
+        .file = "src/dht/dht.zig",
+        .old = "if (self.last_turn_was_new and search",
+        .new = "if (false and self.last_turn_was_new and search",
+    },
+    .{
+        .name = "dht-peerless-torrents-always-first",
+        .file = "src/dht/dht.zig",
+        .old = "if (best != null and weighted <= longest) continue;",
+        .new = "if (best != null) continue;",
+    },
+    .{
+        .name = "dht-peerless-torrents-wait-as-long",
+        .file = "src/dht/dht.zig",
+        .old = ".wanting => wanting_interval_secs,",
+        .new = ".wanting => search_interval_secs,",
+    },
+    .{
+        .name = "dht-without-packet-limit",
+        .file = "src/dht/dht.zig",
+        .old = "if (lk.kind == .get_peers) self.packets_left -= 1;",
+        .new = "",
+    },
+    .{
+        .name = "dht-search-goes-on-while-others-wait",
+        .file = "src/dht/dht.zig",
+        .old = "return !search.wants_peers or self.nextSearch(now) != null;",
+        .new = "return !search.wants_peers or now < 0;",
+    },
+    .{
+        .name = "dht-late-answer-for-another-torrent",
+        .file = "src/dht/dht.zig",
+        .old = "return if (std.mem.eql(u8, &lk.target, &query.lookup_target)) lk else null;",
+        .new = "return if (query.lookup_target.len > 0) lk else null;",
+    },
+    .{
+        .name = "dht-keeps-a-stopped-torrent",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.dht_registered = false;\n            const sel",
+        .new = "if (!self.dht_registered) return;\n            self.dht_registered = false;\n            const sel",
+    },
+    .{
         .name = "edit-without-goodbye",
         .file = "src/daemon/torrent_session.zig",
         .old = "defer self.leaveTracker(orig_url);",
@@ -1538,5 +1586,65 @@
         .file = "src/net/web_seed.zig",
         .old = ".buf_offset = @intCast(overlap_start - run_start),",
         .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",
+    },
+    .{
+        .name = "hash-does-not-wake-loop",
+        .file = "src/io/event_loop.zig",
+        .old = "if (self.hasher) |h| if (!h.hasWaker()) h.setWaker(self.io.waker());",
+        .new = "",
+    },
+    .{
+        .name = "block-gets-new-memory",
+        .file = "src/io/buffer_pools.zig",
+        .old = "        if (self.spare_len == 0) return (try allocator.create",
+        .new = "        if (self.spare_len < max_spare) return (try allocator.create",
+    },
+    .{
+        .name = "piece-read-for-each-request",
+        .file = "src/io/seed_handler.zig",
+        .old = "        if (pending.torrent_id != peer.torrent_id or pending.piece_index != piece_index) continue;",
+        .new = "        if (pending.piece_index == piece_index or pending.piece_index != piece_index) continue;",
+    },
+    .{
+        .name = "followers-of-read-forgotten",
+        .file = "src/io/seed_handler.zig",
+        .old = "            answerFromRead(self, pending, f.slot, f.slot_generation, f.block_offset, f.block_length);\n",
+        .new = "",
+    },
+    .{
+        .name = "blame-the-last-sender",
+        .file = "src/io/peer_policy.zig",
+        .old = "sb.sentAlone(torrent_id, result.piece_index, result.piece_buf, p.address) else true)",
+        .new = "sb.sentAlone(torrent_id, result.piece_index, result.piece_buf, p.address) or true else true)",
+    },
+    .{
+        .name = "banned-peer-kept-on-other-torrents",
+        .file = "src/io/peer_policy.zig",
+        .old = "                            self.ban_list_dirty.store(true, .release);\n                        }",
+        .new = "                        }",
+    },
+    .{
+        .name = "wrong-piece-shared-again",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (dp.one_peer_only and dp.peer_count > 0) continue;",
+        .new = "",
+    },
+    .{
+        .name = "silent-utp-peer-keeps-slot",
+        .file = "src/io/utp_handler.zig",
+        .old = "            .address = remote_addr,\n            // Without it, a peer that says nothing keeps its slot for ever.\n            .last_activity = self.clock.now(),",
+        .new = "            .address = remote_addr,",
+    },
+    .{
+        .name = "dialed-in-peer-owes-for-ever",
+        .file = "src/io/peer_policy.zig",
+        .old = "peer.inflight_requests > 0 and\n            peer.request_started_at > 0",
+        .new = "peer.inflight_requests > 0 and peer.mode != .inbound and\n            peer.request_started_at > 0",
+    },
+    .{
+        .name = "sequential-skips-for-good",
+        .file = "src/torrent/piece_tracker.zig",
+        .old = "if (skipped == null) skipped = index;",
+        .new = "if (skipped == null and index > 99999) skipped = index;",
     },
 }

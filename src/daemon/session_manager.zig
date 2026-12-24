@@ -2414,6 +2414,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.flushResume();
                 session.maybeAnnounce();
                 session.maybeScrape();
+                session.tellDhtOfPeers();
             }
         }
 

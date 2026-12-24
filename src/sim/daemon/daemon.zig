@@ -5,6 +5,7 @@
 const std = @import("std");
 const varuna = @import("varuna");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
 const World = @import("world.zig");
 const Disk = @import("disk.zig").Disk;
 const Memory = @import("memory.zig").Memory;
@@ -30,7 +31,8 @@ pub const save_root = "/data";
 
 pub const Settings = struct {
     encryption: varuna.crypto.mse.EncryptionMode = .preferred,
-    dht: bool = false,
+    /// The nodes to ask first. Without any, the DHT is off.
+    dht: []const net.Address = &.{},
     utp: bool = false,
     pex: bool = true,
     listen_for_peers: bool = true,
@@ -137,12 +139,13 @@ pub const Daemon = struct {
         el.initHugePageCache(4 << 20);
         p.event_loop = el;
         p.dht_engine = null;
-        if (self.settings.dht) {
+        if (self.settings.dht.len > 0) {
             const engine = try varuna.dht.DhtEngine.create(a, &el.random, varuna.dht.node_id.generateRandom(&el.random));
             p.dht_engine = engine;
             el.dht_engine = engine;
         }
-        if (self.settings.dht or self.settings.utp) try el.startUtpListener();
+        if (self.settings.dht.len > 0 or self.settings.utp) try el.startUtpListener();
+        if (p.dht_engine) |engine| engine.addBootstrapNodes(self.settings.dht);
 
         p.sessions = SessionManager.init(a);
         p.sessions.shared_event_loop = el;

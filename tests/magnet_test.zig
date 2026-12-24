@@ -487,6 +487,42 @@ test "an idle daemon that stops says goodbye to its tracker, but not for long" {
     }
 }
 
+test "the DHT knows the active public torrents, and which of them want peers" {
+    const w = try World.create(.{});
+    defer w.destroy();
+    const engine = try varuna.dht.DhtEngine.create(testing.allocator, &w.el.random, @splat(0xbb));
+    defer {
+        w.el.dht_engine = null;
+        engine.deinit();
+        testing.allocator.destroy(engine);
+    }
+    w.el.dht_engine = engine;
+    const private = try w.addTorrentWith("d6:lengthi4e4:name5:other12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxx7:privatei1ee");
+    const public = try w.addTorrentWith(w.info);
+    try w.waitForState(.downloading);
+    for (0..patience) |_| {
+        if (w.manager.sessions.get(&private).?.state == .downloading) break;
+        try w.tick();
+    } else return error.TestTimedOut;
+    for (0..5) |_| try w.tick();
+    try testing.expectEqual(1, engine.registeredSearchCount());
+    const search = engine.searches.get(w.session().info_hash).?;
+    for (0..patience) |_| {
+        if (search.wants_peers) break;
+        try w.tick();
+    } else return error.TestTimedOut;
+
+    w.session().state = .seeding;
+    w.session().tellDhtOfPeers();
+    try testing.expect(!search.wants_peers);
+    w.session().state = .downloading;
+    // A requery registers a torrent too.
+    w.session().dht_registered = false;
+    try w.manager.pauseTorrent(&public);
+    for (0..5) |_| try w.tick();
+    try testing.expectEqual(0, engine.registeredSearchCount());
+}
+
 test "a magnet link becomes a download" {
     const w = try World.create(.{});
     defer w.destroy();

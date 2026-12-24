@@ -215,6 +215,8 @@ const Download = struct {
     fn pass(self: *Download) !void {
         try self.el.tick();
         self.el.clock.advanceNs(pass_ns);
+        // Its own clock is the real one, and a slow machine needs longer than
+        // the timeout of a request.
         if (self.executor) |executor| executor.clock = self.el.clock;
         try self.el.io.advance(pass_ns);
     }
@@ -398,6 +400,46 @@ test "a clean download gets each block once, and in the endgame twice at most" {
         }
     };
     try side_by_side.run(Case, &cases, .computes, Check.one);
+}
+
+/// Passes everything on, and counts.
+const CountingAllocator = struct {
+    child: std.mem.Allocator = testing.allocator,
+    count: u32 = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+        return self.child.rawAlloc(len, alignment, ret);
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, len, ret);
+    }
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, len, ret);
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret);
+    }
+};
+
+test "a block that arrives needs no new memory" {
+    var d: Download = undefined;
+    const blocks_per_piece = 16;
+    const pieces = 32;
+    try d.init(.{ .pieces = pieces, .piece_size = blocks_per_piece * block_size, .peers = 1 });
+    defer d.deinit();
+    var counting: CountingAllocator = .{};
+    d.el.allocator = counting.allocator();
+    try d.finish();
+    // Each piece needs a few.
+    try testing.expect(counting.count < pieces * blocks_per_piece / 2);
 }
 
 test "a peer helps when a web seed is slow" {

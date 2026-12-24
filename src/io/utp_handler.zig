@@ -626,6 +626,8 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
             .transport = .utp,
             .utp_slot = utp_slot,
             .address = remote_addr,
+            // Without it, a peer that says nothing keeps its slot for ever.
+            .last_activity = self.clock.now(),
         };
         self.peer_count += 1;
         self.markActivePeer(peer_slot);
@@ -728,18 +730,10 @@ fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
                     self.removePeer(peer_slot);
                     return;
                 }
-                if (msg_len <= peer.small_body_buf.len) {
-                    peer.body_buf = peer.small_body_buf[0..msg_len];
-                    peer.body_is_heap = false;
-                } else {
-                    peer.body_buf = self.allocator.alloc(u8, msg_len) catch {
-                        self.removePeer(peer_slot);
-                        return;
-                    };
-                    peer.body_is_heap = true;
-                }
-                peer.body_offset = 0;
-                peer.body_expected = msg_len;
+                self.acquireBody(peer, msg_len) catch {
+                    self.removePeer(peer_slot);
+                    return;
+                };
                 peer.state = .active_recv_body;
 
                 // Feed any remaining data into the body
@@ -761,11 +755,7 @@ fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
                 // Full message received
                 protocol.processMessage(self, peer_slot);
                 if (peer.state != .active_recv_body) return;
-                if (peer.body_is_heap) {
-                    if (peer.body_buf) |buf| self.allocator.free(buf);
-                }
-                peer.body_buf = null;
-                peer.body_is_heap = false;
+                self.releaseBody(peer);
                 peer.state = .active_recv_header;
                 peer.header_offset = 0;
 
@@ -1259,6 +1249,19 @@ test "one uTP peer after the other gets our metadata size and bitfield" {
         receiveTestPacket(el, remote, end, id + 1, 3, 0, "");
         try std.testing.expectEqual(0, el.peer_count);
     }
+}
+
+test "a uTP peer that connects and says nothing loses its slot" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    const start: u64 = 1_000_000 * std.time.ns_per_s;
+    el.clock = .{ .sim = start };
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    try std.testing.expectEqual(1, el.peer_count);
+    el.clock = .{ .sim = start + 600 * std.time.ns_per_s };
+    @import("peer_policy.zig").checkPeerTimeouts(el);
+    try std.testing.expectEqual(0, el.peer_count);
 }
 
 test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
