@@ -32,11 +32,11 @@
 //!    `op`/`userdata`/`callback`/`_backend_state` by the time `submit`
 //!    returns.
 //!
-//! 3. **Bounded pending and completed queues.** Both sized at
-//!    construction; the completed queue is at least as large as the
-//!    pending queue so a worker can never fail to record its result. A
-//!    full pending queue causes `submit` to return
-//!    `error.PendingQueueFull`. Defaults are `pending_capacity = 256` and
+//! 3. **Queues that grow.** Callers submit one op per file of a torrent,
+//!    and own the completions, so they set the bound. `submit` makes room
+//!    for the result as well, so a worker can never fail to record it.
+//!    `error.PendingQueueFull` means that there was no memory. Defaults
+//!    are room for `pending_capacity = 256` and
 //!    `worker_count = 4` — modeled on the `change_batch` size used by
 //!    KqueuePosixIO and `default_thread_count` in `hasher.zig`.
 //!
@@ -175,8 +175,7 @@ pub const Config = struct {
     /// 0 to enable inline mode (every submit runs synchronously on the
     /// caller's thread) for tests that need deterministic ordering.
     worker_count: u32 = 4,
-    /// Bound on simultaneously-pending submissions. Beyond this,
-    /// `submit` returns `error.PendingQueueFull`.
+    /// Operations that can wait before the queue has to grow.
     pending_capacity: u32 = 256,
     /// Per-worker scratch buffer used only when `copy_file_chunk` falls
     /// back to positioned read/write. Allocated once at pool creation.
@@ -240,7 +239,8 @@ pub const BlockingOpPool = struct {
     pending_mutex: sync.Mutex = .{},
     pending_cond: sync.Condition = .{},
     pending: std.ArrayListUnmanaged(PendingEntry) = .empty,
-    pending_capacity: u32,
+    /// Entries at the start of `pending` that workers have taken already.
+    taken: usize = 0,
     /// What each worker runs now. Guarded by `pending_mutex`.
     running_fds: []Fds,
     /// Signaled when a worker has finished an operation.
@@ -299,7 +299,6 @@ pub const BlockingOpPool = struct {
             .workers = workers,
             .worker_scratch = worker_scratch,
             .running_fds = running_fds,
-            .pending_capacity = cfg.pending_capacity,
         };
         errdefer self.pending.deinit(allocator);
         errdefer self.completed.deinit(allocator);
@@ -340,7 +339,7 @@ pub const BlockingOpPool = struct {
         // backend chooses to drain after the pool has been told to
         // shut down. No workers are running, so we can do this without
         // taking the locks.
-        for (self.pending.items) |entry| {
+        for (self.waiting()) |entry| {
             const completion = entry.completion orelse continue;
             self.completed.appendAssumeCapacity(.{
                 .completion = completion,
@@ -348,6 +347,7 @@ pub const BlockingOpPool = struct {
             });
         }
         self.pending.clearRetainingCapacity();
+        self.taken = 0;
 
         self.pending.deinit(self.allocator);
         self.completed.deinit(self.allocator);
@@ -368,8 +368,8 @@ pub const BlockingOpPool = struct {
         self.wake_fn = wake_fn;
     }
 
-    /// Submit a file op. Returns `error.PendingQueueFull` if the bound
-    /// would be exceeded. The caller is responsible for filling
+    /// Submit a file op. Returns `error.PendingQueueFull` if there
+    /// is no memory for it. The caller is responsible for filling
     /// `c.callback` and `c.userdata` (typically via the backend's
     /// `armCompletion`) before calling submit.
     pub fn submit(self: *BlockingOpPool, op: BlockingOp, c: *Completion) PoolError!void {
@@ -381,10 +381,7 @@ pub const BlockingOpPool = struct {
         }
         self.pending_mutex.lock();
         defer self.pending_mutex.unlock();
-        if (self.pending.items.len >= self.pending_capacity) {
-            return error.PendingQueueFull;
-        }
-        self.pending.appendAssumeCapacity(.init(op, c));
+        self.pending.append(self.allocator, .init(op, c)) catch return error.PendingQueueFull;
         self.outstanding += 1;
         // Wake one worker — only one can take the new entry.
         self.pending_cond.signal();
@@ -397,15 +394,14 @@ pub const BlockingOpPool = struct {
         const entry = PendingEntry.init(op, null);
         self.pending_mutex.lock();
         var i: usize = 0;
-        while (i < self.pending.items.len) {
-            const queued = self.pending.items[i];
+        while (i < self.waiting().len) {
+            const queued = self.waiting()[i];
             if (queued.completion == null or !queued.fds.has(entry.fds.a)) {
                 i += 1;
                 continue;
             }
             self.cancelPendingAt(i);
         }
-        // Not bounded by `pending_capacity`: the caller could not wait.
         const queued = if (self.pending.append(self.allocator, entry)) true else |_| false;
         if (!queued) self.waitUntilUnused(entry.fds.a);
         self.pending_mutex.unlock();
@@ -416,7 +412,7 @@ pub const BlockingOpPool = struct {
     pub fn uses(self: *BlockingOpPool, fd: posix.fd_t) bool {
         self.pending_mutex.lock();
         defer self.pending_mutex.unlock();
-        for (self.pending.items) |entry| if (entry.fds.has(fd)) return true;
+        for (self.waiting()) |entry| if (entry.fds.has(fd)) return true;
         return self.isRunningOn(fd);
     }
 
@@ -430,9 +426,27 @@ pub const BlockingOpPool = struct {
         while (self.isRunningOn(fd)) self.finished_cond.wait(&self.pending_mutex);
     }
 
-    /// Needs `pending_mutex`. Keeps the order of the others.
+    /// What no worker has taken yet, oldest first. Needs `pending_mutex`.
+    fn waiting(self: *BlockingOpPool) []PendingEntry {
+        return self.pending.items[self.taken..];
+    }
+
+    /// Needs `pending_mutex`, and an entry in `waiting`. Moves the others only
+    /// now and then: a torrent can queue one operation for each of its files.
+    fn takeFirst(self: *BlockingOpPool) PendingEntry {
+        const entry = self.waiting()[0];
+        self.taken += 1;
+        if (self.taken * 2 >= self.pending.items.len) {
+            self.pending.replaceRangeAssumeCapacity(0, self.taken, &.{});
+            self.taken = 0;
+        }
+        return entry;
+    }
+
+    /// `index` is one of `waiting`. Needs `pending_mutex`. Keeps the order of
+    /// the others.
     fn cancelPendingAt(self: *BlockingOpPool, index: usize) void {
-        const entry = self.pending.orderedRemove(index);
+        const entry = self.pending.orderedRemove(self.taken + index);
         // The operation took the mapping over, and will not unmap it now.
         switch (entry.op) {
             inline .mmap_close, .mmap_fallocate, .mmap_truncate, .mmap_setup => |op| executeUnmap(op.mapping),
@@ -472,7 +486,7 @@ pub const BlockingOpPool = struct {
     pub fn hasPendingWork(self: *BlockingOpPool) bool {
         if (self.in_flight.load(.acquire) > 0) return true;
         self.pending_mutex.lock();
-        if (self.pending.items.len > 0) {
+        if (self.waiting().len > 0) {
             self.pending_mutex.unlock();
             return true;
         }
@@ -490,7 +504,7 @@ pub const BlockingOpPool = struct {
     pub fn tryCancelPending(self: *BlockingOpPool, c: *Completion) bool {
         self.pending_mutex.lock();
         defer self.pending_mutex.unlock();
-        for (self.pending.items, 0..) |entry, idx| {
+        for (self.waiting(), 0..) |entry, idx| {
             if (entry.completion == c) {
                 self.cancelPendingAt(idx);
                 return true;
@@ -509,7 +523,7 @@ pub const BlockingOpPool = struct {
         const scratch = self.worker_scratch[worker_index];
         while (true) {
             self.pending_mutex.lock();
-            while (self.pending.items.len == 0 and self.running.load(.acquire)) {
+            while (self.waiting().len == 0 and self.running.load(.acquire)) {
                 // Cap the wait so a `running = false` signal that races a
                 // newly-emptied queue still wakes us. Mirrors hasher.zig.
                 self.pending_cond.timedWait(
@@ -517,11 +531,11 @@ pub const BlockingOpPool = struct {
                     1 * std.time.ns_per_s,
                 ) catch {};
             }
-            if (!self.running.load(.acquire) and self.pending.items.len == 0) {
+            if (!self.running.load(.acquire) and self.waiting().len == 0) {
                 self.pending_mutex.unlock();
                 return;
             }
-            const entry = self.pending.orderedRemove(0);
+            const entry = self.takeFirst();
             _ = self.in_flight.fetchAdd(1, .acq_rel);
             switch (entry.op) {
                 // What was queued before the close has been taken before it.
@@ -957,7 +971,6 @@ test "BlockingOpPool: create / deinit with default config" {
     const pool = try BlockingOpPool.create(testing.allocator, .{});
     defer pool.deinit();
     try testing.expect(pool.workers.len == 4);
-    try testing.expectEqual(@as(u32, 256), pool.pending_capacity);
 }
 
 test "BlockingOpPool: setWakeup stores the callback" {
@@ -975,22 +988,21 @@ test "BlockingOpPool: setWakeup stores the callback" {
     try testing.expect(pool.wake_fn != null);
 }
 
-test "BlockingOpPool: submit fails with PendingQueueFull when bound exceeded" {
-    // Use 0 workers so submitted ops never drain (workers would otherwise
-    // pop them off the queue). With 0 workers, every `submit` accumulates.
-    const pool = try BlockingOpPool.create(testing.allocator, .{
-        .worker_count = 0,
-        .pending_capacity = 2,
-    });
+test "BlockingOpPool: takes more operations than it had room for, in order" {
+    // Without workers nothing leaves the queue by itself.
+    const pool = try BlockingOpPool.create(testing.allocator, .{ .worker_count = 0, .pending_capacity = 2 });
     defer pool.deinit();
 
-    var c1 = Completion{};
-    var c2 = Completion{};
-    var c3 = Completion{};
+    var completions: [600]Completion = @splat(.{});
     const op = BlockingOp{ .fsync = .{ .fd = -1, .datasync = true } };
-    try pool.submit(op, &c1);
-    try pool.submit(op, &c2);
-    try testing.expectError(error.PendingQueueFull, pool.submit(op, &c3));
+    for (completions[0..400]) |*c| try pool.submit(op, c);
+    for (completions[0..150]) |*c| try testing.expectEqual(c, pool.takeFirst().completion.?);
+    // The queue has not moved up yet, so this must count from the first left.
+    try testing.expect(pool.tryCancelPending(&completions[151]));
+    for (completions[400..]) |*c| try pool.submit(op, c);
+    try testing.expectEqual(&completions[150], pool.takeFirst().completion.?);
+    for (completions[152..]) |*c| try testing.expectEqual(c, pool.takeFirst().completion.?);
+    try testing.expect(pool.waiting().len == 0);
 }
 
 test "BlockingOpPool: tryCancelPending removes a pending op and pushes Cancelled" {

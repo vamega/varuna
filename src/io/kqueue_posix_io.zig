@@ -203,8 +203,7 @@ pub const Config = struct {
     /// `hasher.zig`. `init` rejects 0: file operations
     /// would never complete.
     file_pool_workers: u32 = 4,
-    /// Bound on outstanding blocking ops awaiting worker pickup. `submit`
-    /// returns `error.PendingQueueFull` past this.
+    /// Blocking operations that can wait for a worker before the queue grows.
     file_pool_pending_capacity: u32 = 256,
 };
 
