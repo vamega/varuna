@@ -605,7 +605,7 @@ fn buildSingleFileV2Torrent(
     try buf.print(allocator, "{d}", .{total_len});
     try buf.appendSlice(allocator, "e11:pieces root32:");
     try buf.appendSlice(allocator, &pieces_root);
-    try buf.appendSlice(allocator, "eee4:name");
+    try buf.appendSlice(allocator, "eee12:meta versioni2e4:name");
     try buf.print(allocator, "{d}:{s}", .{ name.len, name });
     try buf.appendSlice(allocator, "12:piece lengthi");
     try buf.print(allocator, "{d}", .{piece_len});
@@ -644,7 +644,7 @@ fn buildTwoFileV2Torrent(
     try buf.appendSlice(allocator, "d4:infod9:file treed");
     try appendV2FileTreeFile(allocator, &buf, first_name, file_len, first_root);
     try appendV2FileTreeFile(allocator, &buf, second_name, file_len, second_root);
-    try buf.appendSlice(allocator, "e4:name6:v2root12:piece lengthi");
+    try buf.appendSlice(allocator, "e12:meta versioni2e4:name6:v2root12:piece lengthi");
     try buf.print(allocator, "{d}", .{piece_len});
     try buf.appendSlice(allocator, "eee");
 
@@ -652,6 +652,7 @@ fn buildTwoFileV2Torrent(
 }
 
 const V2RecheckResult = struct {
+    err: ?anyerror = null,
     completed: bool = false,
     complete_count: u32 = 0,
     bytes_complete: u64 = 0,
@@ -678,8 +679,7 @@ fn runSingleFileV2SimRecheck(
 
     const session = try Session.load(allocator, torrent_bytes, data_root);
     defer session.deinit(allocator);
-    try std.testing.expectEqual(.v2, session.layout.version);
-    try std.testing.expectEqual(@as(u32, 2), session.pieceCount());
+    try std.testing.expect(session.layout.version != .v1);
 
     const EL_SimIO = event_loop_mod.EventLoopOf(SimIO);
     const sim_io = try SimIO.init(allocator, .{ .seed = seed });
@@ -698,6 +698,7 @@ fn runSingleFileV2SimRecheck(
     try el.startRecheck(&session, &fds, 0, known_complete, struct {
         fn cb(rc: *EL_SimIO.AsyncRecheck) void {
             const c: *V2RecheckResult = @ptrCast(@alignCast(rc.caller_ctx.?));
+            c.err = if (rc.failure) |failure| failure.err else null;
             c.completed = true;
             c.complete_count = rc.complete_pieces.count;
             c.bytes_complete = rc.bytes_complete;
@@ -1082,7 +1083,7 @@ test "AsyncRecheckOf(SimIO): verifies pure-v2 multi-piece file root" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    const v2_piece_len: u32 = 32;
+    const v2_piece_len: u32 = 16 * 1024;
     var file_bytes: [v2_piece_len * 2]u8 = undefined;
     for (&file_bytes, 0..) |*b, i| b.* = @as(u8, @intCast((i * 17 + 3) & 0xff));
 
@@ -1143,7 +1144,7 @@ test "AsyncRecheckOf(SimIO): pure-v2 multi-file Merkle recheck keeps completion 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    const v2_piece_len: u32 = 32;
+    const v2_piece_len: u32 = 16 * 1024;
     var valid_file_bytes: [v2_piece_len * 2]u8 = undefined;
     var corrupt_file_bytes: [v2_piece_len * 2]u8 = undefined;
     for (&valid_file_bytes, 0..) |*b, i| b.* = @as(u8, @intCast((i * 23 + 5) & 0xff));
@@ -1197,7 +1198,7 @@ test "pure-v2 multi-piece plan exposes deferred Merkle marker without sentinel h
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    const v2_piece_len: u32 = 32;
+    const v2_piece_len: u32 = 16 * 1024;
     var file_bytes: [v2_piece_len * 2]u8 = undefined;
     for (&file_bytes, 0..) |*b, i| b.* = @as(u8, @intCast((i * 31 + 13) & 0xff));
 
@@ -1237,7 +1238,7 @@ test "AsyncRecheckOf(SimIO): partial known-complete v2 file rehashes whole file"
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    const v2_piece_len: u32 = 32;
+    const v2_piece_len: u32 = 16 * 1024;
     var file_bytes: [v2_piece_len * 2]u8 = undefined;
     for (&file_bytes, 0..) |*b, i| b.* = @as(u8, @intCast((i * 19 + 11) & 0xff));
 
@@ -1271,4 +1272,25 @@ test "AsyncRecheckOf(SimIO): partial known-complete v2 file rehashes whole file"
     try std.testing.expect(result.completed);
     try std.testing.expectEqual(@as(u32, 2), result.complete_count);
     try std.testing.expectEqual(@as(u64, file_bytes.len), result.bytes_complete);
+}
+
+test "a recheck of a hybrid torrent checks both hashes" {
+    const allocator = std.testing.allocator;
+    const Outcome = enum { good, damaged, contradiction };
+    for ([_]struct { v1: []const u8, v2: []const u8, outcome: Outcome }{
+        .{ .v1 = "hello", .v2 = "hello", .outcome = .good },
+        .{ .v1 = "other", .v2 = "other", .outcome = .damaged },
+        .{ .v1 = "hello", .v2 = "other", .outcome = .contradiction },
+        .{ .v1 = "other", .v2 = "hello", .outcome = .contradiction },
+    }) |case| {
+        var v1_hash: [20]u8 = undefined;
+        Sha1.hash(case.v1, &v1_hash, .{});
+        const torrent = try std.fmt.allocPrint(allocator, "d4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:{s}eee6:lengthi5e" ++
+            "12:meta versioni2e4:name1:a12:piece lengthi16384e6:pieces20:{s}ee", .{ &merkle.pieceHash(case.v2, 1), &v1_hash });
+        defer allocator.free(torrent);
+        const result = try runSingleFileV2SimRecheck(allocator, torrent, "hello", null, 1);
+        try std.testing.expect(result.completed);
+        try std.testing.expectEqual(@intFromBool(case.outcome == .good), result.complete_count);
+        try std.testing.expectEqual(@as(?anyerror, if (case.outcome == .contradiction) error.ContradictoryHashes else null), result.err);
+    }
 }

@@ -434,7 +434,9 @@ fn submitPiece(el: anytype, tc: *const TorrentContext, torrent_id: TorrentId, pi
         return h.submitVerifyEx(sentinel_slot, piece_index, buf, hash, torrent_id, options);
     }
     // Without hasher threads.
-    if (!Hasher.isValid(buf, hash, options)) {
+    const check = Hasher.check(buf, hash, options);
+    if (check.is_contradiction) peer_policy.stopContradictoryTorrent(el, torrent_id, piece_index);
+    if (!check.valid) {
         el.allocator.free(buf);
         return error.WrongHash;
     }

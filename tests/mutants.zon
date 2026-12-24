@@ -4,15 +4,15 @@
 .{
     .{
         .name = "hash-always-valid",
-        .file = "src/io/hasher.zig",
-        .old = ".valid = std.mem.eql(u8, actual[0..], job.expected_hash[0..]),",
-        .new = ".valid = std.mem.eql(u8, actual[0..], actual[0..]),",
+        .file = "src/storage/verify.zig",
+        .old = "break :right std.mem.eql(u8, &actual, &expected.expected_hash);",
+        .new = "break :right std.mem.eql(u8, &actual, &actual);",
     },
     .{
         .name = "webseed-skip-hash",
         .file = "src/io/web_seed_handler.zig",
-        .old = "if (!Hasher.isValid(buf, hash, options)) {",
-        .new = "if (!Hasher.isValid(buf, hash, options) and buf.len == 0) {",
+        .old = "if (!check.valid) {",
+        .new = "if (!check.valid and buf.len == 0) {",
     },
     .{
         .name = "v2-merkle-always-valid",

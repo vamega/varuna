@@ -295,9 +295,9 @@ fn expectAnnounce(request: []const u8, hash: [20]u8, event: []const u8) !void {
 }
 
 test "a hybrid torrent joins both of its swarms" {
-    try expectAnnouncePerSwarm("d" ++ v2_file_tree ++ "6:lengthi5e4:name1:a12:piece lengthi16384e6:pieces20:xxxxxxxxxxxxxxxxxxxxe", 2);
+    try expectAnnouncePerSwarm("d" ++ v2_file_tree ++ "6:lengthi5e12:meta versioni2e4:name1:a12:piece lengthi16384e6:pieces20:xxxxxxxxxxxxxxxxxxxxe", 2);
 }
 
 test "a v2 torrent joins the swarm of its v2 hash alone" {
-    try expectAnnouncePerSwarm("d" ++ v2_file_tree ++ "4:name1:a12:piece lengthi16384ee", 1);
+    try expectAnnouncePerSwarm("d" ++ v2_file_tree ++ "12:meta versioni2e4:name1:a12:piece lengthi16384ee", 1);
 }

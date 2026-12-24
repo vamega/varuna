@@ -970,7 +970,20 @@ pub fn promoteNextPieceOrMarkIdle(self: anytype, slot: u16) void {
 /// What the hasher needs to check a piece.
 pub fn expectedHash(tc: *const TorrentContext, piece_index: u32) ?struct { [20]u8, Hasher.VerifyOptions } {
     const layout = &(tc.session orelse return null).layout;
-    if (layout.version != .v2) return .{ (layout.pieceHash(piece_index) catch return null)[0..20].*, .{} };
+    if (layout.version != .v2) {
+        const v1_hash = (layout.pieceHash(piece_index) catch return null)[0..20].*;
+        const v2_hash = (if (layout.version == .hybrid) layout.v2PieceHash(piece_index) catch null else null) orelse
+            return .{ v1_hash, .{} };
+        return .{
+            v1_hash,
+            .{
+                .hash_type = .both,
+                .expected_hash_v2 = v2_hash,
+                .v2_leaf_count = layout.v2LeafCount(piece_index) catch unreachable, // it has a hash
+                .v2_length = layout.v2Length(piece_index) catch unreachable,
+            },
+        };
+    }
     // A torrent from a magnet link has the hashes from the peers, if at all.
     const known = (layout.v2PieceHash(piece_index) catch null) orelse
         if (tc.missing_hashes) |missing| missing.get(piece_index) else null;
@@ -982,6 +995,11 @@ pub fn expectedHash(tc: *const TorrentContext, piece_index: u32) ?struct { [20]u
             .v2_leaf_count = layout.v2LeafCount(piece_index) catch unreachable, // it has a hash
         },
     };
+}
+
+/// Nobody can send a right piece, so nobody is to blame for this one.
+pub fn stopContradictoryTorrent(self: anytype, torrent_id: u32, piece_index: u32) void {
+    disk_io.failTorrent(self, torrent_id, .{ .operation = .check, .err = error.ContradictoryHashes, .piece_index = piece_index });
 }
 
 pub fn completePieceDownload(self: anytype, slot: u16) void {
@@ -1056,8 +1074,9 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     } else {
         // Fallback: inline verification and write (blocks event loop).
         // This path is only reached if the hasher thread pool failed to create.
-        const valid = Hasher.isValid(piece_buf, hash, options);
-        if (valid) {
+        const check = Hasher.check(piece_buf, hash, options);
+        if (check.is_contradiction) stopContradictoryTorrent(self, peer.torrent_id, piece_index);
+        if (check.valid) {
             // Takes ownership of the buffer.
             disk_io.startPieceWrite(self, peer.torrent_id, piece_index, slot, piece_buf);
             if (dp) |d| {
@@ -1176,7 +1195,7 @@ pub fn processHashResults(self: anytype) void {
             var found = false;
             for (self.rechecks.items) |rc| {
                 if (rc.id == result.torrent_id) {
-                    rc.handleHashResult(result.piece_index, result.valid, result.piece_buf, result.actual_hash_v2);
+                    rc.handleHashResult(result);
                     found = true;
                     break;
                 }
@@ -1195,7 +1214,12 @@ pub fn processHashResults(self: anytype) void {
             continue;
         };
 
-        if (result.valid) {
+        if (result.is_contradiction) {
+            stopContradictoryTorrent(self, torrent_id, result.piece_index);
+            tc.wasted_bytes +%= result.piece_buf.len;
+            releaseArrived(self, torrent_id, result.piece_index);
+            self.allocator.free(result.piece_buf);
+        } else if (result.valid) {
             // Smart Ban Phase 0: reward peer on successful hash verification.
             // Skip web seed sentinel slots -- those use WebSeedManager.
             if (!isWebSeedSentinelSlot(result.slot)) {
@@ -2660,7 +2684,7 @@ const V2Fixture = struct {
         errdefer allocator.destroy(sess);
         sess.* = try Session.loadForDownload(allocator, torrent, "/srv/torrents");
         errdefer sess.deinit(allocator);
-        std.debug.assert(sess.layout.version == .v2);
+        std.debug.assert(sess.layout.version != .v1);
 
         const bf = try allocator.create(Bitfield);
         errdefer allocator.destroy(bf);
@@ -2711,7 +2735,7 @@ test "a v2 piece is accepted only with its hash" {
     const allocator = std.testing.allocator;
     const merkle = @import("../torrent/merkle.zig");
     const start = "d4:infod9:file treed1:ad0:d6:length";
-    const end = "eee4:name1:a12:piece lengthi16384ee";
+    const end = "eee12:meta versioni2e4:name1:a12:piece lengthi16384ee";
     const good = merkle.pieceHash("hello", 1);
     const other = merkle.pieceHash("other", 1);
     const root = merkle.hashPair(other, good);
@@ -2756,4 +2780,60 @@ test "a v2 piece is accepted only with its hash" {
         try std.testing.expectEqual(null, peer.piece_buf);
         try std.testing.expect(!fx.pt.in_progress.has(case.piece));
     }
+}
+
+/// Two files, so that the first piece has padding after its 5 bytes.
+fn hybridTorrent(allocator: std.mem.Allocator, v1_piece: *const [16384]u8, v2_file: *const [5]u8) ![]u8 {
+    const merkle = @import("../torrent/merkle.zig");
+    const root = merkle.pieceHash(v2_file, 1);
+    var v1_hash: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(v1_piece, &v1_hash, .{});
+    return std.fmt.allocPrint(allocator, "d4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:{0s}ee1:bd0:d6:lengthi5e11:pieces root32:{0s}eee" ++
+        "5:filesld6:lengthi5e4:pathl1:aeed4:attr1:p6:lengthi16379e4:pathl4:.pad5:16379eed6:lengthi5e4:pathl1:beee" ++
+        "12:meta versioni2e4:name1:t12:piece lengthi16384e6:pieces40:{1s}{1s}ee", .{ &root, &v1_hash });
+}
+
+test "a hybrid piece needs both hashes, and nobody is blamed if they contradict each other" {
+    const allocator = std.testing.allocator;
+    const zeros: [16379]u8 = @splat(0);
+    const hello = "hello".* ++ zeros;
+    const other = "other".* ++ zeros;
+    const spoiled = "hello".* ++ @as([16379]u8, @splat(1));
+
+    const Outcome = enum { accepted, wrong, contradiction };
+    for ([_]struct { v1: *const [16384]u8, v2: *const [5]u8, sent: *const [16384]u8, outcome: Outcome }{
+        .{ .v1 = &hello, .v2 = "hello", .sent = &hello, .outcome = .accepted },
+        .{ .v1 = &hello, .v2 = "hello", .sent = &other, .outcome = .wrong },
+        .{ .v1 = &hello, .v2 = "other", .sent = &hello, .outcome = .contradiction },
+        .{ .v1 = &other, .v2 = "hello", .sent = &hello, .outcome = .contradiction },
+        // The v2 hash is right all the same, but a peer must not stop a torrent.
+        .{ .v1 = &hello, .v2 = "hello", .sent = &spoiled, .outcome = .wrong },
+    }) |case| for ([_]bool{ true, false }) |with_hasher| {
+        const torrent = try hybridTorrent(allocator, case.v1, case.v2);
+        defer allocator.free(torrent);
+        var fx = try V2Fixture.init(allocator, torrent);
+        defer fx.deinit(allocator);
+        if (with_hasher) fx.el.hasher = try Hasher.realInit(allocator, 0);
+
+        const peer = &fx.el.peers[0];
+        peer.state = .active_recv_header;
+        peer.mode = .outbound;
+        peer.torrent_id = 0;
+        peer.current_piece = 0;
+        peer.piece_buf = try allocator.dupe(u8, case.sent);
+        fx.el.markActivePeer(0);
+        try fx.pt.in_progress.set(0);
+        completePieceDownload(fx.el, 0);
+        processHashResults(fx.el);
+
+        const err: ?anyerror = if (fx.el.getTorrentContext(0).?.disk.failure) |failure| failure.err else null;
+        try std.testing.expectEqual(@as(?anyerror, switch (case.outcome) {
+            .accepted => error.FileNotOpen, // the fixture has none
+            .wrong => null,
+            .contradiction => error.ContradictoryHashes,
+        }), err);
+        if (with_hasher) try std.testing.expectEqual(@intFromBool(case.outcome == .wrong), peer.hashfails);
+        try std.testing.expect(!fx.pt.in_progress.has(0));
+        try std.testing.expect(!fx.pt.isPieceComplete(0));
+    };
 }

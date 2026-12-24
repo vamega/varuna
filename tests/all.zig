@@ -16,6 +16,7 @@ test {
     _ = @import("api_sync_export_test.zig");
     _ = @import("api_tracker_edits_test.zig");
     _ = @import("bencode_scanner_buggify_test.zig");
+    _ = @import("bep52_torrents_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
     _ = @import("disk_failure_test.zig");
     _ = @import("dns_custom_integration_test.zig");

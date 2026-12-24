@@ -32,7 +32,7 @@ const Torrents = struct {
     pub fn generate(_: Torrents, tc: *TestCase) hegel.DrawError!Torrent {
         const a = tc.allocator();
         const version = try tc.draw(gen.sampledFrom(metainfo.TorrentVersion, &.{ .v1, .v2, .hybrid }));
-        const piece_length = try tc.draw(gen.sampledFrom(u32, &.{ 1, 2, 3, 16, 16 * 1024 }));
+        const piece_length = try tc.draw(gen.sampledFrom(u32, if (version == .v1) &.{ 1, 2, 3, 16, 16 * 1024 } else &.{ 16 * 1024, 32 * 1024 }));
         const name = try tc.draw(inputs.Text{ .max = 20 });
         const in_folder = try tc.draw(gen.booleans());
 
@@ -43,7 +43,9 @@ const Torrents = struct {
         const files = inputs.oom(a.alloc(Metainfo.File, lengths.len));
         var total: u64 = 0;
         for (files, lengths, 0..) |*file, length, i| {
-            total += length;
+            // The files of a hybrid torrent begin with a piece, as in its v2 part.
+            const padding = if (version == .hybrid) std.mem.alignForward(u64, total, piece_length) - total else 0;
+            total += padding + length;
             if (!in_folder) {
                 file.* = .{ .length = length, .path = inputs.oom(a.dupe([]const u8, &.{name})) };
                 continue;
@@ -53,15 +55,21 @@ const Torrents = struct {
             const path = inputs.oom(a.alloc([]const u8, names.len + 1));
             path[0] = inputs.oom(std.fmt.allocPrint(a, "{d}", .{i}));
             for (path[1..], names) |*part, text| part.* = inputs.concat(tc, &.{ "_", text });
-            file.* = .{ .length = length, .path = path };
+            file.* = .{ .length = length, .path = path, .padding_before = padding };
         }
+        const padding_at_end = if (version == .hybrid and in_folder and try tc.draw(gen.booleans()))
+            std.mem.alignForward(u64, total, piece_length) - total
+        else
+            0;
+        total += padding_at_end;
         // A v2 file tree cannot say that a lone file at its top is in a folder.
         const lone_file_has_folder = files.len == 1 and in_folder and (version != .v2 or files[0].path.len > 1);
         const v2_files = inputs.oom(a.alloc(metainfo.V2File, files.len));
         for (v2_files, files) |*v2, file| v2.* = .{
             .path = file.path,
             .length = file.length,
-            .pieces_root = if (file.length == 0) @splat(0) else (try tc.draw(gen.bytes(.{ .min_size = 32, .max_size = 32 })))[0..32].*,
+            // Zeros mean that there is none.
+            .pieces_root = if (file.length == 0) @splat(0) else ("r".* ++ (try tc.draw(gen.bytes(.{ .min_size = 31, .max_size = 31 })))[0..31].*),
         };
         // An empty name means something else in a file tree, and a v1 torrent
         // without data has no pieces.
@@ -85,6 +93,7 @@ const Torrents = struct {
             .pieces = pieces,
             .private = try tc.draw(gen.booleans()),
             .files = files,
+            .padding_at_end = padding_at_end,
             .version = version,
             .file_tree_v2 = if (version == .v1) null else v2_files,
             .lone_file_has_folder = lone_file_has_folder,
@@ -139,14 +148,16 @@ const Torrents = struct {
         }
         if (torrent.version != .v2) {
             if (in_folder) {
-                const list = inputs.oom(a.alloc(bencode.Value, torrent.files.len));
-                for (list, torrent.files) |*item, file| {
+                var list: std.ArrayList(bencode.Value) = .empty;
+                for (torrent.files) |file| {
+                    if (file.padding_before > 0) inputs.oom(list.append(a, paddingFile(a, file.padding_before)));
                     var entry: std.ArrayList(Entry) = .empty;
                     put(a, &entry, "length", .{ .integer = @intCast(file.length) });
                     put(a, &entry, "path", strings(a, file.path));
-                    item.* = .{ .dict = entry.items };
+                    inputs.oom(list.append(a, .{ .dict = entry.items }));
                 }
-                put(a, &info, "files", .{ .list = list });
+                if (torrent.padding_at_end > 0) inputs.oom(list.append(a, paddingFile(a, torrent.padding_at_end)));
+                put(a, &info, "files", .{ .list = list.items });
             } else put(a, &info, "length", .{ .integer = @intCast(torrent.files[0].length) });
         }
         put(a, &info, "name", .{ .bytes = torrent.name });
@@ -154,6 +165,14 @@ const Torrents = struct {
         if (torrent.version != .v2) put(a, &info, "pieces", .{ .bytes = torrent.pieces });
         if (torrent.private) put(a, &info, "private", .{ .integer = 1 });
         return .{ .dict = info.items };
+    }
+
+    fn paddingFile(a: Allocator, length: u64) bencode.Value {
+        var entry: std.ArrayList(Entry) = .empty;
+        put(a, &entry, "attr", .{ .bytes = "p" });
+        put(a, &entry, "length", .{ .integer = @intCast(length) });
+        put(a, &entry, "path", strings(a, &.{ ".pad", "0" }));
+        return .{ .dict = entry.items };
     }
 
     fn put(a: Allocator, entries: *std.ArrayList(Entry), key: []const u8, value: bencode.Value) void {
@@ -313,6 +332,11 @@ test "every byte of every file is in one piece, at one place" {
                     offset += span.length;
                     in_piece += span.length;
                     sum += span.length;
+                }
+                // Padding has no span. Here it only fills the last piece of a file.
+                if (info.version == .hybrid and offset == layout.files[file].length) {
+                    sum += size - in_piece;
+                    in_piece = size;
                 }
                 try std.testing.expectEqual(size, in_piece);
                 // Only a v2 file starts a new piece.

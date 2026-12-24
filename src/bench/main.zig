@@ -196,6 +196,32 @@ fn benchSha1(stdout: *std.Io.Writer) !void {
     try benchSha1DirectShaNi(stdout, "sha1_direct_shani_1mb", &buffer_1m, iterations_1m);
 }
 
+/// What a piece costs in a v1, a v2 and a hybrid torrent.
+fn benchPieceCheck(stdout: *std.Io.Writer) !void {
+    const verify = varuna.storage.verify;
+    var piece: [4 * 1024 * 1024]u8 = undefined;
+    for (&piece, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% 13);
+    const iterations = 100;
+    inline for (.{ .{ "piece_v1_4mb", .sha1 }, .{ "piece_v2_4mb", .sha256 }, .{ "piece_hybrid_4mb", .both } }) |case| {
+        const plan: verify.PiecePlan = .{
+            .piece_index = 0,
+            .piece_length = piece.len,
+            .expected_hash = @splat(0),
+            .hash_type = case[1],
+            .spans = &.{},
+            .v2_leaf_count = piece.len / varuna.torrent.merkle.block_size,
+            .v2_length = piece.len,
+        };
+        var timer = try BenchTimer.start();
+        var checksum: u64 = 0;
+        for (0..iterations) |_| {
+            const check = verify.checkPiece(&piece, plan);
+            checksum +%= @as(u64, check.actual_hash_v2[0]) + @intFromBool(check.valid);
+        }
+        try printResult(stdout, case[0], iterations, timer.read(), iterations * piece.len, checksum);
+    }
+}
+
 fn benchMetainfoParse(stdout: *std.Io.Writer) !void {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -300,6 +326,7 @@ pub fn main() !void {
     try benchKernelParser(stdout);
     try benchBencodeParse(stdout);
     try benchSha1(stdout);
+    try benchPieceCheck(stdout);
     try benchMetainfoParse(stdout);
     try benchBitfieldOps(stdout);
     try benchPiecePicker(stdout, "piece_picker_20k_seeds", 100);

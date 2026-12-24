@@ -87,7 +87,7 @@ pub const PaddingFile = struct {
 /// Left out are those that no honest torrent has: empty ones, and ones that are
 /// longer than a piece. `arena` owns the result.
 pub fn paddingFiles(arena: std.mem.Allocator, torrent_bytes: []const u8) ![]PaddingFile {
-    const root = try bencode.parse(arena, torrent_bytes);
+    const root = try bencode.parseFile(arena, torrent_bytes);
     const info = dict(root, "info") orelse return &.{};
     const files = bencode.dictGet(info.dict, "files") orelse return &.{};
     const name = bencode.dictGet(info.dict, "name") orelse return &.{};
