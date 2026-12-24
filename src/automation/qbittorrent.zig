@@ -30,6 +30,9 @@ const Cell = struct {
     restart: bool = false,
     /// varuna shows its pieces one by one.
     super_seeding: bool = false,
+    /// varuna gets its torrent with skip_checking=true. With one damaged piece,
+    /// the leecher must get all others, and that one after a repair.
+    unchecked: enum { no, right, damaged } = .no,
     /// Why the cell fails today.
     known_bug: ?checks.KnownBug = null,
 };
@@ -68,6 +71,10 @@ const cells = [_]Cell{
     .{ .name = "seed-restart-utp-plain", .varuna = .seeds, .restart = true, .transport = .utp, .encryption = .off },
     .{ .name = "seed-super", .varuna = .seeds, .super_seeding = true, .restart = true },
     .{ .name = "seed-super-utp", .varuna = .seeds, .super_seeding = true, .restart = true, .transport = .utp },
+    .{ .name = "seed-unchecked", .varuna = .seeds, .unchecked = .right, .restart = true },
+    .{ .name = "seed-unchecked-v2", .varuna = .seeds, .unchecked = .right, .version = .v2 },
+    .{ .name = "seed-unchecked-hybrid", .varuna = .seeds, .unchecked = .right, .version = .hybrid },
+    .{ .name = "seed-unchecked-damaged", .varuna = .seeds, .unchecked = .damaged },
 };
 
 /// A transfer without a problem takes about 4 s at qBittorrent's speed limit. The
@@ -166,7 +173,11 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     // The seeder first, so that its announce is there for the leecher.
     switch (cell.varuna) {
         .seeds => {
-            try node.addAndCheck(fixture, 1);
+            if (cell.unchecked == .damaged) try Fixture.damage(shell, node.data_dir, isDamaged);
+            if (cell.unchecked == .no) try node.addAndCheck(fixture, 1) else {
+                try node.addUnchecked(fixture);
+                try node.waitForProgress(1, 30);
+            }
             if (cell.super_seeding) try node.post("/api/v2/torrents/setSuperSeeding", try shell.fmt("hashes={s}&value=true", .{node.info_hash}));
             if (cell.source == .magnet) try qbt.addMagnet(magnet) else try qbt.addTorrent(torrent);
         },
@@ -189,6 +200,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
 
     const begin = Shell.nowSeconds();
     var restarted = false;
+    var repaired = false;
     var next_report: f64 = 0;
     var best_progress: f64 = 0;
     var last_change = begin;
@@ -218,6 +230,20 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             last_change = Shell.nowSeconds();
             best_progress = 0;
         }
+        if (cell.unchecked == .damaged and !repaired and progress > 0.9) {
+            const ours = try node.progress();
+            const state = (try harness.apiTorrentSnapshots(shell, node.config.ports.api, node.sid))[0].state;
+            if (ours < 1 and @abs(ours - progress) < 1e-4 and !std.mem.startsWith(u8, state, "checking")) {
+                std.debug.print("both have {d:.4}; repairing the damaged piece\n", .{ours});
+                // It counts a piece with a wrong hash as wasted.
+                const wasted = harness.jsonU64((try qbt.get(try shell.fmt("/api/v2/torrents/properties?hash={s}", .{(try qbt.torrent()).hash}))).object.get("total_wasted"));
+                if (wasted >= Fixture.piece_length) return error.GotDamagedPiece;
+                try fixture.repair(shell, node.data_dir);
+                try node.post("/api/v2/torrents/recheck", try shell.fmt("hashes={s}", .{node.info_hash}));
+                try node.waitForProgress(1, 30);
+                repaired = true;
+            }
+        }
         const now = Shell.nowSeconds();
         if (progress > best_progress) {
             best_progress = progress;
@@ -242,6 +268,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
     }
     try fixture.expectIn(shell, if (cell.varuna == .seeds) qbt.data_dir else node.data_dir);
     if (!qbt.saw_expected_peer) return error.ProtocolNotObserved;
+    if (cell.unchecked == .damaged and !repaired) return error.DamageNotFound;
     if (cell.restart and !restarted) return error.FinishedBeforeRestart;
     try expectCounts(&qbt, &node, cell);
 }
@@ -271,6 +298,10 @@ fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
         }
         thread.sleep(2 * std.time.ns_per_s);
     }
+}
+
+fn isDamaged(piece: u64) bool {
+    return piece == 200;
 }
 
 fn isAbout(count: u64, size: u64) bool {

@@ -53,6 +53,7 @@ const metadata_handler = @import("metadata_handler.zig");
 const web_seed_handler = @import("web_seed_handler.zig");
 const file_space_mod = @import("file_space.zig");
 const have = @import("have.zig");
+const UncheckedPieces = @import("unchecked_pieces.zig").UncheckedPieces;
 const peer_candidates_mod = @import("peer_candidates.zig");
 
 // ── Re-exported type definitions (moved to types.zig) ────
@@ -217,6 +218,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             piece_buffer: *PieceBuffer,
             spans_remaining: u32,
             read_failed: bool = false,
+            /// The hasher has the bytes, because the piece is unchecked.
+            is_checking: bool = false,
             slot_generation: u16,
         };
 
@@ -710,6 +713,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
                 h.deinit();
                 self.allocator.destroy(h);
+                seed_handler.dropChecks(self);
                 // Null the pointer so any post-destroy submitVerify
                 // attempt (residual CQEs in Phase 2 drainRemainingCqes)
                 // hits the `self.hasher == null` guard in
@@ -1130,6 +1134,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             // Also set global complete_pieces for backwards compatibility with standalone mode
             self.complete_pieces = cp;
+        }
+
+        /// See `UncheckedPieces`. The caller keeps them until it sets another
+        /// value or removes the torrent.
+        pub fn setUncheckedPieces(self: *Self, torrent_id: TorrentId, unchecked: ?*UncheckedPieces) void {
+            if (self.getTorrentContext(torrent_id)) |tc| tc.unchecked = unchecked;
         }
 
         /// Ensure the event loop is accepting inbound connections.

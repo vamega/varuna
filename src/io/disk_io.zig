@@ -128,6 +128,14 @@ pub fn DiskOpOf(comptime EL: type) type {
                 return;
             }
 
+            if (err == error.UnexpectedEndOfFile and self.data == .read) {
+                const tc = self.el.getTorrentContext(self.torrent_id).?;
+                if (tc.unchecked) |unchecked| if (unchecked.pieces.has(self.piece_index)) {
+                    unchecked.markWrong(self.piece_index);
+                    return self.finish(false);
+                };
+            }
+
             failTorrent(self.el, self.torrent_id, .{
                 .operation = switch (self.data) {
                     .read => .read,

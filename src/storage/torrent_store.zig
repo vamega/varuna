@@ -61,6 +61,10 @@ pub const Torrent = struct {
     /// A bitfield of pieces that were written, but that no fsync covered. The
     /// resume DB does not list them.
     unverified_pieces: []const u8 = "",
+    /// A bitfield of the finished pieces that were never compared with their
+    /// hashes, see `src/io/unchecked_pieces.zig`. Before `files_created`: the
+    /// first start need not check the files.
+    unchecked_pieces: []const u8 = "",
     /// The files were created once. If they are missing now, the disk is
     /// missing, and creating them again would start a second download.
     files_created: bool = false,
@@ -104,6 +108,7 @@ pub const Patch = struct {
     error_message: ?[]const u8 = null,
     needs_recheck: ?bool = null,
     unverified_pieces: ?[]const u8 = null,
+    unchecked_pieces: ?[]const u8 = null,
     files_created: ?bool = null,
     sequential_download: ?bool = null,
     first_last_piece_prio: ?bool = null,
@@ -131,11 +136,11 @@ const columns = [_][:0]const u8{
     "name",                "save_path",             "move_target",     "run_state",
     "error_message",       "needs_recheck",         "files_created",   "unverified_pieces",
     "sequential_download", "first_last_piece_prio", "super_seeding",   "file_priorities",
-    "seeding_time",        "last_activity",         "dht_searched_on",
+    "seeding_time",        "last_activity",         "dht_searched_on", "unchecked_pieces",
 };
 
 fn isBlob(comptime column: []const u8) bool {
-    return std.mem.eql(u8, column, "unverified_pieces") or std.mem.eql(u8, column, "file_priorities");
+    return std.mem.endsWith(u8, column, "_pieces") or std.mem.eql(u8, column, "file_priorities");
 }
 
 /// A change to a torrent that does not exist has no effect. A piece that ends
@@ -544,7 +549,7 @@ pub const TorrentStore = struct {
             .pieces_checked => |p| if (try self.exists(p.info_hash)) {
                 try self.finished.clear(&p.info_hash);
                 try self.finished.add(&p.info_hash, p.pieces);
-                try self.patchTorrent(p.info_hash, .{ .needs_recheck = false, .unverified_pieces = "" });
+                try self.patchTorrent(p.info_hash, .{ .needs_recheck = false, .unverified_pieces = "", .unchecked_pieces = "" });
             },
             .transfer_stats => |s| if (try self.exists(s.info_hash)) try self.run(.set_stats, .{
                 s.info_hash, s.totals.total_uploaded, s.totals.total_downloaded, s.totals.total_wasted,

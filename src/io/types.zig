@@ -3,6 +3,7 @@ const posix = @import("posix_compat");
 const bound_socket = @import("bound_socket.zig");
 const io_interface = @import("io_interface.zig");
 const net = @import("net_compat");
+const UncheckedPieces = @import("unchecked_pieces.zig").UncheckedPieces;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 const session_mod = @import("../torrent/session.zig");
@@ -272,6 +273,8 @@ pub const TorrentContext = struct {
     peer_id: [20]u8,
     tracker_key: ?[8]u8 = null,
     complete_pieces: ?*const Bitfield = null,
+    /// Belongs to the torrent session.
+    unchecked: ?*UncheckedPieces = null,
     active: bool = true,
     is_private: bool = false,
 

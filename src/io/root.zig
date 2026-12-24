@@ -39,6 +39,7 @@ pub const request_queue = @import("request_queue.zig");
 pub const metadata_handler = @import("metadata_handler.zig");
 pub const rate_limiter = @import("rate_limiter.zig");
 pub const recheck = @import("recheck.zig");
+pub const unchecked_pieces = @import("unchecked_pieces.zig");
 pub const backend = @import("backend.zig");
 pub const epoll_posix_io = @import("epoll_posix_io.zig");
 pub const epoll_mmap_io = @import("epoll_mmap_io.zig");

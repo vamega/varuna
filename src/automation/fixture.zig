@@ -100,6 +100,19 @@ pub fn expectIn(self: Fixture, shell: *Shell, data_dir: []const u8) !void {
     try shell.exec(&.{ "diff", "-r", try shell.path(&.{ self.root, name }), try shell.path(&.{ data_dir, name }) }, .{});
 }
 
+/// Puts the right bytes back after `damage`, into the same files.
+pub fn repair(self: Fixture, shell: *Shell, data_dir: []const u8) !void {
+    const all = try self.readAll(shell);
+    var start: usize = 0;
+    for (files) |file| {
+        var out = try fs.cwd().openFile(try shell.path(&.{ data_dir, name, file.path }), .{ .mode = .write_only });
+        defer out.close();
+        const size: usize = @intCast(file.size);
+        try out.pwriteAll(all[start..][0..size], 0);
+        start += size;
+    }
+}
+
 /// Overwrites the pieces for which `damaged` is true, in a copy of the payload.
 pub fn damage(shell: *Shell, data_dir: []const u8, damaged: *const fn (piece: u64) bool) !void {
     const junk: [piece_length]u8 = @splat(0xA5);

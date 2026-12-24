@@ -227,6 +227,7 @@ const Model = struct {
                 for (checked.pieces) |piece| entry.pieces.set(piece);
                 entry.torrent.needs_recheck = false;
                 entry.torrent.unverified_pieces = "";
+                entry.torrent.unchecked_pieces = "";
             },
             .transfer_stats => |stats| self.torrents.items[self.find(stats.info_hash) orelse return].stats = stats.totals,
             .dht_searches => |searches| for (searches) |search| {

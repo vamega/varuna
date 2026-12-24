@@ -106,6 +106,10 @@ const Entry = struct {
     magnet: bool = false,
     /// When the daemon must have known the metadata.
     known_since: u64 = 0,
+    /// Added with skip_checking, over files that were there.
+    unchecked: bool = false,
+    /// The piece in these files that has a wrong byte.
+    damaged: ?u32 = null,
 };
 
 const OpKind = enum {
@@ -145,6 +149,9 @@ pub const Run = struct {
     liars: []*seed_mod.Seed,
     /// A full seed that no tracker knows. Only PEX and the DHT tell about it.
     stranger: ?*seed_mod.Seed,
+    /// Downloads from daemons that have torrents with unchecked files.
+    taker: *seed_mod.Seed,
+    look_again_at: u64 = 0,
     dht: ?*Dht,
     /// For each daemon and liar: since when it is banned, and how many wrong
     /// blocks it sent since then that the daemon had asked for.
@@ -211,6 +218,7 @@ pub const Run = struct {
             .seeds = alloc(*seed_mod.Seed, r.intRangeAtMost(usize, 1, 3)),
             .liars = alloc(*seed_mod.Seed, if (r.boolean()) r.intRangeAtMost(usize, 1, 3) else 0),
             .stranger = null,
+            .taker = undefined,
             .dht = null,
             .banned_since = undefined,
             .stays_banned = undefined,
@@ -294,6 +302,8 @@ pub const Run = struct {
             if (self.stranger != null) s.*.rumour = rumour;
         }
         self.closeTcpPorts();
+        self.taker = seed_mod.Seed.create(w, "taker", .{ 10, 0, 7, 1 }, 0, 0);
+        self.taker.takes = true;
         for (self.liars, 0..) |*s, i| {
             const name = std.fmt.allocPrint(gpa, "liar{d}", .{i}) catch @panic("OOM");
             s.* = seed_mod.Seed.create(w, name, .{ 10, 0, 4, @intCast(i + 1) }, if (r.boolean()) 0 else 5, w.between(ms, 400 * ms));
@@ -333,6 +343,7 @@ pub const Run = struct {
                 s.torrents.append(gpa, t.*) catch @panic("OOM");
                 for (self.trackers) |tr| joinSwarms(tr, t.*, s);
             }
+            self.taker.torrents.append(gpa, t.*) catch @panic("OOM");
             if (self.stranger) |s| s.torrents.append(gpa, t.*) catch @panic("OOM");
             for (self.entries) |list| {
                 list[i].have_since = alloc(u64, t.*.pieceCount());
@@ -959,6 +970,8 @@ pub const Run = struct {
         e.progress = 0;
         e.magnet = magnet;
         e.known_since = 0;
+        e.unchecked = false;
+        e.damaged = null;
         e.announces.clearRetainingCapacity();
         if (magnet) {
             self.world.count(.magnets_added);
@@ -974,7 +987,8 @@ pub const Run = struct {
         }
         self.world.count(.torrents_added);
         const file = if (t.comesWithoutHashes()) t.bytes_without_hashes else t.bytes;
-        if (!with_settings and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
+        const unchecked = (self.world.seed + 3 * ti + e.number) % 4 == 1 and self.putFiles(di, ti);
+        if (!with_settings and !unchecked and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
             // Some programs send only the file. No text in it is a parameter.
             e.down_limit = 0;
             const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
@@ -988,6 +1002,7 @@ pub const Run = struct {
             body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"upLimit\"\r\n\r\n{d}\r\n", .{e.up_limit}) catch @panic("OOM");
             body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nt{d}\r\n", .{tag}) catch @panic("OOM");
         }
+        if (unchecked) body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"skip_checking\"\r\n\r\ntrue\r\n", .{}) catch @panic("OOM");
         if (e.down_limit > 0) body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"dlLimit\"\r\n\r\n{d}\r\n", .{e.down_limit}) catch @panic("OOM");
         body.appendSlice(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n") catch @panic("OOM");
         body.appendSlice(gpa, file) catch @panic("OOM");
@@ -1000,6 +1015,86 @@ pub const Run = struct {
             .ctx = t,
             .done = addAnswered,
         });
+    }
+
+    /// The files of another client, for a torrent that is added now. In one of
+    /// two cases a byte is wrong, and in some a file is missing or too short.
+    fn putFiles(self: *Run, di: usize, ti: usize) bool {
+        const w = self.world;
+        const disk = self.daemons[di].disk;
+        const e = &self.entries[di][ti];
+        const t = self.torrents[ti];
+        if (disk.fault != null or disk.free() < 2 * t.data.len) return false;
+        for (t.files) |f| {
+            const path = filePath(e, f);
+            defer gpa.free(path);
+            if (disk.contents(path) != null) return false;
+        }
+        const kind = w.between(0, 9);
+        const odd = t.files[w.between(0, t.files.len - 1)];
+        for (t.files) |f| {
+            const is_odd = f.offset == odd.offset and f.length > 0;
+            if (is_odd and kind == 0) continue;
+            const bytes = gpa.dupe(u8, t.data[f.offset..][0..f.length]) catch @panic("OOM");
+            defer gpa.free(bytes);
+            if (is_odd and kind >= 5) {
+                const at = w.between(0, f.length - 1);
+                bytes[at] ^= 1;
+                e.damaged = @intCast((f.offset + at) / t.piece_length);
+                w.count(.damaged_adds);
+            }
+            const path = filePath(e, f);
+            defer gpa.free(path);
+            disk.putFile(path, if (is_odd and kind == 1) bytes[0 .. bytes.len - 1] else bytes);
+        }
+        w.count(.unchecked_adds);
+        e.unchecked = true;
+        w.after(w.between(sec, 30 * sec), e, takePieces);
+        return true;
+    }
+
+    /// The caller owns it.
+    fn filePath(e: *const Entry, f: Torrent.File) []const u8 {
+        return std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, f.path }) catch @panic("OOM");
+    }
+
+    fn takePieces(e: *Entry) void {
+        const self = run_state;
+        if (!self.polling or !e.unchecked) return;
+        for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*other, t| if (other == e) {
+            if (e.present and !e.paused and d.running and d.settings.listen_for_peers and !self.taker.connectedTo(d.host.ip, t))
+                self.taker.dial(d.host.ip, daemon_mod.peer_port, t, if (d.settings.transport.incoming_tcp) .tcp else .utp);
+        };
+        if (e.present) self.world.after(self.world.between(5 * sec, 60 * sec), e, takePieces);
+    }
+
+    fn filesAreRight(d: *Daemon, e: *const Entry, t: *const Torrent) bool {
+        for (t.files) |f| {
+            const path = filePath(e, f);
+            defer gpa.free(path);
+            if (!std.mem.eql(u8, d.disk.contents(path) orelse return false, t.data[f.offset..][0..f.length])) return false;
+        }
+        return true;
+    }
+
+    /// Reads files, so it looks once a second and not after each event.
+    fn noDamage(self: *Run) bool {
+        if (self.world.now < self.look_again_at or !self.allComplete()) return false;
+        self.look_again_at = self.world.now + sec;
+        for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| {
+            if (e.present and e.damaged != null and !filesAreRight(d, e, t)) return false;
+        };
+        return true;
+    }
+
+    /// A wrong piece that nobody asked for is still there. A check finds it.
+    fn recheckDamaged(self: *Run) void {
+        for (self.entries, self.daemons, self.clients, 0..) |list, d, c, di| for (list, self.torrents, 0..) |*e, t, ti| {
+            if (!e.present or e.damaged == null or filesAreRight(d, e, t)) continue;
+            self.change(di, ti, false, .recheck);
+            e.complete = false;
+            c.post("/api/v2/torrents/recheck", "hashes={s}", .{&t.hex});
+        };
     }
 
     fn addAnswered(client: *Client, call: client_mod.Call, status: u16, body: []const u8) void {
@@ -1124,7 +1219,7 @@ pub const Run = struct {
         if (self.mustBeQuiet(e, 60 * sec)) self.world.fail(if (e.present) "paused-but-active" else "deleted-but-active", "{s} sends a {s} for torrent {d}", .{ d.host.name, @tagName(what), t.index });
         switch (what) {
             // Not what the last process sent and the network brings only now.
-            .request => |piece| if (e.present and e.kept[piece] and opened > e.restarted_at)
+            .request => |piece| if (e.present and e.kept[piece] and e.damaged != piece and opened > e.restarted_at)
                 self.world.fail("downloaded-again", "{s} asks for piece {d} of torrent {d}, which it had before it restarted", .{ d.host.name, piece, t.index }),
             else => {},
         }
@@ -1316,6 +1411,7 @@ pub const Run = struct {
             if (w.now < e.changed + 20 * sec) continue;
             const done = e.progress == 1 and (std.mem.eql(u8, state, "uploading") or std.mem.eql(u8, state, "stalledUP") or std.mem.eql(u8, state, "queuedUP"));
             if (done and !e.complete) w.count(.completions);
+            if (e.complete and e.progress < 1 and e.damaged != null) w.count(.damage_found);
             e.complete = done;
             if (e.progress > 0 and !e.paused) client.call(.{
                 .method = "GET",
@@ -1452,6 +1548,7 @@ pub const Run = struct {
         // After failures a daemon waits longer before each announce, at most 30
         // minutes, and a request times out after 2.
         const limit: u64 = if (self.quiet) 300 else 2400;
+        if (self.spin(limit * sec, allComplete) and !self.spin(120 * sec, noDamage)) self.recheckDamaged();
         if (!self.spin(limit * sec, allComplete)) {
             for (self.entries, self.daemons) |list, d| for (list, self.torrents) |*e, t| if (e.present and !e.complete) {
                 var connected: usize = 0;

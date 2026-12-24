@@ -37,6 +37,10 @@ pub const Session = struct {
     ///   - pure v2 torrent (uses Merkle roots; not applicable).
     pieces: ?[]u8 = null,
 
+    /// The same table where it stands in `torrent_bytes`, so it is there also
+    /// when `pieces` is not. Empty for pure v2 and after `loadForSeeding`.
+    hashes_in_torrent: []const u8 = "",
+
     /// gpa used to allocate `pieces`. Stored so `freePieces` /
     /// `loadPiecesForRecheck` don't need an extra argument. Equals `Session.deinit`'s allocator argument by contract.
     pieces_allocator: std.mem.Allocator = undefined,
@@ -105,6 +109,8 @@ pub const Session = struct {
 
         const built_manifest = try manifest.build(arena, target_root, parsed, built_layout);
 
+        const hashes_in_torrent = parsed.pieces;
+
         // For full-fat loads with v1/hybrid pieces, dupe the bencode-aliased
         // pieces slice into a separately-allocated heap buffer. This lets
         // freePieces() release the storage without touching the arena.
@@ -127,6 +133,7 @@ pub const Session = struct {
             .layout = built_layout,
             .manifest = built_manifest,
             .pieces = pieces_buf,
+            .hashes_in_torrent = hashes_in_torrent,
             .pieces_allocator = allocator,
         };
     }
@@ -168,6 +175,15 @@ pub const Session = struct {
     /// True if v1 piece hashes are currently in memory.
     pub fn hasPieceHashes(self: *const Session) bool {
         return self.pieces != null;
+    }
+
+    /// The v1 hash of a piece, also after `freePieces`.
+    pub fn pieceHash(self: *const Session, piece_index: u32) ![20]u8 {
+        if (self.layout.pieceHash(piece_index)) |hash| return hash[0..20].* else |err| {
+            const at = @as(usize, piece_index) * 20;
+            if (at + 20 > self.hashes_in_torrent.len) return err;
+            return self.hashes_in_torrent[at..][0..20].*;
+        }
     }
 
     /// Discard the v1 piece hash table once every piece is on disk. After this, `layout.pieceHash` returns

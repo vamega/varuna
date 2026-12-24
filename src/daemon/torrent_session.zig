@@ -24,7 +24,8 @@ const magnet_mod = @import("../torrent/magnet.zig");
 const ResumeDb = storage.resume_state.ResumeDb;
 const torrent_store = storage.torrent_store;
 const SuspectFiles = @import("suspect_files.zig").SuspectFiles;
-const TorrentStoreWriter = storage.torrent_store_writer.TorrentStoreWriter;
+const torrent_store_writer = storage.torrent_store_writer;
+const TorrentStoreWriter = torrent_store_writer.TorrentStoreWriter;
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
 const http_executor_mod = @import("../io/http_executor.zig");
 const Url = @import("../net/url.zig").Url;
@@ -32,6 +33,7 @@ const udp_tracker_executor_mod = @import("../tracker/udp_executor.zig");
 const TorrentId = @import("../io/event_loop.zig").TorrentId;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const WebSeedManager = @import("../net/web_seed.zig").WebSeedManager;
+const UncheckedPieces = @import("../io/unchecked_pieces.zig").UncheckedPieces;
 
 /// Mutable tracker URL storage. Tracks user-added, user-removed,
 /// and user-edited tracker URLs as overlays on top of the metainfo
@@ -335,7 +337,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         resume_pieces: ?Bitfield = null,
         dht_registered: bool = false, // whether DHT requestPeers has been called
         start_job: StartWorkers.Job = .{},
-        /// `start_job` is not submitted yet, see `old_files`.
+        /// `start_job` is not submitted yet, see `old_files` and `start_after`.
         waits_for_old_files: bool = false,
         old_files: ?OldFiles = null,
         dht_wants_peers: bool = false, // as the DHT engine knows it
@@ -374,6 +376,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// resume DB; the next start syncs them and reads them back before
         /// trusting them.
         unverified_pieces: ?Bitfield = null,
+        /// Set for a torrent that was added with `skip_checking`, until all its
+        /// pieces were checked. Before the first start it only means that the
+        /// start need not check the files if they are complete.
+        unchecked: ?UncheckedPieces = null,
+        /// The start waits until the resume DB has this change.
+        start_after: ?torrent_store_writer.Ticket = null,
         /// The next recheck must see the disk, not the page cache.
         bypass_page_cache: bool = false,
         /// The files were created once. A start does not create them again,
@@ -693,6 +701,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.stop();
             if (self.resume_pieces) |*rp| rp.deinit(self.allocator);
             if (self.unverified_pieces) |*up| up.deinit(self.allocator);
+            if (self.unchecked) |*unchecked| unchecked.pieces.deinit(self.allocator);
             self.unsaved_pieces.deinit(self.allocator);
             self.allocator.free(self.magnet_uri);
             if (self.pending_peers) |pp| self.allocator.free(pp);
@@ -770,6 +779,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// The next `advance` tries again if old files are in the way.
         fn submitStart(self: *Self) void {
             if (self.old_files) |old| if (old.in_way(old.context, self)) return;
+            if (self.start_after) |ticket| if (self.store_writer.?.status(ticket) == .waiting) return;
+            self.start_after = null;
             self.waits_for_old_files = false;
             if (self.areFilesSuspect()) self.bypass_page_cache = true;
             const workers = self.shared_event_loop.?.getStartWorkers() catch {
@@ -840,6 +851,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // A stop that came during the check: apply it before the torrent
             // gets peers or announces.
             self.applyPauseRequest();
+
+            self.recheckIfWrong();
 
             const sel = self.shared_event_loop orelse return;
             switch (self.state) {
@@ -918,6 +931,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (speed.dl_speed > 0 or speed.ul_speed > 0) {
                 self.last_activity = Clock.realClock().now();
             }
+        }
+
+        /// For a new torrent: seed its files without a check if they are complete.
+        /// Has no effect on a magnet link, whose files are not known yet.
+        pub fn skipCheck(self: *Self) !void {
+            std.debug.assert(!self.files_created and self.unchecked == null);
+            if (self.piece_count == 0) return;
+            var pieces = try Bitfield.init(self.allocator, self.piece_count);
+            for (0..self.piece_count) |piece| pieces.set(@intCast(piece)) catch unreachable;
+            self.unchecked = .{ .pieces = pieces };
         }
 
         /// Read the metainfo of a torrent that is not started, so that its
@@ -1088,6 +1111,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (sel_ptr == null) return false;
 
                 self.adoptStarted() catch |err| {
+                    if (err == error.FilesIncomplete) {
+                        self.startWithCheckLocked();
+                        return false;
+                    }
                     if (self.start_failure) |failure| {
                         self.enterDiskError(failure);
                     } else {
@@ -1260,6 +1287,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.is_private,
             ) catch return false;
             self.torrent_id_in_shared = tid;
+            sel.setUncheckedPieces(tid, if (self.unchecked) |*unchecked| unchecked else null);
 
             // Set complete_pieces immediately so peers see the bitfield
             // during handshake. Must happen before addPeerForTorrent.
@@ -1974,6 +2002,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             file_space: []FileSpace = &.{},
             /// Files were there before this torrent created any.
             found_files: bool = false,
+            /// Before this torrent created any, each file had all its bytes.
+            has_all_files: bool = false,
             /// Whether the fields below come from the resume DB.
             resume_loaded: bool = false,
             transfer_stats: ResumeDb.TransferStats = .{},
@@ -1989,6 +2019,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (self.store) |*store| store.deinit();
                 self.session.deinit(allocator);
                 self.deinitSettings(allocator);
+            }
+
+            /// A v2 torrent can be without those of its pieces. Then only a check
+            /// of whole files can say anything.
+            fn hasAllHashes(self: *const Started) bool {
+                const layout = &self.session.layout;
+                if (layout.version != .v2) return true;
+                for (0..layout.piece_count) |piece| {
+                    if ((layout.v2PieceHash(@intCast(piece)) catch null) == null) return false;
+                }
+                return true;
             }
 
             /// Make the coming recheck read the disk instead of pages that a
@@ -2041,6 +2082,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 // far, has no pieces until a check finds them in the files. If
                 // the daemon dies before the end of the check, the next one
                 // must check too.
+                if (self.unchecked != null) {
+                    try self.takeAllPieces();
+                    started.found_files = false;
+                }
                 if (started.found_files) {
                     self.startup_recheck_requested = true;
                     self.doubt_saved = true;
@@ -2073,6 +2118,59 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (overrides.added.items.len + overrides.removed.items.len + overrides.edits.items.len == 0 and !changed.contains(.trackers)) {
                 std.mem.swap(TrackerOverrides, overrides, &started.tracker_overrides);
             }
+        }
+
+        /// The files are all there, and the user says that they are right.
+        fn takeAllPieces(self: *Self) !void {
+            const count = self.piece_count;
+            const indices = try self.allocator.alloc(u32, count);
+            defer self.allocator.free(indices);
+            var pieces = try Bitfield.init(self.allocator, count);
+            for (indices, 0..) |*index, i| {
+                index.* = @intCast(i);
+                pieces.set(index.*) catch unreachable;
+            }
+            if (self.resume_pieces) |*old| old.deinit(self.allocator);
+            self.resume_pieces = pieces;
+            // Before `files_created`, which makes the next start believe them.
+            _ = self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = indices } });
+        }
+
+        /// The files are not what `skip_checking` promised, so start as if it had
+        /// not been asked for. The resume DB must know that before the start
+        /// creates files: they would look complete after a crash.
+        fn startWithCheckLocked(self: *Self) void {
+            std.log.info("torrent {s}: its files are not all there, so skip_checking is ignored", .{self.info_hash_hex});
+            self.forgetUnchecked();
+            if (self.store_writer) |writer| if (self.stored) {
+                self.start_after = writer.submit(.{ .update = .{ .info_hash = self.info_hash, .patch = .{ .unchecked_pieces = "" } } }) catch |err|
+                    return self.setErrorLocked("cannot save the torrent: {t}", .{err});
+            };
+            self.waits_for_old_files = true;
+        }
+
+        fn forgetUnchecked(self: *Self) void {
+            const unchecked = if (self.unchecked) |*unchecked| unchecked else return;
+            if (self.shared_event_loop) |sel| if (self.torrent_id_in_shared) |id| sel.setUncheckedPieces(id, null);
+            unchecked.pieces.deinit(self.allocator);
+            self.unchecked = null;
+        }
+
+        /// A piece that nobody had checked is wrong, or not there.
+        fn recheckIfWrong(self: *Self) void {
+            const unchecked = if (self.unchecked) |*unchecked| unchecked else return;
+            const piece = unchecked.wrong_piece orelse return;
+            if (self.state != .seeding and self.state != .downloading) return;
+            std.log.warn("torrent {s} was added with skip_checking, but its piece {d} is wrong. All of it is checked now", .{ self.info_hash_hex, piece });
+            const took_live = self.forceRecheckLive() catch |err| blk: {
+                std.log.warn("torrent {s}: check without a new start: {t}", .{ self.info_hash_hex, err });
+                break :blk false;
+            };
+            if (took_live) return;
+            self.stop();
+            self.startup_recheck_requested = true;
+            self.savePatch(.{ .needs_recheck = true });
+            self.start();
         }
 
         /// Caller must have joined the worker.
@@ -2118,6 +2216,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             if (!self.resume_loaded) self.loadResumeState(&started);
             if (!self.recreate_files) try self.checkFiles(&started, failure);
+            // Creating the files would make them look complete.
+            if (self.unchecked != null and !self.files_created and !(started.has_all_files and started.hasAllHashes())) return error.FilesIncomplete;
 
             const init_io = try worker.getIo();
             const priorities = if (self.start_priorities) |fp| if (fp.len == session.manifest.files.len) fp else null else null;
@@ -2174,11 +2274,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const session = &started.session;
             const pieces = if (self.resume_pieces) |*pieces| pieces else null;
             var some_exist = false;
+            started.has_all_files = true;
             for (session.manifest.files, session.layout.files, 0..) |file, extent, file_index| {
                 const found: ?anyerror = if (fs.cwd().statFile(file.full_path)) |stat| blk: {
                     if (stat.size > 0) started.found_files = true;
                     break :blk if (stat.size < file.length) error.UnexpectedEndOfFile else null;
                 } else |err| err;
+                if (found != null and file.length > 0) started.has_all_files = false;
                 if (found == null) {
                     some_exist = true;
                     continue;
@@ -2293,6 +2395,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     self.is_private,
                 ) catch return false;
                 self.torrent_id_in_shared = tid;
+                sel.setUncheckedPieces(tid, if (self.unchecked) |*unchecked| unchecked else null);
 
                 // Apply per-torrent speed limits to the event loop context
                 if (self.dl_limit > 0) sel.setTorrentDlLimit(tid, self.dl_limit);
@@ -3233,6 +3336,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .completed_on = self.completion_on,
                 .run_state = run_state,
                 .needs_recheck = self.startup_recheck_requested,
+                .unchecked_pieces = if (self.unchecked) |unchecked| unchecked.pieces.bits else "",
                 .files_created = self.files_created,
                 .sequential_download = self.sequential_download,
                 .first_last_piece_prio = self.first_last_piece_prio,
@@ -3294,6 +3398,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// read from the page cache and are saved once an fsync covers them.
         fn saveCheckedPieces(self: *Self, found: *const Bitfield, unsynced: []const u32) void {
             self.doubt_saved = false;
+            self.forgetUnchecked();
             self.unsaved_pieces.clearRetainingCapacity();
             var pieces: std.ArrayList(u32) = .empty;
             defer pieces.deinit(self.allocator);
@@ -3348,6 +3453,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// detaching saves what is left.
         pub fn persistNewCompletions(self: *Self) void {
             self.saveHashes(.if_all_known);
+            self.saveUnchecked();
             const sel = self.shared_event_loop orelse return;
             const tid = self.torrent_id_in_shared orelse return;
             sel.drainDurableResumePieces(tid, self.allocator, &self.unsaved_pieces) catch return;
@@ -3358,6 +3464,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 }
             }
             self.saveDoubt();
+        }
+
+        /// A crash before this only makes some checks happen again.
+        fn saveUnchecked(self: *Self) void {
+            const unchecked = if (self.unchecked) |*unchecked| unchecked else return;
+            if (!unchecked.changed) return;
+            unchecked.changed = false;
+            if (unchecked.pieces.count > 0) return self.savePatch(.{ .unchecked_pieces = unchecked.pieces.bits });
+            self.forgetUnchecked();
+            self.savePatch(.{ .unchecked_pieces = "" });
         }
 
         /// Save the lifetime transfer totals if they changed.

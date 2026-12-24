@@ -57,6 +57,13 @@ pub const Counter = enum {
     api_rejected,
     torrents_added,
     magnets_added,
+    /// Added with skip_checking, over files that are there. Of these: with one
+    /// wrong byte, and how often the daemon found it before it sent the piece.
+    unchecked_adds,
+    damaged_adds,
+    damage_found,
+    /// Blocks that a daemon sent to a peer that downloads, all of them right.
+    blocks_taken,
     completions,
     queue_moves,
     downloads_completed,

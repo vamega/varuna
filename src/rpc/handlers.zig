@@ -584,6 +584,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .name = std.mem.trim(u8, params.get("rename") orelse "", " \t\r\n"),
                 // `paused` is the name before qBittorrent 5.
                 .stopped = parseBoolParam(params, "stopped") orelse parseBoolParam(params, "paused") orelse false,
+                .skip_checking = parseBoolParam(params, "skip_checking") orelse false,
                 .sequential_download = parseBoolParam(params, "sequentialDownload") orelse false,
                 .first_last_piece_prio = parseBoolParam(params, "firstLastPiecePrio") orelse false,
                 .top_of_queue = parseBoolParam(params, "addToTopOfQueue") orelse false,

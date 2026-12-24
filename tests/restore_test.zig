@@ -2718,3 +2718,195 @@ test "a suspect file is forgotten when it is deleted" {
     try daemon.settle();
     try testing.expectEqual(0, daemon.sm.suspect_files.entries.items.len);
 }
+
+// ── skip_checking ─────────────────────────────────────────
+
+/// Ask for a piece as a peer does. Returns whether the peer would get it.
+fn isSent(daemon: *Daemon, content: *const Content, piece: u32) !bool {
+    const el = &daemon.el;
+    el.peers[0].torrent_id = (try daemon.get(content)).torrent_id_in_shared.?;
+    var request: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, request[0..4], piece, .big);
+    std.mem.writeInt(u32, request[8..12], piece_size, .big);
+    varuna.io.seed_handler.servePieceRequest(el, 0, &request);
+    while (el.pending_reads.items.len > 0) try daemon.pass();
+    const cached = el.cached_piece orelse return false;
+    return cached.piece_index == piece and cached.torrent_id == el.peers[0].torrent_id;
+}
+
+fn spoilPiece(world: *World, content: *const Content, piece: usize) !void {
+    const pieces_per_file = file_size / piece_size;
+    var buf: [64]u8 = undefined;
+    var file = try world.tmp.dir.openFile(try std.fmt.bufPrint(&buf, "data/{s}/{d}", .{ content.name, piece / pieces_per_file }), .{ .mode = .read_write });
+    defer file.close();
+    try file.pwriteAll("wrong", piece % pieces_per_file * piece_size);
+}
+
+fn sizeOf(world: *World, sub_path: []const u8) u64 {
+    return if (world.tmp.dir.statFile(sub_path)) |stat| stat.size else |_| 0;
+}
+
+fn uncheckedCount(daemon: *Daemon, content: *const Content) !u32 {
+    return if ((try daemon.get(content)).unchecked) |unchecked| unchecked.pieces.count else 0;
+}
+
+test "a torrent added with skip_checking seeds at once and checks each piece before the first upload" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "trusted");
+    try content.write(world.tmp.dir, "data");
+
+    // Also if it is added stopped, and starts in a later run of the daemon.
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{ .skip_checking = true, .stopped = true });
+    try daemon.settle();
+    daemon.stop();
+    daemon = try Daemon.start(&world);
+    try daemon.settle();
+    try daemon.sm.resumeTorrent(&content.hex);
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(.seeding, stats.state);
+    try testing.expectEqual(1, stats.progress);
+    try testing.expect(stats.completion_on > 0);
+    try testing.expectEqual(piece_count, try uncheckedCount(daemon, content));
+
+    try testing.expect(try isSent(daemon, content, 2));
+    try testing.expect(try isSent(daemon, content, 3));
+    try testing.expectEqual(piece_count - 2, try uncheckedCount(daemon, content));
+    try testing.expect(!daemon.checks_seen);
+    daemon.stop();
+    try testing.expectEqualSlices(u8, &.{0b1100_1100}, (try world.saved(content.info_hash)).unchecked_pieces);
+
+    // Another check of piece 2 would find this.
+    try spoilPiece(&world, content, 2);
+    daemon = try Daemon.start(&world);
+    try daemon.settle();
+    for ([_]u32{ 2, 0, 1, 4, 5 }) |piece| try testing.expect(try isSent(daemon, content, piece));
+    try daemon.settle();
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expect(!daemon.checks_seen);
+    daemon.stop();
+    const saved = try world.saved(content.info_hash);
+    try testing.expectEqual(0, saved.unchecked_pieces.len);
+    try testing.expect(!saved.needs_recheck);
+}
+
+test "a wrong piece of a torrent added with skip_checking is never sent and leads to a check" {
+    const Kind = enum { damaged, cut_short, fresh_pages_needed };
+    for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("kind: {t}\n", .{kind});
+        var world = try World.init();
+        defer world.deinit();
+        const content = try Content.init(world.arena.allocator(), "promised");
+        try content.write(world.tmp.dir, "data");
+        if (kind != .cut_short) try spoilPiece(&world, content, 4);
+
+        var daemon = try Daemon.start(&world);
+        _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{ .skip_checking = true });
+        try daemon.settle();
+        try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+        if (kind == .cut_short) {
+            var file = try world.tmp.dir.openFile("data/promised/2", .{ .mode = .read_write });
+            defer file.close();
+            try file.setEndPos(10);
+        }
+        // Then the check needs a new start.
+        if (kind == .fresh_pages_needed) (try daemon.get(content)).noteSuspectFiles();
+
+        try testing.expect(try isSent(daemon, content, 0));
+        try testing.expect(!try isSent(daemon, content, 4));
+        try daemon.pass();
+        try daemon.settle();
+        try testing.expect(daemon.checks_seen);
+        const stats = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqual(.downloading, stats.state);
+        try testing.expectEqual(@as(u32, if (kind == .cut_short) 4 else 5), stats.pieces_have);
+        try testing.expectEqual(null, (try daemon.get(content)).unchecked);
+        try testing.expect(!try isSent(daemon, content, 4));
+        try testing.expect(try isSent(daemon, content, 1));
+        daemon.stop();
+
+        daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.settle();
+        try testing.expect(!daemon.checks_seen);
+        try testing.expectEqual(stats.pieces_have, (try daemon.sm.getStats(&content.hex)).pieces_have);
+        try testing.expectEqual(0, (try world.saved(content.info_hash)).unchecked_pieces.len);
+    }
+}
+
+test "skip_checking is ignored if a file is missing or too short" {
+    const Kind = enum { nothing_there, one_missing, one_short };
+    for (std.enums.values(Kind)) |kind| for ([_]bool{ false, true }) |is_killed| {
+        errdefer std.debug.print("kind: {t}, killed: {}\n", .{ kind, is_killed });
+        var world = try World.init();
+        defer world.deinit();
+        const content = try Content.init(world.arena.allocator(), "partial");
+        if (kind != .nothing_there) try content.write(world.tmp.dir, "data");
+        switch (kind) {
+            .nothing_there => {},
+            .one_missing => try world.tmp.dir.deleteFile("data/partial/1"),
+            .one_short => try world.tmp.dir.writeFile(.{ .sub_path = "data/partial/1", .data = content.data[file_size..][0 .. file_size - 1] }),
+        }
+
+        var daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{ .skip_checking = true });
+        if (is_killed) {
+            // Now all files have their full size.
+            while (sizeOf(&world, "data/partial/1") < file_size) try daemon.pass();
+            daemon.kill();
+            daemon = try Daemon.start(&world);
+        }
+        try daemon.settle();
+        const stats = try daemon.sm.getStats(&content.hex);
+        try testing.expectEqual(.downloading, stats.state);
+        try testing.expectEqual(@as(u32, switch (kind) {
+            .nothing_there => 0,
+            .one_missing => 4,
+            .one_short => 5,
+        }), stats.pieces_have);
+        try testing.expect(daemon.checks_seen or kind == .nothing_there);
+        try testing.expectEqual(0, (try world.saved(content.info_hash)).unchecked_pieces.len);
+    };
+}
+
+test "a check that the user asks for ends skip_checking" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "asked");
+    try content.write(world.tmp.dir, "data");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{ .skip_checking = true });
+    try daemon.settle();
+    try daemon.sm.forceRecheck(&content.hex);
+    try daemon.settle();
+    try testing.expect(daemon.checks_seen);
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expectEqual(null, (try daemon.get(content)).unchecked);
+    try testing.expectEqual(0, (try world.saved(content.info_hash)).unchecked_pieces.len);
+    for (0..piece_count) |piece| try testing.expect(try isSent(daemon, content, @intCast(piece)));
+}
+
+test "a v2 torrent without the hashes of its pieces is checked in spite of skip_checking" {
+    var world = try World.init();
+    defer world.deinit();
+    const merkle = varuna.torrent.merkle;
+    const block = merkle.block_size;
+    const data = try world.arena.allocator().alloc(u8, 2 * block);
+    @memset(data, 7);
+    var tree = try merkle.MerkleTree.fromPieceHashes(testing.allocator, &.{ merkle.blockHash(data, 0), merkle.blockHash(data, 1) });
+    defer tree.deinit();
+    const metainfo = try std.fmt.allocPrint(world.arena.allocator(), "d4:infod9:file treed1:ad0:d6:lengthi{d}e11:pieces root32:{s}eee12:meta versioni2e4:name1:a12:piece lengthi{d}eee", .{ data.len, tree.root(), block });
+    try world.tmp.dir.writeFile(.{ .sub_path = "a", .data = data });
+
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    const session = try daemon.sm.addTorrent(metainfo, world.root, .{ .skip_checking = true });
+    try daemon.settle();
+    try testing.expect(daemon.checks_seen);
+    try testing.expectEqual(.seeding, session.state);
+    try testing.expectEqual(null, session.unchecked);
+}

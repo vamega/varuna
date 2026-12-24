@@ -9,6 +9,7 @@ const Fixture = @import("fixture.zig");
 const perf_history = @import("perf_history.zig");
 const thread = @import("thread_compat");
 const sync = @import("sync_compat");
+const fs = @import("fs_compat");
 
 const usage_text =
     \\usage: zig build perf-large-install -Doptimize=ReleaseFast [-- options]
@@ -17,6 +18,8 @@ const usage_text =
     \\  --stopped      add them stopped, so that no file is created
     \\  --queueing     let the queue hold back all but a few
     \\  --pieces N     pieces of each torrent (default 1); its data is not created
+    \\  --existing     create the data first, and measure until all torrents seed
+    \\  --skip-checking  with --existing: add them without a check
     \\
 ;
 
@@ -26,6 +29,8 @@ const Options = struct {
     pieces: usize = 1,
     stopped: bool = false,
     queueing: bool = false,
+    existing: bool = false,
+    skip_checking: bool = false,
 };
 
 pub fn run(shell: *Shell, args: []const []const u8) !void {
@@ -35,6 +40,10 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         const has_value = i + 1 < args.len;
         if (std.mem.eql(u8, args[i], "--stopped")) {
             options.stopped = true;
+        } else if (std.mem.eql(u8, args[i], "--existing")) {
+            options.existing = true;
+        } else if (std.mem.eql(u8, args[i], "--skip-checking")) {
+            options.skip_checking = true;
         } else if (std.mem.eql(u8, args[i], "--queueing")) {
             options.queueing = true;
         } else if (has_value and std.mem.eql(u8, args[i], "--torrents")) {
@@ -53,7 +62,9 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     }
     if (options.batch == 0 or options.pieces == 0) return error.InvalidArgument;
     // A torrent of many pieces would fill the disk.
-    if (options.pieces > 1 and !options.stopped) return error.InvalidArgument;
+    if (options.pieces > 1 and !options.stopped and !options.existing) return error.InvalidArgument;
+    if (options.skip_checking and !options.existing) return error.InvalidArgument;
+    if (options.existing and (options.stopped or options.queueing or size(options) > 1 << 30)) return error.InvalidArgument;
 
     const dir = try shell.createTempDir("varuna-large-install");
     errdefer std.debug.print("logs: {s}\n", .{dir});
@@ -66,6 +77,7 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     const no_fixture: Fixture = .{ .root = "", .torrent = "", .info_hash = "" };
     var node: Node = try .create(shell, dir, "varuna", no_fixture, .{ .disable_trackers = true });
     defer node.stop();
+    if (options.existing) try writeFiles(shell, node.data_dir, options);
     try node.start();
     if (options.queueing) try node.post("/api/v2/app/setPreferences", "json={\"queueing_enabled\":true}");
     const cookie = try shell.fmt("SID={s}", .{node.sid});
@@ -96,9 +108,19 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
         added += count;
     }
     phase.end("add", 0);
+    if (options.existing) {
+        phase = .begin(&prober);
+        while (true) : (thread.sleep(100 * std.time.ns_per_ms)) {
+            try client.send("GET", "/api/v2/torrents/info", "", "");
+            const reply = client.body.items;
+            if (std.mem.indexOf(u8, reply, "\"error\"") != null) return error.TorrentFailed;
+            if (std.mem.count(u8, reply, "\"state\":\"stalledUP\"") == options.torrents) break;
+        }
+        phase.end("until all seed", client.body.items.len);
+    }
     std.debug.print("  slowest request: {d:.1} ms\n", .{slowest_add * 1000});
 
-    if (!options.stopped and !options.queueing) {
+    if (!options.stopped and !options.queueing and !options.existing) {
         phase = .begin(&prober);
         const last = try shell.fmt("/api/v2/torrents/info?hashes={x}", .{&try infoHash(shell.allocator, options.torrents - 1, options)});
         while (true) : (thread.sleep(50 * std.time.ns_per_ms)) {
@@ -299,20 +321,49 @@ const Client = struct {
 
 const boundary = "varuna-large-install";
 
+const piece_length = 16 * 1024;
+
+fn size(options: Options) usize {
+    return (options.pieces - 1) * piece_length + 100;
+}
+
+/// The files of all torrents have the same bytes under other names.
+fn writeFiles(shell: *Shell, dir: []const u8, options: Options) !void {
+    const bytes = try shell.allocator.alloc(u8, size(options));
+    defer shell.allocator.free(bytes);
+    @memset(bytes, 'd');
+    for (0..options.torrents) |i| try shell.writeFile(try shell.fmt("{s}/" ++ name_format, .{ dir, i }), bytes);
+    // As after a start of the machine, when nothing of them is in memory.
+    try shell.exec(&.{ "sync", "-f", dir }, .{});
+    for (0..options.torrents) |i| {
+        var file = try fs.cwd().openFile(try shell.fmt("{s}/" ++ name_format, .{ dir, i }), .{});
+        defer file.close();
+        _ = std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+    }
+}
+
+const name_format = "Some.Linux.Distribution.2026.12.x86_64.{d:0>9}";
+
 /// The request that adds the torrents `first` to `first + count`.
 fn addBody(allocator: std.mem.Allocator, first: usize, count: usize, options: Options) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     try w.print("--{s}\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\n{}\r\n", .{ boundary, options.stopped });
+    if (options.skip_checking) try w.print("--{s}\r\nContent-Disposition: form-data; name=\"skip_checking\"\r\n\r\ntrue\r\n", .{boundary});
+    var whole: [20]u8 = undefined;
+    var last: [20]u8 = undefined;
+    const data: [piece_length]u8 = @splat('d');
+    std.crypto.hash.Sha1.hash(&data, &whole, .{});
+    std.crypto.hash.Sha1.hash(data[0..100], &last, .{});
     for (first..first + count) |i| {
         try w.print("--{s}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"{d}.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n", .{ boundary, i });
         const tracker = "https://tracker.example.org/0123456789abcdef0123456789abcdef/announce";
-        const piece_length = 16 * 1024;
-        try w.print("d8:announce{d}:{s}4:infod6:lengthi{d}e4:name48:Some.Linux.Distribution.2026.12.x86_64.{d:0>9}12:piece lengthi{d}e6:pieces{d}:", .{
-            tracker.len, tracker, (options.pieces - 1) * piece_length + 100, i, piece_length, options.pieces * 20,
+        try w.print("d8:announce{d}:{s}4:infod6:lengthi{d}e4:name48:" ++ name_format ++ "12:piece lengthi{d}e6:pieces{d}:", .{
+            tracker.len, tracker, size(options), i, piece_length, options.pieces * 20,
         });
-        try w.splatByteAll('h', options.pieces * 20);
+        for (1..options.pieces) |_| try w.writeAll(&whole);
+        try w.writeAll(&last);
         try w.writeAll("ee\r\n");
     }
     try w.writeAll("--" ++ boundary ++ "--\r\n");

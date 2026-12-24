@@ -438,6 +438,15 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                 }
             }
 
+            if (saved.unchecked_pieces.len > 0) {
+                if (saved.unchecked_pieces.len != Bitfield.byteCount(session.piece_count)) {
+                    session.startup_recheck_requested = true;
+                } else {
+                    session.unchecked = .{ .pieces = try Bitfield.init(self.allocator, session.piece_count) };
+                    session.unchecked.?.pieces.importBitfield(saved.unchecked_pieces);
+                }
+            }
+
             const stats = try self.store.loadTransferStats(saved.info_hash);
             session.baseline_uploaded = stats.total_uploaded;
             session.baseline_downloaded = stats.total_downloaded;
