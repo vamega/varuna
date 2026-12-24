@@ -306,8 +306,8 @@ stops the daemon at every write.
 | A peer that sends all of a bad piece and leaves before its hash is known crashes the daemon, over TCP too | fixed | 533, 658 without the fix |
 | A banned peer may connect again over uTP | fixed | 40, 49 without the fix |
 | Over uTP, a peer without encryption is never tried again in plaintext | fixed | 18 without the fix |
-| Files of a deleted torrent that a failed sync lost count as good when it is added again | open | 438 on 9b0d935, `--only 0,1,10` |
-| A piece from before a restart is asked for again | open | 981 on 19e2550 with the fix of the bad piece |
+| Files of a deleted torrent that a failed sync lost count as good when it is added again | fixed | 438 on 9b0d935, `--only 0,1,10` |
+| After a restart, a v2 torrent without piece hashes loses all pieces of an unfinished file, if one of them was not synced | fixed | 981 on 19e2550 with the fix of the bad piece |
 
 ## What It Cannot Find
 

@@ -23,6 +23,7 @@ const peer_id_mod = @import("../torrent/peer_id.zig");
 const magnet_mod = @import("../torrent/magnet.zig");
 const ResumeDb = storage.resume_state.ResumeDb;
 const torrent_store = storage.torrent_store;
+const SuspectFiles = @import("suspect_files.zig").SuspectFiles;
 const TorrentStoreWriter = storage.torrent_store_writer.TorrentStoreWriter;
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
 const http_executor_mod = @import("../io/http_executor.zig");
@@ -379,6 +380,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Writes this torrent to the resume DB. SQLite must not run on the
         /// event-loop thread.
         store_writer: ?*TorrentStoreWriter = null,
+        suspect_files: ?*SuspectFiles = null,
         /// The resume DB has this torrent. Until then nothing is saved.
         stored: bool = false,
         /// What the resume DB knew has been taken over. From now on this
@@ -719,6 +721,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn submitStart(self: *Self) void {
             if (self.old_files) |old| if (old.in_way(old.context, self)) return;
             self.waits_for_old_files = false;
+            if (self.areFilesSuspect()) self.bypass_page_cache = true;
             const workers = self.shared_event_loop.?.getStartWorkers() catch {
                 self.state = .@"error";
                 return;
@@ -726,6 +729,43 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             workers.submit(&self.start_job, runStartJob) catch {
                 self.state = .@"error";
             };
+        }
+
+        fn areFilesSuspect(self: *const Self) bool {
+            const suspects = self.suspect_files orelse return false;
+            return if (self.firstFile()) |file| suspects.has(self.save_path, file) else false;
+        }
+
+        fn firstFile(self: *const Self) ?[]const u8 {
+            const loaded = if (self.session) |*session| session else return null;
+            return if (loaded.manifest.files.len > 0) loaded.manifest.files[0].relative_path else null;
+        }
+
+        /// These files are synced, and their pages dropped.
+        fn clearSuspicion(self: *Self, fds: []const posix.fd_t) void {
+            const suspects = self.suspect_files orelse return;
+            const file = self.firstFile() orelse return;
+            // Not the skipped files, which are not open.
+            for (fds, self.session.?.manifest.files) |fd, entry| if (fd < 0 and entry.length > 0) return;
+            suspects.forget(self.info_hash, self.save_path, file);
+        }
+
+        /// For whoever uses these files after this torrent.
+        pub fn noteSuspectFiles(self: *Self) void {
+            const suspects = self.suspect_files orelse return;
+            const file = self.firstFile() orelse return;
+            suspects.note(self.info_hash, self.save_path, file);
+            if (self.move_target.len > 0) suspects.note(self.info_hash, self.move_target, file);
+        }
+
+        /// Whether the page cache may have data of this torrent that the disk does
+        /// not have, or has not yet.
+        pub fn hasSuspectPages(self: *Self) bool {
+            if (self.bypass_page_cache) return true;
+            const sel = self.shared_event_loop orelse return false;
+            const id = self.torrent_id_in_shared orelse return false;
+            const tc = sel.getTorrentContext(id) orelse return false;
+            return tc.dirty_writes_since_sync > 0 or tc.pending_resume_durability.items.len > 0 or sel.isWriting(id);
         }
 
         fn copyPriorities(self: *Self) !void {
@@ -955,6 +995,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.leaveTrackers();
 
             self.bypass_page_cache = true;
+            if (failure.operation == .write or failure.operation == .sync) self.noteSuspectFiles();
             // A failed open says nothing about files that were fine before.
             if (failure.operation != .open and failure.storageMayHaveChanged()) {
                 self.startup_recheck_requested = true;
@@ -1011,8 +1052,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                         action = .recheck;
                     } else if (self.unverified_pieces) |*pieces| {
                         action = .recheck;
-                        // A v2 file is verified as a whole.
-                        if (self.session.?.layout.version != .v2) candidates = pieces;
+                        candidates = pieces;
                     } else {
                         // The resume DB is right about files that this torrent
                         // created, and a new torrent without files has no piece.
@@ -1345,6 +1385,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.session == null or self.piece_tracker == null or self.shared_fds == null) {
                 return false;
             }
+            // Only a start can go past the page cache.
+            if (self.areFilesSuspect()) return false;
 
             // Phase 3 of the piece-hash lifecycle: re-materialise the v1 hash
             // table if a previous `freePieces` (steady-state seed) dropped it.
@@ -1933,6 +1975,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             if (self.session) |old| old.deinit(self.allocator);
             self.session = started.session;
+            if (self.bypass_page_cache) self.clearSuspicion(started.shared_fds.?);
             self.bypass_page_cache = false;
             self.store = started.store;
             self.store.?.session = &self.session.?;
@@ -3232,6 +3275,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// torrent that is not attached to the event loop has none, and
         /// detaching saves what is left.
         pub fn persistNewCompletions(self: *Self) void {
+            self.saveHashes(.if_all_known);
             const sel = self.shared_event_loop orelse return;
             const tid = self.torrent_id_in_shared orelse return;
             sel.drainDurableResumePieces(tid, self.allocator, &self.unsaved_pieces) catch return;
@@ -3259,6 +3303,23 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (!self.save(.{ .transfer_stats = .{ .info_hash = self.info_hash, .totals = totals } })) return;
             self.saved_totals = totals;
             if (self.last_activity > 0) self.savePatch(.{ .last_activity = self.last_activity });
+        }
+
+        /// Puts the hashes of v2 pieces that peers gave into the .torrent file. The
+        /// next start needs them to check the pieces in doubt, and asks no peer.
+        fn saveHashes(self: *Self, when: enum { if_all_known, what_is_known }) void {
+            const sel = self.shared_event_loop orelse return;
+            const tc = sel.getTorrentContext(self.torrent_id_in_shared orelse return) orelse return;
+            const missing = tc.missing_hashes orelse return;
+            if (!missing.hasUnsaved()) return;
+            if (when == .if_all_known and missing.known.count < self.piece_count) return;
+            const bytes = missing.addToTorrent(self.allocator, self.torrent_bytes) catch |err| {
+                std.log.warn("torrent {s}: the hashes of its pieces are not saved: {t}", .{ self.info_hash_hex, err });
+                return;
+            };
+            self.allocator.free(self.torrent_bytes);
+            self.torrent_bytes = bytes;
+            self.savePatch(.{ .metainfo = bytes });
         }
 
         /// The pieces that finished shortly before a pause are on the disk now.
@@ -3336,6 +3397,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.torrent_id_in_shared) |tid| {
                 self.persistNewCompletions();
                 self.flushResume();
+                self.saveHashes(.what_is_known);
                 if (sel.getTorrentContext(tid)) |tc| self.noteUnverified(tc.pending_resume_durability.items);
                 const totals = sel.getSpeedStats(tid);
                 self.baseline_uploaded += totals.ul_total;

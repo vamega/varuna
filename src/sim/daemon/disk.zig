@@ -38,6 +38,7 @@ pub const Disk = struct {
     /// each write that worked.
     onOutcome: ?*const fn (*Disk, []const u8, Kind, ?anyerror) void = null,
     files: std.StringArrayHashMapUnmanaged(*Inode) = .empty,
+    power_cuts: u32 = 0,
     dirs: std.StringArrayHashMapUnmanaged(void) = .empty,
     next_ino: u64 = 1,
 
@@ -268,6 +269,7 @@ pub const Disk = struct {
     /// Keep what was synced, and a random part of the rest.
     pub fn crash(self: *Disk, power_lost: bool) void {
         if (!power_lost) return;
+        self.power_cuts += 1;
         for (self.files.values()) |inode| {
             inode.dropLost();
             var at: usize = 0;

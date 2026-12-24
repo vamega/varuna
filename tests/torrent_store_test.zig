@@ -363,7 +363,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(3, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(4, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -412,7 +412,7 @@ test "DHT searches are saved, also in a database from before that" {
         defer store.close();
         try store.apply(&.{ add(simple(1)), add(simple(2)) });
     }
-    try fixture.sql("ALTER TABLE torrents DROP COLUMN dht_searched_on; PRAGMA user_version = 2");
+    try fixture.sql("ALTER TABLE torrents DROP COLUMN dht_searched_on; DROP TABLE suspect_files; PRAGMA user_version = 2");
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
     try testing.expectEqualDeep(simple(1), try store.load(arena, hash(1)));
@@ -576,4 +576,26 @@ test "categories, tags and bans are saved, and removing one takes it from the to
     try testing.expectEqual(1, (try db.loadGlobalTags(arena)).len);
     try testing.expectEqualStrings("10.0.0.1", (try db.loadBannedIps(arena))[0].address);
     try testing.expectEqualStrings("10.1.0.9", (try db.loadBannedRanges(arena))[0].end_addr);
+}
+
+test "places with suspect files are saved until the next boot" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    const now: Change = .{ .suspect_added = .{ .info_hash = hash(1), .path = "/a", .boot_id = "now" } };
+    {
+        var store = try TorrentStore.open(fixture.path);
+        defer store.close();
+        // It need not be a torrent that exists.
+        try store.apply(&.{
+            now,
+            .{ .suspect_added = .{ .info_hash = hash(1), .path = "/b", .boot_id = "now" } },
+            .{ .suspect_added = .{ .info_hash = hash(2), .path = "/a", .boot_id = "before" } },
+        });
+        try testing.expectEqual(3, (try store.suspects(arena)).len);
+        try store.apply(&.{ .{ .suspects_of_other_boots_removed = "now" }, .{ .suspect_removed = .{ .info_hash = hash(1), .path = "/b", .boot_id = "" } } });
+    }
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    try testing.expectEqualDeep(&[_]store_mod.Suspect{now.suspect_added}, try store.suspects(arena));
 }

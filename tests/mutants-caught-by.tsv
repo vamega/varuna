@@ -335,6 +335,13 @@ super-seed-ends-with-pause	tests.all	skipped_files_test.test.super-seeding goes 
 super-seed-forgotten-over-utp	src.root	io.utp_handler.test.a uTP peer is shown one piece after the other while we super-seed
 super-seed-shown-what-it-has	tests.all	peer_rules_test.test.super-seeding goes on with a peer that has the pieces that it was shown
 super-seed-with-missing-pieces	tests.all	peer_rules_test.test.a torrent that is not complete does not super-seed
+suspect-files-lost-in-move	src.root	daemon.suspect_files.test.a place is suspect for every torrent with files there, until its own torrent looked
+suspect-files-never-cleared	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-not-noted-at-error	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-not-noted-at-removal	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-survive-reboot	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-trusted	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
+suspect-files-trusted-by-recheck	tests.all	restore_test.test.a suspect file is forgotten when it is deleted
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
@@ -383,8 +390,13 @@ utp-sack-too-long	tests.properties.all	parsers.test.any uTP packet is survived
 utp-second-loss-not-seen	src.root	net.utp.test.a packet that is lost twice waits for the timeout, though later ones arrive
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound
 utp-timeout-no-resend	src.root	net.utp.test.timeout marks oldest unacked packet for retransmission
+v2-bad-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others
+v2-doubt-checks-all	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
+v2-doubt-costs-known-pieces	tests.all	recheck_test.test.pieces in doubt of a v2 file without its hashes do not cost the others
 v2-empty-file-takes-a-piece	src.root	torrent.layout.test.an empty file between two others takes no v2 piece
 v2-empty-piece-is-zero	src.root	torrent.merkle.test.piece hash is the root over its blocks
+v2-hashes-not-saved	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
+v2-hashes-not-saved-at-pause	tests.all	restore_test.test.the hashes of v2 pieces that peers gave are kept, so a restart can check what is in doubt
 v2-last-block-without-padding	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 v2-merkle-always-valid	src.root	storage.verify.test.verifyV2MerkleRoot matches correct piece hashes
 v2-piece-hashed-whole	src.root	torrent.merkle.test.piece hash is the root over its blocks
