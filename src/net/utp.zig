@@ -655,6 +655,35 @@ pub const UtpSocket = struct {
         return self.outstanding().in_flight;
     }
 
+    /// What to look at when a connection moves nothing.
+    pub const Snapshot = struct {
+        state: State,
+        /// The next packet that we send, and the first that the peer has not taken.
+        next_seq: u16,
+        first_unacked: u16,
+        /// The last packet that we took from the peer.
+        taken_seq: u16,
+        peer_window: u32,
+        /// Timeouts in a row, and since when the timer runs.
+        timeouts: u8,
+        timer_age_ms: u32,
+        /// Since the peer sent anything.
+        silence_ms: u32,
+    };
+
+    pub fn snapshot(self: *const UtpSocket, now_us: u32) Snapshot {
+        return .{
+            .state = self.state,
+            .next_seq = self.seq_nr,
+            .first_unacked = self.out_seq_start,
+            .taken_seq = self.ack_nr,
+            .peer_window = self.peer_wnd_size,
+            .timeouts = self.timeouts,
+            .timer_age_ms = (now_us -% self.timer_start_us) / 1000,
+            .silence_ms = (now_us -% self.last_recv_time) / 1000,
+        };
+    }
+
     /// Maximum DATA payload that can be packetized right now without
     /// exceeding the peer receive window or local congestion window.
     pub fn availablePayloadWindow(self: *const UtpSocket) u16 {
@@ -2641,6 +2670,25 @@ test "an ACK ends the backoff" {
     try std.testing.expectEqual(initial_rto_us, sock.rto);
     for (0..sock.settings.data_resends) |_| sock.handleTimeout(3_000_000);
     try std.testing.expect(!sock.timeout_close_pending);
+}
+
+test "a snapshot shows what a stalled connection waits for" {
+    const sender = try TestSender.create(2);
+    defer sender.destroy();
+    const sock = &sender.sock;
+    sender.receive(.{ .ack_nr = 9, .at = 1_000_000, .window = 1234 });
+    sock.ack_nr = 3;
+    sock.handleTimeout(5_000_000);
+    try std.testing.expectEqual(UtpSocket.Snapshot{
+        .state = .connected,
+        .next_seq = 12,
+        .first_unacked = 10,
+        .taken_seq = 3,
+        .peer_window = 1234,
+        .timeouts = 1,
+        .timer_age_ms = 500,
+        .silence_ms = 4500,
+    }, sock.snapshot(5_500_000));
 }
 
 test "an idle connection keeps its window" {
