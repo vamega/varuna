@@ -1168,14 +1168,14 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn hasRoomForHalfOpen(self: *const Self) bool {
-            var count = self.half_open_count;
-            for (self.metadata_fetches.items) |fetch| count += fetch.halfOpenCount();
-            return count < self.max_half_open;
+            return self.halfOpenCount() < self.max_half_open;
         }
 
-        /// Return the current half-open (connecting) peer count.
-        pub fn halfOpenCount(self: *const Self) u16 {
-            return @intCast(@min(self.half_open_count, std.math.maxInt(u16)));
+        /// The connections that do not exist yet, of peers and of magnet links.
+        pub fn halfOpenCount(self: *const Self) u32 {
+            var count = self.half_open_count;
+            for (self.metadata_fetches.items) |fetch| count += fetch.halfOpenCount();
+            return count;
         }
 
         /// Get speed and total byte stats for a specific torrent.
@@ -1437,6 +1437,14 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Without memory for this, the check of each second finds it.
             if (added) self.dialing_torrents.put(self.allocator, torrent_id, {}) catch {};
             return added;
+        }
+
+        /// For a candidate that answers over uTP, perhaps only there. If that fails,
+        /// or the settings forbid it, it is dialed over TCP.
+        pub fn dialOverUtpFirst(self: *Self, address: net.Address, torrent_id: TorrentId) void {
+            const tc = self.getTorrentContext(torrent_id) orelse return;
+            const swarm_hash = self.defaultOutboundSwarmHash(torrent_id) catch return;
+            tc.peer_candidates.dialOverUtpFirst(address, swarm_hash);
         }
 
         pub fn peerCandidateCount(self: *const Self, torrent_id: TorrentId) usize {

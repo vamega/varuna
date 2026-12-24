@@ -75,6 +75,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         peers: std.ArrayList(net.Address),
         /// Peers to try once more, in another way.
         retries: std.ArrayList(Dial) = .empty,
+        /// Those that took a connection over uTP, each once.
+        utp_peers: std.ArrayList(net.Address) = .empty,
         /// While dials over uTP must fail, instead of waiting for the UDP socket.
         udp_failed: bool = false,
         next_peer_idx: u32 = 0,
@@ -253,7 +255,13 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         pub fn utpConnected(self: *Self, slot_idx: u8) void {
             self.enterLifecycle();
             defer self.leaveLifecycle();
+            self.noteUtpPeer(self.peers.items[self.slots[slot_idx].peer_idx]);
             self.onConnectComplete(&self.slots[slot_idx], slot_idx, 0);
+        }
+
+        fn noteUtpPeer(self: *Self, address: net.Address) void {
+            for (self.utp_peers.items) |known| if (known.eql(address)) return;
+            self.utp_peers.append(self.allocator, address) catch {};
         }
 
         /// Returns how many bytes it took.
@@ -1382,6 +1390,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (self.result_bytes) |bytes| self.allocator.free(bytes);
             self.peers.deinit(self.allocator);
             self.retries.deinit(self.allocator);
+            self.utp_peers.deinit(self.allocator);
             if (self.ending_count) |count| count.* -= 1;
             self.allocator.destroy(self);
         }

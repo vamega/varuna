@@ -920,3 +920,83 @@ test "crafted metadata stops only its own magnet link" {
     try w.waitForState(.downloading);
     try w.expectMetadata();
 }
+
+fn udpPortOf(el: *const EventLoop) !u16 {
+    var address = try net.Address.parseIp4("0.0.0.0", 0);
+    var len = address.getOsSockLen();
+    try posix.getsockname(el.udp_fd, &address.any, &len);
+    return address.getPort();
+}
+
+test "a peer that gave the metadata over uTP is dialed over uTP first for the download" {
+    const allocator = testing.allocator;
+    const w = try World.create(.{});
+    defer w.destroy();
+    w.el.port = 0;
+    w.el.transport_disposition = .tcp_and_utp;
+    try w.el.startUtpListener();
+
+    // It has no TCP port.
+    var seed = try EventLoop.initBare(allocator, 1);
+    defer seed.deinit();
+    seed.port = 0;
+    seed.encryption_mode = .disabled;
+    seed.startPeriodicSync();
+    try seed.startUtpListener();
+    const torrent = try std.fmt.allocPrint(allocator, "d8:announce8:http://t4:info{s}e", .{w.info});
+    defer allocator.free(torrent);
+    var content = try varuna.torrent.session.Session.load(allocator, torrent, "unused");
+    defer content.deinit(allocator);
+    _ = try seed.addTorrentContext(.{ .session = &content, .shared_fds = &.{}, .info_hash = content.metainfo.info_hash, .peer_id = @splat('s') });
+
+    try w.add();
+    const address = try net.Address.parseIp4("127.0.0.1", try udpPortOf(&seed));
+    // This one answers over TCP, but not enough to give the metadata.
+    const tcp_only = try net.Address.parseIp4("127.0.0.1", w.ports[0]);
+    w.peers[0].stops_at = .handshake;
+    _ = try w.manager.addManualPeers(&w.hash, &.{ address, tcp_only });
+    for (0..patience) |_| {
+        if (w.session().torrent_id_in_shared != null) break;
+        try w.tick();
+        try seed.tick();
+    } else return error.TestTimedOut;
+
+    const candidates = w.el.getTorrentContext(w.session().torrent_id_in_shared.?).?.peer_candidates;
+    try testing.expectEqual(2, candidates.count());
+    for (candidates.entries.items) |entry| {
+        const over: varuna.io.types.Transport = if (entry.address.eql(address)) .utp else .tcp;
+        try testing.expectEqual(over, entry.transport);
+        try testing.expectEqual(1, entry.attempts);
+        for (w.el.peers) |*peer| {
+            if (peer.state != .free and peer.address.eql(entry.address)) try testing.expectEqual(over, peer.transport);
+        }
+    }
+    for (0..patience) |_| {
+        if ((try w.stats()).peers_connected > 0) break;
+        try w.tick();
+        try seed.tick();
+    } else return error.TestTimedOut;
+}
+
+test "the diagnostics of a magnet link count the connections that do not exist yet" {
+    const w = try World.create(.{});
+    defer w.destroy();
+    w.el.port = 0;
+    w.el.transport_disposition = .utp_only;
+    try w.el.startUtpListener();
+    // It has a UDP socket, and never answers.
+    var silent = try EventLoop.initBare(testing.allocator, 1);
+    defer silent.deinit();
+    silent.port = 0;
+    try silent.startUtpListener();
+    try w.add();
+    try testing.expectEqual(0, (try w.manager.getConnDiagnostics(&w.hash)).peers_half_open);
+    _ = try w.manager.addManualPeers(&w.hash, &.{try net.Address.parseIp4("127.0.0.1", try udpPortOf(&silent))});
+    for (0..patience) |_| {
+        if ((try w.manager.getConnDiagnostics(&w.hash)).peers_half_open > 0) break;
+        try w.tick();
+    } else return error.TestTimedOut;
+    try testing.expectEqual(1, (try w.manager.getConnDiagnostics(&w.hash)).peers_half_open);
+    try w.manager.pauseTorrent(&w.hash);
+    try testing.expectEqual(0, (try w.manager.getConnDiagnostics(&w.hash)).peers_half_open);
+}

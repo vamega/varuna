@@ -276,3 +276,26 @@ test "a peer goes back to TCP if we have no connection over uTP left" {
     try testing.expectEqual(null, try h.nextDial(60));
     try h.expectDial(10, .tcp, remote);
 }
+
+test "a peer that is known to answer over uTP is dialed there first, unless the settings forbid it" {
+    const Case = struct { transport: varuna.config.TransportDisposition, dials: [2]Transport };
+    for ([_]Case{
+        // Over TCP if uTP fails now.
+        .{ .transport = .tcp_and_utp, .dials = .{ .utp, .tcp } },
+        .{ .transport = .tcp_only, .dials = .{ .tcp, .tcp } },
+        .{ .transport = .utp_only, .dials = .{ .utp, .utp } },
+    }) |case| {
+        errdefer std.debug.print("with {any}\n", .{case});
+        var h: Harness = undefined;
+        const torrent = try h.withoutTcp(&.{remote});
+        defer h.deinit();
+        h.el.transport_disposition = case.transport;
+        h.el.dialOverUtpFirst(remote, torrent);
+        // Nobody knows this one.
+        h.el.dialOverUtpFirst(other, torrent);
+        for (case.dials) |over| {
+            try h.expectDial(61, over, remote);
+            h.el.utp_send_queue.clearRetainingCapacity();
+        }
+    }
+}

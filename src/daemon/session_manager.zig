@@ -2645,9 +2645,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             // Get peer count from event loop
             if (self.shared_event_loop) |el| {
+                // Of all torrents, and also for a magnet link without metadata.
+                diag.peers_half_open = @min(el.halfOpenCount(), std.math.maxInt(u16));
                 if (session.torrent_id_in_shared) |tid| {
                     diag.peers_connected = el.establishedPeerCountForTorrent(tid);
-                    diag.peers_half_open = el.halfOpenCount();
                     if (el.getTorrentContext(tid)) |tc| {
                         if (tc.web_seed_manager) |wsm| {
                             for (wsm.seeds) |seed| {
