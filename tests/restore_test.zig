@@ -1020,7 +1020,10 @@ test "a restart goes on with the DHT searches where the last run ended" {
 
     var searched: std.AutoHashMap([20]u8, void) = .init(testing.allocator);
     defer searched.deinit();
+    defer crash_vfs.disarm();
     for (0..7) |i| {
+        // Without this, `kill` would save like `stop`.
+        if (i % 2 == 1) crash_vfs.arm(std.math.maxInt(u32));
         const run: DaemonWithDht = try .start(&world);
         try testing.expectEqual(contents.len, run.engine.registeredSearchCount());
         try run.searchSome(&searched);
