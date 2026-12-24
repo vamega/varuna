@@ -700,6 +700,48 @@
         .new = "            if (self.move_target.len != 0) return;\n",
     },
     .{
+        .name = "old-padding-stays",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (loaded.metainfo.hasPadding() and session.torrent_bytes.len > 0) {",
+        .new = "if (false and loaded.metainfo.hasPadding()) {",
+    },
+    .{
+        .name = "old-padding-stays-after-a-kill",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "if (loaded.metainfo.hasPadding()) {",
+        .new = "if (false and loaded.metainfo.hasPadding()) {",
+    },
+    .{
+        .name = "padding-with-data-deleted",
+        .file = "src/storage/delete_job.zig",
+        .old = "const is_zero = std.mem.allEqual(u8, self.padding_buf.?[0..count], 0);",
+        .new = "const is_zero = true;",
+    },
+    .{
+        .name = "padding-of-any-size-deleted",
+        .file = "src/storage/delete_job.zig",
+        .old = "file.is_ours = self.padding_read == file.length;",
+        .new = "file.is_ours = true;",
+    },
+    .{
+        .name = "padding-of-another-torrent-deleted",
+        .file = "src/daemon/session_manager.zig",
+        .old = "shared.is_ours = false;",
+        .new = "_ = shared;",
+    },
+    .{
+        .name = "padding-deleted-without-knowing-all-torrents",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (self.has_unusable_torrents) return error.TorrentNotRestored;",
+        .new = "",
+    },
+    .{
+        .name = "padding-longer-than-a-piece-deleted",
+        .file = "src/storage/manifest.zig",
+        .old = " or length.integer > piece_length.integer",
+        .new = "",
+    },
+    .{
         .name = "deletion-takes-shared-files",
         .file = "src/daemon/torrent_restorer.zig",
         .old = "if (self.doomed.getPtr(path)) |claimed| claimed.* = true;",

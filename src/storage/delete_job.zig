@@ -14,6 +14,7 @@ const fs = @import("fs_compat");
 const sync = @import("sync_compat");
 const linux = std.os.linux;
 const ifc = @import("../io/io_interface.zig");
+const PaddingFile = @import("manifest.zig").PaddingFile;
 
 pub const JobId = u64;
 
@@ -60,6 +61,12 @@ pub const DeleteJob = struct {
     const EventStage = enum {
         idle,
         unlink_file,
+        stat_padding,
+        open_padding,
+        read_padding,
+        close_padding,
+        ask_owner,
+        unlink_padding,
         prepare_cleanup_root,
         open_dir,
         read_dir,
@@ -84,6 +91,23 @@ pub const DeleteJob = struct {
         relative_path: []u8,
     };
 
+    /// A padding file that an older version may have written. It is deleted only
+    /// if nothing can be lost: it is a regular file of the right size, all its
+    /// bytes are zero, and no other torrent has a file there.
+    pub const Padding = struct {
+        relative_path: []u8,
+        length: u64,
+        is_ours: bool = false,
+    };
+
+    /// Whoever knows all torrents.
+    pub const Owner = struct {
+        context: *anyopaque,
+        /// Clears `is_ours` of the padding files where another torrent may have
+        /// a file. Returns false if that is not known yet; then it is asked again.
+        spare: *const fn (context: *anyopaque, job: *DeleteJob) bool,
+    };
+
     const DirFrame = struct {
         path: [:0]u8,
         fd: posix.fd_t = -1,
@@ -97,6 +121,9 @@ pub const DeleteJob = struct {
     root: []u8,
     files: []OwnedFile = &.{},
     cleanup_roots: []OwnedPath = &.{},
+    padding: []Padding = &.{},
+    /// Without it the padding files stay.
+    owner: ?Owner = null,
 
     files_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     total_files: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -116,6 +143,11 @@ pub const DeleteJob = struct {
     event_stage: EventStage = .idle,
     current_file_index: usize = 0,
     cleanup_root_index: usize = 0,
+    padding_index: usize = 0,
+    padding_fd: posix.fd_t = -1,
+    padding_read: u64 = 0,
+    padding_stat: linux.Statx = undefined,
+    padding_buf: ?[]u8 = null,
     current_path_z: ?[:0]u8 = null,
     dir_frames: std.ArrayList(DirFrame) = std.ArrayList(DirFrame).empty,
     dir_buf: [4096]u8 align(@alignOf(linux.dirent64)) = undefined,
@@ -168,8 +200,28 @@ pub const DeleteJob = struct {
         return self;
     }
 
+    /// Call before `startOnEventLoop`, once.
+    pub fn addPadding(self: *DeleteJob, files: []const PaddingFile) !void {
+        std.debug.assert(self.padding.len == 0);
+        const padding = try self.allocator.alloc(Padding, files.len);
+        var count: usize = 0;
+        errdefer {
+            for (padding[0..count]) |file| self.allocator.free(file.relative_path);
+            self.allocator.free(padding);
+        }
+        for (files) |file| {
+            try validateRelativePath(file.relative_path);
+            padding[count] = .{ .relative_path = try self.allocator.dupe(u8, file.relative_path), .length = file.length };
+            count += 1;
+        }
+        self.padding = padding;
+    }
+
     pub fn destroy(self: *DeleteJob) void {
         self.freeCurrentPath();
+        for (self.padding) |file| self.allocator.free(file.relative_path);
+        self.allocator.free(self.padding);
+        if (self.padding_buf) |buf| self.allocator.free(buf);
         self.freeDirFrames();
         self.allocator.free(self.root);
         for (self.files) |file| self.allocator.free(file.relative_path);
@@ -227,6 +279,10 @@ pub const DeleteJob = struct {
         if (self.progress().state != .running or self.io_pending) return;
 
         if (self.cancel_requested.load(.acquire)) {
+            if (self.padding_fd >= 0) {
+                self.event_stage = .close_padding;
+                return self.submitClose(io, self.padding_fd);
+            }
             const idx = self.lastOpenFrame() orelse return self.completeEventLoop(.canceled);
             self.event_stage = .close_canceled;
             return self.submitClose(io, self.dir_frames.items[idx].fd);
@@ -235,6 +291,12 @@ pub const DeleteJob = struct {
         switch (self.event_stage) {
             .idle => {},
             .unlink_file => try self.submitUnlinkFile(io),
+            .stat_padding, .open_padding, .read_padding, .unlink_padding => try self.submitPadding(io),
+            .close_padding => try self.submitClose(io, self.padding_fd),
+            .ask_owner => if (self.owner.?.spare(self.owner.?.context, self)) {
+                self.padding_index = 0;
+                self.event_stage = .unlink_padding;
+            },
             .prepare_cleanup_root => try self.prepareCleanupRoot(),
             .open_dir => try self.submitOpenDir(io),
             .read_dir => try self.submitReadDir(io),
@@ -259,8 +321,54 @@ pub const DeleteJob = struct {
                 self.current_file_index += 1;
                 _ = self.files_done.fetchAdd(1, .acq_rel);
                 if (self.current_file_index >= self.files.len) {
-                    self.event_stage = .prepare_cleanup_root;
+                    self.event_stage = .stat_padding;
                 }
+            },
+            .stat_padding => switch (result) {
+                .statx => |r| {
+                    // Opening a pipe, for example, would wait.
+                    const is_file = if (r) |_| self.padding_stat.mode & linux.S.IFMT == linux.S.IFREG else |_| false;
+                    if (is_file) self.event_stage = .open_padding else self.nextPadding();
+                },
+                else => return error.UnexpectedDeleteJobCompletion,
+            },
+            .open_padding => switch (result) {
+                .openat => |r| if (r) |fd| {
+                    self.padding_fd = fd;
+                    self.padding_read = 0;
+                    self.event_stage = .read_padding;
+                } else |_| self.nextPadding(),
+                else => return error.UnexpectedDeleteJobCompletion,
+            },
+            .read_padding => switch (result) {
+                .read => |r| {
+                    const file = &self.padding[self.padding_index];
+                    const count = r catch {
+                        self.event_stage = .close_padding;
+                        return;
+                    };
+                    self.padding_read += count;
+                    const is_zero = std.mem.allEqual(u8, self.padding_buf.?[0..count], 0);
+                    if (count == 0) file.is_ours = self.padding_read == file.length;
+                    if (count == 0 or !is_zero or self.padding_read > file.length) self.event_stage = .close_padding;
+                },
+                else => return error.UnexpectedDeleteJobCompletion,
+            },
+            .close_padding => {
+                switch (result) {
+                    .close => |r| r catch |err| self.recordBestEffortError(err),
+                    else => return error.UnexpectedDeleteJobCompletion,
+                }
+                self.padding_fd = -1;
+                self.nextPadding();
+            },
+            .unlink_padding => {
+                switch (result) {
+                    .unlinkat => |r| r catch |err| if (err != error.FileNotFound) self.recordBestEffortError(err),
+                    else => return error.UnexpectedDeleteJobCompletion,
+                }
+                self.freeCurrentPath();
+                self.padding_index += 1;
             },
             .open_dir => {
                 switch (result) {
@@ -361,7 +469,7 @@ pub const DeleteJob = struct {
 
     fn submitUnlinkFile(self: *DeleteJob, io: anytype) !void {
         if (self.current_file_index >= self.files.len) {
-            self.event_stage = .prepare_cleanup_root;
+            self.event_stage = .stat_padding;
             return;
         }
         if (self.current_path_z == null) {
@@ -376,6 +484,52 @@ pub const DeleteJob = struct {
             self.io_pending = false;
             return err;
         };
+    }
+
+    /// Look at the next padding file, or decide what to do with all of them.
+    fn nextPadding(self: *DeleteJob) void {
+        self.freeCurrentPath();
+        self.padding_index += 1;
+        self.event_stage = .stat_padding;
+    }
+
+    fn submitPadding(self: *DeleteJob, io: anytype) !void {
+        if (self.event_stage == .unlink_padding) {
+            while (self.padding_index < self.padding.len and !self.padding[self.padding_index].is_ours) self.padding_index += 1;
+        }
+        if (self.padding_index >= self.padding.len or self.owner == null) {
+            const found = for (self.padding) |file| {
+                if (file.is_ours) break true;
+            } else false;
+            self.freeCurrentPath();
+            self.event_stage = if (self.event_stage == .stat_padding and found) .ask_owner else .prepare_cleanup_root;
+            return;
+        }
+        if (self.current_path_z == null) {
+            self.current_path_z = try joinPathZ(self.allocator, self.root, self.padding[self.padding_index].relative_path);
+        }
+        const path = self.current_path_z.?;
+        if (self.padding_buf == null) self.padding_buf = try self.allocator.alloc(u8, 64 * 1024);
+        self.io_pending = true;
+        errdefer self.io_pending = false;
+        const c = &self.io_completion;
+        switch (self.event_stage) {
+            .stat_padding => try io.statx(.{
+                .dir_fd = at_fdcwd,
+                .path = path,
+                .flags = linux.AT.SYMLINK_NOFOLLOW,
+                .buf = &self.padding_stat,
+            }, c, self, eventLoopCallback),
+            .open_padding => try io.openat(.{
+                .dir_fd = at_fdcwd,
+                .path = path,
+                .flags = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
+                .mode = 0,
+            }, c, self, eventLoopCallback),
+            .read_padding => try io.read(.{ .fd = self.padding_fd, .buf = self.padding_buf.?, .offset = self.padding_read }, c, self, eventLoopCallback),
+            .unlink_padding => try io.unlinkat(.{ .dir_fd = at_fdcwd, .path = path, .flags = 0 }, c, self, eventLoopCallback),
+            else => unreachable,
+        }
     }
 
     fn prepareCleanupRoot(self: *DeleteJob) !void {
