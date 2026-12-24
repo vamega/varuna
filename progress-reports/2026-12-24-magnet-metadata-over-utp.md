@@ -38,6 +38,8 @@ timed out.
 - `src/io/utp_handler.zig`: the bytes of an old connection, and another MSE key.
 - The simulator uses magnet links again when seeds take no TCP (`utp_metadata`). The
   short list of seeds in `build.zig` is new.
+- The scenario `bind-settings` expected metadata over TCP from a daemon with
+  `utp_only`. Now it expects that no peer is dialed over TCP.
 
 ## Left
 
