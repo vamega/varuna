@@ -626,6 +626,8 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
             .transport = .utp,
             .utp_slot = utp_slot,
             .address = remote_addr,
+            // Without it, a peer that says nothing keeps its slot for ever.
+            .last_activity = self.clock.now(),
         };
         self.peer_count += 1;
         self.markActivePeer(peer_slot);
@@ -1259,6 +1261,19 @@ test "one uTP peer after the other gets our metadata size and bitfield" {
         receiveTestPacket(el, remote, end, id + 1, 3, 0, "");
         try std.testing.expectEqual(0, el.peer_count);
     }
+}
+
+test "a uTP peer that connects and says nothing loses its slot" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    const start: u64 = 1_000_000 * std.time.ns_per_s;
+    el.clock = .{ .sim = start };
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    try std.testing.expectEqual(1, el.peer_count);
+    el.clock = .{ .sim = start + 600 * std.time.ns_per_s };
+    @import("peer_policy.zig").checkPeerTimeouts(el);
+    try std.testing.expectEqual(0, el.peer_count);
 }
 
 test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
