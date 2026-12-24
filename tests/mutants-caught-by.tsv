@@ -416,6 +416,7 @@ unloadable-torrent-not-shown	tests.all	restore_test.test.a damaged torrent does 
 unloadable-torrent-padding-deleted	tests.all	restore_test.test.old padding files stay if a torrent is not restored
 unloadable-torrent-pages-trusted	tests.all	restore_test.test.the files of an unloadable torrent are read from the disk by the next one
 unloadable-torrent-saved	tests.all	restore_test.test.a saved torrent that cannot be loaded stays in the list, unchanged, until the user deletes it
+unloadable-torrent-stops-changes-of-all	tests.all	api_endpoints_test.test.a torrent that cannot be loaded refuses changes, but not those of all torrents
 unsent-request-keeps-block	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 unwanted-body-read-to-its-end	tests.all	redirects_test.test.a large page around a redirect or an error is not read
 upgrade-loses-pieces	tests.all	torrent_store_test.test.the upgrade keeps the finished pieces and makes the file small
