@@ -112,6 +112,7 @@ pub const Counter = enum {
     /// Peers that a daemon told about, and requests to its DHT node.
     gossip,
     dht_queries,
+    dht_searches,
     /// Requests to a peer that only PEX and the DHT know, for public torrents.
     strangers_asked,
     private_downloads,

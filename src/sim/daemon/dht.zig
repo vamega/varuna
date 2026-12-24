@@ -11,8 +11,8 @@ const gpa = World.gpa;
 
 pub const port: u16 = 6881;
 
-/// A daemon looks for peers only after it knows eight nodes.
-pub const count = 10;
+/// Fewer than a bucket of the daemon holds, so there are no others to find.
+pub const count = 3;
 
 const Node = struct { dht: *Dht, host: *World.Host, id: [20]u8 };
 
@@ -71,6 +71,7 @@ pub const Dht = struct {
             for (list) |*o| out.appendSlice(gpa, o) catch @panic("OOM");
         }
         if (searches) out.print(gpa, "5:token4:abcd6:valuesl6:{s}e", .{&self.peer}) catch @panic("OOM");
+        if (searches) w.count(.dht_searches);
         if (searches or std.mem.eql(u8, query, "announce_peer")) {
             const hash = bencode.dictGet(args, "info_hash").?.bytes;
             self.onSearch(ip, hash[0..20].*);

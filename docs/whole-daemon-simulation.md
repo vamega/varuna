@@ -93,7 +93,7 @@ magnet links. Some dial the daemons, and they never get better.
 
 **Private torrents, PEX, DHT.** One torrent in three is private. With PEX and the
 DHT on, a stranger is known only from there: seeds and DHT nodes (`dht.zig`) tell
-about it for every torrent. The DHT has 10 nodes, and uTP stays off.
+about it for every torrent. The DHT has 3 nodes, fewer than a bucket holds, and uTP stays off.
 
 **v1, v2 and hybrid torrents** (`content.zig`) have their own file trees, piece
 layers and padding files. A hybrid is in both swarms. Magnet links of hybrids

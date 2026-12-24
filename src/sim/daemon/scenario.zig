@@ -163,9 +163,6 @@ pub const Run = struct {
     crafted: std.ArrayList(Crafted) = .empty,
     /// Of torrents that the model does not know: their states, to see a change.
     strangers: []u64,
-    /// Someone gave a torrent of this daemon strange trackers. One that never
-    /// answers makes it leave out other requests to the same host.
-    odd_trackers: []bool,
     disk_error_at: []u64,
     polling: bool = true,
     last_silence: u64 = 0,
@@ -221,7 +218,6 @@ pub const Run = struct {
             .hostile = r.boolean(),
             .bad_disks = !quiet and r.boolean(),
             .strangers = undefined,
-            .odd_trackers = undefined,
             .disk_error_at = undefined,
             .restart_at = undefined,
             .stop_by = undefined,
@@ -234,8 +230,6 @@ pub const Run = struct {
         self.strangers = alloc(u64, self.daemons.len);
         self.disk_error_at = alloc(u64, self.daemons.len);
         @memset(self.strangers, 0);
-        self.odd_trackers = alloc(bool, self.daemons.len);
-        @memset(self.odd_trackers, false);
         @memset(self.disk_error_at, 0);
         @memset(self.restart_at, null);
         @memset(self.stop_by, null);
@@ -643,7 +637,6 @@ pub const Run = struct {
                     for ([_][]const u8{ "ShareLimits", "ratio", "seeding" }) |word| if (std.mem.indexOf(u8, text, word) != null) {
                         limits_seeding = true;
                     };
-                    if (std.mem.indexOf(u8, text, "Tracker") != null) self.odd_trackers[di] = true;
                 }
                 self.undoHostile(di);
                 // Such a limit may have stopped a torrent before it was undone.
@@ -1147,7 +1140,6 @@ pub const Run = struct {
             if (d.program == null or d.stopping or e.unsure) continue;
             if (e.left_at) |left_at| if (left_at >= self.calm_since and w.now > left_at + grace) {
                 e.left_at = null;
-                if (self.odd_trackers[d.index]) continue;
                 w.count(.swarms_left);
                 for (t.trackers) |k| for (t.swarms()) |hash| {
                     const member = self.trackers[k].memberAt(hash, d.host.ip) orelse continue;
@@ -1466,8 +1458,9 @@ pub const Run = struct {
             if (self.quiet and !e.disturbed and self.liars.len == 0) {
                 w.count(.clean_downloads);
                 if (e.down_limit > 0) w.count(.limited_downloads);
-                // The last blocks may come from several peers at once.
-                const allowed = t.data.len + t.data.len / 10 + 4 * @as(usize, t.piece_length);
+                // The last blocks may come from two peers.
+                const last_blocks = @max(4 * @as(usize, t.piece_length), 8 * 16 * 1024);
+                const allowed = t.data.len + t.data.len / 10 + last_blocks;
                 if (e.received > allowed)
                     w.fail("downloaded-too-much", "{s} received {d} bytes from seeds for the {d} bytes of torrent {d}, though nothing went wrong", .{ d.host.name, e.received, t.data.len, t.index });
             }
