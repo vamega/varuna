@@ -369,6 +369,89 @@ test "an encryption handshake works in any pieces" {
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
 const data_fd: posix.fd_t = 50;
 
+const Transport = varuna.io.event_loop.Transport;
+
+const Line = union(Transport) {
+    tcp: [2]posix.fd_t,
+    utp: UtpLine,
+
+    fn say(self: *Line, el: *EventLoop, far: *Far, bytes: []const u8) !void {
+        switch (self.*) {
+            .tcp => |pair| try el.io.pushSocketRecvBytes(pair[0], bytes),
+            .utp => |*line| try line.say(el, far, bytes),
+        }
+    }
+};
+
+/// The far end of a uTP connection that loses nothing.
+const UtpLine = struct {
+    const utp = varuna.net.utp;
+    const UtpManager = varuna.net.utp_manager.UtpManager;
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+
+    seq_nr: u16 = 0,
+    ack_nr: u16 = 0,
+
+    fn connect(el: *EventLoop) !UtpLine {
+        el.utp_manager = try el.allocator.create(UtpManager); // owned by the event loop
+        el.utp_manager.?.* = .initWithSettingsNoPrealloc(el.allocator, .{});
+        // All that it sends stays in the queue, from where we take it.
+        el.udp_fd = 1;
+        for (&el.utp_send_slots) |*slot| slot.active = true;
+        var line: UtpLine = .{};
+        line.packet(el, .st_syn, "");
+        const answer = utp.Header.decode(el.utp_send_queue.pop().?.data[0..utp.Header.size]).?;
+        line.ack_nr = answer.seq_nr -% 1;
+        return line;
+    }
+
+    fn disconnect(el: *EventLoop) void {
+        el.udp_fd = -1;
+        for (&el.utp_send_slots) |*slot| slot.active = false;
+    }
+
+    fn packet(self: *UtpLine, el: *EventLoop, packet_type: utp.PacketType, payload: []const u8) void {
+        if (packet_type != .st_state) self.seq_nr +%= 1;
+        var bytes: [1400]u8 = undefined;
+        bytes[0..utp.Header.size].* = (utp.Header{
+            .packet_type = packet_type,
+            .extension = .none,
+            .connection_id = if (packet_type == .st_syn) 100 else 101,
+            .timestamp_us = 0,
+            .timestamp_diff_us = 0,
+            .wnd_size = 1 << 20,
+            .seq_nr = self.seq_nr,
+            .ack_nr = self.ack_nr,
+        }).encode();
+        @memcpy(bytes[utp.Header.size..][0..payload.len], payload);
+        varuna.io.utp_handler.handleDatagram(el, bytes[0 .. utp.Header.size + payload.len], remote);
+    }
+
+    fn say(self: *UtpLine, el: *EventLoop, far: *Far, bytes: []const u8) !void {
+        var pieces: Pieces = .{ .rest = bytes, .sizes = &.{1400 - utp.Header.size} };
+        while (pieces.next()) |piece| {
+            self.packet(el, .st_data, piece);
+            try self.listen(el, far);
+        }
+    }
+
+    /// Takes what came, and says so until nothing more comes.
+    fn listen(self: *UtpLine, el: *EventLoop, far: *Far) !void {
+        var before = self.ack_nr -% 1;
+        while (before != self.ack_nr) {
+            before = self.ack_nr;
+            for (el.utp_send_queue.items) |*sent| {
+                const header = utp.Header.decode(sent.data[0..sent.len]).?;
+                if (header.packet_type != .st_data or header.seq_nr != self.ack_nr +% 1) continue;
+                self.ack_nr = header.seq_nr;
+                try far.inbox.appendSlice(far.a, sent.data[utp.Header.size..sent.len]);
+            }
+            el.utp_send_queue.clearRetainingCapacity();
+            if (before != self.ack_nr) self.packet(el, .st_state, "");
+        }
+    }
+};
+
 /// What a peer got from us, and what we know about it.
 const Talk = struct {
     connected: bool,
@@ -411,7 +494,7 @@ const PeerMessage = struct {
     }
 };
 
-test "what a peer says means the same in any pieces" {
+test "what a peer says means the same in any pieces, over TCP and uTP" {
     try harness.checkSlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const messages = try tc.draw(gen.lists(PeerMessage{}, .{ .max_size = 10 }));
@@ -420,13 +503,15 @@ test "what a peer says means the same in any pieces" {
         fn same(a: Allocator, tc: *TestCase, text: []const u8, sizes: []const usize) !void {
             var arena: std.heap.ArenaAllocator = .init(a);
             defer arena.deinit();
-            const whole = try talk(a, arena.allocator(), text, &.{});
-            const split = try talk(a, arena.allocator(), text, sizes);
-            try tc.expectEqual(whole.connected, split.connected);
-            // An answer on its way is lost with the connection.
-            if (whole.connected) try std.testing.expectEqualDeep(whole, split);
+            const whole = try talk(a, arena.allocator(), .tcp, text, &.{});
+            for ([_]Transport{ .tcp, .utp, .utp }, [_][]const usize{ sizes, sizes, &.{} }) |transport, cut| {
+                const other = try talk(a, arena.allocator(), transport, text, cut);
+                try tc.expectEqual(whole.connected, other.connected);
+                // An answer on its way is lost with the connection.
+                if (whole.connected) try std.testing.expectEqualDeep(whole, other);
+            }
         }
-        fn talk(a: Allocator, arena: Allocator, text: []const u8, sizes: []const usize) !Talk {
+        fn talk(a: Allocator, arena: Allocator, transport: Transport, text: []const u8, sizes: []const usize) !Talk {
             const data: [3 * 64]u8 = @splat('x');
             var torrent: std.ArrayList(u8) = .empty;
             defer torrent.deinit(a);
@@ -457,30 +542,45 @@ test "what a peer says means the same in any pieces" {
             const id = try el.addTorrentWithKey(&session, &tracker, &fds, @splat('v'), null, false);
             el.setTorrentCompletePieces(id, &tracker.complete);
 
-            const pair = try el.io.createSocketpair();
-            const slot = try el.addInboundPeer(id, pair[0], .initIp4(.{ 10, 0, 0, 1 }, 6881));
+            var line: Line = switch (transport) {
+                .tcp => .{ .tcp = try el.io.createSocketpair() },
+                .utp => .{ .utp = try .connect(&el) },
+            };
+            defer if (transport == .utp) UtpLine.disconnect(&el);
+            const slot = switch (line) {
+                .tcp => |pair| try el.addInboundPeer(id, pair[0], UtpLine.remote),
+                .utp => 0,
+            };
             // The slot and the number of its socket may both go to the next peer.
             const generation = el.slot_generations[slot];
-            far.fd = pair[1];
-            try far.listen(&el.io);
+            if (line == .tcp) {
+                far.fd = line.tcp[1];
+                try far.listen(&el.io);
+            }
             var greeting = varuna.net.peer_wire.serializeHandshake(session.metainfo.info_hash, "-XX0000-abcdefghijkl".*);
             greeting[25] = 0x10;
-            try el.io.pushSocketRecvBytes(pair[0], &greeting);
+            try line.say(&el, &far, &greeting);
             for (0..12) |_| try el.tick();
 
             var pieces: Pieces = .{ .rest = text, .sizes = sizes };
             while (pieces.next()) |piece| {
                 if (el.slot_generations[slot] != generation) return .{ .connected = false };
-                try el.io.pushSocketRecvBytes(pair[0], piece);
+                try line.say(&el, &far, piece);
                 for (0..2) |_| try el.tick();
             }
             for (0..40) |_| try el.tick();
+            if (line == .utp) try line.utp.listen(&el, &far);
             const peer = &el.peers[slot];
             if (el.slot_generations[slot] != generation) return .{ .connected = false };
 
             var messages: std.ArrayList([]const u8) = .empty;
             var rest: []const u8 = try arena.dupe(u8, far.inbox.items);
             rest = rest[68..];
+            if (transport == .utp) {
+                // PEX rightly tells that this peer speaks uTP.
+                const flags = std.mem.find(u8, rest, "7:added.f1:");
+                if (flags) |at| @constCast(rest)[at + 11] &= ~@as(u8, 0x04);
+            }
             while (rest.len >= 4) {
                 const end = 4 + std.mem.readInt(u32, rest[0..4], .big);
                 if (rest.len < end) return error.HalfAMessage;

@@ -1151,6 +1151,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.piece_tracker) |*pt| {
                 sel.setTorrentCompletePieces(tid, &pt.complete);
             }
+            self.applySuperSeeding();
 
             // BEP 19: create WebSeedManager if the metainfo has url-list
             if (self.session) |*sess| {
@@ -1647,14 +1648,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// super-seed protocol behavior.
         pub fn setSuperSeeding(self: *Self, enabled: bool) void {
             self.super_seeding = enabled;
+            self.applySuperSeeding();
+        }
+
+        /// Also for a torrent that starts, because it gets a new context.
+        fn applySuperSeeding(self: *Self) void {
             const el = self.shared_event_loop orelse return;
-            if (self.torrent_id_in_shared) |tid| {
-                if (enabled) {
-                    el.enableSuperSeed(tid) catch {};
-                } else {
-                    el.disableSuperSeed(tid);
-                }
-            }
+            const tid = self.torrent_id_in_shared orelse return;
+            if (!self.super_seeding) return el.disableSuperSeed(tid);
+            el.enableSuperSeed(tid) catch |err| std.log.warn("cannot super-seed {s}: {t}", .{ self.name, err });
         }
 
         /// Returns the pre-computed comma-separated tags string.
@@ -2179,6 +2181,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 _ = self.applyFilePriorities();
                 self.applySequentialMode();
                 self.applyFirstLastPiecePrio();
+                self.applySuperSeeding();
             }
 
             // Set the complete_pieces bitfield so seed mode can serve pieces

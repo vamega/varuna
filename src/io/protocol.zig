@@ -12,12 +12,11 @@ const EventLoop = @import("event_loop.zig").EventLoop;
 const Peer = @import("event_loop.zig").Peer;
 const TorrentContext = @import("event_loop.zig").TorrentContext;
 const TorrentId = @import("event_loop.zig").TorrentId;
-const next_header_len = @import("types.zig").next_header_len;
 const policy = @import("peer_policy.zig");
 const hash_messages = @import("hash_messages.zig");
 const seed_handler = @import("seed_handler.zig");
 const utp_handler = @import("utp_handler.zig");
-const peer_handler = @import("peer_handler.zig");
+const have = @import("have.zig");
 
 // ── Peer wire protocol message processing ─────────────────
 
@@ -101,13 +100,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     // BEP 16: track piece distribution for super-seeding
                     if (tc.super_seed) |ss| {
                         if (is_new) ss.recordPeerHave(piece_index);
-                        // After a peer reports having a piece, send them
-                        // the next piece they should download.
-                        if (ss.pickPieceForPeer(slot, peer.availability)) |next_piece| {
-                            var have_payload: [4]u8 = undefined;
-                            std.mem.writeInt(u32, &have_payload, next_piece, .big);
-                            submitMessage(self, slot, 4, &have_payload) catch {};
-                        }
+                        _ = have.showNextPieces(self, slot) catch return self.removePeer(slot);
                     }
                     maybeSendInterested(self, slot, tc);
                 }
@@ -143,6 +136,8 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 if (tc_bf.piece_tracker) |pt| pt.addBitfieldAvailability(bf);
             }
             peer.availability_known = true;
+            // It may have what we chose to show to it.
+            _ = have.showNextPieces(self, slot) catch return self.removePeer(slot);
             maybeSendInterested(self, slot, tc_bf);
             self.markIdle(slot);
             hash_messages.ask(self, slot);
@@ -446,24 +441,6 @@ fn sendUtMetadataReject(self: anytype, slot: u16, peer: *Peer, piece: u32) void 
 
 // ── SQE helpers ───────────────────────────────────────
 
-pub fn submitHandshakeRecv(self: anytype, slot: u16) !void {
-    const peer = &self.peers[slot];
-    const buf = peer.handshake_buf[peer.handshake_offset..68];
-    return peer_handler.submitPeerRecv(self, slot, buf);
-}
-
-pub fn submitHeaderRecv(self: anytype, slot: u16) !void {
-    const peer = &self.peers[slot];
-    const buf = peer.header_buf[peer.header_offset..4];
-    return peer_handler.submitPeerRecv(self, slot, buf);
-}
-
-pub fn submitBodyRecv(self: anytype, slot: u16) !void {
-    const peer = &self.peers[slot];
-    const buf = peer.body_buf orelse return error.NullBuffer;
-    return peer_handler.submitPeerRecv(self, slot, buf.ptr[peer.body_offset .. peer.body_expected + next_header_len]);
-}
-
 pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !void {
     const peer = &self.peers[slot];
 
@@ -670,92 +647,6 @@ fn maybeSendInterested(self: anytype, slot: u16, tc: *const TorrentContext) void
     if (!has_useful) return;
     submitMessage(self, slot, 2, &.{}) catch return;
     peer.am_interested = true;
-}
-
-/// Helper: send interested and transition to active recv (outbound download peer).
-pub fn sendInterestedAndGoActive(self: anytype, slot: u16) void {
-    const peer = &self.peers[slot];
-    submitMessage(self, slot, 2, &.{}) catch {
-        self.removePeer(slot);
-        return;
-    };
-    peer.am_interested = true;
-    peer.state = .active_recv_header;
-    peer.header_offset = 0;
-    submitHeaderRecv(self, slot) catch {
-        self.removePeer(slot);
-    };
-}
-
-/// Helper: send BITFIELD (if any pieces complete) then INTERESTED for an
-/// outbound peer. Without this, an outbound-mode peer (e.g. a seeder that
-/// initiated the connection after finding us via the tracker) never advertises
-/// its pieces, stranding the remote side — which receives no BITFIELD and
-/// therefore never becomes interested. Mirrors the inbound bitfield/unchoke
-/// flow but omits the unchoke (outbound peers are the "leecher side" by role).
-pub fn sendOutboundBitfieldThenInterested(self: anytype, slot: u16) void {
-    const peer = &self.peers[slot];
-    const tc_bp = self.getTorrentContext(peer.torrent_id);
-
-    const cp_opt = (if (tc_bp) |t| t.complete_pieces else null) orelse self.complete_pieces;
-    if (cp_opt) |cp| {
-        if (cp.count > 0) {
-            peer.state = .outbound_bitfield_send;
-            submitMessage(self, slot, 5, cp.bits) catch {
-                self.removePeer(slot);
-            };
-            return;
-        }
-    }
-    sendInterestedAndGoActive(self, slot);
-}
-
-/// Helper: send bitfield (if available) then unchoke for an inbound seed peer.
-/// In BEP 16 super-seed mode, sends individual HAVE messages instead of a
-/// full bitfield to control which pieces each peer sees.
-pub fn sendInboundBitfieldOrUnchoke(self: anytype, slot: u16) void {
-    const peer = &self.peers[slot];
-    const tc_bp = self.getTorrentContext(peer.torrent_id);
-
-    // BEP 16: super-seed mode -- send a single HAVE instead of bitfield
-    if (tc_bp) |tc| {
-        if (tc.super_seed) |ss| {
-            ss.addPeer(slot);
-            if (ss.pickPieceForPeer(slot, peer.availability)) |piece_idx| {
-                // Send HAVE message (id=4, 4-byte big-endian piece index)
-                var have_payload: [4]u8 = undefined;
-                std.mem.writeInt(u32, &have_payload, piece_idx, .big);
-                peer.state = .inbound_bitfield_send; // reuse state for flow
-                submitMessage(self, slot, 4, &have_payload) catch {
-                    self.removePeer(slot);
-                    return;
-                };
-            } else {
-                // No useful piece to advertise, go straight to unchoke
-                peer.state = .inbound_unchoke_send;
-                peer.am_choking = false;
-                submitMessage(self, slot, 1, &.{}) catch {
-                    self.removePeer(slot);
-                };
-            }
-            return;
-        }
-    }
-
-    // Normal mode: send full bitfield
-    if ((if (tc_bp) |t| t.complete_pieces else null) orelse self.complete_pieces) |cp| {
-        peer.state = .inbound_bitfield_send;
-        submitMessage(self, slot, 5, cp.bits) catch {
-            self.removePeer(slot);
-        };
-    } else {
-        // No bitfield to send, go straight to unchoke
-        peer.state = .inbound_unchoke_send;
-        peer.am_choking = false;
-        submitMessage(self, slot, 1, &.{}) catch {
-            self.removePeer(slot);
-        };
-    }
 }
 
 // ── Tests ────────────────────────────────────────────────
