@@ -350,7 +350,10 @@ test "an address or an interface that cannot exist is refused" {
 test "a real socket is bound, or the real error is understood" {
     var io = varuna.io.backend.initOneshot(a) catch return error.SkipZigTest;
     defer io.deinit();
-    var bound: Source = try .init(null, "127.0.0.9");
+    // Only Linux has more than one address for loopback. An unbound socket has
+    // none of them.
+    const own = if (@import("builtin").os.tag == .linux) "127.0.0.9" else "127.0.0.1";
+    var bound: Source = try .init(null, own);
     for ([_]bound_socket.Use{ .{ .connect_tcp = far }, .{ .connect_udp = far }, .{ .listen_tcp = 0 }, .{ .listen_udp = 0 }, .probe }) |use| {
         const fd = try bound_socket.openAndWait(&io, &bound, use);
         defer io.closeSocket(fd);
