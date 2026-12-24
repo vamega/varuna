@@ -69,7 +69,7 @@ const Servers = struct {
     tcp_port: u16 = 0,
     udp_port: u16 = 0,
     stopping: bool = false,
-    /// Answers well and at once.
+    /// Answers well and at once, except about what `Counter.hangs` asks.
     reliable: bool = false,
     accept_c: Completion = .{},
     recv_c: Completion = .{},
@@ -148,6 +148,7 @@ const Servers = struct {
 
     fn answer(self: *Servers, request: []const u8) void {
         const r = self.rng.random();
+        if (self.reliable and request.len == 98 and std.mem.eql(u8, request[16..36], &Counter.hanging_hash)) return;
         if (self.sending or (!self.reliable and r.uintLessThan(u32, 3) == 0)) return; // lost
         var reply: []const u8 = undefined;
         if (request.len >= 16 and (self.reliable or r.uintLessThan(u32, 8) != 0)) {
@@ -230,6 +231,10 @@ const Conn = struct {
         if (self.sending or self.waiting) {
             // It talks while we talk. Keep reading.
         } else if (self.servers.reliable) {
+            if (std.mem.startsWith(u8, self.in_buf[0..n], "GET /hangs")) {
+                self.receive();
+                return .disarm;
+            }
             self.out = self.goodAnswer(n);
             self.send();
             return .disarm;
@@ -605,6 +610,10 @@ test "peers of an event loop on a hostile kernel" {
 const Counter = struct {
     answered: u32 = 0,
     failed: u32 = 0,
+    /// The tracker never answers these requests, whatever it does with others.
+    hangs: bool = false,
+
+    const hanging_hash: [20]u8 = @splat(3);
 
     fn onHttp(ctx: *anyopaque, result: HttpExecutor.RequestResult) void {
         const self: *Counter = @ptrCast(@alignCast(ctx));
@@ -619,12 +628,12 @@ const Counter = struct {
 
 fn submitTo(executor: anytype, counter: *Counter, host: []const u8, port: u16) !void {
     if (@TypeOf(executor) == *UdpExecutor) {
-        var job = UdpExecutor.Job{ .context = counter, .on_complete = Counter.onUdp, .port = port, .info_hash = @splat(1), .peer_id = @splat(2) };
+        var job = UdpExecutor.Job{ .context = counter, .on_complete = Counter.onUdp, .port = port, .info_hash = if (counter.hangs) Counter.hanging_hash else @splat(1), .peer_id = @splat(2) };
         try job.setHost(host);
         _ = try executor.submit(job);
     } else {
         var job = HttpExecutor.Job{ .context = counter, .on_complete = Counter.onHttp };
-        job.url_len = @intCast((try std.fmt.bufPrint(&job.url, "http://{s}:{d}/x", .{ host, port })).len);
+        job.url_len = @intCast((try std.fmt.bufPrint(&job.url, "http://{s}:{d}/{s}", .{ host, port, if (counter.hangs) "hangs" else "x" })).len);
         _ = try executor.submit(job);
     }
 }
@@ -659,7 +668,7 @@ fn expectSilentTrackerHoldsUpNobody(executor: anytype, io: *SimIO, port: u16, pa
             try testing.expectEqual(0, unlucky.failed);
         }
     }
-    // The first one has found out for all.
+    // The first ones have found out for all.
     try testing.expectEqual(1000, unlucky.failed);
 
     // It is not given up for good.
@@ -681,12 +690,67 @@ test "a silent tracker holds up nobody but itself" {
         try servers.start();
         if (http) {
             const executor = try HttpExecutor.create(allocator, &io, .{});
-            try expectSilentTrackerHoldsUpNobody(executor, &io, servers.tcp_port, 30);
+            try expectSilentTrackerHoldsUpNobody(executor, &io, servers.tcp_port, 60);
             executor.destroy();
         } else {
             var random = Random.simRandom(1);
             const executor = try UdpExecutor.create(allocator, &io, &random, .{});
             try expectSilentTrackerHoldsUpNobody(executor, &io, servers.udp_port, 120);
+            executor.destroy();
+        }
+        servers.stop();
+        for (0..100) |_| try io.advance(std.time.ns_per_s);
+    }
+}
+
+/// A tracker says nothing about two torrents, but answers for the others. The
+/// others may be saying goodbye, and nobody repeats that.
+fn expectOthersAreAnswered(executor: anytype, io: *SimIO, port: u16, patience_s: u32) !void {
+    executor.clock = Clock.simAtSecs(1_000_000);
+    var others = Counter{};
+    // UDP: so that it has a connection id, and its next request is an announce.
+    try submitTo(executor, &others, "127.0.0.1", port);
+    try passSeconds(executor, io, 2);
+    try testing.expectEqual(1, others.answered);
+
+    var unlucky = Counter{ .hangs = true };
+    for (0..2) |_| try submitTo(executor, &unlucky, "127.0.0.1", port);
+    for (0..20) |_| try submitTo(executor, &others, "127.0.0.1", port);
+    try passSeconds(executor, io, 2 * patience_s + 5);
+    try testing.expectEqual(2, unlucky.failed);
+    try testing.expectEqual(0, others.failed);
+    try testing.expectEqual(21, others.answered);
+}
+
+fn passSeconds(executor: anytype, io: *SimIO, seconds: u32) !void {
+    for (0..seconds) |_| {
+        for (0..100) |_| {
+            executor.tick();
+            try io.advance(10 * std.time.ns_per_ms);
+        }
+        executor.clock.advanceSecs(1);
+    }
+}
+
+test "a request without an answer does not cost other torrents theirs" {
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    const allocator = testing.allocator;
+    for ([_]bool{ true, false }) |http| {
+        var io = try SimIO.init(allocator, .{ .seed = 1 });
+        defer io.deinit();
+        var servers = Servers{ .io = &io, .allocator = allocator, .rng = .init(1), .reliable = true };
+        defer servers.deinit();
+        try servers.start();
+        if (http) {
+            const executor = try HttpExecutor.create(allocator, &io, .{});
+            try expectOthersAreAnswered(executor, &io, servers.tcp_port, 30);
+            executor.destroy();
+        } else {
+            var random = Random.simRandom(1);
+            const executor = try UdpExecutor.create(allocator, &io, &random, .{});
+            try expectOthersAreAnswered(executor, &io, servers.udp_port, 120);
             executor.destroy();
         }
         servers.stop();

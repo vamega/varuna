@@ -53,6 +53,9 @@ const query_timeout_secs: i64 = 15;
 /// DHT tick interval (seconds). The event loop calls dhtTick at this rate.
 pub const tick_interval_secs: i64 = 5;
 
+/// With fewer nodes than a bucket holds, look for more after this time.
+const bootstrap_interval_secs: i64 = 60;
+
 /// Announce refresh interval (seconds).
 const announce_refresh_secs: i64 = 30 * 60;
 
@@ -337,9 +340,13 @@ pub const DhtEngine = struct {
     peer_store: PeerStore,
     /// Listen port for announce_peer (the daemon's peer listen port).
     listen_port: u16 = 6881,
-    /// Bootstrapping state.
+    /// Bootstrapping state. `bootstrapped` when a bootstrap has found K nodes,
+    /// or has ended with fewer because there are no more.
     bootstrapped: bool = false,
     bootstrap_pending: bool = false,
+    /// When the last bootstrap began, and how many nodes we knew then.
+    last_bootstrap: i64 = 0,
+    nodes_at_bootstrap: usize = 0,
     /// All torrents that are searched. Each is also in one queue.
     searches: std.AutoHashMapUnmanaged([20]u8, *Search) = .empty,
     queues: std.EnumArray(Search.Queue, Search.Turns) = .initFill(.{}),
@@ -495,6 +502,8 @@ pub const DhtEngine = struct {
         self.listen_port = 6881;
         self.bootstrapped = false;
         self.bootstrap_pending = false;
+        self.last_bootstrap = 0;
+        self.nodes_at_bootstrap = 0;
         self.searches = .empty;
         self.queues = .initFill(.{});
         self.turns_given = 0;
@@ -562,20 +571,23 @@ pub const DhtEngine = struct {
         // Drive active lookups forward
         self.driveLookups(now);
 
-        // Bootstrap if needed.
-        // If bootstrap_pending but no active lookups remain (they all completed or
-        // timed out), reset bootstrap_pending so we retry on the next tick.
+        // A bootstrap ends with its lookups. If it found few nodes, there may be
+        // no more, as in a private DHT. They are searched as they are.
         if (self.bootstrap_pending) {
             const has_active = for (self.active_lookups) |lk| {
                 if (lk != null) break true;
             } else false;
-            if (!has_active) self.bootstrap_pending = false;
+            if (!has_active) {
+                self.bootstrap_pending = false;
+                self.bootstrapped = self.table.nodeCount() > 0;
+            }
         }
-        if (!self.bootstrapped and !self.bootstrap_pending) {
-            if (self.table.nodeCount() < routing_table.K) {
-                self.startBootstrap(now);
-            } else {
+        if (!self.bootstrap_pending) {
+            const known = self.table.nodeCount();
+            if (known >= routing_table.K) {
                 self.bootstrapped = true;
+            } else if (known > self.nodes_at_bootstrap or @abs(now - self.last_bootstrap) >= bootstrap_interval_secs) {
+                self.startBootstrap(now);
             }
         }
 
@@ -1278,8 +1290,10 @@ pub const DhtEngine = struct {
     // ── Bootstrap ───────────────────────────────────────
 
     fn startBootstrap(self: *DhtEngine, now: i64) void {
+        if (self.table.nodeCount() == 0) return;
         self.bootstrap_pending = true;
-        _ = now;
+        self.last_bootstrap = now;
+        self.nodes_at_bootstrap = self.table.nodeCount();
 
         // Strategy: launch multiple parallel find_node lookups to populate
         // the routing table as fast as possible.

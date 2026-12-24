@@ -176,6 +176,56 @@ test "the end of the event loop is not a second shutdown signal" {
     try std.testing.expect(!signal.isShutdownRequested());
 }
 
+test "a DHT message that arrives during the exit does not reach the engine" {
+    var el = EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    var needs_deinit = true;
+    defer if (needs_deinit) el.deinit();
+    el.port = 0;
+    try el.startUtpListener();
+
+    // The daemon frees its engine before the event loop ends. This one lives on
+    // to tell whether it was used.
+    const engine = try varuna.dht.DhtEngine.create(std.testing.allocator, &el.random, @splat(1));
+    defer {
+        engine.deinit();
+        std.testing.allocator.destroy(engine);
+    }
+    el.dht_engine = engine;
+
+    var bound = net.Address.initIp6(@splat(0), 0, 0, 0);
+    var len: posix.socklen_t = @sizeOf(net.Address);
+    try posix.getsockname(el.udp_fd, &bound.any, &len);
+    const address = net.Address.initIp4(.{ 127, 0, 0, 1 }, bound.getPort());
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(fd);
+    var ping: [512]u8 = undefined;
+    const ping_len = try varuna.dht.krpc.encodePingQuery(&ping, 7, @splat(2));
+    const sendPing = struct {
+        fn f(from: posix.fd_t, bytes: []const u8, to: net.Address) !void {
+            try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.sendto(from, bytes.ptr, bytes.len, 0, &to.any, to.getOsSockLen()));
+        }
+    }.f;
+
+    try sendPing(fd, ping[0..ping_len], address);
+    for (0..1000) |_| {
+        if (engine.table.nodeCount() > 0) break;
+        try tickFor(&el, 1);
+    }
+    try std.testing.expectEqual(1, engine.table.nodeCount());
+
+    // The exit waits for this packet, and receives others meanwhile.
+    const other_len = try varuna.dht.krpc.encodePingQuery(&ping, 8, @splat(3));
+    try sendPing(fd, ping[0..other_len], address);
+    varuna.io.utp_handler.utpSendPacket(&el, "x", address);
+    try std.testing.expect(el.utp_send_inflight > 0);
+    needs_deinit = false;
+    el.deinit();
+    try std.testing.expectEqual(1, engine.table.nodeCount());
+}
+
 fn tickFor(el: *EventLoop, ms: u32) !void {
     for (0..ms) |_| {
         try el.io.tick(0);
