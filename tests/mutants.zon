@@ -288,8 +288,8 @@
     .{
         .name = "full-ring-stops-tick",
         .file = "src/io/real_io.zig",
-        .old = "        try self.reserveSqe();\n        const sqe = try self.ring.poll_add(pool_wakeup",
-        .new = "        const sqe = try self.ring.poll_add(pool_wakeup",
+        .old = "        try self.reserveSqe();\n        _ = try self.ring.read(wakeup",
+        .new = "        _ = try self.ring.read(wakeup",
     },
     .{
         .name = "late-mapping-installed",
@@ -780,8 +780,8 @@
     .{
         .name = "block-read-sent-to-next-peer",
         .file = "src/io/seed_handler.zig",
-        .old = "self.slot_generations[pending.slot] != pending.slot_generation",
-        .new = "self.peers[pending.slot].torrent_id != pending.torrent_id",
+        .old = "    if (self.slot_generations[slot] != slot_generation) return;\n",
+        .new = "    _ = slot_generation;\n",
     },
     .{
         .name = "recheck-forgets-written-pieces",
@@ -1254,8 +1254,8 @@
     .{
         .name = "v2-piece-hashed-whole",
         .file = "src/torrent/merkle.zig",
-        .old = "    // By height: the left half",
-        .new = "    if (data.len > 0) return hashLeaf(data);\n    // By height: the left half",
+        .old = "    for (0..leaf_count) |i| climb.add(blockHash(data, i));",
+        .new = "    if (data.len > 0) return hashLeaf(data);\n    for (0..leaf_count) |i| climb.add(blockHash(data, i));",
     },
     .{
         .name = "v2-piece-layer-unchecked",
@@ -1630,6 +1630,30 @@
         .new = ".buf_offset = @intCast(if (next == 0) 0 else buffer[next - 1].buf_offset + buffer[next - 1].length),",
     },
     .{
+        .name = "hash-does-not-wake-loop",
+        .file = "src/io/event_loop.zig",
+        .old = "if (self.hasher) |h| if (!h.hasWaker()) h.setWaker(self.io.waker());",
+        .new = "",
+    },
+    .{
+        .name = "block-gets-new-memory",
+        .file = "src/io/buffer_pools.zig",
+        .old = "        if (self.spare_len == 0) return (try allocator.create",
+        .new = "        if (self.spare_len < max_spare) return (try allocator.create",
+    },
+    .{
+        .name = "piece-read-for-each-request",
+        .file = "src/io/seed_handler.zig",
+        .old = "        if (pending.torrent_id != peer.torrent_id or pending.piece_index != piece_index) continue;",
+        .new = "        if (pending.piece_index == piece_index or pending.piece_index != piece_index) continue;",
+    },
+    .{
+        .name = "followers-of-read-forgotten",
+        .file = "src/io/seed_handler.zig",
+        .old = "            answerFromRead(self, pending, f.slot, f.slot_generation, f.block_offset, f.block_length);\n",
+        .new = "",
+    },
+    .{
         .name = "blame-the-last-sender",
         .file = "src/io/peer_policy.zig",
         .old = "sb.sentAlone(torrent_id, result.piece_index, result.piece_buf, p.address) else true)",
@@ -1664,5 +1688,77 @@
         .file = "src/torrent/piece_tracker.zig",
         .old = "if (skipped == null) skipped = index;",
         .new = "if (skipped == null and index > 99999) skipped = index;",
+    },
+    .{
+        .name = "hashes-with-the-uncles-that-follow",
+        .file = "src/net/hash_exchange.zig",
+        .old = "return self.proof_layers -| (std.math.log2_int(u32, self.length) - 1);",
+        .new = "return self.proof_layers;",
+    },
+    .{
+        .name = "hash-request-off-the-grid",
+        .file = "src/net/hash_exchange.zig",
+        .old = "if (self.index % self.length != 0 or",
+        .new = "if (",
+    },
+    .{
+        .name = "hash-request-beyond-the-root",
+        .file = "src/net/hash_exchange.zig",
+        .old = " and self.proof_layers < above;",
+        .new = " and self.proof_layers <= above;",
+    },
+    .{
+        .name = "hashes-of-any-length",
+        .file = "src/net/hash_exchange.zig",
+        .old = "if (rest.len != (@as(u64, request.length) + request.uncleCount()) * 32) return error.InvalidMessage;",
+        .new = "if (rest.len < @as(u64, request.length) * 32) return error.InvalidMessage;",
+    },
+    .{
+        .name = "hashes-not-proven",
+        .file = "src/io/hash_messages.zig",
+        .old = "if (!std.mem.eql(u8, &answer.root(), &answer.request.pieces_root)) {",
+        .new = "if (answer.hashes.len == 0) {",
+    },
+    .{
+        .name = "piece-claimed-without-its-hash",
+        .file = "src/torrent/piece_tracker.zig",
+        .old = "if (!checkable.has(index)) return false;",
+        .new = "if (checkable.piece_count == 0) return false;",
+    },
+    .{
+        .name = "refused-hashes-forgotten",
+        .file = "src/io/hash_messages.zig",
+        .old = "    missing.putBack(range);\n    peer.ask_hashes_after",
+        .new = "    peer.ask_hashes_after",
+    },
+    .{
+        .name = "hashes-waited-for-for-ever",
+        .file = "src/io/hash_messages.zig",
+        .old = "missing.giveUp(slot, now - answer_timeout_seconds)",
+        .new = "missing.giveUp(slot, 0)",
+    },
+    .{
+        .name = "hashes-of-a-lost-peer-forgotten",
+        .file = "src/io/event_loop.zig",
+        .old = "if (tc.missing_hashes) |missing| _ = missing.giveUp(slot, std.math.maxInt(i64));",
+        .new = "",
+    },
+    .{
+        .name = "hash-answers-without-limit",
+        .file = "src/io/hash_messages.zig",
+        .old = "if (hasTooMuchUnsent(self, slot)) return self.removePeer(slot);",
+        .new = "",
+    },
+    .{
+        .name = "blocks-hashed-as-they-are",
+        .file = "src/io/hash_messages.zig",
+        .old = "if (!std.mem.eql(u8, std.mem.sliceAsBytes(from_disk), std.mem.sliceAsBytes(expected))) return error.FileChanged;",
+        .new = "_ = expected;",
+    },
+    .{
+        .name = "block-hashes-of-a-missing-piece",
+        .file = "src/io/hash_messages.zig",
+        .old = "if (piece < file.end_piece_exclusive and !complete.has(@intCast(piece))) return false;",
+        .new = "_ = piece;",
     },
 }

@@ -338,6 +338,15 @@ pub const KqueuePosixIO = struct {
         _ = posix.kevent(kq, &change, &.{}, null) catch {};
     }
 
+    /// A waiting `tick` returns after any event, so the one of the pool will do.
+    pub fn waker(self: *KqueuePosixIO) ifc.Waker {
+        return .{ .ctx = @ptrFromInt(@as(usize, @intCast(self.kq)) + 1), .wake_fn = wakeFromPool };
+    }
+
+    pub fn flush(self: *KqueuePosixIO) !void {
+        return self.tick(0);
+    }
+
     pub fn deinit(self: *KqueuePosixIO) void {
         // Pool deinit joins workers BEFORE we close kq, so a
         // worker-issued NOTE_TRIGGER racing with shutdown is safe.

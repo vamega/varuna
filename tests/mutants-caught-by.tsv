@@ -16,7 +16,10 @@ bencode-parser-takes-other-numbers	src.root	torrent.bencode.test.an integer has 
 bencode-scanner-less-deep	tests.properties.all	torrents.test.a torrent file parses to what was written in it
 bencode-skip-unbounded-length	src.root	torrent.info_hash.test.a string length past the end of the address space is an error
 blame-the-last-sender	tests.all	peer_rules_test.test.the peer that ends a shared piece is not blamed for the block of another one
+block-gets-new-memory	src.root	io.buffer_pools.test.message buffers are used again, and long messages get their own
+block-hashes-of-a-missing-piece	src.root	io.hash_messages.test.what cannot be answered is rejected with the same words
 block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a peer is not sent to the next one in its slot
+blocks-hashed-as-they-are	src.root	io.hash_messages.test.blocks that changed on the disk are not given as the right ones
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
 checking-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
@@ -50,6 +53,7 @@ failed-rearm-lost	tests.all	io_backend_parity_test.test.an operation whose rearm
 failed-unlink-deletes-the-copy	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 failed-web-seed-keeps-limit	tests.all	received_once_test.test.what a web seed fails to send does not count against the download limit
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
+followers-of-read-forgotten	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
 form-plus-not-encoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes
 full-disk-not-noticed	tests.all	restore_test.test.files are deleted although the full disk cannot take the removal
 full-pipeline-for-one-token	tests.all	peer_rules_test.test.the download limit holds requests back
@@ -59,7 +63,16 @@ goodbye-leaves-the-announce-behind	tests.all	magnet_test.test.a tracker does not
 goodbye-without-announce	tests.all	magnet_test.test.a tracker does not hear of a torrent that goes before it was announced
 half-open-counted-off-twice	tests.all	peer_rules_test.test.a failed connect is no longer half-open, but the others still are
 hash-always-valid	src.root	io.hasher.test.hasher pool verifies pieces correctly
+hash-answers-without-limit	src.root	io.hash_messages.test.a peer that reads no answers does not get any number of them
+hash-does-not-wake-loop	tests.all	io_backend_parity_test.test.a finished hash wakes a loop that waits for something else
+hash-request-beyond-the-root	src.root	net.hash_exchange.test.a request must fit the tree of the file
+hash-request-off-the-grid	src.root	net.hash_exchange.test.a request must fit the tree of the file
 hash-result-charged-to-next-peer	tests.all	peer_rules_test.test.a hash result does not count against the next peer in the slot
+hashes-not-proven	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
+hashes-of-a-lost-peer-forgotten	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
+hashes-of-any-length	src.root	net.hash_exchange.test.an answer must be as long as it says
+hashes-waited-for-for-ever	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
+hashes-with-the-uncles-that-follow	src.root	net.hash_exchange.test.an answer must be as long as it says
 have-counted-again	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 have-not-counted	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 host-header-without-brackets	src.root	net.url.test.Url.parse splits valid URLs
@@ -124,7 +137,9 @@ pex-private-gate	src.root	io.event_loop.test.private torrents reject DHT and PEX
 picker-hint-not-restored	src.root	torrent.piece_tracker.test.release returns piece to pool
 picker-not-rarest	src.root	torrent.piece_tracker.test.rarest-first selects piece with lowest availability
 picker-stale-minimum	tests.all	piece_tracker_property_test.test.PieceTracker follows its model
+piece-claimed-without-its-hash	src.root	io.hash_messages.test.no piece is asked for before its hash is there
 piece-layer-checked-per-file	src.root	torrent.metainfo.test.the piece layer of many files with one root is checked once
+piece-read-for-each-request	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
 piece-row-not-read-first	src.root	storage.piece_sets.test.pieces come back from any row, in any order
 prefetched-block-counted-twice	tests.all	peer_rules_test.test.a block of a prefetched piece answers one request
 prefetched-piece-not-finished	tests.all	peer_rules_test.test.a piece is finished with its last block, also when another piece is still open
@@ -137,6 +152,7 @@ ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more th
 recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop while the hasher holds a recheck piece
 recheck-forgets-written-pieces	tests.all	disk_failure_test.test.a recheck keeps what was downloaded before it and during it
 redirect-loses-its-server	src.root	net.url.test.Url.resolve follows Location forms
+refused-hashes-forgotten	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
 remove-without-goodbye	tests.all	magnet_test.test.removing a torrent whose tracker does not answer returns at once
 removed-torrent-blocks-joined	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 rename-in-doubt-forgotten	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
@@ -177,7 +193,6 @@ stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops say
 stop-without-waiting-for-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stopped-seed-counts-as-download	tests.all	disk_failure_test.test.a finished torrent counts as finished while it is loaded again
 storage-allocates-empty-files	src.root	storage.writer.test.a torrent with an empty file can be stored
-storage-failed-open-keeps-file	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-failed-start-deletes-old-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-failed-start-keeps-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-free-space-unchecked	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space

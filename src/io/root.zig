@@ -25,6 +25,7 @@ pub const peer_handler = @import("peer_handler.zig");
 pub const protocol = @import("protocol.zig");
 pub const seed_handler = @import("seed_handler.zig");
 pub const super_seed = @import("super_seed.zig");
+pub const hash_messages = @import("hash_messages.zig");
 pub const have = @import("have.zig");
 pub const peer_policy = @import("peer_policy.zig");
 pub const utp_handler = @import("utp_handler.zig");
@@ -91,6 +92,7 @@ test {
     }
     _ = downloading_piece;
     _ = event_loop;
+    _ = hash_messages;
     _ = hasher;
     _ = http_chunked;
     _ = http_parse;

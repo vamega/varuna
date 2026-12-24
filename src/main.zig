@@ -8,9 +8,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Install SEGV handler to get a stack trace instead of silent crash
     std.debug.attachSegfaultHandler();
 
-    var gpa_state = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const allocator = gpa_state.allocator();
+    // The debug allocator reports leaks when the daemon ends. It maps memory for
+    // each large allocation, which is too slow for a release.
+    const finds_leaks = builtin.mode == .debug;
+    var gpa_state = if (finds_leaks) std.heap.DebugAllocator(.{}){} else {};
+    defer if (finds_leaks) {
+        _ = gpa_state.deinit();
+    };
+    const allocator = if (finds_leaks) gpa_state.allocator() else std.heap.c_allocator;
 
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();

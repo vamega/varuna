@@ -37,6 +37,9 @@ pub const Options = struct {
     known: Known = .{},
 };
 
+/// How often the API is asked for the torrents.
+const poll_interval = 5 * sec;
+
 /// What a torrent on a daemon should be like, from what the API accepted.
 const Entry = struct {
     present: bool = false,
@@ -49,6 +52,8 @@ const Entry = struct {
     left_at: ?u64 = null,
     /// Since when the API says that it exchanges data, or could.
     active_since: ?u64 = null,
+    /// When it last told a tracker that it stops.
+    stop_told_at: u64 = 0,
     progress: f64 = 0,
     complete: bool = false,
     state: [16]u8 = @splat(' '),
@@ -949,11 +954,12 @@ pub const Run = struct {
             return;
         }
         self.world.count(.torrents_added);
+        const file = if (t.comesWithoutHashes()) t.bytes_without_hashes else t.bytes;
         if (!with_settings and std.mem.eql(u8, path, daemon_mod.save_root) and (self.world.seed + ti) % 2 == 0) {
             // Some programs send only the file. No text in it is a parameter.
             e.down_limit = 0;
             const types = [_][]const u8{ "application/x-bittorrent", "application/x-www-form-urlencoded" };
-            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = t.bytes, .ctx = again, .done = addAnswered });
+            self.clients[di].call(.{ .method = "POST", .path = "/api/v2/torrents/add", .content_type = types[e.number % 2], .body = file, .ctx = again, .done = addAnswered });
             return;
         }
         const line = "--simulatedboundary";
@@ -965,7 +971,7 @@ pub const Run = struct {
         }
         if (e.down_limit > 0) body.print(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"dlLimit\"\r\n\r\n{d}\r\n", .{e.down_limit}) catch @panic("OOM");
         body.appendSlice(gpa, line ++ "\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"t.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n") catch @panic("OOM");
-        body.appendSlice(gpa, t.bytes) catch @panic("OOM");
+        body.appendSlice(gpa, file) catch @panic("OOM");
         body.appendSlice(gpa, "\r\n" ++ line ++ "--\r\n") catch @panic("OOM");
         self.clients[di].call(.{
             .method = "POST",
@@ -1116,6 +1122,7 @@ pub const Run = struct {
         const w = self.world;
         const e, const d, const t = self.entryOf(a.from, &a.hash) orelse return;
         if (a.event == .stopped) {
+            e.stop_told_at = w.now;
             // Strange requests can give a torrent the same tracker twice.
             if (self.quiet and !self.hostile and !a.was_member) w.fail("left-twice", "{s} leaves the swarm of torrent {d}, but it is not in it", .{ d.host.name, t.index });
             return;
@@ -1153,7 +1160,9 @@ pub const Run = struct {
                     });
                 };
             };
-            if (e.active_since) |since| if (self.quiet and w.now > since + grace) {
+            // The queue may have stopped it since the last poll. If not, the next one tells.
+            const poll_is_old = e.stop_told_at != 0 and w.now <= e.stop_told_at + poll_interval;
+            if (e.active_since) |since| if (self.quiet and w.now > since + grace and !poll_is_old) {
                 w.count(.swarms_joined);
                 for (t.trackers) |k| for (t.swarms()) |hash| if (self.trackers[k].memberAt(hash, d.host.ip) == null)
                     w.fail("not-in-swarm", "{s} runs torrent {d}, but {s} does not have it in the swarm", .{ d.host.name, t.index, self.trackers[k].host.name });
@@ -1187,7 +1196,7 @@ pub const Run = struct {
             if (d.stopping) continue;
             c.call(.{ .method = "GET", .path = "/api/v2/torrents/info", .ctx = self, .done = listed });
         }
-        w.after(5 * sec, self, poll);
+        w.after(poll_interval, self, poll);
     }
 
     fn listed(client: *Client, _: client_mod.Call, _: u16, body: []const u8) void {
@@ -1448,7 +1457,10 @@ pub const Run = struct {
             if (t.private) w.count(.private_downloads);
             switch (t.version) {
                 .v1 => {},
-                .v2 => w.count(.v2_downloads),
+                .v2 => {
+                    w.count(.v2_downloads);
+                    if (t.comesWithoutHashes()) w.count(.hashless_downloads);
+                },
                 .hybrid => w.count(if (e.magnet) .hybrid_magnet_downloads else .hybrid_downloads),
             }
             if (self.quiet and !e.disturbed and self.liars.len == 0) {
@@ -1510,9 +1522,18 @@ pub const Run = struct {
             if (p.sessions.udp_tracker_executor) |x| for (x.slots) |*slot| {
                 if (slot.state != .free) w.fail("not-given-back", "{s}: a UDP request slot is {s}", .{ name, @tagName(slot.state) });
             };
-            // The listeners, and connections to trackers that are kept.
-            const open = d.host.openFdCount();
-            if (open > 8) w.fail("not-given-back", "{s}: {d} descriptors are open", .{ name, open });
+            // What stays open: two listeners, the UDP socket, and connections to
+            // trackers, which the daemon keeps for the next request.
+            var kept: usize = 0;
+            for (d.host.fds.items) |slot| switch (slot orelse continue) {
+                .tcp => |x| for (self.trackers) |t| {
+                    kept += @intFromBool(x.state == .open and std.mem.eql(u8, &x.remote_ip, &t.host.ip));
+                },
+                else => {},
+            };
+            const others = d.host.openFdCount() - kept;
+            if (others > 3 or kept > 3 * self.trackers.len)
+                w.fail("not-given-back", "{s}: {d} descriptors are open, and {d} connections to trackers", .{ name, others, kept });
         }
     }
 

@@ -115,7 +115,12 @@ pub const MerkleTree = struct {
     }
 };
 
-const block_size = 16 * 1024;
+pub const block_size = 16 * 1024;
+
+/// How many layers the root of a file is above the hashes of its blocks.
+pub fn heightOf(file_length: u64) u32 {
+    return std.math.log2_int_ceil(u64, @max(1, std.math.divCeil(u64, file_length, block_size) catch unreachable));
+}
 
 /// How many leaves are under the hash of a piece. The tree of a file that fits
 /// in a piece is no larger than its blocks need, every other piece is full.
@@ -127,18 +132,44 @@ pub fn leavesPerPiece(piece_length: u32, file_length: u64) u32 {
 /// The hash of a piece: the root over the hashes of its blocks.
 pub fn pieceHash(data: []const u8, leaf_count: u32) [32]u8 {
     std.debug.assert(std.math.isPowerOfTwo(leaf_count) and data.len <= @as(usize, leaf_count) * block_size);
-    // By height: the left half of a tree whose right half is not there yet.
-    var left: [32][32]u8 = undefined;
-    for (0..leaf_count) |i| {
-        const start = @min(i * block_size, data.len);
-        const block = data[start..@min(start + block_size, data.len)];
-        var node = if (block.len > 0) hashLeaf(block) else zero_hash;
-        const height = @ctz(~i);
-        for (left[0..height]) |sibling| node = hashPair(sibling, node);
-        left[height] = node;
-    }
-    return left[@ctz(leaf_count)];
+    var climb: Climb = .{};
+    for (0..leaf_count) |i| climb.add(blockHash(data, i));
+    return climb.root();
 }
+
+/// The hash of the block `index` of `data`, or the leaf for a block after its end.
+pub fn blockHash(data: []const u8, index: usize) [32]u8 {
+    const start = @min(index * block_size, data.len);
+    const block = data[start..@min(start + block_size, data.len)];
+    return if (block.len > 0) hashLeaf(block) else zero_hash;
+}
+
+/// The root over hashes of one layer. Their number is a power of two.
+pub fn rootOf(hashes: []const [32]u8) [32]u8 {
+    var climb: Climb = .{};
+    for (hashes) |hash| climb.add(hash);
+    return climb.root();
+}
+
+/// Computes the root over a layer whose hashes come one after the other.
+const Climb = struct {
+    count: usize = 0,
+    /// By height: the left half of a tree whose right half is not there yet.
+    left: [32][32]u8 = undefined,
+
+    fn add(self: *Climb, hash: [32]u8) void {
+        var node = hash;
+        const height = @ctz(~self.count);
+        for (self.left[0..height]) |sibling| node = hashPair(sibling, node);
+        self.left[height] = node;
+        self.count += 1;
+    }
+
+    fn root(self: *const Climb) [32]u8 {
+        std.debug.assert(std.math.isPowerOfTwo(self.count));
+        return self.left[@ctz(self.count)];
+    }
+};
 
 /// The hash of a piece beyond the end of a file.
 pub fn emptyPieceHash(piece_length: u32) [32]u8 {

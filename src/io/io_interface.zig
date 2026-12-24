@@ -696,7 +696,16 @@ comptime {
 //
 //   pub fn init(...) !@This();
 //   pub fn deinit(self: *@This()) void;
-//   pub fn tick(self: *@This()) !void;
+//   pub fn tick(self: *@This(), wait_at_least: u32) !void;
+//
+// Hands over what is queued and runs the callbacks of what is ready, without a
+// wait. Unlike `tick(0)`, it may do nothing if nothing is queued: do not poll with it.
+//
+//   pub fn flush(self: *@This()) !void;
+//
+// Lets another thread end the wait of a `tick(1)`. See `Waker`.
+//
+//   pub fn waker(self: *@This()) Waker;
 //
 // Submission methods. Each method records the requested operation in the
 // completion (overwriting `c.op`), arms `c.userdata` and `c.callback`, and
@@ -737,6 +746,19 @@ comptime {
 // referenced by `op.target` ends through its own callback. See item 14.
 //
 //   pub fn cancel(self: *@This(), op: CancelOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void;
+
+/// Makes the `tick` that waits return, or else the next one that would wait. No
+/// wakeup is lost: what a thread did before `wake`, the loop sees when `tick`
+/// has returned. `tick` may also return once too often. Any thread may use it
+/// until the `deinit` of the backend, which must not move in memory meanwhile.
+pub const Waker = struct {
+    ctx: ?*anyopaque,
+    wake_fn: *const fn (?*anyopaque) void,
+
+    pub fn wake(self: Waker) void {
+        self.wake_fn(self.ctx);
+    }
+};
 
 // ── Tests ─────────────────────────────────────────────────
 

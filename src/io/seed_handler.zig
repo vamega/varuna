@@ -146,7 +146,7 @@ fn submitCopiedPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
         total_len += 4 + 1 + 8 + @as(usize, resp.block_length);
     }
 
-    const send_buf = self.allocator.alloc(u8, total_len) catch return false;
+    const send_buf = self.message_buffers.acquire(self.allocator, total_len) catch return false;
 
     var offset: usize = 0;
     for (batch) |resp| {
@@ -162,8 +162,8 @@ fn submitCopiedPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
     }
 
     const send_id = self.nextSendId();
-    const ps = self.trackPendingSendOwned(slot, send_id, send_buf) catch {
-        self.allocator.free(send_buf);
+    const ps = self.trackPendingSendPooled(slot, send_id, send_buf) catch {
+        self.message_buffers.release(self.allocator, send_buf);
         return false;
     };
 
@@ -181,8 +181,8 @@ fn submitUtpPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
 
         // Build PIECE message payload: index(4) + begin(4) + block data
         const payload_len = 8 + block_len;
-        const send_buf = self.allocator.alloc(u8, payload_len) catch return false;
-        defer self.allocator.free(send_buf);
+        const send_buf = self.message_buffers.acquire(self.allocator, payload_len) catch return false;
+        defer self.message_buffers.release(self.allocator, send_buf);
 
         std.mem.writeInt(u32, send_buf[0..4], resp.piece_index, .big);
         std.mem.writeInt(u32, send_buf[4..8], resp.block_offset, .big);
@@ -271,6 +271,19 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
             };
             return;
         }
+    }
+
+    // A peer asks for all blocks of a piece at once, and one read has them all.
+    for (self.pending_reads.items) |pending| {
+        if (pending.torrent_id != peer.torrent_id or pending.piece_index != piece_index) continue;
+        self.read_followers.append(self.allocator, .{
+            .read_id = pending.read_id,
+            .slot = slot,
+            .slot_generation = self.slot_generations[slot],
+            .block_offset = block_offset,
+            .block_length = block_length,
+        }) catch {};
+        return;
     }
 
     // Submit async backend reads for all spans (no blocking).
@@ -376,11 +389,12 @@ fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     if (entry.spans_remaining > 0) return;
 
     const pending = self.pending_reads.swapRemove(idx);
-    // The peer may be gone, and another one may have its slot.
-    if (pending.read_failed or self.slot_generations[pending.slot] != pending.slot_generation or
-        self.getTorrentContext(pending.torrent_id) == null)
-    {
+    if (pending.read_failed or self.getTorrentContext(pending.torrent_id) == null) {
         self.releasePieceBuffer(pending.piece_buffer);
+        var i: usize = 0;
+        while (i < self.read_followers.items.len) {
+            if (self.read_followers.items[i].read_id == read_id) _ = self.read_followers.swapRemove(i) else i += 1;
+        }
         return;
     }
 
@@ -392,16 +406,25 @@ fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     self.cached_piece = .{ .torrent_id = pending.torrent_id, .piece_index = pending.piece_index };
 
     // Queue for batched send (flushed after CQE dispatch)
-    queuePieceBlockResponse(
-        self,
-        pending.slot,
-        pending.piece_index,
-        pending.block_offset,
-        pending.block_length,
-        pending.piece_buffer,
-    ) catch {
+    answerFromRead(self, pending, pending.slot, pending.slot_generation, pending.block_offset, pending.block_length);
+    var kept: usize = 0;
+    for (self.read_followers.items) |f| {
+        if (f.read_id == read_id) {
+            answerFromRead(self, pending, f.slot, f.slot_generation, f.block_offset, f.block_length);
+        } else {
+            self.read_followers.items[kept] = f;
+            kept += 1;
+        }
+    }
+    self.read_followers.items.len = kept;
+}
+
+fn answerFromRead(self: anytype, read: anytype, slot: u16, slot_generation: u16, block_offset: u32, block_length: u32) void {
+    // The peer may be gone, and another one may have its slot.
+    if (self.slot_generations[slot] != slot_generation) return;
+    queuePieceBlockResponse(self, slot, read.piece_index, block_offset, block_length, read.piece_buffer) catch {
         // Fallback: send individually
-        sendPieceBlock(self, pending.slot, pending.piece_index, pending.block_offset, pending.block_length, pending.piece_buffer);
+        sendPieceBlock(self, slot, read.piece_index, block_offset, block_length, read.piece_buffer);
     };
 }
 
