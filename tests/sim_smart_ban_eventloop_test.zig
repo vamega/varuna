@@ -44,6 +44,7 @@ const posix = @import("posix_compat");
 const linux = std.os.linux;
 
 const varuna = @import("varuna");
+const side_by_side = @import("side_by_side.zig");
 const ifc = varuna.io.io_interface;
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
@@ -457,11 +458,14 @@ test "smart-ban EventLoop integration with BUGGIFY: 32 seeds, p=0.02 fault injec
     const opts: BuggifyOpts = .{ .probability = 0.02, .safety_only = true };
     var ban_seeds: u32 = 0;
     var pieces_done_total: u32 = 0;
-    for (seeds) |seed| {
-        const outcome = runOneSeedAgainstEventLoop(seed, opts) catch |err| {
-            std.debug.print("\n  BUGGIFY SEED 0x{x} FAILED: {any}\n", .{ seed, err });
-            return err;
-        };
+    var outcomes: [seeds.len]SeedOutcome = undefined;
+    const Check = struct {
+        fn one(seed: u64) !SeedOutcome {
+            return runOneSeedAgainstEventLoop(seed, opts);
+        }
+    };
+    try side_by_side.collect(u64, SeedOutcome, &seeds, &outcomes, .computes, Check.one);
+    for (outcomes) |outcome| {
         if (outcome.corrupt_banned) ban_seeds += 1;
         pieces_done_total += outcome.pieces_done;
     }

@@ -1133,18 +1133,26 @@ test "blocks downloaded for a removed torrent are not used for the next one" {
     try testing.expectEqual(@as(u8, 0), s.el.peers[honest.slot].hashfails);
 }
 
-test "a hash result does not count against the next peer in the slot" {
-    const s = try Swarm.create(.{ .pieces = 1 });
-    defer s.destroy();
-    s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 40, .verify_result_delay_ticks_max = 40 });
-    const bad = try seeder(s);
-    try s.deliver(bad, 0, 0, .corrupt);
-    try s.hangUp(bad);
-    const heir = try seeder(s);
-    try testing.expectEqual(bad.slot, heir.slot);
-    for (0..5) |_| try s.run();
-    try testing.expect(s.el.getTorrentContext(s.tid).?.wasted_bytes > 0);
-    try testing.expectEqual(@as(u8, 0), s.el.peers[heir.slot].hashfails);
+test "a hash result does not count for or against the next peer in the slot" {
+    for ([_]bool{ true, false }) |good| {
+        errdefer std.debug.print("good: {}\n", .{good});
+        const s = try Swarm.create(.{ .pieces = 1 });
+        defer s.destroy();
+        s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 400, .verify_result_delay_ticks_max = 400 });
+        const gone = try seeder(s);
+        try s.deliver(gone, 0, 0, if (good) .good else .corrupt);
+        try s.hangUp(gone);
+        const heir = try seeder(s);
+        try testing.expectEqual(gone.slot, heir.slot);
+        // Good pieces win back lost trust. The result is not there yet.
+        try testing.expect(!s.tracker.isComplete());
+        s.el.peers[heir.slot].trust_points = -2;
+        for (0..50) |_| try s.run();
+        try testing.expectEqual(!good, s.el.getTorrentContext(s.tid).?.wasted_bytes > 0);
+        try testing.expectEqual(good, s.tracker.isComplete());
+        try testing.expectEqual(0, s.el.peers[heir.slot].hashfails);
+        try testing.expectEqual(-2, s.el.peers[heir.slot].trust_points);
+    }
 }
 
 test "a block read for a peer is not sent to the next one in its slot" {
