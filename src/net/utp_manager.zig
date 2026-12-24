@@ -23,6 +23,10 @@ pub const UtpManager = struct {
     /// Whether each slot is in use.
     slot_active: [max_connections]bool = @as([max_connections]bool, @splat(false)),
 
+    /// Changes when the connection of a slot ends. The next one may get the same slot
+    /// at once, so whoever keeps a slot across a callback must compare this.
+    generations: [max_connections]u32 = @splat(0),
+
     /// Number of active connections.
     active_count: u16 = 0,
 
@@ -432,6 +436,7 @@ pub const UtpManager = struct {
             self.connections[slot] = null;
         }
         self.slot_active[slot] = false;
+        self.generations[slot] +%= 1;
         self.active_count -= 1;
     }
 };

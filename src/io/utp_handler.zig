@@ -346,6 +346,7 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
 
     // Process the packet through the UtpManager
     const result = mgr.processPacket(data, remote, now_us) orelse return;
+    const generation = mgr.generations[result.slot];
 
     // Send response packet if any
     if (result.response) |resp| {
@@ -375,15 +376,14 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
 
     // Handle delivered data for existing connections.
     if (result.data) |utp_data| {
-        deliverUtpData(self, result.slot, utp_data);
+        deliverUtpData(self, result.slot, generation, utp_data);
     }
     // Drain any payloads that the reorder buffer flushed in this call
-    // (out-of-order packets whose gap was just filled). Slices reference
-    // socket-owned storage that's freed on the next processPacket call;
-    // deliverUtpData copies into the peer's body buffer immediately.
+    // (out-of-order packets whose gap was just filled). The connection owns
+    // them, so they are gone when it ends.
     for (0..result.reorder_delivered) |i| {
         if (result.reorder_data[i]) |buf| {
-            deliverUtpData(self, result.slot, buf);
+            deliverUtpData(self, result.slot, generation, buf);
         }
     }
 }
@@ -641,15 +641,17 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
 }
 
 /// Hands the bytes that a uTP socket got in order to the steps that TCP takes, too.
-fn deliverUtpData(self: anytype, utp_slot: u16, data: []const u8) void {
+/// When their connection has ended, they are nobody's, and perhaps freed.
+fn deliverUtpData(self: anytype, utp_slot: u16, utp_generation: u32, data: []const u8) void {
+    const mgr = self.utp_manager orelse return;
     const peer_slot = findPeerByUtpSlot(self, utp_slot) orelse return;
     const peer = &self.peers[peer_slot];
     const generation = self.slot_generations[peer_slot];
     peer.last_activity = self.clock.now();
 
     var rest = data;
-    // A message may end the connection.
-    while (rest.len > 0 and self.slot_generations[peer_slot] == generation) {
+    // A message may end the connection, or replace it by a new one.
+    while (rest.len > 0 and self.slot_generations[peer_slot] == generation and mgr.generations[utp_slot] == utp_generation) {
         if (peer.state == .mse_handshake_recv or peer.state == .mse_resp_recv) {
             rest = rest[receiveMseData(self, peer_slot, rest)..];
             continue;
@@ -803,6 +805,9 @@ pub fn utpTick(self: anytype) void {
     var connect_timeout_buf: [utp_mgr.max_connections]u16 = undefined;
     const connect_timeout_count = mgr.checkUnconfirmedConnectTimeouts(now_us, &connect_timeout_buf);
     for (connect_timeout_buf[0..connect_timeout_count]) |utp_slot| {
+        // The end of one may have ended another, and a new one may have its slot.
+        const sock = mgr.getSocket(utp_slot) orelse continue;
+        if (!sock.unconfirmedConnectTimedOut(now_us)) continue;
         failUnconfirmedUtpConnect(self, utp_slot);
     }
 
@@ -863,6 +868,7 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
         .peer_id = peer_id,
     });
 
+    const utp_slot = try connectTestUtp(&el);
     const slot: u16 = 0;
     const peer = &el.peers[slot];
     peer.* = Peer{
@@ -871,7 +877,7 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
         .mode = .outbound,
         .transport = .utp,
         .torrent_id = torrent_id,
-        .utp_slot = 7,
+        .utp_slot = utp_slot,
     };
     el.peer_count = 1;
     el.markActivePeer(slot);
@@ -879,9 +885,36 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
 
     var handshake = pw.serializeHandshake(info_hash, peer_id);
     handshake[1] = 'X';
-    deliverUtpData(&el, 7, &handshake);
+    deliverUtpData(&el, utp_slot, 0, &handshake);
 
     try std.testing.expectEqual(event_loop_mod.PeerState.free, el.peers[slot].state);
+}
+
+/// A connection of which no packet leaves, in a slot that no other had.
+fn connectTestUtp(el: anytype) !u16 {
+    const manager = try el.allocator.create(utp_mgr.UtpManager); // owned by the event loop
+    manager.* = .init(el.allocator);
+    el.utp_manager = manager;
+    return (try manager.connect(&el.random, .initIp4(.{ 10, 0, 0, 1 }, 1000), 0)).slot;
+}
+
+test "bytes of a uTP connection that has ended do not reach the next one in its slot" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    const utp_slot = el.peers[0].utp_slot.?;
+    const generation = el.utp_manager.?.generations[utp_slot];
+    el.removePeer(0);
+    receiveTestPacket(el, TestClient.remote, .st_syn, 200, 1, 0, "");
+    try std.testing.expectEqual(utp_slot, el.peers[0].utp_slot.?);
+
+    const hello = pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q'));
+    deliverUtpData(el, utp_slot, generation, &hello);
+    try std.testing.expectEqual(0, el.peers[0].handshake_offset);
+    try std.testing.expectEqual(0, el.peerCountForTorrent(seeder.torrent_id));
+    deliverUtpData(el, utp_slot, generation + 1, &hello);
+    try std.testing.expectEqual(1, el.peerCountForTorrent(seeder.torrent_id));
 }
 
 /// A seeder of one piece. All that it sends stays in the queue.
@@ -1226,6 +1259,7 @@ test "uTP body delivery does not re-arm a slot removed by message processing" {
         .peer_id = @as([20]u8, @splat(0)),
     });
 
+    const utp_slot = try connectTestUtp(&el);
     const slot: u16 = 0;
     const peer = &el.peers[slot];
     peer.* = Peer{
@@ -1234,14 +1268,14 @@ test "uTP body delivery does not re-arm a slot removed by message processing" {
         .mode = .outbound,
         .transport = .utp,
         .torrent_id = torrent_id,
-        .utp_slot = 7,
+        .utp_slot = utp_slot,
     };
     el.peer_count = 1;
     el.markActivePeer(slot);
     el.attachPeerToTorrent(torrent_id, slot);
 
     const invalid_bitfield_frame = [_]u8{ 0, 0, 0, 2, 5, 0x80 };
-    deliverUtpData(&el, 7, &invalid_bitfield_frame);
+    deliverUtpData(&el, utp_slot, 0, &invalid_bitfield_frame);
 
     try std.testing.expectEqual(event_loop_mod.PeerState.free, el.peers[slot].state);
 }

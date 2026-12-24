@@ -2667,4 +2667,10 @@
         .old = "if (entry.tcp_failed) entry.transport = .utp;",
         .new = "entry.transport = .utp;",
     },
+    .{
+        .name = "utp-bytes-for-the-next-connection",
+        .file = "src/io/utp_handler.zig",
+        .old = " and mgr.generations[utp_slot] == utp_generation) {",
+        .new = " and mgr.generations[utp_slot] >= utp_generation) {",
+    },
 }
