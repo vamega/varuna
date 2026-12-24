@@ -3145,7 +3145,7 @@
         .name = "unloadable-torrent-stops-changes-of-all",
         .file = "src/rpc/handlers.zig",
         .old = " or (is_all and reason == error.TorrentUnloadable)) continue;",
-        .new = ") continue;",
+        .new = " or (is_all and hashes.len == 0)) continue;",
     },
     .{
         .name = "unloadable-torrent-padding-deleted",
