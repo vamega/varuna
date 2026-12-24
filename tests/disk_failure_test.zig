@@ -166,7 +166,7 @@ const World = struct {
             for (self.torrents.items) |t| {
                 const s = &t.session;
                 _ = s.checkDiskFailure();
-                if (s.background_init_done.load(.acquire) and s.state == .checking) {
+                if (s.start_job.isDone() and s.state == .checking) {
                     try self.keepDiskContents(t);
                     _ = s.integrateIntoEventLoop();
                 }
@@ -189,7 +189,7 @@ const World = struct {
     /// a slow machine lets simulated time run ahead of the test.
     fn waitForStartWorker(s: *TorrentSession) !void {
         for (0..60_000) |_| {
-            if (s.state != .checking or s.background_init_done.load(.acquire)) return;
+            if (s.state != .checking or s.start_job.isDone()) return;
             thread.sleep(std.time.ns_per_ms);
         }
         return error.StartWorkerStuck;

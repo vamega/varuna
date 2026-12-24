@@ -127,6 +127,9 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     std.debug.print("exit: {d:.2} s\n", .{Shell.nowSeconds() - begin});
 }
 
+/// In seconds. A person does not notice less.
+const long_pause = 0.005;
+
 const Phase = struct {
     prober: *Prober,
     began: f64,
@@ -142,8 +145,9 @@ const Phase = struct {
         // The longest pause may still be going on.
         thread.sleep(20 * std.time.ns_per_ms);
         const result = self.prober.reset();
-        std.debug.print("{s}: {d:.3} s, {d:.1} MiB, longest pause {d:.1} ms, average {d:.2} ms\n", .{
-            name, seconds, @as(f64, @floatFromInt(bytes)) / (1024 * 1024), result.slowest * 1000, result.sum / @as(f64, @floatFromInt(@max(result.count, 1))) * 1000,
+        std.debug.print("{s}: {d:.3} s, {d:.1} MiB, longest pause {d:.1} ms, average {d:.2} ms, {d} of {d} above {d} ms\n", .{
+            name,        seconds,      @as(f64, @floatFromInt(bytes)) / (1024 * 1024), result.slowest * 1000, result.sum / @as(f64, @floatFromInt(@max(result.count, 1))) * 1000,
+            result.long, result.count, long_pause * 1000,
         });
     }
 };
@@ -155,7 +159,7 @@ const Prober = struct {
     result: Result = .{},
     stop: std.atomic.Value(bool) = .init(false),
 
-    const Result = struct { slowest: f64 = 0, sum: f64 = 0, count: usize = 0 };
+    const Result = struct { slowest: f64 = 0, sum: f64 = 0, count: usize = 0, long: usize = 0 };
 
     fn run(self: *Prober) void {
         defer self.client.deinit();
@@ -171,6 +175,7 @@ const Prober = struct {
             self.result.slowest = @max(self.result.slowest, seconds);
             self.result.sum += seconds;
             self.result.count += 1;
+            self.result.long += @intFromBool(seconds > long_pause);
             self.mutex.unlock();
             thread.sleep(std.time.ns_per_ms);
         }

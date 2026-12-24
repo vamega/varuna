@@ -47,9 +47,13 @@ const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
 const log = std.log.scoped(.session_manager);
 
-/// Each start opens the files on a thread of its own. After a restart
-/// thousands of torrents start at once.
-const start_workers_max = 16;
+/// Torrents that load at the same time, or that wait for the main loop to take
+/// them over. After a restart thousands of torrents start at once.
+const starts_max = 16;
+/// Places of the queue that one pass of the main loop looks at to start torrents.
+pub const start_walk_part = 512;
+/// Torrents that announce or scrape on their schedule in one pass.
+pub const tracker_requests_max = 32;
 /// Main-loop time for torrents that come back, per pass.
 const restore_budget_ns = 5 * std.time.ns_per_ms;
 
@@ -213,6 +217,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
         removed: std.AutoHashMap([20]u8, void),
         /// Some queued torrents may start as soon as a start worker is free.
         starts_waiting: bool = false,
+        /// The walk along the queue that starts them.
+        start_walk: ?StartWalk = null,
+        /// How many places of the queue `tickStarts` has looked at, for tests.
+        start_steps: usize = 0,
         /// Sessions that need a step in every pass of the main loop. The scan
         /// finds those that are not here yet.
         busy: std.AutoArrayHashMapUnmanaged([40]u8, void) = .empty,
@@ -414,7 +422,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Whether the main loop should not sleep for long.
         pub fn isBusyStarting(self: *Self) bool {
-            return self.restorer != null or self.starts_waiting;
+            return self.restorer != null or self.starts_waiting or self.start_walk != null;
         }
 
         /// Open the resume DB and load persisted categories, tags and bans. Call
@@ -944,7 +952,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .queued, .paused, .stopped => {
                     session.state = .queued;
                     if (forced or self.queue_manager.shouldBeActive(session.info_hash_hex, &self.sessions)) {
-                        if (self.countStartWorkers() >= start_workers_max) {
+                        if (self.countStarts() >= starts_max) {
                             self.starts_waiting = true;
                             return;
                         }
@@ -956,31 +964,44 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
-        fn countStartWorkers(self: *Self) u32 {
-            var running: u32 = 0;
-            for (self.busy.keys()) |*hash| {
-                const session = self.sessions.get(hash) orelse continue;
-                running += @intFromBool(session.thread != null);
-            }
-            return running;
+        fn countStarts(self: *Self) u32 {
+            const el = self.shared_event_loop orelse return 0;
+            return if (el.start_workers) |workers| workers.open_jobs else 0;
         }
 
+        const StartWalk = struct {
+            position: usize = 0,
+            /// `QueueManager.reorders` at its begin.
+            reorders: u32,
+        };
+
         /// Start torrents that waited for a start worker, first in the queue
-        /// first. The main loop calls this on each pass.
+        /// first. The main loop calls this on each pass. With many torrents a
+        /// walk along the queue takes several passes.
         pub fn tickStarts(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
-            if (!self.starts_waiting) return;
-            self.starts_waiting = false;
-            const queueing = self.queue_manager.config.enabled;
-            for (self.queue_manager.queue.items) |*hash| {
-                const session = self.sessions.get(hash) orelse continue;
-                if (session.state != .queued) continue;
-                if (queueing and !session.force_start) continue;
-                self.startSessionLocked(session, session.force_start);
-                if (self.starts_waiting) return;
+            const queue = &self.queue_manager;
+            if (self.start_walk == null) {
+                if (!self.starts_waiting) return;
+                self.starts_waiting = false;
+                self.start_walk = .{ .reorders = queue.reorders };
             }
-            if (queueing) self.runQueueEnforcementLocked();
+            const walk = &self.start_walk.?;
+            const end = @min(queue.queue.items.len, walk.position + start_walk_part);
+            while (walk.position < end) : (walk.position += 1) {
+                self.start_steps += 1;
+                const session = self.sessions.get(&queue.queue.items[walk.position]) orelse continue;
+                if (session.state != .queued) continue;
+                if (queue.config.enabled and !session.force_start) continue;
+                if (self.countStarts() >= starts_max) return;
+                self.startSessionLocked(session, session.force_start);
+            }
+            if (walk.position < queue.queue.items.len) return;
+            // One that came nearer to the front may have been missed.
+            if (walk.reorders != queue.reorders) self.starts_waiting = true;
+            self.start_walk = null;
+            if (queue.config.enabled) self.runQueueEnforcementLocked();
         }
 
         /// Remove a torrent by info hash hex string.
@@ -2352,9 +2373,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Save progress, refresh announces that are due, and scrape. The main
         /// loop calls this in each pass, and it visits a torrent every 5 seconds.
+        /// Torrents that started together are due together, so those above the
+        /// limit wait for their next visit.
         pub fn tickActiveSessions(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
+            var requests: u32 = 0;
             var budget = self.active_scan.begin(self.sessions.count(), self.nowMs());
             while (budget > 0) : (budget -= 1) {
                 const session = self.active_scan.next(&self.sessions) orelse break;
@@ -2362,8 +2386,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.noteActivity();
                 session.persistNewCompletions();
                 session.flushResume();
-                session.maybeAnnounce();
-                session.maybeScrape();
+                if (requests < tracker_requests_max) requests += @intFromBool(session.maybeAnnounce());
+                if (requests < tracker_requests_max) requests += @intFromBool(session.maybeScrape());
             }
         }
 
@@ -3499,4 +3523,65 @@ test "checkTorrentShareLimit disabled by default" {
     // Even with high ratio and long seeding time, no action
     const stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 100.0, .seeding_time = 999999 };
     try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+}
+
+test "the walk that starts waiting torrents takes a part of the queue in each pass" {
+    var sm = SessionManager.init(std.testing.allocator);
+    defer sm.deinit();
+    const count = 2 * start_walk_part + 7;
+    for (0..count) |i| {
+        var hash: [40]u8 = @splat('0');
+        _ = try std.fmt.bufPrint(&hash, "{d:0>40}", .{i});
+        _ = try sm.queue_manager.addTorrent(hash);
+    }
+    sm.starts_waiting = true;
+    for (0..3) |pass| {
+        try std.testing.expect(sm.isBusyStarting());
+        sm.tickStarts();
+        try std.testing.expectEqual(@min(count, (pass + 1) * start_walk_part), sm.start_steps);
+    }
+    try std.testing.expect(!sm.isBusyStarting());
+
+    // A removal moves the others to places that the walk has passed.
+    sm.starts_waiting = true;
+    sm.tickStarts();
+    sm.queue_manager.removeTorrent(sm.queue_manager.queue.items[0]);
+    for (0..2) |_| sm.tickStarts();
+    try std.testing.expect(sm.starts_waiting);
+}
+
+test "torrents that are due together ask their trackers a part in each pass" {
+    const count = 3 * tracker_requests_max;
+    var sessions: [count]DefaultTorrentSession = undefined;
+    var sm = SessionManager.init(std.testing.allocator);
+    defer sm.deinit();
+    defer sm.sessions.clearRetainingCapacity();
+    for (&sessions, 0..) |*session, i| {
+        session.* = .{
+            .allocator = std.testing.allocator,
+            .state = .seeding,
+            .torrent_bytes = "",
+            .save_path = "",
+            .info_hash = @splat(0),
+            .info_hash_hex = undefined,
+            .name = "",
+            .total_size = 0,
+            .piece_count = 0,
+            .added_on = 0,
+            .peer_id = @splat(0),
+            .tracker_key = @splat(0),
+            .next_announce_time = .init(std.math.maxInt(i64)),
+            // Their trackers are off.
+            .disable_trackers = i < tracker_requests_max,
+        };
+        _ = try std.fmt.bufPrint(&session.info_hash_hex, "{d:0>40}", .{i});
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+    for ([_]usize{ 1, 2, 2 }) |parts| {
+        sm.active_scan = .{ .period_ms = 0 };
+        sm.tickActiveSessions();
+        var asked: usize = 0;
+        for (&sessions) |*session| asked += @intFromBool(session.last_scrape_time > 0);
+        try std.testing.expectEqual(parts * tracker_requests_max, asked);
+    }
 }

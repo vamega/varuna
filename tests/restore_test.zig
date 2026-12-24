@@ -917,12 +917,16 @@ test "many torrents come back a few at a time and in the order of the queue" {
             var workers: u32 = 0;
             for (contents) |content| {
                 const session = daemon.sm.sessions.get(&content.hex) orelse continue;
-                workers += @intFromBool(session.thread != null);
+                workers += @intFromBool(!session.start_job.isIdle());
             }
             try testing.expect(workers <= 16);
         }
         try daemon.settle();
         for (contents) |content| try testing.expectEqual(.seeding, (try daemon.sm.getStats(&content.hex)).state);
+        // A thread and a ring for each torrent would hold up the event loop.
+        const start_workers = daemon.el.start_workers.?;
+        try testing.expect(start_workers.started <= 8);
+        try testing.expect(start_workers.ios_made.load(.monotonic) <= 8);
     }
 
     // With a limit, exactly the first ones seed, at any moment.
@@ -1370,7 +1374,7 @@ test "a setting that is cleared while a new torrent starts stays cleared" {
         if (run == 0) {
             const session = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{});
             // The worker has read the old values now, and the main loop has not.
-            while (!session.background_init_done.load(.acquire)) std.Thread.yield() catch {};
+            while (!session.start_job.isDone()) std.Thread.yield() catch {};
             try daemon.sm.setTorrentCategory(&content.hex, "");
             try daemon.sm.removeTorrentTags(&content.hex, "a");
             try daemon.sm.setTorrentDlLimit(&content.hex, 0);

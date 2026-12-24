@@ -125,7 +125,7 @@ test "a starting torrent does not change before the main thread takes the result
     session.start();
     session.dl_limit = 30; // The user changes a limit during the start.
     var waited: u32 = 0;
-    while (!session.background_init_done.load(.acquire) and waited < 10_000) : (waited += 1) {
+    while (!session.start_job.isDone() and waited < 10_000) : (waited += 1) {
         thread.sleep(std.time.ns_per_ms);
     }
     try std.testing.expect(session.store == null);
@@ -178,10 +178,10 @@ test "a new torrent whose file exists already is checked first" {
     session.start();
 
     var waited: u32 = 0;
-    while (!session.background_init_done.load(.acquire) and waited < 10_000) : (waited += 1) {
+    while (!session.start_job.isDone() and waited < 10_000) : (waited += 1) {
         thread.sleep(std.time.ns_per_ms);
     }
-    try std.testing.expect(session.background_init_done.load(.acquire));
+    try std.testing.expect(session.start_job.isDone());
 
     try std.testing.expect(session.integrateIntoEventLoop());
     try std.testing.expectEqual(1, el.rechecks.items.len);
