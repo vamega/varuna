@@ -14,6 +14,21 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-24: Hybrid Torrents Are Checked By Both Hashes
+
+Context:
+A hybrid torrent has a v1 and a v2 description of its files. varuna used only the v1 part. If the parts disagree, v1 and v2 clients share a swarm but not the data.
+
+Decision:
+- A hybrid torrent is refused if its parts do not have the same files, at the same places, with the same names and sizes. Empty files may differ, and the padding after the last file is optional, as in libtorrent.
+- Downloads and rechecks compute both hashes of a piece. If exactly one is right, the torrent stops with an error, and no peer is blamed. There is no setting.
+- If only the v1 hash is wrong and the padding of the piece is not zero, the piece is wrong, not the torrent. The v2 hash does not cover the padding, so a peer could stop a torrent otherwise.
+- A hybrid torrent from a link with only a v2 hash keeps the start of that hash as its `hash`. All other hybrid torrents have the v1 hash there. qBittorrent uses the v2 hash for all of them.
+
+Reasoning:
+- Both hashes cost CPU_COST.
+- A new `hash` when the metadata arrives would break API clients that hold the old one.
+
 ### 2026-12-24: The DHT Search Speed Follows The Number Of Torrents
 
 Context:

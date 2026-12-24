@@ -75,7 +75,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 | Endpoint | Status |
 |---|---|
 | `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data). Varuna extension: `error_msg` says why a torrent is in the `error` state (empty otherwise); also in `/sync/maindata` |
-| `POST /api/v2/torrents/add` | Full (multipart + raw, newline-separated magnet and HTTP(S) `.torrent` URLs via `urls`) |
+| `POST /api/v2/torrents/add` | Full (multipart + raw, newline-separated magnet and HTTP(S) `.torrent` URLs via `urls`). A magnet link may have a v1 hash (`btih`), a v2 hash (`btmh`), or both. The `hash` of a hybrid torrent is its v1 hash, unless its link had only the v2 hash; qBittorrent always shows the start of the v2 hash. `infohash_v1`, `infohash_v2` and `magnet_uri` are as in qBittorrent |
 | `POST /api/v2/torrents/delete` | Full (with --delete-files) |
 | `POST /api/v2/torrents/stop`, `pause` | Full |
 | `POST /api/v2/torrents/start`, `resume` | Full; also retries a torrent in the `error` state |
