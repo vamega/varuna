@@ -80,6 +80,10 @@ const cells = [_]Cell{
 /// A transfer without a problem takes about 4 s at qBittorrent's speed limit. The
 /// first number is the longest wait for any progress, the second for all of it.
 const stall_seconds = 25;
+/// After a check that found a wrong piece varuna drops its peers, because it
+/// cannot take back that it has the piece. Both sides wait up to 60 s before
+/// they connect again.
+const stall_seconds_after_check = 90;
 const transfer_timeout_seconds = 180;
 /// Slow enough to see the peers while they transfer, and to restart midway.
 const speed_limit_kib = 8 * 1024;
@@ -198,6 +202,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         },
     }
 
+    const longest_stall: f64 = if (cell.unchecked == .damaged) stall_seconds_after_check else stall_seconds;
     const begin = Shell.nowSeconds();
     var restarted = false;
     var repaired = false;
@@ -232,7 +237,9 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         }
         if (cell.unchecked == .damaged and !repaired and progress > 0.9) {
             const ours = try node.progress();
-            const state = (try harness.apiTorrentSnapshots(shell, node.config.ports.api, node.sid))[0].state;
+            const snapshots = try harness.apiTorrentSnapshots(shell, node.config.ports.api, node.sid);
+            defer harness.freeSnapshots(shell.allocator, snapshots);
+            const state = snapshots[0].state;
             if (ours < 1 and @abs(ours - progress) < 1e-4 and !std.mem.startsWith(u8, state, "checking")) {
                 std.debug.print("both have {d:.4}; repairing the damaged piece\n", .{ours});
                 // It counts a piece with a wrong hash as wasted.
@@ -249,11 +256,11 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             best_progress = progress;
             last_change = now;
         }
-        if (now - last_change > stall_seconds or now - begin > transfer_timeout_seconds) {
+        if (now - last_change > longest_stall or now - begin > transfer_timeout_seconds) {
             std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
             node.process.?.printLogs();
             printConnections(shell, &qbt, &node);
-            return if (now - last_change > stall_seconds) error.Stalled else error.Timeout;
+            return if (now - last_change > longest_stall) error.Stalled else error.Timeout;
         }
         thread.sleep(20 * std.time.ns_per_ms);
     }
@@ -574,6 +581,8 @@ const Client = struct {
             if (harness.jsonU64(object.get("downloaded")) + harness.jsonU64(object.get("uploaded")) == 0) continue;
             const connection = object.get("connection").?.string;
             const flags = object.get("flags").?.string;
+            // It connects again. The counts are still those of the last connection.
+            if (cell.unchecked == .damaged and flags.len == 0) continue;
             // Not at the end: then it has seen everything.
             if (cell.super_seeding and (try self.torrent()).progress < 0.9 and harness.jsonFloat(object.get("progress")) > 0.95) return error.PeerLooksComplete;
             const is_utp = std.mem.indexOf(u8, flags, "P") != null;

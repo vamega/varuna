@@ -947,3 +947,23 @@ Reasoning:
 Follow-up triggers:
 - If `hegel-zig` does not follow the next Zig release, keep the generators and replace the engine: only `harness.zig` and the `draw` calls depend on it.
 - If the prebuilt library is no longer acceptable, build it from source in Nix.
+
+### 2026-12-24: `skip_checking` Trusts the Files, but Never Sends an Unchecked Piece
+
+Context:
+A new torrent with existing files is checked before it seeds. Users who import a large collection from another client want to skip that. The files may still be wrong.
+
+Decision:
+- Do as libtorrent's `seed_mode`: the torrent is complete at once, each piece is checked before its first upload, and a wrong piece ends the mode with a check of the whole torrent.
+- A missing or short file ends it before the start, with the usual check. A longer file is accepted. libtorrent does the same.
+- The flag is dropped and saved as dropped before any file is created.
+- Which pieces are unchecked is saved in a new column, not in `unverified_pieces`, which a start reads back.
+- The hash of a piece comes from the .torrent bytes in memory, and the piece from the read that the upload needs anyway.
+
+Reasoning:
+- A block with wrong bytes can get varuna banned by its peers, and on a private tracker it can hurt the account of the user. A check before the first upload costs one hash of data that is in memory already.
+- One wrong piece means that the promise was wrong, so nothing else about the files can be trusted either.
+
+Follow-up triggers:
+- If users have v2 torrents without piece hashes in a large collection, ask peers for the hashes first.
+- If other clients hang on unanswered requests, add the reject message of BEP 6.
