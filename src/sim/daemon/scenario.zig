@@ -33,6 +33,7 @@ pub const Options = struct {
     /// Do only these operations.
     only: ?[]const u32 = null,
     verbose: bool = false,
+    events: bool = false,
     db_dir: []const u8,
     known: Known = .{},
 };
@@ -179,6 +180,7 @@ pub const Run = struct {
     pub fn execute(options: Options) void {
         const w = World.World.init(options.seed);
         w.verbose = options.verbose;
+        w.show_events = options.events;
         const r = w.rng();
         const known = options.known;
         w.known = known;

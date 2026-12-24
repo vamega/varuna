@@ -121,6 +121,7 @@ pub const Counter = enum {
     gossip,
     dht_queries,
     dht_searches,
+    dht_announces,
     /// In runs in which the DHT was silent at first.
     dht_late_searches,
     /// Requests to a peer that only PEX and the DHT know, for public torrents.
@@ -435,6 +436,8 @@ pub const World = struct {
     recent: [160][]u8 = @splat(&.{}),
     recent_next: usize = 0,
     verbose: bool = false,
+    /// Print what goes into `history`.
+    show_events: bool = false,
     known: Known = .{},
     onFail: ?*const fn () void = null,
 
@@ -471,6 +474,7 @@ pub const World = struct {
         std.mem.writeInt(u64, buf[9..17], a, .little);
         std.mem.writeInt(u64, buf[17..25], b, .little);
         self.history.update(&buf);
+        if (self.show_events) std.debug.print("{d} {c} {d} {x}\n", .{ self.now - epoch_ns, kind, a, b });
     }
 
     /// Record a line that a failure report shows.
@@ -882,7 +886,7 @@ pub const World = struct {
             if (a.offset != to.arrived) self.fail("simulator-mixed-bytes", "{s}: byte {d} arrives, not {d}", .{ to.host.name, a.offset, to.arrived });
             to.arrived += a.data.len;
         }
-        self.note('a', a.data.len, @intFromBool(a.fin));
+        self.note('a', a.data.len, std.hash.Wyhash.hash(@intFromBool(a.fin), a.data));
         if (to.state != .open) {
             if (a.data.len > 0 and to.state == .closed) {
                 if (to.peer) |p| if (p.state == .open and !p.rx_rst)
@@ -976,7 +980,7 @@ pub const World = struct {
         const host = self.hostAt(d.to_ip);
         const udp = if (host) |h| (if (h.silent) null else h.udp_sockets.get(d.to_port)) else null;
         const u = udp orelse return gpa.free(d.data);
-        self.note('d', d.data.len, d.to_port);
+        self.note('d', d.data.len, std.hash.Wyhash.hash(d.to_port, d.data));
         if (u.handler) |h| {
             h.onDatagram(h.ctx, d.from, d.data);
             return gpa.free(d.data);
