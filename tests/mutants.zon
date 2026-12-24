@@ -2185,7 +2185,7 @@
         .name = "dht-few-searches-at-high-speed",
         .file = "src/dht/dht.zig",
         .old = "packets_per_second * 3 / 4",
-        .new = "0",
+        .new = "packets_per_second * 0",
     },
     .{
         .name = "dht-waiting-search-forgotten",
