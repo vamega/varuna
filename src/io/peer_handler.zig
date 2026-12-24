@@ -910,7 +910,7 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
             .active_recv_body => {
                 if (peer.body_buf) |buf| {
                     const start = peer.body_offset;
-                    peer.crypto.decryptBuf(buf[start .. start + n]);
+                    peer.crypto.decryptBuf(buf.ptr[start .. start + n]);
                 }
             },
             else => {},
@@ -983,35 +983,7 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
         },
         .active_recv_header => {
             peer.header_offset += n;
-            if (peer.header_offset < 4) {
-                protocol.submitHeaderRecv(self, slot) catch {
-                    self.removePeer(slot);
-                };
-                return;
-            }
-            // Parse message length
-            const msg_len = std.mem.readInt(u32, &peer.header_buf, .big);
-            if (msg_len == 0) {
-                // Keep-alive -- peer is alive
-                peer.last_activity = self.clock.now();
-                peer.header_offset = 0;
-                protocol.submitHeaderRecv(self, slot) catch {
-                    self.removePeer(slot);
-                };
-                return;
-            }
-            if (msg_len > pw.max_message_length) {
-                self.removePeer(slot);
-                return;
-            }
-            self.acquireBody(peer, msg_len) catch {
-                self.removePeer(slot);
-                return;
-            };
-            peer.state = .active_recv_body;
-            protocol.submitBodyRecv(self, slot) catch {
-                self.removePeer(slot);
-            };
+            continueHeader(self, slot);
         },
         .active_recv_body => {
             peer.body_offset += n;
@@ -1021,19 +993,52 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
                 };
                 return;
             }
+            const next = peer.body_buf.?.ptr[peer.body_expected..peer.body_offset];
+            @memcpy(peer.header_buf[0..next.len], next);
+            peer.header_offset = next.len;
             // Full message received -- process it
             protocol.processMessage(self, slot);
             if (peer.state != .active_recv_body) return;
-            // Free body and read next header
             self.releaseBody(peer);
             peer.state = .active_recv_header;
-            peer.header_offset = 0;
-            protocol.submitHeaderRecv(self, slot) catch {
-                self.removePeer(slot);
-            };
+            continueHeader(self, slot);
         },
         else => {},
     }
+}
+
+/// Receives the rest of the length of a message, or the message if that is known.
+fn continueHeader(self: anytype, slot: u16) void {
+    const peer = &self.peers[slot];
+    if (peer.header_offset < 4) {
+        protocol.submitHeaderRecv(self, slot) catch {
+            self.removePeer(slot);
+        };
+        return;
+    }
+    // Parse message length
+    const msg_len = std.mem.readInt(u32, &peer.header_buf, .big);
+    if (msg_len == 0) {
+        // Keep-alive -- peer is alive
+        peer.last_activity = self.clock.now();
+        peer.header_offset = 0;
+        protocol.submitHeaderRecv(self, slot) catch {
+            self.removePeer(slot);
+        };
+        return;
+    }
+    if (msg_len > pw.max_message_length) {
+        self.removePeer(slot);
+        return;
+    }
+    self.acquireBody(peer, msg_len) catch {
+        self.removePeer(slot);
+        return;
+    };
+    peer.state = .active_recv_body;
+    protocol.submitBodyRecv(self, slot) catch {
+        self.removePeer(slot);
+    };
 }
 
 // ── MSE async handshake helpers ──────────────────────────

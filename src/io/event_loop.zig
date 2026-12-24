@@ -3757,14 +3757,15 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         /// Room for the message that `peer` starts to send.
         pub fn acquireBody(self: *Self, peer: *Peer, len: u32) !void {
-            peer.body_is_heap = len > peer.small_body_buf.len;
-            peer.body_buf = if (peer.body_is_heap) try self.message_buffers.acquire(self.allocator, len) else peer.small_body_buf[0..len];
+            peer.body_is_heap = len > types.small_body_len;
+            const room: []u8 = if (peer.body_is_heap) try self.message_buffers.acquire(self.allocator, @as(usize, len) + types.next_header_len) else &peer.small_body_buf;
+            peer.body_buf = room[0..len];
             peer.body_offset = 0;
             peer.body_expected = len;
         }
 
         pub fn releaseBody(self: *Self, peer: *Peer) void {
-            if (peer.body_is_heap) if (peer.body_buf) |buf| self.message_buffers.release(self.allocator, buf);
+            if (peer.body_is_heap) if (peer.body_buf) |buf| self.message_buffers.release(self.allocator, buf.ptr[0 .. buf.len + types.next_header_len]);
             peer.body_buf = null;
             peer.body_is_heap = false;
         }

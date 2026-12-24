@@ -695,6 +695,8 @@ const SimCopyFileSessionState = struct {
 pub const SimIO = struct {
     allocator: std.mem.Allocator,
     rng: std.Random.DefaultPrng,
+    /// How many receives were submitted.
+    receives: u64 = 0,
     config: Config,
 
     /// Wall-time-in-nanoseconds of the simulated clock. The driver
@@ -2181,6 +2183,7 @@ pub const SimIO = struct {
     }
 
     fn startReceive(self: *SimIO, fd: posix.fd_t, c: *Completion, fault: Result) void {
+        self.receives += 1;
         const latency = self.config.faults.recv_latency_ns;
         // Fault injection — applies to socket and legacy fds alike, so
         // tests can stress every recv site uniformly.
