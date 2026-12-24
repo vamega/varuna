@@ -153,7 +153,7 @@ const Event = struct {
     }
 };
 
-const Arrival = struct { to: *Tcp, data: []u8, fin: bool = false, rst: bool = false };
+const Arrival = struct { to: *Tcp, data: []u8, offset: u64 = 0, fin: bool = false, rst: bool = false };
 const Datagram = struct { from: net.Address, to_ip: [4]u8, to_port: u16, data: []u8 };
 
 const OpRecord = struct {
@@ -251,6 +251,10 @@ pub const Tcp = struct {
     /// How many of them fit in the buffers of the kernels.
     window: usize = 256 * 1024,
     last_arrival: u64 = 0,
+    /// What arrived while one of the hosts was silent, in order.
+    held: std.ArrayList(Arrival) = .empty,
+    sent: u64 = 0,
+    arrived: u64 = 0,
     latency: u64 = ms,
     handler: ?Handler = null,
     /// On a listener: connections that were not accepted yet.
@@ -808,9 +812,11 @@ pub const World = struct {
         self.push(from.last_arrival, .{ .arrive = .{
             .to = to,
             .data = gpa.dupe(u8, bytes) catch @panic("OOM"),
+            .offset = from.sent,
             .fin = fin,
             .rst = rst,
         } });
+        from.sent += bytes.len;
     }
 
     fn transmit(self: *World, from: *Tcp, bytes: []const u8) void {
@@ -820,12 +826,29 @@ pub const World = struct {
 
     fn arrive(self: *World, a: Arrival) void {
         const to = a.to;
-        if (to.host.silent or (to.peer != null and to.peer.?.host.silent)) {
-            // Keep the order: everything waits for the same moment.
-            self.push(self.now + sec, .{ .arrive = a });
-            return;
-        }
+        // What comes after the silence must not pass what still waits.
+        if (to.held.items.len == 0 and !isSilent(to)) return self.deliver(a);
+        to.held.append(gpa, a) catch @panic("OOM");
+        if (to.held.items.len == 1) self.after(sec, to, deliverHeld);
+    }
+
+    fn deliverHeld(to: *Tcp) void {
+        if (isSilent(to)) return world.after(sec, to, deliverHeld);
+        for (to.held.items) |a| world.deliver(a);
+        to.held.clearRetainingCapacity();
+    }
+
+    fn isSilent(t: *const Tcp) bool {
+        return t.host.silent or (t.peer != null and t.peer.?.host.silent);
+    }
+
+    fn deliver(self: *World, a: Arrival) void {
+        const to = a.to;
         defer gpa.free(a.data);
+        if (a.data.len > 0) {
+            if (a.offset != to.arrived) self.fail("simulator-mixed-bytes", "{s}: byte {d} arrives, not {d}", .{ to.host.name, a.offset, to.arrived });
+            to.arrived += a.data.len;
+        }
         self.note('a', a.data.len, @intFromBool(a.fin));
         if (to.state != .open) {
             if (a.data.len > 0 and to.state == .closed) {
