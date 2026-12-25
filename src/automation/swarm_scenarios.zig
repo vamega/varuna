@@ -22,7 +22,26 @@ const Scenario = struct {
     known_bug: ?checks.KnownBug = null,
 };
 
-const scenarios = [_]Scenario{
+// The binding checks spend most of their time waiting for the daemon's
+// timers. Schedule them independently within the same JOBS limit as the
+// transfers, with the longest first.
+const bindings = blk: {
+    const groups = std.enums.values(bind_settings.Group);
+    var list: [groups.len]Scenario = undefined;
+    for (groups, &list) |group, *entry| {
+        entry.* = .{
+            .name = "bind-" ++ @tagName(group),
+            .run = struct {
+                fn runGroup(shell: *Shell, dir: []const u8) !void {
+                    try bind_settings.run(shell, dir, group);
+                }
+            }.runGroup,
+        };
+    }
+    break :blk list;
+};
+
+const scenarios = bindings ++ [_]Scenario{
     .{ .name = "churn", .run = runChurn },
     .{
         .name = "goodbye",
@@ -55,7 +74,6 @@ const scenarios = [_]Scenario{
         .run = runEmptyFile,
     },
     .{ .name = "super-seed", .run = runSuperSeed },
-    .{ .name = "bind-settings", .run = bind_settings.run },
 };
 
 const mib = 1024 * 1024;
@@ -72,16 +90,19 @@ pub fn checkList(shell: *Shell) ![]checks.Check {
 
 /// Runs the named scenarios in this process, or all of them as parallel checks.
 pub fn run(shell: *Shell, args: []const []const u8) !void {
-    if (args.len == 0) {
+    const all_bindings = harness.argsContain(args, "bind-settings");
+    if (args.len == 0 or (args.len == 1 and all_bindings)) {
         const list = try checkList(shell);
-        return try checks.run(shell, "transfers between daemons", list, .{
-            .log_dir = try checks.newLogDir(shell, "scenarios"),
+        const selected = if (all_bindings) list[0..bindings.len] else list;
+        return try checks.run(shell, if (all_bindings) "network binding" else "transfers between daemons", selected, .{
+            .log_dir = try checks.newLogDir(shell, if (all_bindings) "bind-settings" else "scenarios"),
             .jobs = try shell.envInt(usize, "JOBS", 6),
         });
     }
     const chosen_dir = shell.envOpt("WORK_DIR");
     const work_dir = chosen_dir orelse try shell.createTempDir("varuna-scenarios");
     for (args) |arg| {
+        if (std.mem.eql(u8, arg, "bind-settings")) continue;
         for (scenarios) |scenario| {
             if (std.mem.eql(u8, arg, scenario.name)) break;
         } else {
@@ -89,8 +110,8 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
             return error.InvalidArgument;
         }
     }
-    for (scenarios) |scenario| {
-        if (!harness.argsContain(args, scenario.name)) continue;
+    for (scenarios, 0..) |scenario, i| {
+        if (!(all_bindings and i < bindings.len) and !harness.argsContain(args, scenario.name)) continue;
         std.debug.print("--- scenario {s} ---\n", .{scenario.name});
         const start = Shell.nowSeconds();
         const dir = try shell.path(&.{ work_dir, scenario.name });

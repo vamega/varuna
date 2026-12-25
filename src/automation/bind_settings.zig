@@ -356,28 +356,30 @@ const Daemon = struct {
 const trouble = "No peers, trackers, web seeds or DHT until it works again";
 const recovery = "works again\n";
 
-/// Runs `runInside` in namespaces of its own.
-pub fn run(shell: *Shell, dir: []const u8) !void {
+/// Each group gets its own network, hosts file and daemon directories.
+pub const Group = enum { address, webapi, peers };
+
+pub fn run(shell: *Shell, dir: []const u8, group: Group) !void {
     if (builtin.os.tag != .linux) {
-        std.debug.print("skipped: only Linux has network namespaces\n", .{});
+        std.debug.print(checks.skipped_mark ++ " only Linux has network namespaces\n", .{});
         return;
     }
-    if (shell.envOpt("VARUNA_OWN_NETWORK") != null) return try runInside(shell, dir);
+    if (shell.envOpt("VARUNA_OWN_NETWORK") != null) return try runInside(shell, dir, group);
     const inside = [_][]const u8{ "unshare", "--user", "--map-root-user", "--net", "--mount" };
     shell.exec(&(inside ++ .{"true"}), .{}) catch |err| {
-        std.debug.print("skipped: this system does not let us make a network ({t})\n", .{err});
+        std.debug.print(checks.skipped_mark ++ " this system does not let us make a network ({t})\n", .{err});
         return;
     };
     const result = try shell.execCapture(&(inside ++ .{
         "env",                                                    "VARUNA_OWN_NETWORK=1",
         try shell.fmt("WORK_DIR={s}", .{fs.path.dirname(dir).?}), try checks.selfPath(shell),
-        "scenarios",                                              "bind-settings",
+        "scenarios",                                              fs.path.basename(dir),
     }), .{});
     defer result.deinit(shell.allocator);
     std.debug.print("{s}", .{result.stderr});
 }
 
-fn runInside(shell: *Shell, dir: []const u8) !void {
+fn runInside(shell: *Shell, dir: []const u8, group: Group) !void {
     try shell.exec(&.{ "ip", "link", "set", "lo", "up" }, .{});
     const hosts_file = try shell.path(&.{ dir, "hosts" });
     try shell.writeFile(hosts_file, hosts);
@@ -391,8 +393,31 @@ fn runInside(shell: *Shell, dir: []const u8) !void {
         try shell.makePath(empty);
         try mountOver(empty, "/run/nscd");
     }
-    const witness = try Witness.start();
+    switch (group) {
+        .address => try runMissingAddress(shell, dir, try Witness.start()),
+        .webapi => {
+            // Torrent traffic is bound to a different interface from the WebAPI.
+            try shell.exec(&.{ "ip", "link", "add", "vpn0", "type", "dummy" }, .{});
+            try runApiPlaces(shell, dir);
+        },
+        .peers => {
+            const witness = try Witness.start();
+            const start = Shell.nowSeconds();
+            try runTransports(shell, dir, witness);
+            const device_start = Shell.nowSeconds();
+            try runMissingDevice(shell, dir, witness);
+            const systemd_start = Shell.nowSeconds();
+            try runSystemdSockets(shell, dir);
+            std.debug.print("transports {d:.1} s, missing device {d:.1} s, systemd {d:.1} s\n", .{
+                device_start - start,
+                systemd_start - device_start,
+                Shell.nowSeconds() - systemd_start,
+            });
+        },
+    }
+}
 
+fn runTransports(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     for (std.enums.values(Transport)) |transport| for ([_]struct { []const u8, ?[]const u8, ?[]const u8, ?net.Address }{
         .{ "ip4", "127.0.0.2", null, net.Address.initIp4(.{ 127, 0, 0, 2 }, 0) },
         .{ "ip6", "::1", null, ip6 },
@@ -419,10 +444,6 @@ fn runInside(shell: *Shell, dir: []const u8) !void {
         }
         if (source) |own| if (!accepts(own)) return error.DoesNotListen;
     };
-    try runMissingDevice(shell, dir, witness);
-    try runMissingAddress(shell, dir, witness);
-    try runSystemdSockets(shell, dir);
-    try runApiPlaces(shell, dir);
 }
 
 fn accepts(where: net.Address) bool {

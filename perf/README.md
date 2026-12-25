@@ -52,6 +52,8 @@ These commands build `varuna` first and then run it under the selected tool. Pas
 
 - `zig build trace-syscalls -- banner`
   Writes a full syscall trace to `perf/output/strace.log`.
+- `zig build test-scenarios -- bind-settings`
+  Reports elapsed time for each [network binding group](../progress-reports/2026-12-25-bind-timing.md) and puts its log under `perf/output/bind-settings-*/`. Set `JOBS=1` to measure them serially.
 - `zig build test-syscalls`
   Traces daemons in a real transfer and fails on a file or network call outside `io_uring`, with its stack. The exceptions are a table in `src/automation/syscall_policy.zig`.
 - `zig build test-syscalls -Ddns=c_ares -Dcares=system`

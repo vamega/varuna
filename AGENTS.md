@@ -109,7 +109,8 @@ Core commands:
 - `zig build verify`
 - `zig build compile-all` / `zig build check-all` - compile or only type-check every program and test
 - `zig build test-scenarios` - harder transfers between daemons (`-- <name>` runs one)
-- `zig build test-scenarios -- bind-settings` - [network binding and fresh UDP announces after recovery](progress-reports/2026-12-25-bind-udp-tracker.md)
+- `zig build test-bind-device` - socket options and [interface recovery on virtual time](progress-reports/2026-12-25-bind-timing.md)
+- `zig build test-scenarios -- bind-settings` - [network binding and fresh UDP announces after recovery](progress-reports/2026-12-25-bind-udp-tracker.md). Use `bind-address`, `bind-webapi` or `bind-peers` to run one group.
 - `zig build test-qbittorrent` - transfers with a real qBittorrent (`-- <cell>` runs one; needs `nix develop .#performance-tools`)
 - `zig build`
 - `zig build test`

@@ -164,14 +164,19 @@ behaviour back.
 
 ## In the code
 
-`src/io/bound_socket.zig` makes all these sockets; see `open`. A test finds code
-that makes one elsewhere (`tests/bound_socket_test.zig`). `zig build test-scenarios
--- bind-settings` runs a daemon in a network of its own, and checks from which
-address each kind of server and peer was contacted. Its UDP tracker answers
-connects and announces. Each batch must announce one of its own torrent hashes,
-even when the daemon reuses a connection ID. See the [binding test timing
-investigation](../progress-reports/2026-12-25-bind-udp-tracker.md).
+`src/io/bound_socket.zig` makes the sockets. `src/rpc/listen_places.zig` chooses
+where the WebAPI listens. `zig build test-bind-device` checks the socket options
+and runs `tests/bound_socket_test.zig`. Its simulator advances the daemon clock
+through outages and can replace an interface between two listener checks.
 
-The same scenario connects to the WebAPI
-from another machine, over two interfaces. The places of the WebAPI come from
-`src/rpc/listen_places.zig`.
+`zig build test-scenarios -- bind-settings` runs three [groups in separate Linux
+networks](../progress-reports/2026-12-25-bind-timing.md). To run one, replace
+`bind-settings` with its name.
+
+- `bind-address` removes and restores an address. The UDP tracker must see an
+  [announce for a torrent in each batch](../progress-reports/2026-12-25-bind-udp-tracker.md),
+  even when the daemon reuses a connection ID.
+- `bind-webapi` contacts the WebAPI from another machine over two interfaces,
+  removes and recreates one, and checks the address and interface settings.
+- `bind-peers` checks source addresses and transports, device loss and recovery,
+  and sockets inherited from systemd.
