@@ -14,6 +14,10 @@ pub const BodyStream = struct {
     vtable: *const VTable,
     /// Whether `out` holds the last part.
     done: bool = false,
+    /// Pause before asking again when the producer yielded an empty part.
+    delay_ns: u64 = 0,
+    /// This producer writes the entire body at once after a wait.
+    finish_in_one: bool = false,
 
     pub const Error = error{ OutOfMemory, WriteFailed, InvalidSortKey, Rejected };
 

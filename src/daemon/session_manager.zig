@@ -599,7 +599,48 @@ pub fn SessionManagerOf(comptime IO: type) type {
             engine.enabled = enabled;
         }
 
+        /// Called outside IO completion dispatch. Socket setup can dispatch
+        /// callbacks, so it runs without the session mutex held.
+        pub fn setPeerNetwork(self: *Self, new_port: ?u16, new_device: ?[]const u8, transport: ?@import("../config.zig").TransportDisposition, dht: ?bool) !void {
+            const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
+            const change = try el.rebindPeerNetwork(new_port, new_device, transport, dht);
+            if (change == .unchanged) return;
+
+            self.mutex.lock();
+            self.port = el.port;
+            var sessions = self.sessions.valueIterator();
+            while (sessions.next()) |session| session.*.peerNetworkChanged(el.port, change == .interface);
+            self.mutex.unlock();
+            el.finishPeerNetworkChange(change);
+
+            // Magnet sessions do not participate in the periodic announce scan.
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            sessions = self.sessions.valueIterator();
+            while (sessions.next()) |session| {
+                if (session.*.state == .metadata_fetching) session.*.scheduleReannounce() catch {};
+            }
+        }
+
+        /// Takes ownership of the prepared paths. This runs on the event loop,
+        /// which also reads the defaults when it handles new torrent adds.
+        pub fn applyStoragePreferences(self: *Self, save_path: ?[]u8, temp_path: ?[]u8, temp_path_enabled: ?bool) void {
+            if (save_path) |path| {
+                if (self.owned_default_save_path) |old| self.allocator.free(old);
+                self.owned_default_save_path = path;
+                self.default_save_path = path;
+            }
+            if (temp_path) |path| {
+                if (self.owned_temp_path) |old| self.allocator.free(old);
+                self.owned_temp_path = path;
+                self.temp_path = path;
+            }
+            if (temp_path_enabled) |enabled| self.temp_path_enabled = enabled;
+        }
+
         pub fn deinit(self: *Self) void {
+            defer if (self.owned_default_save_path) |path| self.allocator.free(path);
+            defer if (self.owned_temp_path) |path| self.allocator.free(path);
             if (self.restorer) |restorer| restorer.destroy();
             defer self.unsaved_dht_searches.deinit(self.allocator);
             // What these leave unfinished is in the resume DB, and the next run
@@ -944,6 +985,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         fn handleTorrentUrlFetchComplete(self: *Self, ctx: *TorrentUrlFetchContext, result: HttpExecutor.RequestResult) void {
             if (result.err) |err| {
+                if (err == error.NetworkInterfaceChanged) {
+                    ctx.waiting = true;
+                    return;
+                }
                 if (self.shared_event_loop.?.source.trouble != null) return waitForSource(ctx);
                 log.warn("torrent URL fetch failed for {s}: {s}", .{ ctx.url, @errorName(err) });
                 self.retireTorrentUrlFetchContext(ctx);

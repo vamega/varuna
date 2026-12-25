@@ -3,6 +3,7 @@ const posix = @import("posix_compat");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
 const log = std.log.scoped(.event_loop);
+pub const tcp_listen_backlog = 128;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const config_mod = @import("../config.zig");
 const TransportDisposition = config_mod.TransportDisposition;
@@ -295,6 +296,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// The interface and the address of all sockets that are not of the
         /// WebAPI. The executors borrow it.
         source: bound_socket.Source = .{},
+        /// A device received through the WebAPI must outlive the request.
+        owned_bind_device: ?[]const u8 = null,
+        reconfiguring_peer_network: bool = false,
+        /// The service manager owns a copy and controls where it listens.
+        inherited_peer_listener: bool = false,
         source_checked_at: i64 = 0,
         /// It could not be started. `checkSource` tries it again.
         tcp_listener_failed: bool = false,
@@ -675,6 +681,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn deinit(self: *Self) void {
+            defer if (self.owned_bind_device) |device| self.allocator.free(device);
             // Mark draining at deinit start. The signal-handler graceful-
             // shutdown path already sets this; tests and crash paths
             // calling deinit directly didn't, which left the picker
@@ -1986,6 +1993,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                     break :blk null;
                 } else |err| err,
                 .bind => |r| if (r) |_| null else |err| err,
+                .close => |r| if (r) |_| null else |err| err,
+                .cancel => |r| if (r) |_| null else |err| err,
                 .listen => |r| if (r) |_| null else |err| err,
                 .setsockopt => |r| if (r) |_| null else |err| err,
                 else => error.UnexpectedResult,
@@ -2017,11 +2026,18 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// tried again later.
         pub fn startUtpListener(self: *Self) !void {
             if (self.udp_fd >= 0) return; // already listening
+            if (self.reconfiguring_peer_network) return error.NetworkSettingsBusy;
 
             self.udp_listener_failed = true;
-            const fd = try bound_socket.openAndWait(&self.io, &self.source, .{ .listen_udp = self.port });
+            const fd = try self.openUtpListener(&self.source, self.port);
             errdefer self.io.closeSocket(fd);
+            const mgr = try self.createUtpManager();
+            errdefer self.destroyUtpManager(mgr);
+            try self.useUtpListener(fd, mgr);
+        }
 
+        fn openUtpListener(self: *Self, source: *bound_socket.Source, port: u16) !posix.fd_t {
+            const fd = try bound_socket.openAndWait(&self.io, source, .{ .listen_udp = port });
             // uTP and DHT share this UDP socket. The Linux default receive
             // buffer (~208 KiB on many systems) drops packets under public
             // swarm fan-in well before the daemon saturates the link. Ask for
@@ -2035,7 +2051,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             }) catch |err| {
                 log.warn("UDP socket SO_RCVBUF failed: {s}", .{@errorName(err)});
             };
+            return fd;
+        }
 
+        fn createUtpManager(self: *Self) !*utp_mgr.UtpManager {
             const mgr = try self.allocator.create(utp_mgr.UtpManager);
             errdefer self.allocator.destroy(mgr);
             mgr.* = try utp_mgr.UtpManager.initWithSettings(
@@ -2043,7 +2062,15 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.utp_settings,
                 self.utp_preallocate_packet_pool,
             );
-            errdefer mgr.deinit();
+            return mgr;
+        }
+
+        fn destroyUtpManager(self: *Self, mgr: *utp_mgr.UtpManager) void {
+            mgr.deinit();
+            self.allocator.destroy(mgr);
+        }
+
+        fn useUtpListener(self: *Self, fd: posix.fd_t, mgr: *utp_mgr.UtpManager) !void {
             self.udp_fd = fd;
             errdefer self.udp_fd = -1;
 
@@ -2060,15 +2087,20 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// RECVMSG/SENDMSG SQEs with errors; setting udp_fd = -1 immediately
         /// ensures callbacks do not re-arm receives.
         pub fn stopUtpListener(self: *Self) void {
+            const fd = self.detachUtpListener() orelse return;
+            self.io.closeSocket(fd);
+        }
+
+        fn detachUtpListener(self: *Self) ?posix.fd_t {
             self.udp_listener_failed = false;
-            if (self.udp_fd < 0) return;
+            if (self.udp_fd < 0) return null;
+            const fd = self.udp_fd;
+            self.udp_fd = -1;
             // The next connections get the same slots of the next manager.
             for (self.peers, 0..) |*peer, slot| {
                 if (peer.state != .free and peer.transport == .utp) self.removePeer(@intCast(slot));
             }
             self.utp_send_queue.clearRetainingCapacity();
-            const fd = self.udp_fd;
-            self.udp_fd = -1;
             // Now, because they dial again at once.
             var i = self.metadata_fetches.items.len;
             while (i > 0) {
@@ -2076,26 +2108,33 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.metadata_fetches.items[i].utpStopped();
             }
 
-            self.io.closeSocket(fd);
-
             if (self.utp_manager) |mgr| {
-                mgr.deinit();
-                self.allocator.destroy(mgr);
+                self.destroyUtpManager(mgr);
                 self.utp_manager = null;
             }
             log.info("uTP listener stopped", .{});
+            return fd;
         }
 
         /// Accept peers over TCP. If this fails, it is tried again later.
         pub fn startTcpListener(self: *Self) !void {
             if (self.listen_fd >= 0) return; // already listening
+            if (self.reconfiguring_peer_network) return error.NetworkSettingsBusy;
 
             self.tcp_listener_failed = true;
-            const fd = try bound_socket.openAndWait(&self.io, &self.source, .{ .listen_tcp = self.port });
+            const fd = try self.openTcpListener(&self.source, self.port);
             errdefer self.io.closeSocket(fd);
+            try self.useTcpListener(fd);
+        }
 
-            try self.listenForStartup(.{ .fd = fd, .backlog = 128 });
+        fn openTcpListener(self: *Self, source: *bound_socket.Source, port: u16) !posix.fd_t {
+            const fd = try bound_socket.openAndWait(&self.io, source, .{ .listen_tcp = port });
+            errdefer self.io.closeSocket(fd);
+            try self.listenForStartup(.{ .fd = fd, .backlog = tcp_listen_backlog });
+            return fd;
+        }
 
+        fn useTcpListener(self: *Self, fd: posix.fd_t) !void {
             self.listen_fd = fd;
             errdefer self.listen_fd = -1;
             try self.submitAccept();
@@ -2106,22 +2145,173 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Stop the TCP listener. Closing the socket also ends the accept.
         /// `listen_fd` is -1 before that, so its callback knows to stop.
         pub fn stopTcpListener(self: *Self) void {
+            const fd = self.detachTcpListener() orelse return;
+            self.io.closeSocket(fd);
+        }
+
+        fn detachTcpListener(self: *Self) ?posix.fd_t {
             self.tcp_listener_failed = false;
-            if (self.listen_fd < 0) return;
+            if (self.listen_fd < 0) return null;
             const fd = self.listen_fd;
             self.listen_fd = -1;
 
-            self.io.closeSocket(fd);
-
             log.info("TCP listener stopped", .{});
+            return fd;
+        }
+
+        pub const PeerNetworkChange = enum { unchanged, port, interface };
+
+        /// Run between completion batches. A new port can be staged before
+        /// closing the old sockets. An interface change on the same port
+        /// releases the old bind after probing the new interface.
+        pub fn rebindPeerNetwork(self: *Self, new_port: ?u16, new_device: ?[]const u8, new_transport: ?TransportDisposition, new_dht: ?bool) !PeerNetworkChange {
+            if (self.reconfiguring_peer_network or self.draining) return error.NetworkSettingsBusy;
+            const port = new_port orelse self.port;
+            if (new_port == 0) return error.InvalidListenPort;
+            const device_changed = if (new_device) |device| !std.mem.eql(u8, device, self.source.device orelse "") else false;
+            if (port == self.port and !device_changed) return .unchanged;
+            if (self.inherited_peer_listener) return error.PeerListenerManagedBySystemd;
+
+            self.reconfiguring_peer_network = true;
+            defer self.reconfiguring_peer_network = false;
+
+            var source = self.source;
+            source.is_quiet = true;
+            var new_device_owned: ?[]const u8 = null;
+            errdefer if (new_device_owned) |device| self.allocator.free(device);
+            if (device_changed) {
+                const requested = new_device.?;
+                if (std.mem.indexOfScalar(u8, requested, 0) != null) return error.InvalidBindDevice;
+                if (requested.len != 0) {
+                    _ = try bound_socket.Source.init(requested, null);
+                    new_device_owned = try self.allocator.dupe(u8, requested);
+                }
+                source.device = new_device_owned;
+                source.generation +%= 1;
+                const probe = try bound_socket.openAndWait(&self.io, &source, .probe);
+                self.io.closeSocket(probe);
+            }
+
+            const old_transport = self.transport_disposition;
+            const transport = new_transport orelse old_transport;
+            const had_tcp = self.listen_fd >= 0 or old_transport.incoming_tcp;
+            const dht_enabled = self.dhtEnabled();
+            const had_udp = self.udp_fd >= 0 or old_transport.incoming_utp or dht_enabled;
+            const wants_udp = transport.incoming_utp or (new_dht orelse dht_enabled) or (had_udp and transport.outgoing_utp);
+            const mgr = if (wants_udp) try self.createUtpManager() else null;
+            var mgr_installed = false;
+            defer if (!mgr_installed) if (mgr) |unowned| self.destroyUtpManager(unowned);
+
+            var retired = port == self.port;
+            errdefer if (retired) {
+                // If another process acquired the original port meanwhile,
+                // checkSource retries that bind as it would at startup.
+                self.reconfiguring_peer_network = false;
+                if (had_tcp) self.startTcpListener() catch |err| log.warn("could not restore TCP listener on {d}: {t}", .{ self.port, err });
+                if (had_udp) self.startUtpListener() catch |err| log.warn("could not restore UDP listener on {d}: {t}", .{ self.port, err });
+            };
+            if (retired) try self.retirePeerListeners();
+
+            var tcp = if (transport.incoming_tcp) try self.openTcpListener(&source, port) else null;
+            defer if (tcp) |fd| self.io.closeSocket(fd);
+            var udp = if (wants_udp) try self.openUtpListener(&source, port) else null;
+            defer if (udp) |fd| self.io.closeSocket(fd);
+
+            if (!retired) {
+                retired = true;
+                try self.retirePeerListeners();
+            }
+
+            const old_port = self.port;
+            self.port = port;
+            errdefer self.port = old_port;
+            if (tcp) |fd| {
+                try self.useTcpListener(fd);
+                tcp = null;
+            }
+            errdefer self.stopTcpListener();
+            if (udp) |fd| {
+                try self.useUtpListener(fd, mgr.?);
+                mgr_installed = true;
+                udp = null;
+            }
+
+            source.is_quiet = self.source.is_quiet;
+            self.source = source;
+            self.transport_disposition = transport;
+            self.udp_ipv6_unreachable = false;
+            if (device_changed) {
+                if (self.owned_bind_device) |device| self.allocator.free(device);
+                self.owned_bind_device = new_device_owned;
+                @import("dns.zig").reportBinding(&self.source, &self.status_log, self.clock.now());
+                for (self.peers, 0..) |*peer, slot| {
+                    if (peer.state != .free) self.removePeer(@intCast(slot));
+                }
+            }
+            if (self.dht_engine) |engine| engine.listen_port = port;
+            return if (device_changed) .interface else .port;
+        }
+
+        fn dhtEnabled(self: *const Self) bool {
+            return if (self.dht_engine) |engine| engine.enabled else false;
+        }
+
+        fn retirePeerListeners(self: *Self) !void {
+            var tcp = self.detachTcpListener();
+            errdefer if (tcp) |fd| self.io.closeSocket(fd);
+            var udp = self.detachUtpListener();
+            errdefer if (udp) |fd| self.io.closeSocket(fd);
+
+            if (self.accept_pending) try self.cancelListenerOperation(&self.accept_completion);
+            for (&self.utp_recv_slots) |*slot| if (slot.active) try self.cancelListenerOperation(&slot.completion);
+            for (&self.utp_send_slots) |*slot| if (slot.active) try self.cancelListenerOperation(&slot.completion);
+            // Close does not retire pending io_uring operations. Wait for
+            // their references to the old listener before binding again.
+            while (self.accept_pending or self.utp_recv_active != 0 or self.utp_send_inflight != 0) try self.io.tick(1);
+            try self.waitForListenerClose(&tcp);
+            try self.waitForListenerClose(&udp);
+        }
+
+        fn cancelListenerOperation(self: *Self, target: *io_interface.Completion) !void {
+            var ctx: StartupWaitCtx = .{};
+            var completion: io_interface.Completion = .{};
+            try self.io.cancel(.{ .target = target }, &completion, &ctx, startupWaitComplete);
+            self.waitStartupOp(&ctx) catch |err| switch (err) {
+                error.AlreadyCompleted, error.OperationNotFound => {},
+                else => return err,
+            };
+        }
+
+        fn waitForListenerClose(self: *Self, fd: *?posix.fd_t) !void {
+            var ctx: StartupWaitCtx = .{};
+            var completion: io_interface.Completion = .{};
+            try self.io.close(.{ .fd = fd.* orelse return }, &completion, &ctx, startupWaitComplete);
+            fd.* = null; // close consumes the descriptor even when it reports an error
+            try self.waitStartupOp(&ctx);
+        }
+
+        /// The session manager has removed old announce requests before this
+        /// call, so transport resets cannot count as tracker failures.
+        pub fn finishPeerNetworkChange(self: *Self, change: PeerNetworkChange) void {
+            if (change == .interface) {
+                if (self.http_executor) |executor| executor.sourceChanged();
+                if (self.udp_tracker_executor) |executor| executor.sourceChanged();
+                var i = self.metadata_fetches.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    self.metadata_fetches.items[i].sourceChanged(self.port);
+                }
+            } else if (change == .port) {
+                for (self.metadata_fetches.items) |fetch| fetch.port = self.port;
+            }
         }
 
         /// Ensure listeners match the current transport disposition.
         /// Call after changing transport_disposition at runtime.
         /// Starts or stops TCP and UDP listeners as needed.
         pub fn reconcileListeners(self: *Self) void {
+            if (self.reconfiguring_peer_network) return;
             const disp = self.transport_disposition;
-            const dht_active = self.dht_engine != null;
 
             // TCP listener
             if (disp.incoming_tcp) {
@@ -2134,8 +2324,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.stopTcpListener();
             }
 
-            // UDP listener: needed for incoming_utp or DHT
-            if (disp.incoming_utp or dht_active) {
+            if (disp.incoming_utp or self.dhtEnabled()) {
                 if (self.udp_fd < 0) {
                     self.startUtpListener() catch |err| {
                         log.warn("failed to start UDP listener on transport change: {s}", .{@errorName(err)});
@@ -2301,6 +2490,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn tick(self: *Self) !void {
             const was_draining = self.draining;
+            if (self.api_server) |server| server.dispatchDeferredRequests();
 
             // Check if ban list was updated by API handlers
             if (self.ban_list_dirty.swap(false, .acquire)) {
@@ -3415,7 +3605,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.accept_pending = true;
             errdefer self.accept_pending = false;
             try self.io.accept(
-                .{ .fd = self.listen_fd, .multishot = true, .addr = &self.accept_addr },
+                .{ .fd = self.listen_fd, .addr = &self.accept_addr },
                 &self.accept_completion,
                 self,
                 peer_handler.peerAcceptCompleteFor(Self),

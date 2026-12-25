@@ -32,38 +32,30 @@ pub const default_peer_connect_timeout_ns: u64 = 3 * std.time.ns_per_s;
 
 // ── CQE dispatch handlers ──────────────────────────────
 
-/// Factory for the multishot-accept callback bound to
-/// `EventLoop.accept_completion`. Returns `.rearm` so the listener stays
-/// open across CQEs.
+/// Accept carries peer address storage, so each completion accepts one peer.
+/// The next accept may be on a different listener.
 pub fn peerAcceptCompleteFor(comptime EL: type) io_interface.Callback {
     return struct {
         fn cb(
             userdata: ?*anyopaque,
-            _: *io_interface.Completion,
+            completion: *io_interface.Completion,
             result: io_interface.Result,
         ) io_interface.CallbackAction {
             const self: *EL = @ptrCast(@alignCast(userdata.?));
 
-            const accepted = switch (result) {
-                .accept => |r| r catch |err| {
-                    // ECANCELED is expected when stopTcpListener cancels
-                    // the pending accept; other errors are worth surfacing.
-                    if (err != error.OperationCanceled) {
-                        log.warn("accept failed: {s}", .{@errorName(err)});
-                        return .rearm;
-                    }
-                    self.accept_pending = false;
-                    // The listener may have been restarted in the meantime.
-                    self.submitAccept() catch |submit_err| {
-                        log.err("failed to accept on the new listener: {t}", .{submit_err});
-                    };
-                    return .disarm;
-                },
-                else => return .disarm,
-            };
-
-            handleAccepted(self, accepted.fd, accepted.addr);
-            return .rearm;
+            const fd = completion.op.accept.fd;
+            self.accept_pending = false;
+            if (result.accept) |accepted| {
+                if (fd == self.listen_fd) {
+                    handleAccepted(self, accepted.fd, accepted.addr);
+                } else {
+                    closeAcceptedFd(self, accepted.fd);
+                }
+            } else |err| {
+                if (fd == self.listen_fd and err != error.OperationCanceled) log.warn("accept failed: {t}", .{err});
+            }
+            self.submitAccept() catch |err| log.err("failed to submit peer accept: {t}", .{err});
+            return .disarm;
         }
     }.cb;
 }

@@ -73,7 +73,18 @@ pub const DnsResolver = struct {
         // ares_library_init is ref-counted and idempotent).
         const lib_rc = c.ares_library_init(c.ARES_LIB_INIT_ALL);
         if (lib_rc != c.ARES_SUCCESS) return error.CaresLibraryInitFailed;
+        errdefer c.ares_library_cleanup();
 
+        return .{
+            .cache = dns_cache.Cache.init(max_entries),
+            .channel = try openChannel(config.source),
+            .allocator = allocator,
+            .ttl_bounds = config.ttl_bounds,
+            .source = config.source,
+        };
+    }
+
+    fn openChannel(source: ?*Source) !*c.ares_channel_t {
         var opts: c.struct_ares_options = std.mem.zeroes(c.struct_ares_options);
         opts.timeout = default_query_timeout_ms;
         opts.tries = 2;
@@ -85,17 +96,11 @@ pub const DnsResolver = struct {
             c.ARES_OPT_TIMEOUTMS | c.ARES_OPT_TRIES,
         );
         if (rc != c.ARES_SUCCESS) return error.CaresInitFailed;
+        const ch = channel orelse return error.CaresInitFailed;
 
         // Before it connects: after that, the kernel has chosen the address.
-        if (config.source) |source| if (source.isSet()) c.ares_set_socket_configure_callback(channel, bindSocket, source);
-
-        return .{
-            .cache = dns_cache.Cache.init(max_entries),
-            .channel = channel,
-            .allocator = allocator,
-            .ttl_bounds = config.ttl_bounds,
-            .source = config.source,
-        };
+        if (source) |binding| if (binding.isSet()) c.ares_set_socket_configure_callback(ch, bindSocket, binding);
+        return ch;
     }
 
     /// The query fails if this returns something else than 0.
@@ -195,6 +200,27 @@ pub const DnsResolver = struct {
         self.cache.clearAll(allocator);
     }
 
+    /// Used by the executors on their event-loop thread, which is also the
+    /// only thread that performs lookups on those resolvers. Close any c-ares
+    /// sockets and discard cached answers from the previous interface.
+    /// The next lookup creates a new channel on demand.
+    pub fn sourceChanged(self: *DnsResolver) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.channel) |ch| c.ares_destroy(ch);
+        self.channel = null;
+        self.cache.clearAll(self.allocator);
+    }
+
+    fn getChannel(self: *DnsResolver) !*c.ares_channel_t {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.channel) |ch| return ch;
+        const ch = try openChannel(self.source);
+        self.channel = ch;
+        return ch;
+    }
+
     fn put(self: *DnsResolver, allocator: std.mem.Allocator, host: []const u8, address: net.Address, expires_at: i64) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -213,7 +239,7 @@ pub const DnsResolver = struct {
     /// On success, writes the authoritative DNS TTL (from
     /// `ares_addrinfo_node.ai_ttl`, before clamping) to `out_ttl_s`.
     fn resolveWithCares(self: *DnsResolver, host: []const u8, port: u16, out_ttl_s: *u32) !net.Address {
-        const ch = self.channel orelse return error.CaresNotInitialized;
+        const ch = try self.getChannel();
 
         // c-ares needs a null-terminated hostname
         var host_buf: [256]u8 = undefined;
@@ -554,6 +580,39 @@ test "c-ares binds its sockets before they connect, or fails" {
     try std.testing.expectEqual(error.BindAddressUnavailable, missing.trouble.?);
 }
 
+test "c-ares starts a fresh channel after an interface change" {
+    const allocator = std.testing.allocator;
+    var server = try TestDnsServer.init();
+    defer server.deinit();
+
+    var source: Source = .{};
+    var resolver = try DnsResolver.init(allocator, .{ .source = &source });
+    defer resolver.deinit(allocator);
+    try server.useFrom(&resolver);
+
+    const Serve = struct {
+        fn run(s: *TestDnsServer) void {
+            while (s.answerOne(500) catch false) {}
+        }
+    };
+    const first = try std.Thread.spawn(.{}, Serve.run, .{&server});
+    const answer_default = resolver.resolve(allocator, "name.test", 80);
+    first.join();
+    try std.testing.expect((try answer_default).eql(.initIp4(TestDnsServer.answer_ip, 80)));
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, server.last_client);
+
+    source = try .init(null, "127.0.0.9");
+    resolver.sourceChanged();
+    try std.testing.expectEqual(null, resolver.channel);
+    try server.useFrom(&resolver);
+
+    const second = try std.Thread.spawn(.{}, Serve.run, .{&server});
+    const answer_changed = resolver.resolve(allocator, "name.test", 80);
+    second.join();
+    try std.testing.expect((try answer_changed).eql(.initIp4(TestDnsServer.answer_ip, 80)));
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 9 }, server.last_client);
+}
+
 // ── Callback lifetime tests ──────────────────────────────
 //
 // c-ares keeps the callback argument until the query ends, which can be after
@@ -588,7 +647,7 @@ const TestDnsServer = struct {
     fn useFrom(self: *const TestDnsServer, resolver: *DnsResolver) !void {
         var buf: [32]u8 = undefined;
         const csv = try std.fmt.bufPrintSentinel(&buf, "127.0.0.1:{d}", .{self.port}, 0);
-        try std.testing.expectEqual(c.ARES_SUCCESS, c.ares_set_servers_ports_csv(resolver.channel.?, csv));
+        try std.testing.expectEqual(c.ARES_SUCCESS, c.ares_set_servers_ports_csv(try resolver.getChannel(), csv));
     }
 
     /// Answer one query, or return false if none arrives in time. A queries

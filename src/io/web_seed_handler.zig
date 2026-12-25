@@ -372,20 +372,23 @@ fn webSeedRangeCompleteFor(
 
             // Check HTTP status and range contract.
             if (result.err != null or !range_valid) {
-                log.warn("web seed: range failed for pieces {d}..{d} (status={d}, err={?}, bytes={d}, expected={d}-{d})", .{
-                    slot.first_piece,
-                    slot.first_piece + slot.piece_count - 1,
-                    result.status,
-                    result.err,
-                    result.target_bytes_written,
-                    expected_range.range_start,
-                    expected_range.range_end,
-                });
                 slot.failed = true;
                 const asked = range.end - range.start + 1;
                 el.giveBack(slot.torrent_id, .download, asked -| result.target_bytes_written);
 
-                if (!blameFile(el, slot, range, result.err == null, result.status)) slot.only_missing = false;
+                // A change on this side says nothing about the web seed.
+                if (result.err == null or result.err.? != error.NetworkInterfaceChanged) {
+                    log.warn("web seed: range failed for pieces {d}..{d} (status={d}, err={?}, bytes={d}, expected={d}-{d})", .{
+                        slot.first_piece,
+                        slot.first_piece + slot.piece_count - 1,
+                        result.status,
+                        result.err,
+                        result.target_bytes_written,
+                        expected_range.range_start,
+                        expected_range.range_end,
+                    });
+                    if (!blameFile(el, slot, range, result.err == null, result.status)) slot.only_missing = false;
+                }
             } else {
                 noteGoodAnswer(el, slot, range, result);
                 el.accountTorrentBytes(slot.torrent_id, result.target_bytes_written, 0);
@@ -562,6 +565,7 @@ test "WebSeedSlot reset" {
 const FakeWebSeedResponseMode = enum {
     honor_range,
     ignore_range_with_200,
+    interface_changed,
 };
 
 const FakeWebSeedServer = struct {
@@ -641,6 +645,9 @@ const FakeWebSeedServer = struct {
                     .{self.data.len},
                 ) catch unreachable;
                 self.complete(job, .{ .status = 200, .headers = headers, .target_bytes_written = written });
+            },
+            .interface_changed => {
+                self.complete(job, .{ .err = error.NetworkInterfaceChanged });
             },
         }
     }
@@ -968,6 +975,14 @@ test "web seed fake server validates requested Range header through handler flow
 }
 
 test "web seed fake server ignored Range response fails handler slot end-to-end" {
+    try testInterruptedWebSeedRange(.ignore_range_with_200);
+}
+
+test "a network interface switch releases a web seed range without blaming the seed" {
+    try testInterruptedWebSeedRange(.interface_changed);
+}
+
+fn testInterruptedWebSeedRange(mode: FakeWebSeedResponseMode) !void {
     var initial = try Bitfield.init(std.testing.allocator, 2);
     defer initial.deinit(std.testing.allocator);
     var pt = try PieceTracker.init(std.testing.allocator, 2, 8, 16, &initial, 0);
@@ -988,7 +1003,7 @@ test "web seed fake server ignored Range response fails handler slot end-to-end"
     var server = FakeWebSeedServer{
         .data = "0123456789abcdef",
         .expected_range_header = "Range: bytes=4-11",
-        .response_mode = .ignore_range_with_200,
+        .response_mode = mode,
     };
     var executor = FakeHttpExecutor{ .server = &server };
     el.http_executor = &executor;
@@ -1017,9 +1032,10 @@ test "web seed fake server ignored Range response fails handler slot end-to-end"
     try std.testing.expectEqual(@as(u32, 1), server.validated_range_count);
     try std.testing.expectEqualStrings("Range: bytes=4-11", server.observedRange());
     try std.testing.expectEqual(WebSeedSlot.State.free, el.web_seed_slots[0].state);
-    try std.testing.expectEqual(@as(u32, 1), wsm.seeds[seed_index].failed_requests);
-    try std.testing.expectEqual(@as(u32, 1), wsm.seeds[seed_index].consecutive_failures);
-    try std.testing.expectEqual(@as(i64, 105), wsm.seeds[seed_index].backoff_until);
+    const expect_failure = mode != .interface_changed;
+    try std.testing.expectEqual(@as(u32, @intFromBool(expect_failure)), wsm.seeds[seed_index].failed_requests);
+    try std.testing.expectEqual(@as(u32, @intFromBool(expect_failure)), wsm.seeds[seed_index].consecutive_failures);
+    try std.testing.expectEqual(@as(i64, if (expect_failure) 105 else 0), wsm.seeds[seed_index].backoff_until);
     try std.testing.expect(pt.claimSpecificPiece(0));
 }
 

@@ -322,6 +322,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// The server cannot be reached, or has not answered a few requests
             /// now. Nothing is wrong with the request itself.
             fn showsServerDown(self: *const RequestSlot, err: anyerror) bool {
+                if (err == error.NetworkInterfaceChanged) return false;
                 const server = self.server orelse return false;
                 if (server.answers != self.answers_before) return false;
                 return switch (self.state) {
@@ -580,6 +581,21 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         fn freeRedirect(self: *Self, job: *const Job) void {
             if (job.redirect_url) |url| self.allocator.free(url);
+        }
+
+        /// The source for new connections has changed. On the event-loop
+        /// thread, close every socket made with the old source. Jobs still in
+        /// the queue have no socket and will start with the new source.
+        pub fn sourceChanged(self: *Self) void {
+            self.pool.closeAll(self.io);
+            if (comptime build_options.dns_backend == .c_ares) {
+                self.dns_resolver.sourceChanged();
+            } else {
+                self.dns_resolver.clearAll(self.allocator);
+            }
+            for (0..self.slots.len) |i| {
+                self.completeSlot(@intCast(i), .{ .err = error.NetworkInterfaceChanged });
+            }
         }
 
         /// End a request without a report. When this returns, `on_complete`

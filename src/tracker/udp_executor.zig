@@ -224,6 +224,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             /// The tracker cannot be reached, or has not answered a few requests
             /// now. Nothing is wrong with the request, or on this side.
             fn showsServerDown(self: *const RequestSlot, err: anyerror) bool {
+                if (err == error.NetworkInterfaceChanged) return false;
                 const server = self.server orelse return false;
                 if (server.answers != self.answers_before) return false;
                 return switch (err) {
@@ -336,6 +337,21 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             try self.pending_jobs.append(self.allocator, job);
             self.last_handle += 1;
             return job.handle;
+        }
+
+        /// Close every socket made with the previous source. Connection IDs
+        /// can be tied to the old public address, so forget those too. Jobs
+        /// that have yet to start will use the new source.
+        pub fn sourceChanged(self: *Self) void {
+            self.conn_cache = .{};
+            if (comptime build_options.dns_backend == .c_ares) {
+                self.dns_resolver.sourceChanged();
+            } else {
+                self.dns_resolver.clearAll(self.allocator);
+            }
+            for (0..self.slots.len) |i| {
+                self.completeSlot(@intCast(i), .{ .err = error.NetworkInterfaceChanged });
+            }
         }
 
         /// End a request without a report. When this returns, `on_complete`

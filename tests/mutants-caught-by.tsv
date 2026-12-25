@@ -299,7 +299,14 @@ mse-utp-peer-not-dialed-again-for-a-new-key	src.root	io.utp_handler.test.a uTP p
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
 multipart-end-not-bounded	src.root	rpc.multipart.test.multipart parser handles truncated valid input
+network-blacklists-web-seed	src.root	io.web_seed_handler.test.a network interface switch releases a web seed range without blaming the seed
+network-discards-torrent-url	tests.all	bound_socket_test.test.adding by URL retries after a network interface switch
 network-forgets-old-tracker-port	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
+network-interface-keeps-old-peers	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
+network-keeps-old-http-pool	tests.all	bound_socket_test.test.outbound connections from the former interface are retired
+network-keeps-old-opening-socket	tests.all	bound_socket_test.test.socket creation from a retired source cannot change the next source
+network-port-closes-before-bind	tests.all	bound_socket_test.test.live peer port moves both listeners and preserves them if a new bind fails
+network-rpc-never-defers	tests.all	rpc_server_sim_test.test.a deferred RPC waits for completion dispatch to end
 new-tracker-disturbs-the-others	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 new-tracker-moves-the-round	tests.all	magnet_test.test.a new tracker that fails does not change when the others are asked
 next-header-forgotten	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken

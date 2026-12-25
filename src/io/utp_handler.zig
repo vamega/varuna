@@ -298,6 +298,7 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
         slot.active = false;
         if (self.utp_recv_active > 0) self.utp_recv_active -= 1;
     }
+    if (self.udp_fd < 0) return;
 
     // Always re-submit recv for the next datagram
     defer submitUtpRecv(self) catch |err| {

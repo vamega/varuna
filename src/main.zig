@@ -228,10 +228,18 @@ fn runDaemonWithBackend(
     // Initialize the reusable piece cache. A zero size means the default 64 MB.
     shared_el.initHugePageCache(cfg.performance.piece_cache_size);
 
-    // Initialize DHT engine (BEP 5) and its persistence DB.
+    const systemd_fds = varuna.daemon.systemd.listenFds();
+    const systemd_sockets: ?varuna.daemon.systemd.Sockets = if (systemd_fds) |fds| varuna.daemon.systemd.divide(fds, cfg.daemon.api_port) else null;
+
+    // TCP, uTP, DHT and tracker announces use the same incoming peer port.
     shared_el.port = cfg.network.port_min;
     shared_el.pex_enabled = cfg.network.pex;
     const transport_disp = cfg.network.resolveTransportDisposition();
+    if (transport_disp.incoming_tcp and !shared_el.source.isSet()) {
+        if (if (systemd_sockets) |sockets| sockets.peer else null) |fd| {
+            shared_el.port = try varuna.daemon.systemd.socketPort(fd);
+        }
+    }
     shared_el.transport_disposition = transport_disp;
     shared_el.utp_settings = .{
         .packet_pool_initial_bytes = cfg.network.utp_packet_pool_initial_bytes,
@@ -291,8 +299,6 @@ fn runDaemonWithBackend(
     defer api_handler.peer_sync_state.deinit();
 
     // HTTP API server (all I/O via io_uring)
-    const systemd_fds = varuna.daemon.systemd.listenFds();
-    const systemd_sockets: ?varuna.daemon.systemd.Sockets = if (systemd_fds) |fds| varuna.daemon.systemd.divide(fds, cfg.daemon.api_port) else null;
     var api_server = try initApiServer(IO, allocator, shared_el, cfg, if (systemd_sockets) |*sockets| sockets.api() else null);
     defer api_server.deinit();
 
@@ -334,6 +340,7 @@ fn runDaemonWithBackend(
                 std.log.warn("the peer socket of systemd is not used, because network.bind_device or network.bind_address is set", .{});
             } else {
                 try shared_el.ensureAccepting(fd);
+                shared_el.inherited_peer_listener = true;
             }
         }
         shared_el.startTcpListener() catch |err| {
@@ -502,7 +509,7 @@ fn initSessionManager(
 ) varuna.daemon.session_manager.SessionManagerOf(IO) {
     var sm = varuna.daemon.session_manager.SessionManagerOf(IO).init(allocator);
     sm.shared_event_loop = shared_el;
-    sm.port = cfg.network.port_min;
+    sm.port = shared_el.port;
     sm.max_peers = cfg.network.max_peers;
     sm.hasher_threads = cfg.performance.hasher_threads;
     sm.resume_db_path = resume_db_path;

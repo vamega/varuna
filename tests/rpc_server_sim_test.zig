@@ -135,6 +135,46 @@ fn echo(_: std.mem.Allocator, request: rpc.Request) rpc.Response {
     return .{ .body = if (request.body.len > 0) request.body else request.path };
 }
 
+fn deferredEcho(allocator: std.mem.Allocator, request: rpc.Request) rpc.Response {
+    if (request.in_io_callback) return .{ .outside_io = true };
+    return echo(allocator, request);
+}
+
+test "a deferred RPC waits for completion dispatch to end" {
+    const allocator = testing.allocator;
+    var io = try SimIO.init(allocator, .{});
+    defer io.deinit();
+    var server = try Server.init(allocator, &io, "127.0.0.1", 0);
+    defer server.deinit();
+    server.setHandler(deferredEcho);
+    try server.submitAccept();
+
+    var client: Client = .{ .fd = try Socket.open(&io) };
+    defer client.text.deinit(allocator);
+    defer {
+        io.closeSocket(client.fd);
+        io.endAll() catch unreachable;
+    }
+    try client.connect(&io, io.localAddress(server.listenFd()).?.getPort());
+    const request = "GET /deferred HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    try io.send(.{ .fd = client.fd, .buf = request }, &client.c, null, Client.ignore);
+    for (0..32) |_| {
+        if (server.clients[0].outside_io) break;
+        try io.tick(0);
+    }
+    try testing.expect(server.clients[0].outside_io);
+
+    server.dispatchDeferredRequests();
+    try testing.expect(!server.clients[0].outside_io);
+    try io.recv(.{ .fd = client.fd, .buf = &client.buf }, &client.recv, &client, Client.onRecv);
+    for (0..32) |_| {
+        if (client.done) break;
+        try io.tick(0);
+    }
+    try testing.expect(client.done);
+    try testing.expect(std.mem.endsWith(u8, client.text.items, "\r\n\r\n/deferred"));
+}
+
 /// Sends `requests` one after the other, without waiting for an answer, and
 /// returns all that comes back. The caller frees it.
 fn echoed(requests: []const []const u8) ![]u8 {

@@ -166,14 +166,18 @@ pub fn isListenSocketOnPort(fd: posix.fd_t, expected_port: u16) bool {
     // (a race / programmer-error contract). Defend against negative
     // sentinel fds so callers that already lost track of which slot a
     // listen socket was passed in don't trip the panic.
-    if (fd < 0) return false;
+    return (socketPort(fd) catch return false) == expected_port;
+}
 
-    var addr: posix.sockaddr = undefined;
-    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
-    posix.getsockname(fd, &addr, &addr_len) catch return false;
-
-    const address = net.Address{ .any = addr };
-    return address.getPort() == expected_port;
+pub fn socketPort(fd: posix.fd_t) !u16 {
+    if (fd < 0) return error.BadFileDescriptor;
+    var address: net.Address = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(net.Address);
+    try posix.getsockname(fd, &address.any, &addr_len);
+    return switch (address.any.family) {
+        posix.AF.INET, posix.AF.INET6 => address.getPort(),
+        else => error.AddressFamilyNotSupported,
+    };
 }
 
 test "notify returns silently when NOTIFY_SOCKET is unset" {

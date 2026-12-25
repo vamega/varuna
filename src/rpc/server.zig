@@ -289,6 +289,7 @@ pub fn ApiServerOf(comptime IO: type) type {
         /// Process one batch of completions. Non-blocking. For tests and
         /// benchmarks only.
         pub fn poll(self: *Self) !bool {
+            self.dispatchDeferredRequests();
             try self.io.tick(0);
             return true;
         }
@@ -405,7 +406,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             }
             const client = &self.clients[slot];
             client.recv_offset += n;
-            self.processBufferedRequest(slot);
+            self.processBufferedRequest(slot, true);
             return .disarm;
         }
 
@@ -497,7 +498,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 releaseClientResponse(self, client);
                 dropRequest(client);
                 if (client.recv_offset > 0) {
-                    self.processBufferedRequest(slot);
+                    self.processBufferedRequest(slot, true);
                 } else {
                     self.submitRecv(slot) catch {
                         self.closeClient(slot);
@@ -530,9 +531,19 @@ pub fn ApiServerOf(comptime IO: type) type {
                 if (stream.out.written().len > 0 or stream.done) break;
                 // The walk may be changing something, and must then get to its end,
                 // so without a pause it goes on at once.
-                return self.submitPause(slot, 0) catch continue;
+                return self.submitPause(slot, stream.delay_ns) catch {
+                    if (stream.delay_ns == 0) continue;
+                    self.closeClient(slot);
+                };
             }
-            self.sendPart(slot) catch self.closeClient(slot);
+            if (stream.finish_in_one) {
+                std.debug.assert(stream.done);
+                var response = client.stream_response.?;
+                response.stream = null;
+                response.owned_body = self.allocator.dupe(u8, stream.out.written()) catch return self.closeClient(slot);
+                response.body = response.owned_body.?;
+                self.sendResponse(slot, response);
+            } else self.sendPart(slot) catch self.closeClient(slot);
         }
 
         fn sendPart(self: *Self, slot: u8) !void {
@@ -578,7 +589,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(op.server));
             self.ops_in_flight -= 1;
             if (self.isLiveClient(op.slot, op.gen)) {
-                if (self.clients[op.slot].stream != null) self.stepStream(op.slot) else self.processBufferedRequest(op.slot);
+                if (self.clients[op.slot].stream != null) self.stepStream(op.slot) else self.processBufferedRequest(op.slot, true);
             }
             return .disarm;
         }
@@ -589,7 +600,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 releaseClientResponse(self, client);
                 client.stream = stream;
                 client.stream_response = response;
-                if (!client.chunked) client.keep_alive = false;
+                if (!client.chunked and !stream.finish_in_one) client.keep_alive = false;
                 self.stepStream(slot);
                 return;
             }
@@ -627,9 +638,19 @@ pub fn ApiServerOf(comptime IO: type) type {
             };
         }
 
-        fn processBufferedRequest(self: *Self, slot: u8) void {
+        /// A handler that needs to wait for ring work must run after the current
+        /// dispatch batch. Another completion in the batch may be part of its wait.
+        pub fn dispatchDeferredRequests(self: *Self) void {
+            for (&self.clients, 0..) |*client, slot| {
+                if (client.fd < 0 or !client.outside_io) continue;
+                client.outside_io = false;
+                self.processBufferedRequest(@intCast(slot), false);
+            }
+        }
+
+        fn processBufferedRequest(self: *Self, slot: u8, in_io_callback: bool) void {
             const client = &self.clients[slot];
-            const parsed = readRequest(client) catch |err| {
+            var parsed = readRequest(client) catch |err| {
                 switch (err) {
                     error.RequestTooLarge => self.sendErrorResponse(slot, 413, "Request Too Large"),
                     else => self.sendErrorResponse(slot, 400, "Bad Request"),
@@ -665,7 +686,13 @@ pub fn ApiServerOf(comptime IO: type) type {
             // parent allocator so we still respond rather than 500.
             const handler_allocator = ensureRequestArena(self, client) catch self.allocator;
 
+            parsed.request.in_io_callback = in_io_callback;
             const response = self.handler(handler_allocator, parsed.request);
+            if (response.outside_io) {
+                std.debug.assert(in_io_callback);
+                client.outside_io = true;
+                return;
+            }
             if (response.again) {
                 self.submitPause(slot, again_delay_ns) catch self.closeClient(slot);
                 return;
@@ -764,6 +791,7 @@ pub const Request = struct {
     content_type: ?[]const u8 = null,
     keep_alive: bool = false,
     is_http_1_0: bool = false,
+    in_io_callback: bool = false,
 };
 
 pub const Response = struct {
@@ -776,12 +804,15 @@ pub const Response = struct {
     /// The request must wait for something. The server sends nothing, and gives
     /// it to the handler again in a moment. The other fields are not used.
     again: bool = false,
+    /// Retry at the top of the event loop, outside completion dispatch.
+    outside_io: bool = false,
     /// If set, it makes the body, and the server frees it.
     stream: ?*BodyStream = null,
 };
 
 pub const ApiClient = struct {
     fd: posix.fd_t = -1,
+    outside_io: bool = false,
     /// The socket that it came from.
     listener: ?*const anyopaque = null,
     recv_buf: ?[]u8 = null,
@@ -1048,6 +1079,7 @@ fn statusText(status: u16) []const u8 {
         415 => "Unsupported Media Type",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         else => "Unknown",
     };
 }
@@ -1055,7 +1087,7 @@ fn statusText(status: u16) []const u8 {
 // ── Tests ─────────────────────────────────────────────────
 
 test "every status that the API sends has a reason" {
-    for ([_]u16{ 200, 202, 400, 403, 404, 405, 409, 410, 413, 415, 500, 501 }) |status| {
+    for ([_]u16{ 200, 202, 400, 403, 404, 405, 409, 410, 413, 415, 500, 501, 503 }) |status| {
         try std.testing.expect(!std.mem.eql(u8, "Unknown", statusText(status)));
     }
 }

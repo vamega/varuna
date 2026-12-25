@@ -32,6 +32,9 @@ pub const Source = struct {
     trouble: ?anyerror = null,
     /// Its owner tells the user about `trouble`.
     is_quiet: bool = false,
+    /// Incremented when the event loop switches source. An outstanding open
+    /// must not change the health of the replacement source.
+    generation: u64 = 0,
     /// The thread that uses it. Checked in debug builds.
     thread: if (is_debug) ?std.Thread.Id else void = if (is_debug) null else {},
 
@@ -169,11 +172,13 @@ pub const Use = union(enum) {
 pub const Opening = struct {
     io: *anyopaque = undefined,
     source: ?*Source = null,
+    source_generation: u64 = 0,
     userdata: ?*anyopaque = null,
     callback: ifc.Callback = undefined,
     fd: posix.fd_t = -1,
     step: Step = .socket,
     listens: bool = false,
+    reuse_address: bool = false,
     local: ?net.Address = null,
     optval: [max_device_len]u8 = undefined,
 
@@ -182,7 +187,7 @@ pub const Opening = struct {
     fn isNeeded(self: *const Opening, step: Step) bool {
         return switch (step) {
             .socket, .done => true,
-            .reuse_address => self.listens,
+            .reuse_address => self.reuse_address,
             .only_ipv6 => self.listens and self.local.?.any.family == posix.AF.INET6,
             .device => self.source != null and self.source.?.device != null,
             .address => self.local != null,
@@ -234,7 +239,18 @@ pub fn open(
     };
     if (!listens and !from.isSet()) return io.socket(op, completion, userdata, callback);
 
-    opening.* = .{ .io = io, .source = source, .userdata = userdata, .callback = callback, .listens = listens, .local = local };
+    opening.* = .{
+        .io = io,
+        .source = source,
+        .source_generation = from.generation,
+        .userdata = userdata,
+        .callback = callback,
+        .listens = listens,
+        // UDP has no TIME_WAIT state. A collision with another UDP listener
+        // must fail, even if that socket allowed address reuse.
+        .reuse_address = use == .listen_tcp,
+        .local = local,
+    };
     try io.socket(op, completion, opening, stepEnded(@TypeOf(io)));
 }
 
@@ -253,6 +269,9 @@ fn stepEnded(comptime IoPtr: type) ifc.Callback {
                 },
                 .bind => |r| r catch |err| return finish(self, io, completion, addressError(err)),
                 else => return finish(self, io, completion, error.UnexpectedResult),
+            }
+            if (self.source) |source| {
+                if (source.generation != self.source_generation) return finish(self, io, completion, error.NetworkInterfaceChanged);
             }
             while (true) {
                 self.step = @fromBackingInt(@backingInt(self.step) + 1);
@@ -284,7 +303,7 @@ fn stepEnded(comptime IoPtr: type) ifc.Callback {
 
         fn finish(self: *Opening, io: IoPtr, completion: *ifc.Completion, failure: ?anyerror) ifc.CallbackAction {
             const fd = self.fd;
-            if (self.source) |source| if (source.isSet()) {
+            if (self.source) |source| if (source.generation == self.source_generation and source.isSet()) {
                 if (failure == null) source.report(null) else if (isOurSide(failure.?)) source.report(failure);
             };
             if (failure != null and fd >= 0) io.closeSocket(fd);

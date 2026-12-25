@@ -288,11 +288,23 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         /// The UDP socket is gone, and its connections with it. That says nothing
         /// about the peers.
         pub fn utpStopped(self: *Self) void {
+            self.retryTransport(.utp);
+        }
+
+        /// Existing TCP attempts used the old interface. Retry them with the
+        /// same peers once their old socket operations have completed.
+        /// The event loop retires uTP connections when it shuts its UDP socket.
+        pub fn sourceChanged(self: *Self, port: u16) void {
+            self.port = port;
+            self.retryTransport(.tcp);
+        }
+
+        fn retryTransport(self: *Self, transport: Transport) void {
             self.enterLifecycle();
             defer self.leaveLifecycle();
             for (&self.slots, 0..) |*slot, i| {
-                if (slot.utp_slot == null) continue;
-                self.retries.append(self.allocator, .{ .peer_idx = slot.peer_idx, .transport = .utp, .is_plaintext = slot.is_plaintext }) catch {};
+                if (slot.state == .free or slot.closing or slot.transport != transport) continue;
+                self.retries.append(self.allocator, .{ .peer_idx = slot.peer_idx, .transport = transport, .is_plaintext = slot.is_plaintext }) catch {};
                 // So `releaseSlot` finds no other way to go on.
                 slot.closing = true;
                 self.releaseSlot(@intCast(i));

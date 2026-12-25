@@ -282,8 +282,8 @@
     .{
         .name = "restarted-listener-deaf",
         .file = "src/io/peer_handler.zig",
-        .old = "self.submitAccept() catch |submit_err| {",
-        .new = "if (self.listen_fd == -2) self.submitAccept() catch |submit_err| {",
+        .old = "self.submitAccept() catch |err| log.err(\"failed to submit peer accept: {t}\", .{err});",
+        .new = "if (fd == self.listen_fd) self.submitAccept() catch |err| log.err(\"failed to submit peer accept: {t}\", .{err});",
     },
     .{
         .name = "api-server-freed-in-flight",
@@ -582,8 +582,8 @@
     .{
         .name = "rpc-failed-pause-drops-the-rest",
         .file = "src/rpc/server.zig",
-        .old = "return self.submitPause(slot, 0) catch continue;",
-        .new = "return self.submitPause(slot, 0) catch self.closeClient(slot);",
+        .old = "if (stream.delay_ns == 0) continue;",
+        .new = "",
     },
     .{
         .name = "space-of-wanted-file-not-taken",
@@ -2682,14 +2682,14 @@
     .{
         .name = "bind-forgotten-for-the-tcp-listener",
         .file = "src/io/event_loop.zig",
-        .old = "openAndWait(&self.io, &self.source, .{ .listen_tcp",
-        .new = "openAndWait(&self.io, null, .{ .listen_tcp",
+        .old = "const fd = try bound_socket.openAndWait(&self.io, source, .{ .listen_tcp",
+        .new = "_ = source;\n            const fd = try bound_socket.openAndWait(&self.io, null, .{ .listen_tcp",
     },
     .{
         .name = "bind-forgotten-for-utp-and-dht",
         .file = "src/io/event_loop.zig",
-        .old = "openAndWait(&self.io, &self.source, .{ .listen_udp",
-        .new = "openAndWait(&self.io, null, .{ .listen_udp",
+        .old = "const fd = try bound_socket.openAndWait(&self.io, source, .{ .listen_udp",
+        .new = "_ = source;\n            const fd = try bound_socket.openAndWait(&self.io, null, .{ .listen_udp",
     },
     .{
         .name = "bind-tcp-listener-not-retried",
@@ -3622,6 +3622,42 @@
         .new = ".saved => .api_in_memory,",
     },
     .{
+        .name = "network-port-closes-before-bind",
+        .file = "src/io/event_loop.zig",
+        .old = "var retired = port == self.port;",
+        .new = "var retired = true;",
+    },
+    .{
+        .name = "network-interface-keeps-old-peers",
+        .file = "src/io/event_loop.zig",
+        .old = "if (peer.state != .free) self.removePeer(@intCast(slot));",
+        .new = "if (false and peer.state != .free) self.removePeer(@intCast(slot));",
+    },
+    .{
+        .name = "network-keeps-old-opening-socket",
+        .file = "src/io/bound_socket.zig",
+        .old = "source.generation != self.source_generation) return finish",
+        .new = "source.generation != self.source_generation and self.fd < 0) return finish",
+    },
+    .{
+        .name = "network-keeps-old-http-pool",
+        .file = "src/io/http_executor.zig",
+        .old = "pub fn sourceChanged(self: *Self) void {\n            self.pool.closeAll(self.io);",
+        .new = "pub fn sourceChanged(self: *Self) void {",
+    },
+    .{
+        .name = "network-discards-torrent-url",
+        .file = "src/daemon/session_manager.zig",
+        .old = "                if (err == error.NetworkInterfaceChanged) {\n                    ctx.waiting = true;\n                    return;\n                }\n",
+        .new = "",
+    },
+    .{
+        .name = "network-blacklists-web-seed",
+        .file = "src/io/web_seed_handler.zig",
+        .old = "if (result.err == null or result.err.? != error.NetworkInterfaceChanged) {",
+        .new = "if (result.err == null or result.err.? != error.OutOfMemory) {",
+    },
+    .{
         .name = "tracker-failure-despite-answer",
         .file = "src/tracker/status.zig",
         .old = "if (self.pending == 0 and !self.answered) self.consecutive_failures +|= 1;",
@@ -3662,6 +3698,12 @@
         .file = "src/daemon/preferences.zig",
         .old = "if (name.len > std.Io.Dir.max_name_bytes) return false;",
         .new = "if (name.len > std.Io.Dir.max_path_bytes) return false;",
+    },
+    .{
+        .name = "network-rpc-never-defers",
+        .file = "src/rpc/server.zig",
+        .old = "parsed.request.in_io_callback = in_io_callback;",
+        .new = "parsed.request.in_io_callback = false;",
     },
     .{
         .name = "pooled-startup-exhausts-descriptors",

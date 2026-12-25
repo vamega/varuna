@@ -180,6 +180,88 @@ test "every kind of connection leaves from the address and the interface of the 
     }
 }
 
+test "outbound connections from the former interface are retired" {
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+
+    for ([_]World.Kind{ .http, .udp_tracker, .metadata }) |kind| try w.use(kind, far);
+    try w.run(1);
+    try testing.expectEqual(3, try w.connections(far.getPort()));
+
+    // The HTTP connection pool can also hold idle sockets. UDP connection
+    // IDs acquired on the old route must not be used from the new one.
+    const pooled_fd = try bound_socket.openAndWait(&w.el.io, null, .probe);
+    w.http.pool.entries[0].fd = pooled_fd;
+    w.udp.conn_cache.put("127.0.0.5", far.getPort(), 123);
+
+    // Requests that are still queued have not acquired a socket.
+    try w.use(.http, far);
+    try w.use(.udp_tracker, far);
+    w.el.source = try .init("wg0", vpn);
+    w.el.source.generation = 1;
+    w.http.sourceChanged();
+    w.udp.sourceChanged();
+    w.el.metadata_fetches.items[0].sourceChanged(w.el.port);
+    try testing.expectEqualSlices(anyerror, &.{ error.NetworkInterfaceChanged, error.NetworkInterfaceChanged }, w.results.items);
+    try testing.expectEqual(0, try w.connections(far.getPort()));
+    try testing.expect(!w.el.io.open_fds.contains(pooled_fd));
+    try testing.expectEqual(null, w.udp.conn_cache.get("127.0.0.5", far.getPort()));
+
+    // The queued jobs dial with the new binding. The magnet retries its peer.
+    try w.run(1);
+    try testing.expectEqual(3, try w.connections(far.getPort()));
+}
+
+test "socket creation from a retired source cannot change the next source" {
+    var io = try SimIO.init(a, .{ .seed = 1 });
+    defer io.deinit();
+    var source: Source = try .init("wg0", null);
+    var opening: bound_socket.Opening = .{};
+    var completion: ifc.Completion = .{};
+    var result: ?(anyerror!posix.fd_t) = null;
+    try bound_socket.open(&io, &source, &opening, .{ .connect_tcp = far }, &completion, &result, struct {
+        fn cb(context: ?*anyopaque, _: *ifc.Completion, outcome: ifc.Result) ifc.CallbackAction {
+            const out: *?(anyerror!posix.fd_t) = @ptrCast(@alignCast(context.?));
+            out.* = outcome.socket;
+            return .disarm;
+        }
+    }.cb);
+
+    source.generation += 1;
+    source.trouble = error.BindDeviceUnavailable;
+    while (result == null) try io.tick(1);
+    try testing.expectError(error.NetworkInterfaceChanged, result.?);
+    try testing.expectEqual(error.BindDeviceUnavailable, source.trouble.?);
+    try testing.expectEqual(0, io.open_fds.count());
+}
+
+test "adding by URL retries after a network interface switch" {
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    var sm = Manager.init(a);
+    defer sm.deinit();
+    sm.shared_event_loop = &w.el;
+    sm.tracker_executor = w.http;
+    defer sm.tracker_executor = null;
+
+    var buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&buf, "http://{f}/a.torrent", .{far});
+    try testing.expect(try sm.addTorrentUrl(.{ .kind = .remote_torrent, .value = url }, "/", .{}));
+    try w.run(1);
+    try testing.expectEqual(1, try w.connections(far.getPort()));
+
+    w.el.source = try .init("wg0", vpn);
+    w.el.source.generation = 1;
+    w.http.sourceChanged();
+    try testing.expectEqual(0, try w.connections(far.getPort()));
+    sm.tickTorrentUrlFetches();
+    try w.run(1);
+    try testing.expectEqual(1, try w.connections(far.getPort()));
+}
+
 test "the listeners use the address and the interface of the user" {
     for ([_]Source{ .{}, try .init(null, vpn), try .init("wg0", vpn), try .init(null, "::1") }) |source| {
         var w: World = undefined;
@@ -198,6 +280,121 @@ test "the listeners use the address and the interface of the user" {
         try w.expectBound(w.el.listen_fd);
         try w.expectBound(w.el.udp_fd);
         try testing.expectEqual(6000, w.el.io.localAddress(w.el.udp_fd).?.getPort());
+    }
+}
+
+fn unusedPeerPort(el: *EventLoop) !u16 {
+    const probe = try bound_socket.openAndWait(&el.io, null, .{ .listen_tcp = 0 });
+    defer el.io.closeSocket(probe);
+    return el.io.localAddress(probe).?.getPort();
+}
+
+test "live peer port moves both listeners and preserves them if a new bind fails" {
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    var sm = Manager.init(a);
+    defer sm.deinit();
+    sm.shared_event_loop = &w.el;
+    w.el.transport_disposition = .tcp_and_utp;
+    w.el.port = try unusedPeerPort(&w.el);
+    sm.port = w.el.port;
+    try w.el.startTcpListener();
+    try w.el.startUtpListener();
+    const old_tcp = w.el.listen_fd;
+    const old_udp = w.el.udp_fd;
+    const old_port = w.el.port;
+
+    const reserved = try bound_socket.openAndWait(&w.el.io, null, .{ .listen_udp = 0 });
+    errdefer if (w.el.io.open_fds.contains(reserved)) w.el.io.closeSocket(reserved);
+    const port = w.el.io.localAddress(reserved).?.getPort();
+    const open_before = w.el.io.open_fds.count();
+    try testing.expectError(error.AddressInUse, sm.setPeerNetwork(port, null, null, null));
+    try testing.expectEqual(old_port, sm.port);
+    try testing.expectEqual(old_port, w.el.port);
+    try testing.expectEqual(old_tcp, w.el.listen_fd);
+    try testing.expectEqual(old_udp, w.el.udp_fd);
+    try testing.expectEqual(open_before, w.el.io.open_fds.count());
+    w.el.io.closeSocket(reserved);
+
+    try sm.setPeerNetwork(port, null, null, null);
+    try testing.expectEqual(port, sm.port);
+    try testing.expectEqual(port, w.el.io.localAddress(w.el.listen_fd).?.getPort());
+    try testing.expectEqual(port, w.el.io.localAddress(w.el.udp_fd).?.getPort());
+    try testing.expect(!w.el.io.open_fds.contains(old_tcp));
+    try testing.expect(!w.el.io.open_fds.contains(old_udp));
+    try testing.expect(w.el.accept_pending);
+    try testing.expectEqual(w.el.utp_recv_slots.len, w.el.utp_recv_active);
+}
+
+test "live network interface changes replace both binds and keep the WebAPI socket" {
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    const Server = varuna.rpc.server.ApiServerOf(SimIO);
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    var sm = Manager.init(a);
+    defer sm.deinit();
+    sm.shared_event_loop = &w.el;
+    var server = try Server.init(a, &w.el.io, "127.0.0.1", 0);
+    defer server.deinit();
+    const web_fd = server.listenFd();
+    w.el.api_server = &server;
+    defer w.el.api_server = null;
+
+    const port = try unusedPeerPort(&w.el);
+    w.el.transport_disposition = .tcp_and_utp;
+    w.el.port = port;
+    sm.port = port;
+    try w.el.startTcpListener();
+    try w.el.startUtpListener();
+    const slot = try w.el.addPeerForTorrent(far, w.torrent);
+    try w.el.io.advance(std.time.ns_per_ms);
+    const old_peer = w.el.peers[slot].fd;
+    const old_tcp = w.el.listen_fd;
+    const old_udp = w.el.udp_fd;
+
+    w.el.io.vpn_down = true;
+    try testing.expectError(error.BindDeviceUnavailable, sm.setPeerNetwork(null, "wg0", null, null));
+    try testing.expectEqual(0, w.el.status_log.next_id);
+    try testing.expectEqual(old_tcp, w.el.listen_fd);
+    try testing.expectEqual(old_udp, w.el.udp_fd);
+    try testing.expectEqual(null, w.el.source.device);
+    w.el.io.vpn_down = false;
+
+    var name = "wg0".*;
+    try sm.setPeerNetwork(null, &name, null, null);
+    @memset(&name, 'x');
+    try testing.expectEqualStrings("wg0", w.el.source.device.?);
+    try testing.expect(old_peer >= 0);
+    try testing.expect(!w.el.io.open_fds.contains(old_peer));
+    try testing.expect(w.el.io.open_fds.contains(web_fd));
+    try testing.expectEqual(port, w.el.io.localAddress(w.el.listen_fd).?.getPort());
+    try testing.expectEqual(port, w.el.io.localAddress(w.el.udp_fd).?.getPort());
+    try w.expectBound(w.el.listen_fd);
+    try w.expectBound(w.el.udp_fd);
+
+    const changed_at = w.now;
+    w.now += 5;
+    w.setClock();
+    try sm.setPeerNetwork(null, "wg0", null, null);
+    try sm.setPeerNetwork(null, "", null, null);
+    try testing.expectEqual(null, w.el.source.device);
+    try w.expectBound(w.el.listen_fd);
+    try w.expectBound(w.el.udp_fd);
+    const history = &w.el.status_log;
+    if (varuna.io.dns.backend_tag == .threadpool) {
+        try testing.expectEqual(2, history.next_id);
+        const warning = history.get(0);
+        try testing.expectEqual(.warning, warning.level);
+        try testing.expectEqual(changed_at, warning.timestamp);
+        try testing.expect(std.mem.indexOf(u8, warning.message(), "wg0") != null);
+        try testing.expect(std.mem.indexOf(u8, warning.message(), "system DNS") != null);
+        try testing.expectEqual(.info, history.get(1).level);
+        try testing.expectEqual(w.now, history.get(1).timestamp);
+    } else {
+        try testing.expectEqual(0, history.next_id);
     }
 }
 
