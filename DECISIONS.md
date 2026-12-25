@@ -15,6 +15,21 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-25 Reduce the work of each WebAPI poll
+
+Keep the sync walk bounded per event-loop pass. Combine short fragments
+across passes and request TCP_NODELAY on accepted WebAPI connections so
+the last fragment of a multi-part response can leave immediately. Read
+only the data a query needs. Reuse wanted-piece counts and invalidate
+availability when the peer inventory changes. Keep one definition of
+the qBittorrent byte totals shared by summaries and full torrent rows.
+
+The [polling measurements](progress-reports/2026-12-25-webapi-polling.md)
+inform the next steps. Use explicit dependencies for the current queries.
+For [future monitoring](docs/native-api.md#share-measurements-with-a-future-prometheus-endpoint),
+count payload as it moves. The sum over current torrents can change when
+an operator imports or removes a torrent.
+
 ### 2026-12-25 Use Varlink for optional systemd-resolved lookups
 
 The [Varlink backend](progress-reports/2026-12-25-resolved-varlink.md)

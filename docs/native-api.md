@@ -91,6 +91,63 @@ in diagnostics and event output. [qBittorrent preferences](https://github.com/qb
 [Bind settings](bind-settings.md).
 [Large collection benchmark](../src/automation/large_install.zig).
 
+### Share measurements with a future Prometheus endpoint
+
+A dashboard may ask which torrent stalled. Monitoring usually needs to know
+how many torrents stalled and whether the number is growing. Keep the
+collection-wide measurements available even when no WebAPI client has
+requested a torrent list. These metrics are proposals.
+
+| Question | Suggested source and semantics |
+| --- | --- |
+| How much payload is moving? | Count bytes at [transfer accounting](../src/io/event_loop.zig) for the lifetime of the process. Keep separate counters for received payload and upload payload submitted for sending. Derive a rate in Prometheus. Rechecks, imports and removing a torrent should leave both counters alone. |
+| How many peers and data files are open? | Read the existing peer count and the [data file pool](../src/io/data_files.zig) count and capacity as gauges. The pool covers data files only. Give any slower sample of total process descriptors a timestamp. |
+| How many torrents need attention? | Keep a small set of counts by state. A transition subtracts one from the old state and adds one to the new state. Include restore, removal and failed starts. Reconcile against the session list in bounded steps as a check. |
+| Is the API healthy? | Accumulate request counts and a latency histogram with a fixed set of route names and outcomes. Keep request parameters out of the labels. |
+
+The qBittorrent transfer summary has a different lifetime. For example,
+importing 50 GiB of verified files can add 50 GiB to the displayed download
+total on a machine that received zero bytes from peers. Removing that torrent
+can lower the displayed total. Expose that value as a gauge if needed.
+
+An event-loop owner can update counters on the existing events and publish a
+small snapshot for multiple readers. A scrape would format the snapshot
+without traversing torrents, calculating hashes, creating a sync response ID
+or performing file I/O. For example, if a peer delivers 16 KiB, increment
+the process download counter by 16,384 bytes at the existing accounting
+point. Two scrapers can each read the same counter without resetting it.
+Only a process restart resets it. For state gauges, initialize the count on
+insertion and remove it on deletion. Centralize transitions and test that
+their totals agree with a fresh count after each simulated action.
+
+Give slower samples an age and an explicit unavailable state.
+Avoid torrent hashes, paths, tags, peer addresses and tracker URLs as
+labels. They can reveal private data and create unbounded time series.
+Keep per-torrent investigation in the authenticated management API.
+See [Prometheus instrumentation guidance](https://prometheus.io/docs/practices/instrumentation/)
+and [label guidance](https://prometheus.io/docs/practices/naming/).
+
+### Compute changes incrementally
+
+Start with a dependency that has a clear owner. A peer inventory change makes
+one availability value stale. Several changes before the next read still need
+just one recalculation. A global counter is another special case where each
+event supplies an exact increment. A general [incremental computation
+engine](https://github.com/janestreet/incremental) would also track dependencies
+between derived views and schedule recomputation. Consider that cost if
+clients eventually define many overlapping, reusable queries.
+
+For a future change feed, a generation on each row still requires visiting
+every row to find the ones that changed. A bounded, ordered journal could
+identify the relevant rows directly. Give each client its own cursor, keep
+removals and distinguish deletion followed by a new add of the same hash.
+Take a watermark before streaming and retain changes made during delivery
+for the next response. Fall back to a fresh snapshot after restart or a gap.
+Compare each replay to a fresh full view in simulation, including overlapping
+clients, canceled replies, rates falling to zero, time-derived fields, queue
+reordering and tracker membership edits. A journal that combines changes to
+the same row cannot serve as a reliable history of every completion event.
+
 ### Show active warnings and explain DNS routing
 
 An operator who selects `wg0` needs to know whether the selection covers DNS.
