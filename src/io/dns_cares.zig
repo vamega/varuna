@@ -15,16 +15,9 @@ const Source = @import("bound_socket.zig").Source;
 /// time. So its layout comes from the headers of the library that is linked.
 const c = @import("cares_c");
 
-/// Async DNS resolver backed by c-ares, integrated with io_uring via POLL_ADD.
-///
-/// c-ares performs DNS resolution asynchronously using its own UDP/TCP sockets.
-/// We monitor those sockets with IORING_OP_POLL_ADD and call ares_process_fd()
-/// when they become readable/writable. This keeps DNS resolution fully async
-/// on the io_uring event loop thread -- no background threads needed.
-///
-/// For the daemon, this is preferable to the threadpool resolver when handling
-/// many concurrent DNS lookups (e.g., DHT scenarios with hundreds of nodes),
-/// because it avoids thread-per-lookup overhead.
+/// c-ares resolver with a local cache. On a cache miss, even resolveAsync
+/// waits for c-ares on a private epoll instance before returning. The
+/// caller cannot service other event-loop work during that wait.
 ///
 /// TTL handling: this backend uses `ares_getaddrinfo`, whose
 /// `ares_addrinfo_node.ai_ttl` exposes the authoritative DNS TTL. The
@@ -491,146 +484,12 @@ pub fn resolveOnce(allocator: std.mem.Allocator, host: []const u8, port: u16) !n
 
 // ── Tests ────────────────────────────────────────────────
 
-test "c-ares resolve numeric ipv4 does not use cache" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = try resolver.resolve(std.testing.allocator, "127.0.0.1", 8080);
-    try std.testing.expectEqual(@as(u16, 8080), addr.getPort());
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
+test "c-ares resolves numeric addresses without caching" {
+    try @import("dns_resolver_tests.zig").numeric(@This());
 }
 
-test "c-ares resolve numeric ipv6 does not use cache" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = try resolver.resolve(std.testing.allocator, "::1", 9090);
-    try std.testing.expectEqual(@as(u16, 9090), addr.getPort());
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "c-ares resolveOnce parses numeric ipv4" {
-    const addr = try resolveOnce(std.testing.allocator, "10.0.0.1", 6881);
-    try std.testing.expectEqual(@as(u16, 6881), addr.getPort());
-}
-
-test "c-ares resolveOnce parses numeric ipv6" {
-    const addr = try resolveOnce(std.testing.allocator, "::1", 6881);
-    try std.testing.expectEqual(@as(u16, 6881), addr.getPort());
-}
-
-test "c-ares cache stores and retrieves entries" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const future = Clock.realClock().now() + 3600;
-    resolver.put(std.testing.allocator, "example.com", addr, future);
-
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    const resolved = try resolver.resolve(std.testing.allocator, "example.com", 9999);
-    try std.testing.expectEqual(@as(u16, 9999), resolved.getPort());
-}
-
-test "c-ares cache expires entries" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const past = Clock.realClock().now() - 1;
-    resolver.put(std.testing.allocator, "expired.test", addr, past);
-
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    const resolved = try resolver.resolve(std.testing.allocator, "127.0.0.1", 80);
-    try std.testing.expectEqual(@as(u16, 80), resolved.getPort());
-}
-
-test "c-ares invalidate removes entry" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "invalidate.test", addr, Clock.realClock().now() + 3600);
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    resolver.invalidate(std.testing.allocator, "invalidate.test");
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "c-ares invalidate nonexistent key is no-op" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    resolver.invalidate(std.testing.allocator, "nonexistent");
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "c-ares clearAll empties cache" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "a.test", addr, Clock.realClock().now() + 3600);
-    resolver.put(std.testing.allocator, "b.test", addr, Clock.realClock().now() + 3600);
-    try std.testing.expectEqual(@as(u32, 2), resolver.cache.count());
-
-    resolver.clearAll(std.testing.allocator);
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "c-ares cache evicts oldest when full" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const now = Clock.realClock().now();
-
-    for (0..DnsResolver.max_entries) |i| {
-        var buf: [32]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "host-{}.test", .{i}) catch unreachable;
-        resolver.put(std.testing.allocator, key, addr, now + @as(i64, @intCast(i)) + 1);
-    }
-    try std.testing.expectEqual(@as(u32, DnsResolver.max_entries), resolver.cache.count());
-
-    resolver.put(std.testing.allocator, "overflow.test", addr, now + 9999);
-    try std.testing.expectEqual(@as(u32, DnsResolver.max_entries), resolver.cache.count());
-
-    try std.testing.expect(resolver.cache.get("host-0.test", now) == null);
-    try std.testing.expect(resolver.cache.get("overflow.test", now) != null);
-}
-
-test "c-ares cache updates existing entry without duplication" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr1 = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const addr2 = net.Address.initIp4(.{ 5, 6, 7, 8 }, 80);
-    const now = Clock.realClock().now();
-
-    resolver.put(std.testing.allocator, "update.test", addr1, now + 100);
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    resolver.put(std.testing.allocator, "update.test", addr2, now + 200);
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    const entry = resolver.cache.get("update.test", now).?;
-    switch (entry) {
-        .positive => |positive| try std.testing.expectEqual(@as(i64, now + 200), positive.expires_at),
-        .negative => return error.UnexpectedNegativeCacheEntry,
-    }
-}
-
-test "c-ares cache respects port override on hit" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 10, 0, 0, 1 }, 80);
-    resolver.put(std.testing.allocator, "porttest.local", addr, Clock.realClock().now() + 3600);
-
-    const resolved = try resolver.resolve(std.testing.allocator, "porttest.local", 6969);
-    try std.testing.expectEqual(@as(u16, 6969), resolved.getPort());
+test "c-ares cache returns the latest address with the requested port" {
+    try @import("dns_resolver_tests.zig").cache(DnsResolver);
 }
 
 test "c-ares ttl_bounds defaults are 30s floor / 1h cap" {

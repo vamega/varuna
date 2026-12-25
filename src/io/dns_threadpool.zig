@@ -451,147 +451,12 @@ fn resolveBlocking(allocator: std.mem.Allocator, host: []const u8, port: u16) !n
 
 // ── Tests ────────────────────────────────────────────────
 
-test "threadpool resolve numeric ipv4 does not use cache" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = try resolver.resolve(std.testing.allocator, "127.0.0.1", 8080);
-    try std.testing.expectEqual(@as(u16, 8080), addr.getPort());
-    // Cache should be empty for numeric addresses
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
+test "threadpool resolves numeric addresses without caching" {
+    try @import("dns_resolver_tests.zig").numeric(@This());
 }
 
-test "threadpool resolve numeric ipv6 does not use cache" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = try resolver.resolve(std.testing.allocator, "::1", 9090);
-    try std.testing.expectEqual(@as(u16, 9090), addr.getPort());
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "threadpool resolveOnce parses numeric ipv4" {
-    const addr = try resolveOnce(std.testing.allocator, "10.0.0.1", 6881);
-    try std.testing.expectEqual(@as(u16, 6881), addr.getPort());
-}
-
-test "threadpool resolveOnce parses numeric ipv6" {
-    const addr = try resolveOnce(std.testing.allocator, "::1", 6881);
-    try std.testing.expectEqual(@as(u16, 6881), addr.getPort());
-}
-
-test "threadpool cache stores and retrieves entries" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    // Manually insert a cache entry
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const future = Clock.realClock().now() + 3600;
-    resolver.put(std.testing.allocator, "example.com", addr, future);
-
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    // Resolve should return cached value
-    const resolved = try resolver.resolve(std.testing.allocator, "example.com", 9999);
-    // Port should be overridden to the requested port
-    try std.testing.expectEqual(@as(u16, 9999), resolved.getPort());
-}
-
-test "threadpool cache expires entries" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    // Insert an already-expired entry
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const past = Clock.realClock().now() - 1;
-    resolver.put(std.testing.allocator, "expired.test", addr, past);
-
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    // Resolve for a numeric IP should still work (bypasses cache)
-    const resolved = try resolver.resolve(std.testing.allocator, "127.0.0.1", 80);
-    try std.testing.expectEqual(@as(u16, 80), resolved.getPort());
-}
-
-test "threadpool invalidate removes entry" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "invalidate.test", addr, Clock.realClock().now() + 3600);
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    resolver.invalidate(std.testing.allocator, "invalidate.test");
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "threadpool invalidate nonexistent key is no-op" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    resolver.invalidate(std.testing.allocator, "nonexistent");
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "threadpool clearAll empties cache" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    resolver.put(std.testing.allocator, "a.test", addr, Clock.realClock().now() + 3600);
-    resolver.put(std.testing.allocator, "b.test", addr, Clock.realClock().now() + 3600);
-    try std.testing.expectEqual(@as(u32, 2), resolver.cache.count());
-
-    resolver.clearAll(std.testing.allocator);
-    try std.testing.expectEqual(@as(u32, 0), resolver.cache.count());
-}
-
-test "threadpool cache evicts oldest when full" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const now = Clock.realClock().now();
-
-    // Fill to capacity
-    for (0..DnsResolver.max_entries) |i| {
-        var buf: [32]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "host-{}.test", .{i}) catch unreachable;
-        // First entry has earliest expiry
-        resolver.put(std.testing.allocator, key, addr, now + @as(i64, @intCast(i)) + 1);
-    }
-    try std.testing.expectEqual(@as(u32, DnsResolver.max_entries), resolver.cache.count());
-
-    // Add one more -- should evict "host-0.test" (earliest expiry)
-    resolver.put(std.testing.allocator, "overflow.test", addr, now + 9999);
-    try std.testing.expectEqual(@as(u32, DnsResolver.max_entries), resolver.cache.count());
-
-    // The oldest entry (host-0.test) should be evicted
-    try std.testing.expect(resolver.cache.get("host-0.test", now) == null);
-    // The new entry should be present
-    try std.testing.expect(resolver.cache.get("overflow.test", now) != null);
-}
-
-test "threadpool cache updates existing entry without duplication" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    const addr1 = net.Address.initIp4(.{ 1, 2, 3, 4 }, 80);
-    const addr2 = net.Address.initIp4(.{ 5, 6, 7, 8 }, 80);
-    const now = Clock.realClock().now();
-
-    resolver.put(std.testing.allocator, "update.test", addr1, now + 100);
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    resolver.put(std.testing.allocator, "update.test", addr2, now + 200);
-    try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-
-    // Should have the updated address
-    const entry = resolver.cache.get("update.test", now).?;
-    switch (entry) {
-        .positive => |positive| try std.testing.expectEqual(@as(i64, now + 200), positive.expires_at),
-        .negative => return error.UnexpectedNegativeCacheEntry,
-    }
+test "threadpool cache returns the latest address with the requested port" {
+    try @import("dns_resolver_tests.zig").cache(DnsResolver);
 }
 
 test "threadpool resolve localhost via real DNS" {
@@ -617,19 +482,6 @@ test "threadpool resolve localhost via real DNS" {
     try std.testing.expectEqual(@as(u16, 9999), addr2.getPort());
     // Still just one entry
     try std.testing.expectEqual(@as(u32, 1), resolver.cache.count());
-}
-
-test "threadpool cache respects port override on hit" {
-    var resolver = try DnsResolver.init(std.testing.allocator, .{});
-    defer resolver.deinit(std.testing.allocator);
-
-    // Cache an entry with port 80
-    const addr = net.Address.initIp4(.{ 10, 0, 0, 1 }, 80);
-    resolver.put(std.testing.allocator, "porttest.local", addr, Clock.realClock().now() + 3600);
-
-    // Resolve with different port
-    const resolved = try resolver.resolve(std.testing.allocator, "porttest.local", 6969);
-    try std.testing.expectEqual(@as(u16, 6969), resolved.getPort());
 }
 
 test "threadpool cacheResult uses configured TTL cap (1 hour default)" {

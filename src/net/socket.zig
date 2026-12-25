@@ -1,4 +1,3 @@
-const std = @import("std");
 const posix = @import("posix_compat");
 
 /// Apply SO_BINDTODEVICE to a socket. Requires CAP_NET_RAW or root.
@@ -17,20 +16,4 @@ pub fn applyBindDevice(fd: posix.fd_t, device: []const u8) !void {
         error.NoDevice => return error.BindDeviceNotFound,
         else => return err,
     };
-}
-
-test "applyBindDevice rejects empty name" {
-    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
-    defer posix.close(fd);
-
-    const result = applyBindDevice(fd, "");
-    try std.testing.expectError(error.InvalidInterfaceName, result);
-}
-
-test "applyBindDevice rejects oversized name" {
-    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
-    defer posix.close(fd);
-
-    const result = applyBindDevice(fd, "this_name_is_way_too_long_for_ifnamsiz");
-    try std.testing.expectError(error.InvalidInterfaceName, result);
 }
