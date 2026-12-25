@@ -34,14 +34,20 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 
 - One `torrents/add` request adds its torrents a few at a time. It adds all of them, also when the client leaves early.
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
-- `contentLayout`, `autoTMM`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored.
+- `contentLayout`, `autoTMM`, `forced`, `inactiveSeedingTimeLimit`, `stopCondition` and `cookie` of `torrents/add` are ignored. Use `setForceStart` after adding a torrent to force it.
+- `torrents/add` supports `downloadPath` and `useDownloadPath`. An explicit false disables staging. Existing data at the destination takes precedence. With [incomplete storage](../progress-reports/2026-12-25-incomplete-downloads.md), `save_path` is the final directory, while `content_path` and `root_path` reflect where the files are now. After the selected pieces complete, the ordinary move checks apply.
+- With a persistent resume database, [saved preferences](../progress-reports/2026-12-25-saved-preferences.md) override TOML one field at a time. These include global rate limits, queue settings, ratio and seeding limits, DHT, PEX, transport settings, `web_seed_max_request_bytes`, the ban list and the fields below. DHT needs an engine at startup. A 503 during persistence can follow a successful live change. Read back the value before retrying. Unsupported fields such as `upnp` can still receive 200.
+- `save_path` and `temp_path` are absolute directories for new torrents. Set both `temp_path` and `temp_path_enabled=true` to enable staging. `max_connec` limits new peer admissions (-1 removes the global cap). `encryption` controls peer handshakes (0 preferred, 1 required, 2 disabled). See [effective settings](../progress-reports/2026-12-25-effective-webapi-preferences.md).
+- `listen_port` and `current_network_interface` change torrent traffic independently of the WebAPI. An occupied port, unavailable interface or inherited peer listener can prevent a change. See [live peer networking](../progress-reports/2026-12-25-live-peer-network.md) and [DNS and interface binding](bind-settings.md).
+- `seeding_time` counts running seconds with all selected pieces complete, including idle seeds. Pauses, queue waits, checks and daemon downtime are excluded. Automatic share-limit actions skip forced torrents. Inactive seeding limits and per-torrent actions are ignored.
+- `deleteFiles=true` removes only files with no remaining torrent owner. The daemon logs how many files it kept. A scan for directory aliases can delay removal. Distinct hard-link names count separately. See [cross-seeding](../progress-reports/2026-12-25-cross-seed-file-ownership.md).
 - The first start of an added torrent looks for its files. If some are there, all of the torrent is checked before it downloads or seeds.
 - `skip_checking=true` in `torrents/add` skips that check, as in qBittorrent. The torrent is complete at once, and each piece is checked before the first part of it is sent. A wrong piece is never sent: all of the torrent is then checked, and what is missing is downloaded. If a file is missing or too short, the usual check runs instead. Magnet links ignore the parameter, and so do v2 torrents without the hashes of their pieces.
 - `torrents/delete` gives 409 while the files of the torrent are moving.
 - A saved torrent that this version cannot load is in the `error` state, and `error_msg` says why. A request to start, check or change it gives 409 `TorrentUnloadable`, except with `hashes=all`, which skips it. Only `torrents/delete` and the queue take it. `deleteFiles` leaves its files if varuna does not know for sure which they are.
 - `torrents/add` works at once after a `torrents/delete` with `deleteFiles`. The new torrent has the state `checkingDL` until the old files are gone, and only then uses the disk. It also waits if it is another torrent with files in the same folder. qBittorrent does not wait.
 - A magnet link that fetches its metadata. `zig build test-magnets` downloads from magnet links, also from and to qBittorrent.
-- qBittorrent 5.3.1 (WebAPI 2.16) was compared once. It differs further: a login gives 204, a wrong password 401, a duplicate torrent 409, and there are new fields for tracker errors and share limit actions.
+- qBittorrent 5.3.1 (WebAPI 2.16) differs further. A login gives 204, a wrong password 401, a duplicate torrent 409, and there are new fields for tracker errors and share limit actions.
 
 ## Implemented Endpoints
 
@@ -57,10 +63,33 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 | `GET /api/v2/app/webapiVersion` | Full (returns `2.11.4` as plain text) |
 | `GET /api/v2/app/version` | Full (returns `v5.1.4`) |
 | `GET /api/v2/app/buildInfo` | Full |
-| `GET /api/v2/app/preferences` | Full (40+ fields) |
-| `POST /api/v2/app/setPreferences` | Full (form + JSON) |
+| `GET /api/v2/app/preferences` | Partial. Reports effective paths, interface, port, connection limits, encryption, DHT and transport settings. Unsupported fields can still be placeholders. |
+| `POST /api/v2/app/setPreferences` | Partial (form + JSON). See `Update` in `src/daemon/preferences.zig` for supported fields. |
 | `GET /api/v2/app/defaultSavePath` | Full |
 | `POST /api/v2/app/shutdown` | Full (optional `timeout` param) |
+
+### Log
+
+`GET /api/v2/log/main` requires an authenticated session. It returns the last
+32 status entries in chronological order. Each has an integer `id`, a
+`timestamp` in Unix seconds, a numeric `type` and a text `message`.
+Varuna currently publishes two kinds of [DNS binding events](bind-settings.md#dns).
+
+- A warning (type 4) when the system resolver cannot enforce a configured
+  torrent interface or source address, at startup or after a live change.
+- An informational message (type 2) when the last binding is removed. If a
+  source address remains, the warning is updated with that address instead.
+
+Set `normal`, `info`, `warning` or `critical` to `false` to exclude that level.
+All default to `true`. Pass `last_known_id` to receive only entries with a
+greater ID. For example, `/api/v2/log/main?last_known_id=5` returns entries
+after ID 5, including removal messages. IDs begin at zero on each daemon start.
+Request the full history after reconnecting. Polling does not create entries.
+
+This is a bounded history. An old warning can remain after it clears. See
+[active warnings in the native API proposal](native-api.md#show-active-warnings-and-explain-dns-routing).
+Other daemon output stays on stderr. The peer log remains empty.
+See [implementation and test notes](../progress-reports/2026-12-25-webapi-status-log.md).
 
 ### Transfer
 | Endpoint | Status |
@@ -81,16 +110,17 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 | Endpoint | Status |
 |---|---|
 | `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data). Varuna extension: `error_msg` says why a torrent is in the `error` state (empty otherwise); also in `/sync/maindata` |
-| `POST /api/v2/torrents/add` | Full (multipart + raw, newline-separated magnet and HTTP(S) `.torrent` URLs via `urls`). A magnet link may have a v1 hash (`btih`), a v2 hash (`btmh`), or both. The `hash` of a hybrid torrent is its v1 hash, unless its link had only the v2 hash; qBittorrent always shows the start of the v2 hash. `infohash_v1`, `infohash_v2` and `magnet_uri` are as in qBittorrent |
-| `POST /api/v2/torrents/delete` | Full (with --delete-files) |
+| `POST /api/v2/torrents/add` | Partial. Accepts multipart, raw, magnet and HTTP(S) URLs. See [ignored options](#not-in-the-check). A magnet link can have a v1 hash (`btih`), a v2 hash (`btmh`), or both. For a hybrid torrent, `hash` is the v1 hash unless the link had only a v2 hash. qBittorrent uses the start of the v2 hash. |
+| `POST /api/v2/torrents/delete` | With `deleteFiles=false` all files stay. With `true` shared entries stay while another torrent owns them. |
 | `POST /api/v2/torrents/stop`, `pause` | Full |
 | `POST /api/v2/torrents/start`, `resume` | Full; also retries a torrent in the `error` state |
 | `GET /api/v2/torrents/count` | Full |
 | `GET /api/v2/torrents/properties` | Full (scrape-based peers/seeds totals, v2 info-hash, creation_date, qBittorrent-style derived stats) |
 | `GET /api/v2/torrents/files` | Full (index, availability, piece_range) |
-| `GET /api/v2/torrents/trackers` | Full (with msg field) |
+| `GET /api/v2/torrents/trackers` | Public and private [tracker rows](../progress-reports/2026-12-25-tracker-reporting.md) report per-URL tiers, outcomes, messages and counts. Also available with `torrents/info?includeTrackers=true`. |
 | `POST /api/v2/torrents/filePrio` | Full |
 | `POST /api/v2/torrents/setSequentialDownload` | Full |
+| `POST /api/v2/torrents/setShareLimits` | Accepts `ratioLimit` and `seedingTimeLimit` (minutes). The global action can stop the torrent or remove it and keep the files. `max_ratio_act=2` maps to stop, and `3` maps to removal keeping the files. |
 | `POST /api/v2/torrents/setDownloadLimit` | Full |
 | `POST /api/v2/torrents/setUploadLimit` | Full |
 | `GET /api/v2/torrents/downloadLimit` | Full (object from hash to limit) |
@@ -99,7 +129,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 | `GET /api/v2/torrents/webseeds` | Full. Shows the seeds of `url-list` (BEP 19), which varuna downloads from, and those of `httpseeds` (BEP 17), which it does not use. |
 | `POST /api/v2/torrents/toggleFirstLastPiecePrio` | Full |
 | `POST /api/v2/torrents/recheck` | Full |
-| `POST /api/v2/torrents/setLocation` | Full. Starts the move and returns, as in qBittorrent. The path changes when the move is done. For progress and cancellation use `POST /api/v2/varuna/torrents/move` (see [Varuna Extensions](#varuna-extensions) below). |
+| `POST /api/v2/torrents/setLocation` | Starts a move, or changes the planned destination of an incomplete download. A known shared path can give 409. Check torrent status for later conflicts. See [Varuna Extensions](#varuna-extensions). |
 | `POST /api/v2/torrents/setSuperSeeding` | Full |
 | `POST /api/v2/torrents/addTrackers` | Full |
 | `POST /api/v2/torrents/removeTrackers` | Full |
@@ -154,7 +184,7 @@ torrent is present, so partial seeds continue to announce as peers.
 | Endpoint | Status |
 |---|---|
 | `GET /api/v2/sync/maindata` | Full (delta protocol, rid-based, Wyhash change detection) |
-| `GET /api/v2/sync/torrentPeers` | Full (real peer data, speeds, client names) |
+| `GET /api/v2/sync/torrentPeers` | Partial. Two peer connections with the same IP and port can produce a duplicate JSON key. See [simulation seed 1938](../progress-reports/2026-12-25-client-replacement-review.md#follow-up-investigation). |
 
 ## Varuna Extensions
 
@@ -182,15 +212,13 @@ State machine: `created → running → {succeeded, failed, canceled}`.
 Every job is in exactly one state at a time; once a terminal state is
 reached the bookkeeping persists until the operator calls `DELETE`.
 
-The MoveJob state machine first tries `renameat(2)` for each manifest
-file, giving same-filesystem moves the constant-time namespace path.
-Cross-filesystem `EXDEV` falls through to an event-loop copy path that
-opens the source/destination and copies via file -> pipe -> file
-`splice(2)` chunks, followed by destination fsync, source unlink, and
-parent-directory fsync. `copy_file_range(2)` is intentionally not used
-on the io_uring backend today because Linux exposes no native io_uring
-opcode for it; a backend-owned threadpool version is only a future
-profiling-driven option.
+Varuna checks every destination before moving the first file. It then uses
+a no-replace rename for each file on the same filesystem. For `EXDEV`, it
+copies to an exclusively created staging file, syncs it, publishes with
+the same no-replace rule and syncs the destination directory before removing
+the source. A late collision leaves the conflicting source and destination
+intact. Earlier files may already have moved. See [recovery and retry
+options](../progress-reports/2026-12-25-move-collisions.md).
 
 ## Derived Values
 
@@ -216,7 +244,7 @@ These endpoints do nothing useful yet but could be added if there is demand.
 
 | Endpoint | Notes |
 |---|---|
-| `/api/v2/log/*` | Always an empty list. varuna logs to stderr. |
+| `/api/v2/log/peers` | Always an empty list. The [main log](#log) carries selected status events. |
 | `/api/v2/torrentcreator/*`, `/api/v2/app/getDirectoryContent`, `/api/v2/app/sendTestEmail` | 404. |
 
 ## Error Handling for Unknown Paths

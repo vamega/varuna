@@ -9,10 +9,51 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 - Client ingestion supports `.torrent` files and magnet links (BEP 9).
 - DHT, PEX, LSD, uTP, and MSE are in scope for the daemon.
 - The primary runtime is a Linux daemon with a shared `io_uring` event loop and a qBittorrent-compatible WebAPI.
+- Existing rTorrent users can move to Varuna's TUI, CLI and WebAPI. Implementing rTorrent XML-RPC or SCGI is outside the compatibility target.
 - Hot-path daemon I/O stays on `io_uring`; blocking SQLite work remains off the event-loop thread.
 - Private-tracker correctness and compatibility still take priority over feature breadth.
 
 ## Decision Entries
+
+### 2026-12-25 Keep safety rules in the daemon
+
+All clients share the same ownership checks for [deletion](progress-reports/2026-12-25-cross-seed-file-ownership.md)
+and [relocation](progress-reports/2026-12-25-move-collisions.md). The daemon
+protects a shared directory entry, lets a separate hard link go, and publishes
+each moved file without replacing an existing name. An interrupted move
+can span two directories. [Incomplete downloads](progress-reports/2026-12-25-incomplete-downloads.md)
+reuse that recovery path.
+
+The WebAPI keeps the qBittorrent response shapes. Keep richer outcomes,
+individual tracker histories and setting origins in the daemon. A saved API
+change wins over an explicit TOML field, which wins over the default.
+The [native API catalog](docs/native-api.md) leaves the transport open.
+Automatic router port forwarding is [deferred](docs/future-features.md#native-management-and-optional-port-forwarding).
+
+Only explicitly selected operator messages go into the authenticated
+[WebAPI log](docs/api-compatibility.md#log). Raw stderr can include tracker
+passkeys and other private data. Keep a bounded history in memory and make
+current warnings a separate [native API use case](docs/native-api.md#show-active-warnings-and-explain-dns-routing).
+
+The Linux event loop owns a [bounded file pool](progress-reports/2026-12-25-data-file-pool.md).
+An in-flight operation pins its descriptor. Dirty data must cross a sync
+barrier before eviction can count as a successful flush. Bulk queue changes
+apply each torrent's persistence rules and reconcile the ordered queue once.
+
+### 2026-12-25 Count finished intervals for seeding limits
+
+Follow [qBittorrent 5.1.4](https://github.com/qbittorrent/qBittorrent/blob/release-5.1.4/src/base/bittorrent/torrentimpl.cpp#L913-L916)
+and use the [libtorrent definition of finished duration](https://www.libtorrent.org/reference-Torrent_Status.html).
+Count elapsed time while all wanted pieces are available, including idle and
+selective seeds. Keep the first completion date separate. Force start suspends
+automatic share-limit actions while the counter continues.
+
+Use a monotonic clock within a run and the existing whole seconds in the
+resume DB between runs. Save at each exit from seeding and on shutdown.
+Stagger checkpoints across five minutes by info hash so a restart of many
+idle seeds does not make them all write on the same pass. After a crash, the
+last unsaved interval is lost. Guessing it from the wall clock would charge
+the torrent for time offline and could trigger early removal.
 
 ### 2026-12-25 — Share llhttp between the client and WebAPI
 

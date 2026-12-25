@@ -207,6 +207,14 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [docs/utp-packet-pool-plan.md](docs/utp-packet-pool-plan.md) - uTP packet-pool, resend-limit, and high-speed transfer memory plan
 - [docs/dht-bep52-plan.md](docs/dht-bep52-plan.md) - planning/follow-up context; check [STATUS.md](STATUS.md) before assuming items are still pending
 - [docs/api-compatibility.md](docs/api-compatibility.md) - endpoint coverage, placeholders, unsupported endpoints
+- [Client replacement review](progress-reports/2026-12-25-client-replacement-review.md) - qBittorrent and rTorrent trials, file safety, private trackers and migration gaps
+- [Private tracker isolation](progress-reports/2026-12-25-private-tracker-isolation.md) and [seeding time](progress-reports/2026-12-25-seeding-time.md) - failover and elapsed time across restarts
+- [Seedbox performance](progress-reports/2026-12-25-seedbox-performance.md) - descriptor limits, bulk queue changes, polling and memory
+- [File ownership](progress-reports/2026-12-25-cross-seed-file-ownership.md), [move collisions](progress-reports/2026-12-25-move-collisions.md) and [incomplete downloads](progress-reports/2026-12-25-incomplete-downloads.md) - sharing and storage recovery
+- [Saved preferences](progress-reports/2026-12-25-saved-preferences.md), [effective values](progress-reports/2026-12-25-effective-webapi-preferences.md) and [live peer networking](progress-reports/2026-12-25-live-peer-network.md) - WebAPI settings and restart behavior
+- [System DNS warning](progress-reports/2026-12-25-system-dns-warning.md) and [WebAPI log](progress-reports/2026-12-25-webapi-status-log.md) - VPN binding at startup and after interface changes
+- [Tracker reporting](progress-reports/2026-12-25-tracker-reporting.md) - per-URL announce and scrape results
+- [Data file pool](progress-reports/2026-12-25-data-file-pool.md) and [bulk queue operations](progress-reports/2026-12-25-bulk-queue-operations.md) - descriptor budget and queue measurements
 - [docs/whole-daemon-simulation.md](docs/whole-daemon-simulation.md) - whole daemons on virtual time: what must and must not happen, how to repeat a seed, known bugs
 - [docs/sim-test-setup.md](docs/sim-test-setup.md) - sim test API requirements (Phase 0 smart-ban / `EventLoopOf(SimIO)` baseline)
 - [docs/multi-source-test-setup.md](docs/multi-source-test-setup.md) - Phase 2A multi-source piece assembly + Phase 2B smart-ban Phase 1-2 test API surface
