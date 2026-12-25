@@ -23,6 +23,33 @@ time removal of stopped torrents without deleting files.
 See [seedbox measurements and next experiments](../progress-reports/2026-12-25-seedbox-performance.md)
 for bulk removal and API polling results and the limits of earlier timings.
 
+### WebAPI polling
+
+In `nix develop .#performance-tools` on Linux, run
+
+```sh
+zig build perf-large-install -Doptimize=fast -Dtls=system_boringssl -- \
+  --poll 21 --torrents 4000 --pieces 1500 --batch 40 --trackers 1
+```
+
+`--poll N` creates sparse zero-filled files, skips checking and waits for
+all torrents to seed. The daemon disables tracker traffic. `--trackers`
+sets the number of shared URLs per torrent from 0 to 32. Use 512 and 513
+torrents to cross the sync walk's per-pass budget. Set `VARUNA_PROGRAM`
+to the absolute path of another daemon to use the same driver on both builds.
+
+Each case uses persistent loopback connections, three warmups and N timed
+requests. The driver checks the initial sync and tracker counts, uses the
+last response ID for each client and checks which torrents changed. It
+times sending the request through reading the body. Mutations and JSON
+checks are outside that interval. Reported CPU time is the change in the
+daemon main thread's `/proc/PID/schedstat` runtime. It includes other work
+on that thread during the request. Very short requests can finish before
+the kernel updates the sample, so a reported zero can mean the time was
+too short to measure. The three-client result measures the
+whole group, from sending the first request through reading the last reply.
+See [results and limitations](../progress-reports/2026-12-25-webapi-polling.md).
+
 ## Prerequisites
 
 These tools are external Linux packages, not Zig dependencies. The helper steps in `build.zig` expect the following binaries to be present on the host:

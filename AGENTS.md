@@ -219,6 +219,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Client replacement review](progress-reports/2026-12-25-client-replacement-review.md) - qBittorrent and rTorrent trials, file safety, private trackers and migration gaps
 - [Private tracker isolation](progress-reports/2026-12-25-private-tracker-isolation.md) and [seeding time](progress-reports/2026-12-25-seeding-time.md) - failover and elapsed time across restarts
 - [Seedbox performance](progress-reports/2026-12-25-seedbox-performance.md) - descriptor limits, bulk queue changes, polling and memory
+- [WebAPI polling](progress-reports/2026-12-25-webapi-polling.md) - response latency, CPU costs, incremental accounting and follow-up measurements
 - [File ownership](progress-reports/2026-12-25-cross-seed-file-ownership.md), [move collisions](progress-reports/2026-12-25-move-collisions.md) and [incomplete downloads](progress-reports/2026-12-25-incomplete-downloads.md) - sharing and storage recovery
 - [Saved preferences](progress-reports/2026-12-25-saved-preferences.md), [effective values](progress-reports/2026-12-25-effective-webapi-preferences.md) and [live peer networking](progress-reports/2026-12-25-live-peer-network.md) - WebAPI settings and restart behavior
 - [System DNS warning](progress-reports/2026-12-25-system-dns-warning.md) and [WebAPI log](progress-reports/2026-12-25-webapi-status-log.md) - VPN binding at startup and after interface changes

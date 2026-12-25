@@ -1,6 +1,6 @@
 //! `zig build perf-large-install`: adds many small torrents to a running daemon
-//! and asks for the lists that a client shows. A prober asks for the version all
-//! the time, so its slowest answer is the longest pause of the event loop.
+//! and asks for the lists that a client shows. A version probe measures
+//! responsiveness during setup and stops before the timed polling cases.
 
 const std = @import("std");
 const Shell = @import("shell.zig");
@@ -12,14 +12,16 @@ const sync = @import("sync_compat");
 const fs = @import("fs_compat");
 
 const usage_text =
-    \\usage: zig build perf-large-install -Doptimize=ReleaseFast [-- options]
+    \\usage: zig build perf-large-install -Doptimize=fast [-- options]
     \\  --torrents N   torrents to add (default 10000)
     \\  --batch N      torrents in one request (default 1)
     \\  --stopped      add them stopped, so that no file is created
     \\  --queueing     let the queue hold back all but a few
-    \\  --pieces N     pieces of each torrent (default 1); its data is not created
+    \\  --pieces N     pieces of each torrent (default 1)
     \\  --existing     create the data first, and measure until all torrents seed
     \\  --skip-checking  with --existing: add them without a check
+    \\  --poll N       measure N polls per case on sparse idle seeds instead
+    \\  --trackers N   shared tracker URLs per torrent (0 to 32, default 1)
     \\  --wait-seconds N  time to wait for every torrent after add (default 120)
     \\
 ;
@@ -33,6 +35,8 @@ const Options = struct {
     existing: bool = false,
     skip_checking: bool = false,
     wait_seconds: u32 = 120,
+    polls: u16 = 0,
+    trackers: u8 = 1,
 };
 
 pub fn run(shell: *Shell, args: []const []const u8) !void {
@@ -48,6 +52,16 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
             options.skip_checking = true;
         } else if (std.mem.eql(u8, args[i], "--queueing")) {
             options.queueing = true;
+        } else if (has_value and std.mem.eql(u8, args[i], "--poll")) {
+            i += 1;
+            options.polls = try std.fmt.parseInt(u16, args[i], 10);
+            if (options.polls == 0) return error.InvalidArgument;
+            options.existing = true;
+            options.skip_checking = true;
+        } else if (has_value and std.mem.eql(u8, args[i], "--trackers")) {
+            i += 1;
+            options.trackers = try std.fmt.parseInt(u8, args[i], 10);
+            if (options.trackers > 32) return error.InvalidArgument;
         } else if (has_value and std.mem.eql(u8, args[i], "--torrents")) {
             i += 1;
             options.torrents = try std.fmt.parseInt(usize, args[i], 10);
@@ -66,6 +80,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         }
     }
     if (options.batch == 0 or options.pieces == 0 or options.wait_seconds == 0) return error.InvalidArgument;
+    if (options.polls > 0 and options.torrents == 0) return error.InvalidArgument;
     // A torrent of many pieces would fill the disk.
     if (options.pieces > 1 and !options.stopped and !options.existing) return error.InvalidArgument;
     if (options.skip_checking and !options.existing) return error.InvalidArgument;
@@ -91,10 +106,7 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
 
     var prober: Prober = .{ .client = .{ .port = node.config.ports.api, .cookie = cookie } };
     const probing = try std.Thread.spawn(.{}, Prober.run, .{&prober});
-    defer {
-        prober.stop.store(true, .release);
-        probing.join();
-    }
+    defer if (!prober.stop.swap(true, .acq_rel)) probing.join();
     var client: Client = .{ .port = node.config.ports.api, .cookie = cookie };
     defer client.deinit();
 
@@ -121,6 +133,14 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     try waitForTorrents(shell.allocator, &client, options, true);
     phase.end(if (options.existing) "until all seed" else "until all reach the expected state", client.body.items.len);
     printFdUsage(&node, "after settling");
+
+    if (options.polls != 0) {
+        // A competing client would be charged to the CPU time of the poll.
+        prober.stop.store(true, .release);
+        probing.join();
+        try @import("polling.zig").measure(shell, &node, &client, options.polls, options.torrents, options.trackers);
+        return waitForTorrents(shell.allocator, &client, options, false);
+    }
 
     phase = .begin(&prober);
     thread.sleep(5 * std.time.ns_per_s);
@@ -373,7 +393,7 @@ const Prober = struct {
 };
 
 /// Keeps one connection open, as browsers do.
-const Client = struct {
+pub const Client = struct {
     const net = @import("net_compat");
     const posix = @import("posix_compat");
     const allocator = std.heap.smp_allocator;
@@ -385,7 +405,7 @@ const Client = struct {
     body: std.ArrayList(u8) = .empty,
     in: std.ArrayList(u8) = .empty,
 
-    fn deinit(self: *Client) void {
+    pub fn deinit(self: *Client) void {
         self.close();
         self.body.deinit(allocator);
         self.in.deinit(allocator);
@@ -397,7 +417,12 @@ const Client = struct {
         self.in.clearRetainingCapacity();
     }
 
-    fn send(self: *Client, method: []const u8, path: []const u8, content_type: []const u8, body: []const u8) !void {
+    pub fn send(self: *Client, method: []const u8, path: []const u8, content_type: []const u8, body: []const u8) !void {
+        try self.request(method, path, content_type, body);
+        try self.receive();
+    }
+
+    pub fn request(self: *Client, method: []const u8, path: []const u8, content_type: []const u8, body: []const u8) !void {
         self.body.clearRetainingCapacity();
         errdefer self.close();
         if (self.fd < 0) {
@@ -406,12 +431,15 @@ const Client = struct {
             try posix.connect(self.fd, &address.any, address.getOsSockLen());
         }
         // In one piece, or the kernel holds back the body for 40 ms.
-        const request = try std.fmt.allocPrint(allocator, "{s} {s} HTTP/1.1\r\nHost: varuna\r\nCookie: {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{
+        const message = try std.fmt.allocPrint(allocator, "{s} {s} HTTP/1.1\r\nHost: varuna\r\nCookie: {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{
             method, path, self.cookie, content_type, body.len, body,
         });
-        defer allocator.free(request);
-        try self.sendAll(request);
+        defer allocator.free(message);
+        try self.sendAll(message);
+    }
 
+    pub fn receive(self: *Client) !void {
+        errdefer self.close();
         const end = while (true) {
             if (std.mem.indexOf(u8, self.in.items, "\r\n\r\n")) |end| break end + 4;
             try self.read();
@@ -427,7 +455,7 @@ const Client = struct {
             try self.takeBody(try std.fmt.parseInt(usize, std.mem.sliceTo(headers[start..], '\r'), 10));
         }
         if (!std.mem.startsWith(u8, headers, "HTTP/1.1 200")) {
-            std.debug.print("  {s}: {s} {s}\n", .{ path, headers[0..@min(headers.len, 30)], self.body.items[0..@min(self.body.items.len, 200)] });
+            std.debug.print("  {s} {s}\n", .{ headers[0..@min(headers.len, 30)], self.body.items[0..@min(self.body.items.len, 200)] });
             return error.RequestFailed;
         }
     }
@@ -478,6 +506,14 @@ fn dataSize(options: Options) usize {
 
 /// The files of all torrents have the same bytes under other names.
 fn writeFiles(shell: *Shell, dir: []const u8, options: Options) !void {
+    if (options.polls > 0) {
+        for (0..options.torrents) |i| {
+            var file = try fs.cwd().createFile(try shell.fmt("{s}/" ++ name_format, .{ dir, i }), .{});
+            defer file.close();
+            try file.setEndPos(dataSize(options));
+        }
+        return;
+    }
     const bytes = try shell.allocator.alloc(u8, dataSize(options));
     defer shell.allocator.free(bytes);
     @memset(bytes, 'd');
@@ -503,14 +539,23 @@ fn addBody(allocator: std.mem.Allocator, first: usize, count: usize, options: Op
     if (options.skip_checking) try w.print("--{s}\r\nContent-Disposition: form-data; name=\"skip_checking\"\r\n\r\ntrue\r\n", .{boundary});
     var whole: [20]u8 = undefined;
     var last: [20]u8 = undefined;
-    const data: [piece_length]u8 = @splat('d');
+    const data: [piece_length]u8 = @splat(if (options.polls > 0) 0 else 'd');
     std.crypto.hash.Sha1.hash(&data, &whole, .{});
     std.crypto.hash.Sha1.hash(data[0..100], &last, .{});
     for (first..first + count) |i| {
         try w.print("--{s}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"{d}.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n", .{ boundary, i });
         const tracker = "https://tracker.example.org/0123456789abcdef0123456789abcdef/announce";
-        try w.print("d8:announce{d}:{s}4:infod6:lengthi{d}e4:name48:" ++ name_format ++ "12:piece lengthi{d}e6:pieces{d}:", .{
-            tracker.len, tracker, dataSize(options), i, piece_length, options.pieces * 20,
+        try w.writeByte('d');
+        if (options.trackers > 0) try w.print("8:announce{d}:{s}", .{ tracker.len, tracker });
+        if (options.trackers > 1) {
+            try w.writeAll("13:announce-listll");
+            for (1..options.trackers) |index| {
+                try w.print("{d}:{s}{d:0>2}", .{ tracker.len + 2, tracker, index });
+            }
+            try w.writeAll("ee");
+        }
+        try w.print("4:infod6:lengthi{d}e4:name48:" ++ name_format ++ "12:piece lengthi{d}e6:pieces{d}:", .{
+            dataSize(options), i, piece_length, options.pieces * 20,
         });
         for (1..options.pieces) |_| try w.writeAll(&whole);
         try w.writeAll(&last);
@@ -518,6 +563,26 @@ fn addBody(allocator: std.mem.Allocator, first: usize, count: usize, options: Op
     }
     try w.writeAll("--" ++ boundary ++ "--\r\n");
     return out.toOwnedSlice();
+}
+
+test {
+    _ = @import("polling.zig");
+}
+
+test "polling fixture uses the chosen tracker count and hashes sparse data" {
+    const a = std.testing.allocator;
+    const zeros: [piece_length]u8 = @splat(0);
+    var hashes: [40]u8 = undefined;
+    std.crypto.hash.Sha1.hash(&zeros, hashes[0..20], .{});
+    std.crypto.hash.Sha1.hash(zeros[0..100], hashes[20..40], .{});
+    for ([_]u8{ 0, 1, 8, 32 }) |n| {
+        const body = try addBody(a, 0, 1, .{ .pieces = 2, .polls = 1, .trackers = n, .skip_checking = true });
+        defer a.free(body);
+        try std.testing.expectEqual(n, std.mem.count(u8, body, "https://tracker.example.org/"));
+        const pieces = "6:pieces40:";
+        const start = (std.mem.indexOf(u8, body, pieces) orelse return error.MissingPieces) + pieces.len;
+        try std.testing.expectEqualSlices(u8, &hashes, body[start..][0..40]);
+    }
 }
 
 test "a request holds torrents that a daemon can read" {
