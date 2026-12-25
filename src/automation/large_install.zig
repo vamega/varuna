@@ -20,6 +20,7 @@ const usage_text =
     \\  --pieces N     pieces of each torrent (default 1); its data is not created
     \\  --existing     create the data first, and measure until all torrents seed
     \\  --skip-checking  with --existing: add them without a check
+    \\  --wait-seconds N  time to wait for every torrent after add (default 120)
     \\
 ;
 
@@ -31,6 +32,7 @@ const Options = struct {
     queueing: bool = false,
     existing: bool = false,
     skip_checking: bool = false,
+    wait_seconds: u32 = 120,
 };
 
 pub fn run(shell: *Shell, args: []const []const u8) !void {
@@ -55,12 +57,15 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         } else if (has_value and std.mem.eql(u8, args[i], "--pieces")) {
             i += 1;
             options.pieces = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (has_value and std.mem.eql(u8, args[i], "--wait-seconds")) {
+            i += 1;
+            options.wait_seconds = try std.fmt.parseInt(u32, args[i], 10);
         } else {
             std.debug.print("unknown argument: {s}\n{s}", .{ args[i], usage_text });
             return error.InvalidArgument;
         }
     }
-    if (options.batch == 0 or options.pieces == 0) return error.InvalidArgument;
+    if (options.batch == 0 or options.pieces == 0 or options.wait_seconds == 0) return error.InvalidArgument;
     // A torrent of many pieces would fill the disk.
     if (options.pieces > 1 and !options.stopped and !options.existing) return error.InvalidArgument;
     if (options.skip_checking and !options.existing) return error.InvalidArgument;
@@ -79,6 +84,8 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     defer node.stop();
     if (options.existing) try writeFiles(shell, node.data_dir, options);
     try node.start();
+    printFdUsage(&node, "before adding torrents");
+    errdefer printFdUsage(&node, "on failure");
     if (options.queueing) try node.post("/api/v2/app/setPreferences", "json={\"queueing_enabled\":true}");
     const cookie = try shell.fmt("SID={s}", .{node.sid});
 
@@ -108,29 +115,12 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
         added += count;
     }
     phase.end("add", 0);
-    if (options.existing) {
-        phase = .begin(&prober);
-        while (true) : (thread.sleep(100 * std.time.ns_per_ms)) {
-            try client.send("GET", "/api/v2/torrents/info", "", "");
-            const reply = client.body.items;
-            if (std.mem.indexOf(u8, reply, "\"error\"") != null) return error.TorrentFailed;
-            if (std.mem.count(u8, reply, "\"state\":\"stalledUP\"") == options.torrents) break;
-        }
-        phase.end("until all seed", client.body.items.len);
-    }
     std.debug.print("  slowest request: {d:.1} ms\n", .{slowest_add * 1000});
 
-    if (!options.stopped and !options.queueing and !options.existing) {
-        phase = .begin(&prober);
-        const last = try shell.fmt("/api/v2/torrents/info?hashes={x}", .{&try infoHash(shell.allocator, options.torrents - 1, options)});
-        while (true) : (thread.sleep(50 * std.time.ns_per_ms)) {
-            try client.send("GET", last, "", "");
-            const reply = client.body.items;
-            if (std.mem.indexOf(u8, reply, "\"state\"") == null) return error.TorrentNotAdded;
-            if (std.mem.indexOf(u8, reply, "\"queued") == null and std.mem.indexOf(u8, reply, "\"checking") == null) break;
-        }
-        phase.end("until the last one runs", 0);
-    }
+    phase = .begin(&prober);
+    try waitForTorrents(shell.allocator, &client, options, true);
+    phase.end(if (options.existing) "until all seed" else "until all reach the expected state", client.body.items.len);
+    printFdUsage(&node, "after settling");
 
     phase = .begin(&prober);
     thread.sleep(5 * std.time.ns_per_s);
@@ -155,10 +145,169 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     phase.end("35 s without a request", 0);
     std.debug.print("  CPU: {d:.1} % of a core\n", .{(try perf_history.cpuSeconds(shell, &node) - cpu_before) / 35 * 100});
     std.debug.print("memory: {d:.0} MiB, at most {d:.0} MiB\n", .{ try perf_history.statusMib(shell, &node, "VmRSS:"), try perf_history.statusMib(shell, &node, "VmHWM:") });
+    try waitForTorrents(shell.allocator, &client, options, false);
+    printFdUsage(&node, "after the idle measurement");
 
     const begin = Shell.nowSeconds();
     node.stop();
     std.debug.print("exit: {d:.2} s\n", .{Shell.nowSeconds() - begin});
+}
+
+const TorrentState = enum {
+    downloading,
+    stalledDL,
+    forcedDL,
+    uploading,
+    stalledUP,
+    forcedUP,
+    queuedDL,
+    queuedUP,
+    stoppedDL,
+    stoppedUP,
+    checkingDL,
+    checkingUP,
+    metaDL,
+    forcedMetaDL,
+    moving,
+    @"error",
+    missingFiles,
+    unknown,
+
+    fn ready(self: TorrentState, options: Options) bool {
+        return switch (self) {
+            .uploading, .stalledUP, .forcedUP => !options.stopped,
+            .downloading, .stalledDL, .forcedDL => !options.stopped and !options.existing,
+            .stoppedDL, .stoppedUP => options.stopped,
+            .queuedDL, .queuedUP => options.queueing and !options.stopped,
+            else => false,
+        };
+    }
+};
+
+const Torrent = struct {
+    name: []const u8,
+    state: TorrentState,
+    error_msg: []const u8 = "",
+};
+
+const TorrentCounts = struct {
+    states: std.EnumArray(TorrentState, usize) = .initFill(0),
+    total: usize = 0,
+    ready: usize = 0,
+    failures: usize = 0,
+    first_failure: ?Torrent = null,
+
+    fn read(allocator: std.mem.Allocator, rows: []const Torrent, options: Options) !TorrentCounts {
+        var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, options.torrents);
+        defer seen.deinit(allocator);
+        var counts: TorrentCounts = .{};
+        for (rows) |torrent| {
+            if (!std.mem.startsWith(u8, torrent.name, name_prefix)) return error.UnexpectedTorrent;
+            const suffix = torrent.name[name_prefix.len..];
+            if (suffix.len != 9) return error.UnexpectedTorrent;
+            for (suffix) |digit| if (!std.ascii.isDigit(digit)) return error.UnexpectedTorrent;
+            const index = try std.fmt.parseInt(usize, suffix, 10);
+            if (index >= options.torrents) return error.UnexpectedTorrent;
+            if (seen.isSet(index)) return error.DuplicateTorrent;
+            seen.set(index);
+            counts.total += 1;
+            counts.states.getPtr(torrent.state).* += 1;
+            counts.ready += @intFromBool(torrent.state.ready(options));
+            switch (torrent.state) {
+                .@"error", .missingFiles, .unknown => {
+                    counts.failures += 1;
+                    if (counts.first_failure == null) counts.first_failure = torrent;
+                },
+                else => {},
+            }
+        }
+        return counts;
+    }
+
+    fn print(counts: TorrentCounts, options: Options) void {
+        std.debug.print("torrents: {d}/{d} listed, {d} ready, {d} failed", .{
+            counts.total, options.torrents, counts.ready, counts.failures,
+        });
+        var states = counts.states;
+        var state_iterator = states.iterator();
+        while (state_iterator.next()) |entry| {
+            if (entry.value.* != 0) std.debug.print(", {s}={d}", .{ @tagName(entry.key), entry.value.* });
+        }
+        std.debug.print("\n", .{});
+        if (counts.first_failure) |failure| {
+            std.debug.print("  first failure: {s}, {s}: {s}\n", .{ failure.name, @tagName(failure.state), failure.error_msg });
+        }
+    }
+};
+
+fn waitForTorrents(allocator: std.mem.Allocator, client: *Client, options: Options, wait: bool) !void {
+    const deadline = Shell.nowSeconds() + @as(f64, @floatFromInt(options.wait_seconds));
+    while (true) : (thread.sleep(100 * std.time.ns_per_ms)) {
+        try client.send("GET", "/api/v2/torrents/info", "", "");
+        const parsed = try std.json.parseFromSlice([]const Torrent, allocator, client.body.items, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const counts = try TorrentCounts.read(allocator, parsed.value, options);
+        if (counts.failures != 0) {
+            counts.print(options);
+            return error.TorrentFailed;
+        }
+        if (counts.total == options.torrents and counts.ready == options.torrents) {
+            counts.print(options);
+            return;
+        }
+        if (!wait or Shell.nowSeconds() >= deadline) {
+            counts.print(options);
+            return if (counts.total != options.torrents) error.TorrentNotAdded else error.TorrentNotReady;
+        }
+    }
+}
+
+const FdLimits = struct {
+    soft: []const u8,
+    hard: []const u8,
+
+    fn parse(contents: []const u8) ?FdLimits {
+        var lines = std.mem.splitScalar(u8, contents, '\n');
+        const label = "Max open files";
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, label)) continue;
+            var fields = std.mem.tokenizeAny(u8, line[label.len..], " \t");
+            return .{ .soft = fields.next() orelse return null, .hard = fields.next() orelse return null };
+        }
+        return null;
+    }
+};
+
+fn printFdUsage(node: *const Node, when: []const u8) void {
+    if (@import("builtin").os.tag != .linux) return;
+    const pid = node.process.?.child.id orelse return;
+    const count = fdCount(pid) catch |err| {
+        std.debug.print("file descriptors ({s}): unavailable ({t})\n", .{ when, err });
+        return;
+    };
+    var buf: [4096]u8 = undefined;
+    if (fdLimits(pid, &buf)) |limits| {
+        std.debug.print("file descriptors ({s}): {d} open, limits {s} soft / {s} hard\n", .{ when, count, limits.soft, limits.hard });
+    } else |err| {
+        std.debug.print("file descriptors ({s}): {d} open, limits unavailable ({t})\n", .{ when, count, err });
+    }
+}
+
+fn fdCount(pid: std.os.linux.pid_t) !usize {
+    var path: [64]u8 = undefined;
+    var dir = try fs.cwd().openDir(try std.fmt.bufPrint(&path, "/proc/{d}/fd", .{pid}), .{ .iterate = true });
+    defer dir.close();
+    var entries = dir.iterate();
+    var count: usize = 0;
+    while (try entries.next()) |_| count += 1;
+    return count;
+}
+
+fn fdLimits(pid: std.os.linux.pid_t, buf: []u8) !FdLimits {
+    var path: [64]u8 = undefined;
+    var file = try fs.cwd().openFile(try std.fmt.bufPrint(&path, "/proc/{d}/limits", .{pid}), .{});
+    defer file.close();
+    return FdLimits.parse(buf[0..try file.readAll(buf)]) orelse error.OpenFileLimitUnavailable;
 }
 
 /// In seconds. A person does not notice less.
@@ -342,7 +491,8 @@ fn writeFiles(shell: *Shell, dir: []const u8, options: Options) !void {
     }
 }
 
-const name_format = "Some.Linux.Distribution.2026.12.x86_64.{d:0>9}";
+const name_prefix = "Some.Linux.Distribution.2026.12.x86_64.";
+const name_format = name_prefix ++ "{d:0>9}";
 
 /// The request that adds the torrents `first` to `first + count`.
 fn addBody(allocator: std.mem.Allocator, first: usize, count: usize, options: Options) ![]u8 {
@@ -370,16 +520,6 @@ fn addBody(allocator: std.mem.Allocator, first: usize, count: usize, options: Op
     return out.toOwnedSlice();
 }
 
-/// Of one torrent that `addBody` makes.
-fn infoHash(allocator: std.mem.Allocator, index: usize, options: Options) ![20]u8 {
-    const body = try addBody(allocator, index, 1, options);
-    defer allocator.free(body);
-    const start = std.mem.indexOf(u8, body, "4:infod").? + "4:info".len;
-    var hash: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(body[start .. std.mem.lastIndexOf(u8, body, "ee\r\n").? + 1], &hash, .{});
-    return hash;
-}
-
 test "a request holds torrents that a daemon can read" {
     const allocator = std.testing.allocator;
     const body = try addBody(allocator, 7, 2, .{ .pieces = 3 });
@@ -389,4 +529,47 @@ test "a request holds torrents that a daemon can read" {
     try std.testing.expectEqual(torrent.len, std.mem.lastIndexOf(u8, torrent, "ee").? + 2);
     try std.testing.expect(std.mem.indexOf(u8, torrent, "4:name48:Some.Linux.Distribution.2026.12.x86_64.000000007") != null);
     try std.testing.expectEqual(48, "Some.Linux.Distribution.2026.12.x86_64.000000007".len);
+}
+
+test "a large install catches failure when the final torrent is ready" {
+    const allocator = std.testing.allocator;
+    const rows = [_]Torrent{
+        .{ .name = name_prefix ++ "000000000", .state = .@"error", .error_msg = "ProcessFdQuotaExceeded" },
+        .{ .name = name_prefix ++ "000000001", .state = .stalledDL },
+    };
+    const counts = try TorrentCounts.read(allocator, &rows, .{ .torrents = 2 });
+    try std.testing.expectEqual(2, counts.total);
+    try std.testing.expectEqual(1, counts.ready);
+    try std.testing.expectEqual(1, counts.failures);
+    try std.testing.expectEqualStrings("ProcessFdQuotaExceeded", counts.first_failure.?.error_msg);
+}
+
+test "a large install rejects repeated or unrelated rows" {
+    const allocator = std.testing.allocator;
+    const first: Torrent = .{ .name = name_prefix ++ "000000000", .state = .stalledDL };
+    try std.testing.expectError(error.DuplicateTorrent, TorrentCounts.read(allocator, &.{ first, first }, .{ .torrents = 2 }));
+    const unrelated: Torrent = .{ .name = name_prefix ++ "000000002", .state = .stalledDL };
+    try std.testing.expectError(error.UnexpectedTorrent, TorrentCounts.read(allocator, &.{ first, unrelated }, .{ .torrents = 2 }));
+}
+
+test "large install modes expect distinct states" {
+    try std.testing.expect(TorrentState.stalledDL.ready(.{}));
+    try std.testing.expect(!TorrentState.queuedDL.ready(.{}));
+    try std.testing.expect(TorrentState.queuedDL.ready(.{ .queueing = true }));
+    try std.testing.expect(!TorrentState.checkingDL.ready(.{ .queueing = true }));
+    try std.testing.expect(TorrentState.stoppedDL.ready(.{ .stopped = true }));
+    try std.testing.expect(!TorrentState.stalledUP.ready(.{ .stopped = true }));
+    try std.testing.expect(!TorrentState.stalledDL.ready(.{ .existing = true }));
+    try std.testing.expect(TorrentState.stalledUP.ready(.{ .existing = true }));
+}
+
+test "descriptor limits retain an unlimited hard limit" {
+    const limits = FdLimits.parse(
+        "Limit                    Soft Limit           Hard Limit           Units\n" ++
+            "Max core file size       0                    unlimited            bytes\n" ++
+            "Max open files           1024                 unlimited            files\n",
+    ).?;
+    try std.testing.expectEqualStrings("1024", limits.soft);
+    try std.testing.expectEqualStrings("unlimited", limits.hard);
+    try std.testing.expectEqual(null, FdLimits.parse("Max open files"));
 }

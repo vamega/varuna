@@ -3508,6 +3508,12 @@
         .new = "defer self.busy_next = 0;",
     },
     .{
+        .name = "large-install-misses-torrent-failures",
+        .file = "src/automation/large_install.zig",
+        .old = "counts.failures += 1;",
+        .new = "counts.failures += 0;",
+    },
+    .{
         .name = "pooled-write-ignores-file-identity",
         .file = "src/io/data_files.zig",
         .old = "if (!self.entry(key).identity.matches(h.info)) {",

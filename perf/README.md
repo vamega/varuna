@@ -4,6 +4,25 @@ Varuna is expected to move toward aggressive `io_uring` usage over time. This di
 
 Generated artifacts should go under `perf/output/`.
 
+## Large collections
+
+`zig build perf-large-install -Doptimize=fast -- --torrents 1000 --existing`
+waits for all 1,000 seeds and checks for errors. The harness checks every
+torrent for the requested state in each mode. It reports failures, state
+counts and Linux descriptor samples. With `--existing`, increasing
+`--pieces` increases the amount of real data the harness writes.
+
+The [Linux data file pool](../progress-reports/2026-12-25-data-file-pool.md)
+uses up to 512 handles by default. `storage.file_pool_size` sets the requested
+capacity. Both are capped at half the soft descriptor limit. Startup batches,
+SQLite, sockets and the I/O backend also need descriptors. Run the built
+daemon under the desired limit and record the samples separately from peak
+RSS. The [bulk queue measurements](../progress-reports/2026-12-25-bulk-queue-operations.md)
+time removal of stopped torrents without deleting files.
+
+See [seedbox measurements and next experiments](../progress-reports/2026-12-25-seedbox-performance.md)
+for bulk removal and API polling results and the limits of earlier timings.
+
 ## Prerequisites
 
 These tools are external Linux packages, not Zig dependencies. The helper steps in `build.zig` expect the following binaries to be present on the host:
