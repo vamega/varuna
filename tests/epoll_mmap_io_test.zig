@@ -1,94 +1,61 @@
-//! EpollMmapIO smoke tests. Mirrors `tests/epoll_posix_io_test.zig` but
-//! exercises the mmap-backed file-op path. The readiness layer (sockets,
-//! timers, cancel) is identical between the two backends; this file's
-//! distinct value is in the file-op coverage:
-//!
-//! - Multi-tick socketpair round-trip (sanity that the readiness layer
-//!   actually mirrors EpollPosixIO).
-//! - `pwrite` -> `pread` round-trip through the mmap region.
-//! - Larger-buffer write that triggers a remap (pre-allocated file size,
-//!   then write extending past the original mapping).
-//! - `fsync` (msync) on a populated mapping.
-//! - `truncate` invalidates the mapping and the next read sees the new
-//!   size.
-//!
-//! These run via `zig build test-epoll-mmap-io` (focused) or as part of
-//! `zig build test` (full suite).
+//! Shared epoll network checks and tests specific to mmap-backed files.
 
 const std = @import("std");
 const fs = @import("fs_compat");
-const net = @import("net_compat");
-const thread = @import("thread_compat");
 const testing = std.testing;
-const posix = @import("posix_compat");
-const linux = std.os.linux;
 
 const varuna = @import("varuna");
-const Clock = varuna.runtime.Clock;
 const ifc = varuna.io.io_interface;
 const epoll_mmap_io = varuna.io.epoll_mmap_io;
 const EpollMmapIO = epoll_mmap_io.EpollMmapIO;
-const HttpExecutor = varuna.io.http_executor.HttpExecutorOf(EpollMmapIO);
 
 const Completion = ifc.Completion;
 const Result = ifc.Result;
 const CallbackAction = ifc.CallbackAction;
 
-// ── Fixtures ──────────────────────────────────────────────
+const network = @import("epoll_network.zig").Checks(EpollMmapIO);
 
 fn skipIfUnavailable() !EpollMmapIO {
     return EpollMmapIO.init(testing.allocator, .{}) catch return error.SkipZigTest;
 }
 
-fn makeSocketpairNonBlocking() !?[2]i32 {
-    var fds: [2]i32 = undefined;
-    const rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (linux.errno(rc) != .SUCCESS) return null;
-    for ([_]i32{ fds[0], fds[1] }) |fd| {
-        const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
-        _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(usize, @bitCast(@as(isize, posix.SOCK.NONBLOCK))));
-    }
-    return fds;
+test "EpollMmapIO multi-tick send/recv round-trip on real socketpair" {
+    try network.roundTrip();
+}
+
+test "EpollMmapIO closeSocket cancels parked send callback" {
+    try network.closeParkedSend();
+}
+
+test "EpollMmapIO queues multiple same-fd sends submitted before readiness" {
+    try network.sendInOrder();
+}
+
+test "EpollMmapIO recv rearm after peer close delivers EOF" {
+    try network.rearmAfterClose();
+}
+
+test "EpollMmapIO HttpExecutor completes close-delimited response" {
+    try network.closeDelimitedResponse();
+}
+
+test "EpollMmapIO multiple timers fire in deadline order" {
+    try network.timerOrder();
+}
+
+test "EpollMmapIO cancel on registered recv before data delivers OperationCanceled" {
+    try network.cancelRecv();
+}
+
+test "EpollMmapIO socket op produces a non-blocking fd" {
+    try network.nonblockingSocket();
 }
 
 const Counter = struct {
-    sent: u32 = 0,
-    received: u32 = 0,
-    bytes_sent: usize = 0,
-    bytes_received: usize = 0,
     file_calls: u32 = 0,
     file_bytes: usize = 0,
     last_err: ?anyerror = null,
-    recv_buf: [4096]u8 = undefined,
 };
-
-fn sendCb(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
-    const c: *Counter = @ptrCast(@alignCast(ud.?));
-    c.sent += 1;
-    switch (result) {
-        .send => |r| if (r) |n| {
-            c.bytes_sent += n;
-        } else |err| {
-            c.last_err = err;
-        },
-        else => {},
-    }
-    return .disarm;
-}
-
-fn recvCb(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
-    const c: *Counter = @ptrCast(@alignCast(ud.?));
-    c.received += 1;
-    switch (result) {
-        .recv => |r| if (r) |n| {
-            c.bytes_received += n;
-        } else |err| {
-            c.last_err = err;
-        },
-        else => {},
-    }
-    return .disarm;
-}
 
 fn writeCb(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
     const c: *Counter = @ptrCast(@alignCast(ud.?));
@@ -152,206 +119,6 @@ fn fallocateCb(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
         else => {},
     }
     return .disarm;
-}
-
-fn createHttpListenSocket() !struct { fd: posix.fd_t, port: u16 } {
-    const fd = try posix.socket(
-        posix.AF.INET,
-        posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-        posix.IPPROTO.TCP,
-    );
-    errdefer posix.close(fd);
-
-    var addr = try net.Address.parseIp4("127.0.0.1", 0);
-    var enable: c_int = 1;
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&enable));
-    try posix.bind(fd, &addr.any, addr.getOsSockLen());
-    try posix.listen(fd, 1);
-
-    var bound: posix.sockaddr.storage = undefined;
-    var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
-    try posix.getsockname(fd, @ptrCast(&bound), &len);
-    const bound_addr = net.Address{ .any = @as(*posix.sockaddr, @ptrCast(&bound)).* };
-    return .{ .fd = fd, .port = bound_addr.getPort() };
-}
-
-const HttpCloseServerCtx = struct {
-    listen_fd: posix.fd_t,
-};
-
-fn runCloseDelimitedHttpServer(ctx: *HttpCloseServerCtx) void {
-    const deadline_ns = Clock.realClock().nowNs() + 5 * std.time.ns_per_s;
-    const conn_fd = while (Clock.realClock().nowNs() < deadline_ns) {
-        break posix.accept(
-            ctx.listen_fd,
-            null,
-            null,
-            posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
-        ) catch |err| switch (err) {
-            error.WouldBlock => {
-                thread.sleep(1_000_000);
-                continue;
-            },
-            else => return,
-        };
-    } else return;
-    defer posix.close(conn_fd);
-
-    var buf: [1024]u8 = undefined;
-    var used: usize = 0;
-    while (used < buf.len and Clock.realClock().nowNs() < deadline_ns) {
-        const n = posix.recv(conn_fd, buf[used..], 0) catch |err| switch (err) {
-            error.WouldBlock => {
-                thread.sleep(1_000_000);
-                continue;
-            },
-            else => return,
-        };
-        if (n == 0) return;
-        used += n;
-        if (std.mem.indexOf(u8, buf[0..used], "\r\n\r\n") != null) break;
-    }
-
-    _ = posix.send(conn_fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello world", 0) catch {};
-}
-
-const HttpResultBox = struct {
-    done: bool = false,
-    status: u16 = 0,
-    body_len: usize = 0,
-    body_matches: bool = false,
-    err: ?anyerror = null,
-};
-
-fn httpCloseComplete(ctx: *anyopaque, result: HttpExecutor.RequestResult) void {
-    const box: *HttpResultBox = @ptrCast(@alignCast(ctx));
-    box.done = true;
-    box.status = result.status;
-    box.err = result.err;
-    if (result.body) |body| {
-        box.body_len = body.len;
-        box.body_matches = std.mem.eql(u8, body, "hello world");
-    }
-}
-
-// ── Tests ─────────────────────────────────────────────────
-
-test "EpollMmapIO multi-tick send/recv round-trip on real socketpair" {
-    var io = try skipIfUnavailable();
-    defer io.deinit();
-
-    const fds = (try makeSocketpairNonBlocking()) orelse return error.SkipZigTest;
-    defer posix.close(fds[0]);
-    defer posix.close(fds[1]);
-
-    var counter = Counter{};
-
-    var recv_c = Completion{};
-    try io.recv(.{ .fd = fds[1], .buf = &counter.recv_buf }, &recv_c, &counter, recvCb);
-    try testing.expectEqual(@as(u32, 0), counter.received);
-
-    var send_c = Completion{};
-    try io.send(.{ .fd = fds[0], .buf = "epoll-mmap" }, &send_c, &counter, sendCb);
-    try testing.expectEqual(@as(u32, 0), counter.sent);
-
-    var attempts: u32 = 0;
-    while ((counter.sent < 1 or counter.received < 1) and attempts < 100) : (attempts += 1) {
-        try io.tick(1);
-    }
-    try testing.expectEqual(@as(u32, 1), counter.sent);
-    try testing.expectEqual(@as(u32, 1), counter.received);
-    try testing.expectEqual(@as(usize, 10), counter.bytes_sent);
-    try testing.expectEqual(@as(usize, 10), counter.bytes_received);
-    try testing.expectEqualStrings("epoll-mmap", counter.recv_buf[0..10]);
-}
-
-test "EpollMmapIO closeSocket cancels parked send callback" {
-    var io = try skipIfUnavailable();
-    defer io.deinit();
-
-    const fds = (try makeSocketpairNonBlocking()) orelse return error.SkipZigTest;
-    defer posix.close(fds[1]);
-
-    var counter = Counter{};
-    var send_c = Completion{};
-    try io.send(.{ .fd = fds[0], .buf = "pending-close" }, &send_c, &counter, sendCb);
-    try testing.expectEqual(@as(u32, 0), counter.sent);
-
-    io.closeSocket(fds[0]);
-
-    try testing.expectEqual(@as(u32, 1), counter.sent);
-    try testing.expectEqual(error.OperationCanceled, counter.last_err.?);
-}
-
-test "EpollMmapIO queues multiple same-fd sends submitted before readiness" {
-    var io = try skipIfUnavailable();
-    defer io.deinit();
-
-    const fds = (try makeSocketpairNonBlocking()) orelse return error.SkipZigTest;
-    defer posix.close(fds[0]);
-    defer posix.close(fds[1]);
-
-    var counter = Counter{};
-    var first_send = Completion{};
-    var second_send = Completion{};
-
-    try io.send(.{ .fd = fds[0], .buf = "alpha" }, &first_send, &counter, sendCb);
-    try io.send(.{ .fd = fds[0], .buf = "beta" }, &second_send, &counter, sendCb);
-
-    var attempts: u32 = 0;
-    while (counter.sent < 2 and attempts < 100) : (attempts += 1) {
-        try io.tick(1);
-    }
-
-    try testing.expectEqual(@as(u32, 2), counter.sent);
-    try testing.expectEqual(@as(usize, 9), counter.bytes_sent);
-    try testing.expectEqual(@as(?anyerror, null), counter.last_err);
-
-    var got: [16]u8 = undefined;
-    const n = try posix.read(fds[1], &got);
-    try testing.expectEqual(@as(usize, 9), n);
-    try testing.expectEqualStrings("alphabeta", got[0..n]);
-}
-
-test "EpollMmapIO HttpExecutor completes close-delimited response" {
-    var io = try skipIfUnavailable();
-    defer io.deinit();
-
-    const listen = try createHttpListenSocket();
-    defer posix.close(listen.fd);
-
-    var server_ctx = HttpCloseServerCtx{ .listen_fd = listen.fd };
-    const server_thread = try std.Thread.spawn(.{}, runCloseDelimitedHttpServer, .{&server_ctx});
-    defer server_thread.join();
-
-    var executor = try HttpExecutor.create(testing.allocator, &io, .{});
-    defer executor.destroy();
-
-    var url_buf: [128]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/announce", .{listen.port});
-    var result = HttpResultBox{};
-    var job = HttpExecutor.Job{
-        .context = &result,
-        .on_complete = httpCloseComplete,
-        .url_len = @intCast(url.len),
-        .host_len = "127.0.0.1".len,
-    };
-    @memcpy(job.url[0..url.len], url);
-    @memcpy(job.host[0.."127.0.0.1".len], "127.0.0.1");
-    _ = try executor.submit(job);
-
-    var attempts: u32 = 0;
-    while (!result.done and attempts < 1000) : (attempts += 1) {
-        executor.tick();
-        try io.tick(0);
-        thread.sleep(1_000_000);
-    }
-
-    try testing.expect(result.done);
-    try testing.expectEqual(@as(?anyerror, null), result.err);
-    try testing.expectEqual(@as(u16, 200), result.status);
-    try testing.expectEqual(@as(usize, "hello world".len), result.body_len);
-    try testing.expect(result.body_matches);
 }
 
 test "EpollMmapIO mmap-backed write triggers remap on file growth" {

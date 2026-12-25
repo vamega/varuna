@@ -1251,67 +1251,25 @@ test "KqueuePosixIO rejects a file pool without workers" {
     try std.testing.expectError(error.NoFilePoolWorkers, KqueuePosixIO.init(std.testing.allocator, .{ .file_pool_workers = 0 }));
 }
 
-test "KqueuePosixIO: state size and alignment fit the contract budget" {
-    try testing.expect(@sizeOf(KqueueState) <= ifc.backend_state_size);
-    try testing.expect(@alignOf(KqueueState) <= ifc.backend_state_align);
-}
+const checks = @import("kqueue_checks.zig");
 
 test "KqueuePosixIO: timer heap orders by deadline then sequence" {
-    var entries = [_]TimerEntry{
-        .{ .deadline_ns = 30, .seq = 1, .completion = undefined },
-        .{ .deadline_ns = 10, .seq = 0, .completion = undefined },
-        .{ .deadline_ns = 20, .seq = 0, .completion = undefined },
-        .{ .deadline_ns = 20, .seq = 1, .completion = undefined },
-        .{ .deadline_ns = 5, .seq = 99, .completion = undefined },
-    };
-    std.sort.heap(TimerEntry, &entries, {}, struct {
-        fn lt(_: void, a: TimerEntry, b: TimerEntry) bool {
-            return timerLess(a, b);
-        }
-    }.lt);
-    try testing.expectEqual(@as(u64, 5), entries[0].deadline_ns);
-    try testing.expectEqual(@as(u64, 10), entries[1].deadline_ns);
-    try testing.expectEqual(@as(u64, 20), entries[2].deadline_ns);
-    try testing.expectEqual(@as(u32, 0), entries[2].seq);
-    try testing.expectEqual(@as(u64, 20), entries[3].deadline_ns);
-    try testing.expectEqual(@as(u32, 1), entries[3].seq);
-    try testing.expectEqual(@as(u64, 30), entries[4].deadline_ns);
+    try checks.timerOrder(TimerEntry, timerLess);
 }
 
-test "KqueuePosixIO: makeCancelledResult preserves op tag" {
-    const tags = .{
-        .{ Operation{ .recv = .{ .fd = 0, .buf = &[_]u8{} } }, "recv" },
-        .{ Operation{ .send = .{ .fd = 0, .buf = &[_]u8{} } }, "send" },
-        .{ Operation{ .timeout = .{ .ns = 0 } }, "timeout" },
-    };
-    inline for (tags) |t| {
-        const r = makeCancelledResult(t[0]);
-        const got_tag: Result = r;
-        switch (got_tag) {
-            inline else => |_, tag| try testing.expect(std.mem.eql(u8, @tagName(tag), t[1])),
-        }
-    }
+test "KqueuePosixIO: makeCancelledResult preserves every op tag" {
+    try checks.cancellation(makeCancelledResult);
 }
 
 test "KqueuePosixIO: errnoFromCInt maps common errnos" {
-    try testing.expectEqual(error.ConnectionRefused, errnoFromCInt(@backingInt(posix.E.CONNREFUSED)));
-    try testing.expectEqual(error.SocketNotConnected, errnoFromCInt(@backingInt(posix.E.NOTCONN)));
-    try testing.expectEqual(error.DestinationAddressRequired, errnoFromCInt(@backingInt(posix.E.DESTADDRREQ)));
-    try testing.expectEqual(error.WouldBlock, errnoFromCInt(@backingInt(posix.E.AGAIN)));
-    try testing.expectEqual(error.Unexpected, errnoFromCInt(99999));
-}
-
-test "KqueuePosixIO: init succeeds and deinit closes kq (skipped on non-kqueue platforms)" {
-    if (comptime !is_kqueue_platform) return error.SkipZigTest;
-    var io = try KqueuePosixIO.init(testing.allocator, .{});
-    defer io.deinit();
-    try testing.expect(io.kq >= 0);
+    try checks.errnos(errnoFromCInt);
 }
 
 test "KqueuePosixIO: timeout fires after the deadline (real syscall path; skipped on non-kqueue)" {
     if (comptime !is_kqueue_platform) return error.SkipZigTest;
     var io = try KqueuePosixIO.init(testing.allocator, .{});
     defer io.deinit();
+    try testing.expect(io.kq >= 0);
 
     const Ctx = struct {
         fired: bool = false,

@@ -1376,13 +1376,6 @@ test "EpollPosixIO rejects a file pool without workers" {
     try std.testing.expectError(error.NoFilePoolWorkers, EpollPosixIO.init(std.testing.allocator, .{ .file_pool_workers = 0 }));
 }
 
-test "EpollPosixIO init / deinit succeeds" {
-    var io = try skipIfUnavailable();
-    defer io.deinit();
-    try testing.expect(io.epoll_fd >= 0);
-    try testing.expect(io.wakeup_fd >= 0);
-}
-
 test "EpollPosixIO timeout fires after deadline" {
     var io = try skipIfUnavailable();
     defer io.deinit();
@@ -1400,31 +1393,6 @@ test "EpollPosixIO timeout fires after deadline" {
     try testing.expectEqual(@as(u32, 1), ctx.calls);
     switch (ctx.last_result.?) {
         .timeout => |r| try r,
-        else => try testing.expect(false),
-    }
-}
-
-test "EpollPosixIO socket creates non-blocking fd" {
-    var io = try skipIfUnavailable();
-    defer io.deinit();
-
-    var c = Completion{};
-    var ctx = TestCtx{};
-    try io.socket(.{
-        .domain = posix.AF.INET,
-        .sock_type = posix.SOCK.STREAM,
-        .protocol = 0,
-    }, &c, &ctx, testCallback);
-
-    var attempts: u32 = 0;
-    while (ctx.calls == 0 and attempts < 200) : (attempts += 1) try io.tick(1);
-    try testing.expectEqual(@as(u32, 1), ctx.calls);
-    switch (ctx.last_result.?) {
-        .socket => |r| {
-            const fd = try r;
-            defer posix.close(fd);
-            try testing.expect(fd >= 0);
-        },
         else => try testing.expect(false),
     }
 }
