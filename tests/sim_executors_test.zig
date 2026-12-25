@@ -588,6 +588,58 @@ test "private tracker failover drops old peers and keeps one tracker active" {
     try testing.expectEqual(3, primary_tracker.stopped);
 }
 
+test "torrents info sorts and filters by current transfer speeds" {
+    const allocator = testing.allocator;
+    var el = try EventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+    defer el.deinit();
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    var manager = Manager.init(allocator);
+    defer manager.deinit();
+    manager.shared_event_loop = &el;
+
+    for ([_]struct { magnet: []const u8, down: u64, up: u64 }{
+        .{ .magnet = "magnet:?xt=urn:btih:0000000000000000000000000000000000000001&dn=one", .down = 10, .up = 50 },
+        .{ .magnet = "magnet:?xt=urn:btih:0000000000000000000000000000000000000002&dn=two", .down = 60, .up = 20 },
+    }) |fixture| {
+        const torrent = try manager.addMagnet(fixture.magnet, "/data", .{ .stopped = true });
+        torrent.state = .downloading;
+        torrent.torrent_id_in_shared = try el.addTorrentContext(.{
+            .shared_fds = &.{},
+            .info_hash = torrent.info_hash,
+            .peer_id = torrent.peer_id,
+            .current_dl_speed = fixture.down,
+            .current_ul_speed = fixture.up,
+        });
+    }
+
+    var handler: varuna.rpc.handlers.ApiHandlerOf(SimIO) = .{
+        .session_manager = &manager,
+        .sync_state = .{ .allocator = allocator },
+        .peer_sync_state = .{ .allocator = allocator },
+    };
+    const sid = handler.session_store.createSession(&el.random);
+    const info = "/api/v2/torrents/info?";
+    for ([_]struct { path: []const u8, names: []const []const u8 }{
+        .{ .path = info ++ "sort=dlspeed&reverse=true", .names = &.{ "two", "one" } },
+        .{ .path = info ++ "sort=upspeed&reverse=true", .names = &.{ "one", "two" } },
+        .{ .path = info ++ "filter=active&sort=hash", .names = &.{ "one", "two" } },
+        .{ .path = info ++ "filter=stalled", .names = &.{} },
+        .{ .path = info ++ "private=false", .names = &.{} },
+    }) |case| {
+        const response = handler.handle(allocator, .{ .method = "GET", .path = case.path, .body = "", .cookie_sid = &sid });
+        defer if (response.owned_body) |body| allocator.free(body);
+        if (response.stream) |stream| {
+            stream.deinit();
+            return error.TestExpectedShortResponse;
+        }
+        try testing.expectEqual(200, response.status);
+        const parsed = try std.json.parseFromSlice([]struct { name: []const u8 }, allocator, response.body, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try testing.expectEqual(case.names.len, parsed.value.len);
+        for (case.names, parsed.value) |name, row| try testing.expectEqualStrings(name, row.name);
+    }
+}
+
 test "public tracker rows attribute announces and scrapes to their own URLs" {
     const allocator = testing.allocator;
     var el = try EventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0);

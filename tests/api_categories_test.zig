@@ -61,13 +61,18 @@ const TestCtx = struct {
     /// that look up by hash work without a shared event loop.
     /// Returns the 40-char hex info-hash.
     fn insertTorrent(self: *TestCtx, name: []const u8) ![40]u8 {
+        return self.insertTorrentWithPrivacy(name, false);
+    }
+
+    fn insertTorrentWithPrivacy(self: *TestCtx, name: []const u8, private: bool) ![40]u8 {
         const allocator = std.testing.allocator;
-        const meta = try buildMetainfo(allocator, name, 0);
+        const meta = try buildMetainfo(allocator, name, @intFromBool(private));
         defer allocator.free(meta);
 
         const session = try allocator.create(TorrentSession);
         errdefer allocator.destroy(session);
         session.* = try TorrentSession.create(allocator, &self.random, meta, "/tmp/varuna-categories-test/" ++ "x", null);
+        errdefer session.deinit();
 
         const hex = session.info_hash_hex;
         try self.sm.sessions.put(&session.info_hash_hex, session);
@@ -497,6 +502,112 @@ test "torrents info sorts then applies offset and limit" {
     try std.testing.expect(std.mem.indexOf(u8, resp.body, &middle) != null);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, &alpha) == null);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, &zed) == null);
+}
+
+fn expectTorrentHashes(response: server_mod.Response, expected: []const [40]u8) !void {
+    const allocator = std.testing.allocator;
+    defer freeBody(response);
+    const streamed_body = if (response.stream) |stream| blk: {
+        defer stream.deinit();
+        break :blk try stream.readAll(allocator);
+    } else null;
+    defer if (streamed_body) |body| allocator.free(body);
+    try std.testing.expectEqual(200, response.status);
+    const rows = try std.json.parseFromSlice([]const struct { hash: []const u8 }, allocator, streamed_body orelse response.body, .{ .ignore_unknown_fields = true });
+    defer rows.deinit();
+    try std.testing.expectEqual(expected.len, rows.value.len);
+    for (expected, rows.value) |hash, row| try std.testing.expectEqualStrings(&hash, row.hash);
+}
+
+test "torrents info pages preserve hash order and offset boundaries" {
+    const allocator = std.testing.allocator;
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const alpha = try ctx.insertTorrent("alpha.bin");
+    const beta = try ctx.insertTorrent("beta.bin");
+    _ = try ctx.insertTorrent("gamma.bin");
+    const hashes = try ctx.sm.listTorrents(allocator);
+    defer allocator.free(hashes);
+
+    const cases = [_]struct { query: []const u8, expected: []const [40]u8 }{
+        .{ .query = "offset=1&limit=1&reverse=true", .expected = hashes[1..2] },
+        .{ .query = "hashes=all&offset=-2&limit=0", .expected = hashes[1..] },
+        .{ .query = "filter=unknown&offset=3&limit=1", .expected = hashes[0..1] },
+        .{ .query = "offset=-9223372036854775808&limit=1", .expected = hashes[0..1] },
+        .{ .query = "offset=9223372036854775807&limit=9223372036854775807", .expected = hashes },
+        .{ .query = "category=&offset=9223372036854775807&limit=9223372036854775807", .expected = hashes },
+        .{ .query = "category=&offset=-2&limit=1", .expected = hashes[1..2] },
+    };
+    var path_buf: [256]u8 = undefined;
+    for (cases) |case| {
+        const path = try std.fmt.bufPrint(&path_buf, "/api/v2/torrents/info?{s}", .{case.query});
+        try expectTorrentHashes(ctx.handle("GET", path, ""), case.expected);
+    }
+
+    var uppercase: [40]u8 = undefined;
+    const missing: [40]u8 = @splat('0');
+    const path = try std.fmt.bufPrint(&path_buf, "/api/v2/torrents/info?hashes={s}|{s}|invalid|{s}|{s}&offset=1&limit=1", .{
+        std.ascii.upperString(&uppercase, &beta), missing, alpha, beta,
+    });
+    try expectTorrentHashes(ctx.handle("GET", path, ""), &.{alpha});
+}
+
+test "torrents info filters private stalled torrents before sorting a page" {
+    const allocator = std.testing.allocator;
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const zed = try ctx.insertTorrentWithPrivacy("zed", true);
+    const alpha = try ctx.insertTorrentWithPrivacy("alpha", true);
+    const public = try ctx.insertTorrent("middle");
+    const forced = try ctx.insertTorrentWithPrivacy("omega", true);
+    const moving = try ctx.insertTorrentWithPrivacy("other", true);
+    for ([_][40]u8{ zed, alpha, public, forced, moving }) |hash| {
+        const session = ctx.sm.sessions.get(&hash) orelse return error.SessionMissing;
+        session.state = .downloading;
+        session.category = try allocator.dupe(u8, "media");
+        session.tags_string = try allocator.dupe(u8, "film, favorite");
+    }
+    ctx.sm.sessions.get(&forced).?.force_start = true;
+    ctx.sm.sessions.get(&moving).?.state = .seeding;
+    ctx.sm.sessions.get(&moving).?.final_path = try allocator.dupe(u8, "/srv/media");
+
+    const filters = "/api/v2/torrents/info?private=true&category=media&tag=favorite&filter=stalled";
+    try expectTorrentHashes(ctx.handle("GET", filters ++ "&sort=name&reverse=true&offset=1&limit=1", ""), &.{alpha});
+    // All download speeds are zero. The hash is the tie-breaker.
+    const first, const last = if (std.mem.order(u8, &zed, &alpha) == .lt) .{ zed, alpha } else .{ alpha, zed };
+    try expectTorrentHashes(ctx.handle("GET", filters ++ "&sort=dlspeed", ""), &.{ first, last });
+    // A sort that needs detailed stats still applies the same filters.
+    try expectTorrentHashes(ctx.handle("GET", filters ++ "&sort=ratio&offset=-1&limit=1", ""), &.{last});
+    try expectTorrentHashes(ctx.handle("GET", "/api/v2/torrents/info?filter=moving", ""), &.{moving});
+}
+
+test "torrents info stops after filling a filtered page and skips deleted rows during a stream" {
+    const allocator = std.testing.allocator;
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    for (0..600) |i| {
+        var name: [96]u8 = undefined;
+        _ = try ctx.insertTorrent(try std.fmt.bufPrint(&name, "a long torrent name for exercising a streamed page-{d}", .{i}));
+    }
+    const hashes = try ctx.sm.listTorrents(allocator);
+    defer allocator.free(hashes);
+
+    const early = ctx.handle("GET", "/api/v2/torrents/info?category=&offset=3&limit=2", "");
+    const responded_in_one_part = early.stream == null;
+    try expectTorrentHashes(early, hashes[3..5]);
+    try std.testing.expect(responded_in_one_part);
+
+    const page = hashes[410..580];
+    const streamed = ctx.handle("GET", "/api/v2/torrents/info?offset=410&limit=170", "");
+    if (streamed.stream == null) {
+        freeBody(streamed);
+        return error.TestExpectedParts;
+    }
+    ctx.sm.removeTorrent(&page[page.len - 1]) catch |err| {
+        streamed.stream.?.deinit();
+        return err;
+    };
+    try expectTorrentHashes(streamed, page[0 .. page.len - 1]);
 }
 
 test "addTags is idempotent (re-adding an existing tag is a no-op)" {

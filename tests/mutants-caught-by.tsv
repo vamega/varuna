@@ -429,6 +429,9 @@ resume-forgets-a-move	tests.all	restore_test.test.the next start does not repeat
 ring-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
 rpc-auth-bypass	tests.all	api_endpoints_test.test.only the session cookie we issued is accepted
 rpc-failed-pause-drops-the-rest	tests.all	rpc_server_sim_test.test.all torrents of a request are added after the client has left
+rpc-page-ignores-moving-filter	tests.all	api_categories_test.test.torrents info filters private stalled torrents before sorting a page
+rpc-page-ignores-offset	tests.all	api_categories_test.test.torrents info pages preserve hash order and offset boundaries
+rpc-page-scans-past-matches	tests.all	api_categories_test.test.torrents info stops after filling a filtered page and skips deleted rows during a stream
 same-file-twice-in-the-layers	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those
 saved-move-drops-torrent	tests.all	restore_test.test.a torrent whose saved move cannot be repeated shows that, and can be deleted
@@ -514,6 +517,7 @@ tracker-order-ignored	src.root	io.request_queue.test.requests with the same orde
 tracker-reconnects-after-every-udp-error	tests.all	sim_executors_test.test.UDP tracker reports rejection text after one cached connection ID retry
 tracker-requests-in-one-pass	src.root	daemon.session_manager.test.torrents that are due together ask their trackers a part in each pass
 tracker-shares-scrape-counts	tests.all	sim_executors_test.test.public tracker rows attribute announces and scrapes to their own URLs
+transfer-caps-downloaded-at-verified	src.root	daemon.torrent_session.test.transfer counters preserve verified, restored and current bytes through stop
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs

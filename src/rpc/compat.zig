@@ -16,7 +16,7 @@ pub const unknown_eta: u64 = 8_640_000;
 
 /// The state name in qBittorrent 5. Clients choose the status, icon and label
 /// from it. A torrent that is ready but moves no data is "stalled".
-pub fn torrentStateString(stat: TorrentStats) []const u8 {
+pub fn torrentStateString(stat: anytype) []const u8 {
     const complete = stat.progress >= 1.0;
     if (stat.moving) return "moving";
     return switch (stat.state) {

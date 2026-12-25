@@ -147,6 +147,36 @@ pub const State = enum {
     @"error",
 };
 
+pub const TransferCounters = struct {
+    download_speed: u64,
+    upload_speed: u64,
+    total_downloaded: u64,
+    total_uploaded: u64,
+};
+
+/// Torrent fields used before a list page calls getStats on its rows.
+pub const ListFields = struct {
+    name: []const u8,
+    category: []const u8,
+    tags: []const u8,
+    has_metadata: bool,
+    is_private: bool,
+    added_on: i64,
+    total_size: u64,
+    force_start: bool,
+    state: State = .stopped,
+    progress: f64 = 0,
+    moving: bool = false,
+    download_speed: u64 = 0,
+    upload_speed: u64 = 0,
+
+    pub const Options = struct {
+        state: bool,
+        speed: bool,
+        moving: bool,
+    };
+};
+
 pub const Stats = struct {
     state: State,
     progress: f64,
@@ -1932,38 +1962,86 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return self.state;
         }
 
+        fn speedStats(self: *const Self) event_loop_mod.SpeedStats {
+            const loop = self.shared_event_loop orelse return .{};
+            const id = self.torrent_id_in_shared orelse return .{};
+            return loop.getSpeedStats(id);
+        }
+
+        fn transferCountersLocked(self: *Self, speed: event_loop_mod.SpeedStats) TransferCounters {
+            // Peer and web-seed bytes contribute to the lifetime total. It must
+            // also cover all verified bytes, including pieces found on disk.
+            const verified = if (self.piece_tracker) |*pt| pt.bytesComplete() else 0;
+            return .{
+                .download_speed = speed.dl_speed,
+                .upload_speed = speed.ul_speed,
+                .total_downloaded = @max(self.baseline_downloaded + speed.dl_total, verified),
+                .total_uploaded = self.baseline_uploaded + speed.ul_total,
+            };
+        }
+
+        pub fn getTransferCounters(self: *Self) TransferCounters {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            return self.transferCountersLocked(self.speedStats());
+        }
+
+        /// The caller holds the session mutex while using the borrowed strings.
+        pub fn listFieldsLocked(self: *Self, options: ListFields.Options) ListFields {
+            var fields: ListFields = .{
+                .name = self.name,
+                .category = self.category orelse "",
+                .tags = self.getTagsString(),
+                .has_metadata = self.torrent_bytes.len > 0,
+                .is_private = self.is_private,
+                .added_on = self.added_on,
+                .total_size = self.total_size,
+                .force_start = self.force_start,
+            };
+            if (options.state) {
+                const pieces_have = if (self.piece_tracker) |*pt| pt.completedCount() else 0;
+                const wanted_size = if (self.piece_tracker) |*pt| pt.wantedSize() else self.total_size;
+                const wanted_downloaded = if (self.piece_tracker) |*pt| pt.wantedBytesComplete() else 0;
+                fields.state = self.statsState(pieces_have, self.isPartialSeed());
+                fields.progress = wantedProgress(wanted_size, wanted_downloaded);
+            }
+            if (options.speed) {
+                const speed = self.speedStats();
+                fields.download_speed = speed.dl_speed;
+                fields.upload_speed = speed.ul_speed;
+            }
+            return fields;
+        }
+
+        fn wantedProgress(size: u64, downloaded: u64) f64 {
+            return if (size > 0)
+                @as(f64, @floatFromInt(downloaded)) / @as(f64, @floatFromInt(size))
+            else
+                0.0;
+        }
+
         pub fn getStats(self: *Self) Stats {
             self.mutex.lock();
             defer self.mutex.unlock();
+            return self.statsLocked();
+        }
+
+        /// The caller holds the session mutex.
+        pub fn statsLocked(self: *Self) Stats {
             const pieces_have = if (self.piece_tracker) |*pt| pt.completedCount() else 0;
             const wanted_size = if (self.piece_tracker) |*pt| pt.wantedSize() else self.total_size;
             const wanted_downloaded = if (self.piece_tracker) |*pt| pt.wantedBytesComplete() else 0;
-            const progress = if (wanted_size > 0)
-                @as(f64, @floatFromInt(wanted_downloaded)) / @as(f64, @floatFromInt(wanted_size))
-            else
-                0.0;
+            const progress = wantedProgress(wanted_size, wanted_downloaded);
             const partial_seed = self.isPartialSeed();
             const stats_state = self.statsState(pieces_have, partial_seed);
 
-            // Read speed stats from the event loop
-            const speed_stats = if (self.shared_event_loop) |sel|
-                if (self.torrent_id_in_shared) |tid| sel.getSpeedStats(tid) else @import("../io/event_loop.zig").SpeedStats{}
-            else
-                @import("../io/event_loop.zig").SpeedStats{};
+            const speed_stats = self.speedStats();
+            const counters = self.transferCountersLocked(speed_stats);
             const metadata = if (self.shared_event_loop) |sel|
                 if (sel.metadataFetchOf(self)) |fetch| fetch.progress() else null
             else
                 null;
 
-            // Transfer counters are fed by peer and web-seed bytes, but user-
-            // visible completion must come from the verified piece tracker.
-            // Web-seed-only torrents otherwise showed progress/pieces_have
-            // advancing while qBittorrent-compatible downloaded/completed
-            // fields stayed at zero.
-            const full_verified_downloaded = if (self.piece_tracker) |*pt| pt.bytesComplete() else 0;
-            const raw_downloaded = self.baseline_downloaded + speed_stats.dl_total;
-            const total_downloaded = @max(raw_downloaded, full_verified_downloaded);
-            const total_uploaded = self.baseline_uploaded + speed_stats.ul_total;
             const total_wasted = self.baseline_wasted + speed_stats.wasted_total;
 
             // Compute ETA: bytes_remaining / download_speed
@@ -1971,14 +2049,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 wanted_size - wanted_downloaded
             else
                 0;
-            const eta: ?u64 = if (stats_state == .downloading and speed_stats.dl_speed > 0)
-                bytes_remaining / speed_stats.dl_speed
+            const eta: ?u64 = if (stats_state == .downloading and counters.download_speed > 0)
+                bytes_remaining / counters.download_speed
             else
                 null;
 
             // Compute share ratio: uploaded / downloaded (lifetime)
-            const ratio: f64 = if (total_downloaded > 0)
-                @as(f64, @floatFromInt(total_uploaded)) / @as(f64, @floatFromInt(total_downloaded))
+            const ratio: f64 = if (counters.total_downloaded > 0)
+                @as(f64, @floatFromInt(counters.total_uploaded)) / @as(f64, @floatFromInt(counters.total_downloaded))
             else
                 0.0;
             const now = Clock.realClock().now();
@@ -1999,16 +2077,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return .{
                 .state = stats_state,
                 .progress = progress,
-                .download_speed = speed_stats.dl_speed,
-                .upload_speed = speed_stats.ul_speed,
+                .download_speed = counters.download_speed,
+                .upload_speed = counters.upload_speed,
                 .pieces_have = pieces_have,
                 .pieces_total = self.piece_count,
                 .wanted_size = wanted_size,
                 .total_size = self.total_size,
                 .bytes_downloaded = wanted_downloaded,
-                .bytes_uploaded = total_uploaded,
-                .total_downloaded = total_downloaded,
-                .total_uploaded = total_uploaded,
+                .bytes_uploaded = counters.total_uploaded,
+                .total_downloaded = counters.total_downloaded,
+                .total_uploaded = counters.total_uploaded,
                 .total_wasted = total_wasted,
                 .name = self.name,
                 .info_hash_hex = self.info_hash_hex,
@@ -2055,7 +2133,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .piece_size = if (meta_opt) |m| m.piece_length else 0,
                 .content_name = if (files.len == 1) files[0].relative_path else root_name,
                 .root_name = root_name,
-                .last_activity = if (speed_stats.dl_speed > 0 or speed_stats.ul_speed > 0)
+                .last_activity = if (counters.download_speed > 0 or counters.upload_speed > 0)
                     now
                 else
                     @max(self.last_activity, self.added_on),
@@ -4268,6 +4346,85 @@ test "getStats uses wanted progress for partial seeds" {
     try std.testing.expectEqual(@as(u64, 8), stats.wanted_size.?);
     try std.testing.expectEqual(@as(u64, 8), stats.bytes_downloaded);
     try std.testing.expectEqual(@as(u64, 16), stats.total_size);
+}
+
+test "transfer counters preserve verified, restored and current bytes through stop" {
+    const a = std.testing.allocator;
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = TorrentSessionOf(SimIO);
+    var loop = try SimLoop.initBareWithIO(a, try SimIO.init(a, .{}), 0);
+    defer loop.deinit();
+
+    var complete = try Bitfield.init(a, 2);
+    defer complete.deinit(a);
+    try complete.set(1);
+    var session = SimSession{
+        .allocator = a,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @splat(1),
+        .info_hash_hex = @splat('1'),
+        .name = "",
+        .total_size = 8,
+        .piece_count = 2,
+        .added_on = 0,
+        .peer_id = @splat(2),
+        .tracker_key = @splat(0),
+        .piece_tracker = try PieceTracker.init(a, 2, 4, 8, &complete, 4),
+        .baseline_downloaded = 3,
+        .baseline_uploaded = 7,
+        .shared_event_loop = &loop,
+    };
+    defer session.piece_tracker.?.deinit(a);
+
+    // The four verified bytes are in a piece outside the current selection.
+    var wanted = try Bitfield.init(a, 2);
+    try wanted.set(0);
+    session.piece_tracker.?.setWanted(wanted);
+    try std.testing.expectEqualDeep(TransferCounters{
+        .download_speed = 0,
+        .upload_speed = 0,
+        .total_downloaded = 4,
+        .total_uploaded = 7,
+    }, session.getTransferCounters());
+    try std.testing.expectEqual(0, session.getStats().bytes_downloaded);
+    try std.testing.expectEqual(4, session.getStats().total_downloaded);
+
+    const id = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = session.info_hash,
+        .peer_id = session.peer_id,
+    });
+    session.state = .downloading;
+    session.torrent_id_in_shared = id;
+    // Web seeds and peers both feed this event-loop counter.
+    loop.accountTorrentBytes(id, 11, 13);
+    const context = loop.getTorrentContext(id).?;
+    context.current_dl_speed = 2;
+    context.current_ul_speed = 5;
+    const active = session.getTransferCounters();
+    try std.testing.expectEqualDeep(TransferCounters{
+        .download_speed = 2,
+        .upload_speed = 5,
+        .total_downloaded = 14,
+        .total_uploaded = 20,
+    }, active);
+
+    const stats = session.getStats();
+    try std.testing.expectEqual(active.download_speed, stats.download_speed);
+    try std.testing.expectEqual(active.upload_speed, stats.upload_speed);
+    try std.testing.expectEqual(active.total_downloaded, stats.total_downloaded);
+    try std.testing.expectEqual(active.total_uploaded, stats.total_uploaded);
+
+    session.detachFromSharedEventLoop(.drop_pieces);
+    session.state = .stopped;
+    try std.testing.expectEqualDeep(TransferCounters{
+        .download_speed = 0,
+        .upload_speed = 0,
+        .total_downloaded = 14,
+        .total_uploaded = 20,
+    }, session.getTransferCounters());
 }
 
 test "getStats does not mutate completion state" {

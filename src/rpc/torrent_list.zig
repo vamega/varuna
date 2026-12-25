@@ -1,9 +1,11 @@
-//! `torrents/info` and `transfer/info`. Both look at every torrent, so they do it
-//! in parts (see `body_stream.zig`). A torrent can go or change between two
-//! parts. A list shows each torrent as it is when its part is made.
+//! `torrents/info` and `transfer/info` can reply in parts (see `body_stream.zig`).
+//! A torrent can go or change between parts. A list shows each row as it is when
+//! its part is made.
 
 const std = @import("std");
 const Stats = @import("../daemon/torrent_session.zig").Stats;
+const ListFields = @import("../daemon/torrent_session.zig").ListFields;
+const PageWindow = @import("../daemon/session_manager.zig").TorrentListWindow;
 const BodyStream = @import("body_stream.zig").BodyStream;
 const compat = @import("compat.zig");
 const json_body = @import("json_body.zig");
@@ -30,14 +32,6 @@ pub const Query = struct {
         if (self.sort) |text| copy.sort = try arena.dupe(u8, text);
         return copy;
     }
-
-    fn matches(self: Query, stat: Stats) bool {
-        if (!matchesInfoFilter(stat, self.filter)) return false;
-        if (!matchesCategory(stat, self.category)) return false;
-        if (!matchesTag(stat, self.tag)) return false;
-        const private = self.private orelse return true;
-        return stat.has_metadata and stat.is_private == private;
-    }
 };
 
 /// The reply of `torrents/info`.
@@ -51,12 +45,17 @@ pub fn ListWalk(comptime Manager: type) type {
         /// Emptied after each part.
         scratch: std.heap.ArenaAllocator,
         query: Query,
+        filter: Filter,
         sort: ?SortKey,
-        /// Every torrent that was there at the begin, or that the user named.
-        torrents: []const [40]u8,
+        field_options: ListFields.Options,
+        /// Candidate hashes. Compacted in place when filtering without a sort.
+        torrents: [][40]u8,
+        match_count: usize = 0,
+        /// Enough matches to fill a bounded page from the front of the list.
+        match_target: u64,
         found: std.ArrayList(Item) = .empty,
         sorter: Sorter = .{},
-        stage: enum { find, sort, write } = .find,
+        stage: enum { find, sort, write_page, write } = .find,
         /// The next torrent of the stage, and where it ends.
         next_index: usize = 0,
         window: PageWindow = undefined,
@@ -69,16 +68,36 @@ pub fn ListWalk(comptime Manager: type) type {
             errdefer arena.deinit();
             const a = arena.allocator();
             const copy = try query.clone(a);
+            const filter = std.meta.stringToEnum(Filter, copy.filter) orelse .all;
+            const sort = if (copy.sort) |key| std.meta.stringToEnum(SortKey, key) else null;
             const all = copy.hashes == null or std.mem.eql(u8, copy.hashes.?, "all");
-            const torrents = if (all) try manager.listTorrents(a) else try namedTorrents(a, copy.hashes.?);
+            const direct = all and copy.sort == null and filter == .all and
+                copy.category == null and copy.tag == null and copy.private == null;
+            const torrents = if (direct)
+                try manager.listTorrentsPage(a, copy.offset, copy.limit)
+            else if (all)
+                try manager.listTorrents(a)
+            else
+                try namedTorrents(a, copy.hashes.?);
             self.* = .{
                 .gpa = gpa,
                 .manager = manager,
                 .arena = arena,
                 .scratch = .init(gpa),
                 .query = copy,
-                .sort = if (copy.sort) |key| std.meta.stringToEnum(SortKey, key) else null,
+                .filter = filter,
+                .sort = sort,
+                .field_options = .{
+                    .state = (filter != .all and filter != .moving) or sort == .state or sort == .progress,
+                    .speed = filter.usesSpeed() or sort == .state or sort == .dlspeed or sort == .upspeed,
+                    .moving = filter.usesMoving() or sort == .state,
+                },
                 .torrents = torrents,
+                .stage = if (direct) .write_page else .find,
+                .match_target = if (copy.offset >= 0 and copy.limit > 0)
+                    @abs(copy.offset) + @abs(copy.limit)
+                else
+                    std.math.maxInt(u64),
             };
             return self;
         }
@@ -94,40 +113,75 @@ pub fn ListWalk(comptime Manager: type) type {
         }
 
         pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
-            defer _ = self.scratch.reset(.retain_capacity);
             switch (self.stage) {
                 .find => {
                     const end = @min(self.next_index + BodyStream.part_torrents, self.torrents.len);
-                    for (self.torrents[self.next_index..end]) |hash| try self.find(hash);
+                    for (self.torrents[self.next_index..end]) |hash| {
+                        try self.find(hash);
+                        if (self.match_count == self.match_target) break;
+                    }
                     self.next_index = end;
-                    if (end < self.torrents.len) return true;
+                    if (end < self.torrents.len and self.match_count != self.match_target) return true;
                     if (self.sort != null) {
                         try self.sorter.begin(self.arena.allocator(), self.found.items, self.query.reverse);
                         self.stage = .sort;
-                    } else return self.beginToWrite(self.found.items, out);
+                    } else return self.beginToWrite(PageWindow.init(self.match_count, self.query.offset, self.query.limit), out);
                 },
-                .sort => if (self.sorter.step()) |sorted| return self.beginToWrite(sorted, out),
+                .sort => if (self.sorter.step()) |sorted| {
+                    self.found.items = sorted;
+                    return self.beginToWrite(PageWindow.init(sorted.len, self.query.offset, self.query.limit), out);
+                },
+                .write_page => return self.beginToWrite(.{ .start = 0, .end = self.torrents.len }, out),
                 .write => return self.write(out),
             }
             return true;
         }
 
+        const Match = struct {
+            walk: *Self,
+            matched: bool = false,
+            key: ?Item.Key = null,
+
+            fn inspect(self: *Match, fields: ListFields) !bool {
+                const walk = self.walk;
+                if (walk.query.category) |category| {
+                    if (!std.mem.eql(u8, fields.category, category)) return false;
+                }
+                if (!matchesTag(fields.tags, walk.query.tag)) return false;
+                if (walk.query.private) |private| {
+                    if (!fields.has_metadata or fields.is_private != private) return false;
+                }
+                if (!walk.filter.matches(fields)) return false;
+                self.matched = true;
+                const sort = walk.sort orelse return false;
+                self.key = try sortListKey(sort, fields, walk.arena.allocator());
+                return self.key == null;
+            }
+
+            fn inspectDetails(self: *Match, stat: Stats) !void {
+                const sort = self.walk.sort.?;
+                self.key = if (sortText(sort, &stat)) |text|
+                    .{ .text = try self.walk.arena.allocator().dupe(u8, text) }
+                else
+                    .{ .number = sortNumber(sort, &stat) };
+            }
+        };
+
         fn find(self: *Self, hash: [40]u8) !void {
-            const a = self.arena.allocator();
-            const stat = self.manager.getStats(&hash) catch return;
-            if (!self.query.matches(stat)) return;
-            if (self.query.sort != null and self.sort == null) return error.InvalidSortKey;
-            const key: Item.Key = if (self.sort) |sort| blk: {
-                const text = sortText(sort, &stat) orelse break :blk .{ .number = sortNumber(sort, &stat) };
-                // The text goes when the torrent goes.
-                break :blk .{ .text = try a.dupe(u8, text) };
-            } else .{ .number = 0 };
-            try self.found.append(a, .{ .hash = hash, .key = key });
+            var match: Match = .{ .walk = self };
+            try self.manager.visitTorrentListFields(&hash, self.field_options, &match, Match.inspect, Match.inspectDetails);
+            if (!match.matched) return;
+            if (self.sort == null) {
+                if (self.query.sort != null) return error.InvalidSortKey;
+                self.torrents[self.match_count] = hash;
+                self.match_count += 1;
+                return;
+            }
+            try self.found.append(self.arena.allocator(), .{ .hash = hash, .key = match.key.? });
         }
 
-        fn beginToWrite(self: *Self, items: []Item, out: *std.Io.Writer) !bool {
-            self.found.items = items;
-            self.window = pagedWindow(items.len, self.query.offset, self.query.limit);
+        fn beginToWrite(self: *Self, window: PageWindow, out: *std.Io.Writer) !bool {
+            self.window = window;
             self.next_index = self.window.start;
             self.stage = .write;
             try out.writeByte('[');
@@ -136,15 +190,17 @@ pub fn ListWalk(comptime Manager: type) type {
 
         fn write(self: *Self, out: *std.Io.Writer) !bool {
             const begin = out.end;
-            while (self.next_index < self.window.end) {
+            const end = @min(self.next_index + BodyStream.part_torrents, self.window.end);
+            while (self.next_index < end) {
                 if (out.end - begin >= BodyStream.part_bytes) return true;
-                const item = &self.found.items[self.next_index];
+                const hash = if (self.sort != null) &self.found.items[self.next_index].hash else &self.torrents[self.next_index];
                 self.next_index += 1;
-                const stat = self.manager.getStats(&item.hash) catch continue;
+                const stat = self.manager.getStats(hash) catch continue;
                 if (self.wrote_one) try out.writeByte(',');
                 self.wrote_one = true;
                 try self.writeTorrent(out, stat);
             }
+            if (end < self.window.end) return true;
             try out.writeByte(']');
             return false;
         }
@@ -173,7 +229,7 @@ pub fn ListWalk(comptime Manager: type) type {
 
 /// The hashes in a list separated by `|`, each once. Leaves out text that cannot
 /// be a hash.
-fn namedTorrents(arena: std.mem.Allocator, selection: []const u8) ![]const [40]u8 {
+fn namedTorrents(arena: std.mem.Allocator, selection: []const u8) ![][40]u8 {
     var hashes: std.AutoArrayHashMapUnmanaged([40]u8, void) = .empty;
     var iter = std.mem.splitScalar(u8, selection, '|');
     while (iter.next()) |item| {
@@ -216,7 +272,7 @@ pub fn TransferWalk(comptime Manager: type) type {
         pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
             const end = @min(self.next_index + BodyStream.part_torrents, self.torrents.len);
             for (self.torrents[self.next_index..end]) |*hash| {
-                self.sum.addTorrent(self.manager.getStats(hash) catch continue);
+                self.sum.addTorrent(self.manager.getTransferCounters(hash) catch continue);
             }
             self.next_index = end;
             if (end < self.torrents.len) return true;
@@ -248,6 +304,63 @@ const TransferInfoResponse = struct {
     last_external_address_v4: []const u8 = "",
     last_external_address_v6: []const u8 = "",
 };
+
+test "transfer info streams counters and skips a torrent removed between parts" {
+    const allocator = std.testing.allocator;
+    const count = BodyStream.part_torrents + 1;
+    const TestManager = struct {
+        const TransferInfo = @import("../daemon/session_manager.zig").SessionManager.TransferInfo;
+        const TransferCounters = @import("../daemon/torrent_session.zig").TransferCounters;
+
+        const last_hash = "face000000000000000000000000000000000000";
+        removed: bool = false,
+
+        fn listTorrents(_: *@This(), a: std.mem.Allocator) ![][40]u8 {
+            const hashes = try a.alloc([40]u8, count);
+            for (hashes[0 .. count - 1], 0..) |*hash, i| {
+                _ = std.fmt.bufPrint(hash, "{x:0>40}", .{i}) catch unreachable;
+            }
+            hashes[count - 1] = last_hash.*;
+            return hashes;
+        }
+
+        fn getTransferCounters(self: *@This(), hash: []const u8) error{TorrentNotFound}!TransferCounters {
+            if (self.removed and std.mem.eql(u8, hash, last_hash)) return error.TorrentNotFound;
+            return .{ .download_speed = 1, .upload_speed = 2, .total_downloaded = 3, .total_uploaded = 4 };
+        }
+
+        fn withLoopInfo(_: *@This(), sum: TransferInfo) TransferInfo {
+            var total = sum;
+            total.dht_nodes = 5;
+            total.dl_limit = 6;
+            total.ul_limit = 7;
+            return total;
+        }
+    };
+
+    var manager: TestManager = .{};
+    const walk = try TransferWalk(TestManager).create(allocator, &manager);
+    defer walk.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try std.testing.expect(try walk.next(&out.writer));
+    try std.testing.expectEqual(0, out.written().len);
+    manager.removed = true;
+    try std.testing.expect(!try walk.next(&out.writer));
+
+    const parsed = try std.json.parseFromSlice(TransferInfoResponse, allocator, out.written(), .{});
+    defer parsed.deinit();
+    const present = count - 1;
+    try std.testing.expectEqualDeep(TransferInfoResponse{
+        .dl_info_speed = present,
+        .up_info_speed = 2 * present,
+        .dl_info_data = 3 * present,
+        .up_info_data = 4 * present,
+        .dht_nodes = 5,
+        .dl_rate_limit = 6,
+        .up_rate_limit = 7,
+    }, parsed.value);
+}
 
 pub const TorrentTrackerResponse = struct {
     url: json_body.Text,
@@ -286,85 +399,79 @@ pub const TorrentTrackerResponse = struct {
     }
 };
 
-/// An unknown filter matches everything, as in qBittorrent.
-fn matchesInfoFilter(stat: Stats, filter: []const u8) bool {
-    const Filter = enum {
-        all,
-        downloading,
-        seeding,
-        completed,
-        stopped,
-        paused,
-        running,
-        resumed,
-        active,
-        inactive,
-        stalled,
-        stalled_uploading,
-        stalled_downloading,
-        checking,
-        moving,
-        errored,
-    };
-    const running = stat.state == .downloading or stat.state == .seeding;
-    const complete = stat.progress >= 1.0 or stat.state == .seeding;
-    const stopped = stat.state == .paused or stat.state == .stopped;
-    const failed = stat.state == .@"error";
-    const active = stat.state == .metadata_fetching or
-        (running and (stat.force_start or stat.download_speed > 0 or stat.upload_speed > 0));
-    const state = compat.torrentStateString(stat);
-    const stalled_up = std.mem.eql(u8, state, "stalledUP");
-    const stalled_down = std.mem.eql(u8, state, "stalledDL");
+/// Unknown filters are treated as `all`, as in qBittorrent.
+const Filter = enum {
+    all,
+    downloading,
+    seeding,
+    completed,
+    stopped,
+    paused,
+    running,
+    resumed,
+    active,
+    inactive,
+    stalled,
+    stalled_uploading,
+    stalled_downloading,
+    checking,
+    moving,
+    errored,
 
-    return switch (std.meta.stringToEnum(Filter, filter) orelse .all) {
-        .all => true,
-        .downloading => !complete and !failed,
-        .seeding => complete and !stopped and !failed,
-        .completed => complete,
-        .stopped, .paused => stopped,
-        .running, .resumed => !stopped,
-        .active => active,
-        .inactive => !active,
-        .stalled => stalled_up or stalled_down,
-        .stalled_uploading => stalled_up,
-        .stalled_downloading => stalled_down,
-        .checking => stat.state == .checking,
-        .moving => stat.moving,
-        .errored => failed,
-    };
-}
+    fn usesSpeed(self: Filter) bool {
+        return switch (self) {
+            .active, .inactive, .stalled, .stalled_uploading, .stalled_downloading => true,
+            else => false,
+        };
+    }
 
-/// An empty category means the torrents without one. The same goes for tags.
-fn matchesCategory(stat: Stats, category: ?[]const u8) bool {
-    return std.mem.eql(u8, stat.category, category orelse return true);
-}
+    fn usesMoving(self: Filter) bool {
+        return switch (self) {
+            .moving, .stalled, .stalled_uploading, .stalled_downloading => true,
+            else => false,
+        };
+    }
 
-fn matchesTag(stat: Stats, tag: ?[]const u8) bool {
+    fn matches(self: Filter, fields: ListFields) bool {
+        const running = fields.state == .downloading or fields.state == .seeding;
+        const complete = fields.progress >= 1.0 or fields.state == .seeding;
+        const stopped = fields.state == .paused or fields.state == .stopped;
+        const failed = fields.state == .@"error";
+        const active = fields.state == .metadata_fetching or
+            (running and (fields.force_start or fields.download_speed > 0 or fields.upload_speed > 0));
+        return switch (self) {
+            .all => true,
+            .downloading => !complete and !failed,
+            .seeding => complete and !stopped and !failed,
+            .completed => complete,
+            .stopped, .paused => stopped,
+            .running, .resumed => !stopped,
+            .active => active,
+            .inactive => !active,
+            .stalled, .stalled_uploading, .stalled_downloading => blk: {
+                const state = compat.torrentStateString(fields);
+                const stalled_up = std.mem.eql(u8, state, "stalledUP");
+                const stalled_down = std.mem.eql(u8, state, "stalledDL");
+                break :blk (self != .stalled_downloading and stalled_up) or (self != .stalled_uploading and stalled_down);
+            },
+            .checking => fields.state == .checking,
+            .moving => fields.moving,
+            .errored => failed,
+        };
+    }
+};
+
+/// An empty tag selects torrents with no tags, just as for categories.
+fn matchesTag(tags: []const u8, tag: ?[]const u8) bool {
     const wanted = tag orelse return true;
-    if (wanted.len == 0) return stat.tags.len == 0;
+    if (wanted.len == 0) return tags.len == 0;
 
-    var iter = std.mem.splitScalar(u8, stat.tags, ',');
+    var iter = std.mem.splitScalar(u8, tags, ',');
     while (iter.next()) |raw_tag| {
         const current = std.mem.trim(u8, raw_tag, " ");
         if (std.mem.eql(u8, current, wanted)) return true;
     }
     return false;
-}
-
-const PageWindow = struct {
-    start: usize,
-    end: usize,
-};
-
-/// A negative offset counts from the end. An offset outside the list means 0,
-/// and a limit of 0 or less means no limit, as in qBittorrent.
-fn pagedWindow(len: usize, offset: i64, limit: i64) PageWindow {
-    const distance = @abs(offset);
-    var start: usize = 0;
-    if (offset > 0 and distance < len) start = @intCast(distance);
-    if (offset < 0 and distance <= len) start = len - @as(usize, @intCast(distance));
-    const count: usize = if (limit > 0) @intCast(@min(@abs(limit), len - start)) else len - start;
-    return .{ .start = start, .end = start + count };
 }
 
 test "a page stays inside the list" {
@@ -380,9 +487,9 @@ test "a page stays inside the list" {
     };
     for (cases) |case| {
         const offset, const limit, const start, const end = case;
-        try std.testing.expectEqual(PageWindow{ .start = start, .end = end }, pagedWindow(5, offset, limit));
+        try std.testing.expectEqual(PageWindow{ .start = start, .end = end }, PageWindow.init(5, offset, limit));
     }
-    try std.testing.expectEqual(PageWindow{ .start = 0, .end = 0 }, pagedWindow(0, -1, 1));
+    try std.testing.expectEqual(PageWindow{ .start = 0, .end = 0 }, PageWindow.init(0, -1, 1));
 }
 
 const Item = struct {
@@ -543,14 +650,30 @@ const SortKey = enum {
     max_inactive_seeding_time,
 };
 
+fn sortListKey(key: SortKey, fields: ListFields, allocator: std.mem.Allocator) !?Item.Key {
+    return switch (key) {
+        // The sort's tie-breaker already orders these by hash.
+        .hash, .infohash_v1, .magnet_uri => .{ .number = 0 },
+        // Copy text that can change or be freed before the sort finishes.
+        .name => .{ .text = try allocator.dupe(u8, fields.name) },
+        .category => .{ .text = try allocator.dupe(u8, fields.category) },
+        .tags => .{ .text = try allocator.dupe(u8, fields.tags) },
+        .state => .{ .text = compat.torrentStateString(fields) },
+        .total_size => .{ .number = toF64(fields.total_size) },
+        .progress => .{ .number = fields.progress },
+        .dlspeed => .{ .number = toF64(fields.download_speed) },
+        .upspeed => .{ .number = toF64(fields.upload_speed) },
+        .private => .{ .number = toF64(@intFromBool(fields.is_private)) },
+        .has_metadata => .{ .number = toF64(@intFromBool(fields.has_metadata)) },
+        .added_on => .{ .number = toF64(fields.added_on) },
+        .time_active => .{ .number = -toF64(fields.added_on) },
+        else => null,
+    };
+}
+
 fn sortText(key: SortKey, stat: *const Stats) ?[]const u8 {
     return switch (key) {
-        .name => stat.name,
-        .hash, .infohash_v1, .magnet_uri => &stat.info_hash_hex,
         .infohash_v2 => if (stat.info_hash_v2) |*hash| hash else "",
-        .state => compat.torrentStateString(stat.*),
-        .category => stat.category,
-        .tags => stat.tags,
         .save_path => stat.save_path,
         .content_path => stat.content_name,
         .root_path => stat.root_name,
@@ -564,10 +687,6 @@ fn sortText(key: SortKey, stat: *const Stats) ?[]const u8 {
 fn sortNumber(key: SortKey, stat: *const Stats) f64 {
     return switch (key) {
         .size => toF64(compat.wantedSize(stat.*)),
-        .total_size => toF64(stat.total_size),
-        .progress => stat.progress,
-        .dlspeed => toF64(stat.download_speed),
-        .upspeed => toF64(stat.upload_speed),
         .priority => toF64(stat.queue_position),
         .num_seeds, .num_complete => toF64(stat.scrape_complete),
         .num_leechs, .connections_count => toF64(stat.peers_connected),
@@ -579,10 +698,6 @@ fn sortNumber(key: SortKey, stat: *const Stats) f64 {
         .f_l_piece_prio => toF64(@intFromBool(stat.first_last_piece_prio)),
         .force_start => toF64(@intFromBool(stat.force_start)),
         .super_seeding => toF64(@intFromBool(stat.super_seeding)),
-        .private => toF64(@intFromBool(stat.is_private)),
-        .has_metadata => toF64(@intFromBool(stat.has_metadata)),
-        .added_on => toF64(stat.added_on),
-        .time_active => -toF64(stat.added_on),
         .creation_date => toF64(stat.creation_date orelse -1),
         .completion_on => toF64(stat.completion_on),
         .trackers_count => toF64(stat.trackers.len),

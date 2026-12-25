@@ -8,6 +8,7 @@ const sync = @import("sync_compat");
 const DefaultTorrentSession = torrent_session_mod.TorrentSession;
 const Stats = torrent_session_mod.Stats;
 const TorrentState = torrent_session_mod.State;
+const ListFields = torrent_session_mod.ListFields;
 const categories_mod = @import("categories.zig");
 pub const CategoryStore = categories_mod.CategoryStore;
 const suspect_files = @import("suspect_files.zig");
@@ -45,6 +46,22 @@ pub const DeleteJob = delete_job_mod.DeleteJob;
 pub const DeleteJobId = delete_job_mod.JobId;
 pub const DeleteJobState = delete_job_mod.State;
 pub const DeleteJobProgress = delete_job_mod.Progress;
+
+pub const TorrentListWindow = struct {
+    start: usize,
+    end: usize,
+
+    /// A negative offset counts from the end. An offset outside the list means
+    /// 0, and a limit of 0 or less means no limit, as in qBittorrent.
+    pub fn init(len: usize, offset: i64, limit: i64) TorrentListWindow {
+        const distance = @abs(offset);
+        var start: usize = 0;
+        if (offset > 0 and distance < len) start = @intCast(distance);
+        if (offset < 0 and distance <= len) start = len - @as(usize, @intCast(distance));
+        const count: usize = if (limit > 0) @intCast(@min(@abs(limit), len - start)) else len - start;
+        return .{ .start = start, .end = start + count };
+    }
+};
 
 /// Manages multiple torrent sessions for the daemon.
 /// Thread-safe: the API server and event loop can access concurrently.
@@ -1930,12 +1947,43 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// The hashes of all torrents.
         pub fn listTorrents(self: *Self, allocator: std.mem.Allocator) ![][40]u8 {
+            return self.listTorrentsPage(allocator, 0, -1);
+        }
+
+        /// Copy only the requested hashes in map iteration order. The caller
+        /// owns a window that can survive insertions and removals.
+        pub fn listTorrentsPage(self: *Self, allocator: std.mem.Allocator, offset: i64, limit: i64) ![][40]u8 {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const hashes = try allocator.alloc([40]u8, self.sessions.count());
+            const window = TorrentListWindow.init(self.sessions.count(), offset, limit);
+            const hashes = try allocator.alloc([40]u8, window.end - window.start);
             var iter = self.sessions.keyIterator();
+            for (0..window.start) |_| _ = iter.next();
             for (hashes) |*hash| hash.* = iter.next().?.*[0..40].*;
             return hashes;
+        }
+
+        /// Inspect the fields used to select and order torrent rows. If the
+        /// visitor returns true, also visit detailed stats under the same lock.
+        /// Borrowed strings are valid only within these calls.
+        pub fn visitTorrentListFields(
+            self: *Self,
+            hash: []const u8,
+            options: ListFields.Options,
+            context: anytype,
+            comptime visit_fields: anytype,
+            comptime visit_details: anytype,
+        ) !void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const session = self.sessions.get(hash) orelse return;
+            session.mutex.lock();
+            defer session.mutex.unlock();
+            var fields = session.listFieldsLocked(options);
+            if (options.moving) fields.moving = self.torrentMovingLocked(session);
+            if (try visit_fields(context, fields)) {
+                try visit_details(context, self.statsWithManagerValues(session, session.statsLocked()));
+            }
         }
 
         pub fn hasTorrent(self: *Self, hash: []const u8) bool {
@@ -1962,15 +2010,23 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Stats of a session, with the values that only the manager knows.
         fn statsLocked(self: *Self, session: *TorrentSession) Stats {
-            var s = session.getStats();
+            return self.statsWithManagerValues(session, session.getStats());
+        }
+
+        fn statsWithManagerValues(self: *Self, session: *TorrentSession, stats: Stats) Stats {
+            var s = stats;
             if (self.queue_manager.config.enabled) {
                 s.queue_position = self.queue_manager.getPosition(session.info_hash_hex) orelse 0;
             }
-            s.moving = self.torrent_move_jobs.contains(session.info_hash_hex) or
-                (session.final_path.len > 0 and session.state == .seeding);
+            s.moving = self.torrentMovingLocked(session);
             s.max_ratio = self.effectiveRatioLimit(session);
             s.max_seeding_time = self.effectiveSeedingTimeLimit(session);
             return s;
+        }
+
+        fn torrentMovingLocked(self: *Self, session: *TorrentSession) bool {
+            return self.torrent_move_jobs.contains(session.info_hash_hex) or
+                (session.final_path.len > 0 and session.state == .seeding);
         }
 
         /// Aggregated global transfer statistics for the /api/v2/transfer/info
@@ -1985,11 +2041,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             dht_nodes: usize = 0,
             total_peer_connections: u16 = 0,
 
-            pub fn addTorrent(self: *TransferInfo, stat: Stats) void {
-                self.dl_speed += stat.download_speed;
-                self.ul_speed += stat.upload_speed;
-                self.dl_data += stat.total_downloaded;
-                self.ul_data += stat.total_uploaded;
+            /// Add the counters from either a transfer-poll row or full stats.
+            pub fn addTorrent(self: *TransferInfo, counters: anytype) void {
+                self.dl_speed += counters.download_speed;
+                self.ul_speed += counters.upload_speed;
+                self.dl_data += counters.total_downloaded;
+                self.ul_data += counters.total_uploaded;
             }
         };
 
@@ -2002,6 +2059,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
             info.dht_nodes = el.getDhtNodeCount();
             info.total_peer_connections = el.peer_count;
             return info;
+        }
+
+        pub fn getTransferCounters(self: *Self, hash: []const u8) error{TorrentNotFound}!torrent_session_mod.TransferCounters {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            return session.getTransferCounters();
         }
 
         /// Get stats for a single torrent.

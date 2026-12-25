@@ -3,6 +3,30 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "rpc-page-scans-past-matches",
+        .file = "src/rpc/torrent_list.zig",
+        .old = "if (end < self.torrents.len and self.match_count != self.match_target) return true;",
+        .new = "if (end < self.torrents.len) return true;",
+    },
+    .{
+        .name = "rpc-page-ignores-moving-filter",
+        .file = "src/rpc/torrent_list.zig",
+        .old = ".moving = filter.usesMoving() or sort == .state,",
+        .new = ".moving = sort == .state,",
+    },
+    .{
+        .name = "rpc-page-ignores-offset",
+        .file = "src/daemon/session_manager.zig",
+        .old = "const window = TorrentListWindow.init(self.sessions.count(), offset, limit);",
+        .new = "const window = TorrentListWindow.init(self.sessions.count(), @max(offset, 0), limit);",
+    },
+    .{
+        .name = "transfer-caps-downloaded-at-verified",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "@max(self.baseline_downloaded + speed.dl_total, verified)",
+        .new = "@min(self.baseline_downloaded + speed.dl_total, verified)",
+    },
+    .{
         .name = "distributed-copies-stale-after-add",
         .file = "src/torrent/piece_tracker.zig",
         .old = "self.availability[index] += 1;\n        self.distributed_copies = null;",
