@@ -579,17 +579,14 @@ pub fn build(b: *std.Build) void {
         test_dns_cares_step.dependOn(&run_dns_cares_tests.step);
     }
 
-    // ── SO_BINDTODEVICE tests ────────────────────────────────
+    // Exercise the binding state machines on virtual time and the kernel
+    // socket options together, without starting daemons in namespaces.
     const bind_device_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/bind_device_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
+        .root_module = combined_tests.root_module,
+        .filters = &.{ "bind_device_test.", "bound_socket_test." },
     });
     const run_bind_device_tests = b.addRunArtifact(bind_device_tests);
-    const test_bind_device_step = b.step("test-bind-device", "Run SO_BINDTODEVICE socket option tests");
+    const test_bind_device_step = b.step("test-bind-device", "Run simulated network binding and socket option tests");
     test_bind_device_step.dependOn(&run_bind_device_tests.step);
 
     // ── Safety tests (compile-time + runtime regression guards) ─

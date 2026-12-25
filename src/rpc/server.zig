@@ -173,7 +173,7 @@ pub fn ApiServerOf(comptime IO: type) type {
         /// possible before. The event loop calls this every few seconds.
         pub fn checkListeners(self: *Self) void {
             for (self.listeners) |*listener| {
-                if (listener.fd >= 0 and listener.source.hasLostDevice(listener.fd)) {
+                if (listener.fd >= 0 and listener.source.hasLostDevice(self.io, listener.fd)) {
                     self.closeListener(listener);
                     listener.noteFailure(error.BindDeviceUnavailable);
                 }

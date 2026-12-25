@@ -911,15 +911,28 @@ pub const SimIO = struct {
     pre_tick_hook: ?*const fn (sim: *SimIO, ctx: ?*anyopaque) void = null,
     pre_tick_ctx: ?*anyopaque = null,
     /// This machine has no other addresses and interfaces than those of
-    /// loopback, as when a VPN is down.
+    /// loopback. Use `setVpnDown` so existing binds follow the change.
     vpn_down: bool = false,
 
     const OpenFd = struct {
         made_by: std.meta.Tag(Operation),
         datagram: bool = false,
-        /// SO_BINDTODEVICE was set.
-        device: bool = false,
+        device: enum { none, loopback, vpn, removed } = .none,
     };
+
+    /// Removing an interface invalidates its existing binds, even when the
+    /// same name comes back before the daemon next checks its listeners.
+    pub fn setVpnDown(self: *SimIO, down: bool) void {
+        self.vpn_down = down;
+        if (!down) return;
+        for (self.open_fds.values()) |*info| {
+            if (info.device == .vpn) info.device = .removed;
+        }
+    }
+
+    pub fn hasLostDevice(self: *const SimIO, fd: posix.fd_t) bool {
+        return self.open_fds.get(fd).?.device == .removed;
+    }
 
     const loan_allocator = std.heap.page_allocator;
 
@@ -3045,8 +3058,9 @@ pub const SimIO = struct {
 
     fn setOption(self: *SimIO, op: ifc.SetsockoptOp) !void {
         if (op.level != posix.SOL.SOCKET or op.optname != posix.bind_to_device) return;
-        if (self.vpn_down) return error.NoDevice;
-        if (self.open_fds.getPtr(op.fd)) |info| info.device = true;
+        const loopback = std.mem.eql(u8, std.mem.sliceTo(op.optval, 0), "lo");
+        if (!loopback and self.vpn_down) return error.NoDevice;
+        if (self.open_fds.getPtr(op.fd)) |info| info.device = if (loopback) .loopback else .vpn;
     }
 
     pub fn timeout(self: *SimIO, op: ifc.TimeoutOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {

@@ -161,7 +161,8 @@ const World = struct {
             errdefer std.debug.print("bound to {f}\n", .{local});
             try testing.expect(local.eql(wanted));
         }
-        try testing.expectEqual(self.el.source.device != null, self.el.io.open_fds.get(fd).?.device);
+        const info = self.el.io.open_fds.get(fd) orelse return error.SocketClosed;
+        try testing.expect(if (self.el.source.device == null) info.device == .none else info.device == .vpn);
     }
 };
 
@@ -355,13 +356,13 @@ test "live network interface changes replace both binds and keep the WebAPI sock
     const old_tcp = w.el.listen_fd;
     const old_udp = w.el.udp_fd;
 
-    w.el.io.vpn_down = true;
+    w.el.io.setVpnDown(true);
     try testing.expectError(error.BindDeviceUnavailable, sm.setPeerNetwork(null, "wg0", null, null));
     try testing.expectEqual(0, w.el.status_log.next_id);
     try testing.expectEqual(old_tcp, w.el.listen_fd);
     try testing.expectEqual(old_udp, w.el.udp_fd);
     try testing.expectEqual(null, w.el.source.device);
-    w.el.io.vpn_down = false;
+    w.el.io.setVpnDown(false);
 
     var name = "wg0".*;
     try sm.setPeerNetwork(null, &name, null, null);
@@ -452,7 +453,7 @@ test "without the VPN nothing leaves the daemon, and afterwards everything works
         defer w.deinit();
         w.el.transport_disposition = .tcp_and_utp;
         w.el.port = 6000;
-        w.el.io.vpn_down = true;
+        w.el.io.setVpnDown(true);
         // As the daemon does when it starts.
         const reason: anyerror = if (source.address != null) error.BindAddressUnavailable else error.BindDeviceUnavailable;
         try testing.expectError(reason, w.el.startTcpListener());
@@ -469,7 +470,7 @@ test "without the VPN nothing leaves the daemon, and afterwards everything works
         const candidate = &w.el.getTorrentContext(w.torrent).?.peer_candidates.entries.items[0];
         try testing.expect(candidate.attempts <= 1);
 
-        w.el.io.vpn_down = false;
+        w.el.io.setVpnDown(false);
         try w.run(40);
         try testing.expectEqual(null, w.el.source.trouble);
         try w.expectBound(w.el.listen_fd);
@@ -478,8 +479,8 @@ test "without the VPN nothing leaves the daemon, and afterwards everything works
         // Nobody answers over uTP, so this is TCP.
         try testing.expect(try w.connections(far.getPort()) > 0);
 
-        // It goes down again, while the sockets stay as they are.
-        w.el.io.vpn_down = true;
+        // A second outage must also stop datagrams on existing sockets.
+        w.el.io.setVpnDown(true);
         try w.run(11);
         try testing.expectEqual(reason, w.el.source.trouble.?);
         const inflight = w.el.utp_send_inflight;
@@ -501,7 +502,7 @@ test "the WebAPI listens at its own places, each as soon as it exists" {
         .{ .address = remote },
         .{ .address = net.Address.initIp4(@splat(0), 8080), .device = "eth1" },
     };
-    w.el.io.vpn_down = true;
+    w.el.io.setVpnDown(true);
     var server: Server = try .initAt(a, &w.el.io, &places);
     defer server.deinit();
     defer w.el.api_server = null;
@@ -510,7 +511,7 @@ test "the WebAPI listens at its own places, each as soon as it exists" {
 
     const Case = struct { down: bool, count: usize };
     for ([_]Case{ .{ .down = true, .count = 1 }, .{ .down = false, .count = 3 } }) |case| {
-        w.el.io.vpn_down = case.down;
+        w.el.io.setVpnDown(case.down);
         try w.run(11);
         var count: usize = 0;
         for (w.el.io.sockets) |*sock| {
@@ -520,12 +521,64 @@ test "the WebAPI listens at its own places, each as soon as it exists" {
         try testing.expectEqual(case.count, count);
         for (server.listeners[0..case.count], places[0..case.count]) |*listener, place| {
             try testing.expect(w.el.io.localAddress(listener.fd).?.eql(place.address));
-            try testing.expectEqual(place.device != null, w.el.io.open_fds.get(listener.fd).?.device);
+            const device = w.el.io.open_fds.get(listener.fd).?.device;
+            try testing.expect(if (place.device == null) device == .none else device == .vpn);
             try testing.expect(listener.is_accepting);
         }
     }
     // Another program has the port. That is no reason to wait.
     try testing.expectError(error.AddressInUse, Server.initAt(a, &w.el.io, places[0..1]));
+}
+
+test "removing and recreating the VPN replaces peer and WebAPI listeners but keeps loopback" {
+    const Server = varuna.rpc.server.ApiServerOf(SimIO);
+    var w: World = undefined;
+    try w.init(try .init("wg0", null));
+    defer w.deinit();
+    w.el.transport_disposition = .tcp_and_utp;
+    w.el.port = 6000;
+    try w.el.startTcpListener();
+    try w.el.startUtpListener();
+    var server: Server = try .initAt(a, &w.el.io, &.{
+        .{ .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 8080), .device = "lo" },
+        .{ .address = net.Address.initIp4(@splat(0), 8080), .device = "wg0" },
+        .{ .address = net.Address.initIp6(@splat(0), 8080, 0, 0), .device = "wg0" },
+    });
+    defer server.deinit();
+    defer w.el.api_server = null;
+    w.el.api_server = &server;
+    try server.submitAccept();
+    try w.run(1); // first check
+    const local = server.listeners[0].fd;
+    try testing.expectEqual(.loopback, w.el.io.open_fds.get(local).?.device);
+    // First the daemon sees a full outage. Then a device with the same
+    // name comes back between probes. Both invalidate the old sockets.
+    for ([_]bool{ false, true }) |back_before_probe| {
+        const old = [_]posix.fd_t{ w.el.listen_fd, w.el.udp_fd, server.listeners[1].fd, server.listeners[2].fd };
+        w.el.io.setVpnDown(true);
+        try w.run(9);
+        if (back_before_probe) w.el.io.setVpnDown(false);
+        for (old) |fd| try testing.expect(w.el.io.open_fds.contains(fd));
+        try w.run(1);
+        for (old) |fd| try testing.expect(!w.el.io.open_fds.contains(fd));
+        try testing.expectEqual(local, server.listeners[0].fd);
+        try testing.expect(server.listeners[0].is_accepting);
+        if (!back_before_probe) {
+            try testing.expect(w.el.listen_fd < 0 and w.el.udp_fd < 0);
+            for (server.listeners[1..]) |listener| try testing.expect(listener.fd < 0);
+            w.el.io.setVpnDown(false);
+        }
+        // The old accept may still be completing on the first probe.
+        try w.run(10);
+        try w.expectBound(w.el.listen_fd);
+        try w.expectBound(w.el.udp_fd);
+        try testing.expect(w.el.accept_pending);
+        for (server.listeners[1..]) |listener| {
+            try w.expectBound(listener.fd);
+            try testing.expect(listener.is_accepting);
+        }
+        try testing.expectEqual(local, server.listeners[0].fd);
+    }
 }
 
 test "the executors of the daemon get the settings" {
@@ -554,7 +607,7 @@ test "a torrent that is added by its URL waits for the VPN, but not for ever" {
         sm.tracker_executor = w.http;
         defer sm.tracker_executor = null;
 
-        w.el.io.vpn_down = true;
+        w.el.io.setVpnDown(true);
         if (case != .goes_down) {
             try testing.expectError(error.BindAddressUnavailable, w.el.startUtpListener());
             try testing.expectError(error.InvalidUrl, sm.addTorrentUrl(.{ .kind = .remote_torrent, .value = "http://" }, "/", .{}));
@@ -578,7 +631,7 @@ test "a torrent that is added by its URL waits for the VPN, but not for ever" {
             try testing.expectEqual(0, sm.remote_torrent_fetches.count());
             continue;
         }
-        w.el.io.vpn_down = false;
+        w.el.io.setVpnDown(false);
         for (0..12) |_| {
             try w.run(1);
             sm.tickTorrentUrlFetches();
@@ -603,11 +656,11 @@ test "the DHT waits for the VPN, and then asks at once" {
     // It has asked several times, so the next time is far away.
     engine.ask_bootstrap_at = w.now + 600;
     engine.bootstrap_retry_secs = 600;
-    w.el.io.vpn_down = true;
+    w.el.io.setVpnDown(true);
     try testing.expectError(error.BindAddressUnavailable, w.el.startUtpListener());
     try w.run(30);
     try testing.expectEqual(0, engine.ask_bootstrap_at);
-    w.el.io.vpn_down = false;
+    w.el.io.setVpnDown(false);
     try w.run(11);
     try testing.expect(engine.ask_bootstrap_at > w.now);
 }

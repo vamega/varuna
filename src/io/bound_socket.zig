@@ -110,8 +110,11 @@ pub const Source = struct {
 
     /// Whether the device of a bound socket was removed. It does not work
     /// again, even when a device with the same name appears.
-    pub fn hasLostDevice(self: *const Source, fd: posix.fd_t) bool {
-        if (self.device == null or builtin.os.tag != .linux) return false;
+    pub fn hasLostDevice(self: *const Source, io: anytype, fd: posix.fd_t) bool {
+        if (self.device == null) return false;
+        // A backend with its own descriptors must look these up itself.
+        if (@hasDecl(@TypeOf(io.*), "hasLostDevice")) return io.hasLostDevice(fd);
+        if (builtin.os.tag != .linux) return false;
         var name: [max_device_len]u8 = undefined;
         var len: u32 = name.len;
         const linux = std.os.linux;

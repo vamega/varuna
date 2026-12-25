@@ -2740,6 +2740,30 @@
         .new = "_ = source;\n            const fd = try bound_socket.openAndWait(&self.io, null, .{ .listen_udp",
     },
     .{
+        .name = "bind-reuse-removed-device",
+        .file = "src/io/sim_io.zig",
+        .old = "return self.open_fds.get(fd).?.device == .removed;",
+        .new = "return self.vpn_down and self.open_fds.get(fd).?.device == .removed;",
+    },
+    .{
+        .name = "bind-stale-tcp-listener",
+        .file = "src/io/event_loop.zig",
+        .old = "if (lost_tcp) self.stopTcpListener();",
+        .new = "if (false and lost_tcp) self.stopTcpListener();",
+    },
+    .{
+        .name = "bind-stale-udp-listener",
+        .file = "src/io/event_loop.zig",
+        .old = "if (lost_udp) self.stopUtpListener();",
+        .new = "if (false and lost_udp) self.stopUtpListener();",
+    },
+    .{
+        .name = "bind-stale-webapi-listener",
+        .file = "src/rpc/server.zig",
+        .old = "if (listener.fd >= 0 and listener.source.hasLostDevice(self.io, listener.fd))",
+        .new = "if (false and listener.fd >= 0 and listener.source.hasLostDevice(self.io, listener.fd))",
+    },
+    .{
         .name = "bind-tcp-listener-not-retried",
         .file = "src/io/event_loop.zig",
         .old = "if (self.tcp_listener_failed) self",

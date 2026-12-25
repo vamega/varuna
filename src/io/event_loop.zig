@@ -2350,8 +2350,8 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             if (self.api_server) |server| server.checkListeners();
             if (self.source.isSet()) {
-                const lost_tcp = self.listen_fd >= 0 and self.source.hasLostDevice(self.listen_fd);
-                const lost_udp = self.udp_fd >= 0 and self.source.hasLostDevice(self.udp_fd);
+                const lost_tcp = self.listen_fd >= 0 and self.source.hasLostDevice(&self.io, self.listen_fd);
+                const lost_udp = self.udp_fd >= 0 and self.source.hasLostDevice(&self.io, self.udp_fd);
                 if (lost_tcp) self.stopTcpListener();
                 if (lost_udp) self.stopUtpListener();
                 self.tcp_listener_failed = self.tcp_listener_failed or lost_tcp;

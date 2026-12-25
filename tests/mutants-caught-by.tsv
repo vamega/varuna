@@ -64,6 +64,10 @@ bind-mapped-address-on-ip4-socket	tests.all	bound_socket_test.test.uTP and the D
 bind-old-udp-announce-counts	src.automation.main	bind_settings.test.binding witness answers UDP connects and requires a current batch announce
 bind-other-family-contacted	src.root	io.dns.test.choose prefers an address that the bind address can reach
 bind-peers-punished-for-our-trouble	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-reuse-removed-device	tests.all	bound_socket_test.test.removing and recreating the VPN replaces peer and WebAPI listeners but keeps loopback
+bind-stale-tcp-listener	tests.all	bound_socket_test.test.removing and recreating the VPN replaces peer and WebAPI listeners but keeps loopback
+bind-stale-udp-listener	tests.all	bound_socket_test.test.removing and recreating the VPN replaces peer and WebAPI listeners but keeps loopback
+bind-stale-webapi-listener	tests.all	bound_socket_test.test.removing and recreating the VPN replaces peer and WebAPI listeners but keeps loopback
 bind-tcp-listener-not-retried	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
 bind-tracker-ignores-connect	src.automation.main	bind_settings.test.binding witness answers UDP connects and requires a current batch announce
 bind-udp-listener-not-retried	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
