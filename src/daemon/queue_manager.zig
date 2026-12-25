@@ -34,6 +34,8 @@ pub const QueueManager = struct {
     /// Changes when a torrent may have come nearer to the front.
     reorders: u32 = 0,
 
+    const marked_position = std.math.maxInt(u32);
+
     pub fn init(allocator: std.mem.Allocator) QueueManager {
         return .{
             .allocator = allocator,
@@ -45,15 +47,18 @@ pub const QueueManager = struct {
         self.index.deinit(self.allocator);
     }
 
+    fn ensureIndex(self: *QueueManager) !void {
+        if (self.index.count() == self.queue.items.len) return;
+        self.index.clearRetainingCapacity();
+        try self.index.ensureTotalCapacity(self.allocator, @intCast(self.queue.items.len));
+        for (self.queue.items, 0..) |item, i| self.index.putAssumeCapacity(item, @intCast(i));
+    }
+
     fn find(self: *QueueManager, info_hash_hex: [40]u8) ?usize {
-        if (self.index.count() != self.queue.items.len) {
-            self.index.clearRetainingCapacity();
-            self.index.ensureTotalCapacity(self.allocator, @intCast(self.queue.items.len)) catch {
-                for (self.queue.items, 0..) |*item, i| if (std.mem.eql(u8, item, &info_hash_hex)) return i;
-                return null;
-            };
-            for (self.queue.items, 0..) |item, i| self.index.putAssumeCapacity(item, @intCast(i));
-        }
+        self.ensureIndex() catch {
+            for (self.queue.items, 0..) |*item, i| if (std.mem.eql(u8, item, &info_hash_hex)) return i;
+            return null;
+        };
         return self.index.get(info_hash_hex) orelse return null;
     }
 
@@ -91,6 +96,35 @@ pub const QueueManager = struct {
         self.index.clearRetainingCapacity();
     }
 
+    /// The manager holds its mutex across the batch. Start with a full index so
+    /// marking and compacting cannot allocate.
+    pub fn beginRemovals(self: *QueueManager) !void {
+        try self.ensureIndex();
+    }
+
+    pub fn markForRemoval(self: *QueueManager, info_hash_hex: [40]u8) void {
+        if (self.index.getPtr(info_hash_hex)) |position| position.* = marked_position;
+    }
+
+    /// Update each surviving position once after a set of removals.
+    pub fn finishRemovals(self: *QueueManager) void {
+        var kept: usize = 0;
+        for (self.queue.items) |hash| {
+            const position = self.index.getPtr(hash).?;
+            if (position.* == marked_position) {
+                _ = self.index.remove(hash);
+                continue;
+            }
+            self.queue.items[kept] = hash;
+            position.* = @intCast(kept);
+            kept += 1;
+        }
+        if (kept < self.queue.items.len) {
+            self.queue.shrinkRetainingCapacity(kept);
+            self.reorders +%= 1;
+        }
+    }
+
     /// Get the 1-based queue position of a torrent. Returns null if not found.
     pub fn getPosition(self: *QueueManager, info_hash_hex: [40]u8) ?u32 {
         return @intCast((self.find(info_hash_hex) orelse return null) + 1);
@@ -104,6 +138,47 @@ pub const QueueManager = struct {
     /// Move a torrent to the bottom of the queue.
     pub fn moveToBottom(self: *QueueManager, info_hash_hex: [40]u8) void {
         self.move(self.find(info_hash_hex) orelse return, self.queue.items.len - 1);
+    }
+
+    pub const Edge = enum { top, bottom };
+
+    /// Equivalent to moving each hash in request order. Repeated hashes take the
+    /// position of their final move. Unselected torrents keep their relative order.
+    pub fn moveManyToEdge(self: *QueueManager, hashes: []const [40]u8, edge: Edge) !void {
+        try self.ensureIndex();
+        const items = self.queue.items;
+        const moved = try self.allocator.alloc([40]u8, @min(hashes.len, items.len));
+        defer self.allocator.free(moved);
+        var moved_count: usize = 0;
+        var remaining = hashes.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            const hash = hashes[remaining];
+            const position = self.index.getPtr(hash) orelse continue;
+            if (position.* == marked_position) continue;
+            position.* = marked_position;
+            moved[moved_count] = hash;
+            moved_count += 1;
+        }
+        if (moved_count == 0) return;
+
+        var kept: usize = 0;
+        for (items) |hash| {
+            if (self.index.get(hash).? == marked_position) continue;
+            items[kept] = hash;
+            kept += 1;
+        }
+        switch (edge) {
+            .top => {
+                std.mem.copyBackwards([40]u8, items[moved_count..], items[0..kept]);
+                @memcpy(items[0..moved_count], moved[0..moved_count]);
+            },
+            .bottom => {
+                for (items[kept..], 0..) |*item, i| item.* = moved[moved_count - 1 - i];
+            },
+        }
+        for (items, 0..) |hash, i| self.index.getPtr(hash).?.* = @intCast(i);
+        self.reorders +%= 1;
     }
 
     /// Increase priority (move up one position, lower number = higher priority).
@@ -290,6 +365,33 @@ test "queue remove compacts positions" {
     try std.testing.expectEqual(@as(?u32, 1), qm.getPosition(hash_a));
     try std.testing.expectEqual(@as(?u32, null), qm.getPosition(hash_b));
     try std.testing.expectEqual(@as(?u32, 2), qm.getPosition(hash_c));
+}
+
+test "queue bulk removal compacts once and preserves survivor order" {
+    const hash_a: [40]u8 = @splat('a');
+    const hash_b: [40]u8 = @splat('b');
+    const hash_c: [40]u8 = @splat('c');
+    const hash_d: [40]u8 = @splat('d');
+    const hash_e: [40]u8 = @splat('e');
+    var queue = QueueManager.init(std.testing.allocator);
+    defer queue.deinit();
+    for ([_][40]u8{ hash_a, hash_b, hash_c, hash_d, hash_e }) |hash| _ = try queue.addTorrent(hash);
+    queue.removeTorrent(hash_b);
+    const reorders = queue.reorders;
+
+    try queue.beginRemovals();
+    queue.markForRemoval(hash_d);
+    queue.markForRemoval(hash_a);
+    queue.markForRemoval(hash_d);
+    queue.markForRemoval(hash_b);
+    queue.finishRemovals();
+
+    try std.testing.expectEqual(reorders + 1, queue.reorders);
+    try std.testing.expectEqualSlices([40]u8, &.{ hash_c, hash_e }, queue.queue.items);
+    try std.testing.expectEqual(2, queue.index.count());
+    try std.testing.expectEqual(@as(?u32, 1), queue.getPosition(hash_c));
+    try std.testing.expectEqual(@as(?u32, 2), queue.getPosition(hash_e));
+    try std.testing.expectEqual(@as(?u32, null), queue.getPosition(hash_d));
 }
 
 test "queue move to top" {

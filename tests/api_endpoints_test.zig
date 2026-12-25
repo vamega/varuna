@@ -586,6 +586,32 @@ test "a torrent that cannot be loaded refuses changes, but not those of all torr
     }
 }
 
+test "bulk queue priority requests move each named torrent in request order" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    try addStoppedMagnets(&ctx, 5);
+    const queue = &ctx.sm.queue_manager;
+    queue.config.enabled = true;
+    var original: [5][40]u8 = undefined;
+    @memcpy(&original, queue.queue.items);
+    const selection = try std.fmt.allocPrint(std.testing.allocator, "hashes={s}|{s}|{s}|{s}", .{ original[1], original[3], original[1], original[2] });
+    defer std.testing.allocator.free(selection);
+    const reorders = queue.reorders;
+    try std.testing.expectEqual(200, ctx.handle("POST", "/api/v2/torrents/topPrio", selection).status);
+    try std.testing.expectEqual(reorders + 1, queue.reorders);
+    try std.testing.expectEqualSlices([40]u8, &.{ original[2], original[1], original[3], original[0], original[4] }, queue.queue.items);
+    try std.testing.expectEqual(200, ctx.handle("POST", "/api/v2/torrents/bottomPrio", selection).status);
+    try std.testing.expectEqual(reorders + 2, queue.reorders);
+    try std.testing.expectEqualSlices([40]u8, &.{ original[0], original[4], original[3], original[1], original[2] }, queue.queue.items);
+    try std.testing.expectEqual(@as(?u32, 4), queue.getPosition(original[1]));
+}
+
 test "turning the queue off lets go of what waits in it" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;

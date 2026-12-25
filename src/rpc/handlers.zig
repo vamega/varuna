@@ -429,19 +429,19 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             // Queue management endpoints (qBittorrent-compatible)
             if (std.mem.eql(u8, action_name, "increasePrio")) {
-                return self.handleQueuePrio(allocator, params, SessionManager.queueIncreasePrio);
+                return self.handleQueuePrio(allocator, params, .increase);
             }
 
             if (std.mem.eql(u8, action_name, "decreasePrio")) {
-                return self.handleQueuePrio(allocator, params, SessionManager.queueDecreasePrio);
+                return self.handleQueuePrio(allocator, params, .decrease);
             }
 
             if (std.mem.eql(u8, action_name, "topPrio")) {
-                return self.handleQueuePrio(allocator, params, SessionManager.queueTopPrio);
+                return self.handleQueuePrio(allocator, params, .top);
             }
 
             if (std.mem.eql(u8, action_name, "bottomPrio")) {
-                return self.handleQueuePrio(allocator, params, SessionManager.queueBottomPrio);
+                return self.handleQueuePrio(allocator, params, .bottom);
             }
 
             if (std.mem.eql(u8, action_name, "rename")) {
@@ -1601,12 +1601,17 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         // ── Queue management endpoints (qBittorrent-compatible) ──
 
-        fn handleQueuePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params, comptime move: anytype) server.Response {
-            _ = requireHashes(params) orelse return missing("hashes");
+        fn handleQueuePrio(self: *const Self, allocator: std.mem.Allocator, params: *const Params, change: SessionManager.PriorityChange) server.Response {
+            const selection = requireHashes(params) orelse return missing("hashes");
             if (!self.session_manager.queue_manager.config.enabled) {
                 return .{ .status = 409, .body = "{\"error\":\"torrent queueing must be enabled\"}" };
             }
-            return self.applyToTorrents(allocator, params, move, .{});
+            const hashes = self.selectTorrents(allocator, selection) catch
+                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            defer allocator.free(hashes);
+            self.session_manager.reorderTorrents(hashes, change) catch |err|
+                return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);
+            return .{ .body = "{\"status\":\"ok\"}" };
         }
 
         // ── New API endpoints ───────────────────────────────────

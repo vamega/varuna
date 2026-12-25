@@ -3538,6 +3538,12 @@
         .new = "",
     },
     .{
+        .name = "bulk-queue-reverses-priorities",
+        .file = "src/daemon/queue_manager.zig",
+        .old = "const hash = hashes[remaining];",
+        .new = "const hash = hashes[hashes.len - 1 - remaining];",
+    },
+    .{
         .name = "move-overwrites-late-arrival",
         .file = "src/storage/move_job.zig",
         .old = ".flags = ifc.RenameAtOp.no_replace,",

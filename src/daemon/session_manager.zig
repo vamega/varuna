@@ -1772,7 +1772,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            self.swapInQueueLocked(session, .up);
+            if (self.swapInQueueLocked(session, .up)) self.runQueueEnforcementLocked();
         }
 
         /// Decrease torrent priority (move down in queue).
@@ -1781,7 +1781,53 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
-            self.swapInQueueLocked(session, .down);
+            if (self.swapInQueueLocked(session, .down)) self.runQueueEnforcementLocked();
+        }
+
+        pub const PriorityChange = enum { top, bottom, increase, decrease };
+
+        /// Apply the same sequence as individual priority requests. Wait until
+        /// the final order to choose which torrents get active slots.
+        pub fn reorderTorrents(self: *Self, hashes: []const [40]u8, change: PriorityChange) !void {
+            if (hashes.len == 0) return;
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (change) {
+                .top, .bottom => {
+                    const edge: QueueManager.Edge = if (change == .top) .top else .bottom;
+                    const known = try self.allocator.alloc([40]u8, hashes.len);
+                    defer self.allocator.free(known);
+                    var known_count: usize = 0;
+                    for (hashes) |*hash| {
+                        if (!self.sessions.contains(hash)) continue;
+                        known[known_count] = hash.*;
+                        known_count += 1;
+                    }
+                    if (known_count == 0) return;
+                    if (known_count == 1) {
+                        switch (edge) {
+                            .top => self.queue_manager.moveToTop(known[0]),
+                            .bottom => self.queue_manager.moveToBottom(known[0]),
+                        }
+                    } else try self.queue_manager.moveManyToEdge(known[0..known_count], edge);
+                    for (known[0..known_count]) |*hash| {
+                        const session = self.sessions.get(hash).?;
+                        self.saveShared(.{ .move_in_queue = .{
+                            .info_hash = session.info_hash,
+                            .to = if (edge == .top) .top else .bottom,
+                        } });
+                    }
+                },
+                .increase, .decrease => {
+                    var changed = false;
+                    for (hashes) |*hash| {
+                        const session = self.sessions.get(hash) orelse continue;
+                        changed = self.swapInQueueLocked(session, if (change == .increase) .up else .down) or changed;
+                    }
+                    if (!changed) return;
+                },
+            }
+            self.runQueueEnforcementLocked();
         }
 
         /// Run queue enforcement: start queued torrents if slots are available.
@@ -1821,12 +1867,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
         }
 
-        fn swapInQueueLocked(self: *Self, session: *TorrentSession, direction: enum { up, down }) void {
+        fn swapInQueueLocked(self: *Self, session: *TorrentSession, direction: enum { up, down }) bool {
             const queue = &self.queue_manager;
-            const position = queue.getPosition(session.info_hash_hex) orelse return;
+            const position = queue.getPosition(session.info_hash_hex) orelse return false;
             const neighbour = switch (direction) {
-                .up => if (position == 1) return else position - 1,
-                .down => if (position == queue.queue.items.len) return else position + 1,
+                .up => if (position == 1) return false else position - 1,
+                .down => if (position == queue.queue.items.len) return false else position + 1,
             };
             var other: [20]u8 = undefined;
             _ = std.fmt.hexToBytes(&other, &queue.queue.items[neighbour - 1]) catch unreachable;
@@ -1835,7 +1881,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .down => queue.decreasePriority(session.info_hash_hex),
             }
             self.saveShared(.{ .swap_in_queue = .{ session.info_hash, other } });
-            self.runQueueEnforcementLocked();
+            return true;
         }
 
         // ── Category / Tag operations ─────────────────────────
