@@ -99,6 +99,8 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             /// For `resolve`.
             address: ?net.Address = null,
             err: ?anyerror = null,
+            /// Borrowed for the duration of the completion callback.
+            failure_message: ?[]const u8 = null,
         };
 
         pub const JobKind = enum {
@@ -176,6 +178,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             // Retransmission tracking
             attempt: u32 = 0,
             last_send_time: i64 = 0,
+            using_cached_connection_id: bool = false,
 
             // Send/recv buffers (persistent, owned by slot)
             send_buf: [98]u8 = undefined, // max packet size (announce request)
@@ -710,6 +713,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn handleSocketConnected(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             // Check connection ID cache
             if (self.conn_cache.get(slot.job.hostSlice(), slot.job.port)) |conn_id| {
+                slot.using_cached_connection_id = true;
                 slot.connection_id = conn_id;
                 switch (slot.job.kind) {
                     .announce => self.startAnnounce(slot, slot_idx),
@@ -877,18 +881,23 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
             // Check for error response
             if (udp.isErrorResponse(slot.recv_buf[0..n])) {
+                const txid = if (slot.state == .connecting) slot.connect_txid else slot.request_txid;
+                if (n < 8 or std.mem.readInt(u32, slot.recv_buf[4..8], .big) != txid) {
+                    self.submitRecvmsg(slot, slot_idx);
+                    return;
+                }
                 const msg = udp.parseErrorMessage(slot.recv_buf[0..n]);
-                if (msg) |m| log.warn("UDP tracker error from {s}:{d}: {s}", .{ slot.job.hostSlice(), slot.job.port, m });
 
                 // If we were using a cached connection ID for announce/scrape,
                 // the ID may be stale. Invalidate and retry with fresh connect.
-                if (slot.state == .announcing or slot.state == .scraping) {
+                if (slot.using_cached_connection_id) {
+                    slot.using_cached_connection_id = false;
                     self.conn_cache.invalidate(slot.job.hostSlice(), slot.job.port);
                     slot.attempt = 0;
                     self.startConnect(slot, slot_idx);
                     return;
                 }
-                self.completeSlot(slot_idx, .{ .err = error.TrackerError });
+                self.completeSlot(slot_idx, .{ .err = error.TrackerError, .failure_message = msg });
                 return;
             }
 

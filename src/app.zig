@@ -103,8 +103,8 @@ fn runInspect(
     try writer.print("version={s}\n", .{@tagName(metainfo.version)});
     try writer.print("announce={s}\n", .{metainfo.announce orelse ""});
     if (metainfo.announce_list.len > 0) {
-        for (metainfo.announce_list) |url| {
-            try writer.print("announce_url={s}\n", .{url});
+        for (metainfo.announce_list) |tier| {
+            for (tier) |url| try writer.print("announce_url={s}\n", .{url});
         }
     }
     if (metainfo.comment) |comment| {

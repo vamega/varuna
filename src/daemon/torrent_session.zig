@@ -353,6 +353,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// The swarms that this torrent has announced itself to, as
         /// `membershipKey`. `leaveTrackers` says goodbye to these.
         memberships: std.ArrayList(u64) = .empty,
+        /// Only this tracker may supply peers or scrape counts for this private
+        /// torrent. Borrows the owned URL from `tracker_statuses`.
+        private_tracker: ?[]const u8 = null,
+        tracker_statuses: std.StringHashMapUnmanaged(TrackerStatus) = .empty,
+        /// A tracker is tried once in a failover pass, in tier order. A reply
+        /// or an exhausted pass starts a new pass.
+        private_tracker_pass: u64 = 1,
         announce_interval: std.atomic.Value(u32) = std.atomic.Value(u32).init(default_announce_interval_seconds),
         next_announce_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
         /// The event that no tracker has confirmed yet. The next announce
@@ -512,7 +519,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         tracker_overrides: TrackerOverrides = .{},
 
         /// Result of the last effectiveTrackers call. The strings are borrowed.
-        effective_trackers: std.ArrayList([]const u8) = .empty,
+        effective_trackers: std.MultiArrayList(TrackerOverrides.TrackerEntry) = .{},
 
         // Connection diagnostics (updated from event loop callbacks)
         conn_attempts: u64 = 0,
@@ -538,8 +545,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         const MagnetPeer = struct {
             address: net.Address,
-            /// The only peers that a private torrent may have (BEP 27).
-            from_tracker: bool,
             /// The running fetch has it.
             asked: bool = false,
             answers_over_utp: bool = false,
@@ -563,6 +568,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         const TrackerRequest = struct {
             kind: Kind,
             swarm_hash: [20]u8,
+            /// Borrows the status map key until the request ends or is cancelled.
+            tracker_url: []const u8,
             handle: Handle,
             /// For an announce: the member that it is about.
             membership: u64 = 0,
@@ -575,6 +582,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const Kind = enum { announce, scrape };
             const Handle = union(enum) { http: HttpExecutor.Handle, udp: UdpTrackerExecutor.Handle };
         };
+
+        pub const TrackerStatus = @import("../tracker/status.zig").TrackerStatus;
 
         pub fn createFromMagnet(
             allocator: std.mem.Allocator,
@@ -720,9 +729,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.tags.deinit(self.allocator);
             if (self.tags_string) |ts| self.allocator.free(ts);
             self.tracker_overrides.deinit(self.allocator);
-            self.effective_trackers.deinit(self.allocator);
-            self.tracker_requests.deinit(self.allocator);
-            self.memberships.deinit(self.allocator);
+            self.deinitTrackerState();
             // Magnet-specific cleanup
             if (self.magnet_trackers) |trackers| {
                 for (trackers) |tr| self.allocator.free(tr);
@@ -2532,20 +2539,33 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return .{ self.info_hash, self.otherSwarmHash() };
         }
 
-        fn submitTrackerJob(self: *Self, url: []const u8, kind: TrackerRequest.Kind, swarm_hash: [20]u8, on_complete: HttpExecutor.CompletionFn) !void {
+        fn submitTrackerJob(self: *Self, tracker_url: []const u8, url: []const u8, kind: TrackerRequest.Kind, swarm_hash: [20]u8, on_complete: HttpExecutor.CompletionFn) !void {
             const executor = self.tracker_executor orelse return error.MissingTrackerExecutor;
             try self.tracker_requests.ensureUnusedCapacity(self.allocator, 1);
             var job: HttpExecutor.Job = try .init(@ptrCast(self), on_complete, try Url.parse(url));
             if (kind == .announce) job.order = announceOrder(swarm_hash);
             const handle = try executor.submit(job);
-            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .swarm_hash = swarm_hash, .handle = .{ .http = handle } });
+            self.noteTrackerSubmission(.{ .kind = kind, .swarm_hash = swarm_hash, .tracker_url = tracker_url, .handle = .{ .http = handle } });
         }
 
-        fn submitUdpTrackerJob(self: *Self, job: UdpTrackerExecutor.Job, kind: TrackerRequest.Kind) !void {
+        fn submitUdpTrackerJob(self: *Self, tracker_url: []const u8, job: UdpTrackerExecutor.Job, kind: TrackerRequest.Kind) !void {
             const executor = self.udp_tracker_executor orelse return error.MissingTrackerExecutor;
             try self.tracker_requests.ensureUnusedCapacity(self.allocator, 1);
             const handle = try executor.submit(job);
-            self.tracker_requests.appendAssumeCapacity(.{ .kind = kind, .swarm_hash = job.info_hash, .handle = .{ .udp = handle } });
+            self.noteTrackerSubmission(.{ .kind = kind, .swarm_hash = job.info_hash, .tracker_url = tracker_url, .handle = .{ .udp = handle } });
+        }
+
+        fn trackerOperation(self: *Self, request: TrackerRequest) *@import("../tracker/status.zig").Operation {
+            const status = self.tracker_statuses.getPtr(request.tracker_url).?;
+            return switch (request.kind) {
+                .announce => &status.announce,
+                .scrape => &status.scrape,
+            };
+        }
+
+        fn noteTrackerSubmission(self: *Self, request: TrackerRequest) void {
+            self.tracker_requests.appendAssumeCapacity(request);
+            self.trackerOperation(request).start(Clock.realClock().now());
         }
 
         /// Whether an announce or a scrape waits for an answer.
@@ -2574,10 +2594,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// None of the callbacks runs after this.
         pub fn cancelTrackerRequests(self: *Self) void {
-            while (self.tracker_requests.pop()) |request| switch (request.handle) {
+            while (self.tracker_requests.pop()) |request| {
+                self.trackerOperation(request).cancel();
+                self.cancelTrackerRequest(request);
+            }
+        }
+
+        fn cancelTrackerRequest(self: *Self, request: TrackerRequest) void {
+            switch (request.handle) {
                 .http => |handle| self.tracker_executor.?.cancel(handle),
                 .udp => |handle| self.udp_tracker_executor.?.cancel(handle),
-            };
+            }
         }
 
         fn scheduleWantedCompletionAnnounce(self: *Self) !void {
@@ -2601,12 +2628,34 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             try self.announceToAll(request);
         }
 
+        /// A tracker can key a membership by IP and port. A port change must
+        /// leave the old endpoint before joining with the new one.
+        pub fn peerNetworkChanged(self: *Self, port: u16, interface_changed: bool) void {
+            self.letGoOfAnnounces(null, if (interface_changed) .cancel else .finish);
+            self.cancelTrackerRequests();
+            if (interface_changed) {
+                // The previous address may be unreachable from the new
+                // source. A goodbye from here could stop a different entry.
+                self.memberships.clearRetainingCapacity();
+            } else {
+                for (self.effectiveTrackers()) |url| self.sendGoodbyes(url);
+            }
+            self.port = port;
+            self.unconfirmed_event = .started;
+            self.failed_announces = 0;
+            self.next_announce_time.store(0, .release);
+        }
+
         /// Announce to the trackers that do not know this torrent. The others are
         /// not disturbed.
         pub fn announceToNewTrackers(self: *Self) !void {
             const request = self.makeAnnounceRequest(.started) orelse return;
+            if (self.is_private) {
+                if (self.private_tracker != null or self.roundIsRunning()) return;
+                return self.announceToPrivateTracker(request);
+            }
             if (self.memberships.items.len == 0) return self.announceToAll(request);
-            _ = self.submitAnnounces(request, .new_trackers);
+            _ = self.submitAnnounces(request, .new_trackers, self.effectiveTrackers());
         }
 
         /// Tell the trackers that this torrent is gone, each tracker and swarm that
@@ -2614,21 +2663,108 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// go away after this. A later announce of the same swarm, also from a new
         /// session, arrives after it: see `order` in `RequestQueueOf`.
         pub fn leaveTrackers(self: *Self) void {
-            self.letGoOfAnnounces(null);
-            for (self.effectiveTrackers()) |tracker_url| self.sendGoodbyes(tracker_url);
+            if (self.is_private) {
+                self.leavePrivateTracker(.finish);
+                self.private_tracker_pass +%= 1;
+            } else {
+                self.letGoOfAnnounces(null, .finish);
+                for (self.effectiveTrackers()) |tracker_url| self.sendGoodbyes(tracker_url);
+            }
             self.memberships.clearRetainingCapacity();
         }
 
         /// The same for one tracker, after the user has taken it away.
         fn leaveTracker(self: *Self, tracker_url: []const u8) void {
             if (self.hasTracker(tracker_url)) return;
+            if (self.is_private) {
+                if (self.isActivePrivateTracker(tracker_url)) {
+                    self.leavePrivateTracker(.cancel);
+                    self.private_tracker_pass +%= 1;
+                    self.next_announce_time.store(0, .release);
+                }
+                self.forgetTrackerStatus(tracker_url);
+                return;
+            }
             const round_was_running = self.roundIsRunning();
-            for (self.swarmHashes()) |swarm_hash| {
-                self.letGoOfAnnounces(membershipKey(tracker_url, swarm_hash orelse continue));
+            self.letGoOfAnnounces(tracker_url, .finish);
+            var i = self.tracker_requests.items.len;
+            while (i > 0) {
+                i -= 1;
+                const request = self.tracker_requests.items[i];
+                if (request.kind != .scrape or !std.mem.eql(u8, request.tracker_url, tracker_url)) continue;
+                _ = self.tracker_requests.swapRemove(i);
+                self.trackerOperation(request).cancel();
+                self.cancelTrackerRequest(request);
             }
             self.sendGoodbyes(tracker_url);
+            self.forgetTrackerStatus(tracker_url);
             // The round may have waited only for this one.
             if (round_was_running) self.announceFailed();
+        }
+
+        const InFlight = enum { finish, cancel };
+
+        fn leavePrivateTracker(self: *Self, in_flight: InFlight) void {
+            const url = self.private_tracker orelse return;
+            self.letGoOfAnnounces(null, in_flight);
+            // Every remaining request is a scrape of the old tracker. Its
+            // counts cannot be used for the new tracker, even if it replies late.
+            self.cancelTrackerRequests();
+            self.sendGoodbyes(url);
+            self.private_tracker = null;
+            self.scrape_result = null;
+            self.last_scrape_time = 0;
+            if (self.pending_peers) |peers| {
+                self.allocator.free(peers);
+                // Non-null tells the main loop to register a newly loaded torrent.
+                self.pending_peers = &.{};
+            }
+            const el = self.shared_event_loop orelse return;
+            if (self.torrent_id_in_shared) |tid| el.dropPrivateTrackerPeers(tid);
+        }
+
+        pub fn isActivePrivateTracker(self: *const Self, url: []const u8) bool {
+            return self.private_tracker != null and std.mem.eql(u8, self.private_tracker.?, url);
+        }
+
+        /// The tracker executor, API and edits use this state on the event-loop
+        /// thread. Messages are borrowed until the next change to this tracker.
+        pub fn trackerStatus(self: *const Self, url: []const u8) TrackerStatus {
+            return self.tracker_statuses.get(url) orelse .{};
+        }
+
+        fn ensureTrackerStatus(self: *Self, url: []const u8) ![]const u8 {
+            if (self.tracker_statuses.getKey(url)) |key| return key;
+            const owned = try self.allocator.dupe(u8, url);
+            errdefer self.allocator.free(owned);
+            try self.tracker_statuses.putNoClobber(self.allocator, owned, .{});
+            return owned;
+        }
+
+        fn forgetTrackerStatus(self: *Self, url: []const u8) void {
+            if (self.tracker_statuses.fetchRemove(url)) |entry| {
+                self.allocator.free(entry.key);
+                var status = entry.value;
+                status.deinit(self.allocator);
+            }
+        }
+
+        /// Release the request and history tables once all requests are detached.
+        pub fn deinitTrackerState(self: *Self) void {
+            self.effective_trackers.deinit(self.allocator);
+            self.tracker_requests.deinit(self.allocator);
+            self.clearTrackerStatuses();
+            self.tracker_statuses.deinit(self.allocator);
+            self.memberships.deinit(self.allocator);
+        }
+
+        fn clearTrackerStatuses(self: *Self) void {
+            var iterator = self.tracker_statuses.iterator();
+            while (iterator.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                entry.value_ptr.deinit(self.allocator);
+            }
+            self.tracker_statuses.clearRetainingCapacity();
         }
 
         /// To each swarm that this tracker has us in.
@@ -2642,27 +2778,31 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 request.announce_url = tracker_url;
                 request.info_hash = hash;
                 self.sendGoodbye(sel, request) catch |err| {
-                    std.log.warn("torrent {s} does not tell {s} that it stops: {s}", .{ self.info_hash_hex, tracker_url, @errorName(err) });
+                    std.log.warn("torrent {s} could not tell a tracker that it stopped: {s}", .{ self.info_hash_hex, @errorName(err) });
                     continue;
                 };
                 sel.goodbyes_in_flight += 1;
             }
         }
 
-        /// An announce on its way may reach the tracker, so it goes on without us,
-        /// and `stopped` follows it. The others are never sent. null is for all.
-        fn letGoOfAnnounces(self: *Self, membership: ?u64) void {
+        /// Detach callbacks for the selected tracker. An announce on its
+        /// way may have reached the tracker, so it gets a `stopped`. Null is for all.
+        fn letGoOfAnnounces(self: *Self, tracker_url: ?[]const u8, in_flight: InFlight) void {
             var i = self.tracker_requests.items.len;
             while (i > 0) {
                 i -= 1;
                 const request = self.tracker_requests.items[i];
                 if (request.kind != .announce) continue;
-                if (membership) |key| if (request.membership != key) continue;
+                if (tracker_url) |url| if (!std.mem.eql(u8, request.tracker_url, url)) continue;
                 _ = self.tracker_requests.swapRemove(i);
+                self.trackerOperation(request).cancel();
                 const has_started = switch (request.handle) {
                     .http => |handle| self.tracker_executor.?.letGo(handle),
                     .udp => |handle| self.udp_tracker_executor.?.letGo(handle),
                 };
+                // On stop the executor finishes a started request before its
+                // goodbye. Only a switch to another private tracker cuts it short.
+                if (has_started and in_flight == .cancel) self.cancelTrackerRequest(request);
                 if (has_started or !request.begins_membership) continue;
                 _ = self.memberships.swapRemove(std.mem.findScalar(u64, self.memberships.items, request.membership).?);
             }
@@ -2695,40 +2835,86 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn announceToAll(self: *Self, base_request: tracker.announce.Request) !void {
-            if (self.submitAnnounces(base_request, .round) == 0) return error.NoTrackers;
-            self.unconfirmed_event = base_request.event;
+            if (self.is_private) return self.announceToPrivateTracker(base_request);
+            if (self.submitAnnounces(base_request, .round, self.effectiveTrackers()) == 0) return error.NoTrackers;
+            self.startAnnounceRound(base_request.event);
+        }
+
+        fn startAnnounceRound(self: *Self, event: ?tracker.announce.Request.Event) void {
+            self.unconfirmed_event = event;
             self.announce_answered = false;
             self.recordAnnounceSchedule(Clock.realClock().now(), self.announce_interval.load(.acquire));
         }
 
+        fn announceToPrivateTracker(self: *Self, base_request: tracker.announce.Request) error{NoTrackers}!void {
+            // Keep a working backup until it fails, even if an earlier tier
+            // has recovered or the user adds another tracker.
+            if (self.private_tracker) |url| {
+                if (self.trackerStatus(url).announce.state() != .failed) {
+                    if (self.submitPrivateAnnounce(base_request, url)) return;
+                    self.retryAnnounceLater();
+                    return error.NoTrackers;
+                }
+            }
+            for (self.effectiveTrackers()) |url| {
+                if (self.trackerStatus(url).tried_in_pass == self.private_tracker_pass) continue;
+                if (self.submitPrivateAnnounce(base_request, url)) return;
+            }
+            self.private_tracker_pass +%= 1;
+            self.retryAnnounceLater();
+            return error.NoTrackers;
+        }
+
+        fn submitPrivateAnnounce(self: *Self, base_request: tracker.announce.Request, url: []const u8) bool {
+            const owned_url = self.ensureTrackerStatus(url) catch return false;
+            const switching = !self.isActivePrivateTracker(url);
+            var request = base_request;
+            if (switching) {
+                self.leavePrivateTracker(.cancel);
+                request.event = .started;
+            }
+            self.tracker_statuses.getPtr(owned_url).?.tried_in_pass = self.private_tracker_pass;
+            if (self.submitAnnounces(request, .round, &.{owned_url}) == 0) return false;
+            self.private_tracker = owned_url;
+            self.startAnnounceRound(request.event);
+            return true;
+        }
+
         /// Returns how many it submitted.
-        fn submitAnnounces(self: *Self, base_request: tracker.announce.Request, to: enum { round, new_trackers }) u32 {
+        fn submitAnnounces(self: *Self, base_request: tracker.announce.Request, to: enum { round, new_trackers }, urls: []const []const u8) u32 {
             var submitted: u32 = 0;
-            for (self.effectiveTrackers()) |tracker_url| for (self.swarmHashes()) |swarm_hash| {
+            for (urls) |tracker_url| for (self.swarmHashes()) |swarm_hash| {
                 var request = base_request;
-                request.announce_url = tracker_url;
                 request.info_hash = swarm_hash orelse continue;
                 const key = membershipKey(tracker_url, request.info_hash);
                 const is_member = std.mem.findScalar(u64, self.memberships.items, key) != null;
                 if (is_member and to == .new_trackers) continue;
+                if (!is_member) {
+                    if (self.is_private) request.event = .started;
+                    self.memberships.ensureUnusedCapacity(self.allocator, 1) catch continue;
+                }
 
-                self.submitAnnounce(request) catch continue;
+                request.announce_url = self.ensureTrackerStatus(tracker_url) catch continue;
+                self.submitAnnounce(request) catch |err| {
+                    self.tracker_statuses.getPtr(request.announce_url).?.announce.submitFailed(self.allocator, Clock.realClock().now(), @errorName(err));
+                    continue;
+                };
                 const submission = &self.tracker_requests.items[self.tracker_requests.items.len - 1];
                 submission.membership = key;
                 submission.in_round = to == .round;
                 submitted += 1;
                 if (is_member) continue;
-                self.memberships.append(self.allocator, key) catch continue;
+                self.memberships.appendAssumeCapacity(key);
                 submission.begins_membership = true;
             };
             return submitted;
         }
 
         fn submitAnnounce(self: *Self, request: tracker.announce.Request) !void {
-            if (self.udpAnnounceJob(request, udpAnnounceComplete)) |job| return self.submitUdpTrackerJob(job, .announce);
+            if (self.udpAnnounceJob(request, udpAnnounceComplete)) |job| return self.submitUdpTrackerJob(request.announce_url, job, .announce);
             const url = try tracker.announce.buildUrl(self.allocator, request);
             defer self.allocator.free(url);
-            try self.submitTrackerJob(url, .announce, request.info_hash, announceComplete);
+            try self.submitTrackerJob(request.announce_url, url, .announce, request.info_hash, announceComplete);
         }
 
         /// The announce for the UDP executor, or null if this is not a UDP
@@ -2766,37 +2952,54 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const request = self.trackerRequestEnded(.{ .udp = result.handle });
 
             const udp_mod = @import("../tracker/udp.zig");
-            const body = if (result.err == null) result.body orelse "" else "";
-            const ann_resp = udp_mod.AnnounceResponse.decode(body) catch return self.announceFailed();
-            const peers = ann_resp.parsePeers(self.allocator) catch return self.announceFailed();
+            if (result.err) |err| {
+                if (self.trackerNetworkChanged(request, err)) return;
+                return self.announceRequestFailed(request, result.failure_message orelse @errorName(err));
+            }
+            const ann_resp = udp_mod.AnnounceResponse.decode(result.body orelse "") catch |err| return self.announceRequestFailed(request, @errorName(err));
+            const peers = ann_resp.parsePeers(self.allocator) catch |err| return self.announceRequestFailed(request, @errorName(err));
             defer self.allocator.free(peers);
-            self.announceAnswered(request, ann_resp.interval, peers);
+            self.announceAnswered(request, ann_resp.interval, peers, ann_resp.seeders, ann_resp.leechers, "");
         }
 
         /// A tracker answered an announce of this session.
-        fn announceAnswered(self: *Self, request: TrackerRequest, interval: u32, peers: []const tracker.announce.Peer) void {
+        fn announceAnswered(self: *Self, request: TrackerRequest, interval: u32, peers: []const tracker.announce.Peer, seeds: ?u32, leeches: ?u32, warning: []const u8) void {
+            const now = Clock.realClock().now();
+            const status = self.tracker_statuses.getPtr(request.tracker_url).?;
+            status.announce.succeed(self.allocator, now, warning);
+            status.announce_counts = .{ .peers = @intCast(peers.len), .seeds = seeds, .leeches = leeches };
             const el = self.shared_event_loop orelse return;
             if (request.in_round) {
+                if (self.private_tracker != null) self.private_tracker_pass +%= 1;
                 self.announce_answered = true;
                 self.failed_announces = 0;
                 if (self.unconfirmed_event == .completed) self.completion_unconfirmed = false;
                 self.unconfirmed_event = null;
-                self.recordAnnounceSchedule(Clock.realClock().now(), if (interval > 0) interval else self.announce_interval.load(.acquire));
+                self.recordAnnounceSchedule(now, if (interval > 0) interval else self.announce_interval.load(.acquire));
             }
             if (peers.len == 0) return;
 
-            const addrs = self.allocator.alloc(net.Address, peers.len) catch return;
-            for (addrs, peers) |*addr, peer| addr.* = peer.address;
-
             self.mutex.lock();
             defer self.mutex.unlock();
-            if (self.torrent_id_in_shared) |tid| {
+            const torrent_id = self.torrent_id_in_shared;
+            if (self.is_private and torrent_id != null) {
+                // These callbacks run on the event loop thread. Admit private
+                // peers here so switching trackers can discard them together
+                // with every other candidate, including ones waiting to retry.
+                for (peers) |peer| {
+                    _ = el.enqueuePeerCandidateWithSwarmHash(peer.address, torrent_id.?, request.swarm_hash, .tracker) catch continue;
+                }
+                return;
+            }
+            const addrs = self.allocator.alloc(net.Address, peers.len) catch return;
+            for (addrs, peers) |*addr, peer| addr.* = peer.address;
+            if (torrent_id) |tid| {
                 el.enqueueAnnounceResult(tid, request.swarm_hash, addrs) catch self.allocator.free(addrs);
                 return;
             }
             defer self.allocator.free(addrs);
             switch (self.state) {
-                .metadata_fetching => _ = self.addMagnetPeers(addrs, true),
+                .metadata_fetching => _ = self.addMagnetPeers(addrs),
                 // The metadata came first. The download starts with these.
                 .checking => {
                     const pending = self.allocator.alloc(PendingPeer, addrs.len) catch return;
@@ -2814,6 +3017,33 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.roundIsRunning()) return;
             // Otherwise `announceAnswered` has set the time for the next round.
             if (self.announce_answered) return;
+            self.retryAnnounceLater();
+        }
+
+        fn announceRequestFailed(self: *Self, request: TrackerRequest, message: []const u8) void {
+            self.trackerOperation(request).fail(self.allocator, Clock.realClock().now(), message);
+            if (!request.in_round) return;
+            if (self.private_tracker == null) return self.announceFailed();
+            if (self.roundIsRunning() or self.announce_answered) return;
+            // Submit on the next maintenance pass. The executor may still be
+            // draining this server's queue from inside this callback.
+            self.next_announce_time.store(0, .release);
+        }
+
+        fn trackerNetworkChanged(self: *Self, request: TrackerRequest, err: anyerror) bool {
+            if (err != error.NetworkInterfaceChanged) return false;
+            self.trackerOperation(request).cancel();
+            switch (request.kind) {
+                .announce => {
+                    self.tracker_statuses.getPtr(request.tracker_url).?.tried_in_pass = 0;
+                    self.next_announce_time.store(0, .release);
+                },
+                .scrape => self.last_scrape_time = 0,
+            }
+            return true;
+        }
+
+        fn retryAnnounceLater(self: *Self) void {
             const interval: i64 = self.announce_interval.load(.acquire);
             const delay = @min(announce_retry_s << @min(self.failed_announces, 10), interval);
             const el = self.shared_event_loop orelse return;
@@ -2837,6 +3067,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn announceComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
             const request = self.trackerRequestEnded(.{ .http = result.handle });
+            if (result.err) |err| {
+                if (self.trackerNetworkChanged(request, err)) return;
+                return self.announceRequestFailed(request, @errorName(err));
+            }
 
             // Stage 2 zero-alloc: parse the bencoded response into a stack-
             // allocated bump arena.  Typical announces are small (compact peer
@@ -2847,8 +3081,19 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             var arena_buf: [tracker_announce_arena_bytes]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
 
-            const resp = tracker.announce.parseResponse(fba.allocator(), result.body orelse "") catch return self.announceFailed();
-            self.announceAnswered(request, resp.interval, resp.peers);
+            var reason: ?[]const u8 = null;
+            const answer = tracker.announce.parseResponseWithFailure(fba.allocator(), result.body orelse "", &reason);
+            if (reason) |message| return self.announceRequestFailed(request, message);
+            if (result.status != 200) {
+                var buffer: [32]u8 = undefined;
+                return self.announceRequestFailed(request, trackerHttpError(&buffer, result.status));
+            }
+            const resp = answer catch |err| return self.announceRequestFailed(request, @errorName(err));
+            self.announceAnswered(request, resp.interval, resp.peers, resp.complete, resp.incomplete, resp.warning_message orelse "");
+        }
+
+        fn trackerHttpError(buffer: *[32]u8, status: u16) []const u8 {
+            return std.fmt.bufPrint(buffer, "Tracker returned HTTP {d}", .{status}) catch unreachable;
         }
 
         fn httpGoodbyeEnded(context: *anyopaque, _: HttpExecutor.RequestResult) void {
@@ -2883,6 +3128,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             defer self.mutex.unlock();
             if (self.state != .downloading and self.state != .seeding) return false;
             if (self.disable_trackers and !self.is_private) return false;
+            if (self.is_private) {
+                const url = self.private_tracker orelse return false;
+                if (self.trackerStatus(url).announce.state() != .working) return false;
+            }
             const now = Clock.realClock().now();
             const scrape_interval: i64 = 30 * 60; // 30 minutes
             if (now - self.last_scrape_time < scrape_interval) return false;
@@ -2898,19 +3147,25 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         fn scheduleScrape(self: *Self) !void {
             // The numbers of one swarm: the clients of a hybrid torrent are in both.
             const swarm_hash = self.swarmHashes()[0].?;
-            const tracker_urls = self.effectiveTrackers();
+            const private_url = if (self.is_private) self.private_tracker orelse return error.NoTrackers else "";
+            if (self.is_private and self.trackerStatus(private_url).announce.state() != .working) return error.NoTrackers;
+            const tracker_urls = if (self.is_private) &.{private_url} else self.effectiveTrackers();
             if (tracker_urls.len == 0) return error.NoTrackers;
 
-            for (tracker_urls) |announce_url| {
-                if (self.udpScrapeJob(announce_url, swarm_hash)) |job| {
-                    self.submitUdpTrackerJob(job, .scrape) catch continue;
-                    continue;
-                }
-
-                const scrape_url = tracker.scrape.buildScrapeUrl(self.allocator, announce_url, swarm_hash) catch continue;
-                defer self.allocator.free(scrape_url);
-                self.submitTrackerJob(scrape_url, .scrape, swarm_hash, scrapeComplete) catch continue;
+            for (tracker_urls) |url| {
+                const announce_url = self.ensureTrackerStatus(url) catch continue;
+                self.submitScrape(announce_url, swarm_hash) catch |err| {
+                    if (err == error.ScrapeNotSupported) continue;
+                    self.tracker_statuses.getPtr(announce_url).?.scrape.submitFailed(self.allocator, Clock.realClock().now(), @errorName(err));
+                };
             }
+        }
+
+        fn submitScrape(self: *Self, announce_url: []const u8, swarm_hash: [20]u8) !void {
+            if (self.udpScrapeJob(announce_url, swarm_hash)) |job| return self.submitUdpTrackerJob(announce_url, job, .scrape);
+            const scrape_url = try tracker.scrape.buildScrapeUrl(self.allocator, announce_url, swarm_hash);
+            defer self.allocator.free(scrape_url);
+            try self.submitTrackerJob(announce_url, scrape_url, .scrape, swarm_hash, scrapeComplete);
         }
 
         fn udpScrapeJob(self: *Self, announce_url: []const u8, info_hash: [20]u8) ?UdpTrackerExecutor.Job {
@@ -2931,35 +3186,50 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn udpScrapeComplete(context: *anyopaque, result: UdpTrackerExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            _ = self.trackerRequestEnded(.{ .udp = result.handle });
-
-            if (result.err) |_| return;
-            const body = result.body orelse return;
-            if (body.len < 20) return;
+            const request = self.trackerRequestEnded(.{ .udp = result.handle });
+            if (result.err) |err| {
+                if (self.trackerNetworkChanged(request, err)) return;
+                return self.scrapeFailed(request, result.failure_message orelse @errorName(err));
+            }
 
             const udp_mod = @import("../tracker/udp.zig");
-            const header = udp_mod.ScrapeResponse.decodeHeader(body) catch return;
-            const entry = udp_mod.ScrapeResponse.parseEntry(header.entry_data, 0) catch return;
-
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.scrape_result = .{
+            const header = udp_mod.ScrapeResponse.decodeHeader(result.body orelse "") catch |err| return self.scrapeFailed(request, @errorName(err));
+            const entry = udp_mod.ScrapeResponse.parseEntry(header.entry_data, 0) catch |err| return self.scrapeFailed(request, @errorName(err));
+            self.scrapeAnswered(request, .{
                 .complete = entry.seeders,
                 .incomplete = entry.leechers,
                 .downloaded = entry.completed,
-            };
+            });
         }
 
         fn scrapeComplete(context: *anyopaque, result: HttpExecutor.RequestResult) void {
             const self: *Self = @ptrCast(@alignCast(context));
-            const swarm_hash = self.trackerRequestEnded(.{ .http = result.handle }).swarm_hash;
-            if (result.body) |body| {
-                self.mutex.lock();
-                defer self.mutex.unlock();
-                if (tracker.scrape.parseScrapeResponse(self.allocator, body, swarm_hash)) |scrape_result| {
-                    self.scrape_result = scrape_result;
-                } else |_| {}
+            const request = self.trackerRequestEnded(.{ .http = result.handle });
+            if (result.err) |err| {
+                if (self.trackerNetworkChanged(request, err)) return;
+                return self.scrapeFailed(request, @errorName(err));
             }
+            var reason: ?[]const u8 = null;
+            const answer = tracker.scrape.parseScrapeResponseWithFailure(self.allocator, result.body orelse "", request.swarm_hash, &reason);
+            if (reason) |message| return self.scrapeFailed(request, message);
+            if (result.status != 200) {
+                var buffer: [32]u8 = undefined;
+                return self.scrapeFailed(request, trackerHttpError(&buffer, result.status));
+            }
+            self.scrapeAnswered(request, answer catch |err| return self.scrapeFailed(request, @errorName(err)));
+        }
+
+        fn scrapeAnswered(self: *Self, request: TrackerRequest, stats: tracker.scrape.ScrapeResult) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const status = self.tracker_statuses.getPtr(request.tracker_url).?;
+            status.scrape.succeed(self.allocator, Clock.realClock().now(), "");
+            status.scrape_counts = stats;
+            self.scrape_result = stats;
+        }
+
+        fn scrapeFailed(self: *Self, request: TrackerRequest, message: []const u8) void {
+            self.trackerOperation(request).fail(self.allocator, Clock.realClock().now(), message);
         }
 
         // ── Magnet metadata fetching (BEP 9) ────────────────────
@@ -3009,7 +3279,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         /// Remember peers that may have the metadata. Returns how many are new.
-        pub fn addMagnetPeers(self: *Self, addrs: []const net.Address, from_tracker: bool) usize {
+        pub fn addMagnetPeers(self: *Self, addrs: []const net.Address) usize {
             const before = self.magnet_peers.items.len;
             next: for (addrs) |addr| {
                 if (addr.getPort() == 0) continue;
@@ -3017,12 +3287,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     if (sel.ban_list) |bans| if (bans.isBanned(addr)) continue;
                 }
                 for (self.magnet_peers.items) |*known| {
-                    if (!known.address.eql(addr)) continue;
-                    if (from_tracker) known.from_tracker = true;
-                    continue :next;
+                    if (known.address.eql(addr)) continue :next;
                 }
                 if (self.magnet_peers.items.len == max_magnet_peers) break;
-                self.magnet_peers.append(self.allocator, .{ .address = addr, .from_tracker = from_tracker }) catch break;
+                self.magnet_peers.append(self.allocator, .{ .address = addr }) catch break;
             }
             return self.magnet_peers.items.len - before;
         }
@@ -3076,6 +3344,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.allocator.free(torrent_bytes);
                 return error.InfoHashMismatch;
             }
+            if (loaded.metainfo.private) {
+                // Tracker membership and discovered peers from a magnet were
+                // acquired before we knew which private tracker to use.
+                self.leaveTrackers();
+                self.cancelTrackerRequests();
+                self.clearTrackerStatuses();
+            }
             self.torrent_bytes = torrent_bytes;
             self.session = loaded;
             const meta = &self.session.?.metainfo;
@@ -3103,10 +3378,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Whoever had the metadata has the data too.
             var peers: std.ArrayList(PendingPeer) = .empty;
             defer peers.deinit(self.allocator);
-            for (self.magnet_peers.items) |peer| {
-                if (self.is_private and !peer.from_tracker) continue;
+            if (!self.is_private) for (self.magnet_peers.items) |peer| {
                 try peers.append(self.allocator, .{ .address = peer.address, .answers_over_utp = peer.answers_over_utp });
-            }
+            };
             self.magnet_peers.clearAndFree(self.allocator);
             try self.addPendingPeers(peers.items);
             self.startLoading();
@@ -3154,29 +3428,51 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// call or change.
         pub fn effectiveTrackers(self: *Self) []const []const u8 {
             const urls = &self.effective_trackers;
-            urls.clearRetainingCapacity();
+            urls.shrinkRetainingCapacity(0);
             const overrides = &self.tracker_overrides;
-            const session = if (self.session) |*s| s else {
-                for (self.magnet_trackers orelse &.{}) |url| self.addMetainfoTracker(url);
-                for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url);
-                return urls.items;
-            };
-            if (session.metainfo.announce) |url| self.addMetainfoTracker(url);
-            for (session.metainfo.announce_list) |url| self.addMetainfoTracker(url);
-            for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url);
-            return urls.items;
+            if (self.session) |*session| {
+                const meta = &session.metainfo;
+                const legacy = self.legacyTracker(meta);
+                if (legacy) |url| self.addMetainfoTracker(url, 0);
+                const first_tier: u32 = if (legacy != null) 1 else 0;
+                for (meta.announce_list, first_tier..) |tier, i| {
+                    for (tier) |url| self.addMetainfoTracker(url, @intCast(i));
+                }
+            } else {
+                for (self.magnet_trackers orelse &.{}, 0..) |url, i| self.addMetainfoTracker(url, @intCast(i));
+            }
+            for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url, entry.tier);
+            return urls.items(.url);
         }
 
-        fn addMetainfoTracker(self: *Self, url: []const u8) void {
+        fn legacyTracker(self: *const Self, meta: *const @import("../torrent/metainfo.zig").Metainfo) ?[]const u8 {
+            const url = meta.announce orelse return null;
+            if (self.is_private and meta.announce_list.len != 0) return null;
+            // Keep the tier in the announce-list when the single-tracker
+            // compatibility field repeats one of its URLs.
+            for (meta.announce_list) |tier| {
+                for (tier) |known| {
+                    if (std.mem.eql(u8, known, url)) return null;
+                }
+            }
+            return url;
+        }
+
+        /// The tier of an entry in the last result of `effectiveTrackers`.
+        pub fn effectiveTrackerTier(self: *const Self, index: usize) u32 {
+            return self.effective_trackers.items(.tier)[index];
+        }
+
+        fn addMetainfoTracker(self: *Self, url: []const u8, tier: u32) void {
             if (self.tracker_overrides.isRemoved(url)) return;
-            self.addEffectiveTracker(self.tracker_overrides.getEdit(url) orelse url);
+            self.addEffectiveTracker(self.tracker_overrides.getEdit(url) orelse url, tier);
         }
 
-        fn addEffectiveTracker(self: *Self, url: []const u8) void {
-            for (self.effective_trackers.items) |existing| {
+        fn addEffectiveTracker(self: *Self, url: []const u8, tier: u32) void {
+            for (self.effective_trackers.items(.url)) |existing| {
                 if (std.mem.eql(u8, existing, url)) return;
             }
-            self.effective_trackers.append(self.allocator, url) catch {};
+            self.effective_trackers.append(self.allocator, .{ .url = url, .tier = tier }) catch {};
         }
 
         pub fn hasTracker(self: *Self, url: []const u8) bool {
@@ -3194,11 +3490,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Determine next tier number
             var next_tier: u32 = 0;
             if (self.session) |*s| {
-                if (s.metainfo.announce != null) next_tier += 1;
+                if (self.legacyTracker(&s.metainfo) != null) next_tier += 1;
                 next_tier += @intCast(s.metainfo.announce_list.len);
+            } else if (self.magnet_trackers) |urls_from_magnet| {
+                next_tier = @intCast(urls_from_magnet.len);
             }
             if (self.tracker_overrides.added.items.len > 0) {
-                next_tier = self.tracker_overrides.maxAddedTier() + 1;
+                next_tier = @max(next_tier, self.tracker_overrides.maxAddedTier() + 1);
             }
 
             for (urls) |url| {

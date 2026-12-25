@@ -283,6 +283,7 @@ mse-utp-peer-not-dialed-again-for-a-new-key	src.root	io.utp_handler.test.a uTP p
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
 multipart-end-not-bounded	src.root	rpc.multipart.test.multipart parser handles truncated valid input
+network-forgets-old-tracker-port	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
 new-tracker-disturbs-the-others	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 new-tracker-moves-the-round	tests.all	magnet_test.test.a new tracker that fails does not change when the others are asked
 next-header-forgotten	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken
@@ -320,7 +321,7 @@ percent-at-the-end-not-decoded	src.root	net.http_text.test.percent-encoding roun
 pex-flags-not-bounded	src.root	net.pex.test.fuzz PEX message parser
 pex-offered-on-private	tests.all	peer_rules_test.test.a private torrent neither offers PEX nor learns peers from it
 pex-port-swap-255820a	src.root	net.pex.test.CompactPeer roundtrip IPv4
-pex-private-gate	src.root	io.event_loop.test.private torrents reject DHT and PEX peer candidates
+pex-private-gate	src.root	io.event_loop.test.private torrents reject peers found outside their tracker
 pex-utp-flag-before-tcp	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
 pex-utp-flag-ignored	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
 picker-hint-not-restored	src.root	torrent.piece_tracker.test.release returns piece to pool
@@ -334,7 +335,11 @@ plaintext-though-forced	src.root	io.utp_handler.test.a uTP peer that starts with
 prefetched-block-counted-twice	tests.all	peer_rules_test.test.a block of a prefetched piece answers one request
 prefetched-piece-not-finished	tests.all	peer_rules_test.test.a piece is finished with its last block, also when another piece is still open
 prefetched-pieces-stranded	tests.all	peer_rules_test.test.a peer goes on with its next piece when another peer finished the current one
+private-announces-to-all-trackers	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
+private-failover-keeps-old-peers	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
 private-magnet-keeps-other-peers	tests.all	magnet_test.test.a private magnet link uses only the peers of its tracker for the download
+private-scrapes-all-trackers	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
+private-stop-cancels-start	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
 queue-off-keeps-waiting	tests.all	api_endpoints_test.test.turning the queue off lets go of what waits in it
 queued-seed-counts-as-download	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
@@ -449,8 +454,11 @@ torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does
 torrent-url-fetched-without-vpn	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
 torrent-url-lost-when-vpn-goes-down	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
 torrent-url-waits-for-ever	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
+tracker-failure-despite-answer	tests.properties.all	tracker_status.test.tracker history settles independently of hybrid reply order
 tracker-order-ignored	src.root	io.request_queue.test.requests with the same order go to a server one after the other
+tracker-reconnects-after-every-udp-error	tests.all	sim_executors_test.test.UDP tracker reports rejection text after one cached connection ID retry
 tracker-requests-in-one-pass	src.root	daemon.session_manager.test.torrents that are due together ask their trackers a part in each pass
+tracker-shares-scrape-counts	tests.all	sim_executors_test.test.public tracker rows attribute announces and scrapes to their own URLs
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs

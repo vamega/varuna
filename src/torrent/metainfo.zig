@@ -27,7 +27,8 @@ pub const Metainfo = struct {
     /// has the start of its v2 hash here (BEP 52), every other the SHA-1.
     info_hash: [20]u8,
     announce: ?[]const u8,
-    announce_list: []const []const u8 = &.{},
+    /// Tracker URLs grouped by tier, in metainfo order.
+    announce_list: []const []const []const u8 = &.{},
     comment: ?[]const u8,
     created_by: ?[]const u8,
     creation_date: ?i64 = null,
@@ -286,8 +287,8 @@ pub fn parseWithOptions(
     const announce_list = if (bencode.dictGet(root_dict, "announce-list")) |value|
         try parseAnnounceList(allocator, value)
     else
-        try allocator.alloc([]const u8, 0);
-    errdefer allocator.free(announce_list);
+        &.{};
+    errdefer freeAnnounceList(allocator, announce_list);
 
     // BEP 19: url-list (GetRight-style web seeds)
     const url_list = if (bencode.dictGet(root_dict, "url-list")) |value|
@@ -433,24 +434,34 @@ fn addPieceLayers(allocator: std.mem.Allocator, v2_files: []V2File, layers: []co
     }
 }
 
-fn parseAnnounceList(allocator: std.mem.Allocator, value: bencode.Value) ![]const []const u8 {
+fn parseAnnounceList(allocator: std.mem.Allocator, value: bencode.Value) ![]const []const []const u8 {
     const tiers = try expectList(value);
-    var urls = std.ArrayList([]const u8).empty;
-    defer urls.deinit(allocator);
+    const announce_list = try allocator.alloc([]const []const u8, tiers.len);
+    var filled: usize = 0;
+    errdefer {
+        for (announce_list[0..filled]) |urls| allocator.free(urls);
+        allocator.free(announce_list);
+    }
 
     for (tiers) |tier| {
         const tier_list = try expectList(tier);
-        for (tier_list) |url_value| {
-            const url = try expectBytes(url_value);
-            try urls.append(allocator, url);
-        }
+        const urls = try allocator.alloc([]const u8, tier_list.len);
+        errdefer allocator.free(urls);
+        for (urls, tier_list) |*url, url_value| url.* = try expectBytes(url_value);
+        announce_list[filled] = urls;
+        filled += 1;
     }
 
-    return urls.toOwnedSlice(allocator);
+    return announce_list;
+}
+
+fn freeAnnounceList(allocator: std.mem.Allocator, tiers: []const []const []const u8) void {
+    for (tiers) |urls| allocator.free(urls);
+    allocator.free(tiers);
 }
 
 pub fn freeMetainfo(allocator: std.mem.Allocator, meta: Metainfo) void {
-    if (meta.announce_list.len > 0) allocator.free(meta.announce_list);
+    freeAnnounceList(allocator, meta.announce_list);
     if (meta.url_list.len > 0) allocator.free(meta.url_list);
     if (meta.http_seeds.len > 0) allocator.free(meta.http_seeds);
     freeFiles(allocator, meta.files);

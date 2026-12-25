@@ -697,7 +697,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             const session = self.sessions.get(&std.fmt.bytesToHex(info_hash, .lower)) orelse return;
-            if (session.state == .metadata_fetching) _ = session.addMagnetPeers(peers, false);
+            if (session.state == .metadata_fetching) _ = session.addMagnetPeers(peers);
         }
 
         /// Add an entry of the `urls` field of qBittorrent. A magnet link is
@@ -1551,6 +1551,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             for (urls) |url| {
                 if (session.hasTracker(url)) try session.removeTrackerUrls(&.{url});
             }
+            if (session.is_private) announceToNewTrackers(session);
         }
 
         /// Replace one tracker URL with another (user override). The old one hears
@@ -2820,18 +2821,27 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub const TrackerInfo = struct {
             url: []const u8, // owned, caller must free
             status: u8,
-            msg: []const u8 = "", // static
+            msg: []const u8 = "", // owned, caller must free
             tier: i32,
             /// -1 for each count that is unknown.
             num_peers: i64,
             num_seeds: i64,
             num_leeches: i64,
             num_downloaded: i64,
+            last_attempt: ?i64,
+            last_success: ?i64,
+            last_failure: ?i64,
+            consecutive_failures: u32,
+            /// Next torrent-wide announce round, if this tracker is eligible.
+            next_announce: ?i64,
         };
 
         /// Free a TrackerInfo slice returned by getSessionTrackers().
         pub fn freeTrackerInfos(allocator: std.mem.Allocator, infos: []const TrackerInfo) void {
-            for (infos) |ti| allocator.free(ti.url);
+            for (infos) |ti| {
+                allocator.free(ti.url);
+                allocator.free(ti.msg);
+            }
             allocator.free(infos);
         }
 
@@ -2847,32 +2857,49 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             var result: std.ArrayList(TrackerInfo) = .empty;
             errdefer {
-                for (result.items) |info| allocator.free(info.url);
+                for (result.items) |info| {
+                    allocator.free(info.url);
+                    allocator.free(info.msg);
+                }
                 result.deinit(allocator);
             }
-            for (session.effectiveTrackers(), 0..) |url, tier| {
+            for (session.effectiveTrackers(), 0..) |url, i| {
                 const owned = try allocator.dupe(u8, url);
                 errdefer allocator.free(owned);
-                // Counts come from a scrape, which asks the first tracker only.
-                const scrape = if (tier == 0) session.scrape_result else null;
+                const status = session.trackerStatus(url);
+                const valid = if (Url.parse(url)) |_| true else |_| false;
+                const enabled = !session.disable_trackers or session.is_private;
+                const scheduled = valid and enabled and active and
+                    (!session.is_private or (session.isActivePrivateTracker(url) and status.announce.state() != .failed));
+                const announce_at = session.next_announce_time.load(.acquire);
+                const message = try allocator.dupe(u8, if (valid) status.announce.message() else "Invalid tracker URL");
+                errdefer allocator.free(message);
+                const scrape = status.scrape_counts;
+                const prefer_announce = (status.announce.last_success orelse 0) > (status.scrape.last_success orelse 0);
+                const ann = status.announce_counts;
                 try result.append(allocator, .{
                     .url = owned,
-                    .status = if (tier == 0 and active) 2 else 1,
-                    .tier = @intCast(tier),
-                    .num_seeds = if (scrape) |s| s.complete else -1,
-                    .num_leeches = if (scrape) |s| s.incomplete else -1,
+                    .status = if (!valid) 4 else if (!enabled) 0 else @backingInt(status.announce.state()),
+                    .msg = message,
+                    .tier = @intCast(session.effectiveTrackerTier(i)),
+                    .num_seeds = trackerCount(ann.seeds, if (scrape) |s| s.complete else null, prefer_announce),
+                    .num_leeches = trackerCount(ann.leeches, if (scrape) |s| s.incomplete else null, prefer_announce),
                     .num_downloaded = if (scrape) |s| s.downloaded else -1,
-                    .num_peers = if (scrape) |s| @as(i64, s.complete) + s.incomplete else 0,
+                    .num_peers = ann.peers orelse 0,
+                    .last_attempt = status.announce.last_attempt,
+                    .last_success = status.announce.last_success,
+                    .last_failure = status.announce.last_failure,
+                    .consecutive_failures = status.announce.consecutive_failures,
+                    .next_announce = if (scheduled and announce_at != 0) announce_at else null,
                 });
-            }
-            for (result.items) |*info| {
-                _ = Url.parse(info.url) catch {
-                    info.status = 4; // qBittorrent: not working
-                    info.msg = "Invalid tracker URL";
-                };
             }
 
             return result.toOwnedSlice(allocator);
+        }
+
+        fn trackerCount(announce: ?u32, scrape: ?u32, prefer_announce: bool) i64 {
+            const reported = if (prefer_announce) announce orelse scrape else scrape orelse announce;
+            return if (reported) |value| value else -1;
         }
 
         /// Properties information returned by getSessionProperties().
@@ -3186,7 +3213,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = try self.getLoaded(hash);
             const el = self.shared_event_loop orelse return 0;
-            if (session.state == .metadata_fetching) return session.addMagnetPeers(peers, false);
+            if (session.state == .metadata_fetching) return session.addMagnetPeers(peers);
             const tid = session.torrent_id_in_shared orelse return 0;
 
             var added: usize = 0;

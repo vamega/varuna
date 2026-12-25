@@ -257,7 +257,7 @@ pub const TorrentTrackerResponse = struct {
     num_seeds: i64,
     num_leeches: i64,
     num_downloaded: i64,
-    msg: []const u8 = "",
+    msg: json_body.Text,
 
     pub fn init(tracker: anytype) TorrentTrackerResponse {
         return .{
@@ -268,7 +268,7 @@ pub const TorrentTrackerResponse = struct {
             .num_seeds = tracker.num_seeds,
             .num_leeches = tracker.num_leeches,
             .num_downloaded = tracker.num_downloaded,
-            .msg = tracker.msg,
+            .msg = json_body.text(tracker.msg),
         };
     }
 
@@ -281,7 +281,7 @@ pub const TorrentTrackerResponse = struct {
             .num_seeds = 0,
             .num_leeches = 0,
             .num_downloaded = 0,
-            .msg = if (is_private) "This torrent is private" else "",
+            .msg = json_body.text(if (is_private) "This torrent is private" else ""),
         };
     }
 };

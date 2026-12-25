@@ -71,7 +71,7 @@ test "addPeersToEventLoop honors uTP-only transport for tracker peers" {
         .shared_event_loop = &el,
         .pending_peers = pending,
     };
-    defer session.effective_trackers.deinit(allocator);
+    defer session.deinitTrackerState();
 
     try std.testing.expect(session.addPeersToEventLoop());
     try std.testing.expectEqual(@as(u64, 1), session.conn_attempts);

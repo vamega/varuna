@@ -42,11 +42,19 @@ fn intField(query: *http_text.FormWriter, name: []const u8, value: u64) !void {
 }
 
 pub fn parseResponse(allocator: std.mem.Allocator, input: []const u8) !Response {
+    var failure_reason: ?[]const u8 = null;
+    return parseResponseWithFailure(allocator, input, &failure_reason);
+}
+
+/// A failure reason, when present, borrows the reply bytes.
+pub fn parseResponseWithFailure(allocator: std.mem.Allocator, input: []const u8, failure_reason: *?[]const u8) !Response {
+    failure_reason.* = null;
     const root = try bencode.parse(allocator, input);
     defer bencode.freeValue(allocator, root);
 
     const dict = try expectDict(root);
-    if (bencode.dictGet(dict, "failure reason")) |_| {
+    if (bencode.dictGet(dict, "failure reason")) |reason| {
+        failure_reason.* = expectBytes(reason) catch null;
         return error.TrackerFailure;
     }
 

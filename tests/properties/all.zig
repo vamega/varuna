@@ -15,4 +15,5 @@ test {
     _ = @import("bans.zig");
     _ = @import("store.zig");
     _ = @import("fragments.zig");
+    _ = @import("tracker_status.zig");
 }

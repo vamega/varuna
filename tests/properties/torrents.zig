@@ -82,7 +82,7 @@ const Torrents = struct {
         var expected: Metainfo = .{
             .info_hash = undefined,
             .announce = try maybe(tc),
-            .announce_list = try tc.draw(gen.lists(inputs.Text{ .max = 30 }, .{ .max_size = 3 })),
+            .announce_list = try tc.draw(gen.lists(gen.lists(inputs.Text{ .max = 30 }, .{ .max_size = 3 }), .{ .max_size = 3 })),
             .url_list = try tc.draw(gen.lists(inputs.Text{ .max = 30 }, .{ .max_size = 3 })),
             .http_seeds = try tc.draw(gen.lists(inputs.Text{ .max = 30 }, .{ .max_size = 3 })),
             .comment = try maybe(tc),
@@ -108,9 +108,8 @@ const Torrents = struct {
 
         var root: std.ArrayList(Entry) = .empty;
         if (expected.announce) |url| put(a, &root, "announce", .{ .bytes = url });
-        // One tier for each URL.
         const tiers = inputs.oom(a.alloc(bencode.Value, expected.announce_list.len));
-        for (tiers, expected.announce_list) |*tier, url| tier.* = strings(a, &.{url});
+        for (tiers, expected.announce_list) |*tier, urls| tier.* = strings(a, urls);
         put(a, &root, "announce-list", .{ .list = tiers });
         if (expected.comment) |text| put(a, &root, "comment", .{ .bytes = text });
         if (expected.created_by) |text| put(a, &root, "created by", .{ .bytes = text });

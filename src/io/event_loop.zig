@@ -1421,7 +1421,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             source: PeerCandidateSource,
         ) !bool {
             const tc = self.getTorrentContext(torrent_id) orelse return error.TorrentNotFound;
-            if (tc.is_private and (source == .dht or source == .pex)) {
+            if (tc.is_private and source != .tracker) {
                 return error.PrivateTorrentPeerDiscoveryDisabled;
             }
 
@@ -1457,6 +1457,15 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn peerCandidateCount(self: *const Self, torrent_id: TorrentId) usize {
             const tc = self.getTorrentContextConst(torrent_id) orelse return 0;
             return tc.peer_candidates.count();
+        }
+
+        /// BEP 27 requires disconnection before another tracker supplies peers.
+        pub fn dropPrivateTrackerPeers(self: *Self, torrent_id: TorrentId) void {
+            const tc = self.getTorrentContext(torrent_id) orelse return;
+            std.debug.assert(tc.is_private);
+            tc.peer_candidates.entries.clearRetainingCapacity();
+            _ = self.dialing_torrents.swapRemove(torrent_id);
+            while (tc.peer_slots.items.len > 0) self.removePeer(tc.peer_slots.items[tc.peer_slots.items.len - 1]);
         }
 
         fn isPeerAddressKnown(self: *const Self, torrent_id: TorrentId, addr: net.Address) bool {
@@ -4112,7 +4121,7 @@ test "established peer count excludes half-open candidates" {
     try std.testing.expectEqual(@as(u16, 2), el.establishedPeerCountForTorrent(tid));
 }
 
-test "private torrents reject DHT and PEX peer candidates" {
+test "private torrents reject peers found outside their tracker" {
     var el = try EventLoop.initBare(std.testing.allocator, 0);
     defer el.deinit();
 
@@ -4130,6 +4139,7 @@ test "private torrents reject DHT and PEX peer candidates" {
 
     try std.testing.expectError(error.PrivateTorrentPeerDiscoveryDisabled, el.enqueuePeerCandidate(dht_peer, tid, .dht));
     try std.testing.expectError(error.PrivateTorrentPeerDiscoveryDisabled, el.enqueuePeerCandidate(pex_peer, tid, .pex));
+    try std.testing.expectError(error.PrivateTorrentPeerDiscoveryDisabled, el.enqueuePeerCandidate(dht_peer, tid, .manual));
     try std.testing.expect(try el.enqueuePeerCandidate(tracker_peer, tid, .tracker));
     try std.testing.expectEqual(@as(usize, 1), el.peerCandidateCount(tid));
 }

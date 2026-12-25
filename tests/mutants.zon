@@ -168,8 +168,8 @@
     .{
         .name = "pex-private-gate",
         .file = "src/io/event_loop.zig",
-        .old = "if (tc.is_private and (source == .dht or source == .pex)) {",
-        .new = "if (tc.is_private and source == .dht) {",
+        .old = "if (tc.is_private and source != .tracker) {",
+        .new = "if (tc.is_private and source != .tracker and source != .pex) {",
     },
     .{
         .name = "pex-offered-on-private",
@@ -702,8 +702,32 @@
     .{
         .name = "private-magnet-keeps-other-peers",
         .file = "src/daemon/torrent_session.zig",
-        .old = "if (self.is_private and !peer.from_tracker) continue;",
+        .old = "if (!self.is_private) for (self.magnet_peers.items) |peer| {",
+        .new = "if (self.magnet_peers.items.len != 0) for (self.magnet_peers.items) |peer| {",
+    },
+    .{
+        .name = "private-announces-to-all-trackers",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.is_private) return self.announceToPrivateTracker(base_request);",
         .new = "",
+    },
+    .{
+        .name = "private-failover-keeps-old-peers",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.torrent_id_in_shared) |tid| el.dropPrivateTrackerPeers(tid);",
+        .new = "_ = el;",
+    },
+    .{
+        .name = "private-scrapes-all-trackers",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "const tracker_urls = if (self.is_private) &.{private_url} else self.effectiveTrackers();",
+        .new = "const tracker_urls = self.effectiveTrackers();",
+    },
+    .{
+        .name = "private-stop-cancels-start",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.leavePrivateTracker(.finish);",
+        .new = "self.leavePrivateTracker(.cancel);",
     },
     .{
         .name = "restored-magnet-name-lost",
@@ -1752,8 +1776,8 @@
     .{
         .name = "one-tracker-takes-all-announces",
         .file = "src/daemon/torrent_session.zig",
-        .old = "if (membership) |key| if (request.membership != key) continue;",
-        .new = "_ = membership;",
+        .old = "if (tracker_url) |url| if (!std.mem.eql(u8, request.tracker_url, url)) continue;",
+        .new = "_ = tracker_url;",
     },
     .{
         .name = "new-tracker-moves-the-round",
@@ -1908,8 +1932,8 @@
     .{
         .name = "scrape-with-trackers-off",
         .file = "src/daemon/torrent_session.zig",
-        .old = "if (self.disable_trackers and !self.is_private) return false;\n            const now = Clock.realClock().now();\n            const scrape_interval",
-        .new = "const now = Clock.realClock().now();\n            const scrape_interval",
+        .old = "if (self.disable_trackers and !self.is_private) return false;\n            if (self.is_private) {",
+        .new = "if (self.is_private) {",
     },
     .{
         .name = "cancelled-start-waits-for-others",
@@ -3482,5 +3506,29 @@
         .file = "src/daemon/session_manager.zig",
         .old = "defer self.busy_next = i;",
         .new = "defer self.busy_next = 0;",
+    },
+    .{
+        .name = "tracker-failure-despite-answer",
+        .file = "src/tracker/status.zig",
+        .old = "if (self.pending == 0 and !self.answered) self.consecutive_failures +|= 1;",
+        .new = "if (self.pending == 0) self.consecutive_failures +|= 1;",
+    },
+    .{
+        .name = "tracker-shares-scrape-counts",
+        .file = "src/daemon/session_manager.zig",
+        .old = "const scrape = status.scrape_counts;",
+        .new = "const scrape = session.scrape_result;",
+    },
+    .{
+        .name = "tracker-reconnects-after-every-udp-error",
+        .file = "src/tracker/udp_executor.zig",
+        .old = "if (slot.using_cached_connection_id) {",
+        .new = "if (slot.state == .announcing or slot.state == .scraping) {",
+    },
+    .{
+        .name = "network-forgets-old-tracker-port",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "} else {\n                for (self.effectiveTrackers()) |url| self.sendGoodbyes(url);\n            }\n            self.port = port;",
+        .new = "}\n            self.port = port;",
     },
 }

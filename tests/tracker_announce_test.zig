@@ -107,9 +107,8 @@ const Torrent = struct {
     }
 
     fn deinit(self: *Torrent) void {
-        self.session.tracker_requests.deinit(testing.allocator);
-        self.session.memberships.deinit(testing.allocator);
-        self.session.effective_trackers.deinit(testing.allocator);
+        self.session.cancelTrackerRequests();
+        self.session.deinitTrackerState();
         self.loaded.deinit(testing.allocator);
     }
 };
@@ -197,13 +196,7 @@ test "the trackers hear of a completion that comes while another announce is in 
         var torrent: Torrent = undefined;
         try torrent.init(&el, executor, "d6:lengthi4e4:name1:a12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe");
         const session = &torrent.session;
-        defer {
-            session.cancelTrackerRequests();
-            session.tracker_requests.deinit(allocator);
-            session.memberships.deinit(allocator);
-            session.effective_trackers.deinit(allocator);
-            torrent.loaded.deinit(allocator);
-        }
+        defer torrent.deinit();
         session.piece_tracker = try .init(allocator, 1, 4, 4, &complete, 0);
         defer session.piece_tracker.?.deinit(allocator);
 

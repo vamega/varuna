@@ -57,6 +57,13 @@ pub fn buildScrapeUrl(allocator: std.mem.Allocator, announce_url: []const u8, in
 // ── Response parsing ─────────────────────────────────────
 
 pub fn parseScrapeResponse(allocator: std.mem.Allocator, input: []const u8, info_hash: [20]u8) !ScrapeResult {
+    var failure_reason: ?[]const u8 = null;
+    return parseScrapeResponseWithFailure(allocator, input, info_hash, &failure_reason);
+}
+
+/// A failure reason, when present, borrows the reply bytes.
+pub fn parseScrapeResponseWithFailure(allocator: std.mem.Allocator, input: []const u8, info_hash: [20]u8, failure_reason: *?[]const u8) !ScrapeResult {
+    failure_reason.* = null;
     const root = try bencode.parse(allocator, input);
     defer bencode.freeValue(allocator, root);
 
@@ -66,7 +73,11 @@ pub fn parseScrapeResponse(allocator: std.mem.Allocator, input: []const u8, info
     };
 
     // Optional failure reason
-    if (bencode.dictGet(outer_dict, "failure reason") != null) {
+    if (bencode.dictGet(outer_dict, "failure reason") orelse bencode.dictGet(outer_dict, "failure_reason")) |reason| {
+        failure_reason.* = switch (reason) {
+            .bytes => |bytes| bytes,
+            else => null,
+        };
         return error.TrackerFailure;
     }
 
@@ -86,15 +97,14 @@ pub fn parseScrapeResponse(allocator: std.mem.Allocator, input: []const u8, info
             };
 
             return .{
-                .complete = if (bencode.dictGet(stats_dict, "complete")) |v| expectU32(v) catch 0 else 0,
-                .incomplete = if (bencode.dictGet(stats_dict, "incomplete")) |v| expectU32(v) catch 0 else 0,
-                .downloaded = if (bencode.dictGet(stats_dict, "downloaded")) |v| expectU32(v) catch 0 else 0,
+                .complete = try expectU32(bencode.dictGet(stats_dict, "complete") orelse return error.MissingRequiredField),
+                .incomplete = try expectU32(bencode.dictGet(stats_dict, "incomplete") orelse return error.MissingRequiredField),
+                .downloaded = try expectU32(bencode.dictGet(stats_dict, "downloaded") orelse return error.MissingRequiredField),
             };
         }
     }
 
-    // Info hash not found in response -- return zeros rather than error
-    return .{};
+    return error.ScrapeHashNotFound;
 }
 
 fn expectU32(value: bencode.Value) !u32 {
@@ -189,7 +199,7 @@ test "parse http scrape response" {
     try std.testing.expectEqual(@as(u32, 100), result.downloaded);
 }
 
-test "parse scrape response with unknown hash returns zeros" {
+test "scrape response for another hash has no counts for this torrent" {
     const alloc = std.testing.allocator;
     const info_hash = @as([20]u8, @splat(0xAB));
     const other_hash = @as([20]u8, @splat(0xCD));
@@ -201,10 +211,7 @@ test "parse scrape response with unknown hash returns zeros" {
     try response_buf.appendSlice(alloc, other_hash[0..]);
     try response_buf.appendSlice(alloc, "d8:completei1e10:incompletei2e10:downloadedi3eeee");
 
-    const result = try parseScrapeResponse(alloc, response_buf.items, info_hash);
-    try std.testing.expectEqual(@as(u32, 0), result.complete);
-    try std.testing.expectEqual(@as(u32, 0), result.incomplete);
-    try std.testing.expectEqual(@as(u32, 0), result.downloaded);
+    try std.testing.expectError(error.ScrapeHashNotFound, parseScrapeResponse(alloc, response_buf.items, info_hash));
 }
 
 test "parse scrape response rejects failure reason" {

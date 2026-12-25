@@ -25,6 +25,7 @@ const MetadataFetch = varuna.io.metadata_handler.AsyncMetadataFetchOf(SimIO);
 const dns_query = varuna.io.dns_custom.query;
 const Query = dns_query.QueryOf(SimIO);
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
+const TorrentSession = varuna.daemon.torrent_session.TorrentSessionOf(SimIO);
 
 const loopback = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
 
@@ -71,6 +72,8 @@ const Servers = struct {
     stopping: bool = false,
     /// Answers well and at once, except about what `Counter.hangs` asks.
     reliable: bool = false,
+    tracker: ?*PrivateTracker = null,
+    udp_tracker: ?*UdpRejection = null,
     accept_c: Completion = .{},
     recv_c: Completion = .{},
     send_c: Completion = .{},
@@ -151,7 +154,9 @@ const Servers = struct {
         if (self.reliable and request.len == 98 and std.mem.eql(u8, request[16..36], &Counter.hanging_hash)) return;
         if (self.sending or (!self.reliable and r.uintLessThan(u32, 3) == 0)) return; // lost
         var reply: []const u8 = undefined;
-        if (request.len >= 16 and (self.reliable or r.uintLessThan(u32, 8) != 0)) {
+        if (self.udp_tracker) |tracker| {
+            reply = tracker.reply(request, &self.out_buf) orelse return;
+        } else if (request.len >= 16 and (self.reliable or r.uintLessThan(u32, 8) != 0)) {
             @memset(&self.out_buf, 0);
             if (request.len < 98 and request.len != 16 and request.len != 36) {
                 @memcpy(self.out_buf[0..2], request[0..2]); // the id of a DNS query
@@ -193,6 +198,77 @@ const Servers = struct {
     }
 };
 
+const UdpRejection = struct {
+    attempts: usize = 0,
+    connects: usize = 0,
+    reject: bool = false,
+    message: [32]u8 = undefined,
+    message_len: usize = 0,
+    result: ?anyerror = null,
+
+    fn reply(self: *UdpRejection, request: []const u8, out: []u8) ?[]const u8 {
+        if (request.len < 16) return null;
+        const action = std.mem.readInt(u32, request[8..12], .big);
+        @memset(out, 0);
+        @memcpy(out[0..8], request[8..16]);
+        switch (action) {
+            0 => {
+                self.connects += 1;
+                return out[0..16];
+            },
+            1 => {
+                self.attempts += 1;
+                if (!self.reject) return out[0..20];
+                std.mem.writeInt(u32, out[0..4], 3, .big);
+                const reason = "Torrent not registered";
+                @memcpy(out[8..][0..reason.len], reason);
+                return out[0 .. 8 + reason.len];
+            },
+            else => unreachable,
+        }
+    }
+
+    fn completed(context: *anyopaque, result: UdpExecutor.RequestResult) void {
+        const self: *UdpRejection = @ptrCast(@alignCast(context));
+        self.result = result.err;
+        if (result.failure_message) |message| {
+            self.message_len = message.len;
+            @memcpy(self.message[0..message.len], message);
+        }
+    }
+};
+
+test "UDP tracker reports rejection text after one cached connection ID retry" {
+    const allocator = testing.allocator;
+    var io = try SimIO.init(allocator, .{ .seed = 1 });
+    defer io.deinit();
+    var tracker = UdpRejection{};
+    var servers = Servers{ .io = &io, .allocator = allocator, .rng = .init(1), .reliable = true, .udp_tracker = &tracker };
+    try servers.start();
+    defer {
+        servers.stop();
+        for (0..10) |_| io.advance(10 * std.time.ns_per_ms) catch unreachable;
+        servers.deinit();
+    }
+    var random = Random.simRandom(1);
+    const executor = try UdpExecutor.create(allocator, &io, &random, .{});
+    defer executor.destroy();
+    executor.clock = Clock.simAtSecs(1_000_000);
+    var job: UdpExecutor.Job = .{ .context = &tracker, .on_complete = UdpRejection.completed, .port = servers.udp_port };
+    try job.setHost("127.0.0.1");
+    _ = try executor.submit(job);
+    try passSeconds(executor, &io, 1);
+    try testing.expectEqual(1, tracker.connects);
+    try testing.expectEqual(1, tracker.attempts);
+    tracker.reject = true;
+    _ = try executor.submit(job);
+    try passSeconds(executor, &io, 1);
+    try testing.expectEqual(2, tracker.connects);
+    try testing.expectEqual(3, tracker.attempts);
+    try testing.expectEqual(error.TrackerError, tracker.result.?);
+    try testing.expectEqualStrings("Torrent not registered", tracker.message[0..tracker.message_len]);
+}
+
 /// A connection to an HTTP server, or to a peer that has metadata.
 const Conn = struct {
     servers: *Servers,
@@ -204,6 +280,7 @@ const Conn = struct {
     sending: bool = false,
     waiting: bool = false,
     in_buf: [4096]u8 = undefined,
+    received: usize = 0,
     out_buf: [512]u8 = undefined,
     out: []const u8 = &.{},
 
@@ -216,7 +293,7 @@ const Conn = struct {
     }
 
     fn receive(self: *Conn) void {
-        self.servers.io.recv(.{ .fd = self.fd, .buf = &self.in_buf }, &self.recv_c, self, onRecv) catch self.close();
+        self.servers.io.recv(.{ .fd = self.fd, .buf = self.in_buf[self.received..] }, &self.recv_c, self, onRecv) catch self.close();
     }
 
     fn onRecv(ud: ?*anyopaque, _: *Completion, result: ifc.Result) ifc.CallbackAction {
@@ -225,6 +302,20 @@ const Conn = struct {
         const n = result.recv catch 0;
         if (n == 0) {
             self.close();
+            return .disarm;
+        }
+        if (self.servers.tracker) |tracker| {
+            self.received += n;
+            const request = self.in_buf[0..self.received];
+            if (std.mem.find(u8, request, "\r\n\r\n") == null) {
+                if (self.received < self.in_buf.len) self.receive() else self.close();
+                return .disarm;
+            }
+            self.received = 0;
+            if (tracker.reply(request, &self.out_buf)) |out| {
+                self.out = out;
+                self.send();
+            } else self.receive();
             return .disarm;
         }
         const r = self.servers.rng.random();
@@ -300,6 +391,301 @@ const Conn = struct {
         return .disarm;
     }
 };
+
+const PrivateTracker = struct {
+    hash: [20]u8 = undefined,
+    peer: [6]u8,
+    reject: bool = false,
+    hold_scrape: bool = false,
+    seeds: u32 = 2,
+    started: usize = 0,
+    regular: usize = 0,
+    announced_port: ?u16 = null,
+    stopped_port: ?u16 = null,
+    stopped: usize = 0,
+    scrapes: usize = 0,
+
+    fn reply(self: *PrivateTracker, request: []const u8, buffer: []u8) ?[]const u8 {
+        var body_buffer: [160]u8 = undefined;
+        const body = if (std.mem.startsWith(u8, request, "GET /scrape?")) blk: {
+            self.scrapes += 1;
+            if (self.hold_scrape) return null;
+            break :blk std.fmt.bufPrint(&body_buffer, "d5:filesd20:{s}d8:completei{d}e10:downloadedi3e10:incompletei4eeee", .{ &self.hash, self.seeds }) catch unreachable;
+        } else blk: {
+            if (std.mem.indexOf(u8, request, "&port=")) |at| {
+                const number = request[at + "&port=".len ..];
+                if (std.mem.indexOfAny(u8, number, "& ")) |end| {
+                    self.announced_port = std.fmt.parseInt(u16, number[0..end], 10) catch null;
+                }
+            }
+            if (std.mem.find(u8, request, "event=started") != null) {
+                self.started += 1;
+            } else if (std.mem.find(u8, request, "event=stopped") != null) {
+                self.stopped += 1;
+                self.stopped_port = self.announced_port;
+            } else {
+                self.regular += 1;
+            }
+            if (self.reject) break :blk "d14:failure reason11:unavailablee";
+            break :blk std.fmt.bufPrint(&body_buffer, "d8:intervali10e5:peers6:{s}e", .{&self.peer}) catch unreachable;
+        };
+        return std.fmt.bufPrint(buffer, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }) catch unreachable;
+    }
+};
+
+fn pumpTracker(el: *EventLoop) !void {
+    el.http_executor.?.tick();
+    try el.io.advance(10 * std.time.ns_per_ms);
+}
+
+fn settleAnnounces(el: *EventLoop, session: *const TorrentSession) !void {
+    for (0..100) |_| {
+        if (!session.hasTrackerRequest(.announce) and el.goodbyes_in_flight == 0) return;
+        try pumpTracker(el);
+    }
+    return error.TrackerDidNotAnswer;
+}
+
+test "private tracker failover drops old peers and keeps one tracker active" {
+    const allocator = testing.allocator;
+    var el = try EventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0);
+    defer el.deinit();
+    var primary_tracker = PrivateTracker{ .peer = .{ 127, 0, 0, 2, 0x23, 0x29 } };
+    var backup_tracker = PrivateTracker{ .peer = .{ 127, 0, 0, 3, 0x23, 0x2a } };
+    var primary = Servers{ .io = &el.io, .allocator = allocator, .rng = .init(1), .reliable = true, .tracker = &primary_tracker };
+    var backup = Servers{ .io = &el.io, .allocator = allocator, .rng = .init(2), .reliable = true, .tracker = &backup_tracker };
+    try primary.start();
+    try backup.start();
+    defer {
+        primary.stop();
+        backup.stop();
+        for (0..10) |_| el.io.advance(10 * std.time.ns_per_ms) catch unreachable;
+        primary.deinit();
+        backup.deinit();
+    }
+    el.http_executor = try HttpExecutor.create(allocator, &el.io, .{});
+    defer {
+        el.http_executor.?.destroy();
+        el.http_executor = null;
+        for (0..10) |_| el.io.advance(10 * std.time.ns_per_ms) catch unreachable;
+    }
+
+    var primary_buf: [80]u8 = undefined;
+    var backup_buf: [80]u8 = undefined;
+    const primary_url = try std.fmt.bufPrint(&primary_buf, "http://127.0.0.1:{d}/announce", .{primary.tcp_port});
+    const backup_url = try std.fmt.bufPrint(&backup_buf, "http://127.0.0.1:{d}/announce", .{backup.tcp_port});
+    var metainfo_buf: [512]u8 = undefined;
+    // The legacy URL deliberately points to the backup. BEP 12 uses the list.
+    const metainfo = try std.fmt.bufPrint(&metainfo_buf, "d8:announce{d}:{s}13:announce-listll{d}:{s}el{d}:{s}ee" ++
+        "4:infod6:lengthi4e4:name4:test12:piece lengthi4e6:pieces20:abcdefghijklmnopqrst7:privatei1eee", .{ backup_url.len, backup_url, primary_url.len, primary_url, backup_url.len, backup_url });
+    var session = try TorrentSession.create(allocator, &el.random, metainfo, "/", null);
+    defer session.deinit();
+    try session.loadMetainfo();
+    session.disable_trackers = true;
+    session.shared_event_loop = &el;
+    session.tracker_executor = el.http_executor;
+    session.state = .downloading;
+    const tid = try el.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = session.info_hash,
+        .peer_id = session.peer_id,
+        .is_private = true,
+    });
+    session.torrent_id_in_shared = tid;
+    primary_tracker.hash = session.info_hash;
+    backup_tracker.hash = session.info_hash;
+
+    try session.scheduleStartedAnnounce();
+    try settleAnnounces(&el, &session);
+    try testing.expectEqual(1, primary_tracker.started);
+    try testing.expectEqual(0, backup_tracker.started);
+    try testing.expectEqual(.working, session.trackerStatus(primary_url).announce.state());
+    try testing.expectEqual(1, el.peerCandidateCount(tid));
+    const tcp = try el.io.createSocketpair();
+    defer el.io.closeSocket(tcp[1]);
+    _ = try el.addInboundPeer(tid, tcp[0], net.Address.initIp4(.{ 127, 0, 0, 2 }, 9001));
+    try testing.expectEqual(1, el.peerCountForTorrent(tid));
+
+    try testing.expect(session.maybeScrape());
+    for (0..100) |_| {
+        if (!session.hasTrackerRequest(.scrape)) break;
+        try pumpTracker(&el);
+    }
+    try testing.expectEqual(2, session.scrape_result.?.complete);
+    try testing.expectEqual(1, primary_tracker.scrapes);
+    try testing.expectEqual(0, backup_tracker.scrapes);
+
+    primary_tracker.reject = true;
+    try session.scheduleReannounce();
+    try testing.expectEqual(.updating, session.trackerStatus(primary_url).announce.state());
+    try settleAnnounces(&el, &session);
+    try testing.expectEqual(1, primary_tracker.regular);
+    try testing.expectEqual(.failed, session.trackerStatus(primary_url).announce.state());
+    try testing.expectEqualStrings("unavailable", session.trackerStatus(primary_url).announce.message());
+    try testing.expectEqual(0, backup_tracker.started);
+    try testing.expect(session.maybeAnnounce());
+    try testing.expectEqual(0, el.peerCountForTorrent(tid));
+    try testing.expectEqual(0, el.peerCandidateCount(tid));
+    try testing.expect(!session.hasTrackerRequest(.scrape));
+    try testing.expectEqual(null, session.scrape_result);
+    try settleAnnounces(&el, &session);
+    try testing.expectEqual(1, primary_tracker.stopped);
+    try testing.expectEqual(1, backup_tracker.started);
+    try testing.expectEqual(.working, session.trackerStatus(backup_url).announce.state());
+    try testing.expectEqual(1, el.peerCandidateCount(tid));
+    const expected_peer = net.Address.initIp4(.{ 127, 0, 0, 3 }, 9002);
+    try testing.expect(expected_peer.eql(el.getTorrentContext(tid).?.peer_candidates.entries.items[0].address));
+
+    primary_tracker.reject = false;
+    try session.announceToNewTrackers();
+    try session.scheduleReannounce();
+    try settleAnnounces(&el, &session);
+    try testing.expectEqual(1, primary_tracker.started);
+    try testing.expectEqual(1, backup_tracker.regular);
+
+    // Leave the old endpoint and then join with the new port. Keep the same
+    // tracker even though the primary recovered.
+    const old_port = session.port;
+    try session.scheduleReannounce();
+    session.peerNetworkChanged(49152, false);
+    try testing.expect(session.maybeAnnounce());
+    try settleAnnounces(&el, &session);
+    try testing.expectEqual(1, primary_tracker.started);
+    try testing.expectEqual(1, backup_tracker.regular);
+    try testing.expectEqual(1, backup_tracker.stopped);
+    try testing.expectEqual(old_port, backup_tracker.stopped_port.?);
+    try testing.expectEqual(2, backup_tracker.started);
+    try testing.expectEqual(49152, backup_tracker.announced_port.?);
+
+    // The backup has a scrape pending when the user removes its URL.
+    backup_tracker.hold_scrape = true;
+    try testing.expect(session.maybeScrape());
+    for (0..100) |_| {
+        if (backup_tracker.scrapes == 1) break;
+        try pumpTracker(&el);
+    }
+    try testing.expectEqual(1, backup_tracker.scrapes);
+    try testing.expect(session.hasTrackerRequest(.scrape));
+    try session.removeTrackerUrls(&.{backup_url});
+    try testing.expectEqual(0, el.peerCandidateCount(tid));
+    try testing.expect(!session.hasTrackerRequest(.scrape));
+    try session.announceToNewTrackers();
+    try settleAnnounces(&el, &session);
+    try testing.expectEqual(2, backup_tracker.stopped);
+    try testing.expectEqual(2, primary_tracker.started);
+
+    // A stop while the next started announce is connecting must not send
+    // the tracker a goodbye without a matching join (whole-daemon seed 1077).
+    session.leaveTrackers();
+    try settleAnnounces(&el, &session);
+    try session.scheduleStartedAnnounce();
+    el.http_executor.?.tick();
+    try testing.expectEqual(2, primary_tracker.started);
+    session.leaveTrackers();
+    try settleAnnounces(&el, &session);
+    try testing.expectEqual(3, primary_tracker.started);
+    try testing.expectEqual(3, primary_tracker.stopped);
+}
+
+test "public tracker rows attribute announces and scrapes to their own URLs" {
+    const allocator = testing.allocator;
+    var el = try EventLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{ .seed = 1 }), 0);
+    defer el.deinit();
+    var rejected_tracker = PrivateTracker{ .peer = .{ 127, 0, 0, 2, 0x23, 0x29 }, .reject = true, .seeds = 17 };
+    var working_tracker = PrivateTracker{ .peer = .{ 127, 0, 0, 3, 0x23, 0x2a }, .seeds = 29 };
+    var first = Servers{ .io = &el.io, .allocator = allocator, .rng = .init(1), .reliable = true, .tracker = &rejected_tracker };
+    var second = Servers{ .io = &el.io, .allocator = allocator, .rng = .init(2), .reliable = true, .tracker = &working_tracker };
+    try first.start();
+    try second.start();
+    defer {
+        first.stop();
+        second.stop();
+        for (0..10) |_| el.io.advance(10 * std.time.ns_per_ms) catch unreachable;
+        first.deinit();
+        second.deinit();
+    }
+    el.http_executor = try HttpExecutor.create(allocator, &el.io, .{});
+    defer {
+        el.http_executor.?.destroy();
+        el.http_executor = null;
+        for (0..10) |_| el.io.advance(10 * std.time.ns_per_ms) catch unreachable;
+    }
+
+    var urls: [2][80]u8 = undefined;
+    const first_url = try std.fmt.bufPrint(&urls[0], "http://127.0.0.1:{d}/announce", .{first.tcp_port});
+    const second_url = try std.fmt.bufPrint(&urls[1], "http://127.0.0.1:{d}/announce", .{second.tcp_port});
+    var metainfo_buf: [512]u8 = undefined;
+    const metainfo = try std.fmt.bufPrint(&metainfo_buf, "d8:announce{d}:{s}13:announce-listll{d}:{s}{d}:{s}ee" ++
+        "4:infod6:lengthi4e4:name4:test12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee", .{
+        first_url.len, first_url, first_url.len, first_url, second_url.len, second_url,
+    });
+    var session = try TorrentSession.create(allocator, &el.random, metainfo, "/", null);
+    defer session.deinit();
+    try session.loadMetainfo();
+    session.shared_event_loop = &el;
+    session.tracker_executor = el.http_executor;
+    session.state = .downloading;
+    rejected_tracker.hash = session.info_hash;
+    working_tracker.hash = session.info_hash;
+
+    const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    var manager = Manager.init(allocator);
+    defer manager.deinit();
+    try manager.sessions.put(&session.info_hash_hex, &session);
+    defer _ = manager.sessions.remove(&session.info_hash_hex);
+
+    const before = try manager.getSessionTrackers(allocator, &session.info_hash_hex);
+    defer Manager.freeTrackerInfos(allocator, before);
+    try testing.expectEqual(2, before.len);
+    try testing.expectEqual(1, before[0].status);
+    try testing.expectEqual(1, before[1].status);
+    try testing.expectEqual(null, before[0].last_attempt);
+
+    try session.scheduleStartedAnnounce();
+    try testing.expectEqual(.updating, session.trackerStatus(first_url).announce.state());
+    try testing.expectEqual(.updating, session.trackerStatus(second_url).announce.state());
+    try settleAnnounces(&el, &session);
+    try testing.expect(session.maybeScrape());
+    for (0..100) |_| {
+        if (!session.hasTrackerRequest(.scrape)) break;
+        try pumpTracker(&el);
+    }
+    const rows = try manager.getSessionTrackers(allocator, &session.info_hash_hex);
+    defer Manager.freeTrackerInfos(allocator, rows);
+    try testing.expectEqualStrings(first_url, rows[0].url);
+    try testing.expectEqualStrings(second_url, rows[1].url);
+    try testing.expectEqual(0, rows[1].tier);
+    try testing.expectEqual(4, rows[0].status);
+    try testing.expectEqualStrings("unavailable", rows[0].msg);
+    try testing.expectEqual(17, rows[0].num_seeds);
+    try testing.expectEqual(0, rows[0].num_peers);
+    try testing.expectEqual(1, rows[0].consecutive_failures);
+    try testing.expect(rows[0].last_attempt != null);
+    try testing.expectEqual(null, rows[0].last_success);
+    try testing.expect(rows[0].last_failure != null);
+    try testing.expect(rows[0].next_announce != null);
+    try testing.expectEqual(2, rows[1].status);
+    try testing.expectEqual(29, rows[1].num_seeds);
+    try testing.expectEqual(1, rows[1].num_peers);
+    try testing.expect(rows[1].last_success != null);
+
+    rejected_tracker.hold_scrape = true;
+    session.last_scrape_time = 0;
+    try testing.expect(session.maybeScrape());
+    for (0..100) |_| {
+        if (rejected_tracker.scrapes == 2) break;
+        try pumpTracker(&el);
+    }
+    try testing.expectEqual(.updating, session.trackerStatus(first_url).scrape.state());
+    try session.removeTrackerUrls(&.{first_url});
+    for (0..100) |_| {
+        if (!session.hasTrackerRequest(.scrape)) break;
+        try pumpTracker(&el);
+    }
+    try testing.expect(!session.hasTrackerRequest(.scrape));
+    try testing.expectEqual(.waiting, session.trackerStatus(first_url).announce.state());
+    try testing.expectEqual(.working, session.trackerStatus(second_url).announce.state());
+}
 
 /// One request. Like any owner it frees its buffer when it gets the result.
 const Request = struct {

@@ -1277,10 +1277,32 @@ pub const Run = struct {
             const poll_is_old = e.stop_told_at != 0 and w.now <= e.stop_told_at + poll_interval;
             if (e.active_since) |since| if (self.quiet and w.now > since + grace and !poll_is_old) {
                 w.count(.swarms_joined);
+                if (t.private) {
+                    self.checkPrivateSwarms(d, e, t);
+                    continue;
+                }
                 for (t.trackers) |k| for (t.swarms()) |hash| if (self.trackers[k].memberAt(hash, d.host.ip) == null)
                     w.fail("not-in-swarm", "{s} runs torrent {d}, but {s} does not have it in the swarm", .{ d.host.name, t.index, self.trackers[k].host.name });
             };
         };
+    }
+
+    fn checkPrivateSwarms(self: *Run, d: *const Daemon, e: *const Entry, t: *const Torrent) void {
+        // Old memberships can survive a crash or an outage.
+        const fresh_after = @max(e.added_at, e.restarted_at, self.calm_since);
+        var joined = false;
+        for (t.trackers) |k| {
+            var swarms_joined: usize = 0;
+            for (t.swarms()) |hash| if (self.trackers[k].memberAt(hash, d.host.ip)) |member| {
+                if (member.seen > fresh_after) swarms_joined += 1;
+            };
+            if (swarms_joined == 0) continue;
+            if (joined) self.world.fail("private-multiple-trackers", "{s} runs torrent {d} on more than one tracker", .{ d.host.name, t.index });
+            if (swarms_joined != t.swarms().len)
+                self.world.fail("not-in-swarm", "{s} runs private torrent {d}, but {s} has only {d} of its swarms", .{ d.host.name, t.index, self.trackers[k].host.name, swarms_joined });
+            joined = true;
+        }
+        if (!joined) self.world.fail("not-in-swarm", "{s} runs private torrent {d}, but no tracker has it in the swarm", .{ d.host.name, t.index });
     }
 
     fn poll(self: *Run) void {
