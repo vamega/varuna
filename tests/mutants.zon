@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "sim-tracker-answers-fragment",
+        .file = "tests/sim_executors_test.zig",
+        .old = "if (std.mem.find(u8, request, \"\\r\\n\\r\\n\") == null)",
+        .new = "if (self.servers.tracker != null and std.mem.find(u8, request, \"\\r\\n\\r\\n\") == null)",
+    },
+    .{
         .name = "dns-hosts-case-sensitive",
         .file = "src/io/dns_files.zig",
         .old = "_ = std.ascii.lowerString(bytes, bytes);",

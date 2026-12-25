@@ -52,6 +52,13 @@ aliases needed no DNS packets. With missing configuration neither resolver
 sent queries to the former public fallback. The syscall audit passed and
 the tests caught all four new DNS mutants.
 
+The new socket schedule exposed an assumption in the simulated HTTP tracker.
+It could answer the tail of a split request that should have gone unanswered.
+It now waits for complete headers in `tests/sim_executors_test.zig:307`.
+The test at `tests/sim_executors_test.zig:1122` forces short stream transfers
+and caught all three tracker mutations. The real c-ares daemon also passed
+the network binding and recovery scenario.
+
 See startup in `src/main.zig:452`, file checks in `src/io/dns_files.zig:152`,
 reload and socket handling in `src/io/dns_cares_async.zig:298` and
 `src/io/dns_cares_async.zig:574`, the pending query test in

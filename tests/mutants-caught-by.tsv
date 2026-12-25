@@ -445,6 +445,7 @@ short-unchecked-file-is-disk-error	tests.all	restore_test.test.a wrong piece of 
 silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent tracker holds up nobody but itself
 silent-tracker-takes-all-slots	src.root	io.request_queue.test.servers take turns, and a silent one gets one request
 silent-utp-peer-keeps-slot	src.root	io.utp_handler.test.a uTP peer that connects and says nothing loses its slot
+sim-tracker-answers-fragment	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 simultaneous-mappings-leak	tests.all	io_backend_parity_test.test.two first reads of a file leave one mapping
 skip-checking-ignored	tests.all	api_endpoints_test.test.torrents/add takes skip_checking for torrent files, and ignores it for magnet links
 skip-checking-with-missing-files	tests.all	restore_test.test.skip_checking is ignored if a file is missing or too short

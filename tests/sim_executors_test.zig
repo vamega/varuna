@@ -304,7 +304,9 @@ const Conn = struct {
             self.close();
             return .disarm;
         }
-        if (self.servers.tracker) |tracker| {
+        if (self.servers.reliable) {
+            // One HTTP request can span many reads. Its tail must not
+            // trigger a reply to a request we meant to leave unanswered.
             self.received += n;
             const request = self.in_buf[0..self.received];
             if (std.mem.find(u8, request, "\r\n\r\n") == null) {
@@ -312,23 +314,22 @@ const Conn = struct {
                 return .disarm;
             }
             self.received = 0;
-            if (tracker.reply(request, &self.out_buf)) |out| {
-                self.out = out;
+            if (self.servers.tracker) |tracker| {
+                if (tracker.reply(request, &self.out_buf)) |out| {
+                    self.out = out;
+                    self.send();
+                } else self.receive();
+            } else if (std.mem.startsWith(u8, request, "GET /hangs")) {
+                self.receive();
+            } else {
+                self.out = self.goodAnswer(request.len);
                 self.send();
-            } else self.receive();
+            }
             return .disarm;
         }
         const r = self.servers.rng.random();
         if (self.sending or self.waiting) {
             // It talks while we talk. Keep reading.
-        } else if (self.servers.reliable) {
-            if (std.mem.startsWith(u8, self.in_buf[0..n], "GET /hangs")) {
-                self.receive();
-                return .disarm;
-            }
-            self.out = self.goodAnswer(n);
-            self.send();
-            return .disarm;
         } else switch (r.uintLessThan(u32, 8)) {
             0 => {}, // never answers
             1 => {
@@ -1130,6 +1131,9 @@ test "a request without an answer does not cost other torrents theirs" {
         defer servers.deinit();
         try servers.start();
         if (http) {
+            // Always split the request, even if the DNS backend changes
+            // which simulated operations draw random numbers.
+            io.config.hostility.short_stream = 1;
             const executor = try HttpExecutor.create(allocator, &io, .{});
             try expectOthersAreAnswered(executor, &io, servers.tcp_port, 30);
             executor.destroy();
