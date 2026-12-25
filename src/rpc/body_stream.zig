@@ -1,7 +1,7 @@
 //! A reply that is made in parts, so that a list of all torrents neither has to
 //! fit into the memory of a request nor holds up the event loop. The server
 //! asks for the next part when the last one is sent, or on the next pass of the
-//! event loop if a part was empty.
+//! event loop if it is still collecting a chunk to send.
 
 const std = @import("std");
 const server = @import("server.zig");
@@ -18,6 +18,9 @@ pub const BodyStream = struct {
     delay_ns: u64 = 0,
     /// This producer writes the entire body at once after a wait.
     finish_in_one: bool = false,
+    /// Producers that need no timed wait may keep small parts in `out` across
+    /// yields. A completed body or a chunk at least this large is ready to send.
+    min_chunk_bytes: usize = 1,
 
     pub const Error = error{ OutOfMemory, WriteFailed, InvalidSortKey, Rejected };
 
@@ -37,6 +40,7 @@ pub const BodyStream = struct {
     ///     empty, and returns whether there is more
     ///   - `deinit(*Walk) void` also frees the walk itself
     ///   - `isShort(*const Walk) bool`: whether all parts together are short
+    ///   - `min_chunk_bytes`, optional: flush threshold for an unfinished body
     ///   - `rejection(*Walk) Response`, if `next` returns `error.Rejected`: the
     ///     reply, which must not use memory of the walk
     /// A reply that one part holds becomes an ordinary one. A walk may end a part
@@ -46,7 +50,14 @@ pub const BodyStream = struct {
             walk.deinit();
             return failure(error.OutOfMemory);
         };
-        self.* = .{ .allocator = allocator, .out = .init(allocator), .walk = walk, .vtable = vtableOf(@TypeOf(walk.*)) };
+        const Walk = @TypeOf(walk.*);
+        self.* = .{
+            .allocator = allocator,
+            .out = .init(allocator),
+            .walk = walk,
+            .vtable = vtableOf(Walk),
+            .min_chunk_bytes = if (@hasDecl(Walk, "min_chunk_bytes")) Walk.min_chunk_bytes else 1,
+        };
         const is_short = walk.isShort();
         while (true) {
             self.next() catch |err| {

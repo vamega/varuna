@@ -136,6 +136,33 @@ fn driveClient(server: *rpc_server.ApiServer, port: u16, strategy: CloseStrategy
     if (n > 0) try std.testing.expect(std.mem.startsWith(u8, resp_buf[0..n], "HTTP/1.1 "));
 }
 
+test "ApiServer enables TCP_NODELAY before the first reply" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var io = backend.initWithCapacity(std.testing.allocator, 64) catch return error.SkipZigTest;
+    defer io.deinit();
+    var server = try rpc_server.ApiServer.init(std.testing.allocator, &io, "127.0.0.1", 0);
+    defer server.deinit();
+    server.setHandler(echoHandler);
+    try server.submitAccept();
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
+    defer posix.close(fd);
+    const addr = net.Address.initIp4(.{ 127, 0, 0, 1 }, try listenPort(&server));
+    try posix.connect(fd, &addr.any, addr.getOsSockLen());
+    const request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    try std.testing.expectEqual(request.len, try posix.write(fd, request));
+    try rpc_poll.untilReadable(&server, fd);
+    for (&server.clients) |*client| {
+        if (client.fd < 0) continue;
+        var flag: c_int = 0;
+        var len: u32 = @sizeOf(c_int);
+        const rc = linux.getsockopt(client.fd, posix.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&flag), &len);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        try std.testing.expectEqual(1, flag);
+        return;
+    }
+    return error.ClientNotFound;
+}
+
 test "ApiServer: 32 seeds × random close-mid-flight strategies" {
     var test_io = backend.initWithCapacity(std.testing.allocator, 64) catch return error.SkipZigTest;
     defer test_io.deinit();

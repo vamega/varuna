@@ -282,6 +282,7 @@ pub fn ApiServerOf(comptime IO: type) type {
         pub fn run(self: *Self) !void {
             try self.submitAccept();
             while (self.running) {
+                self.dispatchDeferredRequests();
                 try self.io.tick(1);
             }
         }
@@ -352,10 +353,38 @@ pub fn ApiServerOf(comptime IO: type) type {
             client.recv_offset = 0;
             client.request_len = 0;
 
-            self.submitRecv(slot) catch {
-                self.closeClient(slot);
+            // A streamed reply can end in a short JSON suffix. Avoid waiting
+            // for a delayed ACK of the preceding chunk before sending it.
+            // Reuse the receive completion before the first read. The option
+            // value has static storage for the lifetime of the operation.
+            const op = &client.recv_op;
+            op.server = self;
+            op.slot = slot;
+            op.gen = self.client_generations[slot];
+            self.ops_in_flight += 1;
+            self.io.setsockopt(.{
+                .fd = accepted_fd,
+                .level = posix.IPPROTO.TCP,
+                .optname = std.os.linux.TCP.NODELAY,
+                .optval = std.mem.asBytes(&no_delay),
+            }, &op.completion, op, apiNoDelayComplete) catch {
+                self.ops_in_flight -= 1;
+                self.submitRecv(slot) catch self.closeClient(slot);
             };
             return .rearm;
+        }
+
+        const no_delay: c_int = 1;
+
+        fn apiNoDelayComplete(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
+            const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
+            const self: *Self = @ptrCast(@alignCast(op.server));
+            self.ops_in_flight -= 1;
+            if (!self.isLiveClient(op.slot, op.gen)) return .disarm;
+            // Socket tuning is optional on backends that do not support it.
+            result.setsockopt catch |err| log.debug("WebAPI TCP_NODELAY unavailable ({t})", .{err});
+            self.submitRecv(op.slot) catch self.closeClient(op.slot);
+            return .disarm;
         }
 
         // ── Recv ──────────────────────────────────────────────
@@ -488,7 +517,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             if (complete) {
                 if (client.stream) |stream| if (!stream.done) {
                     stream.out.clearRetainingCapacity();
-                    self.stepStream(slot);
+                    self.stepStream(slot, false);
                     return .disarm;
                 };
                 if (!client.keep_alive) {
@@ -514,21 +543,32 @@ pub fn ApiServerOf(comptime IO: type) type {
 
         // ── Replies in parts ──────────────────────────────────
 
-        /// Make the next part of the reply, and send it. A walk that has found
-        /// nothing yet goes on in the next pass of the event loop.
-        fn stepStream(self: *Self, slot: u8) void {
+        /// Make one part of the reply unless the handler already made it.
+        /// Keep small chunks from being sent as separate TCP writes.
+        fn stepStream(self: *Self, slot: u8, first_part: bool) void {
             const client = &self.clients[slot];
             const stream = client.stream.?;
-            while (stream.out.written().len == 0) {
-                stream.next() catch |err| {
-                    // Without its end, the client sees that the reply is not complete.
-                    const planned = client.stream_response orelse return self.closeClient(slot);
-                    var failure = stream.failureOf(err);
-                    if (failure.extra_headers == null) failure.extra_headers = planned.extra_headers;
-                    self.sendResponse(slot, failure);
+            const coalesce = stream.min_chunk_bytes > 1;
+            var make_part = !first_part or (!coalesce and stream.out.written().len == 0);
+            while (true) : (make_part = true) {
+                if (make_part) {
+                    stream.next() catch |err| {
+                        // Without its end, the client sees that the reply is not complete.
+                        const planned = client.stream_response orelse return self.closeClient(slot);
+                        var failure = stream.failureOf(err);
+                        if (failure.extra_headers == null) failure.extra_headers = planned.extra_headers;
+                        self.sendResponse(slot, failure);
+                        return;
+                    };
+                }
+                if (stream.done or stream.out.written().len >= stream.min_chunk_bytes) break;
+                if (coalesce) {
+                    // Even a zero-delay timer can run again in the current I/O
+                    // dispatch. Keep the scan budget per pass of the event loop.
+                    client.outside_io = true;
+                    self.io.waker().wake();
                     return;
-                };
-                if (stream.out.written().len > 0 or stream.done) break;
+                }
                 // The walk may be changing something, and must then get to its end,
                 // so without a pause it goes on at once.
                 return self.submitPause(slot, stream.delay_ns) catch {
@@ -589,7 +629,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             const self: *Self = @ptrCast(@alignCast(op.server));
             self.ops_in_flight -= 1;
             if (self.isLiveClient(op.slot, op.gen)) {
-                if (self.clients[op.slot].stream != null) self.stepStream(op.slot) else self.processBufferedRequest(op.slot, true);
+                if (self.clients[op.slot].stream != null) self.stepStream(op.slot, false) else self.processBufferedRequest(op.slot, true);
             }
             return .disarm;
         }
@@ -601,7 +641,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 client.stream = stream;
                 client.stream_response = response;
                 if (!client.chunked and !stream.finish_in_one) client.keep_alive = false;
-                self.stepStream(slot);
+                self.stepStream(slot, true);
                 return;
             }
             var owned_body = response.owned_body;
@@ -638,13 +678,13 @@ pub fn ApiServerOf(comptime IO: type) type {
             };
         }
 
-        /// A handler that needs to wait for ring work must run after the current
-        /// dispatch batch. Another completion in the batch may be part of its wait.
+        /// Run handlers that must wait for ring work and continue streams that
+        /// yielded with a small chunk. Each stream gets one step per pass.
         pub fn dispatchDeferredRequests(self: *Self) void {
             for (&self.clients, 0..) |*client, slot| {
                 if (client.fd < 0 or !client.outside_io) continue;
                 client.outside_io = false;
-                self.processBufferedRequest(@intCast(slot), false);
+                if (client.stream != null) self.stepStream(@intCast(slot), false) else self.processBufferedRequest(@intCast(slot), false);
             }
         }
 
@@ -812,6 +852,7 @@ pub const Response = struct {
 
 pub const ApiClient = struct {
     fd: posix.fd_t = -1,
+    /// Run the handler or continue its stream after the current I/O dispatch.
     outside_io: bool = false,
     /// The socket that it came from.
     listener: ?*const anyopaque = null,

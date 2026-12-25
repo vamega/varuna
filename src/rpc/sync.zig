@@ -130,6 +130,10 @@ pub fn SyncWalk(comptime Manager: type) type {
     return struct {
         const Self = @This();
 
+        /// Idle polls can fit in one send even when the scan takes many passes.
+        /// Full updates still stream as soon as they fill a part.
+        pub const min_chunk_bytes = 16 * 1024;
+
         state: *SyncState,
         manager: *Manager,
         /// The response that the client has. Null for a full update.

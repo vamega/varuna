@@ -295,6 +295,7 @@ const FakeWalk = struct {
     var lengths: []const usize = &.{};
     var fails: bool = false;
     var alive: u32 = 0;
+    var flush_bytes: usize = 1;
     /// How often the handler puts a request off before it answers it.
     var put_off: u32 = 0;
     var put_off_left: u32 = 0;
@@ -311,7 +312,9 @@ const FakeWalk = struct {
         const walk = testing.allocator.create(FakeWalk) catch unreachable;
         walk.* = .{};
         alive += 1;
-        return BodyStream.respond(testing.allocator, allocator, walk);
+        const response = BodyStream.respond(testing.allocator, allocator, walk);
+        if (response.stream) |stream| stream.min_chunk_bytes = flush_bytes;
+        return response;
     }
 
     pub fn isShort(_: *const FakeWalk) bool {
@@ -343,10 +346,22 @@ const FakeWalk = struct {
 /// `leave_after` bytes, when the client closes it.
 fn receiveParts(seed: u64, request: []const u8, leave_after: usize) !std.ArrayList(u8) {
     FakeWalk.paths.clearAndFree(testing.allocator);
+    var text = try receiveReply(seed, request, leave_after, FakeWalk.respond);
+    errdefer text.deinit(testing.allocator);
+    try testing.expectEqual(0, FakeWalk.alive);
+    return text;
+}
+
+fn receiveReply(
+    seed: u64,
+    request: []const u8,
+    leave_after: usize,
+    handler: *const fn (std.mem.Allocator, rpc.Request) rpc.Response,
+) !std.ArrayList(u8) {
     var io = try SimIO.init(testing.allocator, .{ .seed = seed });
     defer io.deinit();
     var server = try Server.init(testing.allocator, &io, "127.0.0.1", 0);
-    server.setHandler(FakeWalk.respond);
+    server.setHandler(handler);
     try server.submitAccept();
     var client: Client = .{ .fd = try Socket.open(&io) };
     errdefer client.text.deinit(testing.allocator);
@@ -363,22 +378,23 @@ fn receiveParts(seed: u64, request: []const u8, leave_after: usize) !std.ArrayLi
         try io.recv(.{ .fd = client.fd, .buf = &client.buf }, &client.recv, &client, Client.onRecv);
         for (0..100_000) |_| {
             if (client.done or client.received >= leave_after) break;
+            server.dispatchDeferredRequests();
             try io.tick(1);
             try io.advance(std.time.ns_per_ms);
         } else return error.AnswerNotFinished;
     }
-    try testing.expectEqual(0, FakeWalk.alive);
     return client.text;
 }
 
 /// Reads one reply in chunks from the begin of `text`, and returns its body.
-fn takeChunked(allocator: std.mem.Allocator, text: *[]const u8) ![]u8 {
+fn takeChunked(allocator: std.mem.Allocator, text: *[]const u8) !struct { body: []u8, chunks: usize } {
     const head_end = (std.mem.find(u8, text.*, "\r\n\r\n") orelse return error.NoHeader) + 4;
     const head = text.*[0..head_end];
     try testing.expect(std.mem.find(u8, head, "Transfer-Encoding: chunked\r\n") != null);
     try testing.expect(std.mem.find(u8, head, "Content-Length") == null);
     text.* = text.*[head_end..];
     var body: std.ArrayList(u8) = .empty;
+    var chunks: usize = 0;
     while (true) {
         const line_end = std.mem.find(u8, text.*, "\r\n") orelse return error.ReplyIsCut;
         const size = try std.fmt.parseInt(usize, text.*[0..line_end], 16);
@@ -387,7 +403,8 @@ fn takeChunked(allocator: std.mem.Allocator, text: *[]const u8) ![]u8 {
         try body.appendSlice(allocator, text.*[0..size]);
         try testing.expectEqualStrings("\r\n", text.*[size..][0..2]);
         text.* = text.*[size + 2 ..];
-        if (size == 0) return body.items;
+        if (size == 0) return .{ .body = body.items, .chunks = chunks };
+        chunks += 1;
     }
 }
 
@@ -412,7 +429,7 @@ test "a reply in parts arrives whole, and the connection takes the next request"
             defer text.deinit(testing.allocator);
             var rest: []const u8 = text.items;
             try testing.expectEqualStrings("12", FakeWalk.paths.items);
-            for (0..2) |_| try testing.expectEqualStrings(expected.items, try takeChunked(a, &rest));
+            for (0..2) |_| try testing.expectEqualStrings(expected.items, (try takeChunked(a, &rest)).body);
             try testing.expectEqual(0, rest.len);
         }
     }
@@ -437,7 +454,7 @@ test "a request that is put off is answered later, before the next one" {
         defer text.deinit(testing.allocator);
         try testing.expectEqualStrings("111222", FakeWalk.paths.items);
         var rest: []const u8 = text.items;
-        for (0..2) |_| try testing.expectEqual(10, (try takeChunked(a, &rest)).len);
+        for (0..2) |_| try testing.expectEqual(10, (try takeChunked(a, &rest)).body.len);
         try testing.expectEqual(0, rest.len);
     }
 }
@@ -462,16 +479,18 @@ test "a reply that fails halfway does not look complete" {
     const request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     defer FakeWalk.paths.clearAndFree(testing.allocator);
     FakeWalk.fails = true;
+    FakeWalk.flush_bytes = 4 * 1024;
+    defer FakeWalk.flush_bytes = 1;
     {
-        FakeWalk.lengths = &.{ 0, 100 };
+        FakeWalk.lengths = &.{ 100, FakeWalk.flush_bytes };
         var text = try receiveParts(1, request, std.math.maxInt(usize));
         defer text.deinit(testing.allocator);
         var rest: []const u8 = text.items;
         try testing.expectError(error.ReplyIsCut, takeChunked(arena.allocator(), &rest));
     }
     {
-        // Nothing was sent yet, so there can be a proper error.
-        FakeWalk.lengths = &.{ 0, 0 };
+        // A buffered fragment can be discarded in favor of a proper error.
+        FakeWalk.lengths = &.{ 0, 100 };
         var text = try receiveParts(1, request, std.math.maxInt(usize));
         defer text.deinit(testing.allocator);
         try testing.expect(std.mem.startsWith(u8, text.items, "HTTP/1.1 500 "));
@@ -481,6 +500,8 @@ test "a reply that fails halfway does not look complete" {
 test "a reply in parts is given up when the client leaves" {
     defer FakeWalk.paths.clearAndFree(testing.allocator);
     FakeWalk.fails = false;
+    FakeWalk.flush_bytes = 4 * 1024;
+    defer FakeWalk.flush_bytes = 1;
     FakeWalk.lengths = &.{ 10, body_size, body_size };
     for (0..16) |seed| {
         var text = try receiveParts(seed, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 1 + seed * 20_000);
@@ -499,6 +520,66 @@ const Api = struct {
         return handler.handle(allocator, with_session);
     }
 };
+
+test "maindata coalesces small deltas and streams large replies" {
+    const allocator = testing.allocator;
+    const count = BodyStream.part_torrents + 1;
+    var sm: varuna.daemon.session_manager.SessionManager = .init(allocator);
+    defer sm.deinit();
+    Api.handler = .{
+        .session_manager = &sm,
+        .sync_state = .init(allocator),
+        .peer_sync_state = .{ .allocator = allocator },
+    };
+    defer Api.handler.sync_state.deinit();
+    var rng = varuna.runtime.Random.simRandom(1);
+    Api.sid = Api.handler.session_store.createSession(&rng);
+
+    const TorrentSession = varuna.daemon.torrent_session.TorrentSession;
+    for (0..count) |i| {
+        var meta_buf: [128]u8 = undefined;
+        const meta = try std.fmt.bufPrint(&meta_buf, "d4:infod6:lengthi4e4:name3:{d:0>3}12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee", .{i});
+        const session = try allocator.create(TorrentSession);
+        session.* = TorrentSession.create(allocator, &rng, meta, "/tmp", null) catch |err| {
+            allocator.destroy(session);
+            return err;
+        };
+        errdefer {
+            session.deinit();
+            allocator.destroy(session);
+        }
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+
+    const hashes = try sm.listTorrents(allocator);
+    defer allocator.free(hashes);
+    for ([_]usize{ count, 0, 5, count }, 0..) |expected, rid| {
+        // The first five changes are in the first pass. The later passes
+        // still have to scan the rest of the list and write the JSON tail.
+        if (rid >= 2) for (hashes[0..expected]) |*hash| {
+            try sm.renameTorrent(hash, if (rid == 2) "few changed torrents" else "many changed torrents");
+        };
+        var request_buf: [160]u8 = undefined;
+        const request = try std.fmt.bufPrint(&request_buf, "GET /api/v2/sync/maindata?rid={d} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{rid});
+        var wire = try receiveReply(rid, request, std.math.maxInt(usize), Api.respond);
+        defer wire.deinit(allocator);
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var rest: []const u8 = wire.items;
+        const reply = try takeChunked(a, &rest);
+        try testing.expectEqual(0, rest.len);
+        if (expected == count) {
+            try testing.expect(reply.chunks > 1);
+        } else {
+            try testing.expectEqual(1, reply.chunks);
+        }
+        const json = try std.json.parseFromSliceLeaky(std.json.Value, a, reply.body, .{});
+        try testing.expectEqual(rid == 0, json.object.get("full_update").?.bool);
+        try testing.expectEqual(@as(i64, @intCast(rid + 1)), json.object.get("rid").?.integer);
+        try testing.expectEqual(expected, json.object.get("torrents").?.object.count());
+    }
+}
 
 test "all torrents of a request are added after the client has left" {
     const count = 300;

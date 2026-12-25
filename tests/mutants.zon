@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "api-leaves-nagle-enabled",
+        .file = "src/rpc/server.zig",
+        .old = "const no_delay: c_int = 1;",
+        .new = "const no_delay: c_int = 0;",
+    },
+    .{
         .name = "rpc-page-scans-past-matches",
         .file = "src/rpc/torrent_list.zig",
         .old = "if (end < self.torrents.len and self.match_count != self.match_target) return true;",
@@ -43,6 +49,12 @@
         .file = "src/torrent/piece_tracker.zig",
         .old = "const last_size = self.total_size -| prior_pieces_size;",
         .new = "const last_size = @max(self.total_size -| prior_pieces_size, nominal);",
+    },
+    .{
+        .name = "rpc-sync-flush-small-fragments",
+        .file = "src/rpc/sync.zig",
+        .old = "pub const min_chunk_bytes = 16 * 1024;",
+        .new = "pub const min_chunk_bytes = 1;",
     },
     .{
         .name = "varlink-downgrades-nxdomain",

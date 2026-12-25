@@ -16,6 +16,7 @@ api-device-only-means-loopback-address	src.root	rpc.listen_places.test.the WebAP
 api-device-setting-of-one-string-lost	src.root	config.test.the WebAPI settings take one string or a list
 api-forgets-chunk-framing	tests.all	rpc_server_sim_test.test.a chunked request keeps its body and the next request separate
 api-later-listener-does-not-accept	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
+api-leaves-nagle-enabled	tests.all	rpc_server_stress_test.test.ApiServer enables TCP_NODELAY before the first reply
 api-link-local-without-interface	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
 api-listens-on-all-addresses	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
 api-listens-on-all-interfaces	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
@@ -432,6 +433,7 @@ rpc-failed-pause-drops-the-rest	tests.all	rpc_server_sim_test.test.all torrents 
 rpc-page-ignores-moving-filter	tests.all	api_categories_test.test.torrents info filters private stalled torrents before sorting a page
 rpc-page-ignores-offset	tests.all	api_categories_test.test.torrents info pages preserve hash order and offset boundaries
 rpc-page-scans-past-matches	tests.all	api_categories_test.test.torrents info stops after filling a filtered page and skips deleted rows during a stream
+rpc-sync-flush-small-fragments	tests.all	rpc_server_sim_test.test.maindata coalesces small deltas and streams large replies
 same-file-twice-in-the-layers	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those
 saved-move-drops-torrent	tests.all	restore_test.test.a torrent whose saved move cannot be repeated shows that, and can be deleted
