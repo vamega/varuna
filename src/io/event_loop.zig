@@ -90,7 +90,6 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub const small_send_capacity: usize = 256;
         pub const StartWorkers = WorkerPoolOf(IO);
-        const start_threads_max = 8;
         const small_send_slots: usize = max_peers * 2;
         const default_torrent_capacity: usize = 64;
         const PieceStore = @import("../storage/writer.zig").PieceStoreOf(IO);
@@ -471,7 +470,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         hasher: ?*Hasher = null,
         start_workers: ?*StartWorkers = null,
         hash_result_swap: std.ArrayList(Hasher.Result) = std.ArrayList(Hasher.Result).empty,
-        merkle_result_swap: std.ArrayList(Hasher.MerkleResult) = std.ArrayList(Hasher.MerkleResult).empty,
+        data_files: @import("data_files.zig").Pool(IO) = .{},
         /// Jobs that read files of a torrent, which may be gone by now.
         merkle_jobs_running: u32 = 0,
         hashes_asked_at: i64 = 0,
@@ -593,7 +592,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         /// The threads that load torrents and open their files.
         pub fn getStartWorkers(self: *Self) !*StartWorkers {
-            if (self.start_workers == null) self.start_workers = try StartWorkers.create(self.allocator, start_threads_max);
+            if (self.start_workers == null) self.start_workers = try StartWorkers.create(self.allocator, self.data_files.start_workers);
             return self.start_workers.?;
         }
 
@@ -708,6 +707,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     peer_policy.processHashResults(self);
                     self.io.tick(0) catch break;
                 }
+                hash_messages.abandonJobs(self);
                 h.deinit();
                 self.allocator.destroy(h);
                 seed_handler.dropChecks(self);
@@ -805,8 +805,11 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             web_seed_handler.deinit(self);
 
-            for (self.retired_stores.items) |*s| s.deinit();
+            for (self.retired_stores.items) |*s| self.freeStore(s);
             self.retired_stores.deinit(self.allocator);
+            self.data_files.pump();
+            while (self.data_files.changes != 0) self.io.tick(1) catch break;
+            self.data_files.deinit();
             self.unsaved_bans.deinit(self.allocator);
             self.file_space.deinit(self.allocator);
             // One that is left here waits for an fsync that the kernel still
@@ -860,11 +863,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             self.torrents_with_peers.deinit(self.allocator);
             self.hash_result_swap.deinit(self.allocator);
-            // Free any unclaimed Merkle results
-            for (self.merkle_result_swap.items) |mr| {
-                if (mr.hashes) |h| self.allocator.free(h);
-            }
-            self.merkle_result_swap.deinit(self.allocator);
             for (self.peers) |*peer| {
                 // fd already closed in Phase 1; free remaining heap buffers
                 self.releaseBody(peer);
@@ -985,7 +983,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         fn pendingBufferOperations(self: *const Self) usize {
             var count = self.pending_writes.count() + self.pending_sends.items.len + self.pending_reads.items.len;
-            count += self.utp_recv_active + self.utp_send_inflight;
+            count += self.utp_recv_active + self.utp_send_inflight + self.data_files.changes;
             count += self.shutdown_cancels + self.ending_fetches + self.open_rechecks + self.syncs_in_flight;
             for ([_]bool{ self.file_space.current != null, self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
                 count += @intFromBool(pending);
@@ -1088,13 +1086,21 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// the files stay open until no op of a removed torrent is left.
         pub fn closeStore(self: *Self, store: PieceStore) void {
             var s = store;
-            if (!self.hasOrphanedDiskOps()) return s.deinit();
-            self.retired_stores.append(self.allocator, s) catch s.deinit();
+            if (!self.hasOrphanedDiskOps()) return self.freeStore(&s);
+            self.retired_stores.append(self.allocator, s) catch {
+                // The kernel can still be using these descriptors.
+                log.err("could not retain storage for outstanding I/O", .{});
+            };
+        }
+
+        fn freeStore(self: *Self, s: *PieceStore) void {
+            self.data_files.retire(s.pool_keys);
+            s.deinit();
         }
 
         fn closeRetiredStores(self: *Self) void {
             if (self.retired_stores.items.len == 0 or self.hasOrphanedDiskOps()) return;
-            for (self.retired_stores.items) |*s| s.deinit();
+            for (self.retired_stores.items) |*s| self.freeStore(s);
             self.retired_stores.clearRetainingCapacity();
         }
 
@@ -2295,6 +2301,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Not earlier, because the backend must not move from here on.
             if (self.hasher) |h| if (!h.hasWaker()) h.setWaker(self.io.waker());
             self.closeRetiredStores();
+            self.data_files.pump();
             file_space_mod.step(self);
             self.retryStalledSends();
             peer_policy.processHashResults(self);
@@ -2526,23 +2533,19 @@ pub fn EventLoopOf(comptime IO: type) type {
             /// First fsync error seen across the sweep, and its file.
             first_error: ?anyerror = null,
             failed_file: ?u32 = null,
-            completions: []io_interface.Completion,
+            completions: []SyncFile,
 
-            /// `open_index` counts only the files with an open fd.
-            fn noteError(ctx: *TorrentSyncCtx, err: anyerror, open_index: usize) void {
+            // The set of dirty files can change before the callbacks arrive.
+            const SyncFile = struct {
+                completion: io_interface.Completion = .{},
+                index: u32 = undefined,
+            };
+
+            fn noteError(ctx: *TorrentSyncCtx, err: anyerror, file_index: u32) void {
                 // A sweep cut short by a full queue may still hit a real error.
                 if (ctx.first_error) |first| if (disk_failure.classify(first) != .busy) return;
                 ctx.first_error = err;
-                const tc = ctx.el.getTorrentContext(ctx.torrent_id) orelse return;
-                var seen: usize = 0;
-                for (tc.shared_fds, 0..) |fd, file_index| {
-                    if (fd < 0) continue;
-                    if (seen == open_index) {
-                        ctx.failed_file = @intCast(file_index);
-                        return;
-                    }
-                    seen += 1;
-                }
+                ctx.failed_file = file_index;
             }
         };
 
@@ -2572,18 +2575,14 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (tc.sync_in_flight or tc.disk.failure != null) return;
             if (!force_even_if_clean and tc.dirty_writes_since_sync == 0) return;
 
-            // Count non-skipped fds (do_not_download files have fd == -1).
+            // Eviction syncs dirty handles before closing them.
             var open_count: u32 = 0;
             for (tc.shared_fds) |fd| {
-                if (fd >= 0) open_count += 1;
+                if (self.data_files.needsSync(fd)) open_count += 1;
             }
-            if (open_count == 0) return;
+            if (open_count == 0 and (self.data_files.limit == 0 or tc.dirty_writes_since_sync == 0)) return;
 
-            const completions = self.allocator.alignedAlloc(
-                io_interface.Completion,
-                .of(io_interface.Completion),
-                open_count,
-            ) catch |err| {
+            const completions = self.allocator.alloc(TorrentSyncCtx.SyncFile, open_count) catch |err| {
                 log.warn("torrent {d} sync alloc completions: {s}", .{ torrent_id, @errorName(err) });
                 return;
             };
@@ -2606,16 +2605,18 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.syncs_in_flight += 1;
 
             var i: usize = 0;
-            for (tc.shared_fds) |fd| {
-                if (fd < 0) continue;
-                self.io.fsync(
-                    .{ .fd = fd, .datasync = true },
-                    &completions[i],
+            for (tc.shared_fds, 0..) |fd, index| {
+                if (!self.data_files.needsSync(fd)) continue;
+                completions[i].index = @intCast(index);
+                self.data_files.submit(
+                    &self.io,
+                    .{ .fsync = .{ .fd = fd, .datasync = true } },
+                    &completions[i].completion,
                     ctx,
                     torrentSyncCallback,
                 ) catch |err| {
                     log.warn("torrent {d} fsync submit fd={d}: {s}", .{ torrent_id, fd, @errorName(err) });
-                    ctx.noteError(err, i);
+                    ctx.noteError(err, completions[i].index);
                     ctx.pending -= 1;
                 };
                 i += 1;
@@ -2637,7 +2638,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             ctx.pending -= 1;
             switch (result) {
                 .fsync => |r| _ = r catch |err| {
-                    ctx.noteError(err, completion - ctx.completions.ptr);
+                    const file: *TorrentSyncCtx.SyncFile = @fieldParentPtr("completion", completion);
+                    ctx.noteError(err, file.index);
                     log.warn("torrent {d} fsync CQE: {s}", .{ ctx.torrent_id, @errorName(err) });
                 },
                 else => {
@@ -2717,7 +2719,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.pending = 1;
                 for (self.fds, self.completions) |fd, *completion| {
                     self.pending += 1;
-                    self.el.io.fsync(.{ .fd = fd, .datasync = true }, completion, self, onFsync) catch |err| {
+                    self.el.data_files.submit(&self.el.io, .{ .fsync = .{ .fd = fd, .datasync = true } }, completion, self, onFsync) catch |err| {
                         log.warn("torrent {d} last fsync submit: {s}", .{ self.torrent_id, @errorName(err) });
                         self.failed = true;
                         self.pending -= 1;
@@ -2779,7 +2781,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             errdefer allocator.free(pieces);
             var open_files: std.ArrayList(posix.fd_t) = .empty;
             errdefer open_files.deinit(allocator);
-            for (tc.shared_fds) |fd| if (fd >= 0) try open_files.append(allocator, fd);
+            for (tc.shared_fds) |fd| if (self.data_files.needsSync(fd)) try open_files.append(allocator, fd);
             const fds = try open_files.toOwnedSlice(allocator);
             errdefer allocator.free(fds);
             const completions = try allocator.alloc(io_interface.Completion, fds.len);
@@ -2797,7 +2799,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .completions = completions,
                 .waiting = tc.sync_in_flight,
                 // Without an open file nothing proves that the pieces are safe.
-                .failed = fds.len == 0,
+                .failed = fds.len == 0 and self.data_files.limit == 0,
             };
             try self.last_syncs.append(allocator, last);
             self.syncs_in_flight += 1;
@@ -2972,6 +2974,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.next_recheck_id +%= 1;
             rc.candidates = candidates;
             rc.budget = &self.recheck_budget;
+            rc.data_files = &self.data_files;
             rc.open_count = &self.open_rechecks;
             self.open_rechecks += 1;
             self.rechecks.append(self.allocator, rc) catch |err| {

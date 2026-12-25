@@ -346,7 +346,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
     var ok = true;
     for (plan.spans) |span| {
         const fd = tc.shared_fds[span.file_index];
-        if (fd < 0) {
+        if (fd == -1) {
             // The piece reaches into a do_not_download file.
             ok = false;
             break;

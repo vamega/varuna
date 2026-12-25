@@ -1907,7 +1907,7 @@
     },
     .{
         .name = "thread-for-each-start",
-        .file = "src/io/event_loop.zig",
+        .file = "src/io/data_files.zig",
         .old = "const start_threads_max = 8;",
         .new = "const start_threads_max = 1000;",
     },
@@ -3508,6 +3508,36 @@
         .new = "defer self.busy_next = 0;",
     },
     .{
+        .name = "pooled-write-ignores-file-identity",
+        .file = "src/io/data_files.zig",
+        .old = "if (!self.entry(key).identity.matches(h.info)) {",
+        .new = "if (false and !self.entry(key).identity.matches(h.info)) {",
+    },
+    .{
+        .name = "pooled-eviction-skips-sync",
+        .file = "src/io/data_files.zig",
+        .old = "if (h.dirty) {",
+        .new = "if (false and h.dirty) {",
+    },
+    .{
+        .name = "pooled-sync-leaves-dirty",
+        .file = "src/io/data_files.zig",
+        .old = "if (r.generation == e.resident.?.write_generation) e.resident.?.dirty = false;",
+        .new = "if (r.generation == e.resident.?.write_generation) e.resident.?.dirty = true;",
+    },
+    .{
+        .name = "pooled-storage-leaks-batches",
+        .file = "src/storage/writer.zig",
+        .old = "defer for (batch[0..opened]) |file| file.close();",
+        .new = "defer for (batch[opened..opened]) |file| file.close();",
+    },
+    .{
+        .name = "pooled-merkle-keeps-pin",
+        .file = "src/io/hash_messages.zig",
+        .old = "self.data_files.release(result.file_key);",
+        .new = "",
+    },
+    .{
         .name = "tracker-failure-despite-answer",
         .file = "src/tracker/status.zig",
         .old = "if (self.pending == 0 and !self.answered) self.consecutive_failures +|= 1;",
@@ -3530,5 +3560,11 @@
         .file = "src/daemon/torrent_session.zig",
         .old = "} else {\n                for (self.effectiveTrackers()) |url| self.sendGoodbyes(url);\n            }\n            self.port = port;",
         .new = "}\n            self.port = port;",
+    },
+    .{
+        .name = "pooled-startup-exhausts-descriptors",
+        .file = "src/io/data_files.zig",
+        .old = "const batch = @max(1, @min(8, handles, soft / 8 / workers));",
+        .new = "const batch = @min(8, handles);",
     },
 }

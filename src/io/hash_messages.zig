@@ -16,6 +16,8 @@ const EventLoop = @import("event_loop.zig").EventLoop;
 const TorrentContext = @import("types.zig").TorrentContext;
 const policy = @import("peer_policy.zig");
 const protocol = @import("protocol.zig");
+const Waiter = @import("data_files.zig").Waiter;
+const hasher_mod = @import("hasher.zig");
 
 const log = std.log.scoped(.hash_messages);
 
@@ -230,22 +232,82 @@ fn pieceTree(tc: *TorrentContext, cache: *MerkleCache, file_index: u32) !?*const
 
 fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, job: MerkleCache.Job) !void {
     const hasher = self.hasher orelse return error.NoHasher;
+    if (self.draining) return error.Canceled;
     const cache = tc.merkle_cache.?;
     const layout = &tc.session.?.layout;
     if (job.file_index >= tc.shared_fds.len) return error.NoFile;
+    const file = tc.shared_fds[job.file_index];
+    if (file == -1) return error.NoFile;
     if (!try cache.addPendingRequest(slot, request, job)) return;
-    hasher.submitMerkleJob(.{
+    const work: hasher_mod.Hasher.MerkleJob = .{
         .torrent_id = tc.id,
         .file_index = job.file_index,
-        .fd = tc.shared_fds[job.file_index],
+        .fd = file,
         .file_length = layout.files[job.file_index].length,
         .piece_length = layout.piece_length,
         .blocks = job.blocks,
-    }) catch |err| {
-        self.allocator.free(try cache.finishJob(job));
-        return err;
     };
     self.merkle_jobs_running += 1;
+    if (file >= 0) {
+        hasher.submitMerkleJob(work) catch rejectJob(self, work);
+    } else {
+        const Pin = FilePin(@TypeOf(self.*));
+        const pin = self.allocator.create(Pin) catch return rejectJob(self, work);
+        pin.* = .{ .el = self, .work = work };
+        pin.work.file_key = file;
+        const acquired = self.data_files.pin(file, &pin.waiter, pin, Pin.onReady) catch |err| {
+            Pin.onReady(pin, err);
+            return;
+        };
+        if (acquired) |fd| Pin.onReady(pin, fd);
+    }
+}
+
+fn FilePin(comptime EL: type) type {
+    return struct {
+        const Self = @This();
+        el: *EL,
+        work: hasher_mod.Hasher.MerkleJob,
+        waiter: Waiter = undefined,
+
+        fn onReady(userdata: *anyopaque, result: anyerror!posix.fd_t) void {
+            const pin: *Self = @ptrCast(@alignCast(userdata));
+            const el = pin.el;
+            var work = pin.work;
+            el.allocator.destroy(pin);
+            work.fd = result catch return rejectJob(el, work);
+            const hasher = el.hasher;
+            if (!el.draining and hasher != null and el.getTorrentContext(work.torrent_id) != null) {
+                if (hasher.?.submitMerkleJob(work)) |_| return else |_| {}
+            }
+            el.data_files.release(work.file_key);
+            rejectJob(el, work);
+        }
+    };
+}
+
+fn rejectJob(self: anytype, work: hasher_mod.Hasher.MerkleJob) void {
+    self.merkle_jobs_running -= 1;
+    const tc = self.getTorrentContext(work.torrent_id) orelse return;
+    const cache = tc.merkle_cache orelse return;
+    const requests = cache.finishJob(.{ .file_index = work.file_index, .blocks = work.blocks }) catch return;
+    defer self.allocator.free(requests);
+    if (self.draining) return;
+    for (requests) |pending| reject(self, pending.slot, pending.request);
+}
+
+/// Discard any work that the event loop stopped waiting for during shutdown.
+/// The hasher joins its workers before returning their leases.
+pub fn abandonJobs(self: anytype) void {
+    const hasher = self.hasher orelse return;
+    const Loop = @TypeOf(self.*);
+    const Release = struct {
+        fn release(el: *Loop, key: posix.fd_t) void {
+            el.merkle_jobs_running -= 1;
+            el.data_files.release(key);
+        }
+    };
+    hasher.abandonMerkleJobs(self, Release.release);
 }
 
 fn sendHashes(self: anytype, slot: u16, request: Request, tree: hash_exchange.FileTree) !void {
@@ -257,9 +319,10 @@ fn sendHashes(self: anytype, slot: u16, request: Request, tree: hash_exchange.Fi
 /// Answers the requests that waited for the hasher.
 pub fn takeResults(self: anytype) void {
     const hasher = self.hasher orelse return;
-    for (hasher.drainMerkleResultsInto(&self.merkle_result_swap)) |result| {
+    while (hasher.popMerkleResult()) |result| {
         defer if (result.hashes) |hashes| self.allocator.free(hashes);
         self.merkle_jobs_running -= 1;
+        self.data_files.release(result.file_key);
         const tc = self.getTorrentContext(result.torrent_id) orelse continue;
         const cache = tc.merkle_cache orelse continue;
         // Without memory they stay, until their peers go.
@@ -279,7 +342,6 @@ pub fn takeResults(self: anytype) void {
             for (requests) |pending| reject(self, pending.slot, pending.request);
         }
     }
-    self.merkle_result_swap.clearRetainingCapacity();
 }
 
 fn answerWithBlocks(
@@ -471,6 +533,50 @@ test "a hash request is answered with the hashes and their uncles" {
             try testing.expectEqualSlices(u8, answer, message[1..]);
         }
     }
+}
+
+test "a pooled Merkle job keeps its descriptor until the result is taken after torrent removal" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const allocator = testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(torrent_with_layer, .everything);
+    defer fixture.deinit();
+
+    // Inline hashing lets the test choose exactly when to take the result.
+    const real_hasher = fixture.el.hasher.?;
+    const inline_hasher = try hasher_mod.Hasher.simInit(allocator, 1);
+    real_hasher.deinit();
+    allocator.destroy(real_hasher);
+    fixture.el.hasher = inline_hasher;
+
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/a", .{&fixture.dir.sub_path});
+    defer allocator.free(path);
+    var info: linux.Statx = undefined;
+    const rc = linux.statx(fixture.fds[0], "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &info);
+    try testing.expectEqual(.SUCCESS, linux.errno(rc));
+    fixture.el.data_files = .init(allocator, &fixture.el.io, 1);
+    const keys = [_]posix.fd_t{try fixture.el.data_files.add(path, .{
+        .device = @as(u64, info.dev_major) << 32 | info.dev_minor,
+        .inode = info.ino,
+    })};
+    var retired = false;
+    defer if (!retired) fixture.el.data_files.retire(&keys);
+    fixture.el.getTorrentContext(0).?.shared_fds = &keys;
+
+    try fixture.receive(0, 21, hashes_blocks[0..48]);
+    try testing.expectEqual(1, fixture.el.merkle_jobs_running);
+    while (fixture.el.data_files.changes > 0) try fixture.el.io.tick(1);
+    fixture.el.removeTorrent(0);
+    fixture.el.data_files.retire(&keys);
+    retired = true;
+    try testing.expectEqual(1, fixture.el.data_files.count);
+    try testing.expectEqual(0, fixture.el.data_files.changes);
+
+    takeResults(fixture.el);
+    try testing.expectEqual(0, fixture.el.merkle_jobs_running);
+    while (fixture.el.data_files.changes > 0) try fixture.el.io.tick(1);
+    try testing.expectEqual(0, fixture.el.data_files.count);
 }
 
 test "the hashes of the pieces are asked for if the torrent does not have them" {

@@ -195,6 +195,18 @@ fn runDaemonWithBackend(
     };
     logSource(&shared_el.source);
 
+    if (builtin.os.tag == .linux) {
+        const limits = try std.posix.getrlimit(.NOFILE);
+        const requested = cfg.storage.file_pool_size;
+        const budget = varuna.io.data_files.Budget.forLimit(requested, limits.cur);
+        const overhead = budget.handles + budget.workers * budget.batch + 32;
+        if (budget.handles < requested or overhead + @as(u64, cfg.network.max_connections) > limits.cur)
+            std.log.warn("file descriptor soft limit {d}, hard limit {d}: allowing {d} cached data files, {d} startup files and up to {d} peer connections. Raise LimitNOFILE or reduce connection limits if resources run short", .{ limits.cur, limits.max, budget.handles, budget.workers * budget.batch, cfg.network.max_connections });
+        shared_el.data_files = .init(allocator, &shared_el.io, budget.handles);
+        shared_el.data_files.start_workers = budget.workers;
+        shared_el.data_files.start_batch = budget.batch;
+    }
+
     // Apply MSE/PE encryption mode from config
     shared_el.encryption_mode = try varuna.config.parseEncryptionMode(cfg.network.encryption);
 

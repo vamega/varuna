@@ -45,14 +45,16 @@ pub fn DiskOpOf(comptime EL: type) type {
             // A failed submission can leave the completion marked in flight.
             self.completion = .{};
             const result = switch (self.data) {
-                .read => |buf| self.el.io.read(
-                    .{ .fd = self.fd, .buf = buf, .offset = self.offset },
+                .read => |buf| self.el.data_files.submit(
+                    &self.el.io,
+                    .{ .read = .{ .fd = self.fd, .buf = buf, .offset = self.offset } },
                     &self.completion,
                     self,
                     onCompletion,
                 ),
-                .write => |buf| self.el.io.write(
-                    .{ .fd = self.fd, .buf = buf, .offset = self.offset, .may_lack_space = self.may_lack_space },
+                .write => |buf| self.el.data_files.submit(
+                    &self.el.io,
+                    .{ .write = .{ .fd = self.fd, .buf = buf, .offset = self.offset, .may_lack_space = self.may_lack_space } },
                     &self.completion,
                     self,
                     onCompletion,
@@ -200,7 +202,7 @@ pub fn startPieceWrite(
     // with a wanted one. A piece that cannot be stored in full must not count
     // as ours, and would only be downloaded over and over.
     for (plan.spans) |span| {
-        if (tc.shared_fds[span.file_index] >= 0) continue;
+        if (tc.shared_fds[span.file_index] != -1) continue;
         failTorrent(el, torrent_id, .{
             .operation = .write,
             .err = error.FileNotOpen,

@@ -806,6 +806,12 @@ const FakeEventLoop = struct {
     allocator: std.mem.Allocator,
     clock: FakeClock = .{},
     io: FakeIO = .{},
+    data_files: struct {
+        pub fn submit(_: *@This(), io: *FakeIO, op: anytype, c: *FakeIO.Completion, ud: ?*anyopaque, cb: FakeIO.Cb) !void {
+            if (@hasField(@TypeOf(op), "write")) return io.write(op.write, c, ud, cb);
+            return io.read(op.read, c, ud, cb);
+        }
+    } = .{},
     web_seed_slots: [max_web_seed_slots]WebSeedSlot = @as([max_web_seed_slots]WebSeedSlot, @splat(.{})),
     torrent_id: TorrentId,
     tc: *TorrentContext,

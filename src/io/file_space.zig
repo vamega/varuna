@@ -89,8 +89,9 @@ pub fn step(el: anytype) void {
         };
         queue.current = next;
         queue.completion = .{};
-        el.io.fallocate(
-            .{ .fd = tc.shared_fds[next.file_index], .offset = 0, .len = entry.length },
+        el.data_files.submit(
+            &el.io,
+            .{ .fallocate = .{ .fd = tc.shared_fds[next.file_index], .offset = 0, .len = entry.length } },
             &queue.completion,
             el,
             Done(@TypeOf(el)).call,

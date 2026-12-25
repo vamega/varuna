@@ -1,0 +1,567 @@
+//! Linux daemon data files. A PieceStore owns keys (-2 and down), not
+//! descriptors. -1 is still a missing file, and a non-negative number is a
+//! borrowed descriptor (standalone tools and tests). Only the event loop
+//! changes this pool. Its addresses never cross into the startup workers.
+const std = @import("std");
+const posix = @import("posix_compat");
+const linux = std.os.linux;
+const ifc = @import("io_interface.zig");
+const log = std.log.scoped(.data_files);
+const Key = posix.fd_t;
+const Allocator = std.mem.Allocator;
+const start_threads_max = 8;
+
+/// Startup workers can prepare files while the resident cache is full.
+/// Keep half the limit for other descriptors, and scale down the workers
+/// and their batches together on hosts with small limits.
+pub const Budget = struct {
+    handles: usize,
+    workers: usize,
+    batch: usize,
+
+    pub fn forLimit(requested: u32, soft: u64) Budget {
+        const target: u64 = if (requested == 0) 512 else requested;
+        const handles = @max(1, @min(target, soft / 2, soft -| 48));
+        const workers = std.math.clamp(soft / 32, 1, start_threads_max);
+        // At most an eighth of the soft limit goes to the startup batches.
+        const batch = @max(1, @min(8, handles, soft / 8 / workers));
+        return .{ .handles = @intCast(handles), .workers = @intCast(workers), .batch = @intCast(batch) };
+    }
+};
+
+pub const Identity = struct {
+    device: u64,
+    inode: u64,
+    missing: u64 = 0,
+
+    pub fn matches(id: Identity, stat: linux.Statx) bool {
+        return stat.mask.TYPE and stat.mask.INO and stat.mode & linux.S.IFMT == linux.S.IFREG and
+            id.inode == stat.ino and id.device == (@as(u64, stat.dev_major) << 32 | stat.dev_minor);
+    }
+};
+
+pub const Waiter = struct {
+    next: ?*Waiter = null,
+    context: *anyopaque = undefined,
+    ready: *const fn (*anyopaque, anyerror!Key) void = undefined,
+};
+
+pub fn Pool(comptime IO: type) type {
+    return struct {
+        const Self = @This();
+        // Leave room for transfers and the control plane on a busy ring.
+        const max_changes = 16;
+        const Entry = struct {
+            path: [:0]const u8,
+            identity: Identity,
+            resident: ?*Handle = null,
+            failed: ?anyerror = null,
+            waiters: ?*Waiter = null,
+            tail: ?*Waiter = null,
+            next: ?Key = null,
+            retiring: bool = false,
+        };
+        const Handle = struct {
+            pool: *Self,
+            key: Key,
+            fd: Key = -1,
+            pins: usize = 0,
+            phase: enum { opening, checking, ready, flushing, closing } = .opening,
+            dirty: bool = false,
+            write_generation: u64 = 0,
+            node: std.DoublyLinkedList.Node = .{},
+            c: ifc.Completion = .{},
+            info: linux.Statx = undefined,
+        };
+
+        allocator: Allocator = undefined,
+        io: *IO = undefined,
+        limit: usize = 0,
+        start_workers: usize = start_threads_max,
+        start_batch: usize = 8,
+        count: usize = 0,
+        peak: usize = 0,
+        changes: usize = 0,
+        hits: u64 = 0,
+        opens: u64 = 0,
+        evictions: u64 = 0,
+        slots: std.ArrayList(Entry) = .empty,
+        free: ?Key = null,
+        cold: ?Key = null,
+        tail: ?Key = null,
+        idle: std.DoublyLinkedList = .{},
+        pumping: bool = false,
+
+        pub fn init(allocator: Allocator, io: *IO, limit: usize) Self {
+            return .{ .allocator = allocator, .io = io, .limit = limit };
+        }
+
+        fn entry(self: *Self, key: Key) *Entry {
+            std.debug.assert(key < -1);
+            return &self.slots.items[@intCast(-2 - key)];
+        }
+
+        pub fn add(self: *Self, path: []const u8, identity: Identity) !Key {
+            std.debug.assert(self.limit != 0);
+            const owned = try self.allocator.dupeSentinel(u8, path, 0);
+            errdefer self.allocator.free(owned);
+            const key = if (self.free) |key| blk: {
+                self.free = self.entry(key).next;
+                break :blk key;
+            } else blk: {
+                if (self.slots.items.len >= std.math.maxInt(Key)) return error.TooManyFiles;
+                try self.slots.append(self.allocator, undefined);
+                break :blk -1 - @as(Key, @intCast(self.slots.items.len));
+            };
+            self.entry(key).* = .{ .path = owned, .identity = identity };
+            return key;
+        }
+
+        fn forget(self: *Self, key: Key) void {
+            const e = self.entry(key);
+            std.debug.assert(e.resident == null and e.waiters == null);
+            self.allocator.free(e.path);
+            e.next = self.free;
+            self.free = key;
+        }
+
+        /// A store is retired only after its users (including a last sync)
+        /// have drained. An eviction may still have its own I/O outstanding.
+        pub fn retire(self: *Self, keys: []const Key) void {
+            for (keys) |key| {
+                const e = self.entry(key);
+                e.retiring = true;
+                const h = e.resident orelse {
+                    if (e.waiters == null) self.forget(key);
+                    continue;
+                };
+                if (h.phase == .ready and h.pins == 0) {
+                    self.idle.remove(&h.node);
+                    self.idle.prepend(&h.node);
+                }
+            }
+            self.pump();
+        }
+
+        /// If the descriptor is ready, return it with a pin. Otherwise the
+        /// caller keeps waiter alive until ready is called from a completion.
+        pub fn pin(self: *Self, key: Key, waiter: *Waiter, context: *anyopaque, ready: *const fn (*anyopaque, anyerror!Key) void) !?Key {
+            if (key >= 0) return key;
+            const e = self.entry(key);
+            if (e.failed) |err| return err;
+            if (e.retiring) return error.OperationCanceled;
+            if (e.resident) |h| {
+                if (h.phase == .ready) {
+                    self.hits += 1;
+                    if (h.pins == 0) self.idle.remove(&h.node);
+                    h.pins += 1;
+                    return h.fd;
+                }
+            } else if (e.waiters == null) {
+                if (self.count < self.limit and self.changes < max_changes and self.cold == null) {
+                    try self.open(key);
+                } else {
+                    if (self.changes == 0) if (self.idle.first) |node| try self.evict(@fieldParentPtr("node", node));
+                    self.enqueue(key);
+                }
+            }
+            waiter.* = .{ .context = context, .ready = ready };
+            if (e.tail) |last| last.next = waiter else e.waiters = waiter;
+            e.tail = waiter;
+            return null;
+        }
+
+        pub fn release(self: *Self, key: Key) void {
+            if (key >= -1) return;
+            const h = self.entry(key).resident.?;
+            std.debug.assert(h.phase == .ready and h.pins > 0);
+            h.pins -= 1;
+            if (h.pins == 0) {
+                if (self.entry(key).retiring) self.idle.prepend(&h.node) else self.idle.append(&h.node);
+                self.pump();
+            }
+        }
+
+        fn enqueue(self: *Self, key: Key) void {
+            if (self.tail) |tail| self.entry(tail).next = key else self.cold = key;
+            self.tail = key;
+            self.entry(key).next = null;
+        }
+
+        // During fan-out keep a pin of our own. A callback can release its
+        // pin, stop the torrent or submit the next span before returning.
+        fn notify(self: *Self, key: Key, result: anyerror!Key) void {
+            const e = self.entry(key);
+            var next = e.waiters;
+            e.waiters = null;
+            e.tail = null;
+            while (next) |w| {
+                next = w.next;
+                if (result) |_| self.entry(key).resident.?.pins += 1 else |_| {}
+                w.ready(w.context, result);
+            }
+        }
+
+        fn open(self: *Self, key: Key) !void {
+            const e = self.entry(key);
+            const h = try self.allocator.create(Handle);
+            errdefer self.allocator.destroy(h);
+            h.* = .{ .pool = self, .key = key };
+            // Never create or truncate on a cache miss. Verify *the opened
+            // descriptor* before allowing even one write through it.
+            try self.io.openat(.{
+                .dir_fd = if (@import("builtin").os.tag == .linux) linux.AT.FDCWD else std.c.AT.FDCWD,
+                .path = e.path,
+                .flags = .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NONBLOCK = true },
+            }, &h.c, h, onChange);
+            e.resident = h;
+            self.count += 1;
+            self.peak = @max(self.peak, self.count);
+            self.opens += 1;
+            self.changes += 1;
+        }
+
+        fn evict(self: *Self, h: *Handle) !void {
+            std.debug.assert(h.phase == .ready and h.pins == 0);
+            h.c = .{};
+            if (h.dirty) {
+                try self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, h, onChange);
+                h.phase = .flushing;
+            } else {
+                try self.io.close(.{ .fd = h.fd }, &h.c, h, onChange);
+                h.phase = .closing;
+            }
+            self.idle.remove(&h.node);
+            if (!self.entry(h.key).retiring) self.evictions += 1;
+            self.changes += 1;
+        }
+
+        /// Only evict when a file is needed, or when a store has gone away.
+        /// Retried every pass of the loop if a submission queue was full.
+        pub fn pump(self: *Self) void {
+            if (self.limit == 0 or self.pumping) return;
+            self.pumping = true;
+            defer self.pumping = false;
+            while (self.changes < max_changes) {
+                if (self.idle.first) |node| {
+                    const h: *Handle = @fieldParentPtr("node", node);
+                    if (self.entry(h.key).retiring or self.entry(h.key).failed != null or self.entry(h.key).waiters != null or (self.cold != null and self.count >= self.limit and self.changes == 0)) {
+                        self.evict(h) catch return;
+                        continue;
+                    }
+                }
+                const key = self.cold orelse return;
+                if (self.count >= self.limit) return;
+                const e = self.entry(key);
+                self.cold = e.next;
+                if (self.cold == null) self.tail = null;
+                e.next = null;
+                self.open(key) catch |err| self.notify(key, err);
+            }
+        }
+
+        fn closed(self: *Self, h: *Handle) void {
+            const key = h.key;
+            const e = self.entry(key);
+            e.resident = null;
+            self.count -= 1;
+            self.allocator.destroy(h);
+            if (e.waiters != null) {
+                if (e.failed) |err| self.notify(key, err) else self.enqueue(key);
+            } else if (e.retiring) self.forget(key);
+        }
+
+        fn discard(self: *Self, h: *Handle, err: ?anyerror) void {
+            if (err) |reason| {
+                self.entry(h.key).failed = reason;
+                log.warn("data file {s}: {s}", .{ self.entry(h.key).path, @errorName(reason) });
+            }
+            h.dirty = false;
+            h.phase = .ready;
+            self.idle.prepend(&h.node);
+            self.evict(h) catch {};
+        }
+
+        fn onChange(userdata: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+            const h: *Handle = @ptrCast(@alignCast(userdata.?));
+            const self = h.pool;
+            const key = h.key;
+            self.changes -= 1;
+            defer self.pump();
+            switch (h.phase) {
+                .opening => {
+                    h.fd = result.openat catch |err| {
+                        self.notify(key, err);
+                        self.closed(h);
+                        return .disarm;
+                    };
+                    h.c = .{};
+                    self.io.statx(.{ .dir_fd = h.fd, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &h.info }, &h.c, h, onChange) catch |err| {
+                        self.discard(h, err);
+                        return .disarm;
+                    };
+                    h.phase = .checking;
+                    self.changes += 1;
+                },
+                .checking => {
+                    result.statx catch |err| {
+                        self.discard(h, err);
+                        return .disarm;
+                    };
+                    if (!self.entry(key).identity.matches(h.info)) {
+                        self.discard(h, error.StaleFileHandle);
+                        return .disarm;
+                    }
+                    h.phase = .ready;
+                    h.pins = 1;
+                    self.notify(key, h.fd);
+                    self.release(key);
+                },
+                .flushing => {
+                    result.fsync catch |err| {
+                        self.discard(h, err);
+                        return .disarm;
+                    };
+                    self.discard(h, null);
+                },
+                .closing => {
+                    result.close catch |err| {
+                        self.entry(key).failed = err;
+                    };
+                    self.closed(h);
+                },
+                .ready => unreachable,
+            }
+            return .disarm;
+        }
+
+        // A previously evicted file has already crossed a successful sync
+        // barrier. Keep a failed barrier visible to the next durability sweep.
+        pub fn needsSync(self: *Self, key: Key) bool {
+            if (key >= -1) return key >= 0;
+            const e = self.entry(key);
+            if (e.failed != null) return true;
+            const h = e.resident orelse return false;
+            return h.dirty or h.phase == .flushing;
+        }
+
+        const Op = union(enum) {
+            read: ifc.ReadOp,
+            write: ifc.WriteOp,
+            fsync: ifc.FsyncOp,
+            fallocate: ifc.FallocateOp,
+        };
+        const Request = struct {
+            pool: *Self,
+            op: Op,
+            key: Key,
+            completion: *ifc.Completion,
+            userdata: ?*anyopaque,
+            callback: ifc.Callback,
+            wait: Waiter = undefined,
+            generation: u64 = 0,
+
+            fn start(r: *Request, fd: Key) !void {
+                if (r.op == .fsync) r.generation = r.pool.entry(r.key).resident.?.write_generation;
+                switch (r.op) {
+                    inline else => |args, tag| {
+                        var real = args;
+                        real.fd = fd;
+                        try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r, done);
+                    },
+                }
+            }
+
+            fn acquired(context: *anyopaque, result: anyerror!Key) void {
+                const r: *Request = @ptrCast(@alignCast(context));
+                const fd = result catch |err| return r.fail(err);
+                r.start(fd) catch |err| {
+                    r.pool.release(r.key);
+                    r.fail(err);
+                };
+            }
+
+            fn fail(r: *Request, err: anyerror) void {
+                const result: ifc.Result = switch (r.op) {
+                    inline else => |_, tag| @unionInit(ifc.Result, @tagName(tag), err),
+                };
+                r.finish(result);
+            }
+
+            fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+                const r: *Request = @ptrCast(@alignCast(ud.?));
+                const e = r.pool.entry(r.key);
+                switch (result) {
+                    .write, .fallocate => {
+                        e.resident.?.dirty = true;
+                        e.resident.?.write_generation +%= 1;
+                    },
+                    .fsync => |outcome| if (outcome) |_| {
+                        // A write completed after submission needs its own barrier.
+                        if (r.generation == e.resident.?.write_generation) e.resident.?.dirty = false;
+                    } else |err| {
+                        if (@import("disk_failure.zig").classify(err) != .busy) e.failed = err;
+                    },
+                    else => {},
+                }
+                r.pool.release(r.key);
+                r.finish(result);
+                return .disarm;
+            }
+
+            fn finish(r: *Request, result: ifc.Result) void {
+                const cb = r.callback;
+                const c = r.completion;
+                const ud = r.userdata;
+                r.pool.allocator.destroy(r);
+                _ = cb(ud, c, result);
+            }
+        };
+
+        pub fn submit(self: *Self, io: *IO, op: Op, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
+            const key = switch (op) {
+                inline else => |args| args.fd,
+            };
+            if (key >= -1) return switch (op) {
+                inline else => |args, tag| @field(IO, @tagName(tag))(io, args, c, ud, cb),
+            };
+            const r = try self.allocator.create(Request);
+            errdefer self.allocator.destroy(r);
+            r.* = .{ .pool = self, .key = key, .op = op, .completion = c, .userdata = ud, .callback = cb };
+            const fd = try self.pin(key, &r.wait, r, Request.acquired) orelse return;
+            errdefer self.release(key);
+            try r.start(fd);
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (self.limit == 0) return;
+            std.debug.assert(self.count == 0 and self.cold == null and self.changes == 0);
+            self.slots.deinit(self.allocator);
+        }
+    };
+}
+
+const SimIO = @import("sim_io.zig").SimIO;
+const testing = std.testing;
+const Trial = struct {
+    result: ?ifc.Result = null,
+    completion: ifc.Completion = .{},
+
+    fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+        const trial: *Trial = @ptrCast(@alignCast(ud.?));
+        std.debug.assert(trial.result == null);
+        trial.result = result;
+        return .disarm;
+    }
+
+    fn wait(t: *Trial, io: *SimIO) !ifc.Result {
+        for (0..100) |_| {
+            if (t.result) |result| return result;
+            try io.tick(0);
+        }
+        return error.OperationStalled;
+    }
+
+    fn make(io: *SimIO, path: [:0]const u8) !Identity {
+        var create: Trial = .{};
+        try io.openat(.{ .dir_fd = posix.AT.FDCWD, .path = path, .flags = .{ .ACCMODE = .RDWR, .CREAT = true } }, &create.completion, &create, done);
+        const fd = try (try create.wait(io)).openat;
+        var info: linux.Statx = undefined;
+        var stat: Trial = .{};
+        try io.statx(.{ .dir_fd = fd, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info }, &stat.completion, &stat, done);
+        try (try stat.wait(io)).statx;
+        var close: Trial = .{};
+        try io.close(.{ .fd = fd }, &close.completion, &close, done);
+        try (try close.wait(io)).close;
+        return .{ .inode = info.ino, .device = 0 };
+    }
+
+    fn finish(pool: *Pool(SimIO), keys: []const Key) !void {
+        pool.retire(keys);
+        for (0..100) |_| {
+            if (pool.count == 0) break;
+            try pool.io.tick(0);
+        }
+        try testing.expectEqual(0, pool.count);
+        try testing.expectEqual(0, pool.io.open_fds.count());
+        pool.deinit();
+    }
+};
+
+test "data file pool leaves room for simultaneous multi-file starts" {
+    const budget = Budget.forLimit(0, 128);
+    try testing.expectEqual(64, budget.handles);
+    try testing.expect(budget.workers * budget.batch <= 16);
+    try testing.expectEqual(1, Budget.forLimit(1, 1024).batch);
+    try testing.expectEqual(512, Budget.forLimit(0, std.math.maxInt(u64)).handles);
+    for (64..4097) |soft| {
+        const b = Budget.forLimit(65536, soft);
+        try testing.expect(b.workers > 0 and b.batch > 0 and b.handles > 0);
+        try testing.expect(b.handles <= soft / 2);
+        try testing.expect(b.handles + b.workers * b.batch + 32 <= soft);
+    }
+}
+
+test "data file pool coalesces cold pins and never evicts a pending write" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var pool = Pool(SimIO).init(testing.allocator, &io, 1);
+    const a = try pool.add("/a", try Trial.make(&io, "/a"));
+    const b = try pool.add("/b", try Trial.make(&io, "/b"));
+    var first: Trial = .{};
+    var second: Trial = .{};
+    var other: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "a" } }, &first.completion, &first, Trial.done);
+    try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 1, .buf = "b" } }, &second.completion, &second, Trial.done);
+    try pool.submit(&io, .{ .write = .{ .fd = b, .offset = 0, .buf = "x" } }, &other.completion, &other, Trial.done);
+    try testing.expectEqual(1, try (try other.wait(&io)).write);
+    try testing.expectEqual(1, try first.result.?.write);
+    try testing.expectEqual(1, try second.result.?.write);
+    try testing.expectEqual(2, pool.opens);
+    try testing.expect(!pool.needsSync(a));
+    try testing.expect(pool.needsSync(b));
+    var sync: Trial = .{};
+    try pool.submit(&io, .{ .fsync = .{ .fd = b } }, &sync.completion, &sync, Trial.done);
+    try (try sync.wait(&io)).fsync;
+    try testing.expect(!pool.needsSync(b));
+    var reader: Trial = .{};
+    var buf: [2]u8 = undefined;
+    try pool.submit(&io, .{ .read = .{ .fd = a, .offset = 0, .buf = &buf } }, &reader.completion, &reader, Trial.done);
+    try testing.expectEqual(2, try (try reader.wait(&io)).read);
+    try testing.expectEqualStrings("ab", &buf);
+    try testing.expectEqual(1, pool.peak);
+    try testing.expectEqual(3, pool.opens);
+    try Trial.finish(&pool, &.{ a, b });
+}
+
+test "data file pool remembers a failed eviction barrier after closing the file" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var pool = Pool(SimIO).init(testing.allocator, &io, 1);
+    const a = try pool.add("/a", try Trial.make(&io, "/a"));
+    const b = try pool.add("/b", try Trial.make(&io, "/b"));
+    var first: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "a" } }, &first.completion, &first, Trial.done);
+    try testing.expectEqual(1, try (try first.wait(&io)).write);
+    io.config.faults.fsync_error_probability = 1.0;
+    var reader: Trial = .{};
+    var buf: [1]u8 = undefined;
+    try pool.submit(&io, .{ .read = .{ .fd = b, .offset = 0, .buf = &buf } }, &reader.completion, &reader, Trial.done);
+    try testing.expectEqual(0, try (try reader.wait(&io)).read);
+    try testing.expect(pool.needsSync(a));
+    var sync: Trial = .{};
+    try testing.expectError(error.InputOutput, pool.submit(&io, .{ .fsync = .{ .fd = a } }, &sync.completion, &sync, Trial.done));
+    try Trial.finish(&pool, &.{ a, b });
+}
+
+test "data file pool rejects a replacement inode before submitting a write" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var pool = Pool(SimIO).init(testing.allocator, &io, 1);
+    _ = try Trial.make(&io, "/a");
+    const a = try pool.add("/a", .{ .device = 0, .inode = 5 });
+    var write: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "x" } }, &write.completion, &write, Trial.done);
+    try testing.expectError(error.StaleFileHandle, (try write.wait(&io)).write);
+    try Trial.finish(&pool, &.{a});
+}

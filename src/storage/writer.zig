@@ -7,6 +7,7 @@ const FilePriority = torrent.file_priority.FilePriority;
 const backend = @import("../io/backend.zig");
 const RealIO = backend.RealIO;
 const io_interface = @import("../io/io_interface.zig");
+const Identity = @import("../io/data_files.zig").Identity;
 const disk_space = @import("disk_space.zig");
 const Manifest = @import("manifest.zig").Manifest;
 
@@ -66,6 +67,10 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// By file index. A skipped file is open too, because it may share a piece
         /// with a wanted one, which is stored whole.
         files: []fs.File,
+        /// In pooled mode the store records the identity of each data file.
+        /// The event loop uses the keys to look up its open handles.
+        identities: []Identity = &.{},
+        pool_keys: []posix.fd_t = &.{},
 
         pub fn init(
             allocator: std.mem.Allocator,
@@ -117,9 +122,68 @@ pub fn PieceStoreOf(comptime IO: type) type {
             };
         }
 
+        /// Prepare data files for reopening by the descriptor pool. Only one
+        /// batch is open at a time, even when a torrent contains many files.
+        /// A failed start still cleans up every file it created.
+        pub fn initPooled(
+            allocator: std.mem.Allocator,
+            session: *const torrent.session.Session,
+            io: *IO,
+            file_priorities: ?[]const FilePriority,
+            drop_page_cache: bool,
+            batch_size: usize,
+        ) !Self {
+            if (comptime @import("builtin").os.tag != .linux) return error.OperationNotSupported;
+            if (batch_size == 0) return error.InvalidArgument;
+            const entries = session.manifest.files;
+            if (file_priorities) |fp| std.debug.assert(fp.len == entries.len);
+            const identities = try allocator.alloc(Identity, entries.len);
+            errdefer allocator.free(identities);
+            const files = try allocator.alloc(fs.File, @min(entries.len, batch_size));
+            defer allocator.free(files);
+            const created = try allocator.alloc(bool, entries.len);
+            defer allocator.free(created);
+            @memset(created, false);
+
+            errdefer for (entries, created) |entry, ours| {
+                if (!ours) continue;
+                fs.cwd().deleteFile(entry.full_path) catch {};
+            };
+            var start: usize = 0;
+            while (start < entries.len) {
+                const len = @min(entries.len - start, files.len);
+                const batch = files[0..len];
+                const batch_entries = entries[start..][0..len];
+                const batch_identities = identities[start..][0..len];
+                const priorities = if (file_priorities) |fp| fp[start..][0..len] else null;
+                var opened: usize = 0;
+                defer for (batch[0..opened]) |file| file.close();
+                for (batch, batch_entries, batch_identities, created[start..][0..len]) |*file, entry, *identity, *ours| {
+                    file.* = try openOrCreate(entry.full_path, ours);
+                    opened += 1;
+                    identity.* = try fileIdentity(file.handle);
+                }
+                try requireSpace(batch, batch_entries, priorities);
+                try sizeFiles(allocator, io, batch, batch_entries, priorities);
+                if (drop_page_cache) {
+                    try syncFiles(allocator, io, batch);
+                    for (batch) |file| posix.dropCleanPages(file.handle);
+                }
+                for (batch, batch_entries, batch_identities, 0..) |file, entry, *identity, index| {
+                    if (isSkipped(priorities, index)) {
+                        identity.missing = if (disk_space.missing(file.handle, entry.length)) |m| m.bytes else entry.length;
+                    }
+                }
+                start += len;
+            }
+            return .{ .allocator = allocator, .session = session, .files = &.{}, .identities = identities };
+        }
+
         pub fn deinit(self: *Self) void {
             for (self.files) |file| file.close();
             self.allocator.free(self.files);
+            self.allocator.free(self.identities);
+            self.allocator.free(self.pool_keys);
             self.* = undefined;
         }
 
@@ -397,28 +461,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// fan-out on the long-lived loop's `IO`. This method is reached
         /// from CLI verify and tests today.
         pub fn sync(self: *Self, io: *IO) !void {
-            if (self.files.len == 0) return;
-            const completions = try self.allocator.alloc(io_interface.Completion, self.files.len);
-            defer self.allocator.free(completions);
-            @memset(completions, .{});
-
-            var ctx = SyncContext{ .pending = 0 };
-            for (self.files, completions) |file, *completion| {
-                io.fsync(
-                    .{ .fd = file.handle, .datasync = true },
-                    completion,
-                    &ctx,
-                    syncCompleteCallback,
-                ) catch |err| {
-                    while (ctx.pending > 0) try io.tick(1);
-                    if (ctx.first_error) |first| return first;
-                    return err;
-                };
-                ctx.pending += 1;
-            }
-
-            while (ctx.pending > 0) try io.tick(1);
-            if (ctx.first_error) |err| return err;
+            return syncFiles(self.allocator, io, self.files);
         }
 
         /// Return the raw fd_t values for sharing with other threads.
@@ -435,6 +478,15 @@ pub fn PieceStoreOf(comptime IO: type) type {
 /// `PieceStore` and `PieceStore.method(...)`; tests that instantiate
 /// against SimIO write `PieceStoreOf(SimIO)` directly.
 pub const PieceStore = PieceStoreOf(RealIO);
+
+fn fileIdentity(fd: posix.fd_t) !Identity {
+    var info: linux.Statx = undefined;
+    const errno = linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .INO = true }, &info));
+    if (errno != .SUCCESS) return io_interface.linuxErrnoToError(errno);
+    if (!info.mask.TYPE or !info.mask.INO) return error.OperationNotSupported;
+    if (info.mode & linux.S.IFMT != linux.S.IFREG) return error.SourceNotRegularFile;
+    return .{ .device = @as(u64, info.dev_major) << 32 | info.dev_minor, .inode = info.ino };
+}
 
 /// `created` tells whether the file was not there before, so that a failure may
 /// delete it again.
@@ -549,6 +601,31 @@ const SyncContext = struct {
     pending: usize,
     first_error: ?anyerror = null,
 };
+
+fn syncFiles(allocator: std.mem.Allocator, io: anytype, files: []const fs.File) !void {
+    if (files.len == 0) return;
+    const completions = try allocator.alloc(io_interface.Completion, files.len);
+    defer allocator.free(completions);
+    @memset(completions, .{});
+
+    var ctx = SyncContext{ .pending = 0 };
+    for (files, completions) |file, *completion| {
+        io.fsync(
+            .{ .fd = file.handle, .datasync = true },
+            completion,
+            &ctx,
+            syncCompleteCallback,
+        ) catch |err| {
+            while (ctx.pending > 0) try io.tick(1);
+            if (ctx.first_error) |first| return first;
+            return err;
+        };
+        ctx.pending += 1;
+    }
+
+    while (ctx.pending > 0) try io.tick(1);
+    if (ctx.first_error) |err| return err;
+}
 
 fn syncCompleteCallback(
     userdata: ?*anyopaque,
@@ -675,20 +752,30 @@ test "a skipped file is made, too" {
 const FakeDisk = struct {
     results: []const ?anyerror = &.{},
     calls: usize = 0,
+    synced: usize = 0,
     truncated: usize = 0,
     truncate_error: ?anyerror = null,
     queue: [4]struct { *io_interface.Completion, ?*anyopaque, io_interface.Callback, io_interface.Result } = undefined,
     queued: usize = 0,
+    peak_queued: usize = 0,
+    last_fd: posix.fd_t = -1,
 
-    pub fn fallocate(self: *FakeDisk, _: io_interface.FallocateOp, c: *io_interface.Completion, ud: ?*anyopaque, cb: io_interface.Callback) !void {
+    pub fn fallocate(self: *FakeDisk, op: io_interface.FallocateOp, c: *io_interface.Completion, ud: ?*anyopaque, cb: io_interface.Callback) !void {
         const err = if (self.calls < self.results.len) self.results[self.calls] else null;
+        self.last_fd = op.fd;
         self.calls += 1;
         self.queue[self.queued] = .{ c, ud, cb, .{ .fallocate = if (err) |e| e else {} } };
         self.queued += 1;
+        self.peak_queued = @max(self.peak_queued, self.queued);
     }
     pub fn truncate(self: *FakeDisk, _: io_interface.TruncateOp, c: *io_interface.Completion, ud: ?*anyopaque, cb: io_interface.Callback) !void {
         self.truncated += 1;
         self.queue[self.queued] = .{ c, ud, cb, .{ .truncate = if (self.truncate_error) |e| e else {} } };
+        self.queued += 1;
+    }
+    pub fn fsync(self: *FakeDisk, _: io_interface.FsyncOp, c: *io_interface.Completion, ud: ?*anyopaque, cb: io_interface.Callback) !void {
+        self.synced += 1;
+        self.queue[self.queued] = .{ c, ud, cb, .{ .fsync = {} } };
         self.queued += 1;
     }
     pub fn tick(self: *FakeDisk, _: u32) !void {
@@ -758,6 +845,49 @@ test "a failed allocation deletes only the files it created" {
     var disk: FakeDisk = .{ .truncate_error = error.FileTooBig };
     try std.testing.expectError(error.FileTooBig, Store.initWithPriorities(std.testing.allocator, &t.session, &disk, &.{ .normal, .do_not_download }));
     try t.expectAsBefore();
+}
+
+test "pooled storage prepares one batch at a time and leaves no descriptors open" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: DiskTest = try .init("5", "16384");
+    defer t.deinit();
+    var disk: FakeDisk = .{};
+    const Store = PieceStoreOf(FakeDisk);
+
+    var store = try Store.initPooled(std.testing.allocator, &t.session, &disk, null, true, 1);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(usize, 0), store.files.len);
+    try std.testing.expectEqual(@as(usize, 2), disk.calls);
+    try std.testing.expectEqual(@as(usize, 2), disk.synced);
+    try std.testing.expectEqual(@as(usize, 1), disk.peak_queued);
+    try std.testing.expectError(error.BadFileDescriptor, posix.fstat(disk.last_fd));
+    try std.testing.expect(posix.takePageDrop(disk.last_fd));
+    for (store.identities, t.session.manifest.files) |identity, entry| {
+        const file = try fs.cwd().openFile(entry.full_path, .{});
+        defer file.close();
+        try std.testing.expectEqual(try fileIdentity(file.handle), identity);
+    }
+    try std.testing.expectEqual(@as(usize, 2), store.identities.len);
+    try std.testing.expect(store.identities[0].inode != store.identities[1].inode);
+}
+
+test "pooled storage removes files from earlier batches after a failed start" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: DiskTest = try .init("5", "16384");
+    defer t.deinit();
+    const Store = PieceStoreOf(FakeDisk);
+
+    const failure = &[_]?anyerror{ null, error.NoSpaceLeft };
+    var disk: FakeDisk = .{ .results = failure };
+    try std.testing.expectError(error.NoSpaceLeft, Store.initPooled(std.testing.allocator, &t.session, &disk, null, false, 1));
+    try std.testing.expectError(error.BadFileDescriptor, posix.fstat(disk.last_fd));
+    try t.expectAsBefore();
+
+    try t.tmp.dir.deleteFile("root/alpha");
+    disk = .{ .results = failure };
+    try std.testing.expectError(error.NoSpaceLeft, Store.initPooled(std.testing.allocator, &t.session, &disk, null, false, 1));
+    try std.testing.expectError(error.FileNotFound, t.tmp.dir.access("root/alpha", .{}));
+    try std.testing.expectError(error.FileNotFound, t.tmp.dir.access("root/beta", .{}));
 }
 
 test "a torrent with an empty file can be stored" {

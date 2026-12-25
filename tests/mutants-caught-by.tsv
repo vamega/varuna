@@ -332,6 +332,12 @@ piece-layer-checked-per-file	src.root	torrent.metainfo.test.the piece layer of m
 piece-read-for-each-request	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
 piece-row-not-read-first	src.root	storage.piece_sets.test.pieces come back from any row, in any order
 plaintext-though-forced	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
+pooled-eviction-skips-sync	src.root	io.data_files.test.data file pool remembers a failed eviction barrier after closing the file
+pooled-merkle-keeps-pin	src.root	io.hash_messages.test.a pooled Merkle job keeps its descriptor until the result is taken after torrent removal
+pooled-startup-exhausts-descriptors	src.root	io.data_files.test.data file pool leaves room for simultaneous multi-file starts
+pooled-storage-leaks-batches	src.root	storage.writer.test.pooled storage prepares one batch at a time and leaves no descriptors open
+pooled-sync-leaves-dirty	src.root	io.data_files.test.data file pool coalesces cold pins and never evicts a pending write
+pooled-write-ignores-file-identity	src.root	io.data_files.test.data file pool rejects a replacement inode before submitting a write
 prefetched-block-counted-twice	tests.all	peer_rules_test.test.a block of a prefetched piece answers one request
 prefetched-piece-not-finished	tests.all	peer_rules_test.test.a piece is finished with its last block, also when another piece is still open
 prefetched-pieces-stranded	tests.all	peer_rules_test.test.a peer goes on with its next piece when another peer finished the current one

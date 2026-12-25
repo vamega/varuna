@@ -15,6 +15,10 @@
 # api_port = 8080
 
 [storage]
+# Linux data file cache. 0 means up to 512 handles. At most half of the
+# process descriptor limit goes to the cache. Startup opens small batches too.
+# file_pool_size = 0
+
 # Path to SQLite database for resume state (persistent piece tracking).
 # Enables fast restart without full disk recheck.
 # resume_db = "~/.varuna/resume.db"

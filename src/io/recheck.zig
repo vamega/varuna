@@ -112,6 +112,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         lifecycle_depth: u32 = 0,
         /// Shared with the other rechecks. It outlives this.
         budget: ?*Budget = null,
+        data_files: ?*@import("data_files.zig").Pool(IO) = null,
         /// Decremented when the last read is done and this is freed.
         open_count: ?*u32 = null,
         on_complete: ?*const fn (*Self) void = null,
@@ -225,6 +226,11 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         fn submitRead(op: *ReadOp) !void {
             op.completion = .{};
+            if (op.parent.data_files) |pool| return pool.submit(op.parent.io, .{ .read = .{
+                .fd = op.fd,
+                .buf = op.buf,
+                .offset = op.offset,
+            } }, &op.completion, op, recheckReadComplete);
             try op.parent.io.read(
                 .{ .fd = op.fd, .buf = op.buf, .offset = op.offset },
                 &op.completion,
@@ -674,6 +680,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         fn cancelReadOp(self: *Self, op: *ReadOp) void {
             if (!op.read_in_flight or op.cancel_in_flight) return;
+            // A cache miss waits for an open, with no read to cancel yet.
+            // The ordinary completion releases the closing slot.
+            if (op.completion.op == .none) return;
             op.cancel_in_flight = true;
             self.io.cancel(
                 .{ .target = &op.completion },
@@ -779,7 +788,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     continue;
                 }
                 const fd = self.fds[span.file_index];
-                if (fd < 0) {
+                if (fd == -1) {
                     slot.read_failed = true;
                     continue;
                 }

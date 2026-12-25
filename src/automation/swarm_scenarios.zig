@@ -226,6 +226,8 @@ fn runHalves(shell: *Shell, dir: []const u8) !void {
     try odd.addAndCheck(fixture, 0.45);
     try empty.start();
     try empty.add(fixture);
+    // addPeers returns zero accepted peers until the file setup has finished.
+    try empty.waitUntilActive();
     if (try even.progress() > 0.55) return error.DamageNotFound;
 
     try wire_probe.expectOnlyValidBlocks(shell, even.config.bind_address.?, even.config.ports.peer, fixture.info_hash, 100, 101);

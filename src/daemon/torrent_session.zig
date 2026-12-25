@@ -817,7 +817,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const suspects = self.suspect_files orelse return;
             const file = self.firstFile() orelse return;
             // Not the skipped files, which are not open.
-            for (fds, self.session.?.manifest.files) |fd, entry| if (fd < 0 and entry.length > 0) return;
+            for (fds, self.session.?.manifest.files) |fd, entry| if (fd == -1 and entry.length > 0) return;
             suspects.forget(self.info_hash, self.save_path, file);
         }
 
@@ -2070,12 +2070,35 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (std.meta.isError(self.started.?)) worker.dropIo();
         }
 
+        /// The worker closed its batches. Assign logical keys on the loop,
+        /// before publishing a store or starting any rechecks.
+        fn registerFiles(self: *Self, started: *Started) !void {
+            const store = &started.store.?;
+            if (store.identities.len == 0) return;
+            const pool = &self.shared_event_loop.?.data_files;
+            const keys = try self.allocator.alloc(posix.fd_t, store.identities.len);
+            store.pool_keys = keys;
+            var n: usize = 0;
+            errdefer pool.retire(keys[0..n]);
+            for (keys, store.identities, started.session.manifest.files) |*key, identity, entry| {
+                key.* = try pool.add(entry.full_path, identity);
+                n += 1;
+            }
+            @memcpy(started.shared_fds.?, keys);
+            self.allocator.free(store.identities);
+            store.identities = &.{};
+        }
+
         /// Take over what the worker made. Caller must hold `self.mutex`.
         fn adoptStarted(self: *Self) !void {
             self.start_job.reset();
             const result = self.started orelse return;
             self.started = null;
             var started = try result;
+            self.registerFiles(&started) catch |err| {
+                started.deinit(self.allocator);
+                return err;
+            };
             defer started.deinitSettings(self.allocator);
 
             if (self.session) |old| old.deinit(self.allocator);
@@ -2232,6 +2255,25 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             const init_io = try worker.getIo();
             const priorities = if (self.start_priorities) |fp| if (fp.len == session.manifest.files.len) fp else null else null;
+            if (self.shared_event_loop != null and self.shared_event_loop.?.data_files.limit != 0) {
+                const batch = self.shared_event_loop.?.data_files.start_batch;
+                started.store = PieceStore.initPooled(self.allocator, session, init_io, priorities, self.bypass_page_cache, batch) catch |err| {
+                    failure.* = .{ .operation = .open, .err = err };
+                    return err;
+                };
+                const ids = started.store.?.identities;
+                started.shared_fds = try self.allocator.alloc(posix.fd_t, ids.len);
+                if (priorities) |fp| {
+                    started.file_space = try self.allocator.alloc(FileSpace, ids.len);
+                    for (started.file_space, ids, session.manifest.files, fp) |*state, id, file, priority| {
+                        state.* = if (priority == .do_not_download and file.length != 0)
+                            .{ .state = .sparse, .wanted = false, .missing = id.missing }
+                        else
+                            .{};
+                    }
+                }
+                return started;
+            }
             started.store = PieceStore.initWithPriorities(self.allocator, session, init_io, priorities) catch |err| {
                 failure.* = .{ .operation = .open, .err = err };
                 return err;

@@ -265,6 +265,8 @@ pub const Config = struct {
     pub const Storage = struct {
         resume_db: ?[]const u8 = null,
         data_dir: ?[]const u8 = null,
+        /// Linux data handles. Zero chooses up to 512 based on RLIMIT_NOFILE.
+        file_pool_size: u32 = 0,
     };
 
     pub const Network = struct {

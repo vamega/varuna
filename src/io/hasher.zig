@@ -20,7 +20,7 @@ const default_thread_count = 4;
 /// Also handles Merkle tree building jobs for BEP 52: reading piece data
 /// from disk and computing SHA-256 hashes for an entire file's piece range.
 /// These run on the same worker threads and deliver results through a
-/// separate queue (drainMerkleResultsInto).
+/// separate queue (popMerkleResult).
 ///
 /// **Production hasher.** Sim tests should use `SimHasher` (added in a
 /// follow-up commit) wrapped by the tagged-union `Hasher` variant; this
@@ -43,6 +43,8 @@ pub const RealHasher = struct {
     // Merkle tree building: separate queues to avoid conflating with piece verify
     merkle_jobs: std.ArrayList(MerkleJob),
     merkle_results: std.ArrayList(MerkleResult),
+    /// Jobs that have reserved space for a result. Guarded by `result_mutex`.
+    merkle_result_reservations: usize = 0,
 
     /// Tells the event loop that there are results. Guarded by `result_mutex`.
     waker: ?Waker = null,
@@ -85,12 +87,14 @@ pub const RealHasher = struct {
         read_id: u32 = 0,
     };
 
-    /// Hashes of the tree of a file (BEP 52) from what is on the disk. The files
-    /// of a torrent stay open until its job ends, see `closeStore`.
+    /// Hashes of the tree of a file (BEP 52) from what is on disk. The
+    /// submitter keeps the descriptor open until the job ends.
     pub const MerkleJob = struct {
         torrent_id: u32,
         file_index: u32,
         fd: posix.fd_t,
+        /// A logical descriptor pool key or -1 when no lease is needed.
+        file_key: posix.fd_t = -1,
         file_length: u64,
         piece_length: u32,
         /// Only the hashes of these blocks. Otherwise those of all pieces.
@@ -103,6 +107,7 @@ pub const RealHasher = struct {
     pub const MerkleResult = struct {
         torrent_id: u32,
         file_index: u32,
+        file_key: posix.fd_t,
         blocks: ?BlockRange,
         /// The caller frees them. Null if the file could not be read.
         hashes: ?[][32]u8,
@@ -149,11 +154,16 @@ pub const RealHasher = struct {
         return self.threads.len == 0;
     }
 
-    pub fn deinit(self: *RealHasher) void {
-        self.running.store(false, .release);
+    fn stopWorkers(self: *RealHasher) void {
+        self.queue_mutex.lock();
+        const was_running = self.running.swap(false, .acq_rel);
         self.queue_cond.broadcast();
+        self.queue_mutex.unlock();
+        if (was_running) for (self.threads) |t| t.join();
+    }
 
-        for (self.threads) |t| t.join();
+    pub fn deinit(self: *RealHasher) void {
+        self.stopWorkers();
         self.allocator.free(self.threads);
 
         for (self.pending_jobs.items) |job| {
@@ -277,9 +287,26 @@ pub const RealHasher = struct {
     /// Called from the event loop thread. Does not block.
     pub fn submitMerkleJob(self: *RealHasher, job: MerkleJob) !void {
         self.queue_mutex.lock();
-        defer self.queue_mutex.unlock();
-        try self.merkle_jobs.append(self.allocator, job);
+        errdefer self.queue_mutex.unlock();
+        if (!self.running.load(.acquire)) return error.Canceled;
+        if (!self.isInline()) try self.merkle_jobs.ensureUnusedCapacity(self.allocator, 1);
+        {
+            self.result_mutex.lock();
+            defer self.result_mutex.unlock();
+            // A worker must be able to report even a failed hash because
+            // the result returns ownership of the file lease.
+            try self.merkle_results.ensureUnusedCapacity(self.allocator, self.merkle_result_reservations + 1);
+            self.merkle_result_reservations += 1;
+        }
+        if (self.isInline()) {
+            self.queue_mutex.unlock();
+            self.processMerkleJob(job);
+            self.wakeLoop();
+            return;
+        }
+        self.merkle_jobs.appendAssumeCapacity(job);
         self.queue_cond.signal();
+        self.queue_mutex.unlock();
     }
 
     /// Atomically drain completed results into a caller-owned buffer.
@@ -299,17 +326,10 @@ pub const RealHasher = struct {
         return swap_buf.items;
     }
 
-    /// Atomically drain completed Merkle tree building results.
-    /// Called from the event loop thread. Works like drainResultsInto.
-    pub fn drainMerkleResultsInto(self: *RealHasher, swap_buf: *std.ArrayList(MerkleResult)) []const MerkleResult {
+    pub fn popMerkleResult(self: *RealHasher) ?MerkleResult {
         self.result_mutex.lock();
         defer self.result_mutex.unlock();
-
-        const tmp = self.merkle_results;
-        self.merkle_results = swap_buf.*;
-        swap_buf.* = tmp;
-
-        return swap_buf.items;
+        return self.merkle_results.pop();
     }
 
     /// Returns true if there are pending jobs, in-flight hashes, or unread results.
@@ -359,6 +379,10 @@ pub const RealHasher = struct {
                 self.running.load(.acquire))
             {
                 self.queue_cond.timedWait(&self.queue_mutex, 1 * std.time.ns_per_s) catch {};
+            }
+            if (!self.running.load(.acquire)) {
+                self.queue_mutex.unlock();
+                return;
             }
 
             // Try Merkle job first (less frequent, higher value per job)
@@ -421,6 +445,7 @@ pub const RealHasher = struct {
         self.pushMerkleResult(.{
             .torrent_id = job.torrent_id,
             .file_index = job.file_index,
+            .file_key = job.file_key,
             .blocks = job.blocks,
             .hashes = hashFile(self.allocator, job, &self.running) catch null,
         });
@@ -438,6 +463,7 @@ pub const RealHasher = struct {
             const per_read = buf.len / block_size;
             var done: usize = 0;
             while (done < range.count) : (done += per_read) {
+                if (!running.load(.acquire)) return error.Canceled;
                 const count = @min(per_read, range.count - done);
                 const bytes = try readFile(job, (@as(u64, range.first) + done) * block_size, buf[0 .. count * block_size]);
                 if (bytes.len == 0) break;
@@ -465,14 +491,9 @@ pub const RealHasher = struct {
     /// Push a Merkle result onto the result queue (called from worker thread).
     fn pushMerkleResult(self: *RealHasher, result: MerkleResult) void {
         self.result_mutex.lock();
-        self.merkle_results.append(self.allocator, result) catch {
-            // OOM: free hashes if present
-            if (result.hashes) |h| self.allocator.free(h);
-            std.log.err("hasher: OOM appending merkle result for file {d}", .{result.file_index});
-            self.result_mutex.unlock();
-            return;
-        };
-        self.result_mutex.unlock();
+        defer self.result_mutex.unlock();
+        self.merkle_result_reservations -= 1;
+        self.merkle_results.appendAssumeCapacity(result);
     }
 };
 
@@ -480,7 +501,7 @@ pub const RealHasher = struct {
 ///
 /// Mirrors `RealHasher`'s public surface (`submitVerify`,
 /// `submitVerifyEx`, `submitMerkleJob`, `drainResultsInto`,
-/// `drainMerkleResultsInto`, `hasPendingWork`, `setWaker`,
+/// `popMerkleResult`, `hasPendingWork`, `setWaker`,
 /// `threadCount`, `deinit`) so the tagged-union `Hasher` (next commit)
 /// can dispatch on the active variant without consumers caring which
 /// backend they hold.
@@ -533,7 +554,7 @@ pub const SimHasher = struct {
     delayed_results: std.ArrayList(DelayedVerifyResult),
 
     /// Pending Merkle results — same lifecycle as `completed_results`,
-    /// drained via `drainMerkleResultsInto`.
+    /// drained via `popMerkleResult`.
     merkle_results: std.ArrayList(RealHasher.MerkleResult),
 
     waker: ?Waker = null,
@@ -682,6 +703,7 @@ pub const SimHasher = struct {
         self.merkle_results.appendAssumeCapacity(.{
             .torrent_id = job.torrent_id,
             .file_index = job.file_index,
+            .file_key = job.file_key,
             .blocks = job.blocks,
             .hashes = if (self.shouldInjectMerklePreadFault()) null else RealHasher.hashFile(self.allocator, job, &.init(true)) catch null,
         });
@@ -729,14 +751,8 @@ pub const SimHasher = struct {
         return swap_buf.items;
     }
 
-    pub fn drainMerkleResultsInto(
-        self: *SimHasher,
-        swap_buf: *std.ArrayList(RealHasher.MerkleResult),
-    ) []const RealHasher.MerkleResult {
-        const tmp = self.merkle_results;
-        self.merkle_results = swap_buf.*;
-        swap_buf.* = tmp;
-        return swap_buf.items;
+    pub fn popMerkleResult(self: *SimHasher) ?RealHasher.MerkleResult {
+        return self.merkle_results.pop();
     }
 
     pub fn hasPendingWork(self: *SimHasher) bool {
@@ -923,10 +939,28 @@ pub const Hasher = union(enum) {
         }
     }
 
-    pub fn drainMerkleResultsInto(self: *Hasher, swap_buf: *std.ArrayList(MerkleResult)) []const MerkleResult {
+    pub fn popMerkleResult(self: *Hasher) ?MerkleResult {
         switch (self.*) {
-            .real => |h| return h.drainMerkleResultsInto(swap_buf),
-            .sim => |h| return h.drainMerkleResultsInto(swap_buf),
+            inline else => |h| return h.popMerkleResult(),
+        }
+    }
+
+    /// Join workers before returning unconsumed leases to the event loop.
+    /// After joining, no queued Merkle job can read from its file.
+    pub fn abandonMerkleJobs(self: *Hasher, owner: anytype, comptime release: anytype) void {
+        if (self.* == .real) {
+            const h = self.real;
+            h.stopWorkers();
+            for (h.merkle_jobs.items) |job| release(owner, job.file_key);
+            h.merkle_jobs.clearRetainingCapacity();
+            h.merkle_result_reservations = 0;
+        }
+        const allocator = switch (self.*) {
+            inline else => |h| h.allocator,
+        };
+        while (self.popMerkleResult()) |result| {
+            release(owner, result.file_key);
+            if (result.hashes) |hashes| allocator.free(hashes);
         }
     }
 
@@ -1091,12 +1125,35 @@ test "an exit does not wait until a whole file is hashed" {
     try std.testing.expectError(error.Canceled, RealHasher.hashFile(std.testing.allocator, file.job(HashedFile.block, null), &.init(false)));
 }
 
+test "hasher shutdown returns every abandoned Merkle file lease once" {
+    const allocator = std.testing.allocator;
+    var file = try HashedFile.init();
+    defer file.deinit();
+    var hasher: Hasher = .{ .real = try .create(allocator, 1) };
+    defer hasher.deinit();
+    const count = 24;
+    for (0..count) |i| {
+        var job = file.job(HashedFile.block, null);
+        job.file_key = -2 - @as(posix.fd_t, @intCast(i));
+        try hasher.submitMerkleJob(job);
+    }
+    var seen: [count]u32 = @splat(0);
+    const Capture = struct {
+        fn release(counts: *[count]u32, key: posix.fd_t) void {
+            counts[@intCast(-2 - key)] += 1;
+        }
+    };
+    hasher.abandonMerkleJobs(&seen, Capture.release);
+    hasher.abandonMerkleJobs(&seen, Capture.release);
+    const expected: [count]u32 = @splat(1);
+    try std.testing.expectEqual(expected, seen);
+    try std.testing.expect(!hasher.hasPendingWork());
+}
+
 fn waitForMerkleResult(hasher: *Hasher, job: Hasher.MerkleJob) !Hasher.MerkleResult {
-    var results: std.ArrayList(Hasher.MerkleResult) = .empty;
-    defer results.deinit(std.testing.allocator);
     try hasher.submitMerkleJob(job);
     for (0..2000) |_| {
-        if (hasher.drainMerkleResultsInto(&results).len > 0) return results.items[0];
+        if (hasher.popMerkleResult()) |result| return result;
         thread.sleep(std.time.ns_per_ms);
     }
     return error.NoResult;

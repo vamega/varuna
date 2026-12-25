@@ -2773,9 +2773,12 @@ pub const SimIO = struct {
             return error.InputOutput;
         }
 
-        const path = self.resolveAt(op.dir_fd, op.path) catch |err| {
-            return err;
-        };
+        // The cache verifies the opened file by descriptor. For this
+        // operation an empty path refers to the fd itself.
+        const path = if (op.path.len == 0 and op.flags & linux.AT.EMPTY_PATH != 0)
+            try self.allocator.dupe(u8, self.fd_paths.get(op.dir_fd) orelse return error.BadFileDescriptor)
+        else
+            try self.resolveAt(op.dir_fd, op.path);
         defer self.allocator.free(path);
 
         const kind = self.fs_nodes.get(path) orelse {
@@ -2793,6 +2796,7 @@ pub const SimIO = struct {
             .file => linux.S.IFREG | metadata.mode,
             .dir => linux.S.IFDIR | metadata.mode,
         };
+        op.buf.ino = std.hash.Wyhash.hash(0, path);
         op.buf.size = if (kind == .file)
             @intCast(if (self.path_file_state.getPtr(path)) |sf| sf.visibleLen() else 0)
         else
