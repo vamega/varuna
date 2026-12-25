@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
+const Parser = @import("../io/http_parser.zig");
 const auth = @import("auth.zig");
 const http_text = @import("../net/http_text.zig");
 const io_interface = @import("../io/io_interface.zig");
@@ -628,59 +629,25 @@ pub fn ApiServerOf(comptime IO: type) type {
 
         fn processBufferedRequest(self: *Self, slot: u8) void {
             const client = &self.clients[slot];
-            const data = recvData(client);
-
-            const header_end = std.mem.indexOf(u8, data, "\r\n\r\n") orelse {
-                if (client.recv_offset >= max_request_size) {
-                    self.sendErrorResponse(slot, 413, "Request Too Large");
-                } else {
-                    if (client.recv_offset == recvStorage(client).len) {
-                        const next_capacity = @min(max_request_size, recvStorage(client).len * 2);
-                        ensureRecvCapacity(self, client, next_capacity) catch {
-                            self.sendErrorResponse(slot, 500, "Internal Server Error");
-                            return;
-                        };
-                    }
-                    self.submitRecv(slot) catch {
-                        self.closeClient(slot);
-                    };
+            const parsed = readRequest(client) catch |err| {
+                switch (err) {
+                    error.RequestTooLarge => self.sendErrorResponse(slot, 413, "Request Too Large"),
+                    else => self.sendErrorResponse(slot, 400, "Bad Request"),
                 }
                 return;
-            };
-
-            const body_start = header_end + 4;
-            const first_line_end = std.mem.indexOf(u8, data, "\r\n") orelse {
-                self.sendErrorResponse(slot, 400, "Bad Request");
-                return;
-            };
-            // With the line end, so that a request without headers has a range too.
-            const headers = data[first_line_end + 2 .. header_end + 2];
-            const content_length = http_text.contentLength(headers) catch {
-                self.sendErrorResponse(slot, 400, "Bad Request");
-                return;
-            } orelse 0;
-            if (content_length > max_request_size - @min(body_start, max_request_size)) {
-                self.sendErrorResponse(slot, 413, "Request Too Large");
-                return;
-            }
-            const total_needed = body_start + @as(usize, @intCast(content_length));
-            if (data.len < total_needed) {
-                ensureRecvCapacity(self, client, total_needed) catch |err| {
-                    switch (err) {
-                        error.RequestTooLarge => self.sendErrorResponse(slot, 413, "Request Too Large"),
-                        else => self.sendErrorResponse(slot, 500, "Internal Server Error"),
-                    }
+            } orelse {
+                if (client.recv_offset >= max_request_size) {
+                    self.sendErrorResponse(slot, 413, "Request Too Large");
                     return;
-                };
-
-                self.submitRecv(slot) catch {
-                    self.closeClient(slot);
-                };
-                return;
-            }
-
-            const parsed = parseRequest(data[0..total_needed]) orelse {
-                self.sendErrorResponse(slot, 400, "Bad Request");
+                }
+                const capacity = recvStorage(client).len;
+                if (client.recv_offset == capacity) {
+                    ensureRecvCapacity(self, client, @min(max_request_size, capacity * 2)) catch {
+                        self.sendErrorResponse(slot, 500, "Internal Server Error");
+                        return;
+                    };
+                }
+                self.submitRecv(slot) catch self.closeClient(slot);
                 return;
             };
 
@@ -820,6 +787,8 @@ pub const ApiClient = struct {
     recv_buf: ?[]u8 = null,
     recv_inline: [recv_buf_size]u8 = undefined,
     recv_offset: usize = 0,
+    parser: Parser = .{},
+    body_len: usize = 0,
     /// The request that is being answered, at the start of the buffer. It stays
     /// there until the answer is sent, because the handler and the answer use
     /// its bytes.
@@ -875,6 +844,8 @@ fn dropRequest(client: *ApiClient) void {
     const rest = recvData(client)[client.request_len..];
     std.mem.copyForwards(u8, recvStorage(client)[0..rest.len], rest);
     client.recv_offset = rest.len;
+    client.parser = .{};
+    client.body_len = 0;
     client.request_len = 0;
 }
 
@@ -893,52 +864,43 @@ fn ensureRecvCapacity(self: anytype, client: *ApiClient, min_capacity: usize) !v
     client.recv_buf = new_buf;
 }
 
-fn parseRequest(data: []const u8) ?ParsedRequest {
-    const header_end = std.mem.indexOf(u8, data, "\r\n\r\n") orelse return null;
-    const first_line_end = std.mem.indexOf(u8, data, "\r\n") orelse return null;
-    const first_line = data[0..first_line_end];
-
-    // "GET /path HTTP/1.1"
-    const method_end = std.mem.indexOfScalar(u8, first_line, ' ') orelse return null;
-    const method = first_line[0..method_end];
-
-    const path_start = method_end + 1;
-    const path_end = std.mem.indexOfScalarPos(u8, first_line, path_start, ' ') orelse return null;
-    const path = first_line[path_start..path_end];
-    const version = first_line[path_end + 1 ..];
-
-    // Extract headers
-    const headers = data[first_line_end + 2 .. header_end + 2];
-    const content_length = (http_text.contentLength(headers) catch return null) orelse 0;
-    const body_start = header_end + 4;
-    if (content_length > data.len - body_start) return null;
-    const consumed_len = body_start + @as(usize, @intCast(content_length));
-    const body = data[body_start..consumed_len];
-    const cookie_sid = auth.extractSidFromHeaders(headers);
-    const content_type = http_text.findHeader(headers, "content-type");
-    const keep_alive = requestKeepAlive(version, http_text.findHeader(headers, "connection"));
-
-    return .{
-        .request = .{
-            .method = method,
-            .path = path,
-            .body = body,
-            .cookie_sid = cookie_sid,
-            .content_type = content_type,
-            .keep_alive = keep_alive,
-            .is_http_1_0 = std.mem.eql(u8, version, "HTTP/1.0"),
-        },
-        .consumed_len = consumed_len,
-    };
+/// Decode in place. Chunk framing is always before the bytes it describes,
+/// so the destination can only move backwards. Keep the wire length for
+/// dropRequest, including any trailers, separate from the decoded length.
+fn requestBody(context: *anyopaque, bytes: []const u8) !void {
+    const client: *ApiClient = @ptrCast(@alignCast(context));
+    const start = client.parser.head_len + client.body_len;
+    const dest = recvStorage(client)[start..][0..bytes.len];
+    if (dest.ptr != bytes.ptr) std.mem.copyForwards(u8, dest, bytes);
+    client.body_len += bytes.len;
 }
 
-fn requestKeepAlive(version: []const u8, connection: ?[]const u8) bool {
-    if (connection) |value| {
-        const trimmed = std.mem.trim(u8, value, " ");
-        if (std.ascii.eqlIgnoreCase(trimmed, "close")) return false;
-        if (std.ascii.eqlIgnoreCase(trimmed, "keep-alive")) return true;
+fn readRequest(client: *ApiClient) !?ParsedRequest {
+    const parser = &client.parser;
+    const data = recvData(client);
+    if (parser.head_len == 0) {
+        _ = try parser.readHead(.request, data[parser.consumed..]);
+        if (parser.head_len == 0) return null;
+        try http_text.validateTransferEncoding(data[0..parser.head_len]);
+        if ((parser.remainingLength() orelse 0) > max_request_size - parser.head_len)
+            return error.RequestTooLarge;
     }
-    return std.mem.eql(u8, version, "HTTP/1.1");
+    // A handler can ask to be called again for the same request.
+    if (!parser.done) _ = try parser.readBody(data[parser.consumed..], client, requestBody);
+    if (!parser.done) return null;
+    const headers = data[0..parser.head_len];
+    return .{
+        .request = .{
+            .method = parser.method(),
+            .path = parser.target(headers),
+            .body = data[parser.head_len..][0..client.body_len],
+            .cookie_sid = auth.extractSidFromHeaders(headers),
+            .content_type = http_text.findHeader(headers, "content-type"),
+            .keep_alive = parser.keepAlive(),
+            .is_http_1_0 = parser.isHttp10(),
+        },
+        .consumed_len = parser.consumed,
+    };
 }
 
 fn defaultHandler(_: std.mem.Allocator, request: Request) Response {
@@ -1098,38 +1060,36 @@ test "every status that the API sends has a reason" {
     }
 }
 
-test "parse HTTP request" {
-    const data = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    const req = parseRequest(data).?;
-    try std.testing.expectEqualStrings("GET", req.request.method);
-    try std.testing.expectEqualStrings("/api/v2/app/webapiVersion", req.request.path);
-    try std.testing.expect(req.request.keep_alive);
+test "RPC parser keeps HTTP request fields intact at every split" {
+    const head = "POST /api/v2/torrents/add?x=y HTTP/1.1\r\n" ++
+        "Cookie: other=42; SID=abc\r\nContent-Type: multipart/form-data; boundary=abc\r\n" ++
+        "Connection: keep-alive, close\r\nContent-Length: 5\r\n\r\n";
+    const data = head ++ "hello";
+    for (0..data.len) |split| {
+        var client = ApiClient{ .recv_offset = split };
+        @memcpy(client.recv_inline[0..split], data[0..split]);
+        try std.testing.expect(try readRequest(&client) == null);
+        @memcpy(client.recv_inline[split..data.len], data[split..]);
+        client.recv_offset = data.len;
+        const req = (try readRequest(&client)).?.request;
+        try std.testing.expectEqualStrings("POST", req.method);
+        try std.testing.expectEqualStrings("/api/v2/torrents/add?x=y", req.path);
+        try std.testing.expectEqualStrings("abc", req.cookie_sid.?);
+        try std.testing.expectEqualStrings("multipart/form-data; boundary=abc", req.content_type.?);
+        try std.testing.expectEqualStrings("hello", req.body);
+        try std.testing.expect(!req.keep_alive);
+    }
 }
 
-test "parse POST request with body" {
-    const data = "POST /api/v2/torrents/add HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
-    const req = parseRequest(data).?;
-    try std.testing.expectEqualStrings("POST", req.request.method);
-    try std.testing.expectEqualStrings("/api/v2/torrents/add", req.request.path);
-    try std.testing.expectEqualStrings("hello", req.request.body);
-}
-
-test "parse request extracts content-type" {
-    const data = "POST /api/v2/torrents/add HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=abc\r\nContent-Length: 0\r\n\r\n";
-    const req = parseRequest(data).?;
-    try std.testing.expectEqualStrings("multipart/form-data; boundary=abc", req.request.content_type.?);
-}
-
-test "parse request without content-type" {
-    const data = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    const req = parseRequest(data).?;
-    try std.testing.expect(req.request.content_type == null);
-}
-
-test "parse request honors connection close" {
-    const data = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    const req = parseRequest(data).?;
-    try std.testing.expect(!req.request.keep_alive);
+test "parse HTTP request without fields" {
+    const data = "GET / HTTP/1.1\r\n\r\n";
+    var client = ApiClient{ .recv_offset = data.len };
+    @memcpy(client.recv_inline[0..data.len], data);
+    const req = (try readRequest(&client)).?.request;
+    try std.testing.expectEqualStrings("GET", req.method);
+    try std.testing.expectEqualStrings("/", req.path);
+    try std.testing.expect(req.content_type == null);
+    try std.testing.expect(req.keep_alive);
 }
 
 test "api server init and deinit" {

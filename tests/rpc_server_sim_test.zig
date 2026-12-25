@@ -175,6 +175,32 @@ test "a request stays whole when the next one has already come" {
     }
 }
 
+test "a chunked request keeps its body and the next request separate" {
+    const text = try echoed(&.{
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab",
+        "c\r\n2;foo=bar\r\nde\r\n0\r\nX: y\r\n\r\nGET /next HTTP/1.1\r\nConnection: close\r\n\r\n",
+    });
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\r\n\r\nabcdeHTTP/1.1 200") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "\r\n\r\n/next"));
+}
+
+test "ambiguous requests close the connection before dispatch" {
+    for ([_][]const u8{
+        "Content-Length: 0\r\nContent-Length: 0\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n",
+        "Content-Length : 0\r\n",
+    }) |fields| {
+        var buf: [256]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&buf, "POST /first HTTP/1.1\r\n{s}\r\nGET /next HTTP/1.1\r\nConnection: close\r\n\r\n", .{fields});
+        const text = try echoed(&.{wire});
+        defer testing.allocator.free(text);
+        try testing.expect(std.mem.startsWith(u8, text, "HTTP/1.1 400"));
+        try testing.expectEqual(1, std.mem.count(u8, text, "HTTP/1.1 "));
+    }
+}
+
 test "a request that comes during a large answer is answered next" {
     const part: [40_000]u8 = @splat('x');
     // The answer is in the receive buffer, and the next request begins behind it.

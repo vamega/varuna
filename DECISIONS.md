@@ -14,6 +14,12 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-25 — Share llhttp between the client and WebAPI
+
+Use the generated C release of llhttp 9.5.0 with its default checks. Zig pins the commit and package hash. The parser consumes slices in the event loop and pauses at headers and message boundaries. Varuna keeps responsibility for I/O, TLS, size limits, outgoing messages, body storage and connection reuse.
+
+Servers that send duplicate lengths, combine transfer coding with a length, or omit the blank line after the last chunk now fail. Keep both directions consistent and cover those cases in the [framing tests](progress-reports/2026-12-25-llhttp.md).
+
 ### 2026-12-24: The WebAPI Is Bound By Its Own Settings
 
 Context:

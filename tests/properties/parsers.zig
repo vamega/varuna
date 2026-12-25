@@ -172,9 +172,9 @@ test "any HTTP head is survived" {
     try survives(@src(), Head, struct {
         fn parse(_: Allocator, input: []const u8) !void {
             _ = http_text.contentLength(input) catch {};
-            _ = http_text.isChunked(input) catch {};
-            _ = varuna.io.http_parse.parseConnectionClose(input);
-            _ = try varuna.io.http_parse.parseResponse(input);
+            _ = http_text.validateTransferEncoding(input) catch {};
+            var parser: varuna.io.http_parser = .{};
+            _ = try parser.readHead(.response, input);
         }
     }.parse);
 }

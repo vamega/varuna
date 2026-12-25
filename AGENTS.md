@@ -201,6 +201,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 
 ## Key Docs
 - [First cleanup and library checks](progress-reports/2026-12-25-first-cleanup.md) - shared tests, peer properties, SHA-1, c-ares and HTTP parsers
+- [HTTP parsing with llhttp](progress-reports/2026-12-25-llhttp.md) - strict request and response framing, limits and tests
 - [docs/io-uring-syscalls.md](docs/io-uring-syscalls.md) - syscall reference and current io_uring coverage
 - [docs/future-features.md](docs/future-features.md) - deferred and follow-up work only, not a missing-feature inventory
 - [docs/utp-packet-pool-plan.md](docs/utp-packet-pool-plan.md) - uTP packet-pool, resend-limit, and high-speed transfer memory plan

@@ -32,6 +32,11 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        // Generated C distribution of llhttp 9.5.0. No Node toolchain at build time.
+        .llhttp = .{
+            .url = "git+https://github.com/nodejs/llhttp.git?ref=release/v9.5.0#ef74aca5c673d6f682214a63ec9f5d23aff977f4",
+            .hash = "N-V-__8AAP1eBgB2ftrV_ubQdCdeVcqbR9VUATaHLlCqCTb8",
+        },
         .toml = .{
             .url = "git+https://github.com/sam701/zig-toml?ref=zig-0.17#4a13e49ce7d19ac2df8b87962d9f23c0f5dd5bdd",
             .hash = "toml-0.3.0-bV14BRmkAQDSILPPyXc31aAXPtJa1Uh8Frug3i6InAUc",

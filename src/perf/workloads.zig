@@ -20,7 +20,7 @@ const rpc_scratch = varuna.rpc.scratch;
 const sync_mod = varuna.rpc.sync;
 const event_loop_mod = varuna.io.event_loop;
 const peer_handler = varuna.io.peer_handler;
-const http_parse = varuna.io.http_parse;
+const HttpParser = varuna.io.http_parser;
 const IoUring = linux.IoUring;
 const mse_mod = varuna.crypto.mse;
 const tracker_announce = varuna.tracker.announce;
@@ -1110,32 +1110,28 @@ fn connectLoopback(address: net.Address) !posix.fd_t {
     return fd;
 }
 
+/// The benchmark hashes the wire bytes, including the headers.
 fn readOneHttpResponse(fd: posix.fd_t, buffer: []u8) !usize {
-    var total: usize = 0;
-    var body_start: ?usize = null;
-    var content_length: ?usize = null;
-
-    while (total < buffer.len) {
-        const n = try posix.read(fd, buffer[total..]);
+    var parser: HttpParser = .{};
+    while (parser.consumed < buffer.len) {
+        const rest = buffer[parser.consumed..];
+        const n = try posix.read(fd, rest);
         if (n == 0) return error.UnexpectedEndOfStream;
-        total += n;
-
-        if (body_start == null) {
-            if (http_parse.findBodyStart(buffer[0..total])) |start| {
-                body_start = start;
-                content_length = http_parse.parseContentLength(buffer[0..start]);
-                if (content_length == null) return error.MissingContentLength;
-            }
+        var input = rest[0..n];
+        if (parser.head_len == 0) {
+            const used = try parser.readHead(.response, input);
+            if (parser.head_len == 0) continue;
+            const length = parser.remainingLength() orelse return error.MissingContentLength;
+            if (length > buffer.len - parser.head_len) return error.ResponseTooLarge;
+            input = input[used..];
         }
-
-        if (body_start) |start| {
-            const expected = start + (content_length orelse return error.MissingContentLength);
-            if (total >= expected) return expected;
-        }
+        _ = try parser.readBody(input, &parser, ignoreBody);
+        if (parser.done) return parser.consumed;
     }
-
     return error.ResponseTooLarge;
 }
+
+fn ignoreBody(_: *anyopaque, _: []const u8) !void {}
 
 fn isRetryableSocketError(err: anyerror) bool {
     return err == error.BrokenPipe or

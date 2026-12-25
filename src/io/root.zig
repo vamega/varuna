@@ -33,7 +33,7 @@ pub const utp_handler = @import("utp_handler.zig");
 pub const hasher = @import("hasher.zig");
 pub const worker_pool = @import("worker_pool.zig");
 pub const http_parse = @import("http_parse.zig");
-pub const http_chunked = @import("http_chunked.zig");
+pub const http_parser = @import("http_parser.zig");
 pub const http_executor = @import("http_executor.zig");
 pub const request_queue = @import("request_queue.zig");
 pub const metadata_handler = @import("metadata_handler.zig");
@@ -98,7 +98,7 @@ test {
     _ = event_loop;
     _ = hash_messages;
     _ = hasher;
-    _ = http_chunked;
+    _ = http_parser;
     _ = http_parse;
     _ = http_executor;
     _ = io_interface;

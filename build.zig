@@ -155,6 +155,11 @@ pub fn build(b: *std.Build) void {
     });
 
     addSqlite(b, varuna_mod, sqlite_mode);
+    const llhttp = b.dependency("llhttp", .{});
+    const llhttp_c = translateHeader(b, "llhttp", target, optimize);
+    llhttp_c.addIncludePath(llhttp.path("include"));
+    const http_bindings = llhttp_c.createModule();
+    addLlhttp(varuna_mod, llhttp, http_bindings);
 
     // ── c-ares linking (when dns=c-ares) ────────────────────
     if (dns_backend == .c_ares) {
@@ -1518,6 +1523,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         addSqlite(b, sim_varuna_mod, sqlite_mode);
+        addLlhttp(sim_varuna_mod, llhttp, http_bindings);
         const sim_daemon_exe = b.addExecutable(.{
             .name = "varuna-sim-daemon",
             .root_module = b.createModule(.{
@@ -2013,6 +2019,15 @@ const DnsBackend = enum {
     /// non-executor callers that still expect the threadpool-compatible shape.
     custom,
 };
+
+fn addLlhttp(mod: *std.Build.Module, dep: *std.Build.Dependency, bindings: *std.Build.Module) void {
+    mod.addImport("llhttp_c", bindings);
+    mod.addIncludePath(dep.path("include"));
+    mod.addCSourceFiles(.{
+        .root = dep.path("src"),
+        .files = &.{ "llhttp.c", "http.c", "api.c" },
+    });
+}
 
 /// Zig declarations for `src/c_headers/<name>.h`, made from the headers of the target.
 fn translateHeader(

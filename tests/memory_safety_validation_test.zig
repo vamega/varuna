@@ -408,19 +408,21 @@ test "memory safety validation: RPC Content-Length overflow returns request too 
     try std.testing.expect(std.mem.startsWith(u8, response_buf[0..n], "HTTP/1.1 413"));
 }
 
-test "memory safety validation: HTTP executor Content-Length arithmetic rejects overflowing response size" {
-    var response_buf: [128]u8 = undefined;
-    const response = try std.fmt.bufPrint(
-        &response_buf,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-        .{std.math.maxInt(usize)},
-    );
+test "memory safety validation: HTTP executor rejects overflowing and truncated lengths" {
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: ";
+    var parser: varuna.io.http_parser = .{};
+    try std.testing.expectError(error.InvalidHttpMessage, parser.readHead(.response, head ++ "18446744073709551616\r\n\r\n"));
 
-    const body_start = varuna.io.http_parse.findBodyStart(response).?;
-    const content_length = varuna.io.http_parse.parseContentLength(response[0..body_start]).?;
-
-    try std.testing.expectEqual(std.math.maxInt(usize), content_length);
-    try std.testing.expect(varuna.io.http_parse.bodyEndOffset(body_start, content_length) == null);
+    // A representable length can still overflow if added to the head size.
+    // llhttp counts down as the bytes arrive, even at the u64 limit.
+    parser = .{};
+    _ = try parser.readHead(.response, head ++ "18446744073709551615\r\n\r\n");
+    const discard = struct {
+        fn write(_: *anyopaque, _: []const u8) !void {}
+    }.write;
+    _ = try parser.readBody("abc", &parser, discard);
+    try std.testing.expectEqual(std.math.maxInt(u64) - 3, parser.remainingLength().?);
+    try std.testing.expectError(error.UnexpectedEndOfStream, parser.finish());
 }
 
 test "memory safety validation: storage sync partial submit drains live pending completion" {

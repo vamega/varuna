@@ -27,16 +27,6 @@ pub const Request = struct {
     user_agent: []const u8 = "varuna/0.1",
 };
 
-pub const ParsedResponse = struct {
-    status: u16,
-    headers: []const u8,
-    body: []const u8,
-
-    pub fn headerValue(self: ParsedResponse, name: []const u8) ?[]const u8 {
-        return http_text.findHeader(self.headers, name);
-    }
-};
-
 /// Rejects a value that could end its line early and so add a header, or
 /// split the request line. Every request that varuna sends is written here.
 fn validateRequest(request: Request) error{InvalidRequest}!void {
@@ -100,84 +90,6 @@ pub fn parseUrl(text: []const u8) error{InvalidUrl}!ParsedUrl {
         .path = url.target,
         .is_https = url.scheme == .https,
     };
-}
-
-// ── HTTP response parsing ─────────────────────────────────
-//
-// Pure functions for parsing HTTP/1.1 response headers and status lines.
-// Used by HttpExecutor plus parser-focused tests and benchmarks.
-
-/// Find the start of the HTTP response body (after the \r\n\r\n separator).
-pub fn findBodyStart(data: []const u8) ?usize {
-    const sep = "\r\n\r\n";
-    if (std.mem.indexOf(u8, data, sep)) |pos| {
-        return pos + sep.len;
-    }
-    return null;
-}
-
-/// Null for a missing length and for a bad one. New code should use
-/// `http_text.contentLength`, which tells them apart.
-pub fn parseContentLength(headers: []const u8) ?usize {
-    const length = http_text.contentLength(headers) catch return null;
-    return std.math.cast(usize, length orelse return null);
-}
-
-pub fn bodyEndOffset(body_start: usize, content_length: usize) ?usize {
-    return std.math.add(usize, body_start, content_length) catch null;
-}
-
-/// Check if the Connection header is set to "close".
-pub fn parseConnectionClose(headers: []const u8) bool {
-    const value = http_text.findHeader(headers, "connection") orelse return false;
-    return std.ascii.eqlIgnoreCase(value, "close");
-}
-
-/// Parse the HTTP status code from the response status line.
-pub fn parseStatusCode(data: []const u8) ?u16 {
-    if (data.len < 12) return null;
-    if (!std.mem.startsWith(u8, data, "HTTP/")) return null;
-    const space1 = std.mem.indexOfScalar(u8, data, ' ') orelse return null;
-    if (space1 + 4 > data.len) return null;
-    return std.fmt.parseInt(u16, data[space1 + 1 .. space1 + 4], 10) catch null;
-}
-
-pub fn parseResponse(data: []const u8) !ParsedResponse {
-    const body_start = findBodyStart(data) orelse return error.IncompleteResponse;
-    const status = parseStatusCode(data) orelse return error.InvalidStatusLine;
-    return .{
-        .status = status,
-        .headers = data[0..body_start],
-        .body = data[body_start..],
-    };
-}
-
-test "parseStatusCode" {
-    try std.testing.expectEqual(@as(?u16, 200), parseStatusCode("HTTP/1.1 200 OK\r\n"));
-    try std.testing.expectEqual(@as(?u16, 404), parseStatusCode("HTTP/1.1 404 Not Found\r\n"));
-    try std.testing.expectEqual(@as(?u16, null), parseStatusCode("garbage"));
-}
-
-test "a status line that ends before the code has none" {
-    // The first space comes late, and the text ends right after it.
-    const text = "HTTP/1.1\r\n\r\n 200";
-    for (12..text.len) |len| try std.testing.expectEqual(null, parseStatusCode(text[0..len]));
-    try std.testing.expectEqual(200, parseStatusCode(text));
-}
-
-test "findBodyStart" {
-    try std.testing.expectEqual(@as(?usize, 19), findBodyStart("HTTP/1.1 200 OK\r\n\r\nbody"));
-    try std.testing.expectEqual(@as(?usize, null), findBodyStart("no separator"));
-}
-
-test "parseContentLength" {
-    const headers = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n";
-    try std.testing.expectEqual(@as(?usize, 42), parseContentLength(headers));
-}
-
-test "parseConnectionClose" {
-    try std.testing.expect(parseConnectionClose("HTTP/1.1 200 OK\r\nConnection: close\r\n"));
-    try std.testing.expect(!parseConnectionClose("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n"));
 }
 
 test "appendRequest includes method body content type cookie and custom headers" {
@@ -335,17 +247,4 @@ test "no accepted URL changes the lines of a request" {
     }
     // The mutations must leave enough URLs that parse.
     try std.testing.expect(accepted > 2000);
-}
-
-test "parseResponse returns status headers and complete body" {
-    const raw = "HTTP/1.1 403 Forbidden\r\n" ++
-        "Content-Type: text/plain\r\n" ++
-        "Content-Length: 9\r\n" ++
-        "\r\n" ++
-        "Forbidden";
-
-    const parsed = try parseResponse(raw);
-    try std.testing.expectEqual(@as(u16, 403), parsed.status);
-    try std.testing.expectEqualStrings("Forbidden", parsed.body);
-    try std.testing.expectEqualStrings("text/plain", parsed.headerValue("content-type").?);
 }

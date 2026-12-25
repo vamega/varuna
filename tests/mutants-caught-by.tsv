@@ -14,6 +14,7 @@ api-client-asks-all-addresses	src.root	config.test.the WebAPI settings take one 
 api-client-asks-the-first-address	src.root	config.test.the WebAPI settings take one string or a list
 api-device-only-means-loopback-address	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
 api-device-setting-of-one-string-lost	src.root	config.test.the WebAPI settings take one string or a list
+api-forgets-chunk-framing	tests.all	rpc_server_sim_test.test.a chunked request keeps its body and the next request separate
 api-later-listener-does-not-accept	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
 api-link-local-without-interface	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
 api-listens-on-all-addresses	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
@@ -83,7 +84,6 @@ carrier-network-is-public	src.root	net.address.test.local addresses are known in
 checked-piece-checked-again	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
 checking-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 choking-peer-keeps-piece	tests.all	peer_rules_test.test.a peer that waits gets the block of one that leaves or chokes us
-chunk-ends-with-its-piece	src.root	io.http_chunked.test.chunked bodies decode the same however they are split
 cidr-prefix-too-long	tests.properties.all	bans.test.any filter file and any list of bans is survived
 cleared-setting-comes-back	tests.all	restore_test.test.a setting that is cleared while a new torrent starts stays cleared
 closed-peer-dialed-late	src.root	io.event_loop.test.a peer that closes the connection is dialed again after 30 seconds
@@ -198,8 +198,12 @@ have-not-counted	tests.all	peer_rules_test.test.availability is the number of co
 have-not-told-to-super-seeder	tests.all	peer_rules_test.test.super-seeding shows two pieces at a time, whoever opened the connection
 header-received-alone	tests.all	peer_rules_test.test.a stream of messages needs one receive for each
 host-header-without-brackets	src.root	net.url.test.Url.parse splits valid URLs
+http-accepts-truncated-chunks	tests.properties.all	fragments.test.HTTP rejects conflicting framing and truncated chunks in any pieces
+http-allows-length-with-chunks	tests.properties.all	fragments.test.HTTP rejects conflicting framing and truncated chunks in any pieces
 http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer means the same in any pieces
-http-status-past-the-end	src.root	io.http_parse.test.a status line that ends before the code has none
+http-consumes-next-message	tests.properties.all	fragments.test.HTTP chunked messages end exactly after the trailers in any pieces
+http-pools-surplus	tests.all	executor_lifetime_test.test.response bodies are decoded, bounded and checked
+http-trailers-without-limit	src.root	io.http_parser.test.HTTP chunk extensions and trailers are bounded across reads
 hybrid-added-twice	tests.all	restore_test.test.a link with only a v2 hash becomes a torrent that keeps this hash
 hybrid-download-checks-v1-only	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 hybrid-end-padding-not-checked	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
@@ -282,7 +286,7 @@ multipart-end-not-bounded	src.root	rpc.multipart.test.multipart parser handles t
 new-tracker-disturbs-the-others	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 new-tracker-moves-the-round	tests.all	magnet_test.test.a new tracker that fails does not change when the others are asked
 next-header-forgotten	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken
-next-request-over-this-one	tests.properties.all	fragments.test.requests to the API are answered the same in any pieces
+next-request-over-this-one	tests.all	rpc_server_sim_test.test.a request stays whole when the next one has already come
 no-completed-after-recheck	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 no-padding-at-the-end	src.root	torrent.create.test.a torrent has padding only when it was asked for and has several files
 no-room-for-next-header	tests.properties.all	fragments.test.what a peer says means the same in any pieces

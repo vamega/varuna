@@ -63,7 +63,7 @@ pub const HeaderIterator = struct {
     lines: std.mem.SplitIterator(u8, .sequence),
 
     pub fn init(headers: []const u8) HeaderIterator {
-        return .{ .lines = std.mem.splitSequence(u8, headers, "\r\n") };
+        return .{ .lines = std.mem.splitSequence(u8, std.mem.trimStart(u8, headers, "\r\n"), "\r\n") };
     }
 
     pub fn next(self: *HeaderIterator) ?Header {
@@ -89,7 +89,7 @@ pub fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {
 }
 
 /// Null only when there is no Content-Length. A value that is not plain
-/// decimal digits, or two values that differ, is an error.
+/// decimal digits, or a repeated field, is an error.
 pub fn contentLength(headers: []const u8) error{InvalidContentLength}!?u64 {
     var found: ?u64 = null;
     var it = HeaderIterator.init(headers);
@@ -98,47 +98,33 @@ pub fn contentLength(headers: []const u8) error{InvalidContentLength}!?u64 {
         // parseInt also accepts a sign and underscores.
         for (header.value) |c| if (!std.ascii.isDigit(c)) return error.InvalidContentLength;
         const value = std.fmt.parseInt(u64, header.value, 10) catch return error.InvalidContentLength;
-        if (found) |previous| if (previous != value) return error.InvalidContentLength;
+        if (found != null) return error.InvalidContentLength;
         found = value;
     }
     return found;
 }
 
-/// True if the body is chunked, false if its coding needs no decoding.
-pub fn isChunked(headers: []const u8) error{UnsupportedTransferEncoding}!bool {
-    var chunked = false;
+/// llhttp decodes chunk framing. We have no decoder for other transfer
+/// codings, including ones applied before chunking.
+pub fn validateTransferEncoding(headers: []const u8) error{UnsupportedTransferEncoding}!void {
     var it = HeaderIterator.init(headers);
+    var seen = false;
     while (it.next()) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) continue;
-        var codings = std.mem.splitScalar(u8, header.value, ',');
-        while (codings.next()) |raw| {
-            const coding = std.mem.trim(u8, raw, " \t");
-            if (coding.len == 0 or std.ascii.eqlIgnoreCase(coding, "identity")) continue;
-            // Chunked must be the last coding, and we know no other.
-            if (chunked or !std.ascii.eqlIgnoreCase(coding, "chunked")) return error.UnsupportedTransferEncoding;
-            chunked = true;
-        }
+        if (seen or !std.ascii.eqlIgnoreCase(header.value, "chunked")) return error.UnsupportedTransferEncoding;
+        seen = true;
     }
-    return chunked;
 }
 
 const testing = std.testing;
 
-test "isChunked accepts only the coding that we can decode" {
-    for ([_]struct { []const u8, error{UnsupportedTransferEncoding}!bool }{
-        .{ "", false },
-        .{ "Transfer-Encoding: identity\r\n", false },
-        .{ "TRANSFER-encoding:\tChunked \r\n", true },
-        .{ "Transfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n", true },
-        .{ "Transfer-Encoding: gzip, chunked\r\n", error.UnsupportedTransferEncoding },
-        .{ "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n", error.UnsupportedTransferEncoding },
-        .{ "Transfer-Encoding: chunked, chunked\r\n", error.UnsupportedTransferEncoding },
-        .{ "Transfer-Encoding: xchunked\r\n", error.UnsupportedTransferEncoding },
-        .{ "\r\nTransfer-Encoding: chunked\r\n", false },
-    }) |case| {
+test "accepts only the transfer coding that we can decode" {
+    try validateTransferEncoding("HTTP/1.1 200 OK\r\n\r\n");
+    try validateTransferEncoding("TRANSFER-encoding:\tChunked \r\n");
+    for ([_][]const u8{ "identity", "gzip, chunked", "chunked\r\nTransfer-Encoding: gzip", "chunked, chunked", "xchunked" }) |coding| {
         var buf: [128]u8 = undefined;
-        const headers = try std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\n{s}\r\n", .{case[0]});
-        try testing.expectEqualDeep(case[1], isChunked(headers));
+        const headers = try std.fmt.bufPrint(&buf, "Transfer-Encoding: {s}\r\n", .{coding});
+        try testing.expectError(error.UnsupportedTransferEncoding, validateTransferEncoding(headers));
     }
 }
 
@@ -201,7 +187,7 @@ test "findHeader has one trim rule and stops before the body" {
 test "contentLength tells a bad length from no length" {
     try testing.expectEqual(null, contentLength("HTTP/1.1 200 OK\r\nX: 1\r\n\r\n"));
     try testing.expectEqual(42, contentLength("content-length:\t42 \r\n"));
-    try testing.expectEqual(7, contentLength("Content-Length: 7\r\nContent-Length: 7\r\n"));
+    try testing.expectError(error.InvalidContentLength, contentLength("Content-Length: 7\r\nContent-Length: 7\r\n"));
     for ([_][]const u8{ "", "-1", "+1", "1_0", "1 0", "0x10", "7,7", "18446744073709551616" }) |bad| {
         var buf: [64]u8 = undefined;
         const headers = try std.fmt.bufPrint(&buf, "Content-Length: {s}\r\n", .{bad});

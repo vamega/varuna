@@ -277,9 +277,6 @@ test "a request on a pooled connection that the server closed is sent once more"
 test "response bodies are decoded, bounded and checked" {
     const server = try Server.init(posix.SOCK.STREAM);
     defer server.deinit();
-    var io: backend.RealIO = undefined;
-    const h = try initHttp(&io);
-    defer h.deinit();
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{server.port});
 
@@ -296,12 +293,19 @@ test "response bodies are decoded, bounded and checked" {
         }
     };
     const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
-    const Case = struct { reply: []const u8, body: []const u8 = "", err: ?anyerror = null, reused: bool = false };
+    const Case = struct { reply: []const u8, body: []const u8 = "", err: ?anyerror = null, reused: bool = false, method: []const u8 = "GET" };
     for ([_]Case{
         .{ .reply = chunked ++ "\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\nT: 1\r\n\r\n", .body = "abcde", .reused = true },
         .{ .reply = chunked ++ "\r\n3\r\nabc\r\n0\r\n\r\nHTTP/1.1 666 No", .body = "abc" },
-        .{ .reply = chunked ++ "Content-Length: 1\r\n\r\n3\r\nabc\r\n0\r\n\r\n", .body = "abc" },
-        .{ .reply = chunked ++ "\r\n3\r\nabc\r\n0\r\n", .body = "abc" },
+        .{ .reply = chunked ++ "Content-Length: 1\r\n\r\n3\r\nabc\r\n0\r\n\r\n", .err = error.InvalidHttpMessage },
+        .{ .reply = chunked ++ "\r\n3\r\nabc\r\n0\r\n", .err = error.UnexpectedEndOfStream },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc", .err = error.InvalidHttpMessage },
+        .{ .reply = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", .body = "abc", .reused = true },
+        .{ .reply = "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nabc", .body = "abc" },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n", .method = "HEAD", .reused = true },
+        .{ .reply = "HTTP/1.1 204 No Content\r\n\r\n", .reused = true },
+        .{ .reply = "HTTP/1.1 304 Not Modified\r\nContent-Length: 45\r\n\r\n", .reused = true },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive, close\r\n\r\nx", .body = "x" },
         .{ .reply = chunked ++ "\r\n5\r\nabc", .err = error.UnexpectedEndOfStream },
         .{ .reply = chunked ++ "\r\n3\r\nabcde\r\n0\r\n\r\n", .err = error.InvalidChunkedBody },
         .{ .reply = chunked ++ "\r\n11111111111111111\r\n", .err = error.InvalidChunkedBody },
@@ -313,8 +317,14 @@ test "response bodies are decoded, bounded and checked" {
         var target: [8]u8 = @splat('-');
         // The same reply, for a body in memory and for one in the buffer of the caller.
         for ([_]?[]u8{ null, &target }) |into| {
+            // Every case expects a fresh accept. A previous response can
+            // leave a pooled socket that the test server has already closed.
+            var io: backend.RealIO = undefined;
+            const h = try initHttp(&io);
+            defer h.deinit();
             var capture = Capture{};
             var job = httpJob(&capture.outcome, url, into);
+            try job.setMethodOn(case.method);
             job.context = &capture;
             job.on_complete = Capture.done;
             _ = try h.executor.submit(job);
@@ -324,17 +334,20 @@ test "response bodies are decoded, bounded and checked" {
             _ = std.c.shutdown(conn, std.posix.SHUT.WR);
             try capture.outcome.wait(h);
             try testing.expectEqual(case.err, capture.outcome.err);
-            if (case.err != null) continue;
-            const got = if (into != null) target[0..case.body.len] else capture.body[0..capture.len];
-            try testing.expectEqualStrings(case.body, got);
             var pooled: u32 = 0;
             for (h.executor.pool.entries) |entry| pooled += @intFromBool(entry.fd >= 0);
             try testing.expectEqual(@intFromBool(case.reused), pooled);
+            if (case.err != null) continue;
+            const got = if (into != null) target[0..case.body.len] else capture.body[0..capture.len];
+            try testing.expectEqualStrings(case.body, got);
         }
         if (case.err == null) try testing.expectEqual(@as(u8, '-'), target[case.body.len]);
     }
 
     // A server that never stops does not fill the memory.
+    var io: backend.RealIO = undefined;
+    const h = try initHttp(&io);
+    defer h.deinit();
     var capture = Outcome{};
     _ = try h.executor.submit(httpJob(&capture, url, null));
     const conn = try h.acceptRequest(server);

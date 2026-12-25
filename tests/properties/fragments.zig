@@ -51,41 +51,78 @@ const chunk_words = [_][]const u8{
 
 // ── HTTP ──────────────────────────────────────────────────────
 
-const Decoded = struct { body: std.ArrayList(u8) = .empty, taken: usize = 0, state: enum { more, done, invalid } = .more };
+const Parser = varuna.io.http_parser;
+const Message = struct {
+    parser: Parser = .{},
+    bytes: [512]u8 = undefined,
+    len: usize = 0,
 
-test "a chunked body decodes the same in any pieces" {
+    fn write(context: *anyopaque, data: []const u8) !void {
+        const self: *Message = @ptrCast(@alignCast(context));
+        @memcpy(self.bytes[self.len..][0..data.len], data);
+        self.len += data.len;
+    }
+
+    fn parse(self: *Message, kind: Parser.Kind, text: []const u8, sizes: []const usize) !void {
+        var pieces = Pieces{ .rest = text, .sizes = sizes };
+        while (pieces.next()) |piece| {
+            const head = if (self.parser.head_len == 0) try self.parser.readHead(kind, piece) else 0;
+            if (self.parser.head_len == 0) continue;
+            _ = try self.parser.readBody(piece[head..], self, write);
+            if (self.parser.done) return;
+        }
+        try self.parser.finish();
+    }
+};
+
+test "HTTP chunked messages end exactly after the trailers in any pieces" {
     try harness.check(@src(), struct {
         fn property(tc: *TestCase) !void {
-            const text = try words(tc, &chunk_words, 12);
-            try harness.call(tc, 1 << 16, same, .{ tc, text, try tc.draw(Sizes{}) });
+            const sizes = try tc.draw(Sizes{});
+            const kind = try tc.draw(gen.sampledFrom(Parser.Kind, &.{ .request, .response }));
+            const start = if (kind == .request) "POST /a?b=c HTTP/1.1\r\n" else "HTTP/1.1 206 Partial Content\r\n";
+            const body = try tc.draw(gen.bytes(.{ .min_size = 1, .max_size = 400 }));
+            const head = inputs.concat(tc, &.{ start, "Transfer-Encoding: chunked\r\n\r\n" });
+            const tail = try tc.draw(gen.sampledFrom([]const u8, &.{ "\r\n", "X: y\r\nY: z\r\n\r\n" }));
+            var buf: [640]u8 = undefined;
+            const text = try std.fmt.bufPrint(&buf, "{s}{x};foo=1\r\n{s}\r\n2\r\nXY\r\n0\r\n{s}next", .{ head, body.len, body, tail });
+            var message: Message = .{};
+            try message.parse(kind, text, sizes);
+            try tc.expectEqual(head.len, message.parser.head_len);
+            try tc.expectEqual(text.len - 4, message.parser.consumed);
+            try tc.expectEqualSlices(u8, inputs.concat(tc, &.{ body, "XY" }), message.bytes[0..message.len]);
+            try std.testing.expect(message.parser.keepAlive());
+            if (kind == .request) {
+                try tc.expectEqualSlices(u8, "POST", message.parser.method());
+                try tc.expectEqualSlices(u8, "/a?b=c", message.parser.target(head));
+            } else try tc.expectEqual(@as(u16, 206), message.parser.status());
         }
-        fn same(a: Allocator, tc: *TestCase, text: []const u8, sizes: []const usize) !void {
-            var whole = try decode(a, text, &.{});
-            defer whole.body.deinit(a);
-            var split = try decode(a, text, sizes);
-            defer split.body.deinit(a);
-            try tc.expectEqualSlices(u8, whole.body.items, split.body.items);
-            try tc.expectEqual(whole.state, split.state);
-            if (whole.state == .done) try tc.expectEqual(whole.taken, split.taken);
-        }
-        fn decode(a: Allocator, text: []const u8, sizes: []const usize) !Decoded {
-            var decoder: varuna.io.http_chunked.ChunkedDecoder = .{};
-            var result: Decoded = .{};
-            errdefer result.body.deinit(a);
-            var pieces: Pieces = .{ .rest = text, .sizes = sizes };
-            while (pieces.next()) |piece| {
-                var input = piece;
-                while (true) {
-                    const run = decoder.next(&input) catch {
-                        result.state = .invalid;
-                        return result;
-                    } orelse break;
-                    try result.body.appendSlice(a, run);
-                }
-                result.taken += piece.len - input.len;
-            }
-            if (decoder.state == .done) result.state = .done;
-            return result;
+    }.property);
+}
+
+test "HTTP rejects conflicting framing and truncated chunks in any pieces" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const sizes = try tc.draw(Sizes{});
+            const kind = try tc.draw(gen.sampledFrom(Parser.Kind, &.{ .request, .response }));
+            const start = if (kind == .request) "POST / HTTP/1.1\r\n" else "HTTP/1.1 200 OK\r\n";
+            const length = "Content-Length: 3\r\n";
+            const chunked = "Transfer-Encoding: chunked\r\n";
+            const invalid = try tc.draw(gen.sampledFrom([]const u8, &.{
+                length ++ length ++ "\r\nabc",
+                length ++ "Content-Length: 4\r\n\r\nabcd",
+                length ++ chunked ++ "\r\n3\r\nabc\r\n0\r\n\r\n",
+                chunked ++ length ++ "\r\n3\r\nabc\r\n0\r\n\r\n",
+            }));
+            var bad: Message = .{};
+            try std.testing.expectError(error.InvalidHttpMessage, bad.parse(kind, inputs.concat(tc, &.{ start, invalid }), sizes));
+
+            const end = "0\r\nX: y\r\n\r\n";
+            const cut = try tc.draw(gen.integers(usize, .{ .max = end.len - 1 }));
+            var short: Message = .{};
+            try std.testing.expectError(error.UnexpectedEndOfStream, short.parse(kind, inputs.concat(tc, &.{
+                start, chunked, "\r\n3\r\nabc\r\n", end[0..cut],
+            }), sizes));
         }
     }.property);
 }
@@ -214,10 +251,11 @@ test "requests to the API are answered the same in any pieces" {
     try harness.checkSlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const text = try words(tc, &.{
-                "GET /a HTTP/1.1\r\n\r\n",                                "POST /b?c HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
-                "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",            "POST / HTTP/1.1\r\nCookie: SID=x\r\nContent-Type: a/b\r\nContent-Length: 0\r\n\r\n",
-                "GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",           "GET / HTTP/1.0\r\n\r\n",
-                "POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n", "\r\n",
+                "GET /a HTTP/1.1\r\n\r\n",                                                                "POST /b?c HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
+                "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",                                            "POST / HTTP/1.1\r\nCookie: SID=x\r\nContent-Type: a/b\r\nContent-Length: 0\r\n\r\n",
+                "GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",                                           "GET / HTTP/1.0\r\n\r\n",
+                "POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n",                                 "\r\n",
+                "POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX: y\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
                 "x",
             }, 5);
             try harness.call(tc, 32 << 20, same, .{ tc, text, try tc.draw(Sizes{}) });
