@@ -2274,6 +2274,7 @@ test {
     _ = Shell;
     _ = harness;
     _ = swarm_scenarios;
+    _ = @import("bind_settings.zig");
     _ = @import("checks.zig");
     _ = tiny_tracker;
     _ = @import("syscall_policy.zig");

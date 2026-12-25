@@ -2656,6 +2656,24 @@
         .new = "null,\n                &slot.opening,",
     },
     .{
+        .name = "bind-tracker-ignores-connect",
+        .file = "src/automation/bind_settings.zig",
+        .old = "if (data.len < 16) return null;",
+        .new = "if (data.len <= 16) return null;",
+    },
+    .{
+        .name = "bind-udp-retry-counts-as-announce",
+        .file = "src/automation/bind_settings.zig",
+        .old = "const hash = self.udp_hash orelse return false;",
+        .new = "const hash = self.udp_hash orelse return true;",
+    },
+    .{
+        .name = "bind-old-udp-announce-counts",
+        .file = "src/automation/bind_settings.zig",
+        .old = "for (hashes) |expected| if (std.mem.eql(u8, &hash, &expected)) return true;",
+        .new = "if (hashes.len != 0 and hash.len != 0) return true;",
+    },
+    .{
         .name = "bind-forgotten-for-udp-trackers",
         .file = "src/tracker/udp_executor.zig",
         .old = "self.source,\n                &slot.opening,",

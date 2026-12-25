@@ -61,10 +61,13 @@ bind-forgotten-for-utp-and-dht	tests.all	bound_socket_test.test.the listeners us
 bind-listeners-on-all-addresses	tests.all	bound_socket_test.test.the listeners use the address and the interface of the user
 bind-mapped-address-contacted	tests.all	bound_socket_test.test.nothing is sent to the family that the address does not have
 bind-mapped-address-on-ip4-socket	tests.all	bound_socket_test.test.uTP and the DHT leave out the other family
+bind-old-udp-announce-counts	src.automation.main	bind_settings.test.binding witness answers UDP connects and requires a current batch announce
 bind-other-family-contacted	src.root	io.dns.test.choose prefers an address that the bind address can reach
 bind-peers-punished-for-our-trouble	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
 bind-tcp-listener-not-retried	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-tracker-ignores-connect	src.automation.main	bind_settings.test.binding witness answers UDP connects and requires a current batch announce
 bind-udp-listener-not-retried	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
+bind-udp-retry-counts-as-announce	src.automation.main	bind_settings.test.binding witness answers UDP connects and requires a current batch announce
 bind-udp-socket-without-ip4	tests.all	bound_socket_test.test.a real socket is bound, or the real error is understood
 bind-utp-peers-outlive-the-socket	tests.all	bound_socket_test.test.peers over uTP do not outlive the socket
 bind-without-the-address	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
