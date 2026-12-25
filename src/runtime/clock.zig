@@ -94,6 +94,15 @@ pub const Clock = union(enum) {
         };
     }
 
+    /// Elapsed time within this process, independent of wall-clock adjustments.
+    pub fn monotonicMs(self: Clock) i64 {
+        if (comptime sim != null) return self.nowMs();
+        return switch (self) {
+            .real => std.Io.Timestamp.now(processIo(), .awake).toMilliseconds(),
+            .sim => self.nowMs(),
+        };
+    }
+
     /// Wall-clock nanoseconds since the epoch. See file header for the
     /// `u64` width rationale.
     pub fn nowNs(self: Clock) u64 {

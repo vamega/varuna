@@ -2514,6 +2514,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// Determine what action (if any) should be taken for a single torrent
         /// based on its effective share limits.
         fn checkTorrentShareLimit(self: *const Self, session: *const TorrentSession, stats: Stats) ShareLimitAction {
+            // Forced seeds still accrue time, but qBittorrent exempts them
+            // from automatic actions until force start is turned off.
+            if (session.force_start) return .none;
             const effective_ratio = self.effectiveRatioLimit(session);
             const effective_seeding_time = self.effectiveSeedingTimeLimit(session);
 
@@ -2523,11 +2526,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
 
             // Check seeding time limit (compare seconds vs minutes)
-            if (effective_seeding_time >= 0 and stats.seeding_time > 0) {
-                const limit_secs = effective_seeding_time * 60;
-                if (stats.seeding_time >= limit_secs) {
-                    return if (self.max_ratio_act == 1) .remove else .pause;
-                }
+            if (effective_seeding_time >= 0 and @divTrunc(stats.seeding_time, std.time.s_per_min) >= effective_seeding_time) {
+                return if (self.max_ratio_act == 1) .remove else .pause;
             }
 
             return .none;
@@ -2599,6 +2599,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
                 if (session.state != .downloading and session.state != .seeding) continue;
                 session.noteActivity();
+                if (session.state == .seeding) session.saveSeedingTime(.periodic);
                 session.persistNewCompletions();
                 session.flushResume();
                 if (requests < tracker_requests_max) requests += @intFromBool(session.maybeAnnounce());
@@ -2629,6 +2630,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const session = entry.*;
                 session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
                 if (session.state != .downloading and session.state != .seeding) continue;
+                if (session.state == .seeding) session.saveSeedingTime(.now);
                 session.persistNewCompletions();
                 session.flushResume();
             }
@@ -3691,6 +3693,15 @@ test "checkTorrentShareLimit seeding time enforcement" {
 
     // Seeding time above limit
     stats.seeding_time = 90 * 60;
+    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+
+    session.force_start = true;
+    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    session.force_start = false;
+    session.seeding_time_limit = std.math.maxInt(i64);
+    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    session.seeding_time_limit = 0;
+    stats.seeding_time = 0;
     try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
 }
 

@@ -361,6 +361,64 @@ test "a torrent comes back with all its settings and seeds without a check" {
     try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "data"));
 }
 
+test "seeding time excludes pauses, checks and downtime when enforcing a limit" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "timed");
+    const hash = &content.hex;
+    const start = varuna.runtime.Clock.realClock().now();
+    var daemon = try Daemon.start(&world);
+    daemon.el.clock = .simAtSecs(start);
+    try daemon.addSeed(&world, content, "data", .{ .seeding_time_limit = 1 });
+    daemon.el.clock.advanceMs(12_500);
+    try daemon.sm.pauseTorrent(hash);
+    daemon.el.clock.advanceSecs(3600);
+    try testing.expectEqual(12, (try daemon.sm.getStats(hash)).seeding_time);
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    daemon.el.clock.advanceMs(7500);
+    try daemon.sm.forceRecheck(hash);
+    daemon.el.clock.advanceSecs(120);
+    try daemon.settle();
+    try testing.expectEqual(20, (try daemon.sm.getStats(hash)).seeding_time);
+    daemon.el.clock.advanceSecs(10);
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.el.clock = .simAtSecs(start + 86400);
+    try daemon.settle();
+    const restored = try daemon.sm.getStats(hash);
+    try testing.expectEqual(start, restored.completion_on);
+    try testing.expectEqual(30, restored.seeding_time);
+    try testing.expectEqual(0, daemon.sm.checkShareLimits());
+    daemon.el.clock.advanceSecs(30);
+    try testing.expectEqual(1, daemon.sm.checkShareLimits());
+    try testing.expectEqual(.paused, (try daemon.sm.getStats(hash)).state);
+    try testing.expectEqual(60, (try daemon.sm.getStats(hash)).seeding_time);
+}
+
+test "seeding time checkpoints idle seeds before a crash" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "idle");
+    var daemon = try Daemon.start(&world);
+    daemon.el.clock = .simAtSecs(varuna.runtime.Clock.realClock().now());
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.sm.tickActiveSessions();
+    daemon.el.clock.advanceSecs(300);
+    daemon.sm.tickActiveSessions();
+    daemon.sm.store_writer.?.flush();
+    daemon.el.clock.advanceSecs(2);
+    daemon.kill();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.el.clock = .simAtSecs(varuna.runtime.Clock.realClock().now() + 86400);
+    try daemon.settle();
+    try testing.expectEqual(300, (try daemon.sm.getStats(&content.hex)).seeding_time);
+}
+
 test "stopped, running and forced torrents, magnet links and the queue come back" {
     var world = try World.init();
     defer world.deinit();

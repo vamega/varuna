@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "seeding-time-includes-stops",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "return @divTrunc(self.seedingMs(), std.time.ms_per_s);",
+        .new = "return if (self.seeding_since_ms != null) @max(0, self.seedingClock().now() - self.completion_on) else @divTrunc(self.seeded_ms, std.time.ms_per_s);",
+    },
+    .{
         .name = "hash-always-valid",
         .file = "src/storage/verify.zig",
         .old = "break :right std.mem.eql(u8, &actual, &expected.expected_hash);",

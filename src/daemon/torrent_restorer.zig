@@ -389,7 +389,8 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                 "ratio_limit",   "seeding_time_limit", "dht_searched_on",
             }) |field| @field(session, field) = @field(saved, field);
             session.completion_on = saved.completed_on;
-            session.stopped_seeding_time = saved.seeding_time;
+            session.seeded_ms = @max(0, saved.seeding_time) *| std.time.ms_per_s;
+            session.saved_seeding_time = saved.seeding_time;
             try applyLabels(session, saved.category, saved.tags);
             session.tracker_overrides = try TrackerOverrides.fromList(allocator, saved.trackers);
 

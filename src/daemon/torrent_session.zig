@@ -484,8 +484,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Last time that any data moved. 0 until then.
         last_activity: i64 = 0,
 
-        /// Seeding time in seconds at the last stop.
-        stopped_seeding_time: i64 = 0,
+        /// Finished intervals, including partial seeds. Only whole seconds go
+        /// to the resume DB. The monotonic start belongs to this process.
+        seeded_ms: i64 = 0,
+        seeding_since_ms: ?i64 = null,
+        saved_seeding_time: i64 = 0,
 
         // BEP 16: super-seeding mode (initial seed optimization)
         super_seeding: bool = false,
@@ -887,10 +890,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 },
                 .paused, .stopped, .@"error" => return,
             }
-            if (self.state == .seeding) {
-                self.stopped_seeding_time = self.secondsSinceCompletion();
-                self.savePatch(.{ .seeding_time = self.stopped_seeding_time });
-            }
+            self.endSeeding();
             self.state = .paused;
             self.leaveTrackers();
             self.detachFromSharedEventLoop(.sync_pieces);
@@ -918,9 +918,38 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.pause();
         }
 
-        fn secondsSinceCompletion(self: *const Self) i64 {
-            if (self.completion_on == 0) return 0;
-            return @max(0, Clock.realClock().now() - self.completion_on);
+        fn seedingClock(self: *const Self) Clock {
+            return if (self.shared_event_loop) |el| el.clock else .real;
+        }
+
+        fn seedingMs(self: *const Self) i64 {
+            const since = self.seeding_since_ms orelse return self.seeded_ms;
+            return self.seeded_ms +| @max(0, self.seedingClock().monotonicMs() -| since);
+        }
+
+        fn seedingSeconds(self: *const Self) i64 {
+            return @divTrunc(self.seedingMs(), std.time.ms_per_s);
+        }
+
+        fn endSeeding(self: *Self) void {
+            if (self.seeding_since_ms == null) return;
+            self.seeded_ms = self.seedingMs();
+            self.seeding_since_ms = null;
+            self.saveSeedingTime(.now);
+        }
+
+        /// Spread checkpoints over five minutes even if all seeds started
+        /// together. A clean stop always saves the final whole seconds.
+        pub fn saveSeedingTime(self: *Self, when: enum { periodic, now }) void {
+            const seconds = self.seedingSeconds();
+            if (seconds == self.saved_seeding_time) return;
+            if (when == .periodic) {
+                const interval = 5 * std.time.s_per_min;
+                const offset = std.mem.readInt(u16, self.info_hash[0..2], .little) % interval;
+                if (@divTrunc(seconds + offset, interval) == @divTrunc(self.saved_seeding_time + offset, interval)) return;
+            }
+            const update = torrent_store.Change{ .update = .{ .info_hash = self.info_hash, .patch = .{ .seeding_time = seconds } } };
+            if (self.save(update)) self.saved_seeding_time = seconds;
         }
 
         /// Record that data moved. The main loop calls this every few seconds.
@@ -982,6 +1011,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn setErrorLocked(self: *Self, comptime format: []const u8, args: anytype) void {
+            self.endSeeding();
             self.clearErrorMessage();
             self.error_message = std.fmt.allocPrint(self.allocator, format, args) catch null;
             self.state = .@"error";
@@ -1003,7 +1033,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 // A force-recheck is cut short; run it on resume.
                 if (self.state == .checking) self.startup_recheck_requested = true;
-                if (self.state == .seeding) self.stopped_seeding_time = self.secondsSinceCompletion();
                 self.enterDiskError(failure);
             }
             self.detachFromSharedEventLoop(.drop_pieces);
@@ -1051,6 +1080,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Show `failure` as the reason this torrent stopped. Caller must
         /// hold `self.mutex` and detach the torrent if it is attached.
         fn enterDiskError(self: *Self, failure: disk_failure.Failure) void {
+            self.endSeeding();
             const path = if (failure.file_index) |file_index|
                 if (self.session) |*s| s.manifest.files[file_index].full_path else self.save_path
             else
@@ -1085,6 +1115,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         pub fn stop(self: *Self) void {
+            self.endSeeding();
             self.start_job.cancel();
             self.detachFromSharedEventLoop(.drop_pieces);
             self.stopInternal();
@@ -1234,8 +1265,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             const bytes_complete = self.trackKnownPieces() catch return false;
             if (bytes_complete == session.totalSize()) {
-                self.state = .seeding;
-                self.noteCompletion();
+                self.beginSeeding();
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: skip-recheck with
                 // full bitfield means we trust resume DB the torrent is
@@ -1415,8 +1445,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             if (recheck_bytes_complete == session.totalSize()) {
-                self.state = .seeding;
-                self.noteCompletion();
+                self.beginSeeding();
                 self.pending_seed_setup = true;
                 // Phase 2 of the piece-hash lifecycle: recheck just verified
                 // every piece — drop the SHA-1 hash table for the lifetime of
@@ -1473,6 +1502,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 try session.loadPiecesForRecheck();
             }
 
+            self.endSeeding();
             self.state = .checking;
             sel.startRecheck(
                 session,
@@ -1554,8 +1584,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     self.state = .downloading;
                     return;
                 }
-                self.state = .seeding;
-                self.noteCompletion();
+                self.beginSeeding();
                 log.info("force-recheck (live): all pieces valid, entering seed mode", .{});
             } else {
                 self.state = .downloading;
@@ -1943,7 +1972,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .ratio_limit = self.ratio_limit,
                 .seeding_time_limit = self.seeding_time_limit,
                 .completion_on = self.completion_on,
-                .seeding_time = if (stats_state == .seeding) self.secondsSinceCompletion() else self.stopped_seeding_time,
+                .seeding_time = self.seedingSeconds(),
                 .availability = availability,
                 .popularity = torrent_popularity,
                 .trackers = self.effectiveTrackers(),
@@ -2408,6 +2437,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn checkSeedTransition(self: *Self) bool {
             const pt = &(self.piece_tracker orelse return false);
             if (self.state == .seeding and !pt.isComplete()) {
+                self.endSeeding();
                 self.state = .downloading;
                 // Seeds may have left us when we needed nothing.
                 self.scheduleReannounce() catch {};
@@ -2416,8 +2446,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.state != .downloading or !pt.isComplete()) return false;
 
             // Transition to seeding
-            self.state = .seeding;
-            self.noteCompletion();
+            self.beginSeeding();
             self.persistNewCompletions();
             self.flushResume();
 
@@ -3317,7 +3346,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .first_last_piece_prio = self.first_last_piece_prio,
                 .super_seeding = self.super_seeding,
                 .file_priorities = self.file_priorities orelse "",
-                .seeding_time = self.stopped_seeding_time,
+                .seeding_time = self.seedingSeconds(),
                 .last_activity = self.last_activity,
                 .dht_searched_on = self.dht_searched_on,
                 .category = self.category orelse "",
@@ -3363,9 +3392,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.savePatch(.{ .trackers = list });
         }
 
-        fn noteCompletion(self: *Self) void {
+        fn beginSeeding(self: *Self) void {
+            self.state = .seeding;
+            if (self.seeding_since_ms == null and !self.pause_requested) self.seeding_since_ms = self.seedingClock().monotonicMs();
             if (self.completion_on != 0) return;
-            self.completion_on = Clock.realClock().now();
+            self.completion_on = self.seedingClock().now();
             self.savePatch(.{ .completed_on = self.completion_on });
         }
 

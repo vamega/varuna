@@ -383,6 +383,7 @@ scrape-with-trackers-off	src.root	daemon.session_manager.test.torrents that are 
 scrape-word-in-the-query	src.root	tracker.scrape.test.a slash in the query does not hide the word to replace
 second-copy-of-piece-is-used	src.root	torrent.piece_tracker.test.a claimed piece is not claimed again
 seed-announces-completed	tests.all	restore_test.test.a seed that comes back tells its tracker that it started, not that it completed
+seeding-time-includes-stops	tests.all	restore_test.test.seeding time excludes pauses, checks and downtime when enforcing a limit
 sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential mode comes back to pieces that the last peer did not have
 serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verified is never served
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
