@@ -236,7 +236,7 @@ test "pieceAvailability returns per-piece peer counts" {
         var complete = try Bitfield.init(std.testing.allocator, 1);
         defer complete.deinit(std.testing.allocator);
         session.piece_tracker = try PieceTracker.init(std.testing.allocator, 1, 1024, 1024, &complete, 0);
-        session.piece_tracker.?.availability[0] = 3;
+        for (0..3) |_| session.piece_tracker.?.addAvailability(0);
     }
 
     var path_buf: [128]u8 = undefined;
@@ -322,7 +322,7 @@ test "properties surfaces qBittorrent-compatible derived counters" {
         var complete = try Bitfield.init(std.testing.allocator, 1);
         defer complete.deinit(std.testing.allocator);
         session.piece_tracker = try PieceTracker.init(std.testing.allocator, 1, 1024, 1024, &complete, 0);
-        session.piece_tracker.?.availability[0] = 2;
+        for (0..2) |_| session.piece_tracker.?.addAvailability(0);
     }
 
     var path_buf: [128]u8 = undefined;

@@ -314,6 +314,36 @@ fn benchPiecePicker(stdout: *std.Io.Writer, name: []const u8, share: u8) !void {
     try printResult(stdout, name, claimed, timer.read(), null, checksum);
 }
 
+/// A UI polls the same selective download between inventory changes.
+/// Measure these separately so that one remaining scan cannot hide another.
+fn benchPieceStats(stdout: *std.Io.Writer) !void {
+    const allocator = std.heap.page_allocator;
+    const count = 10_000;
+    const iterations = 10_000;
+    var complete = try varuna.bitfield.Bitfield.init(allocator, count);
+    defer complete.deinit(allocator);
+    for (0..count / 2) |i| try complete.set(@intCast(i));
+    var tracker = try varuna.torrent.piece_tracker.PieceTracker.init(allocator, count, 16, count * 16 - 5, &complete, count * 8);
+    defer tracker.deinit(allocator);
+    var wanted = try varuna.bitfield.Bitfield.init(allocator, count);
+    for (0..count / 2) |i| try wanted.set(@intCast(i * 2 + 1));
+    tracker.setWanted(wanted);
+    tracker.addBitfieldAvailability(&complete);
+
+    var timer = try BenchTimer.start();
+    var checksum: u64 = 0;
+    for (0..iterations) |_| {
+        checksum +%= tracker.wantedSize();
+        checksum +%= tracker.wantedBytesComplete();
+    }
+    try printResult(stdout, "selected_bytes_10k", iterations, timer.read(), null, checksum);
+
+    timer = try BenchTimer.start();
+    checksum = 0;
+    for (0..iterations) |_| checksum +%= @intFromFloat(tracker.distributedCopies() * count);
+    try printResult(stdout, "availability_10k", iterations, timer.read(), null, checksum);
+}
+
 pub fn main() !void {
     var writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
@@ -324,6 +354,7 @@ pub fn main() !void {
     try benchPieceCheck(stdout);
     try benchMetainfoParse(stdout);
     try benchBitfieldOps(stdout);
+    try benchPieceStats(stdout);
     try benchPiecePicker(stdout, "piece_picker_20k_seeds", 100);
     try benchPiecePicker(stdout, "piece_picker_20k_leechers", 50);
 }

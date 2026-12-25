@@ -33,7 +33,10 @@ pub const PieceTracker = struct {
     /// the per-tick `peer_policy.checkPartialSeed` loop at high torrent
     /// counts.
     wanted_completed_count: u32 = 0,
+    /// Read under the mutex. Mutate through the peer availability methods.
     availability: []u16,
+    /// Null after a change to the per-piece availability counts.
+    distributed_copies: ?f64,
     piece_count: u32,
     total_size: u64,
     piece_length: u32,
@@ -89,6 +92,7 @@ pub const PieceTracker = struct {
             // No `wanted` mask yet, so every complete piece counts as wanted.
             .wanted_completed_count = initial_complete.count,
             .availability = availability,
+            .distributed_copies = if (piece_count == 0) -1.0 else 0.0,
             .piece_count = piece_count,
             .total_size = total_size,
             .piece_length = piece_length,
@@ -240,7 +244,7 @@ pub const PieceTracker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (piece_index < self.piece_count) {
-            self.availability[piece_index] +|= 1;
+            self.incrementAvailability(piece_index);
         }
     }
 
@@ -251,9 +255,15 @@ pub const PieceTracker = struct {
         var index: u32 = 0;
         while (index < self.piece_count) : (index += 1) {
             if (bitfield_data.has(index)) {
-                self.availability[index] +|= 1;
+                self.incrementAvailability(index);
             }
         }
+    }
+
+    fn incrementAvailability(self: *PieceTracker, index: u32) void {
+        if (self.availability[index] == std.math.maxInt(u16)) return;
+        self.availability[index] += 1;
+        self.distributed_copies = null;
     }
 
     /// Remove availability for all pieces a peer had (on disconnect).
@@ -264,6 +274,7 @@ pub const PieceTracker = struct {
         while (index < self.piece_count) : (index += 1) {
             if (bitfield_data.has(index) and self.availability[index] > 0) {
                 self.availability[index] -= 1;
+                self.distributed_copies = null;
                 self.min_availability = @min(self.min_availability, self.availability[index]);
             }
         }
@@ -562,8 +573,7 @@ pub const PieceTracker = struct {
 
     /// Recompute `wanted_completed_count` from scratch by scanning every
     /// bit in the wanted ∩ complete intersection. Called only on
-    /// wanted-mask transitions (`setWanted` / `swapWanted`) — never on
-    /// the per-tick hot path. Caller must hold `self.mutex`.
+    /// wanted-mask transitions and rechecks. Caller must hold `self.mutex`.
     fn computeWantedCompletedCount(self: *const PieceTracker) u32 {
         const w = self.wanted orelse return self.complete.count;
         var count: u32 = 0;
@@ -579,16 +589,14 @@ pub const PieceTracker = struct {
         return self.wanted_count - self.wantedCompletedCountLocked();
     }
 
-    fn pieceSizeLocked(self: *const PieceTracker, piece_index: u32) u64 {
-        if (piece_index >= self.piece_count) return 0;
-        if (self.piece_count == 0) return 0;
-
+    /// Convert a subset's cached piece count to bytes using the tracker geometry.
+    fn bytesForPieces(self: *const PieceTracker, count: u32, includes_last: bool) u64 {
         const nominal = @as(u64, self.piece_length);
-        if (piece_index + 1 < self.piece_count) return nominal;
+        if (!includes_last) return nominal * count;
 
         const prior_pieces_size = nominal * @as(u64, self.piece_count - 1);
-        if (prior_pieces_size >= self.total_size) return 0;
-        return self.total_size - prior_pieces_size;
+        const last_size = self.total_size -| prior_pieces_size;
+        return nominal * (count - 1) + last_size;
     }
 
     /// Total bytes selected by the wanted mask. With no mask, this is the
@@ -598,12 +606,7 @@ pub const PieceTracker = struct {
         defer self.mutex.unlock();
 
         const w = self.wanted orelse return self.total_size;
-        var total: u64 = 0;
-        var i: u32 = 0;
-        while (i < self.piece_count) : (i += 1) {
-            if (w.has(i)) total += self.pieceSizeLocked(i);
-        }
-        return total;
+        return self.bytesForPieces(self.wanted_count, w.has(self.piece_count -| 1));
     }
 
     /// Verified bytes that are inside the wanted mask. With no mask, this is
@@ -613,12 +616,8 @@ pub const PieceTracker = struct {
         defer self.mutex.unlock();
 
         const w = self.wanted orelse return self.bytes_complete;
-        var total: u64 = 0;
-        var i: u32 = 0;
-        while (i < self.piece_count) : (i += 1) {
-            if (w.has(i) and self.complete.has(i)) total += self.pieceSizeLocked(i);
-        }
-        return total;
+        const last_piece = self.piece_count -| 1;
+        return self.bytesForPieces(self.wanted_completed_count, w.has(last_piece) and self.complete.has(last_piece));
     }
 
     /// Bytes still missing from the wanted mask. This differs from
@@ -629,12 +628,8 @@ pub const PieceTracker = struct {
         defer self.mutex.unlock();
 
         const w = self.wanted orelse return self.total_size - self.bytes_complete;
-        var total: u64 = 0;
-        var i: u32 = 0;
-        while (i < self.piece_count) : (i += 1) {
-            if (w.has(i) and !self.complete.has(i)) total += self.pieceSizeLocked(i);
-        }
-        return total;
+        const last_piece = self.piece_count -| 1;
+        return self.bytesForPieces(self.wantedRemaining(), w.has(last_piece) and !self.complete.has(last_piece));
     }
 
     /// qBittorrent/libtorrent-style distributed copies metric.
@@ -644,7 +639,7 @@ pub const PieceTracker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.piece_count == 0) return -1.0;
+        if (self.distributed_copies) |copies| return copies;
 
         var min_avail: u16 = std.math.maxInt(u16);
         for (self.availability) |avail| {
@@ -656,8 +651,10 @@ pub const PieceTracker = struct {
             if (avail > min_avail) pieces_above_min += 1;
         }
 
-        return @as(f64, @floatFromInt(min_avail)) +
+        const copies = @as(f64, @floatFromInt(min_avail)) +
             (@as(f64, @floatFromInt(pieces_above_min)) / @as(f64, @floatFromInt(self.piece_count)));
+        self.distributed_copies = copies;
+        return copies;
     }
 
     pub fn bytesRemaining(self: *PieceTracker) u64 {
@@ -787,18 +784,84 @@ test "rarest-first selects piece with lowest availability" {
 }
 
 test "distributedCopies reports complete copies plus partial copy fraction" {
-    var complete = try Bitfield.init(std.testing.allocator, 4);
-    defer complete.deinit(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var complete = try Bitfield.init(allocator, 4);
+    defer complete.deinit(allocator);
 
-    var tracker = try PieceTracker.init(std.testing.allocator, 4, 16, 64, &complete, 0);
-    defer tracker.deinit(std.testing.allocator);
+    var tracker = try PieceTracker.init(allocator, 4, 16, 64, &complete, 0);
+    defer tracker.deinit(allocator);
 
-    tracker.availability[0] = 1;
-    tracker.availability[1] = 1;
-    tracker.availability[2] = 2;
-    tracker.availability[3] = 2;
+    var peer = try Bitfield.init(allocator, 4);
+    defer peer.deinit(allocator);
+    for (0..4) |i| try peer.set(@intCast(i));
+    tracker.addBitfieldAvailability(&peer);
+    tracker.addAvailability(2);
+    tracker.addAvailability(3);
 
     try std.testing.expectApproxEqAbs(@as(f64, 1.5), tracker.distributedCopies(), 0.0001);
+    tracker.removeBitfieldAvailability(&peer);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), tracker.distributedCopies(), 0.0001);
+}
+
+test "distributedCopies keeps its cache when availability does not change" {
+    const allocator = std.testing.allocator;
+    var empty = try Bitfield.init(allocator, 2);
+    defer empty.deinit(allocator);
+    var peer = try Bitfield.init(allocator, 2);
+    defer peer.deinit(allocator);
+    try peer.set(0);
+
+    var tracker = try PieceTracker.init(allocator, 2, 16, 32, &empty, 0);
+    defer tracker.deinit(allocator);
+
+    for (0..std.math.maxInt(u16)) |_| tracker.addAvailability(0);
+    try std.testing.expectEqual(@as(f64, 0.5), tracker.distributedCopies());
+
+    tracker.addAvailability(0);
+    tracker.addAvailability(2);
+    tracker.addBitfieldAvailability(&peer);
+    tracker.addBitfieldAvailability(&empty);
+    peer.clear(0);
+    try peer.set(1);
+    tracker.removeBitfieldAvailability(&peer);
+    try std.testing.expectEqual(@as(?f64, 0.5), tracker.distributed_copies);
+
+    _ = tracker.completePiece(0, 16);
+    tracker.applyRecheckResult(&empty, 0);
+    tracker.setWanted(try Bitfield.init(allocator, 2));
+    try std.testing.expectEqual(@as(?f64, 0.5), tracker.distributed_copies);
+}
+
+test "wanted bytes account for empty and single-piece torrents" {
+    const allocator = std.testing.allocator;
+    var empty = try Bitfield.init(allocator, 0);
+    defer empty.deinit(allocator);
+
+    var no_pieces = try PieceTracker.init(allocator, 0, 16, 0, &empty, 0);
+    defer no_pieces.deinit(allocator);
+    no_pieces.setWanted(try Bitfield.init(allocator, 0));
+    try std.testing.expectEqual(@as(f64, -1.0), no_pieces.distributedCopies());
+    try std.testing.expectEqual(@as(u64, 0), no_pieces.wantedSize());
+    try std.testing.expectEqual(@as(u64, 0), no_pieces.wantedBytesComplete());
+    try std.testing.expectEqual(@as(u64, 0), no_pieces.wantedBytesRemaining());
+
+    var complete = try Bitfield.init(allocator, 1);
+    defer complete.deinit(allocator);
+    try complete.set(0);
+    var tracker = try PieceTracker.init(allocator, 1, 16, 7, &complete, 7);
+    defer tracker.deinit(allocator);
+
+    var wanted = try Bitfield.init(allocator, 1);
+    try wanted.set(0);
+    tracker.setWanted(wanted);
+    try std.testing.expectEqual(@as(u64, 7), tracker.wantedSize());
+    try std.testing.expectEqual(@as(u64, 7), tracker.wantedBytesComplete());
+    try std.testing.expectEqual(@as(u64, 0), tracker.wantedBytesRemaining());
+
+    complete.clear(0);
+    tracker.applyRecheckResult(&complete, 0);
+    try std.testing.expectEqual(@as(u64, 0), tracker.wantedBytesComplete());
+    try std.testing.expectEqual(@as(u64, 7), tracker.wantedBytesRemaining());
 }
 
 test "addBitfieldAvailability updates counts" {

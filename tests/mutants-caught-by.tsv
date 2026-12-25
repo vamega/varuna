@@ -154,6 +154,8 @@ directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and 
 disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permanently
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
+distributed-copies-stale-after-add	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction
+distributed-copies-stale-after-disconnect	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction
 dns-cache-hit-at-expiry	src.root	io.dns_threadpool.test.threadpool cache returns the latest address with the requested port
 dns-hosts-case-sensitive	src.root	io.dns_files.test.c-ares hosts aliases honor the bound family and preserve first entries
 dns-miss-same-size-rewrite	src.root	io.dns_files.test.c-ares file snapshots follow replaced symlinks, rewrites and deletion on io_uring
@@ -606,6 +608,7 @@ varlink-downgrades-partial-reply	src.root	io.dns_varlink.test.c-ares Varlink han
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 waiting-recheck-never-reads	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass
+wanted-bytes-rounds-final-piece-up	src.root	torrent.piece_tracker.test.wanted bytes account for empty and single-piece torrents
 web-seed-asks-through-each-redirect	tests.all	web_seed_files_test.test.files that a web seed has on a mirror are asked for there
 web-seed-bytes-count-as-right	src.root	net.web_seed.test.requests that fail side by side are one failure
 web-seed-failures-side-by-side-add-up	src.root	net.web_seed.test.requests that fail side by side are one failure
