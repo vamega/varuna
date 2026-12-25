@@ -27,6 +27,7 @@ Read these first when orienting:
 - [STATUS.md](STATUS.md) - current implementation state, completed work, known issues, next work
 - [progress-reports/2026-04-06-codebase-review.md](progress-reports/2026-04-06-codebase-review.md) - subsystem inventory and review notes
 - [docs/api-compatibility.md](docs/api-compatibility.md) - qBittorrent WebAPI compatibility status
+- [docs/native-api.md](docs/native-api.md) - transport-neutral use cases, file safety and resource diagnostics for future clients
 - [docs/dht-bep52-plan.md](docs/dht-bep52-plan.md) - remaining BEP 52 creation work and longer-range DHT follow-up
 
 Keep [DECISIONS.md](DECISIONS.md), [STATUS.md](STATUS.md), and [perf/README.md](perf/README.md) current. If new markdown is needed for plans, risks, workflows, or compatibility notes, add it in the right location and link it from `AGENTS.md` and the most relevant existing doc.

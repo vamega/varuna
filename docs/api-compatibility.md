@@ -4,6 +4,9 @@ Varuna implements a subset of the [qBittorrent WebAPI v2](https://github.com/qbi
 
 This document tracks which endpoints are implemented, which return placeholder data, and which are explicitly unsupported.
 
+See the [native API use cases](native-api.md) for richer workflows and
+[deferred port forwarding](future-features.md#native-management-and-optional-port-forwarding) for UPnP.
+
 ## What Was Tested
 
 `zig build test-api-compat` starts varuna and `qbittorrent-nox`, drives both with the same client, and compares what the client sees. Run it in `nix develop .#performance-tools`; without `qbittorrent-nox` or the Python library it prints `SKIPPED`. Nothing leaves the loopback interface.

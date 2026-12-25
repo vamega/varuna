@@ -9,6 +9,19 @@ Before treating an item as unimplemented, check:
 
 Several major areas that used to be planned work already exist in the tree, including uTP, UDP tracker support, DHT, PEX, magnet support, and encryption. Items in this document are either completed historical milestones, deferred work, or remaining follow-up within those areas.
 
+## Native management and optional port forwarding
+
+Keep [native API use cases](native-api.md) independent of the transport.
+Existing automation can keep using the qBittorrent WebAPI.
+
+**Deferred — UPnP port forwarding.** Consider opt-in router mappings for the
+peer TCP and UDP ports. Keep the management API out of these mappings.
+Report which interface and external port each mapping uses, lease expiry,
+renewal errors and conflicts. Remove only mappings Varuna created when the
+listener changes or shuts down. Test with a simulated gateway before using
+a real router. A successful local bind alone cannot establish reachability.
+Until this exists, leave `upnp` disabled and use explicit port forwarding.
+
 ## 0. ~~Blocking Call Removal~~ (DONE)
 
 Seed async pread is implemented via `IORING_OP_READ` with piece cache and batched block sends.
