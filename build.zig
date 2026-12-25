@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     const dns_backend = b.option(
         DnsBackend,
         "dns",
-        "DNS resolver backend: 'threadpool' uses getaddrinfo on background threads (default), 'c-ares' uses the c-ares async DNS library, 'custom' uses the in-tree Zig-native resolver under src/io/dns_custom/",
+        "DNS resolver backend: 'threadpool' uses getaddrinfo on background threads (default), 'c_ares' drives c-ares through the IO backend, 'custom' uses the in-tree Zig-native resolver under src/io/dns_custom/",
     ) orelse .threadpool;
 
     // ── IO backend selection ──────────────────────────────────
@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
     const cares_mode = b.option(
         enum { system, bundled },
         "cares",
-        "c-ares linking strategy (only used when -Ddns=c-ares): 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/",
+        "c-ares linking strategy (only used when -Ddns=c_ares): 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/",
     ) orelse .bundled;
 
     const tls_backend = b.option(
@@ -161,7 +161,7 @@ pub fn build(b: *std.Build) void {
     const http_bindings = llhttp_c.createModule();
     addLlhttp(varuna_mod, llhttp, http_bindings);
 
-    // ── c-ares linking (when dns=c-ares) ────────────────────
+    // ── c-ares linking (when dns=c_ares) ────────────────────
     if (dns_backend == .c_ares) {
         const cares_c = translateHeader(b, "cares", target, optimize);
         varuna_mod.addImport("cares_c", cares_c.createModule());
@@ -2004,7 +2004,7 @@ fn addSqlite(b: *std.Build, module: *std.Build.Module, mode: SqliteMode) void {
 const DnsBackend = enum {
     /// Default: uses getaddrinfo on background threads with 5-second timeout.
     threadpool,
-    /// c-ares async DNS library with epoll fd monitoring.
+    /// c-ares 1.34+ with socket operations on the shared IO backend.
     /// Requires libc-ares-dev (Debian/Ubuntu) or c-ares-devel (RHEL/Fedora).
     c_ares,
     /// In-tree Zig-native resolver living under `src/io/dns_custom/`.

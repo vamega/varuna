@@ -221,3 +221,58 @@ test "a form with files comes back as it was written" {
         }
     }.property);
 }
+
+test "DNS hosts aliases ignore case and comments and preserve caller ports" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const ip = try tc.draw(gen.integers(u8, .{}));
+            const suffix = try tc.draw(gen.integers(u32, .{}));
+            const port = try tc.draw(gen.integers(u16, .{}));
+            const text = try tc.draw(inputs.Text{});
+            try harness.call(tc, max_bytes, check, .{ tc, ip, suffix, port, text });
+        }
+        fn check(a: Allocator, tc: *TestCase, ip: u8, suffix: u32, port: u16, text: []const u8) !void {
+            const files = varuna.io.dns.files;
+            var hosts: files.Hosts = .{};
+            defer hosts.deinit(a);
+            const data = try std.fmt.allocPrint(a, "192.0.2.{d} primary\tAlias{d}.test # ignored\n{s}", .{ ip, suffix, text });
+            defer a.free(data);
+            try hosts.addLines(a, data);
+            var buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "aLIAS{d}.TEST.", .{suffix});
+            const address = hosts.lookup(name, port, null) orelse return error.MissingAlias;
+            try tc.expectEqual(port, address.getPort());
+            try tc.expectEqualSlices(u8, &.{ 192, 0, 2, ip }, std.mem.asBytes(&address.in.sa.addr));
+        }
+    }.property);
+}
+
+test "DNS search queries try the bare name exactly once at the ndots boundary" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const ndots = try tc.draw(gen.integers(u8, .{ .max = 20 }));
+            const host = try tc.draw(gen.sampledFrom([]const u8, &.{ "a", "a.b", "a.b.c", "a.b.c.d", "a.b.", "a." }));
+            const garbage = try tc.draw(inputs.Text{});
+            try harness.call(tc, 0, check, .{ tc, ndots, host, garbage });
+        }
+        fn check(_: Allocator, tc: *TestCase, ndots: u8, host: []const u8, garbage: []const u8) !void {
+            const files = varuna.io.dns.files;
+            var data: [320]u8 = undefined;
+            const settings = files.Settings.parse(try std.fmt.bufPrint(&data, "{s}\nsearch one.test two.test\noptions ndots:{d}\n", .{ garbage, ndots }));
+            var cursor: usize = 0;
+            var buf: [257]u8 = undefined;
+            if (host[host.len - 1] == '.') {
+                try tc.expectEqualSlices(u8, host, settings.nextName(host, &cursor, &buf).?);
+            } else {
+                const search_first = std.mem.countScalar(u8, host, '.') < ndots;
+                const suffixes = if (search_first) [_][]const u8{ ".one.test.", ".two.test.", "." } else [_][]const u8{ ".", ".one.test.", ".two.test." };
+                for (suffixes) |suffix| {
+                    const name = settings.nextName(host, &cursor, &buf) orelse return error.MissingCandidate;
+                    try tc.expectEqualSlices(u8, host, name[0..host.len]);
+                    try tc.expectEqualSlices(u8, suffix, name[host.len..]);
+                }
+            }
+            try std.testing.expect(settings.nextName(host, &cursor, &buf) == null);
+        }
+    }.property);
+}

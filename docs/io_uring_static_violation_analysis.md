@@ -143,19 +143,12 @@ wrappers around `posix.write`/`posix.read`. The metadata handler in
 `src/io/metadata_handler.zig` is the newer ring-based replacement that is
 partially built. This is a full protocol state machine conversion.
 
-### 12. `src/io/dns_cares.zig` — epoll-based c-ares integration (lines 228-320)
+### 12. Standalone c-ares epoll wait
 
-This uses `epoll_create1`, `epoll_ctl`, and `epoll_wait` to drive the c-ares DNS
-resolver. This is a direct violation — the daemon should not use epoll at all.
-Converting this requires either:
-
-- Using c-ares's socket callback API to register fds with io_uring instead of
-  epoll.
-- Or replacing c-ares entirely with io_uring-native DNS (submit UDP queries as
-  ring SQEs).
-
-This is the most architecturally involved change because c-ares owns the socket
-lifecycle.
+Since 2026-12-25 the daemon's HTTP and UDP executors use
+[`dns_cares_async.zig`](../src/io/dns_cares_async.zig) with Varuna's IO
+backend. The synchronous epoll wait in `src/io/dns_cares.zig` remains for
+standalone callers. See the [socket adapter and file refresh](../progress-reports/2026-12-25-cares-uring.md).
 
 ### 13. `Thread.sleep` in daemon hot paths
 

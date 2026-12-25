@@ -15,6 +15,16 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-25 Drive c-ares DNS through the event loop
+
+The opt-in [c-ares adapter](progress-reports/2026-12-25-cares-uring.md) gives
+c-ares control of DNS messages, retry and TCP fallback. Varuna binds and
+drives the sockets. The HTTP and UDP channels share a live snapshot of
+`/etc/hosts` and `/etc/resolv.conf`. This keeps synchronous file reads
+out of lookups. A changed snapshot invalidates cached answers and restarts
+pending lookups within their original deadlines. The custom resolver falls
+back only to the local stub when it has no configured server.
+
 ### 2026-12-25 Keep safety rules in the daemon
 
 All clients share the same ownership checks for [deletion](progress-reports/2026-12-25-cross-seed-file-ownership.md)

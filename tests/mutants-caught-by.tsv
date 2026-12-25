@@ -151,6 +151,9 @@ disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permane
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 dns-cache-hit-at-expiry	src.root	io.dns_threadpool.test.threadpool cache returns the latest address with the requested port
+dns-hosts-case-sensitive	src.root	io.dns_files.test.c-ares hosts aliases honor the bound family and preserve first entries
+dns-ndots-boundary	src.root	io.dns_files.test.c-ares search, domain and ndots are replaced together
+dns-public-fallback	src.root	io.dns_custom.resolv_conf.test.missing DNS configuration can only fall back to the systemd loopback stub
 dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
 dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torrent interface or source address
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download

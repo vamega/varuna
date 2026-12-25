@@ -1,0 +1,459 @@
+//! Drive the c-ares adapter on a real io_uring with a loopback nameserver.
+const std = @import("std");
+const builtin = @import("builtin");
+const posix = @import("posix_compat");
+const net = @import("net_compat");
+const testing = std.testing;
+const linux = std.os.linux;
+const clock = @import("../runtime/clock.zig").Clock.realClock();
+const Source = @import("bound_socket.zig").Source;
+const RealIO = @import("real_io.zig").RealIO;
+const cares = @import("dns_cares_async.zig");
+const Resolver = cares.ResolverOf(RealIO);
+const answer_ip = [4]u8{ 192, 0, 2, 7 };
+
+test "c-ares io_uring completes another lookup while one is silent and ignores a late reply" {
+    var h: Harness = undefined;
+    try h.init(null, 3000);
+    defer h.deinit();
+    var silent: Outcome = .{};
+    const cancel = try h.lookup("silent.test.", &silent);
+    var late: ?Packet = null;
+    const deadline = clock.monotonicMs() + 1000;
+    while (late == null and clock.monotonicMs() < deadline) {
+        try h.tick();
+        late = try h.pop();
+    }
+    try testing.expect(late != null);
+
+    var fast: Outcome = .{};
+    _ = try h.lookup("fast.test.", &fast);
+    try testing.expectEqual(0, fast.calls);
+    try h.answerFor(&fast, "fast", .{ 127, 0, 0, 1 });
+    try testing.expectEqual(0, silent.calls);
+
+    var another: Outcome = .{};
+    _ = try h.lookup("another.test.", &another);
+    cancel.destroy();
+    try h.reply(late.?);
+    try h.answerFor(&another, "another", .{ 127, 0, 0, 1 });
+    try testing.expectEqual(0, silent.calls);
+    const cached = try h.resolver.resolveAsync("fast.test.", 4321, &fast, Outcome.done);
+    try testing.expectEqual(.resolved, std.meta.activeTag(cached));
+    try testing.expect(cached.resolved.eql(.initIp4(answer_ip, 4321)));
+}
+
+test "c-ares io_uring invalidates old DNS sockets and answers across sources and binds before send" {
+    var source = try Source.init(null, "127.0.0.9");
+    source.is_quiet = true;
+    var h: Harness = undefined;
+    try h.init(&source, 1200);
+    defer h.deinit();
+    var first: Outcome = .{};
+    _ = try h.lookup("first.test.", &first);
+    try h.answerFor(&first, "first", .{ 127, 0, 0, 9 });
+
+    var retired: Outcome = .{};
+    _ = try h.lookup("retired.test.", &retired);
+    var late: ?Packet = null;
+    const deadline = clock.monotonicMs() + 1000;
+    while (late == null and clock.monotonicMs() < deadline) {
+        try h.tick();
+        late = try h.pop();
+    }
+    try testing.expect(late != null);
+    source.address = .initIp4(.{ 127, 0, 0, 10 }, 0);
+    source.generation += 1;
+    h.resolver.sourceChanged();
+    try h.reply(late.?);
+    h.resolver.tick();
+    try testing.expectEqual(1, retired.calls);
+    try testing.expectEqual(.failed, std.meta.activeTag(retired.result));
+    try testing.expectEqual(error.NetworkInterfaceChanged, retired.result.failed);
+
+    var second: Outcome = .{};
+    _ = try h.lookup("first.test.", &second);
+    try h.answerFor(&second, "first", .{ 127, 0, 0, 10 });
+
+    source.address = .initIp4(.{ 192, 0, 2, 77 }, 0);
+    source.generation += 1;
+    h.resolver.sourceChanged();
+    var invalid: Outcome = .{};
+    _ = try h.lookup("first.test.", &invalid);
+    const broken_deadline = clock.monotonicMs() + 1600;
+    while (invalid.calls == 0 and clock.monotonicMs() < broken_deadline) {
+        try h.tick();
+        try testing.expect((try h.pop()) == null);
+    }
+    try testing.expectEqual(1, invalid.calls);
+    try testing.expectEqual(.failed, std.meta.activeTag(invalid.result));
+    try testing.expectEqual(error.BindAddressUnavailable, source.trouble.?);
+}
+
+test "c-ares io_uring honors the Varuna timeout while the nameserver stays silent" {
+    var h: Harness = undefined;
+    try h.init(null, 25);
+    defer h.deinit();
+    var timed_out: Outcome = .{};
+    _ = try h.lookup("timeout.test.", &timed_out);
+    const deadline = clock.monotonicMs() + 500;
+    while (timed_out.calls == 0 and clock.monotonicMs() < deadline) try h.tick();
+    try testing.expectEqual(1, timed_out.calls);
+    try testing.expectEqual(.failed, std.meta.activeTag(timed_out.result));
+    try testing.expectEqual(error.DnsTimeout, timed_out.result.failed);
+}
+
+test "c-ares io_uring falls back to TCP when the UDP answer is truncated" {
+    var h: Harness = undefined;
+    try h.init(null, 3000);
+    defer h.deinit();
+
+    var address: net.Address = .initIp4(.{ 127, 0, 0, 1 }, 0);
+    var address_len = address.getOsSockLen();
+    try posix.getsockname(h.server, &address.any, &address_len);
+    const listener = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    defer posix.close(listener);
+    try posix.bind(listener, &address.any, address_len);
+    try posix.listen(listener, 8);
+    var stream: ?posix.fd_t = null;
+    defer if (stream) |fd| posix.close(fd);
+
+    var outcome: Outcome = .{};
+    _ = try h.lookup("truncated.test.", &outcome);
+    var buffer: [1024]u8 = undefined;
+    var received: usize = 0;
+    var tcp_answers: usize = 0;
+    const deadline = clock.monotonicMs() + 2600;
+    while (outcome.calls == 0 and clock.monotonicMs() < deadline) {
+        try h.tick();
+        while (try h.pop()) |packet| {
+            const response = try packet.answer(true);
+            const n = linux.sendto(h.server, &response.bytes, response.len, 0, &response.from.any, response.from.getOsSockLen());
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+        }
+        if (stream == null) {
+            stream = posix.accept(listener, null, null, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch |err| switch (err) {
+                error.WouldBlock => null,
+                else => return err,
+            };
+        }
+        if (stream) |fd| {
+            received += posix.recv(fd, buffer[received..], 0) catch |err| switch (err) {
+                error.WouldBlock => 0,
+                else => return err,
+            };
+            while (received >= 2) {
+                const len: usize = std.mem.readInt(u16, buffer[0..2], .big);
+                if (received < len + 2) break;
+                var packet: Packet = .{ .from = address, .bytes = undefined, .len = len };
+                try testing.expect(len <= packet.bytes.len);
+                @memcpy(packet.bytes[0..len], buffer[2..][0..len]);
+                const reply = try packet.answer(false);
+                var framed: [514]u8 = undefined;
+                std.mem.writeInt(u16, framed[0..2], @intCast(reply.len), .big);
+                @memcpy(framed[2..][0..reply.len], reply.bytes[0..reply.len]);
+                try testing.expectEqual(reply.len + 2, try posix.send(fd, framed[0 .. reply.len + 2], posix.MSG.NOSIGNAL));
+                tcp_answers += 1;
+                received -= len + 2;
+                std.mem.copyForwards(u8, buffer[0..received], buffer[len + 2 ..][0..received]);
+            }
+        }
+    }
+    try outcome.expectIp();
+    try testing.expect(tcp_answers > 0);
+}
+
+test "c-ares closes resolver IO across simulated cancellation schedules" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const SimResolver = cares.ResolverOf(SimIO);
+    const SimResult = struct {
+        fn unexpected(_: ?*anyopaque, _: *SimResolver.ResolveJob, _: cares.ResolveResult) void {
+            @panic("a canceled lookup delivered its result");
+        }
+    };
+
+    for (0..12) |seed| {
+        errdefer std.debug.print("c-ares cancellation schedule seed {d}\n", .{seed});
+        var io = try SimIO.init(testing.allocator, .{
+            .seed = seed,
+            .hostility = .{ .inline_callback = 1 },
+            .max_ops_per_tick = 1,
+        });
+        defer io.deinit();
+        var resolver = try SimResolver.init(testing.allocator, &io, .{
+            .servers = &.{.initIp4(.{ 192, 0, 2, 8 }, 53)},
+            .clock = .simAtSecs(100),
+        });
+        const drain = resolver.holdForDrain();
+        defer {
+            resolver.deinit(testing.allocator);
+            drain.wait();
+            testing.expectEqual(0, io.open_fds.count()) catch @panic("DNS socket escaped cancellation");
+        }
+        const result = try resolver.resolveAsync("cancel-schedule.test.", 6881, null, SimResult.unexpected);
+        try testing.expectEqual(.pending, std.meta.activeTag(result));
+        for (0..seed) |_| try io.tick(0);
+        result.pending.destroy();
+        resolver.tick();
+    }
+}
+
+test "c-ares answers localhost through its preferred address family" {
+    var source = try Source.init(null, "::1");
+    var h: Harness = undefined;
+    try h.init(&source, 1000);
+    defer h.deinit();
+    var unused: Outcome = .{};
+    const ip6 = try net.Address.parseIp6("::1", 6881);
+    const ip4 = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    for ([_][]const u8{ "localhost", "LOCALHOST.", "local.tracker.localhost", "node.LOCALHOST.", ".localhost." }) |host| {
+        source.address = (try Source.init(null, "::1")).address;
+        const v6 = try h.resolver.resolveAsync(host, 6881, &unused, Outcome.done);
+        try testing.expectEqual(.resolved, std.meta.activeTag(v6));
+        try testing.expect(v6.resolved.eql(ip6));
+        source.address = (try Source.init(null, "127.0.0.1")).address;
+        const v4 = try h.resolver.resolveAsync(host, 6881, &unused, Outcome.done);
+        try testing.expectEqual(.resolved, std.meta.activeTag(v4));
+        try testing.expect(v4.resolved.eql(ip4));
+    }
+    try testing.expectEqual(0, unused.calls);
+    try testing.expect((try h.pop()) == null);
+}
+
+test "c-ares waits for the hosts snapshot and retires cached and pending answers on reload" {
+    const files = @import("dns_files.zig");
+    var snapshot: files.Snapshot = .{};
+    defer snapshot.hosts.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.init(null, 2000);
+    defer h.deinit();
+    h.resolver.useFiles(&snapshot);
+    var local: Outcome = .{};
+    _ = try h.lookup("Hidden.Example.", &local);
+    h.resolver.tick();
+    try testing.expectEqual(0, local.calls);
+    try testing.expect((try h.pop()) == null);
+
+    var hosts = "127.0.0.5 printer Hidden.Example # alias\n".*;
+    try snapshot.hosts.addLines(testing.allocator, &hosts);
+    snapshot.ready = true;
+    h.resolver.tick();
+    try testing.expect(local.result.resolved.eql(.initIp4(.{ 127, 0, 0, 5 }, 2431)));
+    try testing.expectEqual(1, local.calls);
+    try testing.expect((try h.pop()) == null);
+
+    snapshot.settings = files.Settings.parse("search local.test\noptions ndots:3\n");
+    const special = try h.resolver.resolveAsync("private.Onion", 80, null, Outcome.done);
+    try testing.expect(special == .nx_domain);
+    try testing.expect((try h.pop()) == null);
+    snapshot.settings = .{};
+    var cached: Outcome = .{};
+    _ = try h.lookup("cached.test", &cached);
+    try h.answerFor(&cached, "cached", .{ 127, 0, 0, 1 });
+    var outstanding: Outcome = .{};
+    _ = try h.lookup("outstanding.test", &outstanding);
+    const until = clock.monotonicMs() + 1000;
+    var old: ?Packet = null;
+    while (old == null and clock.monotonicMs() < until) {
+        try h.tick();
+        if (try h.pop()) |packet| {
+            if (packet.nameStartsWith("outstanding")) old = packet;
+        }
+    }
+    try testing.expect(old != null);
+    var additions = "127.0.0.6 outstanding.test cached.test".*;
+    try snapshot.hosts.addLines(testing.allocator, &additions);
+    snapshot.generation += 1;
+    h.resolver.tick();
+    try h.reply(old.?);
+    try h.io.tick(0);
+    h.resolver.tick();
+    try testing.expectEqual(1, outstanding.calls);
+    try testing.expect(outstanding.result.resolved.eql(.initIp4(.{ 127, 0, 0, 6 }, 2431)));
+    const override = try h.resolver.resolveAsync("cached.test", 55, null, Outcome.done);
+    try testing.expect(override.resolved.eql(.initIp4(.{ 127, 0, 0, 6 }, 55)));
+
+    snapshot.hosts.deinit(testing.allocator);
+    snapshot.hosts = .{};
+    snapshot.generation += 1;
+    var fresh: Outcome = .{};
+    _ = try h.lookup("cached.test", &fresh);
+    try h.answerFor(&fresh, "cached", .{ 127, 0, 0, 1 });
+}
+
+test "c-ares reload redirects a pending query and UDP retry to the replacement nameserver" {
+    const files = @import("dns_files.zig");
+    var snapshot: files.Snapshot = .{ .ready = true };
+    var first: Harness = undefined;
+    try first.init(null, 2000);
+    defer first.deinit();
+    var second: Harness = undefined;
+    try second.init(null, 2000);
+    defer second.deinit();
+    const address = struct {
+        fn get(server: posix.fd_t) !net.Address {
+            var addr: net.Address = undefined;
+            var len: posix.socklen_t = @sizeOf(net.Address);
+            try posix.getsockname(server, &addr.any, &len);
+            return addr;
+        }
+    }.get;
+    snapshot.settings.servers.servers[0] = try address(first.server);
+    snapshot.settings.servers.servers_len = 1;
+    // Replace the harness's explicitly pinned resolver with the daemon setup.
+    const replacement = try Resolver.init(testing.allocator, &first.io, .{ .total_timeout_ms = 2500 });
+    first.resolver.deinit(testing.allocator);
+    first.resolver = replacement;
+    first.resolver.useFiles(&snapshot);
+    var result: Outcome = .{};
+    _ = try first.lookup("redirect.test.", &result);
+    const until = clock.monotonicMs() + 1000;
+    var old: ?Packet = null;
+    while (old == null and clock.monotonicMs() < until) {
+        try first.tick();
+        old = try first.pop();
+    }
+    try testing.expect(old != null);
+    snapshot.settings.servers.servers[0] = try address(second.server);
+    snapshot.generation += 1;
+    first.resolver.tick();
+    try first.reply(old.?);
+    var answered = false;
+    const end = clock.monotonicMs() + 2000;
+    while (result.calls == 0 and clock.monotonicMs() < end) {
+        try first.tick();
+        while (try second.pop()) |packet| {
+            try testing.expect(packet.nameStartsWith("redirect"));
+            answered = true;
+            try second.reply(packet);
+        }
+    }
+    try testing.expect(answered);
+    try result.expectIp();
+}
+
+const Outcome = struct {
+    calls: usize = 0,
+    result: cares.ResolveResult = undefined,
+
+    fn done(userdata: ?*anyopaque, job: *Resolver.ResolveJob, result: cares.ResolveResult) void {
+        const self: *Outcome = @ptrCast(@alignCast(userdata.?));
+        self.calls += 1;
+        self.result = result;
+        job.destroy();
+    }
+
+    fn expectIp(self: Outcome) !void {
+        try testing.expectEqual(1, self.calls);
+        try testing.expectEqual(.resolved, std.meta.activeTag(self.result));
+        try testing.expect(self.result.resolved.eql(.initIp4(answer_ip, 2431)));
+    }
+};
+
+const Packet = struct {
+    from: net.Address,
+    bytes: [512]u8,
+    len: usize,
+
+    fn nameStartsWith(self: Packet, label: []const u8) bool {
+        return self.len > 12 + label.len and self.bytes[12] == label.len and
+            std.mem.eql(u8, self.bytes[13..][0..label.len], label);
+    }
+
+    fn answer(self: Packet, truncated: bool) !Packet {
+        var response = self;
+        var end: usize = 12;
+        while (end < self.len and self.bytes[end] != 0) end += 1 + @as(usize, self.bytes[end]);
+        end += 5;
+        if (end > self.len) return error.InvalidQuestion;
+        const is_a = std.mem.readInt(u16, self.bytes[end - 4 ..][0..2], .big) == 1;
+        const has_answer = is_a and !truncated;
+        std.mem.writeInt(u16, response.bytes[2..4], if (truncated) 0x8380 else 0x8180, .big);
+        std.mem.writeInt(u16, response.bytes[6..8], @intFromBool(has_answer), .big);
+        @memset(response.bytes[8..12], 0);
+        if (has_answer) {
+            const record = [_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 } ++ answer_ip;
+            @memcpy(response.bytes[end..][0..record.len], &record);
+            end += record.len;
+        }
+        response.len = end;
+        return response;
+    }
+};
+
+const Harness = struct {
+    io: RealIO,
+    server: posix.fd_t,
+    resolver: Resolver,
+
+    fn init(self: *Harness, source: ?*Source, total_timeout_ms: u32) !void {
+        if (builtin.os.tag != .linux) return error.SkipZigTest;
+        self.io = RealIO.init(.{ .entries = 32 }) catch return error.SkipZigTest;
+        errdefer self.io.deinit();
+        if (!self.io.feature_support.supports_socket) return error.SkipZigTest;
+        self.server = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+        errdefer posix.close(self.server);
+        var address: net.Address = .initIp4(.{ 127, 0, 0, 1 }, 0);
+        try posix.bind(self.server, &address.any, address.getOsSockLen());
+        var len = address.getOsSockLen();
+        try posix.getsockname(self.server, &address.any, &len);
+        self.resolver = try .init(testing.allocator, &self.io, .{
+            .source = source,
+            .servers = &.{address},
+            .attempt_timeout_ms = 250,
+            .total_timeout_ms = total_timeout_ms,
+        });
+    }
+
+    fn deinit(self: *Harness) void {
+        const drain = self.resolver.holdForDrain();
+        self.resolver.deinit(testing.allocator);
+        drain.wait();
+        posix.close(self.server);
+        self.io.deinit();
+    }
+
+    fn pop(self: *Harness) !?Packet {
+        var packet: Packet = undefined;
+        var len: posix.socklen_t = @sizeOf(net.Address);
+        const n = linux.recvfrom(self.server, &packet.bytes, packet.bytes.len, 0, &packet.from.any, &len);
+        switch (linux.errno(n)) {
+            .SUCCESS => packet.len = n,
+            .AGAIN => return null,
+            else => return error.CannotReadQuestion,
+        }
+        return packet;
+    }
+
+    fn reply(self: *Harness, packet: Packet) !void {
+        const response = try packet.answer(false);
+        const n = linux.sendto(self.server, &response.bytes, response.len, 0, &response.from.any, response.from.getOsSockLen());
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
+    }
+
+    fn lookup(self: *Harness, host: []const u8, outcome: *Outcome) !*Resolver.ResolveJob {
+        const result = try self.resolver.resolveAsync(host, 2431, outcome, Outcome.done);
+        return switch (result) {
+            .pending => |job| job,
+            else => error.ExpectedPending,
+        };
+    }
+
+    fn tick(self: *Harness) !void {
+        try self.io.tick(1);
+        self.resolver.tick();
+    }
+
+    fn answerFor(self: *Harness, outcome: *Outcome, label: []const u8, source: [4]u8) !void {
+        const deadline = clock.monotonicMs() + 1500;
+        while (outcome.calls == 0 and clock.monotonicMs() < deadline) {
+            try self.tick();
+            while (try self.pop()) |packet| {
+                if (!packet.nameStartsWith(label)) continue;
+                try testing.expectEqual(source, @as([4]u8, @bitCast(packet.from.in.sa.addr)));
+                try self.reply(packet);
+            }
+        }
+        try outcome.expectIp();
+    }
+};

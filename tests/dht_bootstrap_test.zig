@@ -77,7 +77,7 @@ const Harness = struct {
 
     /// The cache of the resolver, so that nobody is asked for the name.
     fn prepareName(self: *Harness) !void {
-        const cache = &self.executor.dns_resolver.cache;
+        const cache = varuna.io.dns.executorCacheForTest(&self.executor.dns_resolver);
         const real_now = Clock.realClock().now();
         if (self.name_resolves) {
             try cache.putPositiveUntil(a, router_name, addressOf(1), real_now + hour);

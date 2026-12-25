@@ -80,7 +80,13 @@ To have Varuna bind its DNS sockets, choose a resolver at build time.
 
 - `zig build -Ddns=c_ares -Dcares=system` uses the c-ares library in the Nix
   development shell. Omit `-Dcares=system` to use an initialized `vendor/c-ares`.
-- `zig build -Ddns=custom` uses Varuna's built-in resolver.
+  The daemon needs c-ares 1.34 or newer. It checks `/etc/hosts` before DNS.
+  About once a second it checks that file and `/etc/resolv.conf` for changes
+  through the event loop. Changes to nameservers, `search`, `domain` and
+  `ndots` take effect without a restart. This backend skips `HOSTALIASES`
+  and NSS modules. See [resolver limits](../progress-reports/2026-12-25-cares-uring.md).
+- `zig build -Ddns=custom` uses Varuna's built-in resolver. If no usable DNS
+  server is configured, it tries only the local stub at `127.0.0.53`.
 
 Use a DNS server reachable through the selected interface, such as your VPN
 provider's DNS server. A local stub resolver at `127.0.0.53` listens on

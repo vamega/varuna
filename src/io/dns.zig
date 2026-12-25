@@ -1,33 +1,11 @@
-//! DNS resolution interface for the varuna daemon.
+//! DNS resolution for the Varuna daemon.
 //!
-//! This module provides a unified `DnsResolver` type and `resolveOnce` function
-//! that dispatch to the currently proven daemon backends:
+//! The HTTP and UDP executors select a backend at compile time. The default
+//! uses getaddrinfo on background threads. The c-ares and custom backends use
+//! resolver types parameterized by the IO backend, allowing them to open and
+//! bind their own DNS sockets through the shared event loop.
 //!
-//!   - `-Ddns=threadpool` (default): uses `getaddrinfo` on background threads
-//!   - `-Ddns=c_ares`: uses the c-ares async DNS library with epoll fd monitoring
-//!   - `-Ddns=custom`: exposes the in-tree Zig-native resolver under
-//!     `src/io/dns_custom/`. HTTP and UDP tracker executors instantiate
-//!     `DnsResolverOf(IO)` directly so DNS socket I/O stays on their selected
-//!     IO backend.
-//!
-//! The daemon-facing backends provide the same public `DnsResolver` API: `init`,
-//! `deinit`, `resolve`, `resolveAsync`, `cacheResult`, `invalidate`,
-//! `clearAll`, plus a standalone `resolveOnce` function. They share the
-//! same TTL cache behaviour (default 1-hour cap, 64-entry max).
-//!
-//! ## `-Ddns=custom` status (2026-05-02)
-//!
-//! The custom backend's library bodies (`message.zig`, `cache.zig`,
-//! `query.zig`, `resolv_conf.zig`, `resolver.zig`) landed in commit
-//! `86d8fc3`. The resolver now has a real `DnsResolverOf(IO).resolveAsync`
-//! production path for A/AAAA hostname lookup through `QueryOf(IO)`, with
-//! its sockets bound by `bound_socket.zig` before they connect.
-//!
-//! `HttpExecutorOf(IO)` and `UdpTrackerExecutorOf(IO)` now select this custom
-//! resolver at comptime when built with `-Ddns=custom`, using
-//! `ResolveJob` callbacks instead of the threadpool/eventfd-compatible DNS job
-//! pathway. The `dns_custom` re-export remains available so focused tests can
-//! drive `DnsResolverOf(IO)` directly with scripted IO.
+//! Standalone callers also have a thread-safe DnsResolver and resolveOnce.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -70,6 +48,37 @@ pub const dns_custom = struct {
     pub const resolv_conf = @import("dns_custom/resolv_conf.zig");
 };
 
+pub const files = @import("dns_files.zig");
+pub const cares_async = if (backend_tag == .c_ares) @import("dns_cares_async.zig") else struct {};
+
+/// Both daemon executors use the same resolver and job types.
+pub fn ExecutorResolverOf(comptime IO: type) type {
+    return switch (backend_tag) {
+        .threadpool => DnsResolver,
+        .custom => dns_custom.resolver.DnsResolverOf(IO),
+        .c_ares => cares_async.ResolverOf(IO),
+    };
+}
+
+pub fn initExecutorResolver(comptime IO: type, allocator: std.mem.Allocator, io: *IO, config: anytype) !ExecutorResolverOf(IO) {
+    const Resolver = ExecutorResolverOf(IO);
+    return switch (backend_tag) {
+        .threadpool => Resolver.init(allocator, .{ .source = config.source }),
+        .c_ares => Resolver.init(allocator, io, .{ .servers = config.dns_servers, .source = config.source }),
+        .custom => Resolver.init(allocator, io, .{
+            .servers = config.dns_servers,
+            .source = config.source,
+            .test_txid_override = config.dns_test_txid_override,
+        }),
+    };
+}
+
+/// Simulations seed answers without making requests to the host's resolver.
+pub fn executorCacheForTest(resolver: anytype) *dns_custom.cache.Cache {
+    if (backend_tag == .c_ares) return &resolver.state.cache;
+    return &resolver.cache;
+}
+
 const backend = switch (build_options.dns_backend) {
     .c_ares => @import("dns_cares.zig"),
     // `.custom` keeps the legacy public `DnsResolver` facade on the
@@ -83,7 +92,7 @@ const backend = switch (build_options.dns_backend) {
 ///
 /// The underlying implementation is selected at build time:
 /// - threadpool: `getaddrinfo` on a background thread (default)
-/// - c-ares: async DNS via the c-ares library with epoll fd monitoring
+/// - c-ares: standalone resolver with an epoll wait, separate from the daemon adapter
 ///
 /// Both backends have identical semantics:
 /// - Numeric IPs (IPv4/IPv6) are parsed inline with no syscall

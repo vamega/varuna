@@ -154,52 +154,21 @@ Varuna's current minimum kernel is 6.6, which covers everything up to and includ
 
 ## DNS Resolution Notes
 
-`getaddrinfo()` is a blocking call with no io_uring equivalent. `src/io/dns.zig` provides a unified daemon-facing `DnsResolver` interface with **two proven build-time configurable backends**, plus an experimental custom resolver library:
+The daemon's HTTP and UDP executors select a resolver at build time.
 
-### Backend selection
+| Flag | Resolver | Where the work runs |
+|---|---|---|
+| `-Ddns=threadpool` (default) | System `getaddrinfo` and NSS | Background threads report completion through an eventfd. Varuna cannot bind the resolver's sockets. |
+| `-Ddns=c_ares` | c-ares 1.34 or newer | Varuna drives bound UDP and TCP sockets and timers through the shared IO backend. |
+| `-Ddns=custom` | In-tree Zig resolver | Varuna drives DNS requests through the shared IO backend. The only fallback server is `127.0.0.53`. |
 
-Build with `-Ddns=threadpool` (default), `-Ddns=c-ares`, or `-Ddns=custom`:
-
-| Backend | Flag | Library | How it resolves |
-|---------|------|---------|-----------------|
-| Threadpool | `-Ddns=threadpool` | None (glibc) | `getaddrinfo()` on a background thread, 5-second timeout |
-| c-ares | `-Ddns=c-ares` | `libc-ares-dev` | c-ares async DNS with epoll fd monitoring, 5-second timeout |
-| Custom | `-Ddns=custom` | None | Transitional daemon facade still aliases threadpool; direct callers can use `dns.dns_custom.resolver.DnsResolverOf(IO).resolveAsync()` for A/AAAA UDP queries through the IO contract |
-
-### Shared behavior (both backends)
-
-1. **Short-circuits numeric IPs** (IPv4 and IPv6): parsed inline with no syscall.
-2. **Caches resolved addresses** with a 5-minute TTL and up to 64 entries. LRU eviction on overflow. Thread-safe via mutex.
-3. **5-second timeout** on cache miss.
-
-The daemon's `TorrentSession` lazily creates a `DnsResolver` on first tracker operation. The resolver is shared across all announce and scrape requests for that torrent. Since tracker hostnames rarely change, the cache eliminates nearly all DNS lookups after the first announce.
-
-For callers that don't need caching (e.g., one-off UDP tracker connections), `dns.resolveOnce()` provides the same pattern without a cache.
-
-### Threadpool backend (default)
-
-Implementation: `src/io/dns_threadpool.zig`. Spawns a background thread per cache miss to call `getaddrinfo()`. Simple, no extra dependencies. Suitable for typical torrent workloads with a small number of tracker hostnames.
-
-### c-ares backend
-
-Implementation: `src/io/dns_cares.zig`. Uses the c-ares async DNS library. On cache miss, c-ares issues DNS queries on its own UDP/TCP sockets. The resolver uses `epoll_wait()` on c-ares's fds to wait for responses without blocking the io_uring event loop thread.
-
-**When to use c-ares**: high-throughput DHT scenarios with hundreds of concurrent DNS lookups, where thread-per-lookup overhead becomes significant. For typical private tracker usage, the threadpool backend is sufficient.
-
-**Requirements**: `libc-ares-dev` (Debian/Ubuntu) or `c-ares-devel` (RHEL/Fedora).
-
-### Custom resolver library
-
-Implementation: `src/io/dns_custom/`. `DnsResolverOf(IO).resolveAsync()` now owns `QueryOf(IO)` jobs for simple A/AAAA hostname lookup, uses `/etc/resolv.conf` nameservers or explicit test/config overrides, follows CNAME-only responses by issuing a follow-up query, and caches positive/NXDOMAIN answers through the custom TTL cache. `QueryOf(IO)` creates UDP sockets through the IO contract and, when `Config.bind_device` is set, submits IO-contract `setsockopt(SO_BINDTODEVICE)` before DNS connect/send. This is the first production slice of the custom path; the daemon's HTTP and UDP tracker executors are not yet wired to it.
-
-### Architecture
-
-```
-src/io/dns.zig           -- public interface (dispatches based on build_options)
-src/io/dns_threadpool.zig -- threadpool backend (getaddrinfo + background thread)
-src/io/dns_cares.zig     -- c-ares backend (async DNS + epoll fd monitoring)
-src/io/dns_custom/       -- in-tree DNS packet/query/resolver library
-```
+With `-Ddns=c_ares`, the daemon initializes c-ares before the loop starts.
+Both executors then use an in-memory view of `/etc/hosts` and resolver
+settings. Metadata checks follow symlinks. Opening, reading, checking and
+closing a changed file run through the same IO backend as DNS traffic.
+The epoll wait in `src/io/dns_cares.zig` belongs to the standalone API.
+See [c-ares DNS on the daemon event loop](../progress-reports/2026-12-25-cares-uring.md)
+for limits and verification.
 
 ## SHA Hardware Acceleration Notes
 

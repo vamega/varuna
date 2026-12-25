@@ -297,11 +297,10 @@ timeout closes out. No exponential backoff — DNS responses are typically
 
 ### resolv.conf parsing
 
-`/etc/resolv.conf` is line-oriented: `nameserver <ip>`, `options ndots:N`,
-`search <list>`, `domain <name>`. We need only `nameserver`. Default to
-`127.0.0.53` (systemd-resolved) and `8.8.8.8` if the file is missing.
-Re-parse periodically? — no. The daemon is long-lived but DNS server
-changes are rare enough to warrant a daemon restart.
+The custom resolver reads `nameserver` entries. Since 2026-12-25 its only
+fallback is `127.0.0.53` (the systemd-resolved stub). Public servers must
+be configured explicitly. See the [c-ares adapter](../progress-reports/2026-12-25-cares-uring.md)
+for live file updates and search domains.
 
 ### Cross-backend portability
 

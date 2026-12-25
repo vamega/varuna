@@ -26,12 +26,9 @@ const posix = @import("posix_compat");
 /// blowing up if someone has a weird /etc/resolv.conf.
 pub const max_nameservers: usize = 8;
 
-/// Default fallback servers used if resolv.conf is missing or has no
-/// `nameserver` lines. `127.0.0.53` is systemd-resolved's stub
-/// listener; `8.8.8.8` is the universal "always works" fallback.
+/// Never select a public resolver without an explicit nameserver line.
 pub const fallback_servers = [_]net.Address{
     net.Address.initIp4(.{ 127, 0, 0, 53 }, 53),
-    net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),
 };
 
 pub const ResolvConf = struct {
@@ -242,8 +239,8 @@ test "empty input yields empty config" {
     try std.testing.expect(rc.empty());
 }
 
-test "defaultFromFallback produces non-empty config" {
+test "missing DNS configuration can only fall back to the systemd loopback stub" {
     const rc = defaultFromFallback();
-    try std.testing.expect(!rc.empty());
-    try std.testing.expectEqual(@as(usize, fallback_servers.len), rc.servers_len);
+    try std.testing.expectEqual(@as(u8, 1), rc.servers_len);
+    try std.testing.expect(rc.servers[0].eql(net.Address.initIp4(.{ 127, 0, 0, 53 }, 53)));
 }

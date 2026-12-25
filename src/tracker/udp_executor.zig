@@ -44,10 +44,9 @@ const log = std.log.scoped(.udp_tracker_executor);
 pub fn UdpTrackerExecutorOf(comptime IO: type) type {
     return struct {
         const Self = @This();
-        const use_custom_dns = build_options.dns_backend == .custom;
-        const CustomDnsResolver = dns_mod.dns_custom.resolver.DnsResolverOf(IO);
-        const DnsResolver = if (use_custom_dns) CustomDnsResolver else dns_mod.DnsResolver;
-        const DnsJob = if (use_custom_dns) CustomDnsResolver.ResolveJob else ThreadpoolDnsJob;
+        const use_async_dns = build_options.dns_backend != .threadpool;
+        const DnsResolver = dns_mod.ExecutorResolverOf(IO);
+        const DnsJob = if (use_async_dns) DnsResolver.ResolveJob else ThreadpoolDnsJob;
 
         allocator: std.mem.Allocator,
         running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
@@ -153,7 +152,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             /// Where all sockets are bound, also those for DNS as far as the
             /// backend can. Borrowed.
             source: ?*bound_socket.Source = null,
-            /// Custom-DNS-only resolver override used by deterministic tests.
+            /// Resolver override for c-ares and custom DNS used by deterministic tests.
             /// Production callers leave this null to read `/etc/resolv.conf`.
             dns_servers: ?[]const net.Address = null,
             /// Custom-DNS-only deterministic transaction-id override for tests.
@@ -249,7 +248,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
 
-            const dns_event_fd = if (use_custom_dns)
+            const dns_event_fd = if (use_async_dns)
                 -1
             else
                 try posix.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
@@ -264,7 +263,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 .queue = .{ .limit = config.max_per_host },
                 .max_slots = config.max_slots,
                 .source = config.source,
-                .dns_resolver = try initDnsResolver(allocator, io, config),
+                .dns_resolver = try dns_mod.initExecutorResolver(IO, allocator, io, config),
                 .slots = undefined,
             };
             errdefer self.dns_resolver.deinit(allocator);
@@ -273,22 +272,10 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             errdefer allocator.free(self.slots);
             for (self.slots) |*slot| slot.* = .{};
 
-            // Register DNS eventfd poll for the threadpool-compatible facade.
-            // Custom DNS resolves through IO-backed callbacks directly.
-            if (!use_custom_dns) try self.submitDnsPoll();
+            // Threadpool DNS signals its results through eventfd.
+            if (!use_async_dns) try self.submitDnsPoll();
 
             return self;
-        }
-
-        fn initDnsResolver(allocator: std.mem.Allocator, io: *IO, config: Config) !DnsResolver {
-            if (comptime use_custom_dns) {
-                return DnsResolver.init(allocator, io, .{
-                    .servers = config.dns_servers,
-                    .source = config.source,
-                    .test_txid_override = config.dns_test_txid_override,
-                });
-            }
-            return DnsResolver.init(allocator, .{ .source = config.source });
         }
 
         /// Stop the executor and give up ownership. Unfinished requests are
@@ -303,7 +290,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 slot.state = .closing;
                 self.closeSlot(slot);
             }
-            // Joins the DNS workers, which write to the eventfd when done.
+            // Threadpool DNS joins its workers before we close the eventfd.
             self.dns_resolver.deinit(self.allocator);
             // Closing it also ends the poll on it.
             if (self.dns_event_fd >= 0) self.io.closeSocket(self.dns_event_fd);
@@ -311,6 +298,17 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             // Not earlier: the callbacks may run inside the calls above.
             self.destroying = true;
             self.freeIfUnused();
+        }
+
+        /// Daemon shutdown runs before the IO backend is destroyed.
+        pub fn destroyAndDrainDns(self: *Self) void {
+            if (comptime build_options.dns_backend == .c_ares) {
+                const drain = self.dns_resolver.holdForDrain();
+                self.destroy();
+                drain.wait();
+            } else {
+                self.destroy();
+            }
         }
 
         /// After this call `self` may be gone.
@@ -403,13 +401,14 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── Tick (called from event loop) ────────────────────────
 
         pub fn tick(self: *Self) void {
+            if (comptime build_options.dns_backend == .c_ares) self.dns_resolver.tick();
             self.drainJobQueue();
             self.startJobs();
             self.checkTimeoutsAndRetransmit();
         }
 
         fn submitDnsPoll(self: *Self) !void {
-            if (comptime use_custom_dns) return;
+            if (comptime use_async_dns) return;
             self.dns_poll_in_flight = true;
             errdefer self.dns_poll_in_flight = false;
             try self.io.poll(
@@ -572,8 +571,8 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
             // Resolve DNS (async)
             const host = job.hostSlice();
-            if (comptime use_custom_dns) {
-                self.startCustomDnsResolve(slot, slot_idx, host);
+            if (comptime use_async_dns) {
+                self.startAsyncDnsResolve(slot, slot_idx, host);
             } else {
                 const result = self.dns_resolver.resolveAsync(
                     host,
@@ -596,12 +595,12 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         // ── DNS completion ───────────────────────────────────────
 
-        fn startCustomDnsResolve(self: *Self, slot: *RequestSlot, slot_idx: u16, host: []const u8) void {
+        fn startAsyncDnsResolve(self: *Self, slot: *RequestSlot, slot_idx: u16, host: []const u8) void {
             const result = self.dns_resolver.resolveAsync(
                 host,
                 slot.job.port,
                 self,
-                customDnsComplete,
+                asyncDnsComplete,
             ) catch {
                 self.completeSlot(slot_idx, .{ .err = error.DnsResolutionFailed });
                 return;
@@ -618,7 +617,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
         }
 
-        fn customDnsComplete(
+        fn asyncDnsComplete(
             userdata: ?*anyopaque,
             dns_job: *DnsJob,
             result: dns_mod.dns_custom.resolver.ResolveResult,
@@ -642,7 +641,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         }
 
         fn processDnsCompletions(self: *Self) void {
-            if (comptime use_custom_dns) return;
+            if (comptime use_async_dns) return;
             for (self.slots, 0..) |*slot, i| {
                 if (slot.state != .dns_resolving) continue;
                 const dns_job = slot.dns_job orelse continue;
@@ -671,7 +670,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn releaseDnsJob(slot: *RequestSlot) void {
             const dns_job = slot.dns_job orelse return;
             slot.dns_job = null;
-            if (comptime use_custom_dns) dns_job.destroy() else dns_job.release();
+            if (comptime use_async_dns) dns_job.destroy() else dns_job.release();
         }
 
         // ── UDP request flow ─────────────────────────────────────
@@ -1110,7 +1109,7 @@ test "UdpTrackerExecutor uses independent send and recv completions" {
         .slots = slots[0..],
         .queue = .{ .limit = 1 },
         .max_slots = 1,
-        .dns_resolver = try Executor.initDnsResolver(allocator, &io, .{}),
+        .dns_resolver = try dns_mod.initExecutorResolver(@TypeOf(io), allocator, &io, Executor.Config{}),
     };
     defer executor.dns_resolver.deinit(allocator);
 

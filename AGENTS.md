@@ -194,6 +194,12 @@ Allowed daemon exceptions (background threads only):
 - `uname` for runtime probing
 - sd_notify (`src/daemon/systemd.zig`) -- one-shot AF_UNIX `connect`/`write` to the `$NOTIFY_SOCKET` for `READY=1` / `STOPPING=1`. Best-effort startup/shutdown notification, not on any hot path.
 
+With `-Ddns=c_ares`, the daemon initializes both c-ares channels before the
+event loop runs. Only channel initialization may read system resolver
+configuration directly. Live reads of `/etc/hosts` and `/etc/resolv.conf`
+use the shared IO backend.
+See [c-ares DNS socket adapter](progress-reports/2026-12-25-cares-uring.md).
+
 **Do not spawn background threads for I/O.** If something needs to happen concurrently, submit it as io_uring SQEs. Background threads are only for CPU-bound work (hashing) and APIs that cannot use io_uring (SQLite, DNS without c-ares). The multi-tracker announce thread pool and the `startWorker` blocking-I/O patterns are known violations being removed.
 
 When adding daemon I/O, use the ring or event loop and run `zig build test-syscalls`: it traces daemons in a real transfer and names every file or network call outside `io_uring`, with its stack. A new exception needs a rule in `src/automation/syscall_policy.zig` and a line in this section.

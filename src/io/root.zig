@@ -83,6 +83,7 @@ test {
     _ = file_space;
     _ = bound_socket;
     _ = dns;
+    _ = dns.files;
     _ = dns_custom.message;
     _ = dns_custom.resolv_conf;
     _ = dns_custom.cache;
@@ -95,6 +96,7 @@ test {
     // import to match.
     if (build_options.dns_backend == .c_ares) {
         _ = @import("dns_cares.zig");
+        _ = @import("dns_cares_async_test.zig");
     }
     _ = downloading_piece;
     _ = event_loop;

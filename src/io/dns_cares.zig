@@ -15,9 +15,9 @@ const Source = @import("bound_socket.zig").Source;
 /// time. So its layout comes from the headers of the library that is linked.
 const c = @import("cares_c");
 
-/// c-ares resolver with a local cache. On a cache miss, even resolveAsync
-/// waits for c-ares on a private epoll instance before returning. The
-/// caller cannot service other event-loop work during that wait.
+/// Standalone c-ares resolver with a local cache. On a cache miss, even
+/// resolveAsync waits for c-ares on a private epoll instance. Daemon
+/// executors use the socket adapter in dns_cares_async.zig.
 ///
 /// TTL handling: this backend uses `ares_getaddrinfo`, whose
 /// `ares_addrinfo_node.ai_ttl` exposes the authoritative DNS TTL. The

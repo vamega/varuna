@@ -3,6 +3,24 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "dns-hosts-case-sensitive",
+        .file = "src/io/dns_files.zig",
+        .old = "_ = std.ascii.lowerString(bytes, bytes);",
+        .new = "",
+    },
+    .{
+        .name = "dns-ndots-boundary",
+        .file = "src/io/dns_files.zig",
+        .old = "std.mem.countScalar(u8, host, '.') >= self.ndots",
+        .new = "std.mem.countScalar(u8, host, '.') > self.ndots",
+    },
+    .{
+        .name = "dns-public-fallback",
+        .file = "src/io/dns_custom/resolv_conf.zig",
+        .old = "net.Address.initIp4(.{ 127, 0, 0, 53 }, 53),",
+        .new = "net.Address.initIp4(.{ 127, 0, 0, 53 }, 53), net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),",
+    },
+    .{
         .name = "seeding-time-includes-stops",
         .file = "src/daemon/torrent_session.zig",
         .old = "return @divTrunc(self.seedingMs(), std.time.ms_per_s);",

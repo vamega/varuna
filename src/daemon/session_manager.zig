@@ -727,12 +727,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // that the backend still holds.
             if (self.tracker_executor) |executor| {
                 if (self.shared_event_loop) |el| el.http_executor = null;
-                executor.destroy();
+                executor.destroyAndDrainDns();
                 self.tracker_executor = null;
             }
             if (self.udp_tracker_executor) |executor| {
                 if (self.shared_event_loop) |el| el.udp_tracker_executor = null;
-                executor.destroy();
+                executor.destroyAndDrainDns();
                 self.udp_tracker_executor = null;
             }
             self.destroyRemoteTorrentFetchesForDeinit();

@@ -280,6 +280,10 @@ fn runDaemonWithBackend(
         };
     }
 
+    const use_cares = comptime varuna.io.dns.backend_tag == .c_ares;
+    var dns_files = if (use_cares) try varuna.io.dns.files.FilesOf(IO).init(allocator, &shared_el.io) else {};
+    defer if (use_cares) dns_files.deinit();
+
     // Session manager
     var session_manager = initSessionManager(IO, allocator, shared_el, cfg, resume_db_path);
     defer session_manager.deinit();
@@ -294,6 +298,7 @@ fn runDaemonWithBackend(
         });
         return err;
     };
+    if (use_cares) try initCaresDns(&session_manager, &dns_files.snapshot);
     if (shared_el.dht_engine != null) {
         // The event loop asks these, now and whenever nobody answers any more.
         shared_el.dht_bootstrap_nodes = &varuna.dht.bootstrap.bootstrap_nodes;
@@ -376,6 +381,7 @@ fn runDaemonWithBackend(
             try stdout.print("\ndraining in-flight transfers...\n", .{});
             try stdout.flush();
         }
+        if (use_cares and !shared_el.draining) dns_files.tick(shared_el.clock.monotonicMs());
         main_loop.tick();
     }
     main_loop.persistAll();
@@ -440,6 +446,15 @@ const DhtState = struct {
         if (self.db) |d| _ = sqlite.sqlite3_close(d);
     }
 };
+
+/// c-ares reads system DNS configuration when it opens a channel. Create both
+/// executors during startup so no request has to load that configuration.
+fn initCaresDns(session_manager: anytype, files: *const varuna.io.dns.files.Snapshot) !void {
+    const http = try session_manager.ensureTrackerExecutor();
+    const udp = try session_manager.ensureUdpTrackerExecutor();
+    http.dns_resolver.useFiles(files);
+    udp.dns_resolver.useFiles(files);
+}
 
 /// Create the DHT persistence database, load persisted state, and create the
 /// DHT engine. Wires the engine into `shared_el.dht_engine` on success.
