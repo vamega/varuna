@@ -91,6 +91,35 @@ in diagnostics and event output. [qBittorrent preferences](https://github.com/qb
 [Bind settings](bind-settings.md).
 [Large collection benchmark](../src/automation/large_install.zig).
 
+### Show active warnings and explain DNS routing
+
+An operator who selects `wg0` needs to know whether the selection covers DNS.
+The system resolver follows host policy. A tracker connection can use `wg0`
+while a DNS query for its hostname goes over the home network. Host policy can
+also send both through the VPN. A client should describe the lack of a routing
+guarantee without claiming it observed a leak.
+
+The [qBittorrent main log](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29#get-log)
+can carry warning and informational events. A dashboard needs to answer
+“What needs attention now?” even if it joined late, missed the event that
+cleared a warning, or reconnected after a daemon restart.
+
+- Return a snapshot of active conditions. Give each a stable code such as
+  `dns_binding_unenforced`, a severity, the affected settings and their
+  origins, when the condition began, and the action an operator can take.
+  Allow clients to follow changes and resolutions and refresh the snapshot
+  after a gap in history.
+- Include the selected resolver, torrent interface and source address. Report
+  whether Varuna binds DNS sockets or the host controls routing. Keep actual
+  reachability and observed routes separate and allow an unknown result.
+  Omit queried names, tracker URLs and credentials.
+- For example, selecting `wg0` with the system resolver raises a warning.
+  Explain the [bound resolver options](bind-settings.md#dns), the need for a
+  reachable DNS server and whether switching requires a different build.
+  Removing the interface while a source address remains updates the warning.
+  Removing both clears it. A failed change leaves the old condition intact.
+  Clearing the warning does not establish that a VPN protects the connection.
+
 ## Other candidates
 
 | Workflow | Gap and proposed behavior |
