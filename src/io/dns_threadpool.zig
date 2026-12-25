@@ -26,11 +26,8 @@ const Source = @import("bound_socket.zig").Source;
 /// (see `shouldInvalidateOnConnectError`) or (b) the 1-hour cap. The
 /// c-ares backend (`-Ddns=c_ares`) honors authoritative TTLs.
 ///
-/// **Known limitation: it ignores `network.bind_device` and
-/// `network.bind_address`.** `getaddrinfo` makes its own sockets, and usually
-/// asks a daemon of the system. So the names of trackers and web seeds are
-/// looked up over the default route. The other two backends do not have this
-/// limitation. The daemon says so at startup.
+/// `getaddrinfo` leaves DNS routing to the system. Varuna cannot apply
+/// `network.bind_device` or `network.bind_address` to those lookups.
 ///
 /// Thread safety: all public methods are safe to call from any thread.
 /// The internal cache is protected by a mutex; the job queue has its own lock.

@@ -26,6 +26,12 @@ Response: "Ok."
 Set-Cookie: SID=<session-id>; HttpOnly; SameSite=Lax; path=/
 ```
 
+### Log
+
+| Endpoint | Method | Status | Notes |
+|----------|--------|--------|-------|
+| `/api/v2/log/main` | GET | Partial | [Recent DNS binding events](../api-compatibility.md#log) with level filters and `last_known_id`. Other output stays on stderr. |
+
 ### Application
 
 | Endpoint | Method | Status | Notes |
@@ -234,7 +240,6 @@ These endpoints exist in qBittorrent but are not needed for Varuna's use case.
 | `/api/v2/app/cookies` / `setCookies` | HTTP download cookies for fetching .torrent files from URLs. Varuna fetches unauthenticated HTTP(S) `.torrent` URLs, but does not support qBittorrent's cookie management surface. |
 | `/api/v2/rss/*` (12 endpoints) | RSS feed management and auto-downloading rules. Out of scope -- use Sonarr/Radarr/Autobrr instead. |
 | `/api/v2/search/*` (8 endpoints) | Search plugin management. Out of scope -- use Jackett/Prowlarr instead. |
-| `/api/v2/log/main` | Application log retrieval. Use `journalctl -u varuna` instead. |
 | `/api/v2/log/peers` | Peer log retrieval. Use `journalctl -u varuna` or `connDiagnostics`. |
 | `/api/v2/transfer/setSpeedLimitsMode` | Alternative speed limits scheduling. Use `cron` + `varuna-ctl setPreferences`. |
 | `/api/v2/torrents/toggleFirstLastPiecePrio` | First/last piece priority for streaming. Sequential mode covers the main use case. |

@@ -3669,4 +3669,34 @@
         .old = "const batch = @max(1, @min(8, handles, soft / 8 / workers));",
         .new = "const batch = @min(8, handles);",
     },
+    .{
+        .name = "dns-warning-misses-address",
+        .file = "src/io/dns.zig",
+        .old = "return resolver == .threadpool and source.isSet();",
+        .new = "return resolver == .threadpool and source.device != null;",
+    },
+    .{
+        .name = "redirected-output-overwrites-warning",
+        .file = "src/app.zig",
+        .old = "return output.writerStreaming(std.Io.Threaded.global_single_threaded.io(), buffer);",
+        .new = "return output.writer(std.Io.Threaded.global_single_threaded.io(), buffer);",
+    },
+    .{
+        .name = "main-log-repeats-last-known-event",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (id <= last_known_id) continue;",
+        .new = "if (id < last_known_id) continue;",
+    },
+    .{
+        .name = "status-log-loses-oldest-on-wrap",
+        .file = "src/runtime/status_log.zig",
+        .old = "return self.next_id -| capacity;",
+        .new = "return self.next_id -| (capacity - 1);",
+    },
+    .{
+        .name = "dns-warning-has-info-level",
+        .file = "src/io/dns.zig",
+        .old = "history.add(now, .warning, \"Varuna cannot apply",
+        .new = "history.add(now, .info, \"Varuna cannot apply",
+    },
 }

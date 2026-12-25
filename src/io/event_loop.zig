@@ -241,6 +241,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         peer_count: u16 = 0,
         running: bool = true,
         clock: Clock = .real,
+        status_log: @import("../runtime/status_log.zig") = .{},
         /// Daemon-wide CSPRNG (`runtime.Random`). Both production and
         /// simulation paths read here. Initialized once in `initBare`
         /// from the OS CSPRNG (`Random.realRandom()` reads 32 bytes

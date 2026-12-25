@@ -5,6 +5,7 @@ pub const probe = @import("probe.zig");
 pub const random = @import("random.zig");
 pub const Random = random.Random;
 pub const requirements = @import("requirements.zig");
+pub const StatusLog = @import("status_log.zig");
 
 // Pull subsystem source-side `test "..."` blocks into the test runner.
 // Mirrors the pattern in `src/io/root.zig` and `src/dht/root.zig`. Wired
@@ -15,4 +16,5 @@ test {
     _ = probe;
     _ = random;
     _ = requirements;
+    _ = StatusLog;
 }

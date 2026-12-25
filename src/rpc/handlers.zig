@@ -1,5 +1,6 @@
 const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
+const StatusLog = @import("../runtime/status_log.zig");
 const server = @import("server.zig");
 const auth = @import("auth.zig");
 const params_mod = @import("params.zig");
@@ -199,8 +200,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return withCors(self.handleTorrents(allocator, request.method, action, params));
             }
 
-            // varuna logs to stderr and keeps no log for clients.
-            if (std.mem.eql(u8, route_path, "/api/v2/log/main") or std.mem.eql(u8, route_path, "/api/v2/log/peers")) {
+            if (std.mem.eql(u8, route_path, "/api/v2/log/main")) {
+                return withCors(self.handleMainLog(allocator, params));
+            }
+            if (std.mem.eql(u8, route_path, "/api/v2/log/peers")) {
                 return withCors(.{ .body = "[]" });
             }
 
@@ -213,6 +216,39 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             return withCors(.{ .status = 404, .body = "{\"error\":\"not found\"}" });
+        }
+
+        fn handleMainLog(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const el = self.session_manager.shared_event_loop orelse return .{ .body = "[]" };
+            const history = &el.status_log;
+            const last_known_id = std.fmt.parseInt(i32, params.get("last_known_id") orelse "-1", 10) catch -1;
+            const levels = std.EnumArray(StatusLog.Level, bool).init(.{
+                .normal = parseBoolParam(params, "normal") orelse true,
+                .info = parseBoolParam(params, "info") orelse true,
+                .warning = parseBoolParam(params, "warning") orelse true,
+                .critical = parseBoolParam(params, "critical") orelse true,
+            });
+            const Row = struct { id: usize, timestamp: i64, type: u8, message: json_response.Text };
+            var rows: [StatusLog.capacity]Row = undefined;
+            var count: usize = 0;
+            for (history.firstId()..history.next_id) |id| {
+                if (id <= last_known_id) continue;
+                const entry = history.get(id);
+                if (!levels.get(entry.level)) continue;
+                rows[count] = .{
+                    .id = id,
+                    .timestamp = entry.timestamp,
+                    .type = switch (entry.level) {
+                        .normal => 1,
+                        .info => 2,
+                        .warning => 4,
+                        .critical => 8,
+                    },
+                    .message = json_response.text(entry.message()),
+                };
+                count += 1;
+            }
+            return json_response.response(allocator, 200, rows[0..count]);
         }
 
         fn handleLogin(self: *Self, allocator: std.mem.Allocator, params: *const Params) server.Response {

@@ -148,6 +148,8 @@ disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permane
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 dns-cache-hit-at-expiry	src.root	io.dns_threadpool.test.threadpool cache returns the latest address with the requested port
+dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
+dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torrent interface or source address
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
@@ -244,6 +246,7 @@ lost-piece-counts-as-arrived	tests.all	peer_rules_test.test.a piece that fails i
 magnet-error-leaks	tests.properties.all	parsers.test.any magnet link is survived
 magnet-metainfo-not-saved	tests.all	restore_test.test.magnet links come back, and as torrents once they had their metadata
 magnet-peer-asked-again-at-once	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
+main-log-repeats-last-known-event	tests.all	api_endpoints_test.test.main log authenticates, filters levels and returns only unseen IDs
 many-torrents-added-in-one-pass	tests.all	api_endpoints_test.test.many torrents in one request are added a few at a time
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
 metadata-asks-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata
@@ -376,6 +379,7 @@ redirect-into-the-home-network	tests.all	redirects_test.test.a public server can
 redirect-leaks-when-cancelled	tests.all	redirects_test.test.redirected requests wait for their turn, and can be cancelled there
 redirect-leaks-with-the-executor	tests.all	redirects_test.test.a redirected request that waits ends with the executor
 redirect-loses-its-server	src.root	net.url.test.Url.resolve follows Location forms
+redirected-output-overwrites-warning	src.root	app.test.redirected startup output preserves warnings written between flushes
 redirected-post-sent-again	tests.all	redirects_test.test.a redirected POST is sent again only where that is meant
 redirects-without-end	tests.all	redirects_test.test.redirects that go on and on end
 refused-hashes-forgotten	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
@@ -443,6 +447,7 @@ stalled-send-forgotten	tests.all	peer_rules_test.test.an encrypted stream stays 
 stalled-send-overtaken	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
 start-walk-in-one-pass	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
 start-walk-misses-moved	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
+status-log-loses-oldest-on-wrap	src.root	runtime.status_log.test.status log keeps the newest messages in order across wraparound
 stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stop-waits-for-a-deletion	tests.all	restore_test.test.a torrent that waits for a deletion can be stopped, removed and added again
 stop-without-waiting-for-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long

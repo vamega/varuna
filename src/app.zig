@@ -4,6 +4,13 @@ const runtime = @import("runtime/root.zig");
 const torrent = @import("torrent/root.zig");
 
 const fs = @import("fs_compat");
+
+/// With >log 2>&1 both streams share an offset. Positional writes would
+/// overwrite warnings on stderr when the next startup message is flushed.
+pub fn daemonOutput(output: std.Io.File, buffer: []u8) std.Io.File.Writer {
+    return output.writerStreaming(std.Io.Threaded.global_single_threaded.io(), buffer);
+}
+
 pub fn writeStartupBanner(writer: *std.Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -340,6 +347,23 @@ fn writeUsage(writer: *std.Io.Writer) !void {
             "\n" ++
             "For downloading and seeding, use the varuna daemon with varuna-ctl.\n",
     );
+}
+
+test "redirected startup output preserves warnings written between flushes" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log = try tmp.dir.createFile(io, "log", .{});
+    defer log.close(io);
+    var buffer: [64]u8 = undefined;
+    var out = daemonOutput(log, &buffer);
+    try out.interface.writeAll("starting\n");
+    try out.interface.flush();
+    try log.writeStreamingAll(io, "DNS warning\n");
+    try out.interface.writeAll("ready\n");
+    try out.interface.flush();
+    var contents: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("starting\nDNS warning\nready\n", try tmp.dir.readFile(io, "log", &contents));
 }
 
 test "startup banner mentions kernel floors" {

@@ -33,11 +33,29 @@ const std = @import("std");
 const build_options = @import("build_options");
 const net = @import("net_compat");
 const bound_socket = @import("bound_socket.zig");
+const StatusLog = @import("../runtime/status_log.zig");
 
 /// Active DNS backend selected by `-Ddns=...`. Exposed so focused tests can
 /// compile-time skip backend-specific assertions without importing the private
 /// build-options module directly.
 pub const backend_tag = build_options.dns_backend;
+
+fn needsBindingWarning(resolver: @TypeOf(backend_tag), source: *const bound_socket.Source) bool {
+    return resolver == .threadpool and source.isSet();
+}
+
+/// Called on bound startup and after a successful interface change.
+pub fn reportBinding(source: *const bound_socket.Source, history: *StatusLog, now: i64) void {
+    const log = std.log.scoped(.dns);
+    if (needsBindingWarning(backend_tag, source)) {
+        const message = history.add(now, .warning, "Varuna cannot apply {f} to system DNS. Hostname lookups may go outside your VPN. " ++
+            "To bind DNS, build with -Ddns=c_ares or -Ddns=custom and use a DNS server reachable through the selected network.", .{source.*});
+        log.warn("{s}", .{message});
+    } else if (backend_tag == .threadpool) {
+        const message = history.add(now, .info, "Torrent network binding removed. The system DNS binding warning no longer applies.", .{});
+        log.info("{s}", .{message});
+    }
+}
 
 /// In-tree Zig DNS library re-export. Available regardless of
 /// `dns_backend`; callers that want to drive the new library
@@ -192,6 +210,20 @@ comptime {
 
 // ── Cross-backend interface tests ────────────────────────
 // These tests verify the public API contract regardless of backend.
+
+test "system DNS warns only for a torrent interface or source address" {
+    const Source = bound_socket.Source;
+    try std.testing.expect(!needsBindingWarning(.threadpool, &.{}));
+    for ([_]Source{
+        try Source.init("lo", null),
+        try Source.init(null, "127.0.0.1"),
+        try Source.init("lo", "::1"),
+    }) |source| {
+        try std.testing.expect(needsBindingWarning(.threadpool, &source));
+        try std.testing.expect(!needsBindingWarning(.c_ares, &source));
+        try std.testing.expect(!needsBindingWarning(.custom, &source));
+    }
+}
 
 test "DnsResolver resolves numeric ipv4 without caching" {
     var resolver = try DnsResolver.init(std.testing.allocator, .{});

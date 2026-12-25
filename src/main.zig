@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const varuna = @import("varuna");
 
-const fs = @import("fs_compat");
 const posix = @import("posix_compat");
 pub fn main(init: std.process.Init.Minimal) !void {
     // Install SEGV handler to get a stack trace instead of silent crash
@@ -22,7 +21,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const args = try allocArgs(args_arena.allocator(), init);
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = varuna.app.daemonOutput(std.Io.File.stdout(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
 
     // Check for --help
@@ -193,7 +192,7 @@ fn runDaemonWithBackend(
         std.log.err("{t}: check network.bind_device and network.bind_address", .{err});
         return err;
     };
-    logSource(&shared_el.source);
+    logSource(shared_el);
 
     if (builtin.os.tag == .linux) {
         const limits = try std.posix.getrlimit(.NOFILE);
@@ -366,15 +365,14 @@ fn runDaemonWithBackend(
     try stdout.flush();
 }
 
-fn logSource(source: *const varuna.io.bound_socket.Source) void {
+fn logSource(el: anytype) void {
+    const source = &el.source;
     if (!source.isSet()) return;
-    std.log.info("all traffic except the WebAPI is bound to {f}", .{source.*});
+    std.log.info("torrent sockets use {f}", .{source.*});
     if (source.address) |address| std.log.info("{s} peers, trackers, web seeds and DHT nodes are not contacted, because network.bind_address is of the other family", .{
         if (address.any.family == posix.AF.INET) "IPv6" else "IPv4",
     });
-    if (varuna.io.dns.backend_tag == .threadpool) {
-        std.log.warn("the names of trackers and web seeds are looked up by the system, which ignores network.bind_device and network.bind_address. A build with -Ddns=c_ares binds them too", .{});
-    }
+    varuna.io.dns.reportBinding(source, &el.status_log, el.clock.now());
 }
 
 // ── Initialization helpers ──────────────────────────────────

@@ -50,6 +50,65 @@ const TestCtx = struct {
 
 // ── Route existence tests ──────────────────────────────────────
 
+test "main log authenticates, filters levels and returns only unseen IDs" {
+    const allocator = std.testing.allocator;
+    var el = varuna.io.event_loop.EventLoop.initBare(allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    const path = "/api/v2/log/main";
+    const denied = ctx.handler.handle(allocator, .{ .method = "GET", .path = path, .body = "" });
+    try std.testing.expectEqual(403, denied.status);
+    const empty = ctx.handle("GET", path, "");
+    defer if (empty.owned_body) |body| allocator.free(body);
+    try std.testing.expectEqualStrings("[]", empty.body);
+
+    const log = &el.status_log;
+    _ = log.add(100, .normal, "normal", .{});
+    _ = log.add(101, .warning, "system DNS and \"wg0\"", .{});
+    _ = log.add(102, .info, "removed", .{});
+    _ = log.add(102, .critical, "critical", .{});
+
+    const Row = struct { id: usize, timestamp: i64, type: u8, message: []const u8 };
+    const response = ctx.handle("GET", path, "");
+    defer if (response.owned_body) |body| allocator.free(body);
+    try std.testing.expectEqual(200, response.status);
+    const rows = try std.json.parseFromSlice([]Row, allocator, response.body, .{});
+    defer rows.deinit();
+    try std.testing.expectEqual(4, rows.value.len);
+    for (rows.value, [_]u8{ 1, 4, 2, 8 }, 0..) |row, level, id| {
+        try std.testing.expectEqual(id, row.id);
+        try std.testing.expectEqual(level, row.type);
+    }
+    try std.testing.expectEqual(101, rows.value[1].timestamp);
+    try std.testing.expectEqualStrings("system DNS and \"wg0\"", rows.value[1].message);
+
+    for ([_]struct { []const u8, []const usize }{
+        .{ "?normal=false&info=false&critical=false&last_known_id=-1", &.{1} },
+        .{ "?last_known_id=1", &.{ 2, 3 } },
+        .{ "?warning=0&last_known_id=0", &.{ 2, 3 } },
+        .{ "?last_known_id=bad&warning=bad", &.{ 0, 1, 2, 3 } },
+        .{ "?last_known_id=3", &.{} },
+        .{ "?last_known_id=2147483647", &.{} },
+    }) |case| {
+        const query, const expected = case;
+        var buf: [128]u8 = undefined;
+        const filtered = ctx.handle("GET", try std.fmt.bufPrint(&buf, path ++ "{s}", .{query}), "");
+        defer if (filtered.owned_body) |body| allocator.free(body);
+        const result = try std.json.parseFromSlice([]Row, allocator, filtered.body, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(expected.len, result.value.len);
+        for (result.value, expected) |row, id| try std.testing.expectEqual(id, row.id);
+    }
+    const peers = ctx.handle("GET", "/api/v2/log/peers", "");
+    defer if (peers.owned_body) |body| allocator.free(body);
+    try std.testing.expectEqualStrings("[]", peers.body);
+}
+
 test "defaultSavePath returns plain text" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
