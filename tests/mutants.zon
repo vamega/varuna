@@ -498,7 +498,7 @@
     .{
         .name = "delete-files-before-saved",
         .file = "src/daemon/session_manager.zig",
-        .old = "if (!self.store_writer.?.isDiskFull()) return; // `tickDeleteJobs` tries again.",
+        .old = "if (deletion.requires_saved_selection or !self.store_writer.?.isDiskFull()) return; // `tickDeleteJobs` tries again.",
         .new = "",
     },
     .{
@@ -1650,8 +1650,8 @@
     .{
         .name = "remove-without-goodbye",
         .file = "src/daemon/session_manager.zig",
-        .old = "session.leaveTrackers();\n            session.stop();",
-        .new = "session.stop();",
+        .old = "entry.session.leaveTrackers();",
+        .new = "",
     },
     .{
         .name = "goodbye-without-announce",
@@ -2778,8 +2778,8 @@
     .{
         .name = "suspect-files-not-noted-at-removal",
         .file = "src/daemon/session_manager.zig",
-        .old = "session_for_delete.hasSuspectPages()",
-        .new = "false",
+        .old = "if (keeps_files and session.hasSuspectPages())",
+        .new = "if (keeps_files and false)",
     },
     .{
         .name = "suspect-files-not-noted-at-error",
@@ -3264,8 +3264,8 @@
     .{
         .name = "saved-move-drops-torrent",
         .file = "src/daemon/session_manager.zig",
-        .old = "self.repeatMoveLocked(session, run) catch |err|\n                    session.setError(\"the files cannot be moved to '{s}': {t}\", .{ session.move_target, err });",
-        .new = "try self.repeatMoveLocked(session, run);",
+        .old = "self.repeatMoveLocked(session, !session.stopped_by_user) catch |err|\n                    session.setError(\"the files cannot be moved to '{s}': {t}\", .{ session.move_target, err });",
+        .new = "self.repeatMoveLocked(session, !session.stopped_by_user) catch {\n                    _ = self.sessions.remove(&session.info_hash_hex);\n                    session.deinit();\n                    self.allocator.destroy(session);\n                };",
     },
     .{
         .name = "skip-checking-ignored",
@@ -3538,10 +3538,34 @@
         .new = "",
     },
     .{
+        .name = "bulk-queue-removal-rebuilds-index",
+        .file = "src/daemon/session_manager.zig",
+        .old = "self.queue_manager.markForRemoval(removal.session.info_hash_hex);",
+        .new = "self.queue_manager.removeTorrent(removal.session.info_hash_hex);",
+    },
+    .{
+        .name = "bulk-queue-removal-rebuilds-index",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (removed_count > 0) self.queue_manager.finishRemovals();",
+        .new = "",
+    },
+    .{
         .name = "bulk-queue-reverses-priorities",
         .file = "src/daemon/queue_manager.zig",
         .old = "const hash = hashes[remaining];",
         .new = "const hash = hashes[hashes.len - 1 - remaining];",
+    },
+    .{
+        .name = "delete-recovery-forgets-selection",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "deletion.exclusive_paths != null and !selection.contains(entry.relative_path)",
+        .new = "false and deletion.exclusive_paths != null and !selection.contains(entry.relative_path)",
+    },
+    .{
+        .name = "delete-ignores-shared-path",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (try owners.mayBelongToAnother(owner, session.save_path, file.relative_path)) continue;",
+        .new = "if (false and try owners.mayBelongToAnother(owner, session.save_path, file.relative_path)) continue;",
     },
     .{
         .name = "move-overwrites-late-arrival",
@@ -3596,6 +3620,12 @@
         .file = "src/daemon/torrent_session.zig",
         .old = "} else {\n                for (self.effectiveTrackers()) |url| self.sendGoodbyes(url);\n            }\n            self.port = port;",
         .new = "}\n            self.port = port;",
+    },
+    .{
+        .name = "delete-scan-uses-path-instead-of-directory-id",
+        .file = "src/daemon/file_owners.zig",
+        .old = ".device_minor = stat.dev_minor, .inode = stat.ino",
+        .new = ".device_minor = stat.dev_minor, .inode = std.hash.Wyhash.hash(0, path)",
     },
     .{
         .name = "delete-selection-applies-to-wrong-path",

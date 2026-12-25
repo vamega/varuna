@@ -2,6 +2,7 @@ const std = @import("std");
 const torrent_session_mod = @import("torrent_session.zig");
 const fs = @import("fs_compat");
 const manifest_mod = @import("../storage/manifest.zig");
+const file_owners = @import("file_owners.zig");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
 const DefaultTorrentSession = torrent_session_mod.TorrentSession;
@@ -120,9 +121,20 @@ pub fn SessionManagerOf(comptime IO: type) type {
             job: *DeleteJob,
             info_hash: [20]u8,
             saved_first: SavedFirst,
+            /// A batch stops all detached writers before committing any file removal.
+            ready_for_unlink: bool = true,
+            /// A job replayed from disk checks old and newly restored aliases
+            /// before doing any work at the stored names.
+            needs_alias_preflight: bool = false,
+            alias_preflight: ?*file_owners.AliasScan = null,
+            requires_saved_selection: bool = false,
             /// The torrent had created its files. If the job finds none of them,
             /// their disk is probably missing, and the next run tries again.
             files_expected: bool,
+        };
+        const MoveAliasPreflight = struct {
+            hash: [40]u8,
+            scan: *file_owners.AliasScan,
         };
 
         pub const TorrentAddUrlKind = enum {
@@ -205,9 +217,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// machines reach a terminal state.
         delete_jobs: std.AutoHashMap(DeleteJobId, Deletion) = undefined,
         next_delete_job_id: DeleteJobId = 1,
+        /// Reused while one bulk removal detaches its selected torrents.
+        delete_ownership_walk: ?file_owners.Claims = null,
+        pending_alias_removals: std.ArrayList(PendingAliasRemoval) = .empty,
 
         /// Move jobs that wait for the resume DB to know about them.
         moves_saved_first: std.AutoHashMap(MoveJobId, writer_mod.Ticket),
+        move_alias_preflights: std.AutoHashMapUnmanaged(MoveJobId, MoveAliasPreflight) = .empty,
         /// Torrents that the last run removed, whose files are to be deleted. The
         /// restorer has not made a job for them yet.
         unread_deletions: std.AutoHashMap([20]u8, void),
@@ -348,6 +364,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     if (!restorer.isFinished()) return;
                     restorer.destroy();
                     self.restorer = null;
+                    self.resumeRestoredMovesLocked();
                     log.info("{d} torrents are here", .{self.sessions.count()});
                     return;
                 };
@@ -421,12 +438,20 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (session.state == .@"error") return;
             const run = restored.run_state != .stopped;
             session.continues_last_run = run;
-            if (restored.move_target.len > 0) {
-                self.repeatMoveLocked(session, run) catch |err|
-                    session.setError("the files cannot be moved to '{s}': {t}", .{ session.move_target, err });
-            } else if (run) {
+            // Wait until the other saved torrents' claims are known.
+            if (restored.move_target.len == 0 and run) {
                 session.state = .queued;
                 self.starts_waiting = true;
+            }
+        }
+
+        fn resumeRestoredMovesLocked(self: *Self) void {
+            var sessions = self.sessions.valueIterator();
+            while (sessions.next()) |entry| {
+                const session = entry.*;
+                if (!session.from_last_run or session.state == .@"error" or !session.move_split or !self.hasUnfinishedMove(session)) continue;
+                self.repeatMoveLocked(session, !session.stopped_by_user) catch |err|
+                    session.setError("the files cannot be moved to '{s}': {t}", .{ session.move_target, err });
             }
         }
 
@@ -572,6 +597,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // continues it.
             self.cancelAndDrainMoveJobsForDeinit();
             self.cancelAndDrainDeleteJobsForDeinit();
+            var move_aliases = self.move_alias_preflights.valueIterator();
+            while (move_aliases.next()) |preflight| {
+                if (self.shared_event_loop) |el| preflight.scan.cancelAndDrain(&el.io);
+                preflight.scan.destroy(self.allocator);
+            }
+            self.move_alias_preflights.deinit(self.allocator);
 
             if (self.shared_event_loop) |el| el.magnet_peers = null;
             // Sessions first: they cancel their requests with the executors.
@@ -619,6 +650,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.torrent_move_jobs.deinit();
             var delete_jobs_it = self.delete_jobs.iterator();
             while (delete_jobs_it.next()) |entry| {
+                if (entry.value_ptr.alias_preflight) |scan| scan.destroy(self.allocator);
                 const job = entry.value_ptr.job;
                 job.requestCancel();
                 if (job.isEventLoopRunning() or job.hasPendingEventLoopIo()) {
@@ -688,11 +720,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn cancelAndDrainDeleteJobsForDeinit(self: *Self) void {
+            if (self.shared_event_loop) |el| {
+                for (self.pending_alias_removals.items) |pending| pending.scan.cancelAndDrain(&el.io);
+            }
+            for (self.pending_alias_removals.items) |pending| pending.deinit(self.allocator);
+            self.pending_alias_removals.deinit(self.allocator);
             if (self.delete_jobs.count() == 0) return;
 
             var cancel_it = self.delete_jobs.iterator();
             while (cancel_it.next()) |entry| {
                 entry.value_ptr.job.requestCancel();
+                if (entry.value_ptr.alias_preflight) |scan|
+                    if (self.shared_event_loop) |el| scan.cancelAndDrain(&el.io);
             }
 
             const el = self.shared_event_loop orelse return;
@@ -1121,45 +1160,178 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// event-loop job; this method performs session bookkeeping and
         /// returns without running filesystem syscalls inline.
         pub fn removeTorrentEx(self: *Self, hash: []const u8, delete_files: bool) !void {
-            self.mutex.lock();
+            if (hash.len != 40) return error.TorrentNotFound;
+            if (delete_files and try self.queueAliasRemoval(&.{hash[0..40].*}, .{ .delete_files = true })) return;
+            try self.removeOneNow(hash, delete_files, null);
+        }
 
-            if (hash.len == 40) {
-                var hash_buf: [40]u8 = undefined;
-                @memcpy(&hash_buf, hash[0..40]);
-                if (self.relocating_torrents.contains(hash_buf) or self.torrent_move_jobs.contains(hash_buf)) {
-                    self.mutex.unlock();
-                    return error.TorrentBusy;
-                }
-            }
-
-            const session_for_delete = self.sessions.get(hash) orelse {
-                self.mutex.unlock();
-                return error.TorrentNotFound;
+        fn removeOneNow(self: *Self, hash: []const u8, delete_files: bool, aliases: ?*const file_owners.AliasScan) !void {
+            const removal = blk: {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (aliases != null) try self.beginDeleteOwnershipWalkLocked(aliases);
+                defer if (aliases != null) self.endDeleteOwnershipWalkLocked();
+                const removal = try self.detachForRemovalLocked(hash[0..40], delete_files);
+                self.queue_manager.removeTorrent(removal.session.info_hash_hex);
+                break :blk removal;
             };
-            // Before the removal, because the daemon may die between the two.
-            if (!delete_files and session_for_delete.hasSuspectPages()) session_for_delete.noteSuspectFiles();
-            const delete_job_id = self.saveRemovalLocked(session_for_delete, delete_files) catch |err| {
-                self.mutex.unlock();
+            self.finishRemovals(&.{removal});
+        }
+
+        const Removal = struct {
+            session: *TorrentSession,
+            delete_job: ?DeleteJobId,
+        };
+
+        pub const RemovalOptions = struct {
+            delete_files: bool,
+            ignore_unloadable: bool = false,
+        };
+
+        const PendingAliasRemoval = struct {
+            hashes: [][40]u8,
+            options: RemovalOptions,
+            scan: *file_owners.AliasScan,
+
+            fn deinit(self: PendingAliasRemoval, allocator: std.mem.Allocator) void {
+                allocator.free(self.hashes);
+                self.scan.destroy(allocator);
+            }
+        };
+
+        /// Remove a selection in request order, compacting the queue once.
+        /// As with the API's other bulk actions, a failed operation leaves the
+        /// torrent in place and does not prevent removing the others.
+        pub fn removeTorrents(self: *Self, hashes: []const [40]u8, options: RemovalOptions) !void {
+            if (options.delete_files and try self.queueAliasRemoval(hashes, options)) return;
+            try self.removeTorrentsNow(hashes, options, null);
+        }
+
+        fn removeTorrentsNow(self: *Self, hashes: []const [40]u8, options: RemovalOptions, aliases: ?*const file_owners.AliasScan) !void {
+            if (hashes.len == 0) return;
+            if (hashes.len == 1) return self.removeOneNow(&hashes[0], options.delete_files, aliases) catch |err| {
+                if (err == error.TorrentNotFound or (options.ignore_unloadable and err == error.TorrentUnloadable)) return;
                 return err;
             };
 
-            const kv = self.sessions.fetchRemove(hash).?;
-            var session = kv.value;
+            const removed = try self.allocator.alloc(Removal, hashes.len);
+            defer self.allocator.free(removed);
+            var removed_count: usize = 0;
+            var first_failure: ?anyerror = null;
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (options.delete_files) try self.beginDeleteOwnershipWalkLocked(aliases);
+                defer if (options.delete_files) self.endDeleteOwnershipWalkLocked();
+                try self.queue_manager.beginRemovals();
+                for (hashes) |*hash| {
+                    const removal = self.detachForRemovalLocked(hash, options.delete_files) catch |err| {
+                        if (err == error.TorrentNotFound or (options.ignore_unloadable and err == error.TorrentUnloadable)) continue;
+                        if (first_failure == null) first_failure = err;
+                        continue;
+                    };
+                    removed[removed_count] = removal;
+                    removed_count += 1;
+                    self.queue_manager.markForRemoval(removal.session.info_hash_hex);
+                }
+                if (removed_count > 0) self.queue_manager.finishRemovals();
+            }
+            if (removed_count > 0) self.finishRemovals(removed[0..removed_count]);
+            if (first_failure) |err| return err;
+        }
 
-            // Remove from queue
-            self.queue_manager.removeTorrent(session.info_hash_hex);
+        fn scanRemovalLocked(self: *Self, hashes: []const [40]u8) !?*file_owners.AliasScan {
+            if (self.sessions.count() < 2 or hashes.len == 0) return null;
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena.deinit();
+            var candidates: file_owners.Candidates = .{ .allocator = arena.allocator() };
+            for (hashes) |*hash| {
+                const session = self.sessions.get(hash) orelse continue;
+                if (self.torrent_move_jobs.contains(hash.*) or self.relocating_torrents.contains(hash.*)) continue;
+                const loaded = &(session.session orelse continue);
+                for (loaded.manifest.files) |file|
+                    try candidates.add(session.save_path, file.relative_path);
+                if (loaded.metainfo.hasPadding() and session.torrent_bytes.len > 0) {
+                    for (try manifest_mod.paddingFiles(arena.allocator(), session.torrent_bytes)) |file|
+                        try candidates.add(session.save_path, file.relative_path);
+                }
+            }
+            if (candidates.files.items.len == 0) return null;
+            var known = try self.collectFileClaimsLocked(&.{}, true);
+            defer known.deinit();
+            return candidates.scan(self.allocator, &known);
+        }
 
-            self.mutex.unlock();
+        fn queueAliasRemoval(self: *Self, hashes: []const [40]u8, options: RemovalOptions) !bool {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.pending_alias_removals.items.len > 0) return error.TorrentBusy;
+            const scan = try self.scanRemovalLocked(hashes) orelse return false;
+            errdefer scan.destroy(self.allocator);
+            const owned = try self.allocator.dupe([40]u8, hashes);
+            errdefer self.allocator.free(owned);
+            try self.pending_alias_removals.append(self.allocator, .{ .hashes = owned, .options = options, .scan = scan });
+            return true;
+        }
 
-            // Stop and clean up the session
-            session.leaveTrackers();
-            session.stop();
-            session.deinit();
-            self.allocator.destroy(session);
-            if (delete_job_id) |id| self.startPreparedDeleteJob(id);
+        /// Only checked, still-current observations may narrow an unlink
+        /// plan. Write the final plan to SQLite before beginning the job.
+        fn tickAliasRemovals(self: *Self) void {
+            const ready = blk: {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (self.pending_alias_removals.items.len == 0) return;
+                const pending = &self.pending_alias_removals.items[0];
+                const el = self.shared_event_loop orelse return;
+                pending.scan.tick(&el.io);
+                if (!pending.scan.done()) return;
+                if (pending.scan.failure == null) check: {
+                    const next_scan = self.scanRemovalLocked(pending.hashes) catch |err| {
+                        pending.scan.failure = err;
+                        break :check;
+                    } orelse break :check;
+                    if (!pending.scan.covers(next_scan)) {
+                        pending.scan.destroy(self.allocator);
+                        pending.scan = next_scan;
+                        return;
+                    }
+                    next_scan.destroy(self.allocator);
+                }
+                break :blk self.pending_alias_removals.orderedRemove(0);
+            };
+            defer ready.deinit(self.allocator);
+            if (ready.scan.failure) |err| {
+                log.warn("torrent files and entries stay: directory ownership could not be checked ({t})", .{err});
+                return;
+            }
+            self.removeTorrentsNow(ready.hashes, ready.options, ready.scan) catch |err|
+                log.warn("torrent removal did not finish after checking directory ownership: {t}", .{err});
+        }
 
-            // A slot may have opened up -- start queued torrents if applicable
-            self.runQueueEnforcement();
+        fn detachForRemovalLocked(self: *Self, hash: *const [40]u8, delete_files: bool) !Removal {
+            if (self.pending_alias_removals.items.len > 0) return error.TorrentBusy;
+            if (self.relocating_torrents.contains(hash.*) or self.torrent_move_jobs.contains(hash.*)) return error.TorrentBusy;
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            const job_id = try self.saveRemovalLocked(session, delete_files);
+            if (job_id) |id| self.delete_jobs.getPtr(id).?.ready_for_unlink = false;
+            _ = self.sessions.remove(hash);
+            self.noteRemovedOwnerLocked(session);
+            return .{ .session = session, .delete_job = job_id };
+        }
+
+        fn finishRemovals(self: *Self, removed: []const Removal) void {
+            for (removed) |entry| {
+                entry.session.leaveTrackers();
+                entry.session.deinit();
+                self.allocator.destroy(entry.session);
+            }
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            for (removed) |entry| if (entry.delete_job) |id| {
+                self.delete_jobs.getPtr(id).?.ready_for_unlink = true;
+                self.startDeletionLocked(id);
+            };
+            self.runQueueEnforcementLocked();
         }
 
         /// The point of no return of a removal. Returns the job that deletes the
@@ -1171,14 +1343,40 @@ pub fn SessionManagerOf(comptime IO: type) type {
         fn saveRemovalLocked(self: *Self, session: *TorrentSession, delete_files: bool) !?DeleteJobId {
             const job_id = if (delete_files) try self.prepareDeleteFilesJobLocked(session) else null;
             errdefer if (job_id) |id| self.dropDeletionLocked(id);
-            try self.removed.put(session.info_hash, {});
+            const keeps_files = if (job_id) |id| !self.delete_jobs.get(id).?.job.all_regular_files else true;
+            // Save before the removal. The daemon may die between the two.
+            if (keeps_files and session.hasSuspectPages()) session.noteSuspectFiles();
+            const removed_entry = try self.removed.getOrPut(session.info_hash);
+            errdefer if (!removed_entry.found_existing) {
+                _ = self.removed.remove(session.info_hash);
+            };
             const writer = self.store_writer orelse return job_id;
+            var exclusive_paths: std.ArrayList(u8) = .empty;
+            defer exclusive_paths.deinit(self.allocator);
+            if (job_id) |id| {
+                const job = self.delete_jobs.get(id).?.job;
+                try self.writeDeletionSelection(job, &exclusive_paths);
+            }
             const ticket = try writer.submit(.{ .remove = .{
                 .info_hash = session.info_hash,
                 .delete_files = job_id != null,
+                .exclusive_paths = if (job_id != null) exclusive_paths.items else null,
             } });
             if (job_id) |id| self.delete_jobs.getPtr(id).?.saved_first = ticket;
             return job_id;
+        }
+
+        fn writeDeletionSelection(self: *Self, job: *const DeleteJob, paths: *std.ArrayList(u8)) !void {
+            for (job.files) |file| {
+                if (!file.is_ours) continue;
+                try paths.appendSlice(self.allocator, file.relative_path);
+                try paths.append(self.allocator, 0);
+            }
+            for (job.padding) |file| {
+                if (!file.authorized) continue;
+                try paths.appendSlice(self.allocator, file.relative_path);
+                try paths.append(self.allocator, 0);
+            }
         }
 
         fn prepareDeleteFilesJobLocked(self: *Self, session: *TorrentSession) !?DeleteJobId {
@@ -1200,21 +1398,45 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const manifest_files_src = loaded.manifest.files;
             if (manifest_files_src.len == 0) return null;
 
+            var local_claims: ?file_owners.Claims = null;
+            defer if (local_claims) |*claims| claims.deinit();
+            const owners = if (self.delete_ownership_walk) |*claims| claims else blk: {
+                var buffer: [4 * fs.max_path_bytes]u8 = undefined;
+                var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
+                const top = try topOf(scratch.allocator(), session.save_path, manifest_files_src[0].relative_path);
+                local_claims = try self.collectFileClaimsLocked(&.{top}, true);
+                break :blk &local_claims.?;
+            };
+            const owner = @intFromPtr(session);
             const manifest_files = try self.allocator.alloc(DeleteJob.File, manifest_files_src.len);
             defer self.allocator.free(manifest_files);
-            for (manifest_files_src, 0..) |file, index| {
-                manifest_files[index] = .{ .relative_path = file.relative_path };
+            var file_count: usize = 0;
+            for (manifest_files_src) |file| {
+                if (try owners.mayBelongToAnother(owner, session.save_path, file.relative_path)) continue;
+                manifest_files[file_count] = .{ .relative_path = file.relative_path };
+                file_count += 1;
             }
+            if (file_count != manifest_files_src.len)
+                log.warn("removing torrent {s} ({s}) keeps {d} files in {s} because another torrent uses or may use them", .{
+                    session.info_hash_hex, session.name, manifest_files_src.len - file_count, session.save_path,
+                });
+            if (file_count == 0) return null;
 
             const id = self.next_delete_job_id;
             self.next_delete_job_id += 1;
 
-            const job = try DeleteJob.createForFiles(self.allocator, id, session.save_path, manifest_files);
+            const job = try DeleteJob.createForFiles(self.allocator, id, session.save_path, manifest_files[0..file_count]);
             errdefer job.destroy();
+            job.all_regular_files = file_count == manifest_files_src.len;
             if (loaded.metainfo.hasPadding() and session.torrent_bytes.len > 0) {
                 var arena: std.heap.ArenaAllocator = .init(self.allocator);
                 defer arena.deinit();
-                try job.addPadding(try manifest_mod.paddingFiles(arena.allocator(), session.torrent_bytes));
+                const padding = try manifest_mod.paddingFiles(arena.allocator(), session.torrent_bytes);
+                var allowed: std.ArrayList(manifest_mod.PaddingFile) = .empty;
+                for (padding) |file| {
+                    if (!try owners.mayBelongToAnother(owner, session.save_path, file.relative_path)) try allowed.append(arena.allocator(), file);
+                }
+                try job.addPadding(allowed.items);
             }
             try self.delete_jobs.put(id, .{
                 .job = job,
@@ -1225,18 +1447,94 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return id;
         }
 
+        fn beginDeleteOwnershipWalkLocked(self: *Self, aliases: ?*const file_owners.AliasScan) !void {
+            std.debug.assert(self.delete_ownership_walk == null);
+            self.delete_ownership_walk = try self.collectCanonicalClaimsLocked(&.{}, true, aliases);
+        }
+
+        fn endDeleteOwnershipWalkLocked(self: *Self) void {
+            self.delete_ownership_walk.?.deinit();
+            self.delete_ownership_walk = null;
+        }
+
+        fn ownershipRoots(session: *const TorrentSession) [4][]const u8 {
+            return .{
+                session.save_path,
+                session.move_target,
+                if (std.mem.eql(u8, session.final_path, session.move_target)) "" else session.final_path,
+                if (session.state == .checking and !session.files_created and session.final_path.len == 0 and
+                    !std.mem.eql(u8, session.download_path, session.save_path)) session.download_path else "",
+            };
+        }
+
+        /// A single-file operation only indexes torrents under the relevant
+        /// top-level paths. A batch builds one index and removes claims as it goes.
+        fn collectFileClaimsLocked(self: *Self, scoped_tops: []const []const u8, include_pending_downloads: bool) !file_owners.Claims {
+            return self.collectCanonicalClaimsLocked(scoped_tops, include_pending_downloads, null);
+        }
+
+        fn collectCanonicalClaimsLocked(self: *Self, scoped_tops: []const []const u8, include_pending_downloads: bool, aliases: ?*const file_owners.AliasScan) !file_owners.Claims {
+            if (self.restoring.count() > 0) return error.TorrentOwnershipUnknown;
+            var claims = file_owners.Claims.init(self.allocator);
+            errdefer claims.deinit();
+            claims.aliases = aliases;
+            if (self.has_unusable_torrents) try claims.addUnknown(0, "");
+            var buffer: [4 * fs.max_path_bytes]u8 = undefined;
+            var sessions = self.sessions.valueIterator();
+            while (sessions.next()) |entry| {
+                const session = entry.*;
+                const owner = @intFromPtr(session);
+                const roots = ownershipRoots(session);
+                for (roots[0..if (include_pending_downloads) 4 else 3]) |root| {
+                    if (root.len == 0) continue;
+                    if (!fs.path.isAbsolute(root)) {
+                        try claims.addUnknown(owner, "");
+                        continue;
+                    }
+                    if (session.session) |*loaded| {
+                        if (loaded.manifest.files.len == 0) continue;
+                        if (scoped_tops.len > 0) {
+                            var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
+                            const top = try topOf(scratch.allocator(), root, loaded.manifest.files[0].relative_path);
+                            for (scoped_tops) |scope| {
+                                if (isInside(top, scope) or isInside(scope, top)) break;
+                            } else continue;
+                        }
+                        try claims.addFiles(owner, root, loaded.manifest.files);
+                    } else if (session.is_unloadable or session.torrent_bytes.len > 0) {
+                        try claims.addUnknown(owner, root);
+                    }
+                }
+                if (session.save_path.len == 0 and session.is_unloadable) try claims.addUnknown(owner, "");
+            }
+            return claims;
+        }
+
+        fn noteRemovedOwnerLocked(self: *Self, session: *const TorrentSession) void {
+            const claims = if (self.delete_ownership_walk) |*claims| claims else return;
+            const owner = @intFromPtr(session);
+            if (session.session) |*loaded| {
+                for (ownershipRoots(session)) |root| {
+                    if (root.len > 0) claims.removeFiles(owner, root, loaded.manifest.files);
+                }
+            }
+            claims.removeUnknown(owner);
+        }
+
         /// Take over a deletion that the last run did not finish.
         fn addDeletion(self: *Self, deletion: Deletion) !void {
             const id = self.next_delete_job_id;
             self.next_delete_job_id += 1;
             deletion.job.id = id;
             try self.delete_jobs.put(id, deletion);
+            self.delete_jobs.getPtr(id).?.needs_alias_preflight = true;
             _ = self.unread_deletions.remove(deletion.info_hash);
             self.startDeletionLocked(id);
         }
 
         fn dropDeletionLocked(self: *Self, id: DeleteJobId) void {
             const kv = self.delete_jobs.fetchRemove(id) orelse return;
+            if (kv.value.alias_preflight) |scan| scan.destroy(self.allocator);
             kv.value.job.destroy();
         }
 
@@ -1251,30 +1549,65 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (iter.next()) |deletion| {
                 if (sharesFolder(deletion.job, session) catch true) return true;
             }
+            var moves = self.torrent_move_jobs.iterator();
+            while (moves.next()) |move| {
+                if (std.mem.eql(u8, move.key_ptr, &session.info_hash_hex)) continue;
+                const job = self.move_jobs.get(move.value_ptr.*) orelse continue;
+                if (job.files.len == 0) continue;
+                if (sharesFolderWith(session, job.src_root, job.files[0].relative_path) catch true) return true;
+                if (sharesFolderWith(session, job.dst_root, job.files[0].relative_path) catch true) return true;
+            }
             return false;
         }
 
+        fn checkStageOwnership(context: *anyopaque, session: *const TorrentSession) !void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            const loaded = &(session.session orelse return error.TorrentNotLoaded);
+            const files = loaded.manifest.files;
+            if (files.len == 0) return;
+            var buffer: [4 * fs.max_path_bytes]u8 = undefined;
+            var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
+            const root = session.download_path;
+            const top = try topOf(scratch.allocator(), root, files[0].relative_path);
+            // A pending request for this directory does not reserve it. The
+            // first staging decision under the manager lock claims its files.
+            var owners = try self.collectFileClaimsLocked(&.{top}, false);
+            defer owners.deinit();
+            for (files) |file| {
+                if (try owners.mayBelongToAnother(@intFromPtr(session), root, file.relative_path))
+                    return error.SharedDownloadPath;
+            }
+        }
+
         fn sharesFolder(job: *const DeleteJob, session: *const TorrentSession) !bool {
+            return sharesFolderWith(session, job.root, job.files[0].relative_path);
+        }
+
+        fn sharesFolderWith(session: *const TorrentSession, their_root: []const u8, their_file: []const u8) !bool {
             var buffer: [4 * fs.max_path_bytes]u8 = undefined;
             var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
             const loaded = session.session orelse return error.TorrentNotLoaded;
+            if (loaded.manifest.files.len == 0) return false;
             const ours = try topOf(scratch.allocator(), session.save_path, loaded.manifest.files[0].relative_path);
-            const old = try topOf(scratch.allocator(), job.root, job.files[0].relative_path);
+            const old = try topOf(scratch.allocator(), their_root, their_file);
             return isInside(ours, old) or isInside(old, ours);
         }
 
-        fn startPreparedDeleteJob(self: *Self, id: DeleteJobId) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-
-            self.startDeletionLocked(id);
-        }
-
         fn startDeletionLocked(self: *Self, id: DeleteJobId) void {
-            const deletion = self.delete_jobs.get(id) orelse return;
+            const deletion = self.delete_jobs.getPtr(id) orelse return;
+            if (!deletion.ready_for_unlink) return;
+            if (deletion.needs_alias_preflight) {
+                if (self.restoring.count() > 0) return;
+                const proceed = self.checkRestoredDeletionAliases(deletion) catch |err| {
+                    log.warn("the files of removed torrent {x} stay because directory ownership could not be checked ({t})", .{ deletion.info_hash, err });
+                    self.dropDeletionLocked(id);
+                    return;
+                };
+                if (!proceed) return;
+            }
             if (deletion.saved_first) |ticket| switch (self.store_writer.?.status(ticket)) {
                 .waiting => {
-                    if (!self.store_writer.?.isDiskFull()) return; // `tickDeleteJobs` tries again.
+                    if (deletion.requires_saved_selection or !self.store_writer.?.isDiskFull()) return; // `tickDeleteJobs` tries again.
                     log.warn("the disk of the resume DB is full. The files of removed torrent {x} are deleted before the removal is saved", .{deletion.info_hash});
                 },
                 .saved => {},
@@ -1289,6 +1622,75 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.dropDeletionLocked(id);
                 std.log.err("failed to start delete job {d}: {s}", .{ id, @errorName(err) });
             };
+        }
+
+        fn scanDeleteJobAliases(self: *Self, job: *const DeleteJob) !?*file_owners.AliasScan {
+            if (self.sessions.count() == 0) return null;
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena.deinit();
+            var candidates: file_owners.Candidates = .{ .allocator = arena.allocator() };
+            for (job.files) |file| try candidates.add(job.root, file.relative_path);
+            for (job.padding) |file| try candidates.add(job.root, file.relative_path);
+            var known = try self.collectFileClaimsLocked(&.{}, true);
+            defer known.deinit();
+            return candidates.scan(self.allocator, &known);
+        }
+
+        fn checkRestoredDeletionAliases(self: *Self, deletion: *Deletion) !bool {
+            const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
+            if (deletion.alias_preflight == null)
+                deletion.alias_preflight = try self.scanDeleteJobAliases(deletion.job);
+            const scan = deletion.alias_preflight orelse {
+                deletion.needs_alias_preflight = false;
+                return true;
+            };
+            scan.tick(&el.io);
+            if (!scan.done()) return false;
+            if (scan.failure) |err| return err;
+            if (try self.scanDeleteJobAliases(deletion.job)) |latest| {
+                if (!scan.covers(latest)) {
+                    scan.destroy(self.allocator);
+                    deletion.alias_preflight = latest;
+                    return false;
+                }
+                latest.destroy(self.allocator);
+            }
+
+            var owners = try self.collectCanonicalClaimsLocked(&.{}, true, scan);
+            defer owners.deinit();
+            const job = deletion.job;
+            var changed = false;
+            for (job.files) |*file| {
+                if (!try owners.mayBelongToAnother(0, job.root, file.relative_path)) continue;
+                file.is_ours = false;
+                job.all_regular_files = false;
+                changed = true;
+            }
+            for (job.padding) |*file| {
+                if (!try owners.mayBelongToAnother(0, job.root, file.relative_path)) continue;
+                file.authorized = false;
+                changed = true;
+            }
+            if (changed) {
+                log.warn("deletion of torrent {x} keeps files under {s} because another torrent uses an alias there", .{ deletion.info_hash, job.root });
+                if (self.store_writer) |writer| {
+                    var paths: std.ArrayList(u8) = .empty;
+                    defer paths.deinit(self.allocator);
+                    try self.writeDeletionSelection(job, &paths);
+                    // Store a zero byte for an empty selection. A null value
+                    // would replay the full manifest of an older deletion.
+                    if (paths.items.len == 0) try paths.append(self.allocator, 0);
+                    deletion.saved_first = try writer.submit(.{ .deletion_selection = .{
+                        .deletion = .{ .info_hash = deletion.info_hash, .save_path = job.root },
+                        .exclusive_paths = paths.items,
+                    } });
+                    deletion.requires_saved_selection = true;
+                }
+            }
+            scan.destroy(self.allocator);
+            deletion.alias_preflight = null;
+            deletion.needs_alias_preflight = false;
+            return true;
         }
 
         /// See `DeleteJob.Owner`. Runs in `tickDeleteJobs`, with the mutex held.
@@ -1325,7 +1727,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     if (session.torrent_bytes.len == 0) continue;
                     return error.TorrentNotLoaded;
                 });
-                for ([_][]const u8{ session.save_path, session.move_target }) |root| {
+                for (ownershipRoots(session)) |root| {
                     if (root.len == 0 or loaded.manifest.files.len == 0) continue;
                     var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
                     // All files of a torrent are below one name, so most torrents
@@ -2077,6 +2479,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 break :blk fallback_session.?.manifest.files;
             };
 
+            try self.checkMoveOwnershipLocked(session, manifest_files_src, if (back) session.move_target else old_path, new_path);
+            const alias_check = try self.scanMoveAliases(session, manifest_files_src, if (back) session.move_target else old_path, new_path);
+            errdefer if (alias_check) |scan| scan.destroy(self.allocator);
+
             const manifest_files = try self.allocator.alloc(MoveJob.File, manifest_files_src.len);
             defer self.allocator.free(manifest_files);
             const extents = if (session.session) |*loaded| loaded.layout.files else &.{};
@@ -2104,6 +2510,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             errdefer _ = self.move_jobs.remove(id);
             try self.torrent_move_jobs.put(session.info_hash_hex, id);
             errdefer _ = self.torrent_move_jobs.remove(session.info_hash_hex);
+            if (alias_check) |scan| try self.move_alias_preflights.put(self.allocator, id, .{ .hash = session.info_hash_hex, .scan = scan });
+            errdefer _ = self.move_alias_preflights.remove(id);
 
             // Files that are at the new place already when the daemon dies would
             // be lost to the torrent, so the plan must be on the disk first.
@@ -2129,7 +2537,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // SessionManager mutex.
             if (ticket) |saved_first|
                 self.moves_saved_first.putAssumeCapacity(id, saved_first)
-            else
+            else if (alias_check == null)
                 try job.startOnEventLoop(null, null);
 
             if (session.move_target.len > 0) self.allocator.free(session.move_target);
@@ -2137,6 +2545,41 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // The temporary `old_path` was duped into the job; free our copy.
             self.allocator.free(old_path);
             return id;
+        }
+
+        fn checkMoveOwnershipLocked(self: *Self, session: *const TorrentSession, files: []const manifest_mod.Manifest.File, source: []const u8, destination: []const u8) !void {
+            if (files.len == 0) return;
+            var buffer: [4 * fs.max_path_bytes]u8 = undefined;
+            var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
+            const from = try topOf(scratch.allocator(), source, files[0].relative_path);
+            const to = try topOf(scratch.allocator(), destination, files[0].relative_path);
+            var owners = try self.collectFileClaimsLocked(&.{ from, to }, false);
+            defer owners.deinit();
+            const owner = @intFromPtr(session);
+            for (files) |file| {
+                if (try owners.mayBelongToAnother(owner, source, file.relative_path)) return error.SharedMoveSource;
+                if (try owners.mayBelongToAnother(owner, destination, file.relative_path)) return error.SharedMoveDestination;
+            }
+        }
+
+        fn scanMoveAliases(self: *Self, session: *const TorrentSession, files: anytype, source: []const u8, destination: []const u8) !?*file_owners.AliasScan {
+            if (files.len == 0 or self.sessions.count() < 2) return null;
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena.deinit();
+            var candidates: file_owners.Candidates = .{ .allocator = arena.allocator() };
+            for (files) |file| {
+                try candidates.add(source, file.relative_path);
+                try candidates.add(destination, file.relative_path);
+            }
+            var other = try self.collectFileClaimsLocked(&.{}, false);
+            defer other.deinit();
+            if (session.session) |*loaded| {
+                const roots = ownershipRoots(session);
+                for (roots[0..3]) |root| {
+                    if (root.len > 0) other.removeFiles(@intFromPtr(session), root, loaded.manifest.files);
+                }
+            }
+            return candidates.scan(self.allocator, &other);
         }
 
         /// Move a torrent to `new_path`, as qBittorrent's setLocation does:
@@ -2435,21 +2878,59 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn startSavedMove(self: *Self, id: MoveJobId, job: *MoveJob) void {
-            const ticket = self.moves_saved_first.get(id) orelse return;
-            switch (self.store_writer.?.status(ticket)) {
+            if (job.progress().state != .created) return;
+            if (self.moves_saved_first.get(id)) |ticket| switch (self.store_writer.?.status(ticket)) {
                 .waiting => return,
                 .saved => {},
                 // A cancelled job moves nothing, and the torrent goes on.
                 .rejected => job.requestCancel(),
+            };
+            if (self.move_alias_preflights.getPtr(id)) |preflight| {
+                const proceed = self.checkMoveAliases(job, preflight) catch |err| {
+                    job.refuseOwnership(err);
+                    preflight.scan.destroy(self.allocator);
+                    _ = self.move_alias_preflights.remove(id);
+                    _ = self.moves_saved_first.remove(id);
+                    return;
+                };
+                if (!proceed) return;
+                preflight.scan.destroy(self.allocator);
+                _ = self.move_alias_preflights.remove(id);
             }
             // Without memory it starts at a later pass.
             job.startOnEventLoop(null, null) catch return;
             _ = self.moves_saved_first.remove(id);
         }
 
+        fn checkMoveAliases(self: *Self, job: *const MoveJob, preflight: *MoveAliasPreflight) !bool {
+            const scan = preflight.scan;
+            const el = self.shared_event_loop orelse unreachable;
+            scan.tick(&el.io);
+            if (!scan.done()) return false;
+            if (scan.failure) |err| return err;
+            const session = self.sessions.get(&preflight.hash) orelse return error.TorrentNotFound;
+            if (try self.scanMoveAliases(session, job.files, job.src_root, job.dst_root)) |latest| {
+                if (!scan.covers(latest)) {
+                    scan.destroy(self.allocator);
+                    preflight.scan = latest;
+                    return false;
+                }
+                latest.destroy(self.allocator);
+            }
+            var owners = try self.collectCanonicalClaimsLocked(&.{}, false, scan);
+            defer owners.deinit();
+            const owner = @intFromPtr(session);
+            for (job.files) |file| {
+                if (try owners.mayBelongToAnother(owner, job.src_root, file.relative_path)) return error.SharedMoveSource;
+                if (try owners.mayBelongToAnother(owner, job.dst_root, file.relative_path)) return error.SharedMoveDestination;
+            }
+            return true;
+        }
+
         pub fn hasActiveDeleteJobs(self: *Self) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
+            if (self.pending_alias_removals.items.len > 0) return true;
             var iter = self.delete_jobs.iterator();
             while (iter.next()) |entry| {
                 if (entry.value_ptr.job.progress().state == .created) return true;
@@ -2459,6 +2940,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         pub fn tickDeleteJobs(self: *Self) void {
+            self.tickAliasRemovals();
             self.mutex.lock();
             defer self.mutex.unlock();
             const el = self.shared_event_loop orelse return;
@@ -2501,7 +2983,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 } else {
                     // A file that could not be deleted now would not be later either.
                     self.saveShared(.{ .deletion_done = .{ .info_hash = deletion.info_hash, .save_path = deletion.job.root } });
-                    if (p.errors_seen == 0 and p.state == .succeeded) self.suspect_files.forget(deletion.info_hash, deletion.job.root, deletion.job.files[0].relative_path);
+                    if (deletion.job.all_regular_files and p.errors_seen == 0 and p.state == .succeeded)
+                        self.suspect_files.forget(deletion.info_hash, deletion.job.root, deletion.job.files[0].relative_path);
                 }
                 self.dropDeletionLocked(id);
             }

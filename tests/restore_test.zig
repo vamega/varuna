@@ -419,6 +419,32 @@ test "seeding time checkpoints idle seeds before a crash" {
     try testing.expectEqual(300, (try daemon.sm.getStats(&content.hex)).seeding_time);
 }
 
+test "bulk queue ordering and removals survive a restart" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const hashes: [4][40]u8 = .{
+        @splat('a'), @splat('b'), @splat('c'), @splat('d'),
+    };
+    var daemon = try Daemon.start(&world);
+    for (&hashes) |hash| {
+        const link = try std.fmt.allocPrint(arena, "magnet:?xt=urn:btih:{s}", .{hash});
+        _ = try daemon.sm.addMagnet(link, world.path("data"), .{ .stopped = true });
+    }
+    try daemon.sm.reorderTorrents(&.{ hashes[0], hashes[2], hashes[0] }, .bottom);
+    try daemon.sm.removeTorrents(&.{ hashes[1], hashes[3] }, .{ .delete_files = false });
+    const expected: [2][40]u8 = .{ hashes[2], hashes[0] };
+    try testing.expectEqualSlices([40]u8, &expected, daemon.sm.queue_manager.queue.items);
+    try daemon.settle();
+    daemon.kill();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(2, daemon.sm.count());
+    try testing.expectEqualSlices([40]u8, &expected, daemon.sm.queue_manager.queue.items);
+}
+
 test "stopped, running and forced torrents, magnet links and the queue come back" {
     var world = try World.init();
     defer world.deinit();
@@ -2375,6 +2401,184 @@ test "a deletion of the last run spares files that another torrent has now" {
     try testing.expectEqual(0, try world.countDeletions());
 }
 
+test "cross-seed deletion leaves shared file names in place even if the other torrent is stopped" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const removed = try Content.init(arena, "shared");
+    const other = try Content.initVariant(arena, "shared", "6:source1:x");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, removed, "data", .{});
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("data/./"), .{ .stopped = true });
+    try daemon.sm.removeTorrentEx(&removed.hex, true);
+    try daemon.settle();
+    try testing.expectEqual(State.paused, (try daemon.sm.getStats(&other.hex)).state);
+    try testing.expectEqual(files_per_torrent, try other.countFiles(world.tmp.dir, "data"));
+    try testing.expectEqual(0, try world.countDeletions());
+
+    try daemon.sm.removeTorrentEx(&other.hex, true);
+    try daemon.settle();
+    try testing.expect(!world.exists("data/shared"));
+}
+
+test "cross-seed bulk deletion removes files after the last selected owner detaches" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const first = try Content.init(arena, "shared");
+    const second = try Content.initVariant(arena, "shared", "6:source1:x");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, first, "data", .{});
+    _ = try daemon.sm.addTorrent(second.metainfo, world.path("data"), .{ .stopped = true });
+    try daemon.sm.removeTorrents(&.{ first.hex, second.hex }, .{ .delete_files = true });
+    try daemon.settle();
+    try testing.expectEqual(0, daemon.sm.count());
+    try testing.expect(!world.exists("data/shared"));
+    try testing.expectEqual(0, try world.countDeletions());
+}
+
+test "cross-seed deletion only removes exclusive files, including after a kill" {
+    for ([_]bool{ false, true }) |killed| {
+        var world = try World.init();
+        defer world.deinit();
+        const arena = world.arena.allocator();
+        const removed = try Content.init(arena, "shared");
+        const other = try Content.initVariant(arena, "shared", "6:source1:x");
+        const edited = try arena.dupe(u8, other.metainfo);
+        const name_start = std.mem.indexOf(u8, edited, "4:pathl1:2") orelse unreachable;
+        edited[name_start + "4:pathl1:".len] = '9';
+        other.metainfo = edited;
+        Sha1.hash(edited["d4:info".len .. edited.len - 1], &other.info_hash, .{});
+        other.hex = std.fmt.bytesToHex(other.info_hash, .lower);
+
+        var daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        try daemon.addSeed(&world, removed, "data", .{});
+        _ = try daemon.sm.addTorrent(other.metainfo, world.path("data"), .{ .stopped = true });
+        try world.tmp.dir.writeFile(.{ .sub_path = "data/shared/9", .data = other.data[2 * file_size ..] });
+        daemon.deletions_halted = killed;
+        try daemon.sm.removeTorrentEx(&removed.hex, true);
+        if (killed) {
+            // Dropping the other torrent with keep-files must not enlarge
+            // the outstanding file deletion on restart.
+            try daemon.sm.removeTorrentEx(&other.hex, false);
+            daemon.sm.store_writer.?.flush();
+            try testing.expectEqual(1, try world.countDeletions());
+            daemon.kill();
+            daemon = try Daemon.start(&world);
+        }
+        try daemon.settle();
+        try testing.expectEqual(2, try removed.countFiles(world.tmp.dir, "data"));
+        try testing.expect(!world.exists("data/shared/2"));
+        try testing.expect(world.exists("data/shared/9"));
+        try testing.expectEqual(0, try world.countDeletions());
+    }
+}
+
+test "cross-seed ownership rejects moves away from or into file names another torrent owns" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const original = try Content.init(arena, "shared");
+    const other = try Content.initVariant(arena, "shared", "6:source1:x");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, original, "data", .{});
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("data"), .{ .stopped = true });
+    try testing.expectError(error.SharedMoveSource, daemon.sm.setLocation(&original.hex, world.path("new")));
+    try testing.expectEqual(State.seeding, (try daemon.sm.getStats(&original.hex)).state);
+    try daemon.sm.removeTorrentEx(&other.hex, false);
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("new"), .{ .stopped = true });
+    try testing.expectError(error.SharedMoveDestination, daemon.sm.startMoveJob(&original.hex, world.path("new")));
+    try testing.expectEqual(files_per_torrent, try original.countFiles(world.tmp.dir, "data"));
+    try testing.expect(!world.exists("new/shared"));
+}
+
+test "cross-seed deletion treats different hard-link names as independent" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const original = try Content.init(arena, "shared");
+    const other = try Content.initVariant(arena, "shared", "6:source1:x");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, original, "data", .{});
+    try world.tmp.dir.makePath("linked/shared");
+    const linux = std.os.linux;
+    for ([_][*:0]const u8{ "data/shared/0", "data/shared/1", "data/shared/2" }, [_][*:0]const u8{ "linked/shared/0", "linked/shared/1", "linked/shared/2" }) |source, dest| {
+        const fd = world.tmp.dir.fd;
+        try testing.expectEqual(0, linux.linkat(fd, source, fd, dest, 0));
+    }
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("linked"), .{ .stopped = true });
+    try daemon.sm.removeTorrentEx(&original.hex, true);
+    try daemon.settle();
+    try testing.expect(!world.exists("data/shared"));
+    try testing.expectEqual(files_per_torrent, try other.countFiles(world.tmp.dir, "linked"));
+}
+
+test "cross-seed ownership recognizes a symlinked parent on deletion and replay" {
+    for ([_]bool{ false, true }) |replay| {
+        var world = try World.init();
+        defer world.deinit();
+        const arena = world.arena.allocator();
+        const original = try Content.init(arena, "shared");
+        const other = try Content.initVariant(arena, "shared", "6:source1:x");
+        try original.write(world.tmp.dir, "data");
+        try world.tmp.dir.symLink("data", "alias", .{ .is_directory = true });
+        if (replay) {
+            const saved = [_]*Content{ other, original };
+            const roots = [_][]const u8{ world.path("alias"), world.path("data") };
+            for (saved, roots) |content, root| try world.apply(&.{.{ .add = .{ .torrent = .{
+                .info_hash = content.info_hash,
+                .source = .{ .metainfo = content.metainfo },
+                .name = content.name,
+                .save_path = root,
+                .added_on = 1,
+                .run_state = .stopped,
+                .files_created = true,
+            } } }});
+            try world.apply(&.{.{ .remove = .{ .info_hash = original.info_hash, .delete_files = true } }});
+        }
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        if (!replay) {
+            _ = try daemon.sm.addTorrent(original.metainfo, world.path("data"), .{ .stopped = true });
+            _ = try daemon.sm.addTorrent(other.metainfo, world.path("alias"), .{ .stopped = true });
+            try daemon.sm.removeTorrentEx(&original.hex, true);
+            try testing.expect(daemon.sm.hasActiveDeleteJobs());
+        }
+        try daemon.settle();
+        try testing.expectEqual(files_per_torrent, try original.countFiles(world.tmp.dir, "data"));
+        try testing.expectEqual(State.paused, (try daemon.sm.getStats(&other.hex)).state);
+        try testing.expectError(error.TorrentNotFound, daemon.get(original));
+        try testing.expectEqual(0, try world.countDeletions());
+    }
+}
+
+test "cross-seed ownership refuses an accepted move if the source has a directory alias" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    const original = try Content.init(arena, "shared");
+    const other = try Content.initVariant(arena, "shared", "6:source1:x");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, original, "data", .{});
+    try world.tmp.dir.symLink("data", "alias", .{ .is_directory = true });
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("alias"), .{ .stopped = true });
+    const id = try daemon.sm.startMoveJob(&original.hex, world.path("dest"));
+    try daemon.settle();
+    const result = try daemon.sm.getMoveJobProgress(id);
+    try testing.expectEqual(.failed, result.state);
+    try testing.expectEqualStrings("SharedMoveSource", result.error_message.?);
+    try testing.expectEqual(0, result.files_done);
+    try testing.expectEqual(files_per_torrent, try original.countFiles(world.tmp.dir, "data"));
+    try testing.expect(!world.exists("dest/shared"));
+}
+
 /// A torrent whose old version wrote padding files.
 const Padded = struct {
     metainfo: []const u8,
@@ -2475,7 +2679,7 @@ test "a removal with files deletes old padding files, if nothing can be lost" {
     }
 }
 
-test "old padding files stay if a torrent is not restored" {
+test "possibly shared files and old padding stay if a torrent is not restored" {
     var world = try World.init();
     defer world.deinit();
     const arena = world.arena.allocator();
@@ -2490,7 +2694,7 @@ test "old padding files stay if a torrent is not restored" {
     try daemon.settle();
     try daemon.sm.removeTorrentEx(&removed.hex, true);
     try daemon.settle();
-    try testing.expect(!world.exists("data/t/real"));
+    try testing.expect(world.exists("data/t/real"));
     try Padded.expectLeft(&world, &(Padded.names ++ .{"other"}));
 }
 

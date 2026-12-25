@@ -297,6 +297,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         state: State = .stopped,
         torrent_bytes: []const u8,
         save_path: []const u8,
+        /// Owned. A setting captured at add time, even after relocation.
+        download_path: []const u8 = "",
+        /// Owned. Nonempty while save_path points to the incomplete directory.
+        final_path: []const u8 = "",
 
         // Parsed metadata
         info_hash: [20]u8,
@@ -720,6 +724,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.pending_peers) |pp| self.allocator.free(pp);
             if (self.torrent_bytes.len > 0) self.allocator.free(self.torrent_bytes);
             self.allocator.free(self.save_path);
+            self.allocator.free(self.download_path);
+            self.allocator.free(self.final_path);
             if (self.move_target.len > 0) self.allocator.free(self.move_target);
             self.allocator.free(self.name);
             if (self.file_priorities) |fp| self.allocator.free(fp);

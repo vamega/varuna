@@ -586,6 +586,44 @@ test "a torrent that cannot be loaded refuses changes, but not those of all torr
     }
 }
 
+test "bulk queue removal compacts once, skips unknown torrents and reports a busy one" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    try addStoppedMagnets(&ctx, 5);
+    const queue = &ctx.sm.queue_manager;
+    const reorders = queue.reorders;
+    const keep_first = queue.queue.items[0];
+    const remove_one = queue.queue.items[1];
+    const busy = queue.queue.items[2];
+    const keep_last = queue.queue.items[3];
+    const remove_two = queue.queue.items[4];
+    const unknown: [40]u8 = @splat('f');
+    try ctx.sm.relocating_torrents.put(busy, {});
+    const body = try std.fmt.allocPrint(std.testing.allocator, "hashes={s}|{s}|{s}|{s}|{s}&deleteFiles=false", .{
+        remove_one, busy, remove_one, unknown, remove_two,
+    });
+    defer std.testing.allocator.free(body);
+    const response = ctx.handle("POST", "/api/v2/torrents/delete", body);
+    defer if (response.owned_body) |mem| std.testing.allocator.free(mem);
+    try std.testing.expectEqual(409, response.status);
+    try std.testing.expectEqualStrings("{\"error\":\"TorrentBusy\"}", response.body);
+    try std.testing.expectEqual(reorders + 1, queue.reorders);
+    try std.testing.expectEqualSlices([40]u8, &.{ keep_first, busy, keep_last }, queue.queue.items);
+    try std.testing.expectEqual(3, ctx.sm.sessions.count());
+
+    _ = ctx.sm.relocating_torrents.remove(busy);
+    try std.testing.expectEqual(200, ctx.handle("POST", "/api/v2/torrents/delete", "hashes=all&deleteFiles=false").status);
+    try std.testing.expectEqual(reorders + 2, queue.reorders);
+    try std.testing.expectEqual(0, queue.queue.items.len);
+    try std.testing.expectEqual(0, ctx.sm.sessions.count());
+}
+
 test "bulk queue priority requests move each named torrent in request order" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;

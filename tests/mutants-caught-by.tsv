@@ -76,6 +76,7 @@ block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a p
 blocks-hashed-as-they-are	src.root	io.hash_messages.test.blocks that changed on the disk are not given as the right ones
 broken-pipe-ends-epoll-mmap	tests.all	io_backend_parity_test.test.a send to a peer that is gone does not end the process
 broken-pipe-ends-epoll-posix	tests.all	io_backend_parity_test.test.a send to a peer that is gone does not end the process
+bulk-queue-removal-rebuilds-index	tests.all	api_endpoints_test.test.bulk queue removal compacts once, skips unknown torrents and reports a busy one
 bulk-queue-reverses-priorities	tests.all	api_endpoints_test.test.bulk queue priority requests move each named torrent in request order
 busy-walk-begins-again	src.root	daemon.session_manager.test.torrents that wait for a check get their steps a part in each pass
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
@@ -94,6 +95,9 @@ contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a 
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
+delete-ignores-shared-path	tests.all	restore_test.test.cross-seed deletion leaves shared file names in place even if the other torrent is stopped
+delete-recovery-forgets-selection	tests.all	restore_test.test.cross-seed deletion only removes exclusive files, including after a kill
+delete-scan-uses-path-instead-of-directory-id	tests.all	restore_test.test.cross-seed ownership recognizes a symlinked parent on deletion and replay
 delete-selection-applies-to-wrong-path	tests.properties.all	store.test.the torrent store reopens the exact narrowed deletion selection
 deletion-elsewhere-forgotten	tests.all	torrent_store_test.test.the files of a removed torrent are remembered until they are deleted
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files

@@ -89,6 +89,7 @@ pub const DeleteJob = struct {
 
     const OwnedFile = struct {
         relative_path: []u8,
+        is_ours: bool = true,
     };
 
     /// A padding file that an older version may have written. It is deleted only
@@ -98,6 +99,7 @@ pub const DeleteJob = struct {
         relative_path: []u8,
         length: u64,
         is_ours: bool = false,
+        authorized: bool = true,
     };
 
     /// Whoever knows all torrents.
@@ -120,6 +122,9 @@ pub const DeleteJob = struct {
     allocator: std.mem.Allocator,
     root: []u8,
     files: []OwnedFile = &.{},
+    /// False when another torrent claims one or more source files. A
+    /// successful deletion then leaves suspect page markers in place.
+    all_regular_files: bool = true,
     cleanup_roots: []OwnedPath = &.{},
     padding: []Padding = &.{},
     /// Without it the padding files stay.
@@ -250,7 +255,9 @@ pub const DeleteJob = struct {
         self.completion_cb = completion_cb;
         self.runner = .event_loop;
         self.event_stage = .unlink_file;
-        self.total_files.store(@intCast(self.files.len), .release);
+        var count: u32 = 0;
+        for (self.files) |file| count += @intFromBool(file.is_ours);
+        self.total_files.store(count, .release);
     }
 
     pub fn requestCancel(self: *DeleteJob) void {
@@ -468,6 +475,7 @@ pub const DeleteJob = struct {
     }
 
     fn submitUnlinkFile(self: *DeleteJob, io: anytype) !void {
+        while (self.current_file_index < self.files.len and !self.files[self.current_file_index].is_ours) self.current_file_index += 1;
         if (self.current_file_index >= self.files.len) {
             self.event_stage = .stat_padding;
             return;
@@ -494,6 +502,9 @@ pub const DeleteJob = struct {
     }
 
     fn submitPadding(self: *DeleteJob, io: anytype) !void {
+        if (self.event_stage == .stat_padding) {
+            while (self.padding_index < self.padding.len and !self.padding[self.padding_index].authorized) self.padding_index += 1;
+        }
         if (self.event_stage == .unlink_padding) {
             while (self.padding_index < self.padding.len and !self.padding[self.padding_index].is_ours) self.padding_index += 1;
         }

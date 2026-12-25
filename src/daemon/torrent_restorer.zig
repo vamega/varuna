@@ -100,6 +100,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             for (deletions) |*deletion| {
                 deletion.save_path = try arena.dupe(u8, deletion.save_path);
                 deletion.metainfo = try arena.dupe(u8, deletion.metainfo);
+                if (deletion.exclusive_paths) |paths| deletion.exclusive_paths = try arena.dupe(u8, paths);
             }
             self.options.deletions = deletions;
             try self.ready.ensureTotalCapacity(allocator, ready_max);
@@ -217,7 +218,8 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
         fn spareFilesOf(self: *Self, restored: Restored) !void {
             if (self.doomed.count() == 0) return;
             const loaded = &(restored.session.session orelse return);
-            for ([_][]const u8{ restored.session.save_path, restored.move_target }) |root| {
+            const session = restored.session;
+            for ([_][]const u8{ session.save_path, restored.move_target, session.final_path, if (!session.files_created) session.download_path else "" }) |root| {
                 if (root.len == 0) continue;
                 for (loaded.manifest.files) |file| {
                     const path = try fs.path.resolve(self.allocator, &.{ root, file.relative_path });
@@ -260,11 +262,19 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             try fs.cwd().access(deletion.save_path, .{});
             const loaded = try Session.loadForSeeding(self.allocator, deletion.metainfo, deletion.save_path);
             defer loaded.deinit(self.allocator);
+            var selection: std.StringHashMapUnmanaged(void) = .empty;
+            defer selection.deinit(self.allocator);
+            if (deletion.exclusive_paths) |paths| {
+                if (paths.len == 0 or paths[paths.len - 1] != 0) return error.InvalidDeletionPlan;
+                var names = std.mem.splitScalar(u8, paths[0 .. paths.len - 1], 0);
+                while (names.next()) |name| try selection.put(self.allocator, name, {});
+            }
             const files = try self.allocator.alloc(DeleteJob.File, loaded.manifest.files.len);
             defer self.allocator.free(files);
             var count: usize = 0;
             var some_exist = false;
             for (loaded.manifest.files) |entry| {
+                if (deletion.exclusive_paths != null and !selection.contains(entry.relative_path)) continue;
                 const path = try fs.path.resolve(self.allocator, &.{ deletion.save_path, entry.relative_path });
                 defer self.allocator.free(path);
                 if (self.doomed.get(path) orelse true) continue;
@@ -281,10 +291,16 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             if (!some_exist and try isEmpty(deletion.save_path)) return error.DiskMissing;
             const job = try DeleteJob.createForFiles(self.allocator, 0, deletion.save_path, files[0..count]);
             errdefer job.destroy();
+            job.all_regular_files = count == loaded.manifest.files.len;
             if (loaded.metainfo.hasPadding()) {
                 var arena: std.heap.ArenaAllocator = .init(self.allocator);
                 defer arena.deinit();
-                try job.addPadding(try manifest_mod.paddingFiles(arena.allocator(), deletion.metainfo));
+                const padding = try manifest_mod.paddingFiles(arena.allocator(), deletion.metainfo);
+                var allowed: std.ArrayList(manifest_mod.PaddingFile) = .empty;
+                for (padding) |file| {
+                    if (deletion.exclusive_paths == null or selection.contains(file.relative_path)) try allowed.append(arena.allocator(), file);
+                }
+                try job.addPadding(allowed.items);
             }
             return job;
         }

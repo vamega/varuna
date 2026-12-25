@@ -603,7 +603,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         fn handleTorrentsDelete(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const delete_files = params.get("deleteFiles") orelse return missing("deleteFiles");
-            return self.applyToTorrents(allocator, params, SessionManager.removeTorrentEx, .{parseBoolLoose(delete_files)});
+            const selection = requireHashes(params) orelse return missing("hashes");
+            const hashes = self.selectTorrents(allocator, selection) catch
+                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            defer allocator.free(hashes);
+            self.session_manager.removeTorrents(hashes, .{
+                .delete_files = parseBoolLoose(delete_files),
+                .ignore_unloadable = std.mem.eql(u8, selection, "all"),
+            }) catch |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);
+            return .{ .body = "{\"status\":\"ok\"}" };
         }
 
         // ── Speed limit handlers ─────────────────────────────
@@ -1123,6 +1131,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                     error.TorrentNotFound => .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
                     error.TorrentBusy => .{ .status = 409, .body = "{\"error\":\"torrent already has a pending move\"}" },
                     error.TorrentUnloadable => errorResponse(allocator, 409, err),
+                    error.SharedMoveSource, error.SharedMoveDestination, error.TorrentOwnershipUnknown => errorResponse(allocator, 409, err),
                     error.MoveUnfinished => .{ .status = 409, .body = "{\"error\":\"the last move left files in two folders. Resume the torrent to finish it, or move the torrent to one of the two\"}" },
                     error.SrcPathNotAbsolute, error.DstPathNotAbsolute => .{
                         .status = 400,
