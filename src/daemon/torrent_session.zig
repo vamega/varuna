@@ -1353,8 +1353,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         /// AsyncRecheck completion callback. Runs on the event loop thread.
-        /// Creates PieceTracker from results, persists to resume DB, transitions
-        /// state, and schedules announce via timerfd.
+        /// Update piece and resume state before registering the torrent.
         fn onRecheckComplete(recheck: *AsyncRecheck) void {
             const self: *Self = if (recheck.caller_ctx) |ctx|
                 @ptrCast(@alignCast(ctx))
@@ -1567,18 +1566,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
-        /// timerfd callback for jittered initial announce after recheck completes.
-        fn onJitteredAnnounce(ctx: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            if (self.state == .downloading or self.state == .seeding) {
-                self.scheduleStartedAnnounce() catch {};
-            }
-        }
-
-        /// Compute a deterministic jitter delay in milliseconds for the initial announce.
-        /// Uses info_hash bytes for deterministic spread, capped at 5 seconds.
         /// The second swarm of a hybrid torrent: trackers and the DHT know it
         /// by the start of the v2 hash (BEP 52). The swarm of any other torrent
         /// is `info_hash`.
@@ -1626,18 +1613,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const v2_truncated = self.otherSwarmHash();
             engine.announcePeer(self.info_hash, v2_truncated, self.port);
             return true;
-        }
-
-        fn computeAnnounceJitterMs(self: *const Self) u64 {
-            const base_interval: u64 = 1800; // default tracker interval in seconds
-            const max_delay_ms = (base_interval / 4) * std.time.ms_per_s;
-            if (max_delay_ms == 0) return 0;
-            const seed = @as(u64, self.info_hash[0]) |
-                (@as(u64, self.info_hash[1]) << 8) |
-                (@as(u64, self.info_hash[2]) << 16) |
-                (@as(u64, self.info_hash[3]) << 24);
-            const delay_ms = seed % max_delay_ms;
-            return @min(delay_ms, 5 * std.time.ms_per_s);
         }
 
         /// Convert raw API priority (0=skip, 1=normal, 6=high, 7=max) to FilePriority enum.

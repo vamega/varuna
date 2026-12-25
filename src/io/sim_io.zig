@@ -517,11 +517,6 @@ pub const SimFile = struct {
         }
     }
 
-    /// Length the durable layer claims (post-fsync content size).
-    fn durableLen(self: *const SimFile) usize {
-        return self.durable.items.len;
-    }
-
     /// Length the union (durable + pending overlay) claims. Equals
     /// pending metadata length when present, otherwise durable length.
     pub fn visibleLen(self: *const SimFile) usize {
@@ -1802,17 +1797,6 @@ pub const SimIO = struct {
         const owned_new = try self.allocator.dupe(u8, new_path);
         errdefer self.allocator.free(owned_new);
         try self.path_file_state.put(self.allocator, owned_new, value);
-    }
-
-    fn movePathMetadata(self: *SimIO, old_path: []const u8, new_path: []const u8) !void {
-        const kv = self.fs_metadata.fetchRemove(old_path) orelse return;
-        const value = kv.value;
-        self.allocator.free(kv.key);
-
-        if (self.fs_metadata.fetchRemove(new_path)) |existing| self.allocator.free(existing.key);
-        const owned_new = try self.allocator.dupe(u8, new_path);
-        errdefer self.allocator.free(owned_new);
-        try self.fs_metadata.put(self.allocator, owned_new, value);
     }
 
     fn resolveAt(self: *SimIO, dir_fd: posix.fd_t, path: [:0]const u8) ![]u8 {

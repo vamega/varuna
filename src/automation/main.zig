@@ -36,7 +36,6 @@ const torrentName = harness.torrentName;
 const TorrentSnapshot = harness.TorrentSnapshot;
 const urlEncode = harness.urlEncode;
 const waitForFirstTorrentComplete = harness.waitForFirstTorrentComplete;
-const wallMilliTimestamp = harness.wallMilliTimestamp;
 const wallNow = harness.wallNow;
 const wallTimestamp = harness.wallTimestamp;
 const writeDaemonConfig = harness.writeDaemonConfig;
@@ -2222,20 +2221,6 @@ fn dumpComposeLogs(shell: *Shell, compose_file: []const u8, tail: []const u8) vo
     defer result.deinit(shell.allocator);
     if (result.stdout.len > 0) std.debug.print("{s}\n", .{result.stdout});
     if (result.stderr.len > 0) std.debug.print("{s}\n", .{result.stderr});
-}
-
-fn waitForFileText(path: []const u8, needle: []const u8, timeout_ms: u64) !void {
-    const deadline = wallMilliTimestamp() + @as(i64, @intCast(timeout_ms));
-    while (wallMilliTimestamp() < deadline) {
-        const bytes = fs.cwd().readFileAlloc(std.heap.page_allocator, path, 1024 * 1024) catch {
-            thread.sleep(50 * std.time.ns_per_ms);
-            continue;
-        };
-        defer std.heap.page_allocator.free(bytes);
-        if (std.mem.indexOf(u8, bytes, needle) != null) return;
-        thread.sleep(50 * std.time.ns_per_ms);
-    }
-    return error.Timeout;
 }
 
 fn waitForFileEqual(expected_path: []const u8, actual_path: []const u8, timeout_seconds: u64) !void {

@@ -432,11 +432,6 @@ fn prefetchBlocksExpected(peer: *const Peer, idx: usize) u32 {
     return peer.extra_prefetch_pieces[idx - 1].blocks_expected;
 }
 
-fn prefetchBlocksReceived(peer: *const Peer, idx: usize) u32 {
-    if (idx == 0) return peer.next_blocks_received;
-    return peer.extra_prefetch_pieces[idx - 1].blocks_received;
-}
-
 fn prefetchPipelineSent(peer: *const Peer, idx: usize) u32 {
     if (idx == 0) return peer.next_pipeline_sent;
     return peer.extra_prefetch_pieces[idx - 1].pipeline_sent;
@@ -528,10 +523,6 @@ fn compactPrefetchSlots(peer: *Peer) void {
         }
         write_idx += 1;
     }
-}
-
-fn prefetchContainsPiece(peer: *const Peer, piece_index: u32) bool {
-    return prefetchSlotForPiece(peer, piece_index) != null;
 }
 
 fn requestPipelineDepth(peer: *const Peer) u32 {

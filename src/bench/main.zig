@@ -23,11 +23,6 @@ fn processIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-fn getStdout() *std.Io.Writer {
-    var writer = fs.File.stdout().writer(&stdout_buffer);
-    return &writer.interface;
-}
-
 fn printResult(
     stdout: *std.Io.Writer,
     name: []const u8,

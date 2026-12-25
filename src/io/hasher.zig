@@ -270,10 +270,6 @@ pub const RealHasher = struct {
         self.queue_cond.signal();
     }
 
-    fn computeValid(job: Job) bool {
-        return computeOutcome(job).valid;
-    }
-
     fn computeOutcome(job: Job) verify.Check {
         return verify.checkPiece(job.piece_buf[0..job.piece_length], job);
     }
