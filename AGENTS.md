@@ -200,6 +200,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [First cleanup and library checks](progress-reports/2026-12-25-first-cleanup.md) - shared tests, peer properties, SHA-1, c-ares and HTTP parsers
 - [docs/io-uring-syscalls.md](docs/io-uring-syscalls.md) - syscall reference and current io_uring coverage
 - [docs/future-features.md](docs/future-features.md) - deferred and follow-up work only, not a missing-feature inventory
 - [docs/utp-packet-pool-plan.md](docs/utp-packet-pool-plan.md) - uTP packet-pool, resend-limit, and high-speed transfer memory plan
