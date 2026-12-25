@@ -261,11 +261,14 @@ missing-disk-ignored	tests.all	restore_test.test.a missing disk stops a download
 missing-file-ignored	tests.all	restore_test.test.a torrent stops if one file with finished pieces is gone
 mmap-write-without-space	src.root	io.epoll_mmap_io.test.EpollMmapIO writes to a file without space by a call and not through the mapping
 mode-role-confusion-3af560a	tests.all	peer_rules_test.test.REQUEST is answered whichever side opened the connection
+move-adopts-unrelated-file	src.root	storage.move_job.test.MoveJob: a conflict anywhere in the manifest prevents all moves
 move-cuts-hole-at-end	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 move-files-before-saved	tests.all	restore_test.test.files stay where they are until the database knows about their move
 move-forgets-pieces-in-doubt	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
 move-forgets-pieces-on-their-way	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
 move-ignores-unknown-content	src.root	storage.move_job.test.MoveJob: a copy leaves out what the file does not hold
+move-overwrites-late-arrival	src.root	storage.move_job.test.MoveJob: a late destination conflict keeps both existing files
+move-truncates-existing-staging-file	src.root	storage.move_job.test.MoveJob: a cross-device copy leaves an existing staging name alone
 move-trusts-pieces-before-check	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
 move-without-looking-for-files	tests.all	restore_test.test.a move whose disk went missing waits for the disk
 moving-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent holds its slot while its files move

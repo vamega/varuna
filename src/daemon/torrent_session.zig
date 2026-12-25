@@ -325,6 +325,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         tracker_executor: ?*HttpExecutor = null,
         udp_tracker_executor: ?*UdpTrackerExecutor = null,
         torrent_id_in_shared: ?TorrentId = null,
+        last_detached_torrent_id: ?TorrentId = null,
         pending_peers: ?[]PendingPeer = null, // peers waiting for main thread to add
         pending_seed_setup: bool = false, // signals main thread to set up seed mode
         /// What the start worker made. The worker writes it before
@@ -3942,6 +3943,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 };
                 sel.removeTorrent(tid);
                 self.torrent_id_in_shared = null;
+                self.last_detached_torrent_id = tid;
                 self.saveDoubt();
             }
             self.pending_seed_setup = false;

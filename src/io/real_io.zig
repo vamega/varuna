@@ -661,6 +661,8 @@ pub const RealIO = struct {
             return;
         }
 
+        // A safe rename is required for moves. Keep it on the ring.
+        if (op_in.flags == ifc.RenameAtOp.no_replace) return error.OperationNotSupported;
         try self.armCompletion(c, .{ .renameat = op_in }, ud, cb);
         try self.submitBlockingOp(.{ .renameat = op_in }, c);
     }

@@ -432,6 +432,18 @@ pub fn renameat(oldfd: fd_t, oldpath: [:0]const u8, newfd: fd_t, newpath: [:0]co
     return checkVoid(sys.renameat(oldfd, oldpath.ptr, newfd, newpath.ptr));
 }
 
+pub fn renameatFlags(oldfd: fd_t, oldpath: [:0]const u8, newfd: fd_t, newpath: [:0]const u8, flags: u32) anyerror!void {
+    if (flags == 0) return renameat(oldfd, oldpath, newfd, newpath);
+    if (is_linux) {
+        return checkVoid(linux.renameat2(oldfd, oldpath.ptr, newfd, newpath.ptr, @bitCast(flags)));
+    }
+    if (builtin.os.tag == .macos) {
+        const no_replace: u32 = @bitCast(linux.RENAME{ .NOREPLACE = true });
+        if (flags == no_replace) return checkVoid(std.c.renameatx_np(oldfd, oldpath.ptr, newfd, newpath.ptr, .{ .EXCL = true }));
+    }
+    return error.OperationNotSupported;
+}
+
 pub fn unlinkat(dirfd: fd_t, path: [:0]const u8, flags: u32) anyerror!void {
     return checkVoid(sys.unlinkat(dirfd, path.ptr, flags));
 }

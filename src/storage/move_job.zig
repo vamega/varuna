@@ -24,19 +24,20 @@
 //!
 //! ## Same-FS fast path and copy fallback
 //!
-//! Manifest-scoped jobs first try `renameat` for each file. Same-fs moves
+//! Manifest-scoped jobs check each destination first, then try a
+//! no-replace rename for each file. Same-fs moves
 //! complete with one namespace operation per file; cross-fs `EXDEV`
 //! falls back to a copy under a temporary name next to the destination:
-//! `openat` + semantic copy chunks + metadata + fsync + `renameat`. The source
+//! exclusive `openat` + copy chunks + metadata + fsync + no-replace rename. The source
 //! is unlinked only after the directories of the destination are fsynced too.
 //! After either route the source directory is fsynced.
 //!
 //! ## What a job that does not end well leaves
 //!
-//! A file at the old place is always whole, and it is the one that counts. The
-//! one at the new place counts only if there is none at the old place. So a job
-//! can be repeated from any point, and `back` can undo it from any point.
-//! `split` says whether some file may be only at the new place.
+//! Completed files stay at the new location. If the source of a published copy
+//! still exists after an interruption, leave both paths alone. Undo keeps the
+//! original. A forward retry requires the duplicate to be moved aside first.
+//! `split` says whether some file may be at the new place.
 //!
 //! ## Progress accounting
 //!
@@ -63,6 +64,7 @@ const thread = @import("thread_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 const ifc = @import("../io/io_interface.zig");
+const TorrentId = @import("../io/types.zig").TorrentId;
 const disk_space = @import("disk_space.zig");
 
 const copy_chunk_bytes: u64 = 4 * 1024 * 1024;
@@ -135,7 +137,6 @@ pub const MoveJob = struct {
         mkdir_next,
         stat_kept_file,
         rename_file,
-        stat_missing_file,
         stat_src_file,
         open_copy_session,
         open_src,
@@ -193,6 +194,8 @@ pub const MoveJob = struct {
         needed: bool = false,
         /// The file is neither at the old place nor at the new one.
         missing: bool = false,
+        /// An earlier attempt left this file at the destination.
+        kept: bool = false,
     };
 
     const DirMetadataEntry = struct {
@@ -213,6 +216,9 @@ pub const MoveJob = struct {
     /// Undo an earlier job from `dst_root` to `src_root`: a file that is at
     /// `dst_root` stays as it is, whatever `src_root` has.
     back: bool = false,
+    recovering: bool = false,
+    /// The manager waits for outstanding file changes from this session.
+    previous_torrent_id: ?TorrentId = null,
     files: []OwnedFile = &.{},
 
     // ── Atomic progress (pollable from RPC / manager code) ─
@@ -230,6 +236,7 @@ pub const MoveJob = struct {
     // ── Error storage (lazy; only populated on failure) ───
     error_mutex: sync.Mutex = .{},
     error_message: ?[]u8 = null,
+    collision: std.atomic.Value(bool) = .init(false),
 
     runner: Runner = .none,
 
@@ -257,9 +264,14 @@ pub const MoveJob = struct {
     copy_session: ifc.CopyFileSession = .{},
     copy_session_open: bool = false,
     src_file_stat: linux.Statx = std.mem.zeroes(linux.Statx),
+    source_kind: enum { absent, regular, other } = .absent,
     copy_offset: u64 = 0,
-    /// What to delete if the job fails: the source still has it all.
-    unfinished_copy: enum { none, at_copy_path, at_dst_path } = .none,
+    copy_attempt: u32 = 0,
+    /// Only clean up a name we successfully opened with O_EXCL. A failed
+    /// publish or interrupted copy must never unlink the final destination.
+    owns_staging_path: bool = false,
+    /// The copy now has a final name. The source stays until that name is synced.
+    copy_published: bool = false,
     pending_dir_sync: DirectorySyncKind = .dst_parent,
     cleanup_terminal: State = .failed,
 
@@ -379,6 +391,7 @@ pub const MoveJob = struct {
         self.completion_ctx = completion_ctx;
         self.completion_cb = completion_cb;
         self.runner = .event_loop;
+        self.recovering = self.split.load(.acquire);
         self.event_stage = .find_at_src;
         self.total_files.store(@intCast(self.files.len), .release);
         self.dir_metadata = dir_metadata;
@@ -406,7 +419,10 @@ pub const MoveJob = struct {
                 self.copy_session_open = false;
                 self.event_stage = .done;
             },
-            else => self.failEventLoop(io, err),
+            else => if (err == error.MoveCanceled)
+                self.beginEventLoopCleanup(io, .canceled)
+            else
+                self.failEventLoop(io, err),
         };
     }
 
@@ -417,7 +433,7 @@ pub const MoveJob = struct {
         }
         if (self.progress().state != .running or self.io_pending) return;
 
-        if (self.event_stage == .find_at_src) try self.findNextNeededFile();
+        if (self.event_stage == .find_at_src) try self.preflightNextFile();
         if (self.event_stage == .mkdir_next and self.src_path_z == null) {
             try self.prepareCurrentEventLoopFile();
         }
@@ -431,7 +447,6 @@ pub const MoveJob = struct {
             .mkdir_next => try self.submitMkdir(io),
             .stat_kept_file => try self.submitStatFile(io, self.dst_path_z.?),
             .rename_file => try self.submitRename(io, self.src_path_z.?),
-            .stat_missing_file => try self.submitStatFile(io, self.dst_path_z.?),
             .stat_src_file => try self.submitStatFile(io, self.src_path_z.?),
             .open_copy_session => try self.submitOpenCopySession(io),
             .open_src => try self.submitOpenSource(io),
@@ -460,15 +475,14 @@ pub const MoveJob = struct {
         }
     }
 
-    /// Before anything moves. Stays in this stage until every needed file was
-    /// found, and then starts with the first file.
-    fn findNextNeededFile(self: *MoveJob) !void {
+    /// Check the entire manifest before moving anything, including paths for
+    /// skipped files. Atomic no-replace publishes cover changes after this pass.
+    fn preflightNextFile(self: *MoveJob) !void {
         self.freeEventLoopFileState();
-        while (self.current_file_index < self.files.len and !self.files[self.current_file_index].needed) self.current_file_index += 1;
         if (self.current_file_index == self.files.len) {
             self.current_file_index = 0;
             self.event_stage = .mkdir_next;
-            for (self.files) |file| if (file.missing) return error.FilesMissing;
+            for (self.files) |file| if (file.missing and file.needed) return error.FilesMissing;
             return;
         }
         if (self.cancel_requested.load(.acquire)) return self.completeEventLoop(.canceled);
@@ -481,8 +495,7 @@ pub const MoveJob = struct {
         self.freeEventLoopFileState();
 
         if (self.cancel_requested.load(.acquire)) {
-            self.completeEventLoop(.canceled);
-            return;
+            return error.MoveCanceled;
         }
 
         if (self.current_file_index >= self.files.len) {
@@ -500,6 +513,10 @@ pub const MoveJob = struct {
         }
 
         const file = self.files[self.current_file_index];
+        if (file.missing) {
+            self.event_stage = .finish_file;
+            return;
+        }
         self.src_path_z = try joinPathZ(self.allocator, self.src_root, file.relative_path);
         errdefer {
             if (self.src_path_z) |path| self.allocator.free(path);
@@ -518,16 +535,6 @@ pub const MoveJob = struct {
             self.src_parent_z = null;
         }
         const dst_parent = fs.path.dirname(self.dst_path_z.?) orelse self.dst_root;
-        // Always the same name for a file, so that the next try overwrites what
-        // a killed daemon left.
-        self.copy_path_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}/.varuna-move-{x:0>16}", .{
-            dst_parent, std.hash.Wyhash.hash(0, self.dst_path_z.?),
-        }, 0);
-        errdefer {
-            if (self.copy_path_z) |path| self.allocator.free(path);
-            self.copy_path_z = null;
-        }
-
         self.mkdir_paths = try buildDirectoryPrefixes(self.allocator, dst_parent);
         self.mkdir_index = 0;
         self.copy_offset = 0;
@@ -537,21 +544,38 @@ pub const MoveJob = struct {
 
     fn handleEventLoopResult(self: *MoveJob, result: ifc.Result) !void {
         switch (self.event_stage) {
-            .find_at_src, .find_at_dst => {
-                const at_src = self.event_stage == .find_at_src;
-                self.event_stage = .find_at_src;
-                switch (result) {
-                    .statx => |r| r catch |err| switch (err) {
-                        error.FileNotFound => if (at_src) {
-                            self.event_stage = .find_at_dst;
-                            return;
-                        } else {
-                            self.files[self.current_file_index].missing = true;
-                        },
+            .find_at_src => {
+                const exists = switch (result) {
+                    .statx => |r| if (r) |_| true else |err| switch (err) {
+                        error.FileNotFound => false,
                         else => return err,
                     },
                     else => return error.UnexpectedMoveJobCompletion,
+                };
+                self.source_kind = if (!exists) .absent else if (self.statIsRegular()) .regular else .other;
+                self.event_stage = .find_at_dst;
+            },
+            .find_at_dst => {
+                const exists = switch (result) {
+                    .statx => |r| if (r) |_| true else |err| switch (err) {
+                        error.FileNotFound => false,
+                        error.NotDir => return error.DestinationParentNotDirectory,
+                        else => return err,
+                    },
+                    else => return error.UnexpectedMoveJobCompletion,
+                };
+                const file = &self.files[self.current_file_index];
+                if (exists) {
+                    const belongs_at_dst = self.back or (self.recovering and self.source_kind == .absent);
+                    if (!belongs_at_dst or !self.statMatches(file)) return error.DestinationFileExists;
+                    file.kept = true;
+                    self.split.store(true, .release);
+                } else switch (self.source_kind) {
+                    .absent => file.missing = true,
+                    .regular => {},
+                    .other => return error.SourceNotRegularFile,
                 }
+                self.event_stage = .find_at_src;
                 self.current_file_index += 1;
             },
             .mkdir_next => {
@@ -560,42 +584,41 @@ pub const MoveJob = struct {
                         if (self.mkdir_created == null) self.mkdir_created = self.mkdir_index;
                     } else |err| switch (err) {
                         error.PathAlreadyExists => {},
+                        error.NotDir => return error.DestinationParentNotDirectory,
                         else => return err,
                     },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
                 self.mkdir_index += 1;
                 if (self.mkdir_index >= self.mkdir_paths.len) {
-                    self.event_stage = if (self.back) .stat_kept_file else .rename_file;
+                    self.event_stage = if (self.files[self.current_file_index].kept) .stat_kept_file else .rename_file;
                 }
             },
             .stat_kept_file => {
+                const file = &self.files[self.current_file_index];
                 switch (result) {
-                    .statx => |r| r catch |err| switch (err) {
-                        error.FileNotFound => {
-                            self.event_stage = .rename_file;
-                            return;
-                        },
-                        else => return err,
+                    .statx => |r| r catch |err| {
+                        if (err == error.FileNotFound) file.missing = true;
+                        return err;
                     },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
-                // An earlier job may have failed before it was synced.
+                if (!self.statMatches(file)) return error.DestinationFileExists;
+                // An earlier attempt may have stopped before directory sync.
                 self.startDirectorySync();
             },
             .rename_file => {
                 switch (result) {
                     .renameat => |r| r catch |err| switch (err) {
-                        error.RenameAcrossMountPoints, error.OperationNotSupported => {
+                        error.RenameAcrossMountPoints => {
                             self.event_stage = .stat_src_file;
                             return;
                         },
-                        // A torrent that never started has no files, and a
-                        // skipped file may be missing. The rest still move. An
-                        // earlier job may also have moved it already.
+                        error.PathAlreadyExists, error.IsDir => return error.DestinationFileExists,
+                        error.NotDir => return error.DestinationParentNotDirectory,
                         error.FileNotFound => {
-                            self.event_stage = .stat_missing_file;
-                            return;
+                            self.files[self.current_file_index].missing = true;
+                            return err;
                         },
                         else => {
                             // Nobody knows whether it happened.
@@ -611,33 +634,15 @@ pub const MoveJob = struct {
                 self.split.store(true, .release);
                 self.startDirectorySync();
             },
-            .stat_missing_file => {
-                switch (result) {
-                    .statx => |r| r catch |err| switch (err) {
-                        error.FileNotFound => {
-                            self.files[self.current_file_index].missing = true;
-                            self.event_stage = .finish_file;
-                            return;
-                        },
-                        else => return err,
-                    },
-                    else => return error.UnexpectedMoveJobCompletion,
-                }
-                self.split.store(true, .release);
-                self.startDirectorySync();
-            },
             .stat_src_file => {
                 switch (result) {
-                    .statx => |r| r catch |err| switch (err) {
-                        // `renameat` looks at the file systems before the file.
-                        error.FileNotFound => {
-                            self.event_stage = .stat_missing_file;
-                            return;
-                        },
-                        else => return err,
+                    .statx => |r| r catch |err| {
+                        if (err == error.FileNotFound) self.files[self.current_file_index].missing = true;
+                        return err;
                     },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
+                if (!self.statIsRegular()) return error.SourceNotRegularFile;
                 const file = &self.files[self.current_file_index];
                 if (file.ranges) |ranges| if (holdsMore(self.src_file_stat, ranges, file.length)) {
                     self.allocator.free(ranges);
@@ -662,10 +667,20 @@ pub const MoveJob = struct {
             },
             .open_dst => {
                 switch (result) {
-                    .openat => |r| self.dst_fd = try r,
+                    .openat => |r| self.dst_fd = r catch |err| switch (err) {
+                        error.PathAlreadyExists => {
+                            self.copy_attempt += 1;
+                            if (self.copy_attempt >= 1024) return error.NoStagingPathAvailable;
+                            self.allocator.free(self.copy_path_z.?);
+                            self.copy_path_z = null;
+                            return;
+                        },
+                        error.NotDir => return error.DestinationParentNotDirectory,
+                        else => return err,
+                    },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
-                self.unfinished_copy = .at_copy_path;
+                self.owns_staging_path = true;
                 self.event_stage = .copy_chunk;
             },
             .copy_chunk => {
@@ -726,10 +741,19 @@ pub const MoveJob = struct {
             },
             .rename_copy => {
                 switch (result) {
-                    .renameat => |r| try r,
+                    .renameat => |r| r catch |err| switch (err) {
+                        error.PathAlreadyExists, error.IsDir => return error.DestinationFileExists,
+                        error.NotDir => return error.DestinationParentNotDirectory,
+                        else => {
+                            if (err == error.InputOutput) self.split.store(true, .release);
+                            return err;
+                        },
+                    },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
-                self.unfinished_copy = .at_dst_path;
+                self.owns_staging_path = false;
+                self.copy_published = true;
+                self.split.store(true, .release);
                 self.startDirectorySync();
             },
             .unlink_src_file => {
@@ -866,7 +890,7 @@ pub const MoveJob = struct {
                     },
                     else => return error.UnexpectedMoveJobCompletion,
                 }
-                self.unfinished_copy = .none;
+                self.owns_staging_path = false;
                 self.event_stage = .cleanup_dir;
             },
             else => return error.UnexpectedMoveJobCompletion,
@@ -888,7 +912,7 @@ pub const MoveJob = struct {
         self.dst_sync_index += 1;
         if (self.dst_sync_index < self.mkdir_paths.len) {
             self.event_stage = .open_fsync_dir;
-        } else if (self.unfinished_copy == .at_dst_path) {
+        } else if (self.copy_published) {
             self.event_stage = .unlink_src_file;
         } else {
             self.pending_dir_sync = .src_parent;
@@ -937,7 +961,7 @@ pub const MoveJob = struct {
             .old_path = from,
             .new_dir_fd = at_fdcwd,
             .new_path = self.dst_path_z.?,
-            .flags = 0,
+            .flags = ifc.RenameAtOp.no_replace,
         }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
@@ -963,12 +987,20 @@ pub const MoveJob = struct {
             .dir_fd = at_fdcwd,
             .path = path,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
-            .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true, .BLOCKS = true },
+            .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true, .BLOCKS = true, .SIZE = true },
             .buf = &self.src_file_stat,
         }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
+    }
+
+    fn statIsRegular(self: *const MoveJob) bool {
+        return self.src_file_stat.mode & linux.S.IFMT == linux.S.IFREG;
+    }
+
+    fn statMatches(self: *const MoveJob, file: *const OwnedFile) bool {
+        return self.statIsRegular() and self.src_file_stat.mask.SIZE and self.src_file_stat.size == file.length;
     }
 
     fn submitOpenCopySession(self: *MoveJob, io: anytype) !void {
@@ -982,12 +1014,18 @@ pub const MoveJob = struct {
     }
 
     fn submitOpenDestination(self: *MoveJob, io: anytype) !void {
+        if (self.copy_path_z == null) {
+            const parent = fs.path.dirname(self.dst_path_z.?) orelse self.dst_root;
+            self.copy_path_z = try std.fmt.allocPrintSentinel(self.allocator, "{s}/.varuna-move-{x:0>16}-{x}", .{
+                parent, std.hash.Wyhash.hash(self.id, self.dst_path_z.?), self.copy_attempt,
+            }, 0);
+        }
         const mode: posix.mode_t = @intCast(self.src_file_stat.mode & metadata_mode_mask);
         self.io_pending = true;
         io.openat(.{
             .dir_fd = at_fdcwd,
             .path = self.copy_path_z.?,
-            .flags = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true },
+            .flags = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true },
             .mode = mode,
         }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
@@ -1119,8 +1157,7 @@ pub const MoveJob = struct {
     }
 
     fn submitUnlinkSource(self: *MoveJob, io: anytype) !void {
-        // From here on this may be the only copy, even if the call fails.
-        self.unfinished_copy = .none;
+        // From here on the published destination may be the only copy.
         self.split.store(true, .release);
         self.io_pending = true;
         io.unlinkat(.{
@@ -1301,11 +1338,7 @@ pub const MoveJob = struct {
                     self.event_stage = .cleanup_dst_path;
                 },
                 .cleanup_dst_path => {
-                    const unfinished = switch (self.unfinished_copy) {
-                        .none => null,
-                        .at_copy_path => self.copy_path_z,
-                        .at_dst_path => self.dst_path_z,
-                    };
+                    const unfinished = if (self.owns_staging_path) self.copy_path_z else null;
                     if (unfinished) |path| {
                         self.io_pending = true;
                         io.unlinkat(.{
@@ -1334,10 +1367,7 @@ pub const MoveJob = struct {
         _ = self.files_done.fetchAdd(1, .acq_rel);
         self.current_file_index += 1;
         self.freeEventLoopFileState();
-        if (self.cancel_requested.load(.acquire)) {
-            self.completeEventLoop(.canceled);
-            return;
-        }
+        if (self.cancel_requested.load(.acquire)) return error.MoveCanceled;
         self.event_stage = .mkdir_next;
     }
 
@@ -1349,6 +1379,8 @@ pub const MoveJob = struct {
     }
 
     fn failEventLoop(self: *MoveJob, io: anytype, err: anyerror) void {
+        if (err == error.DestinationFileExists or err == error.DestinationParentNotDirectory)
+            self.collision.store(true, .release);
         self.recordError(err);
         self.beginEventLoopCleanup(io, .failed);
     }
@@ -1383,8 +1415,22 @@ pub const MoveJob = struct {
         self.src_parent_z = null;
         self.copy_path_z = null;
         self.copy_offset = 0;
+        self.copy_attempt = 0;
+        self.source_kind = .absent;
         self.mkdir_created = null;
-        self.unfinished_copy = .none;
+        self.owns_staging_path = false;
+        self.copy_published = false;
+    }
+
+    pub fn destinationCollision(self: *const MoveJob) bool {
+        return self.collision.load(.acquire);
+    }
+
+    pub fn refuseOwnership(self: *MoveJob, reason: anyerror) void {
+        std.debug.assert(self.progress().state == .created);
+        self.recordErrorIfNone(reason);
+        self.collision.store(true, .release);
+        self.completeEventLoop(.failed);
     }
 
     fn eventLoopCallback(
@@ -1432,6 +1478,17 @@ pub const MoveJob = struct {
         self.error_mutex.lock();
         defer self.error_mutex.unlock();
         if (self.error_message) |m| self.allocator.free(m);
+        if (self.dst_path_z) |path| switch (err) {
+            error.DestinationFileExists => {
+                self.error_message = std.fmt.allocPrint(self.allocator, "destination already exists at {s}", .{path}) catch null;
+                return;
+            },
+            error.DestinationParentNotDirectory => {
+                self.error_message = std.fmt.allocPrint(self.allocator, "a parent of {s} is not a directory", .{path}) catch null;
+                return;
+            },
+            else => {},
+        };
         self.error_message = std.fmt.allocPrint(
             self.allocator,
             "{s}",
@@ -1739,7 +1796,12 @@ fn simSeedFile(io: *SimIO, path: [:0]const u8, bytes: []const u8) !void {
 
 fn simReadPath(io: *SimIO, path: [:0]const u8, buf: []u8) !usize {
     const fd = try simOpen(io, path, .{ .ACCMODE = .RDONLY }, 0);
-    const n = try simRead(io, fd, 0, buf);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = try simRead(io, fd, n, buf[n..]);
+        if (got == 0) break;
+        n += got;
+    }
     try simClose(io, fd);
     return n;
 }
@@ -1840,6 +1902,13 @@ test "MoveJob: EXDEV fallback submits semantic copy session and chunk op" {
 
     var io = CountingIO{};
     job.tickOnEventLoop(&io);
+    job.src_file_stat.mode = linux.S.IFREG;
+    job.io_pending = false;
+    job.io_result = .{ .statx = {} };
+    job.tickOnEventLoop(&io);
+    job.io_pending = false;
+    job.io_result = .{ .statx = error.FileNotFound };
+    job.tickOnEventLoop(&io);
     try testing.expectEqual(@as(u32, 1), io.mkdirat_submitted);
 
     job.io_pending = false;
@@ -1852,6 +1921,7 @@ test "MoveJob: EXDEV fallback submits semantic copy session and chunk op" {
 
     job.io_pending = false;
     job.io_result = .{ .statx = {} };
+    job.src_file_stat.mode = linux.S.IFREG;
     job.tickOnEventLoop(&io);
 
     job.io_pending = false;
@@ -2121,7 +2191,7 @@ test "MoveJob: scheduler policy submits one operation per active job tick" {
     job_b.tickOnEventLoop(&io);
 
     try testing.expectEqual(@as(u32, 2), io.submitted);
-    try testing.expectEqual(@as(u32, 2), io.mkdirat_submitted);
+    try testing.expectEqual(@as(u32, 0), io.mkdirat_submitted);
 
     job_a.tickOnEventLoop(&io);
     job_b.tickOnEventLoop(&io);
@@ -2149,6 +2219,94 @@ test "MoveJob: a missing file does not stop the others" {
     var buf: [16]u8 = undefined;
     const n = try simReadPath(&io, "/dst/torrent/b.bin", &buf);
     try testing.expectEqualStrings("payload", buf[0..n]);
+}
+
+test "MoveJob: a conflict anywhere in the manifest prevents all moves" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    try simMkdir(&io, "/src");
+    try simMkdir(&io, "/dst");
+    try simSeedFile(&io, "/src/a", "first");
+    try simSeedFile(&io, "/dst/b", "different");
+
+    const job = try MoveJob.createForFiles(testing.allocator, 1, "/src", "/dst", &.{
+        .{ .relative_path = "a", .length = 5 },
+        // A missing, skipped file still has a destination that would be used.
+        .{ .relative_path = "b", .length = 9 },
+    });
+    defer job.destroy();
+    try job.startOnEventLoop(null, null);
+    try expectSimEventLoopEventuallyState(job, &io, .failed, 200);
+    try testing.expect(job.destinationCollision());
+    try testing.expectEqualStrings("destination already exists at /dst/b", job.progress().error_message.?);
+    try testing.expectEqual(@as(u32, 0), job.progress().files_done);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("first", buf[0..try simReadPath(&io, "/src/a", &buf)]);
+    try testing.expectEqualStrings("different", buf[0..try simReadPath(&io, "/dst/b", &buf)]);
+    try testing.expectError(error.FileNotFound, simReadPath(&io, "/dst/a", &buf));
+}
+
+test "MoveJob: a late destination conflict keeps both existing files" {
+    for ([_]bool{ false, true }) |cross_device| {
+        var io = try SimIO.init(testing.allocator, .{
+            .faults = .{ .renameat_exdev_probability = if (cross_device) 1.0 else 0.0 },
+        });
+        defer io.deinit();
+        try simMkdir(&io, "/src");
+        try simMkdir(&io, "/dst");
+        try simSeedFile(&io, "/src/a", "original");
+        const job = try MoveJob.createForFiles(testing.allocator, 1, "/src", "/dst", &.{
+            .{ .relative_path = "a", .length = 8 },
+        });
+        defer job.destroy();
+        try job.startOnEventLoop(null, null);
+
+        const inject_after: MoveJob.EventStage = if (cross_device) .copy_chunk else .mkdir_next;
+        var injected = false;
+        for (0..200) |_| {
+            job.tickOnEventLoop(&io);
+            try io.tick(1);
+            if (!injected and job.event_stage == inject_after) {
+                try simSeedFile(&io, "/dst/a", "unrelated");
+                injected = true;
+            }
+            if (!job.isEventLoopRunning()) break;
+        }
+        try testing.expect(injected);
+        try testing.expectEqual(.failed, job.progress().state);
+        try testing.expect(job.destinationCollision());
+        try testing.expect(!job.split.load(.acquire));
+        var buf: [16]u8 = undefined;
+        try testing.expectEqualStrings("original", buf[0..try simReadPath(&io, "/src/a", &buf)]);
+        try testing.expectEqualStrings("unrelated", buf[0..try simReadPath(&io, "/dst/a", &buf)]);
+    }
+}
+
+test "MoveJob: a cross-device copy leaves an existing staging name alone" {
+    var io = try SimIO.init(testing.allocator, .{
+        .faults = .{ .renameat_exdev_probability = 1.0 },
+    });
+    defer io.deinit();
+    try simMkdir(&io, "/src");
+    try simMkdir(&io, "/dst");
+    try simSeedFile(&io, "/src/a", "payload");
+
+    var temp_buf: [128]u8 = undefined;
+    const id: JobId = 1;
+    const blocker = try std.fmt.bufPrintSentinel(&temp_buf, "/dst/.varuna-move-{x:0>16}-0", .{
+        std.hash.Wyhash.hash(id, "/dst/a"),
+    }, 0);
+    try simSeedFile(&io, blocker, "unrelated");
+    const job = try MoveJob.createForFiles(testing.allocator, id, "/src", "/dst", &.{
+        .{ .relative_path = "a", .length = 7 },
+    });
+    defer job.destroy();
+    try job.startOnEventLoop(null, null);
+    try expectSimEventLoopEventuallyState(job, &io, .succeeded, 200);
+
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("unrelated", buf[0..try simReadPath(&io, blocker, &buf)]);
+    try testing.expectEqualStrings("payload", buf[0..try simReadPath(&io, "/dst/a", &buf)]);
 }
 
 /// Runs on `SimIO`, but one operation fails, or all from there on.
@@ -2237,8 +2395,7 @@ const FailingIO = struct {
     }
 };
 
-/// A torrent of three files in `/old`. An unrelated file has the name of one of
-/// them in `/new`.
+/// A torrent of three files in `/old`.
 const TornMove = struct {
     const names = [_][:0]const u8{ "t/a", "t/b", "t/sub/c" };
     const contents = [_][]const u8{ "first file", "second", "the third" };
@@ -2256,7 +2413,6 @@ const TornMove = struct {
             var buf: [32]u8 = undefined;
             try simSeedFile(&self.sim, try std.fmt.bufPrintSentinel(&buf, "/old/{s}", .{name}, 0), content);
         }
-        try simSeedFile(&self.sim, "/new/t/b", "stale!");
         return self;
     }
 
@@ -2280,7 +2436,8 @@ const TornMove = struct {
             try self.sim.tick(1);
         }
         const state = job.progress().state;
-        if (state == .failed and !io.hasFailed()) std.debug.print("without a fault: {s} in {any}\n", .{ job.progress().error_message.?, io.log.items });
+        if (state == .failed and !io.hasFailed() and !job.destinationCollision())
+            std.debug.print("without a fault: {s} in {any}\n", .{ job.progress().error_message.?, io.log.items });
         self.split = state != .succeeded and job.split.load(.acquire);
         for (names, contents) |name, content| {
             const at_old = try self.holds("/old", name, content);
@@ -2317,7 +2474,7 @@ const TornMove = struct {
     }
 };
 
-test "MoveJob: whatever fails, no file is lost, and the move can be repeated or undone" {
+test "MoveJob: whatever fails, no file is lost, and the move can be undone" {
     const never = std.math.maxInt(u32);
     for (0..16) |bits| {
         const copies = bits & 1 != 0;
@@ -2342,7 +2499,13 @@ test "MoveJob: whatever fails, no file is lost, and the move can be repeated or 
             io = .{ .sim = &move.sim, .fail_at = (fail_at * 7 + 3) % 40, .fail_rest = fail_rest, .in_secret = in_secret };
             if (try move.run(undo, &io, never) == .succeeded) continue;
             io = .{ .sim = &move.sim };
-            try testing.expectEqual(.succeeded, try move.run(undo, &io, never));
+            if (try move.run(undo, &io, never) == .succeeded) continue;
+            // A copied file may have been published before the fault, with
+            // both paths still present. Undo must always preserve the original.
+            try testing.expect(copies);
+            try testing.expect(!undo);
+            io = .{ .sim = &move.sim };
+            try testing.expectEqual(.succeeded, try move.run(true, &io, never));
         }
     }
 }
@@ -2366,7 +2529,10 @@ test "MoveJob: a move that is canceled anywhere can be repeated or undone" {
 }
 
 test "MoveJob: a copied file is safe on disk before its source goes" {
-    var sim = try SimIO.init(testing.allocator, .{ .faults = .{ .renameat_exdev_probability = 1.0 } });
+    var sim = try SimIO.init(testing.allocator, .{
+        .faults = .{ .renameat_exdev_probability = 1.0 },
+        .hostility = .{ .short_file = 0 },
+    });
     defer sim.deinit();
     try simMkdir(&sim, "/src");
     try simSeedFile(&sim, "/src/a", "payload");
@@ -2381,13 +2547,21 @@ test "MoveJob: a copied file is safe on disk before its source goes" {
     }
     try testing.expectEqual(.succeeded, job.progress().state);
     try testing.expectEqualSlices(std.meta.Tag(Result), &.{
-        .mkdirat,  .mkdirat, .renameat,        .statx,    .open_copy_file_session,
-        .openat,   .openat,  .copy_file_chunk, .fchown,   .fchmod,
-        .fsync,    .close,   .close,           .renameat,
+        .statx,                   .statx,
+        .mkdirat,                 .mkdirat,
+        .renameat,                .statx,
+        .open_copy_file_session,  .openat,
+        .openat,                  .copy_file_chunk,
+        .fchown,                  .fchmod,
+        .fsync,                   .close,
+        .close,                   .renameat,
         // `/disk` and `/disk/dst` are both new.
-        .openat,
-        .fsync,    .close,   .openat,          .fsync,    .close,
-        .unlinkat, .openat,  .fsync,           .close,    .close_copy_file_session,
+        .openat,                  .fsync,
+        .close,                   .openat,
+        .fsync,                   .close,
+        .unlinkat,                .openat,
+        .fsync,                   .close,
+        .close_copy_file_session,
     }, io.log.items);
 }
 

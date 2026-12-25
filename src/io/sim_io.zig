@@ -2713,7 +2713,7 @@ pub const SimIO = struct {
         if (self.rng.random().float(f32) < self.config.faults.renameat_exdev_probability and !same_dir) {
             return error.RenameAcrossMountPoints;
         }
-        if (op.flags != 0) return error.OperationNotSupported;
+        if (op.flags != 0 and op.flags != ifc.RenameAtOp.no_replace) return error.OperationNotSupported;
 
         const old_path = self.resolveAt(op.old_dir_fd, op.old_path) catch |err| {
             return err;
@@ -2728,6 +2728,7 @@ pub const SimIO = struct {
             return error.FileNotFound;
         };
         if (!self.hasDir(parentPath(new_path))) return error.FileNotFound;
+        if (op.flags == ifc.RenameAtOp.no_replace and self.fs_nodes.contains(new_path)) return error.PathAlreadyExists;
         const metadata = self.fs_metadata.get(old_path) orelse SimMetadata.default(kind);
 
         self.removeFsNode(old_path);

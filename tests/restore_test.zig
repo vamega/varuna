@@ -2134,6 +2134,33 @@ test "the next start does not repeat a move that was given up" {
     }
 }
 
+test "move collision before relocation leaves every source file in place" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "blocked");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "old", .{});
+    try world.tmp.dir.makePath("new/blocked");
+    try world.tmp.dir.writeFile(.{ .sub_path = "new/blocked/1", .data = "unrelated" });
+
+    try daemon.sm.setLocation(&content.hex, world.path("new"));
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(State.@"error", stats.state);
+    try testing.expectEqualStrings(world.path("old"), stats.save_path);
+    try testing.expect(std.mem.indexOf(u8, stats.error_msg.?, "destination already exists") != null);
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "old"));
+    try testing.expect(!world.exists("new/blocked/0"));
+    const blocked = try world.tmp.dir.openFile("new/blocked/1", .{});
+    defer blocked.close();
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("unrelated", buf[0..try blocked.readAll(&buf)]);
+    const saved = try world.saved(content.info_hash);
+    try testing.expectEqualStrings("", saved.move_target);
+    try testing.expectEqualStrings(stats.error_msg.?, saved.error_message);
+}
+
 test "a move that stops halfway can be finished or undone" {
     var world = try World.init();
     defer world.deinit();
@@ -2148,7 +2175,7 @@ test "a move that stops halfway can be finished or undone" {
         defer daemon.stop();
         try daemon.addSeed(&world, content, "old", .{});
 
-        // A folder has the place of the second file.
+        // A folder takes the place of the second file after the job's preflight.
         const blocker = try std.fmt.allocPrint(world.arena.allocator(), "new/{s}/1", .{content.name});
         if (cancelled) {
             const id = try daemon.sm.startMoveJob(hash, new);
@@ -2159,8 +2186,10 @@ test "a move that stops halfway can be finished or undone" {
             try testing.expectEqual(State.paused, (try daemon.sm.getStats(hash)).state);
             if (repair == .resumed) try daemon.sm.forgetMoveJob(id);
         } else {
-            try world.tmp.dir.makePath(blocker);
             try daemon.sm.setLocation(hash, new);
+            const id = daemon.sm.torrent_move_jobs.get(content.hex).?;
+            while ((try daemon.sm.getMoveJobProgress(id)).files_done == 0) try daemon.pass();
+            try world.tmp.dir.makePath(blocker);
             try daemon.settle();
             try testing.expectEqual(State.@"error", (try daemon.sm.getStats(hash)).state);
             // As long as the reason is there, nothing changes.

@@ -1121,6 +1121,14 @@ pub fn EventLoopOf(comptime IO: type) type {
             return false;
         }
 
+        /// A detached torrent can still have writes, allocations or a last sync
+        /// in flight. A move must wait for these before inspecting or copying it.
+        pub fn hasFileChangesInFlight(self: *Self, torrent_id: TorrentId) bool {
+            if (self.file_space.current) |file| if (file.torrent_id == torrent_id) return true;
+            for (self.last_syncs.items) |last| if (last.torrent_id == torrent_id) return true;
+            return self.isWriting(torrent_id);
+        }
+
         /// Check whether peer discovery (DHT, PEX, LSD) is allowed for a torrent.
         /// Private torrents MUST only use tracker-provided peers.
         pub fn isPeerDiscoveryAllowed(self: *Self, torrent_id: TorrentId) bool {

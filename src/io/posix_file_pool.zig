@@ -698,8 +698,7 @@ fn executeMkdirAt(op: ifc.MkdirAtOp) anyerror!void {
 }
 
 fn executeRenameAt(op: ifc.RenameAtOp) anyerror!void {
-    if (op.flags != 0) return error.OperationNotSupported;
-    return posix.renameat(op.old_dir_fd, op.old_path, op.new_dir_fd, op.new_path);
+    return posix.renameatFlags(op.old_dir_fd, op.old_path, op.new_dir_fd, op.new_path, op.flags);
 }
 
 fn executeUnlinkAt(op: ifc.UnlinkAtOp) anyerror!void {

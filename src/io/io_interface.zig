@@ -267,10 +267,11 @@ pub const MkdirAtOp = struct {
     mode: posix.mode_t,
 };
 
-/// `renameat2(2)` / `renameat(2)` — fd-relative rename. `flags = 0`
-/// maps to POSIX `renameat`; nonzero flags are Linux-specific and are
-/// supported only where the backend can issue `renameat2` semantics.
+/// FD-relative rename. Backends translate the Linux flag values into their
+/// native equivalents where possible. Unsupported flags must fail closed.
 pub const RenameAtOp = struct {
+    pub const no_replace: u32 = @bitCast(std.os.linux.RENAME{ .NOREPLACE = true });
+
     old_dir_fd: posix.fd_t,
     old_path: [:0]const u8,
     new_dir_fd: posix.fd_t,

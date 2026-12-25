@@ -1984,6 +1984,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             errdefer job.destroy();
             job.back = back;
             job.split.store(session.move_split, .release);
+            job.previous_torrent_id = session.torrent_id_in_shared orelse session.last_detached_torrent_id;
 
             try self.move_jobs.put(id, job);
             errdefer _ = self.move_jobs.remove(id);
@@ -2237,6 +2238,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     session.savePatch(.{ .error_message = session.error_message orelse "a move failed" });
                     return;
                 }
+                if (job.destinationCollision()) {
+                    session.resume_after_move = false;
+                    noteMoveCollision(session, job);
+                    return;
+                }
                 if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
                 session.resume_after_move = false;
                 return;
@@ -2274,8 +2280,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
             // global relocation queue.
             var iter = self.move_jobs.iterator();
             while (iter.next()) |entry| {
-                self.startSavedMove(entry.key_ptr.*, entry.value_ptr.*);
-                entry.value_ptr.*.tickOnEventLoop(&el.io);
+                const job = entry.value_ptr.*;
+                if (job.previous_torrent_id) |torrent_id| {
+                    if (el.hasFileChangesInFlight(torrent_id)) continue;
+                    job.previous_torrent_id = null;
+                }
+                self.startSavedMove(entry.key_ptr.*, job);
+                job.tickOnEventLoop(&el.io);
             }
 
             // A client that started a job itself sees how it ended. The torrent
@@ -2283,9 +2294,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (self.takeFailedMove()) |hash| {
                 const id = self.torrent_move_jobs.fetchRemove(hash).?.value;
                 const session = self.sessions.get(&hash).?;
-                noteFailedMove(session, self.move_jobs.get(id).?);
+                const job = self.move_jobs.get(id).?;
+                noteFailedMove(session, job);
+                if (job.destinationCollision()) noteMoveCollision(session, job);
                 session.resume_after_move = false;
             }
+        }
+
+        fn noteMoveCollision(session: *TorrentSession, job: *MoveJob) void {
+            session.setError("could not move files to {s}: {s}", .{
+                job.dst_root, job.progress().error_message orelse "destination already exists",
+            });
+            session.savePatch(.{ .error_message = session.error_message orelse "destination already exists" });
         }
 
         fn takeFailedMove(self: *Self) ?[40]u8 {
