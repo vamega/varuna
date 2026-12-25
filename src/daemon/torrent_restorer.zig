@@ -21,6 +21,7 @@ const Metainfo = @import("../torrent/metainfo.zig").Metainfo;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const Random = @import("../runtime/random.zig").Random;
 const torrent_session = @import("torrent_session.zig");
+const preferences = @import("preferences.zig");
 const TrackerOverrides = torrent_session.TrackerOverrides;
 
 const log = std.log.scoped(.restore);
@@ -393,6 +394,12 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             const allocator = self.allocator;
             session.state = .paused;
             session.resume_loaded = true;
+            if (saved.download_path.len > 0 and !preferences.validPath(saved.download_path)) return error.InvalidDownloadPath;
+            if (saved.final_path.len > 0 and (!preferences.validPath(saved.final_path) or
+                !std.mem.eql(u8, saved.save_path, saved.download_path) or
+                std.mem.eql(u8, saved.save_path, saved.final_path))) return error.InvalidDownloadPath;
+            session.download_path = try allocator.dupe(u8, saved.download_path);
+            session.final_path = try allocator.dupe(u8, saved.final_path);
             const name = try allocator.dupe(u8, saved.name);
             allocator.free(session.name);
             session.name = name;

@@ -16,6 +16,36 @@ fn hash(tc: *TestCase) ![20]u8 {
     return (try tc.draw(gen.bytes(.{ .min_size = 20, .max_size = 20 })))[0..20].*;
 }
 
+test "an incomplete download path respects the per-torrent switch" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const enabled = try tc.draw(gen.booleans());
+            const use_path = try tc.draw(gen.optionals(gen.booleans()));
+            const explicit = try tc.draw(gen.sampledFrom([]const u8, &.{ "", "/outside/./dir", "a/../b", "bad\x00name" }));
+            const configured = try tc.draw(gen.sampledFrom([]const u8, &.{ "", "/configured" }));
+            try harness.call(tc, 1 << 10, agrees, .{ tc, enabled, use_path, explicit, configured });
+        }
+
+        fn agrees(a: Allocator, tc: *TestCase, enabled: bool, use_path: ?bool, explicit: []const u8, configured: []const u8) !void {
+            const choose = use_path orelse (enabled or explicit.len != 0);
+            const result = varuna.rpc.torrent_add.downloadPath(a, explicit, use_path, configured, enabled, "/data");
+            if (choose and std.mem.indexOfScalar(u8, explicit, 0) != null)
+                return std.testing.expectError(error.InvalidDownloadPath, result);
+            const path = try result;
+            defer a.free(path);
+            const expected = if (!choose)
+                ""
+            else if (std.mem.startsWith(u8, explicit, "/"))
+                "/outside/dir"
+            else if (configured.len > 0)
+                (if (explicit.len > 0) "/configured/b" else "/configured")
+            else
+                (if (explicit.len > 0) "/data/temp/b" else "/data/temp");
+            try tc.expectEqualSlices(u8, expected, path);
+        }
+    }.property);
+}
+
 /// A URL that is accepted, or almost.
 const UrlText = struct {
     pub const Value = []const u8;

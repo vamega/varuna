@@ -3586,6 +3586,30 @@
         .new = "self.back or self.source_kind == .absent",
     },
     .{
+        .name = "incomplete-files-before-save",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "switch (self.store_writer.?.status(ticket)) {\n                    .waiting => return false,",
+        .new = "switch (self.store_writer.?.status(ticket)) {\n                    .waiting => return true,",
+    },
+    .{
+        .name = "incomplete-ignores-existing-seed",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "and !started.existing_path and",
+        .new = "and",
+    },
+    .{
+        .name = "incomplete-shares-temporary-file",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "if (self.old_files) |old| if (old.check_stage) |check| try check(old.context, self);",
+        .new = "",
+    },
+    .{
+        .name = "incomplete-ignores-explicit-opt-out",
+        .file = "src/rpc/torrent_add.zig",
+        .old = "use_path orelse (requested.len > 0 or temp_enabled)",
+        .new = "(use_path orelse false) or requested.len > 0 or temp_enabled",
+    },
+    .{
         .name = "saved-preferences-first-value-wins",
         .file = "src/storage/torrent_store.zig",
         .old = "ON CONFLICT (key) DO UPDATE SET value = excluded.value",

@@ -6,7 +6,31 @@ const std = @import("std");
 const AddOptions = @import("../daemon/session_manager.zig").AddOptions;
 const BodyStream = @import("body_stream.zig").BodyStream;
 const json_body = @import("json_body.zig");
+const preferences = @import("../daemon/preferences.zig");
 const server = @import("server.zig");
+
+/// Capture the effective incomplete path at the time of the request. An
+/// explicit false wins over the default and even an explicit path.
+pub fn downloadPath(
+    allocator: std.mem.Allocator,
+    requested: []const u8,
+    use_path: ?bool,
+    temp_path: []const u8,
+    temp_enabled: bool,
+    default_save_path: []const u8,
+) ![]const u8 {
+    if (!(use_path orelse (requested.len > 0 or temp_enabled))) return "";
+    if (std.mem.indexOfScalar(u8, requested, 0) != null) return error.InvalidDownloadPath;
+    const path = if (std.fs.path.isAbsolute(requested))
+        try std.fs.path.resolve(allocator, &.{requested})
+    else if (temp_path.len > 0)
+        try std.fs.path.resolve(allocator, &.{ temp_path, requested })
+    else
+        try std.fs.path.resolve(allocator, &.{ default_save_path, "temp", requested });
+    errdefer allocator.free(path);
+    if (!preferences.validPath(path)) return error.InvalidDownloadPath;
+    return path;
+}
 
 /// A pass adds this many torrents, or so many bytes of them.
 const part_torrents = 16;

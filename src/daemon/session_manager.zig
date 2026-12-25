@@ -76,6 +76,8 @@ pub const AddOptions = struct {
     tags: []const u8 = "",
     /// Display name; empty for the name in the metainfo.
     name: []const u8 = "",
+    /// Absolute incomplete-content directory, captured when accepting the add.
+    download_path: []const u8 = "",
     /// Add the torrent without starting it.
     stopped: bool = false,
     /// Believe that the files are complete and right. See `skipCheck`.
@@ -95,6 +97,8 @@ pub const AddOptions = struct {
         copy.tags = try allocator.dupe(u8, self.tags);
         errdefer allocator.free(copy.tags);
         copy.name = try allocator.dupe(u8, self.name);
+        errdefer allocator.free(copy.name);
+        copy.download_path = try allocator.dupe(u8, self.download_path);
         return copy;
     }
 
@@ -102,6 +106,7 @@ pub const AddOptions = struct {
         allocator.free(self.category);
         allocator.free(self.tags);
         allocator.free(self.name);
+        allocator.free(self.download_path);
     }
 };
 
@@ -162,6 +167,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
         sessions: std.StringHashMap(*TorrentSession),
         shared_event_loop: ?*EventLoop = null,
         default_save_path: []const u8 = "/tmp/varuna-downloads",
+        temp_path: []const u8 = "",
+        temp_path_enabled: bool = false,
+        owned_default_save_path: ?[]u8 = null,
+        owned_temp_path: ?[]u8 = null,
         port: u16 = 6881,
         max_peers: u32 = 50,
         hasher_threads: u32 = 4,
@@ -998,7 +1007,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.shared_event_loop = el;
             // Not in `init`, which returns the manager by value.
             el.magnet_peers = .{ .context = self, .found = foundMagnetPeers };
-            session.old_files = .{ .context = self, .in_way = areOldFilesInWay };
+            session.old_files = .{ .context = self, .in_way = areOldFilesInWay, .check_stage = checkStageOwnership };
             session.tracker_executor = try self.ensureTrackerExecutor();
             session.udp_tracker_executor = try self.ensureUdpTrackerExecutor();
             session.disable_trackers = self.disable_trackers;
@@ -1016,6 +1025,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (self.sessions.contains(hash)) return error.TorrentAlreadyExists;
                 if (self.restoring.contains(session.info_hash)) return error.TorrentAlreadyExists;
                 if (self.hasOtherName(session)) return error.TorrentAlreadyExists;
+                if (options.download_path.len > 0) {
+                    if (!preferences.validPath(options.download_path)) return error.InvalidDownloadPath;
+                    if (!preferences.validPath(session.save_path)) return error.InvalidSavePath;
+                    session.download_path = try fs.path.resolve(self.allocator, &.{options.download_path});
+                    const normalized_save_path = try fs.path.resolve(self.allocator, &.{session.save_path});
+                    self.allocator.free(session.save_path);
+                    session.save_path = normalized_save_path;
+                }
                 try session.loadMetainfo();
                 if (self.removed.contains(session.info_hash))
                     session.resume_loaded = true
@@ -1542,6 +1559,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// anywhere in the folder of a torrent that is being deleted has to wait.
         fn areOldFilesInWay(context: *anyopaque, session: *const TorrentSession) bool {
             const self: *Self = @ptrCast(@alignCast(context));
+            if (self.restoring.count() > 0 and !session.files_created and session.download_path.len > 0)
+                return true;
             // The restorer spares the files of the torrents that it restores, but
             // does not know of others.
             if (self.unread_deletions.count() > 0 and !session.from_last_run) return true;
@@ -1902,7 +1921,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (self.queue_manager.config.enabled) {
                 s.queue_position = self.queue_manager.getPosition(session.info_hash_hex) orelse 0;
             }
-            s.moving = self.torrent_move_jobs.contains(session.info_hash_hex);
+            s.moving = self.torrent_move_jobs.contains(session.info_hash_hex) or
+                (session.final_path.len > 0 and session.state == .seeding);
             s.max_ratio = self.effectiveRatioLimit(session);
             s.max_seeding_time = self.effectiveSeedingTimeLimit(session);
             return s;
@@ -2591,6 +2611,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 const session = try self.getLoaded(hash);
                 if (!fs.path.isAbsolute(new_path)) return error.DstPathNotAbsolute;
+                if (session.final_path.len > 0 and session.move_target.len == 0) {
+                    if (session.state == .checking or session.staging_saved_first != null)
+                        return error.TorrentBusy;
+                    if (!preferences.validPath(new_path)) return error.InvalidSavePath;
+                    const path = try fs.path.resolve(self.allocator, &.{new_path});
+                    const same = std.mem.eql(u8, session.save_path, path);
+                    self.allocator.free(session.final_path);
+                    session.final_path = if (same) "" else path;
+                    if (same) self.allocator.free(path);
+                    session.savePatch(.{ .final_path = session.final_path });
+                    return;
+                }
                 if (std.mem.eql(u8, session.save_path, new_path) and !(session.move_split and self.hasUnfinishedMove(session))) {
                     if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
                     return;
@@ -2653,6 +2685,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     const session = self.sessions.get(hash[0..]) orelse return error.TorrentNotFound;
                     if (countMissingFiles(session, job) > 0) return error.FilesMissing;
                     const owned_new_path = try self.allocator.dupe(u8, job.dst_root);
+                    if (!std.mem.eql(u8, session.save_path, owned_new_path)) {
+                        self.allocator.free(session.final_path);
+                        session.final_path = "";
+                    }
                     self.suspect_files.move(session.info_hash, session.save_path, owned_new_path, job.files[0].relative_path);
                     self.allocator.free(session.save_path);
                     session.save_path = owned_new_path;
@@ -2661,6 +2697,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     session.clearError();
                     session.savePatch(.{
                         .save_path = owned_new_path,
+                        .final_path = session.final_path,
                         .move_target = "",
                         .error_message = "",
                     });
@@ -2793,6 +2830,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
                         session.move_target, p.files_done, p.total_files, p.error_message orelse @tagName(p.state), session.save_path,
                     });
                     session.savePatch(.{ .error_message = session.error_message orelse "a move failed" });
+                    return;
+                }
+                if (session.final_path.len > 0 and std.mem.eql(u8, session.final_path, job.dst_root)) {
+                    session.resume_after_move = false;
+                    session.setError("the completed files stay in {s}: could not move to {s}: {s}", .{
+                        session.save_path, job.dst_root, p.error_message orelse @tagName(p.state),
+                    });
+                    session.savePatch(.{ .error_message = session.error_message orelse "completion move failed" });
                     return;
                 }
                 if (job.destinationCollision()) {
@@ -3075,7 +3120,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var budget = self.share_limit_scan.begin(self.sessions.count(), self.nowMs());
             while (budget > 0) : (budget -= 1) {
                 const session = self.share_limit_scan.next(&self.sessions) orelse break;
-                if (session.state != .seeding) continue;
+                if (session.state != .seeding or session.final_path.len > 0) continue;
                 if (self.effectiveRatioLimit(session) < 0 and self.effectiveSeedingTimeLimit(session) < 0) continue;
 
                 const stats = session.getStats();
@@ -3159,6 +3204,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
             self.saveNewBans();
             var new_seed = false;
+            var completing_move = false;
             var i = self.busy_next;
             defer self.busy_next = i;
             for (0..@min(self.busy.count(), busy_walk_part)) |_| {
@@ -3171,7 +3217,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     self.busy.swapRemoveAt(i);
                     continue;
                 };
-                if (stepSession(session)) new_seed = true;
+                if (self.stepSession(session, &completing_move)) new_seed = true;
                 if (!isBusy(session)) self.busy.swapRemoveAt(i);
             }
 
@@ -3181,15 +3227,27 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (budget > 0) : (budget -= 1) {
                 const session = self.step_scan.next(&self.sessions) orelse break;
                 if (self.busy.contains(session.info_hash_hex)) continue;
-                if (stepSession(session)) new_seed = true;
+                if (self.stepSession(session, &completing_move)) new_seed = true;
                 if (isBusy(session)) self.busy.put(self.allocator, session.info_hash_hex, {}) catch {};
             }
             return new_seed;
         }
 
-        fn stepSession(session: *TorrentSession) bool {
+        fn stepSession(self: *Self, session: *TorrentSession, completing_move: *bool) bool {
             session.advance();
             _ = session.checkSeedTransition();
+            if (session.state == .seeding and session.final_path.len > 0) {
+                if (completing_move.* or self.restoring.count() > 0) return false;
+                completing_move.* = true;
+                _ = self.startMoveJobLocked(session, session.final_path) catch |err| {
+                    session.pause();
+                    session.setError("could not move the completed files to {s}: {t}", .{ session.final_path, err });
+                    session.savePatch(.{ .error_message = session.error_message orelse "completion move failed" });
+                    return false;
+                };
+                session.commit_move = true;
+                return true;
+            }
             return session.pending_seed_setup and session.integrateSeedIntoEventLoop();
         }
 
@@ -3548,6 +3606,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             super_seeding: bool,
             partial_seed: bool,
             save_path: []const u8, // owned, caller must free
+            download_path: []const u8, // owned, caller must free
             comment: []const u8, // owned, caller must free
             piece_size: u32,
             info_hash_hex: [40]u8 = @as([40]u8, @splat('0')),
@@ -3579,6 +3638,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// Free a PropertiesInfo returned by getSessionProperties().
         pub fn freePropertiesInfo(allocator: std.mem.Allocator, info: PropertiesInfo) void {
             allocator.free(info.save_path);
+            allocator.free(info.download_path);
             allocator.free(info.comment);
             allocator.free(info.name);
             allocator.free(info.created_by);
@@ -3596,6 +3656,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const piece_size: u32 = if (meta_opt) |m| m.piece_length else 0;
             const created_by: []const u8 = if (meta_opt) |m| (m.created_by orelse "") else "";
             const name = stats.name;
+            const download_path = try allocator.dupe(u8, stats.download_path);
+            errdefer allocator.free(download_path);
 
             return .{
                 .progress = stats.progress,
@@ -3625,6 +3687,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .super_seeding = stats.super_seeding,
                 .partial_seed = stats.partial_seed,
                 .save_path = try allocator.dupe(u8, stats.save_path),
+                .download_path = download_path,
                 .comment = try allocator.dupe(u8, comment),
                 .piece_size = piece_size,
                 .info_hash_hex = stats.info_hash_hex,

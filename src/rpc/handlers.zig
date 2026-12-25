@@ -9,6 +9,7 @@ const json_response = @import("json_body.zig");
 const compat = @import("compat.zig");
 const mse = @import("../crypto/mse.zig");
 const session_manager_mod = @import("../daemon/session_manager.zig");
+const preferences = @import("../daemon/preferences.zig");
 const TorrentSession = @import("../daemon/torrent_session.zig");
 const BodyStream = @import("body_stream.zig").BodyStream;
 const torrent_add = @import("torrent_add.zig");
@@ -573,15 +574,29 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const sm = self.session_manager;
             const save_path = blk: {
                 const path = std.mem.trim(u8, params.get("savepath") orelse "", " \t\r\n");
-                if (path.len == 0) break :blk allocator.dupe(u8, sm.default_save_path);
                 break :blk std.fs.path.resolve(allocator, &.{ sm.default_save_path, path });
             } catch return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             defer allocator.free(save_path);
+            if (std.mem.indexOfScalar(u8, save_path, 0) != null)
+                return errorResponse(allocator, 400, error.InvalidSavePath);
+
+            const download_path = torrent_add.downloadPath(
+                allocator,
+                std.mem.trim(u8, params.get("downloadPath") orelse "", " \t\r\n"),
+                parseBoolParam(params, "useDownloadPath"),
+                sm.temp_path,
+                sm.temp_path_enabled,
+                sm.default_save_path,
+            ) catch |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
+            defer allocator.free(download_path);
+            if ((download_path.len > 0 or std.fs.path.isAbsolute(save_path)) and !preferences.validPath(save_path))
+                return errorResponse(allocator, 400, error.InvalidSavePath);
 
             const options: session_manager_mod.AddOptions = .{
                 .category = params.get("category") orelse "",
                 .tags = params.get("tags") orelse "",
                 .name = std.mem.trim(u8, params.get("rename") orelse "", " \t\r\n"),
+                .download_path = download_path,
                 // `paused` is the name before qBittorrent 5.
                 .stopped = parseBoolParam(params, "stopped") orelse parseBoolParam(params, "paused") orelse false,
                 .skip_checking = parseBoolParam(params, "skip_checking") orelse false,
@@ -880,6 +895,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             return json_response.response(allocator, 200, TorrentPropertiesResponse{
                 .save_path = json_response.text(info.save_path),
+                .download_path = json_response.text(info.download_path),
                 .creation_date = info.creation_date orelse -1,
                 .piece_size = if (info.has_metadata) info.piece_size else -1,
                 .comment = json_response.text(info.comment),
@@ -1979,7 +1995,7 @@ const TorrentFileResponse = struct {
 
 const TorrentPropertiesResponse = struct {
     save_path: json_response.Text,
-    download_path: []const u8 = "",
+    download_path: json_response.Text = .{ .value = "" },
     creation_date: i64,
     piece_size: i64,
     comment: json_response.Text,

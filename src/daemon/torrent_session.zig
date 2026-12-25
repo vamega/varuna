@@ -167,6 +167,9 @@ pub const Stats = struct {
     name: []const u8 = "",
     info_hash_hex: [40]u8 = @as([40]u8, @splat('0')),
     save_path: []const u8 = "",
+    download_path: []const u8 = "",
+    /// Where the content is right now, if different from save_path.
+    storage_path: ?[]const u8 = null,
     added_on: i64 = 0,
     error_msg: ?[]const u8 = null,
     /// Per-torrent download speed limit (bytes/sec). 0 = unlimited.
@@ -285,6 +288,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             /// Whether files may be deleted at the places where `session` has
             /// its own. It must not touch them before that is over.
             in_way: *const fn (context: *anyopaque, session: *const Self) bool,
+            /// Two different torrents must not write to the same temporary file.
+            check_stage: ?*const fn (context: *anyopaque, session: *const Self) anyerror!void = null,
         };
         const PieceStore = storage.writer.PieceStoreOf(IO);
         pub const HttpExecutor = http_executor_mod.HttpExecutorOf(IO);
@@ -394,6 +399,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         unchecked: ?UncheckedPieces = null,
         /// The start waits until the resume DB has this change.
         start_after: ?torrent_store_writer.Ticket = null,
+        /// Starting storage must wait until the resume DB knows its new root.
+        staging_saved_first: ?torrent_store_writer.Ticket = null,
         /// The next recheck must see the disk, not the page cache.
         bypass_page_cache: bool = false,
         /// The files were created once. A start does not create them again,
@@ -796,6 +803,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// The next `advance` tries again if old files are in the way.
         fn submitStart(self: *Self) void {
             if (self.old_files) |old| if (old.in_way(old.context, self)) return;
+            if (!self.settleStagingLocation()) return;
             if (self.start_after) |ticket| if (self.store_writer.?.status(ticket) == .waiting) return;
             self.start_after = null;
             self.waits_for_old_files = false;
@@ -807,6 +815,45 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             workers.submit(&self.start_job, runStartJob) catch {
                 self.state = .@"error";
             };
+        }
+
+        fn settleStagingLocation(self: *Self) bool {
+            if (self.staging_saved_first) |ticket| {
+                switch (self.store_writer.?.status(ticket)) {
+                    .waiting => return false,
+                    .saved => {},
+                    .rejected => {
+                        self.staging_saved_first = null;
+                        self.allocator.free(self.save_path);
+                        self.save_path = self.final_path;
+                        self.final_path = "";
+                        self.setErrorLocked("cannot save the incomplete download location", .{});
+                        return false;
+                    },
+                }
+                self.staging_saved_first = null;
+            }
+            return true;
+        }
+
+        /// The first start found no pre-existing data at the final destination.
+        fn stageDownloadLocked(self: *Self) !void {
+            if (self.old_files) |old| if (old.check_stage) |check| try check(old.context, self);
+            const path = try self.allocator.dupe(u8, self.download_path);
+            errdefer self.allocator.free(path);
+            if (self.store_writer) |writer| if (self.stored) {
+                self.staging_saved_first = try writer.submit(.{ .update = .{
+                    .info_hash = self.info_hash,
+                    .patch = .{ .save_path = path, .final_path = self.save_path },
+                } });
+            };
+            self.final_path = self.save_path;
+            self.save_path = path;
+            self.waits_for_old_files = true;
+            if (self.pause_requested) {
+                self.pause_requested = false;
+                self.state = .paused;
+            }
         }
 
         fn areFilesSuspect(self: *const Self) bool {
@@ -858,6 +905,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Do what is due. The main loop calls this on every pass.
         pub fn advance(self: *Self) void {
             if (self.checkDiskFailure()) return;
+            if (!self.settleStagingLocation()) return;
             switch (self.state) {
                 .checking => if (self.waits_for_old_files) self.submitStart() else {
                     _ = self.integrateIntoEventLoop();
@@ -1156,6 +1204,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (sel_ptr == null) return false;
 
                 self.adoptStarted() catch |err| {
+                    if (err == error.UseDownloadPath) {
+                        self.stageDownloadLocked() catch |write_error|
+                            self.setErrorLocked("cannot prepare the incomplete download location: {t}", .{write_error});
+                        return false;
+                    }
                     if (err == error.FilesIncomplete) {
                         self.startWithCheckLocked();
                         return false;
@@ -1959,7 +2012,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .total_wasted = total_wasted,
                 .name = self.name,
                 .info_hash_hex = self.info_hash_hex,
-                .save_path = self.save_path,
+                .save_path = if (self.final_path.len > 0) self.final_path else self.save_path,
+                .download_path = self.download_path,
+                .storage_path = if (self.final_path.len > 0) self.save_path else null,
                 .added_on = self.added_on,
                 .peers_connected = if (self.shared_event_loop) |sel| if (self.torrent_id_in_shared) |tid| sel.peerCountForTorrent(tid) else 0 else 0,
                 .error_msg = self.error_message,
@@ -2020,6 +2075,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             file_space: []FileSpace = &.{},
             /// Files were there before this torrent created any.
             found_files: bool = false,
+            /// A file, empty file or inaccessible path was present at this root.
+            existing_path: bool = false,
             /// Before this torrent created any, each file had all its bytes.
             has_all_files: bool = false,
             /// Whether the fields below come from the resume DB.
@@ -2257,6 +2314,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             if (!self.resume_loaded) self.loadResumeState(&started);
             if (!self.recreate_files) try self.checkFiles(&started, failure);
+            if (!self.files_created and !self.recreate_files and !started.existing_path and
+                self.final_path.len == 0 and self.download_path.len > 0 and
+                !std.mem.eql(u8, self.save_path, self.download_path))
+                return error.UseDownloadPath;
             // Creating the files would make them look complete.
             if (self.unchecked != null and !self.files_created and !(started.has_all_files and started.hasAllHashes())) return error.FilesIncomplete;
 
@@ -2337,9 +2398,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             started.has_all_files = true;
             for (session.manifest.files, session.layout.files, 0..) |file, extent, file_index| {
                 const found: ?anyerror = if (fs.cwd().statFile(file.full_path)) |stat| blk: {
+                    started.existing_path = true;
                     if (stat.size > 0) started.found_files = true;
                     break :blk if (stat.size < file.length) error.UnexpectedEndOfFile else null;
-                } else |err| err;
+                } else |err| blk: {
+                    started.existing_path = started.existing_path or err != error.FileNotFound;
+                    break :blk err;
+                };
                 if (found != null and file.length > 0) started.has_all_files = false;
                 if (found == null) {
                     some_exist = true;
@@ -3683,6 +3748,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .source = if (self.torrent_bytes.len > 0) .{ .metainfo = self.torrent_bytes } else .{ .magnet = self.magnet_uri },
                 .name = self.name,
                 .save_path = self.save_path,
+                .download_path = self.download_path,
+                .final_path = self.final_path,
                 .added_on = self.added_on,
                 .completed_on = self.completion_on,
                 .run_state = run_state,

@@ -144,7 +144,7 @@ const TorrentJsonBody = struct {
         try writeField(writer, "save_path", json_body.text(stat.save_path));
         try writeField(writer, "content_path", json_body.text(self.content_path));
         try writeField(writer, "root_path", json_body.text(self.root_path));
-        try writeField(writer, "download_path", "");
+        try writeField(writer, "download_path", json_body.text(stat.download_path));
         try writeField(writer, "pieces_have", stat.pieces_have);
         try writeField(writer, "pieces_num", stat.pieces_total);
         try writeField(writer, "dl_limit", stat.dl_limit);
@@ -215,9 +215,10 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
     const amount_left: u64 = if (size > stat.bytes_downloaded) size - stat.bytes_downloaded else 0;
     const completion_on: i64 = if (stat.completion_on > 0) stat.completion_on else if (stat.progress >= 1.0) stat.added_on else -1;
 
-    const content_path = try buildContentPath(allocator, stat.save_path, stat.content_name);
+    const storage_path = stat.storage_path orelse stat.save_path;
+    const content_path = try buildContentPath(allocator, storage_path, stat.content_name);
     defer allocator.free(content_path);
-    const root_path = try buildContentPath(allocator, stat.save_path, stat.root_name);
+    const root_path = try buildContentPath(allocator, storage_path, stat.root_name);
     defer allocator.free(root_path);
 
     const magnet_size = if (stat.has_metadata) stat.total_size else null;

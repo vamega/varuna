@@ -504,6 +504,42 @@ test "torrents/add takes skip_checking for torrent files, and ignores it for mag
     }
 }
 
+test "torrents/add keeps an incomplete download path per torrent" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    ctx.sm.temp_path = "/incoming";
+    ctx.sm.temp_path_enabled = true;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]struct { form: []const u8, path: []const u8 }{
+        .{ .form = "", .path = "/incoming" },
+        .{ .form = "&downloadPath=%2Foverridden", .path = "/overridden" },
+        .{ .form = "&useDownloadPath=false&downloadPath=%2Foverridden", .path = "" },
+    }, 1..) |case, i| {
+        const hash = try std.fmt.allocPrint(a, "{x:0>40}", .{i});
+        const request = try std.fmt.allocPrint(a, "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A{s}&stopped=true{s}", .{ hash, case.form });
+        const added = ctx.handle("POST", "/api/v2/torrents/add", request);
+        defer if (added.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(200, added.status);
+
+        const path = try std.fmt.allocPrint(a, "/api/v2/torrents/properties?hash={s}", .{hash});
+        const props = ctx.handle("GET", path, "");
+        defer if (props.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(200, props.status);
+        const json = try std.json.parseFromSliceLeaky(std.json.Value, a, props.body, .{});
+        try std.testing.expectEqualStrings(case.path, json.object.get("download_path").?.string);
+        try std.testing.expectEqualStrings("/tmp/test-downloads", json.object.get("save_path").?.string);
+    }
+}
+
 test "many torrents in one request are added a few at a time" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;

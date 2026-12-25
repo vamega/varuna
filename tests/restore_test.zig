@@ -292,6 +292,17 @@ const Daemon = struct {
         return error.DaemonNeverIdle;
     }
 
+    fn waitForStagedCompletion(self: *Daemon, content: *const Content) !void {
+        const begun = nowMs();
+        while (nowMs() - begun < patience_ms) {
+            try self.pass();
+            const stats = try self.sm.getStats(&content.hex);
+            if (stats.state == .@"error" or (stats.state == .seeding and stats.storage_path == null))
+                return self.settle();
+        }
+        return error.CompletionMoveDidNotFinish;
+    }
+
     fn get(self: *Daemon, content: *const Content) !*TorrentSession {
         return self.sm.sessions.get(&content.hex) orelse error.TorrentNotFound;
     }
@@ -359,6 +370,215 @@ test "a torrent comes back with all its settings and seeds without a check" {
     try testing.expect(after.sequential_download and after.first_last_piece_prio);
     try testing.expectEqualSlices(u8, &.{ 1, 7, 1 }, (try daemon.get(content)).file_priorities.?);
     try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "data"));
+}
+
+test "an incomplete download stays staged across a crash and moves its selected files" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "incomplete");
+    const hash = &content.hex;
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("final"), .{ .download_path = world.path("temp") });
+    try daemon.settle();
+    const during = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.downloading, during.state);
+    try testing.expectEqualStrings(world.path("final"), during.save_path);
+    try testing.expectEqualStrings(world.path("temp"), during.storage_path.?);
+    try testing.expect(world.exists("temp/incomplete/0"));
+    try testing.expect(!world.exists("final/incomplete/0"));
+    try daemon.sm.setLocation(hash, world.path("destination"));
+    try daemon.settle();
+    daemon.kill();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const after = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.downloading, after.state);
+    try testing.expectEqualStrings(world.path("destination"), after.save_path);
+    try testing.expectEqualStrings(world.path("temp"), after.storage_path.?);
+
+    // Mimic one file arriving. Recheck verifies its bytes, then marking the
+    // other files unwanted should trigger exactly the same completion move
+    // as receiving their last wanted piece from a peer.
+    try daemon.sm.pauseTorrent(hash);
+    try daemon.settle();
+    try world.tmp.dir.writeFile(.{ .sub_path = "temp/incomplete/0", .data = content.data[0..file_size] });
+    try daemon.sm.setFilePriority(hash, &.{ 1, 2 }, 0);
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    try daemon.sm.forceRecheck(hash);
+    try daemon.waitForStagedCompletion(content);
+    const finished = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.seeding, finished.state);
+    try testing.expectEqualStrings(world.path("destination"), finished.save_path);
+    try testing.expectEqualStrings(world.path("temp"), finished.download_path);
+    try testing.expect(finished.storage_path == null);
+    try testing.expectEqual(1, try content.countFiles(world.tmp.dir, "destination"));
+    try testing.expect(!world.exists("temp/incomplete/0"));
+    const saved = try world.saved(content.info_hash);
+    try testing.expectEqualStrings(world.path("destination"), saved.save_path);
+    try testing.expectEqualStrings("", saved.final_path);
+}
+
+test "an incomplete download cannot create files before its location is saved" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "durable");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+
+    var other: ?*sqlite.Db = null;
+    try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(world.db_path, &other, sqlite.SQLITE_OPEN_READWRITE, null));
+    defer _ = sqlite.sqlite3_close(other.?);
+    try sqlite.exec(other.?, "BEGIN IMMEDIATE");
+    const session = try daemon.sm.addTorrent(content.metainfo, world.path("final"), .{ .download_path = world.path("temp") });
+    const start = nowMs();
+    while (session.staging_saved_first == null and nowMs() - start < Daemon.patience_ms) try daemon.pass();
+    try testing.expect(session.staging_saved_first != null);
+    for (0..8) |_| try daemon.pass();
+    // A worker could be scheduled without having performed its first open.
+    try testing.expect(session.waits_for_old_files);
+    try testing.expect(session.start_job.isIdle());
+    try testing.expect(!world.exists("temp/durable/0"));
+    try testing.expect(!world.exists("final/durable/0"));
+    try sqlite.exec(other.?, "COMMIT");
+    try daemon.settle();
+    try testing.expect(world.exists("temp/durable/0"));
+    try testing.expectEqualStrings(world.path("temp"), (try world.saved(content.info_hash)).save_path);
+}
+
+test "the incomplete download preference keeps an existing seed where it is" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "existing");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.addSeed(&world, content, "data", .{ .download_path = world.path("temp") });
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqualStrings(world.path("data"), stats.save_path);
+    try testing.expectEqualStrings(world.path("temp"), stats.download_path);
+    try testing.expect(stats.storage_path == null);
+    try testing.expect(!world.exists("temp"));
+}
+
+test "an incomplete download magnet chooses a location once its metadata arrives" {
+    var world = try World.init();
+    defer world.deinit();
+    const a = world.arena.allocator();
+    const content = try Content.init(a, "magnet-temp");
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+    const uri = try std.fmt.allocPrint(a, "magnet:?xt=urn:btih:{s}", .{content.hex});
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.peers = &peers;
+    _ = try daemon.sm.addMagnet(uri, world.path("final"), .{ .download_path = world.path("temp") });
+    try daemon.settle();
+    try testing.expect(!world.exists("temp"));
+    try daemon.introduce(content, &peers[0]);
+    try daemon.settle();
+    const stats = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(.downloading, stats.state);
+    try testing.expectEqualStrings(world.path("final"), stats.save_path);
+    try testing.expectEqualStrings(world.path("temp"), stats.storage_path.?);
+    try testing.expect(world.exists("temp/magnet-temp/0"));
+}
+
+test "an incomplete download completion move preserves a conflicting file and can be retried" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "blocked");
+    const hash = &content.hex;
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("final"), .{ .download_path = world.path("temp") });
+    try daemon.settle();
+    try daemon.sm.pauseTorrent(hash);
+    try daemon.settle();
+    try content.write(world.tmp.dir, "temp");
+    try world.tmp.dir.makePath("final/blocked");
+    try world.tmp.dir.writeFile(.{ .sub_path = "final/blocked/2", .data = "unrelated" });
+
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    try daemon.sm.forceRecheck(hash);
+    try daemon.waitForStagedCompletion(content);
+    const blocked = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.@"error", blocked.state);
+    try testing.expect(blocked.error_msg != null);
+    try testing.expectEqualStrings(world.path("temp"), blocked.storage_path.?);
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "temp"));
+    try testing.expect(!world.exists("final/blocked/0"));
+    const marker = try world.tmp.dir.readFileAlloc(world.arena.allocator(), "final/blocked/2", file_size);
+    try testing.expectEqualStrings("unrelated", marker);
+
+    try daemon.sm.setLocation(hash, world.path("new"));
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.waitForStagedCompletion(content);
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(hash)).state);
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
+}
+
+test "an incomplete download completion move resumes after a crash between files" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "moving-stage");
+    const hash = &content.hex;
+    var daemon = try Daemon.start(&world);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("final"), .{ .download_path = world.path("temp") });
+    try daemon.settle();
+    try daemon.sm.pauseTorrent(hash);
+    try daemon.settle();
+    try content.write(world.tmp.dir, "temp");
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    try daemon.sm.forceRecheck(hash);
+
+    const start = nowMs();
+    while (!world.exists("final/moving-stage/0") and nowMs() - start < Daemon.patience_ms) try daemon.pass();
+    try testing.expect(world.exists("final/moving-stage/0"));
+    try testing.expect(world.exists("temp/moving-stage/2"));
+    daemon.kill();
+    const pending = try world.saved(content.info_hash);
+    try testing.expectEqualStrings(world.path("temp"), pending.save_path);
+    try testing.expectEqualStrings(world.path("final"), pending.move_target);
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const restored = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.seeding, restored.state);
+    try testing.expectEqualStrings(world.path("final"), restored.save_path);
+    try testing.expect(restored.storage_path == null);
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "final"));
+    try testing.expect(!world.exists("temp/moving-stage/2"));
+}
+
+test "two incomplete downloads cannot claim the same temporary file" {
+    var world = try World.init();
+    defer world.deinit();
+    const first = try Content.init(world.arena.allocator(), "same");
+    const other = try Content.initVariant(world.arena.allocator(), "same", "6:source5:other");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    _ = try daemon.sm.addTorrent(first.metainfo, world.path("first"), .{ .download_path = world.path("temp") });
+    try daemon.settle();
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("other"), .{ .download_path = world.path("temp") });
+    try daemon.settle();
+    const blocked = try daemon.sm.getStats(&other.hex);
+    try testing.expectEqual(.@"error", blocked.state);
+    try testing.expect(std.mem.find(u8, blocked.error_msg.?, "SharedDownloadPath") != null);
+    try testing.expectEqual(.downloading, (try daemon.sm.getStats(&first.hex)).state);
+    try testing.expect(!world.exists("other/same/0"));
+
+    try daemon.sm.removeTorrent(&first.hex);
+    try daemon.sm.resumeTorrent(&other.hex);
+    try daemon.settle();
+    const resumed = try daemon.sm.getStats(&other.hex);
+    try testing.expectEqual(.downloading, resumed.state);
+    try testing.expectEqualStrings(world.path("temp"), resumed.storage_path.?);
 }
 
 test "seeding time excludes pauses, checks and downtime when enforcing a limit" {
