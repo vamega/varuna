@@ -74,8 +74,6 @@ test "legacy synchronous HTTP module is not part of io root" {
 // cross-package namespace imports from `tests/` don't propagate test
 // discovery in Zig 0.15.2; only the in-package `_ = io;` path works.
 test {
-    const build_options = @import("build_options");
-
     _ = buffer_pools;
     _ = disk_failure;
     _ = disk_io;
@@ -84,6 +82,7 @@ test {
     _ = bound_socket;
     _ = dns;
     _ = dns.files;
+    _ = dns.varlink;
     _ = dns_custom.message;
     _ = dns_custom.resolv_conf;
     _ = dns_custom.cache;
@@ -91,10 +90,10 @@ test {
     _ = dns_custom.resolver;
     _ = @import("dns_threadpool.zig");
     // dns_cares.zig needs the c-ares library, which is only linked
-    // the include path when `-Ddns=c-ares`. Default build (threadpool)
+    // the include path for `-Ddns=c_ares` and `-Ddns=varlink`. Default build (threadpool)
     // would otherwise fail with "ares.h file not found". Gate the test
     // import to match.
-    if (build_options.dns_backend == .c_ares) {
+    if (dns.uses_cares) {
         _ = @import("dns_cares.zig");
         _ = @import("dns_cares_async_test.zig");
     }

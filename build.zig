@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     const dns_backend = b.option(
         DnsBackend,
         "dns",
-        "DNS resolver backend: 'threadpool' uses getaddrinfo on background threads (default), 'c_ares' drives c-ares through the IO backend, 'custom' uses the in-tree Zig-native resolver under src/io/dns_custom/",
+        "DNS resolver backend: 'threadpool' uses getaddrinfo on background threads (default), 'c_ares' drives c-ares through the IO backend, 'varlink' prefers systemd-resolved with c-ares fallback, 'custom' uses the in-tree Zig-native resolver under src/io/dns_custom/",
     ) orelse .threadpool;
 
     // ── IO backend selection ──────────────────────────────────
@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
     const cares_mode = b.option(
         enum { system, bundled },
         "cares",
-        "c-ares linking strategy (only used when -Ddns=c_ares): 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/",
+        "c-ares linking strategy (for -Ddns=c_ares or -Ddns=varlink): 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/",
     ) orelse .bundled;
 
     const tls_backend = b.option(
@@ -161,8 +161,8 @@ pub fn build(b: *std.Build) void {
     const http_bindings = llhttp_c.createModule();
     addLlhttp(varuna_mod, llhttp, http_bindings);
 
-    // ── c-ares linking (when dns=c_ares) ────────────────────
-    if (dns_backend == .c_ares) {
+    // ── c-ares linking (c_ares and varlink) ────────────────────
+    if (dns_backend == .c_ares or dns_backend == .varlink) {
         const cares_c = translateHeader(b, "cares", target, optimize);
         varuna_mod.addImport("cares_c", cares_c.createModule());
         switch (cares_mode) {
@@ -569,13 +569,13 @@ pub fn build(b: *std.Build) void {
 
     // ── c-ares DNS backend tests ─────────────────────────────
     // Also part of `test`, which runs every test of the active backend.
-    if (dns_backend == .c_ares) {
+    if (dns_backend == .c_ares or dns_backend == .varlink) {
         const dns_cares_tests = b.addTest(.{
             .root_module = varuna_mod,
             .filters = &.{"c-ares"},
         });
         const run_dns_cares_tests = b.addRunArtifact(dns_cares_tests);
-        const test_dns_cares_step = b.step("test-dns-cares", "Run focused c-ares DNS backend tests (needs -Ddns=c_ares)");
+        const test_dns_cares_step = b.step("test-dns-cares", "Run focused c-ares DNS backend tests (needs -Ddns=c_ares or -Ddns=varlink)");
         test_dns_cares_step.dependOn(&run_dns_cares_tests.step);
     }
 
@@ -2004,6 +2004,8 @@ const DnsBackend = enum {
     /// c-ares 1.34+ with socket operations on the shared IO backend.
     /// Requires libc-ares-dev (Debian/Ubuntu) or c-ares-devel (RHEL/Fedora).
     c_ares,
+    /// Linux systemd-resolved over Varlink, with bound c-ares fallback.
+    varlink,
     /// In-tree Zig-native resolver living under `src/io/dns_custom/`.
     /// Honors `network.bind_device` (closing the DNS leak the threadpool
     /// backend has, see `docs/custom-dns-design-round2.md` §1) and is

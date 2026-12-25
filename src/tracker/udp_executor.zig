@@ -302,7 +302,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         /// Daemon shutdown runs before the IO backend is destroyed.
         pub fn destroyAndDrainDns(self: *Self) void {
-            if (comptime build_options.dns_backend == .c_ares) {
+            if (comptime dns_mod.uses_cares) {
                 const drain = self.dns_resolver.holdForDrain();
                 self.destroy();
                 drain.wait();
@@ -342,7 +342,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         /// that have yet to start will use the new source.
         pub fn sourceChanged(self: *Self) void {
             self.conn_cache = .{};
-            if (comptime build_options.dns_backend == .c_ares) {
+            if (comptime dns_mod.uses_cares) {
                 self.dns_resolver.sourceChanged();
             } else {
                 self.dns_resolver.clearAll(self.allocator);
@@ -401,7 +401,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         // ── Tick (called from event loop) ────────────────────────
 
         pub fn tick(self: *Self) void {
-            if (comptime build_options.dns_backend == .c_ares) self.dns_resolver.tick();
+            if (comptime dns_mod.uses_cares) self.dns_resolver.tick();
             self.drainJobQueue();
             self.startJobs();
             self.checkTimeoutsAndRetransmit();

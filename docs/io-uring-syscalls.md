@@ -160,9 +160,10 @@ The daemon's HTTP and UDP executors select a resolver at build time.
 |---|---|---|
 | `-Ddns=threadpool` (default) | System `getaddrinfo` and NSS | Background threads report completion through an eventfd. Varuna cannot bind the resolver's sockets. |
 | `-Ddns=c_ares` | c-ares 1.34 or newer | Varuna drives bound UDP and TCP sockets and timers through the shared IO backend. |
+| `-Ddns=varlink` | systemd-resolved and c-ares | The IO backend reads the requested device index and drives a Unix socket. Missing services use the same c-ares adapter. |
 | `-Ddns=custom` | In-tree Zig resolver | Varuna drives DNS requests through the shared IO backend. The only fallback server is `127.0.0.53`. |
 
-With `-Ddns=c_ares`, the daemon initializes c-ares before the loop starts.
+With `-Ddns=c_ares` or [`-Ddns=varlink`](../progress-reports/2026-12-25-resolved-varlink.md), the daemon initializes c-ares before the loop starts.
 Both executors then use an in-memory view of `/etc/hosts` and resolver
 settings. Metadata checks follow symlinks. Opening, reading, checking and
 closing a changed file run through the same IO backend as DNS traffic.

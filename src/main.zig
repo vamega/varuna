@@ -280,7 +280,7 @@ fn runDaemonWithBackend(
         };
     }
 
-    const use_cares = comptime varuna.io.dns.backend_tag == .c_ares;
+    const use_cares = comptime varuna.io.dns.uses_cares;
     var dns_files = if (use_cares) try varuna.io.dns.files.FilesOf(IO).init(allocator, &shared_el.io) else {};
     defer if (use_cares) dns_files.deinit();
 
@@ -454,6 +454,11 @@ fn initCaresDns(session_manager: anytype, files: *const varuna.io.dns.files.Snap
     const udp = try session_manager.ensureUdpTrackerExecutor();
     http.dns_resolver.useFiles(files);
     udp.dns_resolver.useFiles(files);
+    if (comptime varuna.io.dns.backend_tag == .varlink) {
+        const address = varuna.io.dns.varlink.endpoint;
+        http.dns_resolver.preferVarlink(address);
+        udp.dns_resolver.preferVarlink(address);
+    }
 }
 
 /// Create the DHT persistence database, load persisted state, and create the

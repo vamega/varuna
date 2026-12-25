@@ -457,3 +457,234 @@ const Harness = struct {
         try outcome.expectIp();
     }
 };
+
+const files_mod = @import("dns_files.zig");
+const fs = @import("fs_compat");
+
+fn endpointFor(sub_path: []const u8) !net.Address {
+    var path: [100]u8 = undefined;
+    return net.Address.initUnix(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/resolved", .{sub_path}));
+}
+
+fn listenVarlink(endpoint: net.Address) !posix.fd_t {
+    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
+    errdefer posix.close(fd);
+    try posix.bind(fd, &endpoint.any, endpoint.getOsSockLen());
+    try posix.listen(fd, 8);
+    return fd;
+}
+
+/// Wait for one complete request without blocking either side of the test.
+fn readVarlink(h: *Harness, listener: posix.fd_t, name: []const u8, index: ?u32) !posix.fd_t {
+    var client: ?posix.fd_t = null;
+    errdefer if (client) |fd| posix.close(fd);
+    var buf: [1024]u8 = undefined;
+    var used: usize = 0;
+    const deadline = clock.monotonicMs() + 1250;
+    while (clock.monotonicMs() < deadline) {
+        try h.tick();
+        try testing.expect((try h.pop()) == null);
+        if (client == null) client = posix.accept(listener, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return err,
+        };
+        const fd = client.?;
+        const n = posix.recv(fd, buf[used..], 0) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return err,
+        };
+        if (n == 0) return error.IncompleteRequest;
+        used += n;
+        if (buf[used - 1] != 0) continue;
+        const Request = struct { method: []const u8, parameters: struct { name: []const u8, ifindex: ?u32 = null } };
+        const parsed = try std.json.parseFromSlice(Request, testing.allocator, buf[0 .. used - 1], .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("io.systemd.Resolve.ResolveHostname", parsed.value.method);
+        try testing.expectEqualStrings(name, parsed.value.parameters.name);
+        try testing.expectEqual(index, parsed.value.parameters.ifindex);
+        return fd;
+    }
+    return error.NoVarlinkRequest;
+}
+
+fn respondVarlink(h: *Harness, fd: posix.fd_t, response: []const u8, result: *Outcome) !void {
+    try testing.expectEqual(response.len, try posix.send(fd, response, posix.MSG.NOSIGNAL));
+    const deadline = clock.monotonicMs() + 1250;
+    while (result.calls == 0 and clock.monotonicMs() < deadline) {
+        try h.tick();
+        try testing.expect((try h.pop()) == null);
+    }
+    try testing.expectEqual(1, result.calls);
+}
+
+const native_reply = "{\"parameters\":{\"addresses\":[{\"family\":2,\"address\":[192,0,2,7]}]}}\x00";
+
+test "c-ares fallback probes Varlink again after an outage even for a cached name" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const endpoint = try endpointFor(&tmp.sub_path);
+    const files: files_mod.Snapshot = .{ .ready = true };
+    var h: Harness = undefined;
+    try h.init(null, 2500);
+    defer h.deinit();
+    h.resolver.state.config.clock = .simAtSecs(100);
+    h.resolver.useFiles(&files);
+    h.resolver.preferVarlink(endpoint);
+    var first: Outcome = .{};
+    _ = try h.lookup("outage.test", &first);
+    try h.answerFor(&first, "outage", .{ 127, 0, 0, 1 });
+    const cached = try h.resolver.resolveAsync("outage.test", 80, null, Outcome.done);
+    try testing.expect(cached == .resolved);
+    const listener = try listenVarlink(endpoint);
+    defer posix.close(listener);
+    h.resolver.state.config.clock.advanceSecs(5);
+    var second: Outcome = .{};
+    _ = try h.lookup("outage.test", &second);
+    const client = try readVarlink(&h, listener, "outage.test", null);
+    defer posix.close(client);
+    try respondVarlink(&h, client, native_reply, &second);
+    try second.expectIp();
+}
+
+test "c-ares Varlink scopes the original name and keeps negative and refused lookups private" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const endpoint = try endpointFor(&tmp.sub_path);
+    const listener = try listenVarlink(endpoint);
+    defer posix.close(listener);
+    const files: files_mod.Snapshot = .{ .ready = true, .settings = files_mod.Settings.parse("search external.test\n") };
+    var source = try Source.init("lo", null);
+    var h: Harness = undefined;
+    try h.init(&source, 2000);
+    defer h.deinit();
+    h.resolver.useFiles(&files);
+    h.resolver.preferVarlink(endpoint);
+    for ([_][]const u8{
+        "{\"error\":\"io.systemd.Resolve.DNSError\",\"parameters\":{\"rcode\":3}}\x00",
+        "{\"error\":\"io.systemd.Resolve.DNSSECValidationFailed\"}\x00",
+        "{bad frame}\x00",
+        native_reply,
+    }, 0..) |reply, i| {
+        var out: Outcome = .{};
+        _ = try h.lookup("private", &out);
+        const client = try readVarlink(&h, listener, "private", 1);
+        defer posix.close(client);
+        try respondVarlink(&h, client, reply, &out);
+        switch (i) {
+            0 => try testing.expect(out.result == .nx_domain),
+            1, 2 => try testing.expect(out.result == .failed),
+            3 => try out.expectIp(),
+            else => unreachable,
+        }
+    }
+}
+
+test "c-ares Varlink drops pending work on hosts reload, timeout, source switch and shutdown" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const endpoint = try endpointFor(&tmp.sub_path);
+    const listener = try listenVarlink(endpoint);
+    defer posix.close(listener);
+    var files: files_mod.Snapshot = .{ .ready = true };
+    defer files.hosts.deinit(testing.allocator);
+    var source = try Source.init(null, null);
+    var h: Harness = undefined;
+    try h.init(&source, 2000);
+    defer h.deinit();
+    h.resolver.state.config.clock = .simAtSecs(100);
+    h.resolver.useFiles(&files);
+    h.resolver.preferVarlink(endpoint);
+    var out: [5]Outcome = @splat(.{});
+    var hosts = "192.0.2.7 first.test\n".*;
+    for ([_][]const u8{ "first.test", "expired.test", "old.test", "cancel.test", "shutdown.test" }, 0..) |name, i| {
+        const job = try h.lookup(name, &out[i]);
+        const client = try readVarlink(&h, listener, name, null);
+        defer posix.close(client);
+        switch (i) {
+            0 => {
+                try files.hosts.addLines(testing.allocator, &hosts);
+                files.generation += 1;
+                h.resolver.tick();
+                try h.io.tick(1);
+                h.resolver.tick();
+                try out[i].expectIp();
+            },
+            1 => {
+                h.resolver.state.config.clock.advanceSecs(2);
+                h.resolver.tick();
+                try testing.expectEqual(error.DnsTimeout, out[i].result.failed);
+            },
+            2 => {
+                source.generation += 1;
+                h.resolver.sourceChanged();
+                h.resolver.tick();
+                try testing.expectEqual(error.NetworkInterfaceChanged, out[i].result.failed);
+            },
+            3 => {
+                job.destroy();
+                try h.io.tick(0);
+                h.resolver.tick();
+                try testing.expectEqual(0, out[i].calls);
+            },
+            // Shutdown will drain the pending receive.
+            4 => {},
+            else => unreachable,
+        }
+        try testing.expect((try h.pop()) == null);
+    }
+}
+
+test "c-ares fallback keeps an explicit source IP even when Varlink is listening" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const endpoint = try endpointFor(&tmp.sub_path);
+    const listener = try listenVarlink(endpoint);
+    defer posix.close(listener);
+    const files: files_mod.Snapshot = .{ .ready = true };
+    var source = try Source.init(null, "127.0.0.2");
+    var h: Harness = undefined;
+    try h.init(&source, 2000);
+    defer h.deinit();
+    h.resolver.useFiles(&files);
+    h.resolver.preferVarlink(endpoint);
+    var out: Outcome = .{};
+    _ = try h.lookup("bound.test.", &out);
+    try h.answerFor(&out, "bound", .{ 127, 0, 0, 2 });
+    try testing.expectError(error.WouldBlock, posix.accept(listener, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC));
+}
+
+test "c-ares Varlink cancellation drains even when a socket callback runs inline" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const SimResolver = cares.ResolverOf(SimIO);
+    const Sink = struct {
+        fn unexpected(_: ?*anyopaque, _: *SimResolver.ResolveJob, _: cares.ResolveResult) void {
+            @panic("a canceled Varlink lookup returned an answer");
+        }
+    };
+    const files: files_mod.Snapshot = .{ .ready = true };
+    for (0..12) |seed| {
+        var io = try SimIO.init(testing.allocator, .{
+            .seed = seed,
+            .hostility = .{ .inline_callback = 1 },
+            .max_ops_per_tick = 1,
+        });
+        defer io.deinit();
+        const pair = try io.createSocketpair();
+        defer io.closeSocket(pair[1]);
+        try io.enqueueSocketResult(pair[0]);
+        var resolver = try SimResolver.init(testing.allocator, &io, .{ .clock = .simAtSecs(100) });
+        const drain = resolver.holdForDrain();
+        defer {
+            resolver.deinit(testing.allocator);
+            drain.wait();
+            testing.expectEqual(0, io.open_fds.count()) catch @panic("Varlink socket escaped cancellation");
+        }
+        resolver.useFiles(&files);
+        resolver.preferVarlink(@import("dns_varlink.zig").endpoint);
+        const result = try resolver.resolveAsync("private.test", 443, null, Sink.unexpected);
+        try testing.expect(result == .pending);
+        for (0..seed) |_| try io.tick(0);
+        result.pending.destroy();
+        resolver.tick();
+    }
+}

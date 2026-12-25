@@ -276,3 +276,55 @@ test "DNS search queries try the bare name exactly once at the ndots boundary" {
         }
     }.property);
 }
+
+test "DNS Varlink emits a single framed request that preserves the name and interface" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const name = try tc.draw(inputs.Text{ .max = 255 });
+            const index = try tc.draw(gen.integers(u32, .{ .min = 1, .max = std.math.maxInt(i32) }));
+            try harness.call(tc, max_bytes, check, .{ tc, name, index });
+        }
+
+        fn check(a: Allocator, tc: *TestCase, name: []const u8, index: u32) !void {
+            const vl = varuna.io.dns.varlink;
+            var buf: [2048]u8 = undefined;
+            const wire = vl.writeRequest(&buf, name, index) catch |err| {
+                if (err == error.InvalidDnsHostname and !std.unicode.utf8ValidateSlice(name)) return;
+                return err;
+            };
+            try tc.expectEqual(@as(usize, 1), std.mem.countScalar(u8, wire, 0));
+            try tc.expectEqual(@as(u8, 0), wire[wire.len - 1]);
+            const Frame = struct { method: []const u8, parameters: struct { name: []const u8, ifindex: u32 } };
+            const frame = try std.json.parseFromSlice(Frame, a, wire[0 .. wire.len - 1], .{});
+            defer frame.deinit();
+            try tc.expectEqualSlices(u8, "io.systemd.Resolve.ResolveHostname", frame.value.method);
+            try tc.expectEqualSlices(u8, name, frame.value.parameters.name);
+            try tc.expectEqual(index, frame.value.parameters.ifindex);
+        }
+    }.property);
+}
+
+test "DNS Varlink never returns a different link and preserves every address octet" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const index = try tc.draw(gen.integers(u16, .{ .min = 1 }));
+            const ip = try tc.draw(gen.integers(u32, .{}));
+            const port = try tc.draw(gen.integers(u16, .{}));
+            const text = try tc.draw(inputs.Text{});
+            try harness.call(tc, max_bytes, check, .{ index, ip, port, text });
+        }
+
+        fn check(a: Allocator, index: u16, ip: u32, port: u16, text: []const u8) !void {
+            const vl = varuna.io.dns.varlink;
+            _ = vl.parseReply(a, text, port, index) catch |err| if (err == error.OutOfMemory) return err;
+            const octets = std.mem.asBytes(&ip);
+            var buf: [256]u8 = undefined;
+            const packet = try std.fmt.bufPrint(&buf,
+                \\{{"parameters":{{"addresses":[{{"ifindex":{d},"family":2,"address":[{d},{d},{d},{d}]}}]}}}}
+            , .{ index, octets[0], octets[1], octets[2], octets[3] });
+            const reply = try vl.parseReply(a, packet, port, index);
+            try std.testing.expect(reply == .resolved and reply.resolved.eql(.initIp4(octets.*, port)));
+            try std.testing.expect((try vl.parseReply(a, packet, port, @as(u32, index) + 1)) == .failed);
+        }
+    }.property);
+}

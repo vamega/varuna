@@ -17,6 +17,8 @@ const StatusLog = @import("../runtime/status_log.zig");
 /// compile-time skip backend-specific assertions without importing the private
 /// build-options module directly.
 pub const backend_tag = build_options.dns_backend;
+pub const uses_cares = backend_tag == .c_ares or backend_tag == .varlink;
+pub const varlink = @import("dns_varlink.zig");
 
 fn needsBindingWarning(resolver: @TypeOf(backend_tag), source: *const bound_socket.Source) bool {
     return resolver == .threadpool and source.isSet();
@@ -49,14 +51,14 @@ pub const dns_custom = struct {
 };
 
 pub const files = @import("dns_files.zig");
-pub const cares_async = if (backend_tag == .c_ares) @import("dns_cares_async.zig") else struct {};
+pub const cares_async = if (uses_cares) @import("dns_cares_async.zig") else struct {};
 
 /// Both daemon executors use the same resolver and job types.
 pub fn ExecutorResolverOf(comptime IO: type) type {
     return switch (backend_tag) {
         .threadpool => DnsResolver,
         .custom => dns_custom.resolver.DnsResolverOf(IO),
-        .c_ares => cares_async.ResolverOf(IO),
+        .c_ares, .varlink => cares_async.ResolverOf(IO),
     };
 }
 
@@ -64,7 +66,7 @@ pub fn initExecutorResolver(comptime IO: type, allocator: std.mem.Allocator, io:
     const Resolver = ExecutorResolverOf(IO);
     return switch (backend_tag) {
         .threadpool => Resolver.init(allocator, .{ .source = config.source }),
-        .c_ares => Resolver.init(allocator, io, .{ .servers = config.dns_servers, .source = config.source }),
+        .c_ares, .varlink => Resolver.init(allocator, io, .{ .servers = config.dns_servers, .source = config.source }),
         .custom => Resolver.init(allocator, io, .{
             .servers = config.dns_servers,
             .source = config.source,
@@ -75,12 +77,12 @@ pub fn initExecutorResolver(comptime IO: type, allocator: std.mem.Allocator, io:
 
 /// Simulations seed answers without making requests to the host's resolver.
 pub fn executorCacheForTest(resolver: anytype) *dns_custom.cache.Cache {
-    if (backend_tag == .c_ares) return &resolver.state.cache;
+    if (uses_cares) return &resolver.state.cache;
     return &resolver.cache;
 }
 
 const backend = switch (build_options.dns_backend) {
-    .c_ares => @import("dns_cares.zig"),
+    .c_ares, .varlink => @import("dns_cares.zig"),
     // `.custom` keeps the legacy public `DnsResolver` facade on the
     // threadpool implementation for existing non-executor callers. The daemon
     // HTTP/UDP tracker executors opt into `dns_custom.resolver.DnsResolverOf`

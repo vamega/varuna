@@ -204,6 +204,16 @@ pub const Opening = struct {
     }
 };
 
+/// A local Unix stream has no IP source. A resolver using this socket
+/// must send the selected interface index in its request to the service.
+pub fn openUnix(io: anytype, c: *ifc.Completion, userdata: ?*anyopaque, callback: ifc.Callback) !void {
+    try io.socket(.{
+        .domain = posix.AF.UNIX,
+        .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
+        .protocol = 0,
+    }, c, userdata, callback);
+}
+
 /// Make a socket and bind it. `callback` gets the result of a `socket`
 /// operation, as from `io.socket`: a socket that is ready to connect or to
 /// listen, or the reason why there is none.

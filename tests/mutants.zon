@@ -3,6 +3,24 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "varlink-downgrades-nxdomain",
+        .file = "src/io/dns_varlink.zig",
+        .old = "reply.parameters.?.rcode == 3) return .nx_domain;",
+        .new = "reply.parameters.?.rcode == 3) return .unavailable;",
+    },
+    .{
+        .name = "varlink-accepts-wrong-link",
+        .file = "src/io/dns_varlink.zig",
+        .old = "index != 0 and index != want",
+        .new = "index != 0 and index == want",
+    },
+    .{
+        .name = "varlink-downgrades-partial-reply",
+        .file = "src/io/dns_varlink.zig",
+        .old = "if (n == 0) return if (self.offset == 0) .unavailable else error.InvalidVarlinkReply;",
+        .new = "if (n == 0) return .unavailable;",
+    },
+    .{
         .name = "sim-tracker-answers-fragment",
         .file = "tests/sim_executors_test.zig",
         .old = "if (std.mem.find(u8, request, \"\\r\\n\\r\\n\") == null)",

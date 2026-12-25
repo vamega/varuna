@@ -49,6 +49,8 @@ pub fn ResolverOf(comptime IO: type) type {
             result: ?ResolveResult = null,
             ttl: u32 = 0,
             cares_pending: bool = false,
+            varlink: ?*dns.varlink.Request = null,
+            tried_varlink: bool = false,
             candidate: usize = 0,
             local: bool = false,
             abandoned: bool = false,
@@ -123,6 +125,14 @@ pub fn ResolverOf(comptime IO: type) type {
             self.state.files = files;
         }
 
+        /// Only daemon executors enable the native service. Standalone
+        /// callers and simulations can supply their own resolver instead.
+        pub fn preferVarlink(self: *Self, endpoint: net.Address) void {
+            std.debug.assert(self.state.jobs == null and self.state.files != null);
+            std.debug.assert(endpoint.any.family == posix.AF.UNIX);
+            self.state.varlink_endpoint = endpoint;
+        }
+
         pub fn deinit(self: *Self, _: std.mem.Allocator) void {
             const state = self.state;
             state.stopping = true;
@@ -183,7 +193,9 @@ pub fn ResolverOf(comptime IO: type) type {
                     if (files.hosts.lookup(host, port, state.config.source)) |address| return .{ .resolved = address };
                 }
             }
-            if (state.cache.get(host, state.config.clock.now())) |entry| {
+            // After a service outage, re-probe even if an old fallback
+            // answer is cached. Native answers have no TTL in this API.
+            if (!state.shouldProbe()) if (state.cache.get(host, state.config.clock.now())) |entry| {
                 if (entry == .negative) return switch (entry.negative.reason) {
                     .nx_domain => .nx_domain,
                     .server_failure, .no_answer => .{ .failed = error.DnsResolutionFailed },
@@ -191,7 +203,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 var address = entry.positive.address;
                 address.setPort(port);
                 return .{ .resolved = address };
-            }
+            };
             if (!state.canUseRingSockets()) return .{ .failed = error.DnsRingSocketOperationUnavailable };
             if (state.jobs_count >= State.max_jobs) return error.DnsBusy;
             if (state.channel == null) return error.DnsResolutionFailed;
@@ -250,6 +262,8 @@ pub fn ResolverOf(comptime IO: type) type {
             source_generation: u64,
             files: ?*const dns.files.Snapshot = null,
             generation: ?u64 = null,
+            varlink_endpoint: ?net.Address = null,
+            retry_varlink_at: i64 = 0,
             config_error: ?anyerror = null,
             channel: ?*c.ares_channel_t = null,
             cache: cache.Cache = .init(cache.Cache.default_capacity),
@@ -299,6 +313,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 const files = state.files orelse return;
                 if (state.stopping or !files.ready or state.generation == files.generation) return;
                 state.generation = files.generation;
+                state.retry_varlink_at = 0;
                 state.cache.clearAll(state.allocator);
                 // Cancel before updating servers. A late response from the old
                 // network must neither reach a caller nor repopulate the cache.
@@ -308,6 +323,7 @@ pub fn ResolverOf(comptime IO: type) type {
                     if (item.abandoned or item.notified) continue;
                     item.result = null;
                     item.candidate = 0;
+                    item.tried_varlink = false;
                     item.local = false;
                     item.ttl = 0;
                 }
@@ -320,6 +336,44 @@ pub fn ResolverOf(comptime IO: type) type {
                     setServers(channel, if (servers.empty()) &loopback else servers.slice()) catch |err| {
                         state.config_error = err;
                     };
+                }
+            }
+
+            fn shouldProbe(state: *const State) bool {
+                if (state.varlink_endpoint == null) return false;
+                // ResolveHostname accepts a link but cannot enforce a source IP.
+                if (state.config.source) |source| if (source.address != null) return false;
+                return state.config.clock.monotonicMs() >= state.retry_varlink_at;
+            }
+
+            fn wakeVarlink(ctx: *anyopaque) void {
+                const state: *State = @ptrCast(@alignCast(ctx));
+                state.drive();
+            }
+
+            fn pollVarlink(state: *State, job: *ResolveJob) void {
+                const req = job.varlink.?;
+                const cancel = job.abandoned or job.result != null or !job.tried_varlink;
+                const native = req.poll(state.io, state.allocator, state.varlink_endpoint.?, job.host[0..job.host_len], job.port, cancel) orelse return;
+                job.varlink = null;
+                state.allocator.destroy(req);
+                if (cancel) return;
+                if (state.retry_varlink_at != 0 and native != .unavailable) {
+                    state.retry_varlink_at = 0;
+                    state.cache.clearAll(state.allocator);
+                }
+                switch (native) {
+                    .unavailable => {
+                        // Reuse the original job, including its deadline and
+                        // binding. Future requests periodically retry the service.
+                        state.retry_varlink_at = state.config.clock.monotonicMs() + 5000;
+                    },
+                    .resolved => |address| {
+                        job.local = true;
+                        job.result = .{ .resolved = address };
+                    },
+                    .nx_domain => job.result = .nx_domain,
+                    .failed => |err| job.result = .{ .failed = err },
                 }
             }
 
@@ -347,6 +401,26 @@ pub fn ResolverOf(comptime IO: type) type {
                         job.result = .nx_domain;
                         return;
                     }
+                    // Give resolved the original name. It owns per-link
+                    // search domains and split DNS routing, including .local.
+                    if (!job.tried_varlink) {
+                        job.tried_varlink = true;
+                        if (state.shouldProbe()) {
+                            const req = state.allocator.create(dns.varlink.Request) catch |err| {
+                                job.result = .{ .failed = err };
+                                return;
+                            };
+                            const device = if (state.config.source) |source| source.device else null;
+                            req.init(device, state, wakeVarlink) catch |err| {
+                                state.allocator.destroy(req);
+                                job.result = .{ .failed = err };
+                                return;
+                            };
+                            job.varlink = req;
+                            state.pollVarlink(job);
+                            return;
+                        }
+                    }
                     if (state.config_error) |err| {
                         job.result = .{ .failed = err };
                         return;
@@ -372,6 +446,7 @@ pub fn ResolverOf(comptime IO: type) type {
             }
 
             fn resetSource(state: *State) void {
+                state.retry_varlink_at = 0;
                 state.source_generation = if (state.config.source) |source| source.generation else 0;
                 state.cache.clearAll(state.allocator);
                 var job = state.jobs;
@@ -415,7 +490,7 @@ pub fn ResolverOf(comptime IO: type) type {
             }
 
             fn isDrained(state: *const State) bool {
-                return state.sockets == null and !state.timer_pending and !state.timer_cancel_pending;
+                return state.jobs == null and state.sockets == null and !state.timer_pending and !state.timer_cancel_pending;
             }
 
             fn driveOnce(state: *State) void {
@@ -425,9 +500,10 @@ pub fn ResolverOf(comptime IO: type) type {
                 const now = state.config.clock.monotonicMs();
                 var job = state.jobs;
                 while (job) |item| : (job = item.next) {
-                    if (item.abandoned or item.notified) continue;
                     if (item.result == null and now >= item.expires_at) item.result = .{ .failed = error.DnsTimeout };
-                    if (item.result == null and !item.cares_pending) state.startCandidate(item);
+                    if (item.varlink != null) state.pollVarlink(item);
+                    if (item.abandoned or item.notified) continue;
+                    if (item.result == null and !item.cares_pending and item.varlink == null) state.startCandidate(item);
                     if (item.result == null)
                         next_deadline = @min(next_deadline orelse item.expires_at, item.expires_at);
                 }
@@ -468,7 +544,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 if (!state.delivering) {
                     var job_link = &state.jobs;
                     while (job_link.*) |item| {
-                        if (item.abandoned and !item.cares_pending) {
+                        if (item.abandoned and !item.cares_pending and item.varlink == null) {
                             job_link.* = item.next;
                             state.allocator.destroy(item);
                             state.jobs_count -= 1;

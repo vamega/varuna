@@ -15,6 +15,15 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-25 Use Varlink for optional systemd-resolved lookups
+
+The [Varlink backend](progress-reports/2026-12-25-resolved-varlink.md)
+can pass a link index while keeping all Unix socket operations on the ring.
+It leaves search and split DNS routing to resolved. Only loss of the local
+service or a missing method permits retrying a native request through
+c-ares. A negative answer or policy error must never trigger an independent
+lookup. A source IP requires bound c-ares sockets from the start.
+
 ### 2026-12-25 Drive c-ares DNS through the event loop
 
 The opt-in [c-ares adapter](progress-reports/2026-12-25-cares-uring.md) gives

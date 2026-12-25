@@ -55,6 +55,7 @@ Each works alone, and both work together.
 | HTTP and HTTPS trackers, web seeds, torrents added by URL | yes | yes |
 | UDP trackers | yes | yes |
 | Names of trackers, web seeds and DHT nodes, `-Ddns=c_ares` or `-Ddns=custom` | yes | yes |
+| The same names, `-Ddns=varlink` | link index for resolved, device binding for fallback | bound c-ares |
 | The same names, `-Ddns=threadpool` (the default) | **no** | **no** |
 | WebAPI | no | no |
 
@@ -76,7 +77,16 @@ trigger the warning. Authenticated clients can read it through the
 binding adds a later informational entry and leaves the original warning in
 the history.
 
-To have Varuna bind its DNS sockets, choose a resolver at build time.
+Choose a resolver at build time to control DNS routing.
+
+- `zig build -Ddns=varlink -Dcares=system` prefers systemd-resolved on Linux.
+  With no binding, resolved chooses the links. With `bind_device` alone,
+  Varuna sends that device's current interface index. If Varuna cannot read
+  the index, it uses c-ares bound to that device. With `bind_address` set,
+  it always uses bound c-ares because resolved cannot select an exact source
+  IP. If the [native service](../progress-reports/2026-12-25-resolved-varlink.md)
+  is missing, Varuna uses c-ares and retries the service on a lookup after
+  five seconds. A negative answer, policy error, or timeout ends the lookup.
 
 - `zig build -Ddns=c_ares -Dcares=system` uses the c-ares library in the Nix
   development shell. Omit `-Dcares=system` to use an initialized `vendor/c-ares`.
@@ -88,9 +98,17 @@ To have Varuna bind its DNS sockets, choose a resolver at build time.
 - `zig build -Ddns=custom` uses Varuna's built-in resolver. If no usable DNS
   server is configured, it tries only the local stub at `127.0.0.53`.
 
-Use a DNS server reachable through the selected interface, such as your VPN
-provider's DNS server. A local stub resolver at `127.0.0.53` listens on
-loopback and may be unreachable through `wg0`.
+The systemd-resolved stub at `127.0.0.53` applies
+[split DNS routing](https://www.freedesktop.org/software/systemd/man/latest/systemd-resolved.service.html).
+For example, `~corp.example` on the VPN routes `tracker.corp.example` to
+that link's DNS servers. Equally specific matches can query several links.
+A normal DNS request to the stub cannot specify a link. Binding the client
+socket to `wg0` may make the loopback stub unreachable.
+
+For strict VPN routing, configure a DNS server reachable through the VPN
+for c-ares, including fallback. Varuna controls its own sockets. The system
+resolver controls its upstream traffic. A list of upstream addresses in
+`/etc/resolv.conf` alone does not convey split DNS rules.
 
 ### Rules
 

@@ -58,6 +58,8 @@ These commands build `varuna` first and then run it under the selected tool. Pas
   Traces daemons in a real transfer and fails on a file or network call outside `io_uring`, with its stack. The exceptions are a table in `src/automation/syscall_policy.zig`.
 - `zig build test-syscalls -Ddns=c_ares -Dcares=system`
   Audits the c-ares build, including its startup file reads. The transfer uses numeric addresses. Run `zig build test-dns-cares -Ddns=c_ares -Dcares=system` for loopback nameserver, timeout, TCP fallback and file reload tests.
+- `zig build test-dns-cares -Ddns=varlink -Dcares=system`
+  Exercises the native resolver and c-ares fallback against local fixtures, including a stalled service, link selection and recovery. See [Varlink verification](../progress-reports/2026-12-25-resolved-varlink.md).
 - `zig build perf-stat -- banner`
   Writes `perf stat` counters to `perf/output/perf-stat.txt`.
 - `zig build perf-record -- banner`

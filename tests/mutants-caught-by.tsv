@@ -600,6 +600,9 @@ v2-pieces-of-any-length	src.root	torrent.metainfo.test.a v2 piece is a power of 
 v2-root-of-a-short-tree	tests.properties.all	torrents.test.the v2 hashes of a torrent that we make are those of its pieces
 v2-torrent-named-by-sha1	src.root	torrent.metainfo.test.parse pure v2 torrent
 v2-zero-root-accepted	src.root	torrent.file_tree.test.a file tree whose names cannot be files is refused
+varlink-accepts-wrong-link	src.root	io.dns_varlink.test.c-ares Varlink rejects malformed frames and picks the requested interface
+varlink-downgrades-nxdomain	src.root	io.dns_varlink.test.c-ares fallback distinguishes an absent Varlink method from a resolver refusal
+varlink-downgrades-partial-reply	src.root	io.dns_varlink.test.c-ares Varlink handles short stream completions and never downgrades partial replies
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 waiting-recheck-never-reads	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass

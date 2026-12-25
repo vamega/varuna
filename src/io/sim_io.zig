@@ -2939,6 +2939,9 @@ pub const SimIO = struct {
         if (self.slotForFd(op.fd)) |slot| {
             if (self.partnerOf(slot) != null) return; // one half of a socketpair
         }
+        // Script a local service with a prepared socketpair. A Unix
+        // pathname cannot match an IP listener or supply a port.
+        if (op.addr.any.family == posix.AF.UNIX) return error.FileNotFound;
         const listener = self.findBound(op.addr, false) orelse
             return if (self.has_network) error.ConnectionRefused else {};
 

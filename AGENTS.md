@@ -50,7 +50,7 @@ Use `mise` for pinned tools in `mise.toml`:
 
 Required local setup:
 - SQLite dev package: `libsqlite3-dev` on Ubuntu/Debian
-- c-ares dev package (`libc-ares-dev`) when using `-Ddns=c_ares -Dcares=system`
+- c-ares dev package (`libc-ares-dev`) for `-Dcares=system` with `-Ddns=c_ares` or `-Ddns=varlink`
 - BoringSSL package when using `-Dtls=system_boringssl`; otherwise initialize `vendor/boringssl`
 - Nix default dev shell (`nix develop`) includes the normal build/test harness tools: SQLite, c-ares, BoringSSL, liburing, opentracker, Python, curl, diffutils (`cmp`), pkg-config, and git
 - Nix terminal client dev shell (`nix develop .#tui`) adds `rsvg-convert` and fonts for pictures of `varuna-tui`
@@ -195,11 +195,12 @@ Allowed daemon exceptions (background threads only):
 - `uname` for runtime probing
 - sd_notify (`src/daemon/systemd.zig`) -- one-shot AF_UNIX `connect`/`write` to the `$NOTIFY_SOCKET` for `READY=1` / `STOPPING=1`. Best-effort startup/shutdown notification, not on any hot path.
 
-With `-Ddns=c_ares`, the daemon initializes both c-ares channels before the
+With `-Ddns=c_ares` or `-Ddns=varlink`, the daemon initializes both c-ares channels before the
 event loop runs. Only channel initialization may read system resolver
 configuration directly. Live reads of `/etc/hosts` and `/etc/resolv.conf`
 use the shared IO backend.
-See [c-ares DNS socket adapter](progress-reports/2026-12-25-cares-uring.md).
+See the [c-ares DNS socket adapter](progress-reports/2026-12-25-cares-uring.md)
+and [systemd-resolved Varlink backend](progress-reports/2026-12-25-resolved-varlink.md).
 
 **Do not spawn background threads for I/O.** If something needs to happen concurrently, submit it as io_uring SQEs. Background threads are only for CPU-bound work (hashing) and APIs that cannot use io_uring (SQLite, DNS without c-ares). The multi-tracker announce thread pool and the `startWorker` blocking-I/O patterns are known violations being removed.
 
