@@ -141,7 +141,7 @@ fn runDaemonWithSelectedBackend(
 fn runDaemonWithBackend(
     comptime IO: type,
     allocator: std.mem.Allocator,
-    cfg: varuna.config.Config,
+    file_cfg: varuna.config.Config,
     stdout: *std.Io.Writer,
 ) !void {
     const EventLoop = varuna.io.event_loop.EventLoopOf(IO);
@@ -150,6 +150,27 @@ fn runDaemonWithBackend(
     // The event loop starts threads, which must not take the signals that
     // `installSignalFd` waits for.
     varuna.io.signal.blockSignals();
+
+    var resume_db_buf: [1024]u8 = undefined;
+    const resume_db_path = resolveDbPath(&resume_db_buf, file_cfg.storage.resume_db, "resume.db") catch |err| {
+        std.log.err("no place for the resume DB: {t}. Set storage.resume_db, or set it to \":memory:\" to keep nothing", .{err});
+        return err;
+    };
+
+    var preferences_arena = std.heap.ArenaAllocator.init(allocator);
+    defer preferences_arena.deinit();
+    const saved = loadSavedPreferences(preferences_arena.allocator(), resume_db_path) catch |err| {
+        std.log.err("cannot use the resume DB {s}: {s}", .{
+            std.mem.span(resume_db_path),
+            if (err == error.SqliteSchemaTooNew) "a newer varuna has written it" else @errorName(err),
+        });
+        return err;
+    };
+    var cfg = file_cfg;
+    cfg.applySavedPreferences(saved) catch |err| {
+        std.log.err("cannot apply saved preferences in {s}: {t}", .{ std.mem.span(resume_db_path), err });
+        return err;
+    };
 
     // Shared event loop for all torrents (single-threaded I/O).
     // Heap-allocated because EventLoop is very large (peers array, torrent
@@ -177,14 +198,6 @@ fn runDaemonWithBackend(
         try stdout.print("warning: signalfd setup failed ({s}), falling back to signal handler\n", .{@errorName(err)});
         try stdout.flush();
         varuna.io.signal.unblockSignals();
-    };
-
-    // Resolve resume DB path (config override or default XDG location)
-    var resume_db_buf: [1024]u8 = undefined;
-    const resume_db_path = resolveDbPath(&resume_db_buf, cfg.storage.resume_db, "resume.db") catch |err| {
-        // Without it every torrent would be gone after the next restart.
-        std.log.err("no place for the resume DB: {t}. Set storage.resume_db, or set it to \":memory:\" to keep nothing", .{err});
-        return err;
     };
 
     shared_el.source = varuna.io.bound_socket.Source.init(cfg.network.bind_device, cfg.network.bind_address) catch |err| {
@@ -253,7 +266,7 @@ fn runDaemonWithBackend(
     };
     shared_el.utp_preallocate_packet_pool = transport_disp.toEnableUtp();
 
-    var dht_state = try initDht(allocator, shared_el, cfg, stdout);
+    var dht_state = try initDht(allocator, shared_el, cfg, file_cfg.network.dht, stdout);
     defer dht_state.deinit(allocator);
 
     // Start the shared UDP socket (used by both DHT and uTP). This must happen
@@ -270,6 +283,8 @@ fn runDaemonWithBackend(
     // Session manager
     var session_manager = initSessionManager(IO, allocator, shared_el, cfg, resume_db_path);
     defer session_manager.deinit();
+    session_manager.preference_origins.toml = file_cfg.configuredPreferences();
+    session_manager.noteRestoredPreferences(saved);
     restoreState(&session_manager) catch |err| {
         // Without the database the torrents would seem to be gone, and adding
         // them again would download them again.
@@ -432,6 +447,7 @@ fn initDht(
     allocator: std.mem.Allocator,
     shared_el: anytype,
     cfg: varuna.config.Config,
+    dht_configured: bool,
     stdout: *std.Io.Writer,
 ) !DhtState {
     var state = DhtState{};
@@ -471,13 +487,16 @@ fn initDht(
         break :blk varuna.dht.node_id.generateRandom(&shared_el.random);
     };
 
-    if (cfg.network.dht) {
+    // Keep the engine available when an API override turns it off.
+    if (cfg.network.dht or dht_configured) {
         const engine = varuna.dht.DhtEngine.create(allocator, &shared_el.random, dht_node_id) catch |err| {
             try stdout.print("warning: failed to create DHT engine: {s}\n", .{@errorName(err)});
             try stdout.flush();
             return state;
         };
         state.engine = engine;
+        engine.enabled = cfg.network.dht;
+        engine.listen_port = shared_el.port;
         engine.max_packets_per_second = cfg.network.dht_max_packets_per_second;
 
         // Load persisted routing table nodes — skip slow bootstrap if we have enough
@@ -518,6 +537,8 @@ fn initSessionManager(
     sm.default_announce_interval = cfg.network.default_announce_interval;
     sm.min_announce_interval = cfg.network.min_announce_interval;
     if (cfg.storage.data_dir) |dir| sm.default_save_path = dir;
+    sm.temp_path = cfg.storage.temp_path;
+    sm.temp_path_enabled = cfg.storage.temp_path_enabled;
     // Apply queue config from TOML
     sm.queue_manager.config = .{
         .enabled = cfg.daemon.queueing_enabled,
@@ -533,6 +554,12 @@ fn initSessionManager(
     sm.max_seeding_time_enabled = cfg.daemon.max_seeding_time_enabled;
     sm.max_seeding_time = cfg.daemon.max_seeding_time;
     return sm;
+}
+
+fn loadSavedPreferences(arena: std.mem.Allocator, path: [*:0]const u8) !varuna.daemon.preferences.Update {
+    var store = try varuna.storage.torrent_store.TorrentStore.open(path);
+    defer store.close();
+    return store.loadPreferences(arena);
 }
 
 fn restoreState(session_manager: anytype) !void {

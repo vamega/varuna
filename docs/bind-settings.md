@@ -2,6 +2,14 @@
 
 Torrents and the WebAPI have settings of their own. Neither changes the other.
 
+Set the incoming peer port with `network.port`. The older `network.port_min`
+alias must agree if both are present. A WebAPI change to `listen_port` or
+`current_network_interface` takes effect live and overrides TOML on restart
+with a persistent resume database. A forwarded port must also be mapped by
+the VPN or container host. Varuna does not change that mapping. With socket
+activation, change the peer listener in the systemd socket unit. See the
+[rebind and rollback behavior](../progress-reports/2026-12-25-live-peer-network.md).
+
 | | Interfaces | Addresses |
 | --- | --- | --- |
 | Torrents | `network.bind_device` | `network.bind_address` |
@@ -20,8 +28,9 @@ bind_device = "wg0"
 
 ## Torrents
 
-Set `bind_device` or `bind_address` to send all torrent traffic through a VPN. What cannot be sent that way
-is not sent at all: varuna never goes back to the default address.
+Set `bind_device` to route torrent connections through a VPN. Varuna stops
+those connections if it cannot use the selected interface. By default the
+operating system still decides where [DNS lookups](#dns) go.
 
 ```toml
 [network]
@@ -51,13 +60,31 @@ Each works alone, and both work together.
 
 varuna has no local service discovery.
 
-**DNS.** By default the C library looks up the names. It makes its own sockets, or
-asks a service such as systemd-resolved, so varuna cannot bind them. Your DNS
-server then sees the names of your trackers, but nothing about the torrents, and
-the trackers do not see your address. The daemon warns about this when it starts.
-Build with `-Ddns=c_ares` to bind these lookups too, or make the VPN the DNS server
-of the machine. A server on this machine (`127.0.0.53`) cannot be reached through
-`bind_device`.
+### DNS
+
+The default build uses the system resolver (`getaddrinfo`). For example, a
+connection to `tracker.example` can go through `wg0` while the lookup of
+`tracker.example` goes to the DNS server on your home network. The system
+may already route DNS through your VPN, but Varuna cannot enforce that choice.
+
+With this resolver, Varuna logs a warning at startup if `network.bind_device`
+or `network.bind_address` is set, including settings restored from the WebAPI.
+It also warns after a successful change to `current_network_interface` if a
+torrent binding is still in effect. WebAPI listener settings alone do not
+trigger the warning. Authenticated clients can read it through the
+[qBittorrent main log](api-compatibility.md#log). Removing the last torrent
+binding adds a later informational entry and leaves the original warning in
+the history.
+
+To have Varuna bind its DNS sockets, choose a resolver at build time.
+
+- `zig build -Ddns=c_ares -Dcares=system` uses the c-ares library in the Nix
+  development shell. Omit `-Dcares=system` to use an initialized `vendor/c-ares`.
+- `zig build -Ddns=custom` uses Varuna's built-in resolver.
+
+Use a DNS server reachable through the selected interface, such as your VPN
+provider's DNS server. A local stub resolver at `127.0.0.53` listens on
+loopback and may be unreachable through `wg0`.
 
 ### Rules
 
@@ -69,7 +96,7 @@ of the machine. A server on this machine (`127.0.0.53`) cannot be reached throug
 - **Something that is no address, or no name of an interface, stops the daemon at
   the start.**
 - **An address or an interface that does not exist (yet)** does not. The daemon runs
-  and the WebAPI answers, but nothing else is sent. The log says once `cannot use
+  and the WebAPI answers, but torrent connections wait. The log says once `cannot use
   network.bind_address 10.8.0.2:0: BindAddressUnavailable`. Peers, trackers and web
   seeds do not count these attempts as failures. The daemon looks again every 10
   seconds, starts its listeners when it can, and logs `works again`. It does the

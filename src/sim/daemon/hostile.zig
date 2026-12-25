@@ -10,6 +10,7 @@ const std = @import("std");
 const World = @import("world.zig");
 const content = @import("content.zig");
 const client_mod = @import("api_client.zig");
+const daemon_mod = @import("daemon.zig");
 const tracker_mod = @import("tracker.zig");
 const Client = client_mod.Client;
 const gpa = World.gpa;
@@ -348,7 +349,7 @@ pub fn setPreference(client: *Client, r: std.Random) []const u8 {
 
 /// Back to what the model expects.
 pub fn undo(client: *Client, queueing: bool) void {
-    client.post("/api/v2/app/setPreferences", "json={{\"dl_limit\":0,\"up_limit\":0,\"max_ratio\":-1,\"max_ratio_act\":0,\"max_seeding_time\":-1,\"max_active_downloads\":2,\"max_active_uploads\":2,\"max_active_torrents\":-1,\"banned_IPs\":\"\",\"max_ratio_enabled\":false,\"queueing_enabled\":{}}}", .{queueing});
+    client.post("/api/v2/app/setPreferences", "json={{\"save_path\":{f},\"listen_port\":{d},\"dl_limit\":0,\"up_limit\":0,\"max_ratio\":-1,\"max_ratio_act\":0,\"max_seeding_time\":-1,\"max_active_downloads\":2,\"max_active_uploads\":2,\"max_active_torrents\":-1,\"banned_IPs\":\"\",\"max_ratio_enabled\":false,\"queueing_enabled\":{}}}", .{ std.json.fmt(daemon_mod.save_root, .{}), daemon_mod.peer_port, queueing });
     client.post("/api/v2/torrents/setDownloadLimit", "hashes=all&limit=0", .{});
     client.post("/api/v2/torrents/setShareLimits", "hashes=all&ratioLimit=-1&seedingTimeLimit=-1&inactiveSeedingTimeLimit=-1", .{});
 }

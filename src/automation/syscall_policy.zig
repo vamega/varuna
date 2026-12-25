@@ -76,7 +76,7 @@ const rules = [_]Rule{
     .{ .reason = "stdout and stderr", .targets = &.{"<output>"} },
     .{ .reason = "wakes a thread or takes a signal: no file and no network", .calls = &.{ "read", "write" }, .targets = &.{ "eventfd", "signalfd" } },
     .{ .reason = "sets up or ends a socket, and never waits", .calls = &.{ "bind", "listen", "shutdown" } },
-    .{ .reason = "before the event loop starts", .thread = .event_loop, .in = &.{ "config.load", "main.resolveDbPath", "main.initSessionManager", "main.initDht", "main.restoreState" } },
+    .{ .reason = "before the event loop starts", .thread = .event_loop, .in = &.{ "config.load", "main.resolveDbPath", "main.loadSavedPreferences", "main.initSessionManager", "main.initDht", "main.restoreState" } },
     .{ .reason = "after the event loop ends", .thread = .event_loop, .in = &.{ "SessionManagerOf(io.real_io.RealIO).deinit", "main.DhtState.deinit" } },
     .{ .reason = "SQLite on a background thread", .thread = .other, .in = &.{ "storage.sqlite_backend.", "storage.torrent_store.", "storage.schema." } },
     .{ .reason = "creates the files of a torrent once", .thread = .other, .in = &.{"storage.writer.PieceStoreOf(io.real_io.RealIO).init"}, .calls = &.{ "openat", "mkdirat", "statx", "newfstatat", "ftruncate" } },

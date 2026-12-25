@@ -113,6 +113,7 @@ test "defaultSavePath returns plain text" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
     const resp = ctx.handle("GET", "/api/v2/app/defaultSavePath", "");
+    defer if (resp.owned_body) |body| std.testing.allocator.free(body);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("text/plain", resp.content_type);
     try std.testing.expectEqualStrings("/tmp/test-downloads", resp.body);
@@ -122,6 +123,7 @@ test "RPC parser routes exact API endpoints with query strings" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
     const resp = ctx.handle("GET", "/api/v2/app/defaultSavePath?rid=42", "");
+    defer if (resp.owned_body) |body| std.testing.allocator.free(body);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("text/plain", resp.content_type);
     try std.testing.expectEqualStrings("/tmp/test-downloads", resp.body);
@@ -429,6 +431,7 @@ test "only the session cookie we issued is accepted" {
             .body = "",
             .cookie_sid = case.cookie,
         });
+        defer if (resp.owned_body) |body| std.testing.allocator.free(body);
         try std.testing.expectEqual(case.status, resp.status);
     }
     // Logging out ends the session.
@@ -760,6 +763,112 @@ test "turning the queue off lets go of what waits in it" {
         try std.testing.expectEqual(enabled, ctx.sm.queue_manager.config.enabled);
         try std.testing.expectEqual(!enabled, ctx.sm.starts_waiting);
     }
+}
+
+test "preferences report live values and default path replies own their bytes" {
+    const allocator = std.testing.allocator;
+    var el = varuna.io.event_loop.EventLoop.initBare(allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var engine = varuna.dht.DhtEngine.init(allocator, &el.random, varuna.dht.node_id.generateRandom(&el.random));
+    defer engine.deinit();
+    el.dht_engine = &engine;
+    defer el.dht_engine = null;
+    el.source = try varuna.io.bound_socket.Source.init("wg0", "2001:db8::1");
+    el.transport_disposition = .{ .outgoing_tcp = true, .incoming_tcp = false, .incoming_utp = false, .outgoing_utp = false };
+    el.max_peers_per_torrent = 123;
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    ctx.sm.port = 4567;
+    ctx.handler.sync_state.free_space.expires = std.math.maxInt(i64);
+
+    const updated = ctx.handle("POST", "/api/v2/app/setPreferences", "save_path=%2Fmnt%2Fnew&temp_path=%2Fmnt%2Fincomplete&temp_path_enabled=true&max_connec=17&encryption=1&dht=false");
+    defer if (updated.owned_body) |body| allocator.free(body);
+    try std.testing.expectEqual(200, updated.status);
+    try std.testing.expectEqual(0, ctx.handler.sync_state.free_space.expires);
+    try std.testing.expectEqual(17, el.max_connections);
+    el.peer_count = 17;
+    try std.testing.expect(!el.hasRoomForConnection());
+    el.peer_count = 0;
+    try std.testing.expectEqual(.forced, el.encryption_mode);
+    try std.testing.expect(!engine.enabled);
+
+    // This response may be sent after the default is changed again.
+    const old_path = ctx.handle("GET", "/api/v2/app/defaultSavePath", "");
+    defer if (old_path.owned_body) |body| allocator.free(body);
+    try std.testing.expect(old_path.owned_body != null);
+
+    const next_update = ctx.handle("POST", "/api/v2/app/setPreferences", "{\"save_path\":\"/mnt/newer\",\"max_connec\":-1,\"encryption\":2}");
+    defer if (next_update.owned_body) |body| allocator.free(body);
+    try std.testing.expectEqual(200, next_update.status);
+    try std.testing.expectEqualStrings("/mnt/new", old_path.body);
+    try std.testing.expectEqual(std.math.maxInt(u32), el.max_connections);
+    try std.testing.expectEqual(.disabled, el.encryption_mode);
+
+    el.transport_disposition = .utp_only;
+    const response = ctx.handle("GET", "/api/v2/app/preferences", "");
+    defer if (response.owned_body) |body| allocator.free(body);
+    try std.testing.expectEqual(200, response.status);
+    const fields = try std.json.parseFromSlice(std.json.Value, allocator, response.body, .{});
+    defer fields.deinit();
+    const object = fields.value.object;
+    try std.testing.expectEqualStrings("/mnt/newer", object.get("save_path").?.string);
+    try std.testing.expectEqualStrings("/mnt/incomplete", object.get("temp_path").?.string);
+    try std.testing.expect(object.get("temp_path_enabled").?.bool);
+    try std.testing.expectEqual(4567, object.get("listen_port").?.integer);
+    try std.testing.expectEqual(-1, object.get("max_connec").?.integer);
+    try std.testing.expectEqual(123, object.get("max_connec_per_torrent").?.integer);
+    try std.testing.expectEqual(2, object.get("encryption").?.integer);
+    try std.testing.expectEqual(2, object.get("bittorrent_protocol").?.integer);
+    try std.testing.expectEqual(varuna.io.event_loop.tcp_listen_backlog, object.get("socket_backlog_size").?.integer);
+    try std.testing.expect(!object.get("dht").?.bool);
+    try std.testing.expectEqualStrings("wg0", object.get("current_network_interface").?.string);
+    try std.testing.expectEqualStrings("2001:db8::1", object.get("current_interface_address").?.string);
+}
+
+test "invalid preferences do not apply any of the request" {
+    const allocator = std.testing.allocator;
+    var el = varuna.io.event_loop.EventLoop.initBare(allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    const deferred_update = ctx.handler.handle(allocator, .{
+        .method = "POST",
+        .path = "/api/v2/app/setPreferences",
+        .body = "dl_limit=100",
+        .cookie_sid = &ctx.sid,
+        .in_io_callback = true,
+    });
+    try std.testing.expect(deferred_update.outside_io);
+    try std.testing.expectEqual(0, el.getGlobalDlLimit());
+    const path_segments: [(std.Io.Dir.max_path_bytes + 1) / 2][2]u8 = @splat("/x".*);
+    const long_path: [path_segments.len * 2]u8 = @bitCast(path_segments);
+    for ([_][]const u8{
+        "dl_limit=100&save_path=relative",
+        "dl_limit=100&temp_path=%2Fmnt%2Fbad%00path",
+        "dl_limit=100&save_path=/" ++ @as([std.Io.Dir.max_name_bytes + 1]u8, @splat('x')),
+        "dl_limit=100&temp_path=" ++ long_path,
+        "dl_limit=100&temp_path_enabled=true",
+        "dl_limit=100&encryption=3",
+        "dl_limit=100&max_connec=4294967296",
+        "dl_limit=100&listen_port=0",
+    }) |body| {
+        const response = ctx.handle("POST", "/api/v2/app/setPreferences", body);
+        defer if (response.owned_body) |owned| allocator.free(owned);
+        try std.testing.expectEqual(400, response.status);
+        try std.testing.expectEqual(0, el.getGlobalDlLimit());
+    }
+    const response = ctx.handle("POST", "/api/v2/app/setPreferences", "dl_limit=100&dht=true");
+    defer if (response.owned_body) |owned| allocator.free(owned);
+    try std.testing.expectEqual(409, response.status);
+    try std.testing.expectEqual(0, el.getGlobalDlLimit());
 }
 
 test "a request without a session is refused before its body is parsed" {

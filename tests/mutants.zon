@@ -3622,6 +3622,48 @@
         .new = ".saved => .api_in_memory,",
     },
     .{
+        .name = "saved-preferences-ignore-save-path",
+        .file = "src/config.zig",
+        .old = "self.storage.data_dir = value;",
+        .new = "",
+    },
+    .{
+        .name = "preferences-report-disabled-dht-as-enabled",
+        .file = "src/rpc/handlers.zig",
+        .old = ".dht = if (el) |e| if (e.dht_engine) |engine| engine.enabled else false else false,",
+        .new = ".dht = if (el) |e| e.dht_engine != null else false,",
+    },
+    .{
+        .name = "preferences-ignore-max-connec",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (update.max_connec) |v| el.max_connections = if (v < 0) std.math.maxInt(u32) else @intCast(v);",
+        .new = "",
+    },
+    .{
+        .name = "preferences-enable-empty-temp-path",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (temp_enabled and temp_path.len == 0)",
+        .new = "if (temp_enabled and temp_path.len > 0)",
+    },
+    .{
+        .name = "preferences-change-in-callback",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (request.in_io_callback) return .{ .outside_io = true };",
+        .new = "",
+    },
+    .{
+        .name = "preferences-keep-old-free-space",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (saved != null) self.sync_state.invalidateFreeSpace();",
+        .new = "",
+    },
+    .{
+        .name = "network-port-alias-ignored",
+        .file = "src/config.zig",
+        .old = "result.port_min = port;",
+        .new = "result.port_min = if (explicit_port_min) port else 6881;",
+    },
+    .{
         .name = "network-port-closes-before-bind",
         .file = "src/io/event_loop.zig",
         .old = "var retired = port == self.port;",

@@ -1,5 +1,6 @@
 const std = @import("std");
 const toml = @import("toml");
+const preferences = @import("daemon/preferences.zig");
 const mse = @import("crypto/mse.zig");
 const dht_engine = @import("dht/dht.zig");
 
@@ -242,9 +243,15 @@ pub const Config = struct {
         /// daemon drains in-flight transfers for up to this many seconds before
         /// forcing shutdown. 0 = immediate shutdown (no drain).
         shutdown_timeout: u32 = 10,
+        _configured_preferences: preferences.Fields = .empty,
 
         pub fn tomlIntoStruct(ctx: anytype, table: *toml.Table) !Daemon {
             var result = Daemon{};
+            inline for (comptime std.enums.values(preferences.Field)) |field| {
+                if (@hasField(Daemon, @tagName(field))) {
+                    if (table.contains(@tagName(field))) result._configured_preferences.insert(field);
+                }
+            }
             try setFields(Daemon, &result, ctx.alloc, table);
             return result;
         }
@@ -267,9 +274,22 @@ pub const Config = struct {
         data_dir: ?[]const u8 = null,
         /// Linux data handles. Zero chooses up to 512 based on RLIMIT_NOFILE.
         file_pool_size: u32 = 0,
+        temp_path: []const u8 = "",
+        temp_path_enabled: bool = false,
+        _configured_preferences: preferences.Fields = .empty,
+
+        pub fn tomlIntoStruct(ctx: anytype, table: *toml.Table) !Storage {
+            var result = Storage{};
+            if (table.contains("data_dir")) result._configured_preferences.insert(.save_path);
+            if (table.contains("temp_path")) result._configured_preferences.insert(.temp_path);
+            if (table.contains("temp_path_enabled")) result._configured_preferences.insert(.temp_path_enabled);
+            try setFields(Storage, &result, ctx.alloc, table);
+            return result;
+        }
     };
 
     pub const Network = struct {
+        /// Peer listen port. TOML also accepts the shorter spelling `port`.
         port_min: u16 = 6881,
         port_max: u16 = 6889,
         max_peers: u32 = 50,
@@ -290,8 +310,8 @@ pub const Config = struct {
         dl_limit: u64 = 0,
         /// Global upload speed limit in bytes/sec. 0 = unlimited.
         ul_limit: u64 = 0,
-        /// Network interface for all sockets, also the one of the WebAPI (e.g.
-        /// "wg0"). Before Linux 5.7 it needs CAP_NET_RAW.
+        /// Network interface for torrent traffic (e.g. "wg0"). The WebAPI
+        /// uses its own settings. Before Linux 5.7 it needs CAP_NET_RAW.
         ///
         /// If the interface does not exist, no traffic leaves the daemon until
         /// it is there again. Names of trackers and web seeds are an
@@ -372,6 +392,7 @@ pub const Config = struct {
         utp_connect_timeout_ms: u32 = 3000,
         utp_syn_resends: u8 = 2,
         utp_fin_resends: u8 = 2,
+        _configured_preferences: preferences.Fields = .empty,
         utp_data_resends: u8 = 3,
 
         /// Resolve the effective TransportDisposition from config fields.
@@ -389,6 +410,15 @@ pub const Config = struct {
         pub fn tomlIntoStruct(ctx: anytype, table: *toml.Table) !Network {
             var result = Network{};
             const alloc = ctx.alloc;
+            captureNetworkPreferences(&result._configured_preferences, table);
+            const explicit_port_min = table.contains("port_min");
+            const port_alias: ?u16 = if (table.fetchRemove("port")) |entry| port: {
+                alloc.free(entry.key);
+                defer entry.value.deinit(alloc);
+                var alias = Network{};
+                try setField(Network, &alias, "port_min", alloc, entry.value);
+                break :port alias.port_min;
+            } else null;
 
             // Handle `transport` specially: string preset or array of flags.
             if (table.fetchRemove("transport")) |entry| {
@@ -416,6 +446,10 @@ pub const Config = struct {
             }
 
             try setFields(Network, &result, alloc, table);
+            if (port_alias) |port| {
+                if (explicit_port_min and result.port_min != port) return error.ConflictingPeerListenPorts;
+                result.port_min = port;
+            }
             return result;
         }
     };
@@ -424,6 +458,7 @@ pub const Config = struct {
     /// unknown keys are ignored.
     fn setFields(comptime T: type, dest: *T, alloc: std.mem.Allocator, table: *toml.Table) !void {
         inline for (@typeInfo(T).@"struct".field_names) |field_name| {
+            if (comptime std.mem.startsWith(u8, field_name, "_")) continue;
             if (table.fetchRemove(field_name)) |entry| {
                 alloc.free(entry.key);
                 if (comptime std.mem.eql(u8, field_name, "utp_packet_pool_initial_bytes") or
@@ -443,6 +478,77 @@ pub const Config = struct {
             entry.value_ptr.deinit(alloc);
         }
         table.deinit();
+    }
+
+    fn captureNetworkPreferences(configured: *preferences.Fields, table: *toml.Table) void {
+        const direct = [_]preferences.Field{ .dl_limit, .dht, .pex, .encryption, .web_seed_max_request_bytes };
+        for (direct) |field| if (table.contains(@tagName(field))) {
+            configured.insert(field);
+        };
+        if (table.contains("ul_limit")) configured.insert(.up_limit);
+        if (table.contains("port_min") or table.contains("port")) configured.insert(.listen_port);
+        if (table.contains("bind_device")) configured.insert(.current_network_interface);
+        if (table.contains("max_connections")) configured.insert(.max_connec);
+        if (table.contains("transport") or table.contains("enable_utp")) {
+            configured.* = configured.unionWith(preferences.transport_fields);
+        }
+    }
+
+    pub fn configuredPreferences(self: Config) preferences.Fields {
+        return self.daemon._configured_preferences.unionWith(self.storage._configured_preferences)
+            .unionWith(self.network._configured_preferences);
+    }
+
+    /// Apply the settings saved through the WebAPI after reading TOML and
+    /// before opening sockets. Saved settings take precedence field by field.
+    pub fn applySavedPreferences(self: *Config, patch: preferences.Update) !void {
+        if (patch.dl_limit) |value| self.network.dl_limit = value;
+        if (patch.up_limit) |value| self.network.ul_limit = value;
+        if (patch.max_ratio_enabled) |value| self.daemon.max_ratio_enabled = value;
+        if (patch.max_ratio) |value| self.daemon.max_ratio = value;
+        if (patch.max_ratio_act) |value| self.daemon.max_ratio_act = value;
+        if (patch.max_seeding_time_enabled) |value| self.daemon.max_seeding_time_enabled = value;
+        if (patch.max_seeding_time) |value| self.daemon.max_seeding_time = value;
+        if (patch.queueing_enabled) |value| self.daemon.queueing_enabled = value;
+        if (patch.max_active_downloads) |value| self.daemon.max_active_downloads = value;
+        if (patch.max_active_uploads) |value| self.daemon.max_active_uploads = value;
+        if (patch.max_active_torrents) |value| self.daemon.max_active_torrents = value;
+        if (patch.dht) |value| self.network.dht = value;
+        if (patch.pex) |value| self.network.pex = value;
+        if (patch.transport_disposition) |value| {
+            if (value > 15) return error.InvalidTransportFlag;
+            self.network.transport = TransportDisposition.fromBitfield(value);
+        }
+        if (patch.web_seed_max_request_bytes) |value| self.network.web_seed_max_request_bytes = value;
+        if (patch.listen_port) |value| {
+            if (value == 0) return error.InvalidPort;
+            self.network.port_min = value;
+        }
+        if (patch.current_network_interface) |value| {
+            if (std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidInterface;
+            self.network.bind_device = if (value.len == 0) null else value;
+        }
+        if (patch.max_connec) |value| self.network.max_connections = switch (value) {
+            -1 => std.math.maxInt(u32),
+            1...(std.math.maxInt(u32) - 1) => @intCast(value),
+            else => return error.InvalidConnectionLimit,
+        };
+        if (patch.save_path) |value| {
+            if (!preferences.validPath(value)) return error.InvalidSavePath;
+            self.storage.data_dir = value;
+        }
+        if (patch.temp_path) |value| {
+            if (value.len != 0 and !preferences.validPath(value)) return error.InvalidTempPath;
+            self.storage.temp_path = value;
+        }
+        if (patch.temp_path_enabled) |value| self.storage.temp_path_enabled = value;
+        if (patch.encryption) |value| self.network.encryption = switch (value) {
+            0 => "preferred",
+            1 => "forced",
+            2 => "disabled",
+            else => return error.InvalidEncryptionMode,
+        };
+        try validateConfig(self.*);
     }
 
     /// One string is a list of one.
@@ -613,6 +719,8 @@ pub fn validateConfig(config: Config) !void {
     _ = try parseRuntimeIoBackend(config.daemon.io_backend);
     _ = try parseEncryptionMode(config.network.encryption);
     _ = config.network.resolveTransportDisposition();
+    if (config.storage.temp_path.len != 0 and !preferences.validPath(config.storage.temp_path)) return error.InvalidTempPath;
+    if (config.storage.temp_path_enabled and config.storage.temp_path.len == 0) return error.InvalidTempPath;
     if (config.network.utp_packet_pool_initial_bytes > config.network.utp_packet_pool_max_bytes) {
         return error.InvalidUtpPacketPoolBudget;
     }
@@ -735,6 +843,46 @@ fn loadText(text: []const u8) !LoadedConfig {
     return load(std.testing.allocator, try tmp.dir.realpath("varuna.toml", &path_buf));
 }
 
+test "saved preferences override only their fields and preserve TOML provenance" {
+    var loaded = try loadText(
+        \\[daemon]
+        \\queueing_enabled = false
+        \\max_active_downloads = 17
+        \\[storage]
+        \\data_dir = "/downloads"
+        \\[network]
+        \\port_min = 4242
+        \\ul_limit = 999
+        \\transport = "tcp_only"
+    );
+    defer loaded.deinit();
+    const sources = loaded.value.configuredPreferences();
+    try std.testing.expect(sources.contains(.queueing_enabled));
+    try std.testing.expect(sources.contains(.save_path));
+    try std.testing.expect(sources.contains(.listen_port));
+    try std.testing.expect(sources.contains(.up_limit));
+    try std.testing.expect(sources.contains(.incoming_tcp));
+    try std.testing.expect(!sources.contains(.encryption));
+    try loaded.value.applySavedPreferences(.{
+        .listen_port = 1234,
+        .up_limit = 0,
+        .save_path = "/new",
+        .queueing_enabled = true,
+        .temp_path = "/scratch",
+        .temp_path_enabled = true,
+        .transport_disposition = 15,
+    });
+    try std.testing.expectEqual(1234, loaded.value.network.port_min);
+    try std.testing.expectEqual(0, loaded.value.network.ul_limit);
+    try std.testing.expectEqualStrings("/new", loaded.value.storage.data_dir.?);
+    try std.testing.expectEqualStrings("/scratch", loaded.value.storage.temp_path);
+    try std.testing.expect(loaded.value.storage.temp_path_enabled);
+    try std.testing.expect(loaded.value.daemon.queueing_enabled);
+    try std.testing.expectEqual(17, loaded.value.daemon.max_active_downloads);
+    try std.testing.expectEqual(15, loaded.value.network.resolveTransportDisposition().toBitfield());
+    try std.testing.expectEqualDeep(sources, loaded.value.configuredPreferences());
+}
+
 test "the WebAPI settings take one string or a list" {
     const Case = struct { text: []const u8, api_bind: ?[]const []const u8 = null, api_device: ?[]const []const u8 = null, host: []const u8 };
     for ([_]Case{
@@ -815,6 +963,18 @@ test "load rejects invalid encryption mode" {
         error.InvalidEncryptionMode,
         load(std.testing.allocator, "invalid-encryption.toml"),
     );
+}
+
+test "network port and port_min are aliases that must agree" {
+    for ([_][]const u8{ "port = 49152", "port_min = 49152", "port = 49152\nport_min = 49152" }) |fields| {
+        var buffer: [128]u8 = undefined;
+        const input = try std.fmt.bufPrint(&buffer, "[network]\n{s}\n", .{fields});
+        var loaded = try loadText(input);
+        defer loaded.deinit();
+        try std.testing.expectEqual(49152, loaded.value.network.port_min);
+        try std.testing.expect(loaded.value.configuredPreferences().contains(.listen_port));
+    }
+    try std.testing.expectError(error.ConflictingPeerListenPorts, loadText("[network]\nport = 49152\nport_min = 49153\n"));
 }
 
 test "default encryption config is preferred" {

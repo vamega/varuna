@@ -26,14 +26,21 @@
 # Default directory for downloaded data.
 # data_dir = "~/Downloads"
 
+# New downloads may use an absolute path until their selected files complete.
+# Existing files in the final directory take precedence.
+# temp_path = "/srv/varuna/incomplete"
+# temp_path_enabled = true
+
+# Saved WebAPI preferences override matching TOML settings on restart.
+
 [network]
-# Send all torrent traffic (but not the WebAPI) over this interface, or from this address, and nothing
-# without it. See docs/bind-settings.md for the names of trackers, which the system
-# looks up.
+# Bind torrent sockets to this interface or source address. The default
+# system resolver may still send DNS lookups outside the VPN.
+# See docs/bind-settings.md#dns for builds that also bind DNS sockets.
 # bind_device = "wg0"
 # bind_address = "10.8.0.2"
 
-# Listen port for incoming peer connections.
+# Listen port for incoming peer connections. `port_min` is an older alias.
 port = 6881
 
 # Maximum number of simultaneous peer connections.

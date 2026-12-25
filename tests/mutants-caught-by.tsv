@@ -305,6 +305,7 @@ network-forgets-old-tracker-port	tests.all	sim_executors_test.test.private track
 network-interface-keeps-old-peers	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
 network-keeps-old-http-pool	tests.all	bound_socket_test.test.outbound connections from the former interface are retired
 network-keeps-old-opening-socket	tests.all	bound_socket_test.test.socket creation from a retired source cannot change the next source
+network-port-alias-ignored	src.root	config.test.network port and port_min are aliases that must agree
 network-port-closes-before-bind	tests.all	bound_socket_test.test.live peer port moves both listeners and preserves them if a new bind fails
 network-rpc-never-defers	tests.all	rpc_server_sim_test.test.a deferred RPC waits for completion dispatch to end
 new-tracker-disturbs-the-others	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
@@ -362,6 +363,11 @@ pooled-storage-leaks-batches	src.root	storage.writer.test.pooled storage prepare
 pooled-sync-leaves-dirty	src.root	io.data_files.test.data file pool coalesces cold pins and never evicts a pending write
 pooled-write-ignores-file-identity	src.root	io.data_files.test.data file pool rejects a replacement inode before submitting a write
 preferences-allow-long-component	tests.all	api_endpoints_test.test.invalid preferences do not apply any of the request
+preferences-change-in-callback	tests.all	api_endpoints_test.test.invalid preferences do not apply any of the request
+preferences-enable-empty-temp-path	tests.all	api_endpoints_test.test.invalid preferences do not apply any of the request
+preferences-ignore-max-connec	tests.all	api_endpoints_test.test.preferences report live values and default path replies own their bytes
+preferences-keep-old-free-space	tests.all	api_endpoints_test.test.preferences report live values and default path replies own their bytes
+preferences-report-disabled-dht-as-enabled	tests.all	api_endpoints_test.test.preferences report live values and default path replies own their bytes
 prefetched-block-counted-twice	tests.all	peer_rules_test.test.a block of a prefetched piece answers one request
 prefetched-piece-not-finished	tests.all	peer_rules_test.test.a piece is finished with its last block, also when another piece is still open
 prefetched-pieces-stranded	tests.all	peer_rules_test.test.a peer goes on with its next piece when another peer finished the current one
@@ -414,6 +420,7 @@ same-file-twice-in-the-layers	src.root	torrent.create.test.each file of a padded
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those
 saved-move-drops-torrent	tests.all	restore_test.test.a torrent whose saved move cannot be repeated shows that, and can be deleted
 saved-preferences-first-value-wins	tests.all	torrent_store_test.test.saved preferences merge sparse patches and survive reopening the database
+saved-preferences-ignore-save-path	src.root	config.test.saved preferences override only their fields and preserve TOML provenance
 saved-preferences-lose-origin	tests.all	torrent_store_test.test.preference origin distinguishes TOML, saved updates and unsaved runtime changes
 scrape-entry-past-the-end	tests.properties.all	parsers.test.any answer of a UDP tracker is survived
 scrape-stats-type-trusted	src.root	tracker.scrape.test.fuzz tracker scrape response parser

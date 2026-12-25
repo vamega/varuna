@@ -8,15 +8,17 @@ const Params = params_mod.Params;
 const sync_mod = @import("sync.zig");
 const json_response = @import("json_body.zig");
 const compat = @import("compat.zig");
-const mse = @import("../crypto/mse.zig");
 const session_manager_mod = @import("../daemon/session_manager.zig");
 const preferences = @import("../daemon/preferences.zig");
+const TransportDisposition = @import("../config.zig").TransportDisposition;
 const TorrentSession = @import("../daemon/torrent_session.zig");
 const BodyStream = @import("body_stream.zig").BodyStream;
 const torrent_add = @import("torrent_add.zig");
 const torrent_list = @import("torrent_list.zig");
+const preference_response = @import("preference_response.zig");
 const TorrentTrackerResponse = torrent_list.TorrentTrackerResponse;
 const backend = @import("../io/backend.zig");
+const tcp_listen_backlog = @import("../io/event_loop.zig").tcp_listen_backlog;
 const metainfo_mod = @import("../torrent/metainfo.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
 const net = @import("net_compat");
@@ -125,11 +127,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/setPreferences") and std.mem.eql(u8, request.method, "POST")) {
+                // A network update drains I/O completions before committing
+                // its changes. Serialize all preference updates outside those
+                // callbacks so another update cannot change its inputs.
+                if (request.in_io_callback) return .{ .outside_io = true };
                 return withCors(self.handleSetPreferences(allocator, params));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/defaultSavePath")) {
-                return withCors(self.handleDefaultSavePath());
+                return withCors(self.handleDefaultSavePath(allocator));
             }
 
             if (std.mem.startsWith(u8, route_path, "/api/v2/app/shutdown") and std.mem.eql(u8, request.method, "POST")) {
@@ -157,11 +163,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/setDownloadLimit") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleSetGlobalDlLimit(params));
+                return withCors(self.handleSetGlobalDlLimit(allocator, params));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/transfer/setUploadLimit") and std.mem.eql(u8, request.method, "POST")) {
-                return withCors(self.handleSetGlobalUlLimit(params));
+                return withCors(self.handleSetGlobalUlLimit(allocator, params));
             }
 
             // ── Ban management endpoints ──────────────────────────
@@ -672,7 +678,12 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const el = sm.shared_event_loop;
             const dl_limit: u64 = if (el) |e| e.getGlobalDlLimit() else 0;
             const ul_limit: u64 = if (el) |e| e.getGlobalUlLimit() else 0;
-            const save_path = sm.default_save_path;
+            const address = if (el) |e| e.source.address else null;
+            const address_text = if (address) |addr|
+                SessionManager.formatPeerIp(allocator, addr) catch |err| return errorResponse(allocator, 500, err)
+            else
+                "";
+            defer if (address != null) allocator.free(address_text);
 
             // qBittorrent encryption: 0 = prefer, 1 = force, 2 = disable
             const enc_mode: u8 = if (el) |e| switch (e.encryption_mode) {
@@ -699,8 +710,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return json_response.response(allocator, 200, PreferencesResponse{
                 .dl_limit = dl_limit,
                 .up_limit = ul_limit,
-                .save_path = json_response.text(save_path),
+                .save_path = json_response.text(sm.default_save_path),
+                .temp_path = json_response.text(sm.temp_path),
+                .temp_path_enabled = sm.temp_path_enabled,
                 .listen_port = sm.port,
+                .current_network_interface = json_response.text(if (el) |e| e.source.device orelse "" else ""),
+                .current_interface_address = address_text,
+                .max_connec = if (el) |e| reportedConnectionLimit(e.max_connections) else 500,
+                .max_connec_per_torrent = if (el) |e| e.max_peers_per_torrent else 100,
+                .bittorrent_protocol = if (el) |e| reportedTransport(e.transport_disposition) else 0,
                 .queueing_enabled = qcfg.enabled,
                 .max_active_downloads = qcfg.max_active_downloads,
                 .max_active_torrents = qcfg.max_active_torrents,
@@ -710,7 +728,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .max_ratio_act = sm.max_ratio_act,
                 .max_seeding_time_enabled = sm.max_seeding_time_enabled,
                 .max_seeding_time = sm.max_seeding_time,
-                .dht = if (el) |e| e.dht_engine != null else false,
+                .dht = if (el) |e| if (e.dht_engine) |engine| engine.enabled else false else false,
                 .pex = if (el) |e| e.pex_enabled else false,
                 .encryption = enc_mode,
                 .enable_utp = if (el) |e| e.transport_disposition.toEnableUtp() else false,
@@ -725,31 +743,66 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             });
         }
 
-        fn handleSetPreferences(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const el = self.session_manager.shared_event_loop orelse
+        fn handleSetPreferences(self: *Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            const sm = self.session_manager;
+            const el = sm.shared_event_loop orelse
                 return .{ .status = 500, .body = "{\"error\":\"no event loop\"}" };
 
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             var problem: []const u8 = "json";
-            const update = PreferencesUpdate.parse(arena.allocator(), params, &problem) catch
+            const update = parsePreferencesUpdate(arena.allocator(), params, &problem) catch
                 return json_response.errorMessage(
                     allocator,
                     400,
                     std.fmt.allocPrint(arena.allocator(), "invalid {s}", .{problem}) catch "invalid preferences",
                 );
-            if (update.banned_IPs) |banned| if (self.session_manager.ban_list) |bl| {
-                bl.setBannedIpsFromString(banned) catch
-                    return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            const rebind = update.listen_port != null or update.current_network_interface != null;
+            // Prepare storage paths before attempting the network change.
+            const temp_path = update.temp_path orelse sm.temp_path;
+            const temp_enabled = update.temp_path_enabled orelse sm.temp_path_enabled;
+            if (temp_enabled and temp_path.len == 0)
+                return json_response.errorMessage(allocator, 400, "temp_path is required when temp_path_enabled is true");
+            if (update.dht == true and el.dht_engine == null)
+                return json_response.errorMessage(allocator, 409, "DHT is disabled at startup");
+
+            var saved = clonePreferencePath(sm.allocator, sm.default_save_path, update.save_path) catch |err|
+                return errorResponse(allocator, 500, err);
+            defer if (saved) |path| sm.allocator.free(path);
+            var incomplete = clonePreferencePath(sm.allocator, sm.temp_path, update.temp_path) catch |err|
+                return errorResponse(allocator, 500, err);
+            defer if (incomplete) |path| sm.allocator.free(path);
+
+            const transport = updatedTransport(el.transport_disposition, update);
+            if (rebind) {
+                sm.setPeerNetwork(update.listen_port, update.current_network_interface, if (update.changesTransport()) transport else null, update.dht) catch |err|
+                    return errorResponse(allocator, switch (err) {
+                        error.InvalidListenPort, error.InvalidBindDevice => 400,
+                        error.OutOfMemory => 500,
+                        else => 409,
+                    }, err);
+            }
+            sm.applyStoragePreferences(saved, incomplete, update.temp_path_enabled);
+            if (saved != null) self.sync_state.invalidateFreeSpace();
+            saved = null;
+            incomplete = null;
+            if (update.banned_IPs) |banned| if (sm.ban_list) |bl| {
+                bl.setBannedIpsFromString(banned) catch |err| return errorResponse(allocator, 500, err);
                 el.ban_list_dirty.store(true, .release);
-                self.session_manager.persistBanList();
             };
-            self.applyPreferences(el, update);
-            return .{ .body = "{\"status\":\"ok\"}" };
+            self.applyPreferences(el, update, transport);
+            return preference_response.respond(sm, allocator, update, "{\"status\":\"ok\"}", "application/json");
         }
 
-        fn applyPreferences(self: *const Self, el: anytype, update: PreferencesUpdate) void {
+        fn applyPreferences(self: *const Self, el: anytype, update: PreferencesUpdate, transport: TransportDisposition) void {
             const sm = self.session_manager;
+            if (update.encryption) |v| el.encryption_mode = switch (v) {
+                0 => .preferred,
+                1 => .forced,
+                2 => .disabled,
+                else => unreachable, // Checked before applying the update.
+            };
+            if (update.max_connec) |v| el.max_connections = if (v < 0) std.math.maxInt(u32) else @intCast(v);
             if (update.dl_limit) |v| el.setGlobalDlLimit(v);
             if (update.up_limit) |v| el.setGlobalUlLimit(v);
 
@@ -772,26 +825,17 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 sm.runQueueEnforcement();
             }
 
+            const was_dht_enabled = if (el.dht_engine) |engine| engine.enabled else false;
             if (update.dht) |v| sm.setDhtEnabled(v);
             if (update.pex) |v| el.pex_enabled = v;
 
-            // The older `enable_utp` counts only when no finer field is given.
-            const transport = &el.transport_disposition;
-            if (update.enable_utp) |v| {
-                if (update.outgoing_tcp == null and update.outgoing_utp == null and
-                    update.incoming_tcp == null and update.incoming_utp == null)
-                {
-                    transport.* = .fromEnableUtp(v);
-                }
-            }
-            if (update.outgoing_tcp) |v| transport.outgoing_tcp = v;
-            if (update.outgoing_utp) |v| transport.outgoing_utp = v;
-            if (update.incoming_tcp) |v| transport.incoming_tcp = v;
-            if (update.incoming_utp) |v| transport.incoming_utp = v;
-            if (update.transport_disposition) |v| transport.* = .fromBitfield(v);
-
             if (update.web_seed_max_request_bytes) |v| el.web_seed_max_request_bytes = v;
-            el.reconcileListeners();
+            if (el.transport_disposition.toBitfield() != transport.toBitfield() or
+                (update.dht orelse was_dht_enabled) != was_dht_enabled)
+            {
+                el.transport_disposition = transport;
+                el.reconcileListeners();
+            }
         }
 
         fn handleSpeedLimitsMode(_: *const Self, _: std.mem.Allocator) server.Response {
@@ -899,7 +943,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             // qBittorrent lists the other sources of peers first. varuna has no
             // local peer discovery.
-            response_trackers[0] = .peerSource("** [DHT] **", if (el) |e| e.dht_engine != null else false, stats.is_private);
+            const dht_enabled = if (el) |e| if (e.dht_engine) |engine| engine.enabled else false else false;
+            response_trackers[0] = .peerSource("** [DHT] **", dht_enabled, stats.is_private);
             response_trackers[1] = .peerSource("** [PeX] **", if (el) |e| e.pex_enabled else false, stats.is_private);
             response_trackers[2] = .peerSource("** [LSD] **", false, stats.is_private);
             for (response_trackers[3..], trackers) |*row, tracker| row.* = .init(tracker);
@@ -1678,8 +1723,12 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         // ── New API endpoints ───────────────────────────────────
 
         /// GET /api/v2/app/defaultSavePath -- return the default save path as plain text.
-        fn handleDefaultSavePath(self: *const Self) server.Response {
-            return .{ .body = self.session_manager.default_save_path, .content_type = "text/plain" };
+        fn handleDefaultSavePath(self: *const Self, allocator: std.mem.Allocator) server.Response {
+            // A slow client may still be receiving this reply when the next
+            // setPreferences request replaces the daemon's copy of the path.
+            const body = allocator.dupe(u8, self.session_manager.default_save_path) catch |err|
+                return errorResponse(allocator, 500, err);
+            return .{ .body = body, .owned_body = body, .content_type = "text/plain" };
         }
 
         /// POST /api/v2/app/shutdown -- initiate graceful daemon shutdown.
@@ -1752,23 +1801,23 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         /// POST /api/v2/transfer/setDownloadLimit -- set global download speed limit.
-        fn handleSetGlobalDlLimit(self: *const Self, params: *const Params) server.Response {
+        fn handleSetGlobalDlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const limit_str = params.get("limit") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
             const limit = std.fmt.parseInt(u64, limit_str, 10) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
             self.session_manager.setGlobalDlLimit(limit);
-            return .{ .body = "Ok.", .content_type = "text/plain" };
+            return preference_response.respond(self.session_manager, allocator, .{ .dl_limit = limit }, "Ok.", "text/plain");
         }
 
         /// POST /api/v2/transfer/setUploadLimit -- set global upload speed limit.
-        fn handleSetGlobalUlLimit(self: *const Self, params: *const Params) server.Response {
+        fn handleSetGlobalUlLimit(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const limit_str = params.get("limit") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing limit\"}" };
             const limit = std.fmt.parseInt(u64, limit_str, 10) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid limit\"}" };
             self.session_manager.setGlobalUlLimit(limit);
-            return .{ .body = "Ok.", .content_type = "text/plain" };
+            return preference_response.respond(self.session_manager, allocator, .{ .up_limit = limit }, "Ok.", "text/plain");
         }
 
         fn handleTorrentsRename(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
@@ -1951,7 +2000,7 @@ const PreferencesResponse = struct {
     alt_dl_limit: u8 = 0,
     alt_up_limit: u8 = 0,
     save_path: json_response.Text,
-    temp_path: []const u8 = "",
+    temp_path: json_response.Text = .{ .value = "" },
     temp_path_enabled: bool = false,
     queueing_enabled: bool,
     max_active_downloads: i32,
@@ -1964,12 +2013,12 @@ const PreferencesResponse = struct {
     upnp_lease_duration: u8 = 0,
     bittorrent_protocol: u8 = 0,
     utp_tcp_mixed_mode: u8 = 0,
-    current_network_interface: []const u8 = "",
+    current_network_interface: json_response.Text = .{ .value = "" },
     current_interface_address: []const u8 = "",
     announce_ip: []const u8 = "",
     reannounce_when_address_changed: bool = false,
-    max_connec: u16 = 500,
-    max_connec_per_torrent: u16 = 100,
+    max_connec: i64 = 500,
+    max_connec_per_torrent: u32 = 100,
     max_uploads: i8 = -1,
     max_uploads_per_torrent: i8 = -1,
     enable_multi_connections_from_same_ip: bool = false,
@@ -1979,7 +2028,7 @@ const PreferencesResponse = struct {
     limit_tcp_overhead: bool = false,
     limit_utp_rate: bool = true,
     peer_tos: u8 = 0,
-    socket_backlog_size: u8 = 30,
+    socket_backlog_size: u8 = tcp_listen_backlog,
     send_buffer_watermark: u16 = 500,
     send_buffer_low_watermark: u8 = 10,
     send_buffer_watermark_factor: u8 = 50,
@@ -2174,64 +2223,93 @@ fn serializeTorrentInfo(allocator: std.mem.Allocator, json: *std.ArrayList(u8), 
 }
 
 /// The preferences that a request sets. Clients may send others, which are ignored.
-const PreferencesUpdate = struct {
-    dl_limit: ?u64 = null,
-    up_limit: ?u64 = null,
-    max_ratio_enabled: ?bool = null,
-    max_ratio: ?f64 = null,
-    max_ratio_act: ?u8 = null,
-    max_seeding_time_enabled: ?bool = null,
-    max_seeding_time: ?i64 = null,
-    queueing_enabled: ?bool = null,
-    max_active_downloads: ?i32 = null,
-    max_active_uploads: ?i32 = null,
-    max_active_torrents: ?i32 = null,
-    dht: ?bool = null,
-    pex: ?bool = null,
-    enable_utp: ?bool = null,
-    outgoing_tcp: ?bool = null,
-    outgoing_utp: ?bool = null,
-    incoming_tcp: ?bool = null,
-    incoming_utp: ?bool = null,
-    transport_disposition: ?u8 = null,
-    web_seed_max_request_bytes: ?u32 = null,
-    /// Addresses and ranges, one per line.
-    banned_IPs: ?[]const u8 = null,
+const PreferencesUpdate = preferences.Update;
 
-    /// Reads JSON, sent in the field `json` or as the whole body, or form fields.
-    /// On failure `problem` names the field.
-    fn parse(arena: std.mem.Allocator, params: *const Params, problem: *[]const u8) !PreferencesUpdate {
-        const update = try parseFields(arena, params, problem);
-        // `nan` and `inf` are valid floats but not valid JSON, and `1e999` is
-        // valid JSON but becomes `inf`.
-        if (update.max_ratio) |ratio| if (!std.math.isFinite(ratio)) {
-            problem.* = "max_ratio";
-            return error.InvalidRatio;
-        };
-        return update;
-    }
-
-    fn parseFields(arena: std.mem.Allocator, params: *const Params, problem: *[]const u8) !PreferencesUpdate {
-        const body = std.mem.trim(u8, params.body, " \t\r\n");
-        if (params.get("json") orelse if (params_mod.looksLikeJson(body)) body else null) |json| {
-            return std.json.parseFromSliceLeaky(PreferencesUpdate, arena, json, .{ .ignore_unknown_fields = true });
+/// Reads JSON, sent in the field `json` or as the whole body, or form fields.
+/// On failure `problem` names the field.
+fn parsePreferencesUpdate(arena: std.mem.Allocator, params: *const Params, problem: *[]const u8) !PreferencesUpdate {
+    var update = try parsePreferenceFields(arena, params, problem);
+    // Floats accepted by the parser may be impossible to write back as JSON.
+    if (update.max_ratio) |ratio| if (!std.math.isFinite(ratio)) {
+        problem.* = "max_ratio";
+        return error.InvalidRatio;
+    };
+    if (update.encryption) |mode| if (mode > 2) {
+        problem.* = "encryption";
+        return error.InvalidEncryptionMode;
+    };
+    if (update.max_connec) |limit| {
+        if (limit >= std.math.maxInt(u32)) {
+            problem.* = "max_connec";
+            return error.InvalidConnectionLimit;
         }
-        var update: PreferencesUpdate = .{};
-        inline for (comptime std.meta.fieldNames(PreferencesUpdate)) |name| {
-            if (params.get(name)) |text| {
+        // qBittorrent's unrestricted value is -1, also exposed on readback.
+        if (limit <= 0) update.max_connec = -1;
+    }
+    inline for (.{ "save_path", "temp_path" }) |name| {
+        if (@field(update, name)) |path| {
+            const absent_temp_path = comptime std.mem.eql(u8, name, "temp_path");
+            if (!preferences.validPath(path) and !(absent_temp_path and path.len == 0)) {
                 problem.* = name;
-                const Value = @typeInfo(@FieldType(PreferencesUpdate, name)).optional.child;
-                @field(update, name) = switch (Value) {
-                    bool => try parseBoolPreference(text),
-                    f64 => try std.fmt.parseFloat(f64, text),
-                    []const u8 => text,
-                    else => try std.fmt.parseInt(Value, text, 10),
-                };
+                return error.InvalidPath;
             }
         }
-        return update;
     }
-};
+    return update;
+}
+
+fn parsePreferenceFields(arena: std.mem.Allocator, params: *const Params, problem: *[]const u8) !PreferencesUpdate {
+    const body = std.mem.trim(u8, params.body, " \t\r\n");
+    if (params.get("json") orelse if (params_mod.looksLikeJson(body)) body else null) |json| {
+        return std.json.parseFromSliceLeaky(PreferencesUpdate, arena, json, .{ .ignore_unknown_fields = true });
+    }
+    var update: PreferencesUpdate = .{};
+    inline for (comptime std.meta.fieldNames(PreferencesUpdate)) |name| {
+        if (params.get(name)) |text| {
+            problem.* = name;
+            const Value = @typeInfo(@FieldType(PreferencesUpdate, name)).optional.child;
+            @field(update, name) = switch (Value) {
+                bool => try parseBoolPreference(text),
+                f64 => try std.fmt.parseFloat(f64, text),
+                []const u8 => text,
+                else => try std.fmt.parseInt(Value, text, 10),
+            };
+        }
+    }
+    return update;
+}
+
+fn clonePreferencePath(allocator: std.mem.Allocator, existing: []const u8, updated: ?[]const u8) !?[]u8 {
+    const path = updated orelse return null;
+    return if (std.mem.eql(u8, existing, path)) null else try allocator.dupe(u8, path);
+}
+
+fn reportedConnectionLimit(value: u32) i64 {
+    return if (value == std.math.maxInt(u32)) -1 else value;
+}
+
+fn reportedTransport(transport: TransportDisposition) u8 {
+    const tcp = transport.incoming_tcp or transport.outgoing_tcp;
+    const utp = transport.toEnableUtp();
+    // qBittorrent has no value for disabled transports or for direction.
+    if (tcp == utp) return 0;
+    return if (tcp) 1 else 2;
+}
+
+fn updatedTransport(current: TransportDisposition, update: PreferencesUpdate) TransportDisposition {
+    if (update.transport_disposition) |bits| return .fromBitfield(bits);
+    if (update.outgoing_tcp == null and update.outgoing_utp == null and
+        update.incoming_tcp == null and update.incoming_utp == null)
+    {
+        return if (update.enable_utp) |enabled| .fromEnableUtp(enabled) else current;
+    }
+    return .{
+        .outgoing_tcp = update.outgoing_tcp orelse current.outgoing_tcp,
+        .outgoing_utp = update.outgoing_utp orelse current.outgoing_utp,
+        .incoming_tcp = update.incoming_tcp orelse current.incoming_tcp,
+        .incoming_utp = update.incoming_utp orelse current.incoming_utp,
+    };
+}
 
 test "a ratio that JSON cannot hold is refused" {
     for ([_][]const u8{
@@ -2243,7 +2321,7 @@ test "a ratio that JSON cannot hold is refused" {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var problem: []const u8 = "json";
-        try std.testing.expectError(error.InvalidRatio, PreferencesUpdate.parse(arena.allocator(), &params, &problem));
+        try std.testing.expectError(error.InvalidRatio, parsePreferencesUpdate(arena.allocator(), &params, &problem));
         try std.testing.expectEqualStrings("max_ratio", problem);
     }
 }
@@ -2333,7 +2411,7 @@ fn expectPreferences(body: []const u8, expected: PreferencesUpdate) !void {
     var params = try Params.parse(std.testing.allocator, .{ .method = "POST", .path = "/", .body = body });
     defer params.deinit();
     var problem: []const u8 = "";
-    try std.testing.expectEqualDeep(expected, try PreferencesUpdate.parse(arena.allocator(), &params, &problem));
+    try std.testing.expectEqualDeep(expected, try parsePreferencesUpdate(arena.allocator(), &params, &problem));
 }
 
 test "every preference can be set by JSON and by form" {
@@ -2341,8 +2419,8 @@ test "every preference can be set by JSON and by form" {
         const text, const json, const value = switch (@typeInfo(@FieldType(PreferencesUpdate, name)).optional.child) {
             bool => .{ "true", "true", true },
             f64 => .{ "2.5", "2.5", 2.5 },
-            []const u8 => .{ "1.2.3.4", "\"1.2.3.4\"", "1.2.3.4" },
-            else => .{ "3", "3", 3 },
+            []const u8 => .{ "/tmp/example", "\"/tmp/example\"", "/tmp/example" },
+            else => .{ "1", "1", 1 },
         };
         var expected: PreferencesUpdate = .{};
         @field(expected, name) = value;
@@ -2357,7 +2435,7 @@ test "a bad preference is named" {
     var params = try Params.parse(std.testing.allocator, .{ .method = "POST", .path = "/", .body = "dl_limit=1&dht=perhaps" });
     defer params.deinit();
     var problem: []const u8 = "";
-    try std.testing.expectError(error.InvalidBoolean, PreferencesUpdate.parse(std.testing.allocator, &params, &problem));
+    try std.testing.expectError(error.InvalidBoolean, parsePreferencesUpdate(std.testing.allocator, &params, &problem));
     try std.testing.expectEqualStrings("dht", problem);
 }
 

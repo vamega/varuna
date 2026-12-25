@@ -85,6 +85,10 @@ pub const SyncState = struct {
         return .{ .allocator = allocator };
     }
 
+    pub fn invalidateFreeSpace(self: *SyncState) void {
+        self.free_space.expires = 0;
+    }
+
     pub fn deinit(self: *SyncState) void {
         inline for (.{ "torrents", "categories", "tags", "trackers" }) |name| @field(self, name).deinit(self.allocator);
     }

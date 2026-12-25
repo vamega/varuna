@@ -115,6 +115,7 @@ const Daemon = struct {
 };
 
 pub fn run(shell: *Shell) !void {
+    try checkPreferences(shell);
     const both = [_]posix.SIG{ .TERM, .KILL };
     for (both) |signal| try runOne(shell, signal, harness.default_backend);
     // A daemon that may not use io_uring takes one of these.
@@ -122,6 +123,50 @@ pub fn run(shell: *Shell) !void {
         for (both, [_][]const u8{ "epoll_mmap", "epoll_posix" }) |signal, backend| try runOne(shell, signal, backend);
     }
     std.debug.print("restart scenarios PASSED\n", .{});
+}
+
+fn checkPreferences(shell: *Shell) !void {
+    const work_dir = try shell.createTempDir("varuna-preferences");
+    var daemon = try Daemon.start(shell, work_dir, "prefs", harness.default_backend);
+    defer daemon.process.stop();
+    const target = try shell.path(&.{ daemon.dir, "downloads" });
+    try shell.makePath(target);
+    const scratch = try shell.path(&.{ daemon.dir, "incomplete" });
+    try shell.makePath(scratch);
+    try postSavedPreference(&daemon, "/api/v2/app/setPreferences", try shell.fmt(
+        "dl_limit=12345678&max_connec=37&encryption=2&save_path={s}&temp_path_enabled=true&temp_path={s}",
+        .{ try harness.urlEncode(shell, target), try harness.urlEncode(shell, scratch) },
+    ));
+    try postSavedPreference(&daemon, "/api/v2/transfer/setUploadLimit", "limit=87654321");
+    daemon.end(.KILL);
+    try daemon.launch();
+
+    const body = try harness.apiGet(shell, daemon.api_port, daemon.sid, "/api/v2/app/preferences");
+    defer shell.allocator.free(body);
+    const schema = struct {
+        dl_limit: u64,
+        up_limit: u64,
+        max_connec: i64,
+        encryption: u8,
+        save_path: []const u8,
+        temp_path: []const u8,
+        temp_path_enabled: bool,
+    };
+    const observed = try std.json.parseFromSlice(schema, shell.allocator, body, .{ .ignore_unknown_fields = true });
+    defer observed.deinit();
+    const value = observed.value;
+    if (value.dl_limit != 12345678 or value.up_limit != 87654321 or value.max_connec != 37 or value.encryption != 2 or
+        !std.mem.eql(u8, value.save_path, target) or !std.mem.eql(u8, value.temp_path, scratch) or !value.temp_path_enabled)
+    {
+        std.debug.print("preferences after SIGKILL differ from those saved before it: {s}\n", .{body});
+        return error.PreferencesLost;
+    }
+}
+
+fn postSavedPreference(daemon: *const Daemon, path: []const u8, body: []const u8) !void {
+    const url = try daemon.shell.fmt("http://127.0.0.1:{d}{s}", .{ daemon.api_port, path });
+    const cookie = try daemon.shell.fmt("SID={s}", .{daemon.sid});
+    try daemon.shell.exec(&.{ "curl", "--fail-with-body", "--silent", "--show-error", "-b", cookie, url, "-d", body }, .{});
 }
 
 fn runOne(shell: *Shell, signal: posix.SIG, backend: []const u8) !void {

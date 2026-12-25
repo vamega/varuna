@@ -39,6 +39,7 @@ const accepted = [_]Accepted{
             "preferences/result/max_active_*",
             "preferences/result/max_uploads*",
             "preferences/result/peer_tos",
+            "preferences/result/socket_backlog_size",
             "preferences/result/stop_tracker_timeout",
             "preferences/result/temp_path",
         },
