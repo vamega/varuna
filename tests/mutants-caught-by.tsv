@@ -152,6 +152,7 @@ disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the 
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 dns-cache-hit-at-expiry	src.root	io.dns_threadpool.test.threadpool cache returns the latest address with the requested port
 dns-hosts-case-sensitive	src.root	io.dns_files.test.c-ares hosts aliases honor the bound family and preserve first entries
+dns-miss-same-size-rewrite	src.root	io.dns_files.test.c-ares file snapshots follow replaced symlinks, rewrites and deletion on io_uring
 dns-ndots-boundary	src.root	io.dns_files.test.c-ares search, domain and ndots are replaced together
 dns-public-fallback	src.root	io.dns_custom.resolv_conf.test.missing DNS configuration can only fall back to the systemd loopback stub
 dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket

@@ -405,13 +405,22 @@ test "c-ares file snapshots follow replaced symlinks, rewrites and deletion on i
     try std.testing.expect(snap.hosts.lookup("host", 7, null).?.eql(.initIp4(.{ 127, 0, 0, 3 }, 7)));
     try std.testing.expect(snap.settings.servers.servers[0].eql(.initIp4(.{ 127, 0, 0, 3 }, 53)));
     try std.testing.expectEqualStrings("other", snap.settings.domains[0]);
+    // A failed refresh keeps the last usable data. A missing path
+    // deliberately removes it on the next probe.
+    const working = snap.generation;
+    try tmp.dir.symLink(".", "invalid", .{});
+    try posix.renameat(tmp.dir.fd, "invalid", tmp.dir.fd, "hosts");
+    try read(&files, 3000);
+    try std.testing.expectEqual(working, snap.generation);
+    try std.testing.expect(snap.hosts.lookup("host", 7, null).?.eql(.initIp4(.{ 127, 0, 0, 3 }, 7)));
+
     try tmp.dir.deleteFile("hosts");
     try tmp.dir.deleteFile("resolv.conf");
-    try read(&files, 3000);
+    try read(&files, 4000);
     try std.testing.expect(snap.hosts.lookup("host", 7, null) == null);
     try std.testing.expect(snap.settings.servers.empty());
     try tmp.dir.writeFile(.{ .sub_path = "hosts", .data = "127.0.0.4 host\n" });
-    files.tick(4000);
+    files.tick(5000);
     try std.testing.expect(!files.idle());
     // The deferred shutdown has to drain the outstanding metadata probes.
 }

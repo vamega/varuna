@@ -15,6 +15,12 @@
         .new = "std.mem.countScalar(u8, host, '.') > self.ndots",
     },
     .{
+        .name = "dns-miss-same-size-rewrite",
+        .file = "src/io/dns_files.zig",
+        .old = "if (file.last) |last| if (same(last, file.info))",
+        .new = "if (file.last) |last| if (last.size == file.info.size)",
+    },
+    .{
         .name = "dns-public-fallback",
         .file = "src/io/dns_custom/resolv_conf.zig",
         .old = "net.Address.initIp4(.{ 127, 0, 0, 53 }, 53),",

@@ -32,6 +32,10 @@ IPv6 nameserver support. The adapter uses a local server at `127.0.0.1`
 when no nameserver is available. The separate custom resolver now falls back
 only to `127.0.0.53`. Explicit public servers still work.
 
+In a separate loopback trial, c-ares resolved a CNAME and its target address
+in one response. A CNAME alone without an address left the name unresolved.
+This limitation does not affect aliases in `/etc/hosts`.
+
 A loopback stub may be unreachable from a socket bound to a VPN device.
 For native systemd-resolved lookups, a local test resolved `localhost` through
 both D-Bus and Varlink. The ring waited for sd-bus readiness, but sd-bus
@@ -43,10 +47,10 @@ operations. Neither probe is in the daemon.
 Tests with system and bundled c-ares cover cancellation, source changes,
 TCP fallback, replaced symlinks, deleted hosts and pending queries. In an
 isolated daemon trial, changing both files redirected a pending lookup in
-736 ms while a WebAPI request completed in 0.59 ms. HTTP and UDP hosts
+703 ms while a WebAPI request completed in 0.58 ms. HTTP and UDP hosts
 aliases needed no DNS packets. With missing configuration neither resolver
 sent queries to the former public fallback. The syscall audit passed and
-the tests caught all three new DNS mutants.
+the tests caught all four new DNS mutants.
 
 See startup in `src/main.zig:452`, file checks in `src/io/dns_files.zig:152`,
 reload and socket handling in `src/io/dns_cares_async.zig:298` and
