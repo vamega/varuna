@@ -1,129 +1,11 @@
 const std = @import("std");
 const varuna = @import("varuna");
-const pw = varuna.net.peer_wire;
 const ext = varuna.net.extensions;
 const bencode = varuna.torrent.bencode;
 const krpc = varuna.dht.krpc;
 const Bitfield = varuna.bitfield.Bitfield;
 
-// ── Adversarial peer wire protocol tests ─────────────────────
-//
-// These tests verify that the protocol parsing layer correctly rejects
-// malicious or malformed peer messages without crashing or leaking memory.
-// They exercise real parsing functions (bencode.parse, ext.decodeExtensionHandshake,
-// krpc.parse) with adversarial input.  Where peer_wire functions do I/O via
-// io_uring (readMessageAlloc), we test the constants, serialization, and
-// the higher-level parsers that consume the payload bytes.
-
-// ═══════════════════════════════════════════════════════════════
-// 1. Peer wire protocol: message framing and serialization
-// ═══════════════════════════════════════════════════════════════
-
-// ── Oversized message guard ────────────────────────────────
-
-test "max_message_length is 1 MiB" {
-    // readMessageAlloc checks `length > max_message_length` and returns
-    // error.MessageTooLarge.  This constant must stay at 1 MiB.
-    try std.testing.expectEqual(@as(u32, 1048576), pw.max_message_length);
-}
-
-// ── Handshake format ───────────────────────────────────────
-
-test "handshake is exactly 68 bytes with correct structure" {
-    const buf = pw.serializeHandshake(@as([20]u8, @splat(0xAA)), @as([20]u8, @splat(0xBB)));
-    try std.testing.expectEqual(@as(usize, 68), buf.len);
-    try std.testing.expectEqual(@as(u8, 19), buf[0]);
-    try std.testing.expectEqualStrings("BitTorrent protocol", buf[1..20]);
-}
-
-test "handshake with wrong protocol length byte is detectable" {
-    var buf = pw.serializeHandshake(@as([20]u8, @splat(0xAA)), @as([20]u8, @splat(0xBB)));
-    buf[0] = 20;
-    try std.testing.expect(buf[0] != pw.protocol_length);
-}
-
-test "handshake with corrupted protocol string is detectable" {
-    var buf = pw.serializeHandshake(@as([20]u8, @splat(0xAA)), @as([20]u8, @splat(0xBB)));
-    buf[1] = 'X';
-    try std.testing.expect(!std.mem.eql(u8, buf[1..20], pw.protocol_string));
-}
-
-test "handshake sets BEP 10 extension bit" {
-    const buf = pw.serializeHandshake(@as([20]u8, @splat(0)), @as([20]u8, @splat(0)));
-    // reserved bytes are at offset 20..28, BEP 10 bit is byte 5 mask 0x10
-    try std.testing.expect((buf[20 + ext.reserved_byte] & ext.reserved_mask) != 0);
-}
-
-// ── Serialized message lengths ─────────────────────────────
-
-test "choke/unchoke/interested/not_interested serialize to length=1" {
-    const ids = [_]u8{ 0, 1, 2, 3 };
-    for (ids) |id| {
-        const header = pw.serializeHeader(id, &.{});
-        const wire_len = std.mem.readInt(u32, header[0..4], .big);
-        try std.testing.expectEqual(@as(u32, 1), wire_len);
-    }
-}
-
-test "have message serializes to length=5" {
-    const buf = pw.serializeHave(42);
-    const wire_len = std.mem.readInt(u32, buf[0..4], .big);
-    try std.testing.expectEqual(@as(u32, 5), wire_len);
-    try std.testing.expectEqual(@as(u8, 4), buf[4]); // msg id
-}
-
-test "request message serializes to length=13" {
-    const buf = pw.serializeRequest(.{ .piece_index = 0, .block_offset = 0, .length = 16384 });
-    const wire_len = std.mem.readInt(u32, buf[0..4], .big);
-    try std.testing.expectEqual(@as(u32, 13), wire_len);
-    try std.testing.expectEqual(@as(u8, 6), buf[4]); // msg id
-}
-
-test "piece header encodes correct frame length" {
-    const header = try pw.serializePieceHeader(0, 0, 16384);
-    const wire_len = std.mem.readInt(u32, header[0..4], .big);
-    // 1 (id) + 8 (index + offset) + 16384 (block) = 16393
-    try std.testing.expectEqual(@as(u32, 16393), wire_len);
-}
-
-// ── Request with oversized block length (> 128KB) ──────────
-
-test "request with block_length > 128KB encodes but is abusive" {
-    // BEP 3 allows 16KB blocks; 128KB is a common upper limit.
-    // The wire serializer does not reject this -- the event loop must.
-    const abusive_block: u32 = 256 * 1024;
-    const req = pw.serializeRequest(.{
-        .piece_index = 0,
-        .block_offset = 0,
-        .length = abusive_block,
-    });
-    const length_field = std.mem.readInt(u32, req[13..17], .big);
-    try std.testing.expectEqual(abusive_block, length_field);
-    try std.testing.expect(abusive_block > 128 * 1024);
-}
-
-// ── Keep-alive ─────────────────────────────────────────────
-
-test "keep-alive is zero-length message" {
-    const msg_len = std.mem.readInt(u32, &pw.keepalive_bytes, .big);
-    try std.testing.expectEqual(@as(u32, 0), msg_len);
-}
-
-// ── Cancel vs request ──────────────────────────────────────
-
-test "cancel and request have same payload size but different IDs" {
-    const req_header = pw.serializeHeader(6, &(@as([12]u8, @splat(0))));
-    const cancel_header = pw.serializeHeader(8, &(@as([12]u8, @splat(0))));
-    try std.testing.expectEqual(
-        std.mem.readInt(u32, req_header[0..4], .big),
-        std.mem.readInt(u32, cancel_header[0..4], .big),
-    );
-    try std.testing.expect(req_header[4] != cancel_header[4]);
-}
-
-// ═══════════════════════════════════════════════════════════════
-// 2. Bitfield bounds checking
-// ═══════════════════════════════════════════════════════════════
+// ── Bitfield bounds ─────────────────────────────────────────
 
 test "bitfield.set rejects out-of-range piece indices" {
     var bf = try Bitfield.init(std.testing.allocator, 10);
@@ -161,7 +43,7 @@ test "bitfield import with empty data sets nothing" {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// 3. Extension handshake decoding (real parser, adversarial input)
+// Extension handshake decoding (real parser, adversarial input)
 // ═══════════════════════════════════════════════════════════════
 
 test "extension handshake rejects empty input" {
@@ -310,7 +192,7 @@ test "extension support detection with various reserved byte patterns" {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// 4. Bencode parser (real parser, adversarial input)
+// Bencode parser (real parser, adversarial input)
 // ═══════════════════════════════════════════════════════════════
 
 test "bencode rejects empty input" {
@@ -470,7 +352,7 @@ test "bencode rejects zero-length prefix for byte string" {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// 5. KRPC message parsing (real parser, adversarial input)
+// KRPC message parsing (real parser, adversarial input)
 // ═══════════════════════════════════════════════════════════════
 
 test "krpc rejects empty input" {

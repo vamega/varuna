@@ -100,6 +100,36 @@
         .new = "if (start + len > 1 << 40) return;",
     },
     .{
+        .name = "oversized-peer-frame-accepted",
+        .file = "src/io/peer_steps.zig",
+        .old = "if (msg_len > pw.max_message_length) {",
+        .new = "if (msg_len > pw.max_message_length + 1) {",
+    },
+    .{
+        .name = "largest-peer-frame-refused",
+        .file = "src/io/peer_steps.zig",
+        .old = "if (msg_len > pw.max_message_length) {",
+        .new = "if (msg_len >= pw.max_message_length) {",
+    },
+    .{
+        .name = "oversized-request-served",
+        .file = "src/io/seed_handler.zig",
+        .old = "if (block_length > 128 * 1024) return;",
+        .new = "if (block_length > 256 * 1024) return;",
+    },
+    .{
+        .name = "largest-request-refused",
+        .file = "src/io/seed_handler.zig",
+        .old = "if (block_length > 128 * 1024) return;",
+        .new = "if (block_length >= 128 * 1024) return;",
+    },
+    .{
+        .name = "request-length-truncated",
+        .file = "src/net/peer_wire.zig",
+        .old = "buf[13..17], request.length, .big",
+        .new = "buf[13..17], request.length & 0xffff, .big",
+    },
+    .{
         .name = "serve-incomplete-piece",
         .file = "src/io/seed_handler.zig",
         .old = "if (!cp.has(piece_index)) return;",
@@ -2288,6 +2318,30 @@
         .file = "src/config.zig",
         .old = "config.network.dht_max_packets_per_second == 0 or\n        ",
         .new = "",
+    },
+    .{
+        .name = "dns-cache-hit-at-expiry",
+        .file = "src/io/dns_custom/cache.zig",
+        .old = "if (e.expiresAt() <= now) return null;",
+        .new = "if (e.expiresAt() < now) return null;",
+    },
+    .{
+        .name = "bind-device-allows-empty-name",
+        .file = "src/net/socket.zig",
+        .old = "if (device.len == 0 or device.len >= IFNAMSIZ)",
+        .new = "if (device.len >= IFNAMSIZ)",
+    },
+    .{
+        .name = "epoll-mmap-latest-timer-first",
+        .file = "src/io/epoll_mmap_io.zig",
+        .old = "if (d < min_deadline) {",
+        .new = "if (d > min_deadline) {",
+    },
+    .{
+        .name = "kqueue-posix-wrong-cancel-tag",
+        .file = "src/io/kqueue_posix_io.zig",
+        .old = ".fsync => .{ .fsync = error.OperationCanceled },",
+        .new = ".fsync => .{ .close = error.OperationCanceled },",
     },
     .{
         .name = "broken-pipe-ends-epoll-posix",

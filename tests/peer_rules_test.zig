@@ -268,7 +268,53 @@ fn be(x: u32) [4]u8 {
     return std.mem.toBytes(std.mem.nativeToBig(u32, x));
 }
 
+test "a peer may announce a frame of at most one MiB" {
+    const limit = 1024 * 1024;
+    for ([_]u32{ limit - 1, limit, limit + 1, std.math.maxInt(u32) }) |len| {
+        const s = try Swarm.create(.{ .pieces = 1 });
+        defer s.destroy();
+        const r = try s.connect(.they_dialed);
+        try testing.expect(s.isConnected(r));
+
+        // The length alone must decide whether to wait for the body.
+        try s.el.io.pushSocketRecvBytes(r.local, &be(len));
+        try s.run();
+        try testing.expectEqual(len <= limit, s.isConnected(r));
+        if (len <= limit) {
+            const peer = &s.el.peers[r.slot];
+            try testing.expectEqual(.active_recv_body, peer.state);
+            try testing.expectEqual(len, peer.body_expected);
+        }
+    }
+}
+
 // ── Serving ──────────────────────────────────────────────────
+
+test "a REQUEST over 128 KiB spends no upload allowance and starts no read" {
+    const limit = 128 * 1024;
+    // Both requests fit in the piece. Only the block size limit can refuse one.
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 2 * limit, .have = &.{0} });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .interested, &.{});
+    s.el.setGlobalUlLimit(limit);
+    s.el.io.config.faults.read_latency_ns = std.time.ns_per_s;
+
+    try s.request(r, 0, 0, limit + 1);
+    try testing.expectEqual(limit, s.el.allowance(s.tid, .upload));
+    try testing.expectEqual(0, s.el.pending_reads.items.len);
+    try testing.expectEqual(null, r.heard(.piece, 0));
+
+    // No time has passed on the rate limiter's clock.
+    try s.request(r, 0, 0, limit);
+    try testing.expectEqual(0, s.el.allowance(s.tid, .upload));
+    try testing.expectEqual(1, s.el.pending_reads.items.len);
+    try s.el.io.advance(2 * std.time.ns_per_s);
+    try s.run();
+    const answer = r.heard(.piece, 0) orelse return error.RequestIgnored;
+    try testing.expectEqualSlices(u8, s.data[0..limit], answer[8..]);
+    try testing.expectEqual(null, r.heard(.piece, 1));
+}
 
 test "REQUEST is answered whichever side opened the connection" {
     // Regression for 3af560a: only peers that had dialed us were served.

@@ -76,6 +76,39 @@ test "any DHT message is survived" {
     }.parse);
 }
 
+test "HAVE, REQUEST and PIECE preserve the piece, offset and block length on the wire" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const piece = try tc.draw(gen.integers(u32, .{}));
+            const offset = try tc.draw(gen.integers(u32, .{}));
+            const len = try tc.draw(gen.integers(u32, .{}));
+            try harness.call(tc, 0, check, .{ tc, piece, offset, len });
+        }
+
+        fn check(_: Allocator, tc: *TestCase, piece: u32, offset: u32, len: u32) !void {
+            const wire = net.peer_wire;
+            const have = wire.serializeHave(piece);
+            const request = wire.serializeRequest(.{ .piece_index = piece, .block_offset = offset, .length = len });
+            try tc.expectEqualSlices(u8, &.{ 0, 0, 0, 5, 4 }, have[0..5]);
+            try tc.expectEqualSlices(u8, &.{ 0, 0, 0, 13, 6 }, request[0..5]);
+            try tc.expectEqual(piece, std.mem.readInt(u32, have[5..9], .big));
+            try tc.expectEqualSlices(u8, have[5..9], request[5..9]);
+            try tc.expectEqual(offset, std.mem.readInt(u32, request[9..13], .big));
+            try tc.expectEqual(len, std.mem.readInt(u32, request[13..17], .big));
+
+            // PIECE includes the nine bytes before the block in its length.
+            if (len > std.math.maxInt(u32) - 9) {
+                if (@sizeOf(usize) > 4) try std.testing.expectError(error.MessageTooLarge, wire.serializePieceHeader(piece, offset, len));
+                return;
+            }
+            const header = try wire.serializePieceHeader(piece, offset, len);
+            try tc.expectEqual(len + 9, std.mem.readInt(u32, header[0..4], .big));
+            try tc.expectEqual(@as(u8, 7), header[4]);
+            try tc.expectEqualSlices(u8, request[5..13], header[5..13]);
+        }
+    }.property);
+}
+
 test "any extension message of a peer is survived" {
     try survives(@src(), inputs.BencodeText, struct {
         fn parse(a: Allocator, input: []const u8) !void {

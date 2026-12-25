@@ -43,6 +43,7 @@ bind-address-only-for-listeners	tests.all	bound_socket_test.test.every kind of c
 bind-all-ip6-serves-ip4	tests.all	bound_socket_test.test.a real socket is bound, or the real error is understood
 bind-datagrams-in-trouble	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
 bind-datagrams-to-the-other-family	tests.all	bound_socket_test.test.uTP and the DHT leave out the other family
+bind-device-allows-empty-name	tests.all	bind_device_test.test.the interface name must be nonempty and leave room for a terminator
 bind-device-forgotten	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
 bind-dht-runs-without-network	tests.all	bound_socket_test.test.the DHT waits for the VPN, and then asks at once
 bind-first-address-of-a-name	src.root	io.dns.test.choose prefers an address that the bind address can reach
@@ -140,6 +141,7 @@ directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and 
 disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permanently
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
+dns-cache-hit-at-expiry	src.root	io.dns_threadpool.test.threadpool cache returns the latest address with the requested port
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
@@ -151,6 +153,7 @@ endgame-asks-again-and-again	tests.all	peer_rules_test.test.in the endgame a blo
 endgame-before-free-blocks	tests.all	peer_rules_test.test.a quick peer gets the free blocks of a piece before one that is owed
 endgame-block-lost-with-its-first-peer	src.root	io.downloading_piece.test.a block is asked of two peers at most, and stays requested until both are gone
 endgame-block-not-cancelled	tests.all	peer_rules_test.test.in the endgame a block is asked of two peers at most, and once of each
+epoll-mmap-latest-timer-first	tests.all	epoll_mmap_io_test.test.EpollMmapIO multiple timers fire in deadline order
 error-page-stored-as-the-file	tests.all	redirects_test.test.a large page around a redirect or an error is not read
 existing-files-check-forgotten	tests.all	restore_test.test.a kill during an add leaves the torrent there completely or not at all
 existing-files-not-checked	tests.all	restore_test.test.a torrent added again at another path has only the pieces that are there
@@ -210,7 +213,10 @@ ipv6-off-for-good	tests.all	dht_bootstrap_test.test.a daemon that starts without
 join-ignores-bitfield	tests.all	peer_rules_test.test.a peer is only asked for pieces it has
 json-text-keeps-bad-bytes	src.root	rpc.json_body.test.any bytes become a JSON string
 known-utp-peer-ignores-the-settings	tests.all	utp_peer_test.test.a peer that is known to answer over uTP is dialed there first, unless the settings forbid it
+kqueue-posix-wrong-cancel-tag	src.io.kqueue_posix_io	kqueue_posix_io.test.KqueuePosixIO: makeCancelledResult preserves every op tag
 krpc-text-past-the-end	tests.properties.all	parsers.test.any DHT message is survived
+largest-peer-frame-refused	tests.all	peer_rules_test.test.a peer may announce a frame of at most one MiB
+largest-request-refused	tests.all	peer_rules_test.test.a REQUEST over 128 KiB spends no upload allowance and starts no read
 last-of-equal-keys	tests.properties.all	torrents.test.the info-hash is of the dictionary that was parsed
 last-recheck-overtakes	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass
 last-sync-ignores-earlier-error	tests.all	torrent_sync_test.test.the last sync of a removed torrent reports its pieces only if no sync failed
@@ -268,7 +274,7 @@ mse-keyA-keyB-swapped	tests.all	peer_rules_test.test.an encrypted connection fro
 mse-metadata-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
 mse-peer-dialed-for-ever-for-a-new-key	tests.all	magnet_test.test.a peer that spoils every key is not dialed for ever
 mse-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
-mse-rc4-discard-768	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
+mse-rc4-discard-768	src.root	crypto.backend.test.RC4 backend skips exactly 1024 bytes for BEP 6
 mse-utp-peer-not-dialed-again-for-a-new-key	src.root	io.utp_handler.test.a uTP peer that would hang up because of the key is dialed again, once
 multipart-boundary-with-parameter	src.root	rpc.multipart.test.a parameter after the boundary does not belong to it
 multipart-empty-part-crashes	src.root	rpc.multipart.test.multipart parser handles truncated valid input
@@ -287,6 +293,8 @@ old-padding-stays-after-a-kill	tests.all	restore_test.test.a removal with files 
 one-silence-drops-all-requests	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 one-tracker-takes-all-announces	tests.all	magnet_test.test.removing a tracker leaves the announce to another one alone
 outbound-infohash-unchecked	tests.all	peer_rules_test.test.a peer we dialed must answer with our info-hash
+oversized-peer-frame-accepted	tests.all	peer_rules_test.test.a peer may announce a frame of at most one MiB
+oversized-request-served	tests.all	peer_rules_test.test.a REQUEST over 128 KiB spends no upload allowance and starts no read
 padding-deleted-without-knowing-all-torrents	tests.all	restore_test.test.old padding files stay if a torrent is not restored
 padding-is-a-file	src.root	torrent.metainfo.test.padding files are not files
 padding-is-not-hashed	src.root	torrent.create.test.each file of a padded torrent starts at a piece
@@ -349,6 +357,7 @@ removed-torrent-blocks-joined	src.root	io.event_loop.test.event loop supports hi
 removed-tracker-leaves-its-round-open	tests.all	magnet_test.test.when the last tracker to answer is removed, the others are asked again soon
 rename-in-doubt-forgotten	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 repeated-copy-needs-every-source	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
+request-length-truncated	tests.properties.all	parsers.test.HAVE, REQUEST and PIECE preserve the piece, offset and block length on the wire
 request-timeout-dead	src.root	io.peer_policy.test.checkPeerTimeouts removes download peers with stalled requests
 requests-do-not-count	tests.all	peer_rules_test.test.the download limit holds requests back
 restarted-listener-deaf	tests.all	peer_rules_test.test.a listener that was restarted at once accepts connections

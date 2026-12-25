@@ -390,18 +390,15 @@ test "handshake serialization roundtrip" {
     try std.testing.expectEqual(@as(usize, 68), buf.len);
 }
 
-test "handshake prefix validation rejects wrong length byte" {
-    var buf = serializeHandshake(@as([20]u8, @splat(0xAA)), @as([20]u8, @splat(0xBB)));
-    buf[0] = protocol_length + 1;
-
-    try std.testing.expectError(error.InvalidHandshakeProtocol, validateHandshakePrefix(&buf));
-}
-
-test "handshake prefix validation rejects wrong protocol string" {
-    var buf = serializeHandshake(@as([20]u8, @splat(0xAA)), @as([20]u8, @splat(0xBB)));
-    buf[1] = 'X';
-
-    try std.testing.expectError(error.InvalidHandshakeProtocol, validateHandshakePrefix(&buf));
+test "the whole handshake prefix must match" {
+    var buf = serializeHandshake(@splat(0), @splat(1));
+    try validateHandshakePrefix(&buf);
+    for (0..20) |i| {
+        try std.testing.expectError(error.InvalidHandshakeProtocol, validateHandshakePrefix(buf[0..i]));
+        buf[i] ^= 1;
+        try std.testing.expectError(error.InvalidHandshakeProtocol, validateHandshakePrefix(&buf));
+        buf[i] ^= 1;
+    }
 }
 
 test "peer wire payload length validation rejects malformed fixed-size messages" {
@@ -420,41 +417,15 @@ test "peer wire payload length validation rejects malformed fixed-size messages"
     try std.testing.expect(validatePayloadLength(255, 99));
 }
 
-test "handshake preserves distinct info_hash and peer_id" {
-    var info_hash: [20]u8 = undefined;
-    var peer_id: [20]u8 = undefined;
-    for (0..20) |i| {
-        info_hash[i] = @intCast(i);
-        peer_id[i] = @intCast(i + 100);
-    }
-    const buf = serializeHandshake(info_hash, peer_id);
-    try std.testing.expectEqualSlices(u8, &info_hash, buf[28..48]);
-    try std.testing.expectEqualSlices(u8, &peer_id, buf[48..68]);
-}
-
 test "keepalive is four zero bytes" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, &keepalive_bytes);
 }
 
-test "serializeHeader choke id=0" {
-    const header = serializeHeader(0, &.{});
-    // length = 1 (id only, no payload), big-endian
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 1, 0 }, &header);
-}
-
-test "serializeHeader unchoke id=1" {
-    const header = serializeHeader(1, &.{});
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 1, 1 }, &header);
-}
-
-test "serializeHeader interested id=2" {
-    const header = serializeHeader(2, &.{});
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 1, 2 }, &header);
-}
-
-test "serializeHeader not_interested id=3" {
-    const header = serializeHeader(3, &.{});
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 1, 3 }, &header);
+test "control messages consist of the length and the id" {
+    for (0..4) |id| {
+        const byte: u8 = @intCast(id);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 1, byte }, &serializeHeader(byte, &.{}));
+    }
 }
 
 test "serializeHeader bitfield id=5 with payload" {
@@ -464,77 +435,25 @@ test "serializeHeader bitfield id=5 with payload" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 3, 5 }, &header);
 }
 
-test "serializeHave encodes piece_index big-endian" {
-    const buf = serializeHave(42);
-    // length=5 (1 id + 4 index), id=4, index=42
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 5, 4, 0, 0, 0, 42 }, &buf);
-}
-
 test "serializeHave with large piece_index" {
     const buf = serializeHave(0x01020304);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 5, 4, 0x01, 0x02, 0x03, 0x04 }, &buf);
 }
 
-test "serializeHave piece_index zero" {
-    const buf = serializeHave(0);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 5, 4, 0, 0, 0, 0 }, &buf);
+test "REQUEST and CANCEL name the same block with different ids" {
+    const request = serializeRequest(.{ .piece_index = 1, .block_offset = 0x4000, .length = 0x1000 });
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 13, 6, 0, 0, 0, 1, 0, 0, 64, 0, 0, 0, 16, 0 }, &request);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 13, 8 }, &serializeHeader(8, request[5..]));
 }
 
-test "serializeRequest encodes three u32 fields" {
-    const buf = serializeRequest(.{
-        .piece_index = 1,
-        .block_offset = 16384,
-        .length = 16384,
-    });
-    // length = 1 + 12 = 13
-    var expected: [17]u8 = undefined;
-    std.mem.writeInt(u32, expected[0..4], 13, .big);
-    expected[4] = 6;
-    std.mem.writeInt(u32, expected[5..9], 1, .big);
-    std.mem.writeInt(u32, expected[9..13], 16384, .big);
-    std.mem.writeInt(u32, expected[13..17], 16384, .big);
-    try std.testing.expectEqualSlices(u8, &expected, &buf);
-}
+test "PIECE counts its id and two fields before the block" {
+    const header = try serializePieceHeader(7, 0, 16384);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 64, 9, 7, 0, 0, 0, 7, 0, 0, 0, 0 }, &header);
 
-test "serializeRequest with zero values" {
-    const buf = serializeRequest(.{
-        .piece_index = 0,
-        .block_offset = 0,
-        .length = 0,
-    });
-    try std.testing.expectEqualSlices(u8, &[_]u8{
-        0, 0, 0, 13, 6,
-        0, 0, 0, 0,  0,
-        0, 0, 0, 0,  0,
-        0, 0,
-    }, &buf);
-}
-
-test "serializePieceHeader encodes frame correctly" {
-    const header = try serializePieceHeader(7, 0, 1024);
-    // frame_length = 1 (id) + 8 (index+offset) + 1024 (block) = 1033
-    var expected: [13]u8 = undefined;
-    std.mem.writeInt(u32, expected[0..4], 1033, .big);
-    expected[4] = 7;
-    std.mem.writeInt(u32, expected[5..9], 7, .big);
-    std.mem.writeInt(u32, expected[9..13], 0, .big);
-    try std.testing.expectEqualSlices(u8, &expected, &header);
-}
-
-test "serializePieceHeader with standard block size" {
-    // standard 16 KiB block
-    const header = try serializePieceHeader(0, 0, 16384);
-    const frame_len = std.mem.readInt(u32, header[0..4], .big);
-    // 1 + 8 + 16384 = 16393
-    try std.testing.expectEqual(@as(u32, 16393), frame_len);
-    try std.testing.expectEqual(@as(u8, 7), header[4]);
-}
-
-test "serializePieceHeader with zero-length block" {
-    const header = try serializePieceHeader(0, 0, 0);
-    const frame_len = std.mem.readInt(u32, header[0..4], .big);
-    // 1 + 8 + 0 = 9
-    try std.testing.expectEqual(@as(u32, 9), frame_len);
+    const max_block = std.math.maxInt(u32) - 9;
+    const largest = try serializePieceHeader(0, 0, max_block);
+    try std.testing.expectEqual(std.math.maxInt(u32), std.mem.readInt(u32, largest[0..4], .big));
+    if (@sizeOf(usize) > 4) try std.testing.expectError(error.MessageTooLarge, serializePieceHeader(0, 0, max_block + 1));
 }
 
 test "expectEmptyPayload accepts zero length" {
