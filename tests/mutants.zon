@@ -3556,6 +3556,18 @@
         .new = "self.back or self.source_kind == .absent",
     },
     .{
+        .name = "saved-preferences-first-value-wins",
+        .file = "src/storage/torrent_store.zig",
+        .old = "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        .new = "ON CONFLICT (key) DO NOTHING",
+    },
+    .{
+        .name = "saved-preferences-lose-origin",
+        .file = "src/daemon/session_manager.zig",
+        .old = ".saved => .saved_api,",
+        .new = ".saved => .api_in_memory,",
+    },
+    .{
         .name = "tracker-failure-despite-answer",
         .file = "src/tracker/status.zig",
         .old = "if (self.pending == 0 and !self.answered) self.consecutive_failures +|= 1;",
@@ -3578,6 +3590,18 @@
         .file = "src/daemon/torrent_session.zig",
         .old = "} else {\n                for (self.effectiveTrackers()) |url| self.sendGoodbyes(url);\n            }\n            self.port = port;",
         .new = "}\n            self.port = port;",
+    },
+    .{
+        .name = "delete-selection-applies-to-wrong-path",
+        .file = "src/storage/torrent_store.zig",
+        .old = "UPDATE pending_deletions SET exclusive_paths = ?3 WHERE info_hash = ?1 AND save_path = ?2",
+        .new = "UPDATE pending_deletions SET exclusive_paths = ?3 WHERE info_hash = ?1",
+    },
+    .{
+        .name = "preferences-allow-long-component",
+        .file = "src/daemon/preferences.zig",
+        .old = "if (name.len > std.Io.Dir.max_name_bytes) return false;",
+        .new = "if (name.len > std.Io.Dir.max_path_bytes) return false;",
     },
     .{
         .name = "pooled-startup-exhausts-descriptors",

@@ -14,6 +14,7 @@ const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWrite
 const Torrent = store_mod.Torrent;
 const Change = store_mod.Change;
 const InfoHash = store_mod.InfoHash;
+const preferences = varuna.daemon.preferences;
 
 const Fixture = struct {
     tmp: fs.TmpDir,
@@ -126,6 +127,68 @@ test "a torrent comes back with every field after the database is reopened" {
     try testing.expectEqualDeep(full, try store.load(arena, full.info_hash));
     try testing.expectEqualDeep(simple(2), try store.load(arena, hash(2)));
     try testing.expectError(error.TorrentNotFound, store.load(arena, hash(3)));
+}
+
+test "saved preferences merge sparse patches and survive reopening the database" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    var first: [preferences.field_count]preferences.Row = undefined;
+    var second: [preferences.field_count]preferences.Row = undefined;
+    var writer = try TorrentStoreWriter.create(testing.allocator, try TorrentStore.open(fixture.path), .{});
+    {
+        errdefer _ = writer.destroy();
+        _ = try writer.submit(.{ .preferences = .{ .rows = try preferences.encode(arena, .{
+            .dl_limit = 10,
+            .up_limit = std.math.maxInt(u64),
+            .save_path = "/files/\xff",
+            .current_network_interface = "",
+            .queueing_enabled = true,
+        }, &first) } });
+        const ticket = try writer.submit(.{ .preferences = .{ .rows = try preferences.encode(arena, .{
+            .dl_limit = 0,
+            .queueing_enabled = false,
+        }, &second) } });
+        writer.flush();
+        try testing.expectEqual(.saved, writer.status(ticket));
+    }
+    try testing.expectEqual(0, writer.destroy());
+
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    try testing.expectEqualDeep(preferences.Update{
+        .dl_limit = 0,
+        .up_limit = std.math.maxInt(u64),
+        .save_path = "/files/\xff",
+        .current_network_interface = "",
+        .queueing_enabled = false,
+    }, try store.loadPreferences(arena));
+}
+
+test "preference origin distinguishes TOML, saved updates and unsaved runtime changes" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const Manager = varuna.daemon.session_manager.SessionManager;
+    var manager = Manager.init(testing.allocator);
+    defer manager.deinit();
+    manager.resume_db_path = fixture.path;
+    manager.preference_origins.toml.insert(.dl_limit);
+    manager.noteRestoredPreferences(.{ .up_limit = 20 });
+    try testing.expectEqual(.toml, manager.preferenceOrigin(.dl_limit));
+    try testing.expectEqual(.saved_api, manager.preferenceOrigin(.up_limit));
+    try testing.expectEqual(.builtin_default, manager.preferenceOrigin(.save_path));
+    try testing.expectEqual(null, try manager.savePreferences(.{ .dl_limit = 30 }));
+    try testing.expectEqual(.api_in_memory, manager.preferenceOrigin(.dl_limit));
+    {
+        var store = try TorrentStore.open(fixture.path);
+        errdefer store.close();
+        manager.store_writer = try TorrentStoreWriter.create(testing.allocator, store, .{});
+    }
+    const ticket = (try manager.savePreferences(.{ .dl_limit = 40 })).?;
+    const writer = manager.store_writer.?;
+    writer.flush();
+    try testing.expectEqual(.saved, writer.status(ticket));
+    try testing.expectEqual(.saved_api, manager.preferenceOrigin(.dl_limit));
 }
 
 test "a patch changes the fields that it names and no others" {
@@ -365,7 +428,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(5, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(6, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -414,7 +477,16 @@ test "DHT searches are saved, also in a database from before that" {
         defer store.close();
         try store.apply(&.{ add(simple(1)), add(simple(2)) });
     }
-    try fixture.sql("ALTER TABLE torrents DROP COLUMN dht_searched_on; ALTER TABLE torrents DROP COLUMN unchecked_pieces; DROP TABLE suspect_files; PRAGMA user_version = 2");
+    try fixture.sql(
+        \\ALTER TABLE torrents DROP COLUMN dht_searched_on;
+        \\ALTER TABLE torrents DROP COLUMN unchecked_pieces;
+        \\ALTER TABLE torrents DROP COLUMN download_path;
+        \\ALTER TABLE torrents DROP COLUMN final_path;
+        \\ALTER TABLE pending_deletions DROP COLUMN exclusive_paths;
+        \\DROP TABLE suspect_files;
+        \\DROP TABLE daemon_preferences;
+        \\PRAGMA user_version = 2;
+    );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
     try testing.expectEqualDeep(simple(1), try store.load(arena, hash(1)));

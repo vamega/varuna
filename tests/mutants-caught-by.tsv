@@ -93,6 +93,7 @@ contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a 
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
+delete-selection-applies-to-wrong-path	tests.properties.all	store.test.the torrent store reopens the exact narrowed deletion selection
 deletion-elsewhere-forgotten	tests.all	torrent_store_test.test.the files of a removed torrent are remembered until they are deleted
 deletion-gives-up-without-disk	tests.all	restore_test.test.a deletion waits for the disk with the files
 deletion-takes-shared-files	tests.all	restore_test.test.a deletion of the last run spares files that another torrent has now
@@ -341,6 +342,7 @@ pooled-startup-exhausts-descriptors	src.root	io.data_files.test.data file pool l
 pooled-storage-leaks-batches	src.root	storage.writer.test.pooled storage prepares one batch at a time and leaves no descriptors open
 pooled-sync-leaves-dirty	src.root	io.data_files.test.data file pool coalesces cold pins and never evicts a pending write
 pooled-write-ignores-file-identity	src.root	io.data_files.test.data file pool rejects a replacement inode before submitting a write
+preferences-allow-long-component	tests.all	api_endpoints_test.test.invalid preferences do not apply any of the request
 prefetched-block-counted-twice	tests.all	peer_rules_test.test.a block of a prefetched piece answers one request
 prefetched-piece-not-finished	tests.all	peer_rules_test.test.a piece is finished with its last block, also when another piece is still open
 prefetched-pieces-stranded	tests.all	peer_rules_test.test.a peer goes on with its next piece when another peer finished the current one
@@ -391,6 +393,8 @@ rpc-failed-pause-drops-the-rest	tests.all	rpc_server_sim_test.test.all torrents 
 same-file-twice-in-the-layers	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those
 saved-move-drops-torrent	tests.all	restore_test.test.a torrent whose saved move cannot be repeated shows that, and can be deleted
+saved-preferences-first-value-wins	tests.all	torrent_store_test.test.saved preferences merge sparse patches and survive reopening the database
+saved-preferences-lose-origin	tests.all	torrent_store_test.test.preference origin distinguishes TOML, saved updates and unsaved runtime changes
 scrape-entry-past-the-end	tests.properties.all	parsers.test.any answer of a UDP tracker is survived
 scrape-stats-type-trusted	src.root	tracker.scrape.test.fuzz tracker scrape response parser
 scrape-with-trackers-off	src.root	daemon.session_manager.test.torrents that are due together ask their trackers a part in each pass

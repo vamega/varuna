@@ -24,6 +24,7 @@ const SessionScan = @import("session_scan.zig").SessionScan;
 const torrent_store = @import("../storage/torrent_store.zig");
 const TorrentStore = torrent_store.TorrentStore;
 const writer_mod = @import("../storage/torrent_store_writer.zig");
+const preferences = @import("preferences.zig");
 const TorrentStoreWriter = writer_mod.TorrentStoreWriter;
 const TorrentRestorerOf = @import("torrent_restorer.zig").TorrentRestorerOf;
 const BanList = @import("../net/ban_list.zig").BanList;
@@ -213,6 +214,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// The only writer of the resume DB. null without a `resume_db_path`.
         store_writer: ?*TorrentStoreWriter = null,
+        preference_origins: preferences.Origins = .{},
         suspect_files: suspect_files.SuspectFiles,
         /// There was not enough memory for some torrents of the resume DB. They
         /// are not in `sessions`, and nobody knows their files.
@@ -454,6 +456,68 @@ pub fn SessionManagerOf(comptime IO: type) type {
             _ = writer.submit(change) catch |err| {
                 log.err("a change is not saved ({t}): {t}", .{ change, err });
             };
+        }
+
+        pub fn noteRestoredPreferences(self: *Self, update: preferences.Update) void {
+            self.preference_origins.saved = preferenceFields(update);
+        }
+
+        fn preferenceFields(update: preferences.Update) preferences.Fields {
+            const changed = update.fields();
+            return if (update.changesTransport()) changed.unionWith(preferences.transport_fields) else changed;
+        }
+
+        /// Called on the event loop after the update took effect.
+        pub fn savePreferences(self: *Self, update: preferences.Update) !?writer_mod.Ticket {
+            const changed = preferenceFields(update);
+            if (changed.count() == 0) return null;
+            self.preference_origins.note(changed, null);
+            const writer = self.store_writer orelse return null;
+            if (writer.isDiskFull()) return error.StoreDiskFull;
+
+            var patch = update;
+            if (patch.changesTransport()) {
+                const loop = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
+                // Store the resulting bitfield. Saving aliases independently
+                // could replay an older bitfield over a newer change.
+                patch.transport_disposition = loop.transport_disposition.toBitfield();
+                patch.enable_utp = null;
+                patch.outgoing_tcp = null;
+                patch.incoming_tcp = null;
+                patch.outgoing_utp = null;
+                patch.incoming_utp = null;
+            }
+            if (patch.max_ratio_act != null) patch.max_ratio_act = self.max_ratio_act;
+
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            var buffer: [preferences.field_count]preferences.Row = undefined;
+            const rows = try preferences.encode(arena.allocator(), patch, &buffer);
+            const bans = if (patch.banned_IPs != null) try self.snapshotBans(arena.allocator(), self.ban_list orelse return error.BanListUnavailable) else null;
+            const ticket = try writer.submit(.{ .preferences = .{ .rows = rows, .bans = bans } });
+            self.preference_origins.note(changed, ticket);
+            return ticket;
+        }
+
+        /// Effective origin for a future API. This and update methods run on
+        /// the event loop, as do readers of the effective runtime values.
+        pub fn preferenceOrigin(self: *Self, field: preferences.Field) preferences.Origin {
+            const origins = &self.preference_origins;
+            const latest = origins.latest.get(field);
+            if (latest.changed) {
+                const writer = self.store_writer orelse return .api_in_memory;
+                const path = self.resume_db_path orelse return .api_in_memory;
+                if (std.mem.eql(u8, std.mem.span(path), ":memory:")) return .api_in_memory;
+                const ticket = latest.ticket orelse return .api_in_memory;
+                return switch (writer.status(ticket)) {
+                    .waiting => .api_save_pending,
+                    .saved => .saved_api,
+                    .rejected => .api_in_memory,
+                };
+            }
+            if (origins.saved.contains(field)) return .saved_api;
+            if (origins.toml.contains(field)) return .toml;
+            return .builtin_default;
         }
 
         /// Whether the main loop should not sleep for long.
@@ -1317,6 +1381,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn saveBans(self: *Self, arena: std.mem.Allocator, bl: *BanList) !void {
+            self.saveShared(.{ .bans = try self.snapshotBans(arena, bl) });
+        }
+
+        fn snapshotBans(_: *Self, arena: std.mem.Allocator, bl: *BanList) !torrent_store.Change.Bans {
             const bans = try bl.listBans(arena);
             const addresses = try arena.alloc(SavedBannedIp, bans.len);
             for (addresses, bans) |*saved, info| saved.* = .{
@@ -1333,7 +1401,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .source = @backingInt(info.source),
                 .created_at = Clock.realClock().now(),
             };
-            self.saveShared(.{ .bans = .{ .addresses = addresses, .ranges = ranges } });
+            return .{ .addresses = addresses, .ranges = ranges };
         }
 
         /// Save the bans of peers that sent bad data. One row each, because the

@@ -9,7 +9,7 @@ const std = @import("std");
 const piece_sets = @import("piece_sets.zig");
 const sqlite = @import("sqlite3.zig");
 
-pub const version = 5;
+pub const version = 6;
 
 /// Several connections write to this file. Without a timeout, a write that
 /// meets another one fails at once, and the caller loses it.
@@ -69,8 +69,14 @@ fn upgrade(db: *sqlite.Db) !void {
     if (found < 5) {
         sqlite.exec(db, "ALTER TABLE torrents ADD COLUMN unchecked_pieces BLOB NOT NULL DEFAULT x''") catch return error.SqliteSchemaFailed;
     }
-    comptime std.debug.assert(version == 5);
-    sqlite.exec(db, "PRAGMA user_version = 5") catch return error.SqliteSchemaFailed;
+    if (found < 6) {
+        sqlite.exec(db, "ALTER TABLE torrents ADD COLUMN download_path TEXT NOT NULL DEFAULT ''") catch return error.SqliteSchemaFailed;
+        sqlite.exec(db, "ALTER TABLE torrents ADD COLUMN final_path TEXT NOT NULL DEFAULT ''") catch return error.SqliteSchemaFailed;
+        sqlite.exec(db, "ALTER TABLE pending_deletions ADD COLUMN exclusive_paths BLOB") catch return error.SqliteSchemaFailed;
+        sqlite.exec(db, daemon_preferences) catch return error.SqliteSchemaFailed;
+    }
+    comptime std.debug.assert(version == 6);
+    sqlite.exec(db, "PRAGMA user_version = 6") catch return error.SqliteSchemaFailed;
     sqlite.exec(db, "COMMIT") catch return error.SqliteSchemaFailed;
 }
 
@@ -89,6 +95,14 @@ const suspect_files =
     \\  path TEXT NOT NULL,
     \\  boot_id TEXT NOT NULL,
     \\  PRIMARY KEY (info_hash, path)
+    \\)
+;
+
+/// Sparse persisted overrides to the administrator's TOML.
+const daemon_preferences =
+    \\CREATE TABLE daemon_preferences (
+    \\  key TEXT PRIMARY KEY NOT NULL,
+    \\  value BLOB NOT NULL
     \\)
 ;
 

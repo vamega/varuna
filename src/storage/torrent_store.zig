@@ -17,6 +17,7 @@ const PieceSets = @import("piece_sets.zig").PieceSets;
 const schema = @import("schema.zig");
 const state_db = @import("state_db.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
+const preferences = @import("../daemon/preferences.zig");
 
 pub const InfoHash = [20]u8;
 pub const TrackerOverride = state_db.TrackerOverride;
@@ -45,6 +46,10 @@ pub const Torrent = struct {
     source: Source,
     name: []const u8,
     save_path: []const u8,
+    /// Configured location for incomplete data.
+    download_path: []const u8 = "",
+    /// Final destination while the data is staged at save_path.
+    final_path: []const u8 = "",
     added_on: i64,
     /// 0 until the download is complete.
     completed_on: i64 = 0,
@@ -103,6 +108,8 @@ pub const Patch = struct {
 
     name: ?[]const u8 = null,
     save_path: ?[]const u8 = null,
+    download_path: ?[]const u8 = null,
+    final_path: ?[]const u8 = null,
     move_target: ?[]const u8 = null,
     run_state: ?RunState = null,
     error_message: ?[]const u8 = null,
@@ -137,6 +144,7 @@ const columns = [_][:0]const u8{
     "error_message",       "needs_recheck",         "files_created",   "unverified_pieces",
     "sequential_download", "first_last_piece_prio", "super_seeding",   "file_priorities",
     "seeding_time",        "last_activity",         "dht_searched_on", "unchecked_pieces",
+    "download_path",       "final_path",
 };
 
 fn isBlob(comptime column: []const u8) bool {
@@ -153,6 +161,7 @@ pub const Change = union(enum) {
     remove: Remove,
     /// The files of a removed torrent are gone.
     deletion_done: Deletion,
+    deletion_selection: struct { deletion: Deletion, exclusive_paths: []const u8 },
     move_in_queue: MoveInQueue,
     swap_in_queue: [2]InfoHash,
     /// These pieces are finished and on the disk.
@@ -178,10 +187,17 @@ pub const Change = union(enum) {
     /// Replaces all bans.
     bans: Bans,
     ban_added: state_db.SavedBannedIp,
+    preferences: Preferences,
 
     pub const Add = struct { torrent: Torrent, top_of_queue: bool = false };
     pub const Update = struct { info_hash: InfoHash, patch: Patch };
-    pub const Remove = struct { info_hash: InfoHash, delete_files: bool = false };
+    pub const Remove = struct {
+        info_hash: InfoHash,
+        delete_files: bool = false,
+        /// NUL-delimited relative paths selected before the torrent was removed.
+        /// A null selection is a deletion from before file ownership checks.
+        exclusive_paths: ?[]const u8 = null,
+    };
     /// The same torrent may have been removed in several folders.
     pub const Deletion = struct { info_hash: InfoHash, save_path: []const u8 };
     pub const MoveInQueue = struct { info_hash: InfoHash, to: enum { top, bottom } };
@@ -191,6 +207,10 @@ pub const Change = union(enum) {
     pub const Bans = struct {
         addresses: []const state_db.SavedBannedIp,
         ranges: []const state_db.SavedBannedRange,
+    };
+    pub const Preferences = struct {
+        rows: []const preferences.Row,
+        bans: ?Bans = null,
     };
 };
 
@@ -207,6 +227,7 @@ pub const PendingDeletion = struct {
     info_hash: InfoHash,
     save_path: []const u8,
     metainfo: []const u8,
+    exclusive_paths: ?[]const u8 = null,
 };
 
 /// What can be read of a torrent that `load` refuses. Empty means unknown.
@@ -260,6 +281,21 @@ pub const TorrentStore = struct {
     }
 
     // ── Reading ───────────────────────────────────────────
+
+    /// The arena owns the preference values, if any.
+    pub fn loadPreferences(self: *TorrentStore, arena: std.mem.Allocator) !preferences.Update {
+        var update: preferences.Update = .{};
+        const rows = self.begin(.load_preferences, .{});
+        defer rows.end();
+        while (try rows.next()) {
+            const key = rows.blob(0);
+            preferences.decode(arena, &update, .{ .key = key, .json = rows.blob(1) }) catch |err| {
+                log.err("cannot load saved preference {s}: {t}", .{ key, err });
+                return err;
+            };
+        }
+        return update;
+    }
 
     /// The info-hashes of all torrents, first in the queue first.
     pub fn list(self: *TorrentStore, allocator: std.mem.Allocator) ![]InfoHash {
@@ -389,7 +425,7 @@ pub const TorrentStore = struct {
             else
                 try self.column(rows, index, @TypeOf(field.*), name);
         }
-        for ([_][]const u8{ torrent.save_path, torrent.move_target }) |path| {
+        for ([_][]const u8{ torrent.save_path, torrent.move_target, torrent.download_path, torrent.final_path }) |path| {
             if (std.mem.findScalar(u8, path, 0) != null) return self.damaged("save_path");
         }
         if (torrent.save_path.len == 0) return self.damaged("save_path");
@@ -451,6 +487,7 @@ pub const TorrentStore = struct {
                 .info_hash = key[0..20].*,
                 .save_path = try arena.dupe(u8, save_path),
                 .metainfo = try arena.dupe(u8, rows.blob(3)),
+                .exclusive_paths = if (rows.isNull(4)) null else try arena.dupe(u8, rows.blob(4)),
             });
         }
         return result.items;
@@ -538,7 +575,10 @@ pub const TorrentStore = struct {
         switch (change) {
             .add => |a| try self.addTorrent(a.torrent, a.top_of_queue),
             .update => |u| if (try self.exists(u.info_hash)) try self.patchTorrent(u.info_hash, u.patch),
-            .remove => |r| try self.removeTorrent(r.info_hash, r.delete_files),
+            .remove => |r| try self.removeTorrent(r.info_hash, r.delete_files, r.exclusive_paths),
+            .deletion_selection => |d| try self.run(.set_deletion_selection, .{
+                d.deletion.info_hash, Text{ .bytes = d.deletion.save_path }, Blob{ .bytes = d.exclusive_paths },
+            }),
             .deletion_done => |d| try self.run(.delete_deletion, .{ d.info_hash, Text{ .bytes = d.save_path } }),
             .move_in_queue => |m| try self.run(switch (m.to) {
                 .top => .queue_top,
@@ -570,6 +610,10 @@ pub const TorrentStore = struct {
             },
             .bans => |bans| try self.replaceBans(bans),
             .ban_added => |ban| try self.addBan(ban),
+            .preferences => |patch| {
+                for (patch.rows) |row| try self.run(.save_preference, .{ Text{ .bytes = row.key }, Blob{ .bytes = row.json } });
+                if (patch.bans) |bans| try self.replaceBans(bans);
+            },
         }
     }
 
@@ -653,9 +697,9 @@ pub const TorrentStore = struct {
         }
     }
 
-    fn removeTorrent(self: *TorrentStore, info_hash: InfoHash, delete_files: bool) sqlite.Error!void {
+    fn removeTorrent(self: *TorrentStore, info_hash: InfoHash, delete_files: bool, exclusive_paths: ?[]const u8) sqlite.Error!void {
         // A magnet link without metadata has no files, and no row to copy.
-        if (delete_files) try self.run(.add_deletion, .{info_hash});
+        if (delete_files) try self.run(.add_deletion, .{ info_hash, if (exclusive_paths) |paths| Blob{ .bytes = paths } else null });
         inline for (.{
             .delete_torrent,     .delete_metainfo,     .delete_stats,   .delete_tags,     .delete_category,
             .delete_rate_limits, .delete_share_limits, .delete_v2_hash, .delete_trackers,
@@ -798,6 +842,8 @@ const Rows = struct {
 };
 
 const Query = enum {
+    load_preferences,
+    save_preference,
     list,
     load_torrent,
     load_remains,
@@ -827,6 +873,7 @@ const Query = enum {
     set_stats,
     set_dht_search,
     add_deletion,
+    set_deletion_selection,
     delete_deletion,
     delete_deletions,
     add_suspect,
@@ -855,6 +902,8 @@ const Query = enum {
 
     fn sql(query: Query) [*:0]const u8 {
         return switch (query) {
+            .load_preferences => "SELECT key, value FROM daemon_preferences",
+            .save_preference => "INSERT INTO daemon_preferences (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             .list => "SELECT info_hash FROM torrents ORDER BY queue_rank, info_hash",
             .load_torrent => "SELECT added_on, magnet, bytes" ++ column_list ++
                 " FROM torrents LEFT JOIN torrent_metainfo USING (info_hash) WHERE info_hash = ?1",
@@ -866,7 +915,7 @@ const Query = enum {
             .load_share_limits => "SELECT ratio_limit, seeding_time_limit, completion_on FROM share_limits WHERE info_hash = ?1",
             .load_trackers => "SELECT url, tier, action, orig_url FROM tracker_overrides WHERE info_hash = ?1 ORDER BY tier, url",
             .load_stats => "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1",
-            .pending_deletions => "SELECT id, info_hash, save_path, metainfo FROM pending_deletions ORDER BY id",
+            .pending_deletions => "SELECT id, info_hash, save_path, metainfo, exclusive_paths FROM pending_deletions ORDER BY id",
             .suspects => "SELECT info_hash, path, boot_id FROM suspect_files ORDER BY info_hash, path",
             .rank => "SELECT queue_rank FROM torrents WHERE info_hash = ?1",
 
@@ -905,9 +954,10 @@ const Query = enum {
 
             .set_dht_search => "UPDATE torrents SET dht_searched_on = ?2 WHERE info_hash = ?1",
 
-            .add_deletion => "INSERT INTO pending_deletions (info_hash, save_path, metainfo) SELECT info_hash, save_path, bytes " ++
+            .add_deletion => "INSERT INTO pending_deletions (info_hash, save_path, metainfo, exclusive_paths) SELECT info_hash, save_path, bytes, ?2 " ++
                 "FROM torrents JOIN torrent_metainfo USING (info_hash) WHERE info_hash = ?1",
             .delete_deletion => "DELETE FROM pending_deletions WHERE info_hash = ?1 AND save_path = ?2",
+            .set_deletion_selection => "UPDATE pending_deletions SET exclusive_paths = ?3 WHERE info_hash = ?1 AND save_path = ?2",
             .delete_deletions => "DELETE FROM pending_deletions WHERE info_hash = ?1",
             .add_suspect => "INSERT OR REPLACE INTO suspect_files (info_hash, path, boot_id) VALUES (?1, ?2, ?3)",
             .delete_suspect => "DELETE FROM suspect_files WHERE info_hash = ?1 AND path = ?2",

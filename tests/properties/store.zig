@@ -43,7 +43,7 @@ fn drawField(tc: *TestCase, comptime name: []const u8, comptime T: type) hegel.D
     }.is;
     if (T == []const u8) {
         if (comptime is("metainfo")) return tc.draw(Name{});
-        if (comptime is("save_path") or is("move_target")) {
+        if (comptime is("save_path") or is("move_target") or is("download_path") or is("final_path")) {
             const path = try tc.draw(Name{});
             return if (std.mem.findScalar(u8, path, 0) == null) path else "a";
         }
@@ -98,9 +98,9 @@ const AnyChange = struct {
     pub fn generate(_: AnyChange, tc: *TestCase) hegel.DrawError!Change {
         const info_hash = try tc.draw(Hash{});
         switch (try tc.draw(gen.sampledFrom(std.meta.Tag(Change), &.{
-            .add,           .add,            .update,          .update,                          .remove,         .deletion_done,    .move_in_queue, .swap_in_queue,
-            .pieces_added,  .pieces_checked, .transfer_stats,  .transfer_stats,                  .transfer_stats, .category_removed, .tag_removed,   .dht_searches,
-            .suspect_added, .suspect_added,  .suspect_removed, .suspects_of_other_boots_removed,
+            .add,           .add,            .update,          .update,                          .remove,             .deletion_done,    .move_in_queue, .swap_in_queue,
+            .pieces_added,  .pieces_checked, .transfer_stats,  .transfer_stats,                  .transfer_stats,     .category_removed, .tag_removed,   .dht_searches,
+            .suspect_added, .suspect_added,  .suspect_removed, .suspects_of_other_boots_removed, .deletion_selection,
         }))) {
             .add => {
                 var torrent: Torrent = .{ .info_hash = info_hash, .source = undefined, .name = "", .save_path = "", .added_on = 0 };
@@ -119,8 +119,16 @@ const AnyChange = struct {
                 }
                 return .{ .update = .{ .info_hash = info_hash, .patch = patch } };
             },
-            .remove => return .{ .remove = .{ .info_hash = info_hash, .delete_files = try tc.draw(gen.booleans()) } },
+            .remove => return .{ .remove = .{
+                .info_hash = info_hash,
+                .delete_files = try tc.draw(gen.booleans()),
+                .exclusive_paths = if (try tc.draw(gen.booleans())) try tc.draw(Name{}) else null,
+            } },
             .deletion_done => return .{ .deletion_done = .{ .info_hash = info_hash, .save_path = try drawField(tc, "save_path", []const u8) } },
+            .deletion_selection => return .{ .deletion_selection = .{
+                .deletion = .{ .info_hash = info_hash, .save_path = try drawField(tc, "save_path", []const u8) },
+                .exclusive_paths = try tc.draw(Name{}),
+            } },
             .move_in_queue => return .{ .move_in_queue = .{ .info_hash = info_hash, .to = if (try tc.draw(gen.booleans())) .top else .bottom } },
             .swap_in_queue => return .{ .swap_in_queue = .{ info_hash, try tc.draw(Hash{}) } },
             .pieces_added => return .{ .pieces_added = .{ .info_hash = info_hash, .pieces = try pieces(tc) } },
@@ -140,7 +148,7 @@ const AnyChange = struct {
             .suspects_of_other_boots_removed => return .{ .suspects_of_other_boots_removed = try tc.draw(gen.sampledFrom([]const u8, &.{ "a", "b" })) },
             .category_removed => return .{ .category_removed = try tc.draw(Name{}) },
             .tag_removed => return .{ .tag_removed = try tc.draw(Name{}) },
-            .category_saved, .tag_saved, .bans, .ban_added => unreachable,
+            .category_saved, .tag_saved, .bans, .ban_added, .preferences => unreachable,
         }
     }
 
@@ -205,9 +213,17 @@ const Model = struct {
                     .info_hash = remove.info_hash,
                     .save_path = entry.torrent.save_path,
                     .metainfo = entry.torrent.source.metainfo,
+                    .exclusive_paths = remove.exclusive_paths,
                 }));
             },
             .deletion_done => |deletion| self.forgetDeletions(deletion.info_hash, deletion.save_path),
+            .deletion_selection => |selection| {
+                for (self.deletions.items) |*deletion| {
+                    if (std.mem.eql(u8, &deletion.info_hash, &selection.deletion.info_hash) and
+                        std.mem.eql(u8, deletion.save_path, selection.deletion.save_path))
+                        deletion.exclusive_paths = selection.exclusive_paths;
+                }
+            },
             .move_in_queue => |move| {
                 const entry = self.torrents.orderedRemove(self.find(move.info_hash) orelse return);
                 inputs.oom(self.torrents.insert(self.a, if (move.to == .top) 0 else self.torrents.items.len, entry));
@@ -259,7 +275,7 @@ const Model = struct {
                 }
                 entry.torrent.tags = tags[0..kept];
             },
-            .category_saved, .tag_saved, .bans, .ban_added => unreachable,
+            .category_saved, .tag_saved, .bans, .ban_added, .preferences => unreachable,
         }
     }
 
@@ -347,6 +363,70 @@ test "the torrent store keeps what a list of changes leads to" {
                 }
                 try model.expect(a, tc, &store);
             }
+        }
+    }.property);
+}
+
+test "the torrent store reopens the exact narrowed deletion selection" {
+    try harness.checkSlow(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const first = try tc.draw(Name{});
+            const second = try tc.draw(Name{});
+            const proposed = try tc.draw(Name{});
+            const initial_paths = inputs.concat(tc, &.{ first, "\x00", second, "\x00" });
+            const selection = inputs.concat(tc, &.{ proposed, "\x00" });
+            try harness.call(tc, 1 << 20, reopens, .{ tc, initial_paths, selection });
+        }
+
+        fn reopens(a: Allocator, tc: *TestCase, initial_paths: []const u8, selection: []const u8) !void {
+            var tmp = fs.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buffer: [120]u8 = undefined;
+            const path = try std.fmt.bufPrintSentinel(&path_buffer, ".zig-cache/tmp/{s}/resume.db", .{tmp.sub_path}, 0);
+            const torrent: Torrent = .{
+                .info_hash = @splat(0),
+                .source = .{ .metainfo = "manifest" },
+                .name = "files",
+                .save_path = "/data",
+                .added_on = 1,
+            };
+            var other = torrent;
+            other.info_hash = @splat(1);
+            const initial: []const Change = &.{
+                .{ .add = .{ .torrent = torrent } },
+                .{ .add = .{ .torrent = other } },
+                .{ .remove = .{ .info_hash = torrent.info_hash, .delete_files = true, .exclusive_paths = initial_paths } },
+                .{ .remove = .{ .info_hash = other.info_hash, .delete_files = true } },
+            };
+            const too_early: Change = .{ .deletion_selection = .{
+                .deletion = .{ .info_hash = torrent.info_hash, .save_path = "/elsewhere" },
+                .exclusive_paths = selection,
+            } };
+            const changed: Change = .{ .deletion_selection = .{
+                .deletion = .{ .info_hash = torrent.info_hash, .save_path = torrent.save_path },
+                .exclusive_paths = selection,
+            } };
+            {
+                var store = try TorrentStore.open(path);
+                defer store.close();
+                try store.apply(initial);
+                try store.apply(&.{too_early});
+                var arena: std.heap.ArenaAllocator = .init(a);
+                defer arena.deinit();
+                const saved = try store.pendingDeletions(arena.allocator());
+                try tc.expectEqual(@as(usize, 2), saved.len);
+                try std.testing.expectEqualStrings(initial_paths, saved[0].exclusive_paths.?);
+                try std.testing.expectEqual(null, saved[1].exclusive_paths);
+                try store.apply(&.{changed});
+            }
+            var store = try TorrentStore.open(path);
+            defer store.close();
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            const saved = try store.pendingDeletions(arena.allocator());
+            try tc.expectEqual(@as(usize, 2), saved.len);
+            try std.testing.expectEqualStrings(selection, saved[0].exclusive_paths.?);
+            try std.testing.expectEqual(null, saved[1].exclusive_paths);
         }
     }.property);
 }
