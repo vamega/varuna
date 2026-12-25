@@ -51,7 +51,20 @@ const Witness = struct {
     contacts: std.ArrayList(Contact) = .empty,
     fds: [6]std.posix.pollfd,
 
-    const Contact = struct { kind: Kind, from: net.Address };
+    const Contact = struct {
+        kind: Kind,
+        from: net.Address,
+        udp_hash: ?[20]u8 = null,
+
+        // Check the source of every datagram, including connects and retries.
+        // Only an announce for this batch proves that new work got through.
+        fn forBatch(self: Contact, hashes: []const [20]u8) bool {
+            if (self.kind != .udp_tracker) return true;
+            const hash = self.udp_hash orelse return false;
+            for (hashes) |expected| if (std.mem.eql(u8, &hash, &expected)) return true;
+            return false;
+        }
+    };
     const gpa = std.heap.page_allocator;
 
     fn start() !*Witness {
@@ -88,12 +101,40 @@ const Witness = struct {
         }
     }
 
-    fn note(self: *Witness, kind: Kind, from: net.Address) void {
+    fn note(self: *Witness, contact: Contact) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var address = from;
-        address.setPort(0);
-        self.contacts.append(gpa, .{ .kind = kind, .from = address }) catch @panic("out of memory");
+        var entry = contact;
+        entry.from.setPort(0);
+        self.contacts.append(gpa, entry) catch @panic("out of memory");
+    }
+
+    const TrackerReply = struct {
+        bytes: []const u8,
+        hash: ?[20]u8 = null,
+    };
+
+    /// Varuna allows a new tracker one outstanding request until it answers.
+    /// Complete the BEP 15 exchange so later torrents can use the cached ID.
+    fn trackerReply(data: []const u8, buf: *[20]u8) ?TrackerReply {
+        const magic = "\x00\x00\x04\x17\x27\x10\x19\x80";
+        const id = "varuna15";
+        if (data.len < 16) return null;
+        @memcpy(buf[0..8], data[8..16]); // action and transaction ID
+        switch (std.mem.readInt(u32, data[8..12], .big)) {
+            0 => {
+                if (!std.mem.eql(u8, data[0..8], magic)) return null;
+                @memcpy(buf[8..16], id);
+                return .{ .bytes = buf[0..16] };
+            },
+            1 => {
+                if (data.len < 98 or !std.mem.eql(u8, data[0..8], id)) return null;
+                std.mem.writeInt(u32, buf[8..12], 1800, .big);
+                @memset(buf[12..20], 0); // no peers
+                return .{ .bytes = buf, .hash = data[16..36].* };
+            },
+            else => return null,
+        }
     }
 
     fn takeDatagram(self: *Witness, fd: posix.fd_t) !void {
@@ -103,10 +144,16 @@ const Witness = struct {
         const rc = std.os.linux.recvfrom(fd, &buf, buf.len, 0, @ptrCast(&from), &len);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.ReceiveFailed;
         const data = buf[0..rc];
-        const connect_magic = [_]u8{ 0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80 };
-        if (std.mem.startsWith(u8, data, &connect_magic)) return self.note(.udp_tracker, from);
-        if (std.mem.startsWith(u8, data, "d1:")) return self.note(.dht, from);
-        if (data.len >= 20 and data[0] & 0xf == 1) return self.note(.utp_peer, from);
+        var out: [20]u8 = undefined;
+        if (trackerReply(data, &out)) |reply| {
+            self.note(.{ .kind = .udp_tracker, .from = from, .udp_hash = reply.hash });
+            const bytes = reply.bytes;
+            const sent = std.os.linux.sendto(fd, bytes.ptr, bytes.len, 0, @ptrCast(&from), len);
+            if (sent != bytes.len) return error.SendFailed;
+            return;
+        }
+        if (std.mem.startsWith(u8, data, "d1:")) return self.note(.{ .kind = .dht, .from = from });
+        if (data.len >= 20 and data[0] & 0xf == 1) return self.note(.{ .kind = .utp_peer, .from = from });
         std.debug.print("witness: unknown datagram {x}\n", .{data[0..@min(data.len, 32)]});
         return error.UnknownTraffic;
     }
@@ -126,17 +173,17 @@ const Witness = struct {
             n += more;
             if (n >= 48 and std.mem.startsWith(u8, &buf, "\x13BitTorrent protocol")) {
                 // See `Batch.magnet`.
-                return self.note(if (std.mem.allEqual(u8, buf[29..48], 'M')) .metadata else .tcp_peer, from);
+                return self.note(.{ .kind = if (std.mem.allEqual(u8, buf[29..48], 'M')) .metadata else .tcp_peer, .from = from });
             }
         }
         const target = buf["GET ".len..n];
         if (std.mem.startsWith(u8, target, "/announce")) {
-            self.note(.http_tracker, from);
+            self.note(.{ .kind = .http_tracker, .from = from });
             const peer = std.mem.toBytes(std.mem.nativeToBig(u16, port));
             return answer(fd, "200 OK", "d8:intervali1800e5:peers6:" ++ .{ 127, 0, 0, 1 } ++ peer ++
                 "6:peers618:" ++ std.mem.toBytes(ip6.in6.sa.addr) ++ peer ++ "e");
         }
-        self.note(if (std.mem.startsWith(u8, target, "/torrent")) .torrent_url else .web_seed, from);
+        self.note(.{ .kind = if (std.mem.startsWith(u8, target, "/torrent")) .torrent_url else .web_seed, .from = from });
         return answer(fd, "404 Not Found", "");
     }
 
@@ -153,16 +200,20 @@ const Witness = struct {
 
     /// Waits until the daemon has used every kind of connection that is
     /// `wanted`. All must come from `source`; null allows any.
-    fn expect(self: *Witness, wanted: std.EnumSet(Kind), source: ?net.Address) !void {
+    fn expect(self: *Witness, wanted: std.EnumSet(Kind), source: ?net.Address, udp_hashes: []const [20]u8) !void {
         const begin = Shell.nowSeconds();
+        var missing = wanted;
         while (Shell.nowSeconds() < begin + 60) : (thread.sleep(50 * std.time.ns_per_ms)) {
             self.mutex.lock();
             defer self.mutex.unlock();
-            var missing = wanted;
-            for (self.contacts.items) |contact| missing.remove(contact.kind);
+            for (self.contacts.items) |contact| {
+                if (contact.forBatch(udp_hashes)) missing.remove(contact.kind);
+            }
             if (missing.count() == 0) break;
         } else {
-            std.debug.print("only these were contacted:\n", .{});
+            var it = missing.iterator();
+            while (it.next()) |kind| std.debug.print("missing from this batch: {t}\n", .{kind});
+            std.debug.print("all contacts, including earlier retries:\n", .{});
             _ = self.printContacts(null);
             return error.Timeout;
         }
@@ -207,6 +258,7 @@ const Daemon = struct {
     sid: []const u8 = "",
     process: Shell.ManagedProcess = undefined,
     batches: u8 = 0,
+    udp_hashes: std.ArrayList([20]u8) = .empty,
 
     fn create(shell: *Shell, dir: []const u8, name: []const u8, config: struct { address: ?[]const u8 = null, device: ?[]const u8 = null, transport: Transport = .tcp_and_utp, api_bind: ?[]const []const u8 = &.{"127.0.0.1"}, api_device: ?[]const []const u8 = null }) !Daemon {
         const own_dir = try shell.path(&.{ dir, name });
@@ -250,6 +302,7 @@ const Daemon = struct {
     /// New torrents that together lead to every kind of connection.
     fn addBatch(self: *Daemon) !void {
         self.batches += 1;
+        self.udp_hashes.clearRetainingCapacity();
         const server = try self.shell.fmt("//server.test:{d}", .{port});
         const trackers = [_][]const u8{
             try self.shell.fmt("http:{s}/announce", .{server}),
@@ -261,10 +314,15 @@ const Daemon = struct {
             try self.shell.fmt("udp://[::1]:{d}/announce", .{port}),
         };
         const save_path = try harness.urlEncode(self.shell, self.config.data_dir);
+        const web_seed = try self.shell.fmt("http:{s}/files/", .{server});
         for (trackers, 0..) |tracker, i| {
-            const web_seed = try self.shell.fmt("http:{s}/files/", .{server});
-            const torrent = try self.shell.fmt("d8:announce{d}:{s}4:infod6:lengthi16384e4:name3:{d}{d:0>2}12:piece lengthi16384e6:pieces20:{s}e8:url-list{d}:{s}e", .{
-                tracker.len, tracker, i, self.batches, "xxxxxxxxxxxxxxxxxxxx", web_seed.len, web_seed,
+            const info = try self.shell.fmt("d6:lengthi16384e4:name3:{d}{d:0>2}12:piece lengthi16384e6:pieces20:xxxxxxxxxxxxxxxxxxxxe", .{ i, self.batches });
+            if (std.mem.startsWith(u8, tracker, "udp:")) {
+                const hash = try self.udp_hashes.addOne(self.shell.arena.allocator());
+                std.crypto.hash.Sha1.hash(info, hash, .{});
+            }
+            const torrent = try self.shell.fmt("d8:announce{d}:{s}4:info{s}8:url-list{d}:{s}e", .{
+                tracker.len, tracker, info, web_seed.len, web_seed,
             });
             const path = try self.shell.path(&.{ self.dir, "add.torrent" });
             try self.shell.writeFile(path, torrent);
@@ -347,7 +405,7 @@ fn runInside(shell: *Shell, dir: []const u8) !void {
         defer daemon.process.stop();
         errdefer daemon.process.printLogs();
         try daemon.addBatch();
-        try witness.expect(allKinds(transport), source);
+        try witness.expect(allKinds(transport), source, daemon.udp_hashes.items);
         if (source != null) try daemon.waitForLog("is not contacted: BindAddressFamily", 2);
         if (try daemon.logged(trouble) > 0) return error.UnexpectedTrouble;
         if (transport == .utp_only) {
@@ -619,7 +677,7 @@ fn runMissingAddress(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     try witness.expectNothing(12);
 
     try shell.exec(&.{ "ip", "address", "add", address, "dev", "lo" }, .{});
-    try witness.expect(allKinds(.tcp_and_utp), source);
+    try witness.expect(allKinds(.tcp_and_utp), source, daemon.udp_hashes.items);
     if (!accepts(source) or accepts(ip4)) return error.WrongListenAddress;
 
     try shell.exec(&.{ "ip", "address", "del", address, "dev", "lo" }, .{});
@@ -629,13 +687,13 @@ fn runMissingAddress(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     try witness.expectNothing(12);
 
     try shell.exec(&.{ "ip", "address", "add", address, "dev", "lo" }, .{});
-    try witness.expect(allKinds(.tcp_and_utp), source);
+    try witness.expect(allKinds(.tcp_and_utp), source, daemon.udp_hashes.items);
     witness.forget();
     try daemon.addBatch();
     // The DHT nodes have just been asked, and new torrents do not change that.
     var kinds = allKinds(.tcp_and_utp);
     kinds.remove(.dht);
-    try witness.expect(kinds, source);
+    try witness.expect(kinds, source, daemon.udp_hashes.items);
 }
 
 fn mountOver(what: []const u8, where: [:0]const u8) !void {
@@ -645,4 +703,35 @@ fn mountOver(what: []const u8, where: [:0]const u8) !void {
     if (errno == .SUCCESS) return;
     std.debug.print("cannot mount {s} over {s}: {t}\n", .{ what, where, errno });
     return error.MountFailed;
+}
+
+test "binding witness answers UDP connects and requires a current batch announce" {
+    const testing = std.testing;
+    const first: [20]u8 = @splat(1);
+    const second: [20]u8 = @splat(2);
+    var buf: [20]u8 = undefined;
+    const request = "\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x00abcd";
+    const connect = Witness.trackerReply(request, &buf) orelse return error.ConnectIgnored;
+    try testing.expectEqual(16, connect.bytes.len);
+    try testing.expectEqualSlices(u8, request[8..16], connect.bytes[0..8]);
+    var contact = Witness.Contact{ .kind = .udp_tracker, .from = ip4, .udp_hash = connect.hash };
+    try testing.expect(!contact.forBatch(&.{first}));
+
+    // The client reuses the connection ID for the second torrent.
+    var announce: [98]u8 = @splat(0);
+    @memcpy(announce[0..8], connect.bytes[8..16]);
+    std.mem.writeInt(u32, announce[8..12], 1, .big);
+    for ([_][20]u8{ first, second }, 1..) |hash, transaction| {
+        std.mem.writeInt(u32, announce[12..16], @intCast(transaction), .big);
+        @memcpy(announce[16..36], &hash);
+        const reply = Witness.trackerReply(&announce, &buf) orelse return error.AnnounceIgnored;
+        try testing.expectEqual(20, reply.bytes.len);
+        try testing.expectEqualSlices(u8, announce[8..16], reply.bytes[0..8]);
+        contact.udp_hash = reply.hash;
+        try testing.expect(contact.forBatch(&.{hash}));
+        try testing.expectEqual(transaction == 2, contact.forBatch(&.{second}));
+    }
+    try testing.expect(Witness.trackerReply(announce[0..97], &buf) == null);
+    announce[0] ^= 1;
+    try testing.expect(Witness.trackerReply(&announce, &buf) == null);
 }

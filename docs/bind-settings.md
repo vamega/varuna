@@ -134,6 +134,11 @@ behaviour back.
 `src/io/bound_socket.zig` makes all these sockets; see `open`. A test finds code
 that makes one elsewhere (`tests/bound_socket_test.zig`). `zig build test-scenarios
 -- bind-settings` runs a daemon in a network of its own, and checks from which
-address each kind of server and peer was contacted. It also connects to the WebAPI
+address each kind of server and peer was contacted. Its UDP tracker answers
+connects and announces. Each batch must announce one of its own torrent hashes,
+even when the daemon reuses a connection ID. See the [binding test timing
+investigation](../progress-reports/2026-12-25-bind-udp-tracker.md).
+
+The same scenario connects to the WebAPI
 from another machine, over two interfaces. The places of the WebAPI come from
 `src/rpc/listen_places.zig`.
