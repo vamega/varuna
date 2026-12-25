@@ -90,50 +90,46 @@ test "SHA-256 backend incremental update matches one-shot" {
     try std.testing.expectEqualSlices(u8, &one_shot, &incremental);
 }
 
-test "RC4 backend known test vector - Key=Key, Plaintext=Plaintext" {
-    var rc4 = Rc4.init("Key");
-    const plaintext = "Plaintext";
-    var ciphertext: [9]u8 = undefined;
-    rc4.process(&ciphertext, plaintext);
-    const expected = [_]u8{ 0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3 };
-    try std.testing.expectEqualSlices(u8, &expected, &ciphertext);
+// The stdlib configuration also uses our RC4. Exercise each distinct type once.
+const local_rc4 = @import("rc4.zig").Rc4;
+const rc4_implementations = if (Rc4 == local_rc4) .{Rc4} else .{ local_rc4, Rc4 };
+
+test "RC4 backend known vectors and round trip" {
+    inline for (rc4_implementations) |Cipher| {
+        inline for (.{
+            .{ "Key", "Plaintext", "\xbb\xf3\x16\xe8\xd9\x40\xaf\x0a\xd3" },
+            .{ "Wiki", "pedia", "\x10\x21\xbf\x04\x20" },
+        }) |vector| {
+            const key, const text, const expected = vector;
+            var enc = Cipher.init(key);
+            var dec = Cipher.init(key);
+            var buf: [text.len]u8 = undefined;
+            enc.process(&buf, text);
+            try std.testing.expectEqualSlices(u8, expected, &buf);
+            dec.process(&buf, &buf);
+            try std.testing.expectEqualSlices(u8, text, &buf);
+        }
+    }
 }
 
-test "RC4 backend encrypt-decrypt roundtrip" {
-    const key = "test_key_12345";
-    const plaintext = "Hello, World! This is a test of RC4 encryption.";
-    var enc = Rc4.init(key);
-    var dec = Rc4.init(key);
-    var ciphertext: [plaintext.len]u8 = undefined;
-    var recovered: [plaintext.len]u8 = undefined;
-    enc.process(&ciphertext, plaintext);
-    dec.process(&recovered, &ciphertext);
-    try std.testing.expectEqualSlices(u8, plaintext, &recovered);
-}
+test "RC4 backend skips exactly 1024 bytes for BEP 6" {
+    inline for (rc4_implementations) |Cipher| {
+        const key = "mse_shared_secret_key_abc123";
+        const message = "BitTorrent protocol data stream";
+        var plain = Cipher.init(key);
+        var stream: [1024 + message.len]u8 = undefined;
+        plain.keystream(&stream);
 
-test "RC4 backend BEP 6 discard roundtrip" {
-    const key = "mse_shared_secret_key_abc123";
-    const plaintext = "BitTorrent protocol data stream";
-    var enc = Rc4.initDiscardBep6(key);
-    var dec = Rc4.initDiscardBep6(key);
-    var ciphertext: [plaintext.len]u8 = undefined;
-    var recovered: [plaintext.len]u8 = undefined;
-    enc.process(&ciphertext, plaintext);
-    try std.testing.expect(!std.mem.eql(u8, plaintext, &ciphertext));
-    dec.process(&recovered, &ciphertext);
-    try std.testing.expectEqualSlices(u8, plaintext, &recovered);
-}
-
-test "RC4 backend keystream matches XOR with zeros" {
-    const key = "stream_key";
-    var rc4a = Rc4.init(key);
-    var rc4b = Rc4.init(key);
-    var ks: [32]u8 = undefined;
-    rc4a.keystream(&ks);
-    const zeros = @as([32]u8, @splat(0));
-    var xored: [32]u8 = undefined;
-    rc4b.process(&xored, &zeros);
-    try std.testing.expectEqualSlices(u8, &ks, &xored);
+        var enc = Cipher.initDiscardBep6(key);
+        var dec = Cipher.initDiscardBep6(key);
+        var buf: [message.len]u8 = undefined;
+        enc.process(&buf, message);
+        for (buf, message, stream[1024..]) |byte, original, mask| {
+            try std.testing.expectEqual(original ^ mask, byte);
+        }
+        dec.process(&buf, &buf);
+        try std.testing.expectEqualSlices(u8, message, &buf);
+    }
 }
 
 test "SHA-1 backend matches stdlib reference" {
