@@ -17,4 +17,5 @@ test {
     _ = @import("store.zig");
     _ = @import("fragments.zig");
     _ = @import("tracker_status.zig");
+    _ = @import("logging.zig");
 }

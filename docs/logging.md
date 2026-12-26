@@ -56,7 +56,8 @@ configured format after reading configuration. The standalone tools use
 the default format. Clients never append to the daemon's file. The terminal
 client buffers up to 16 KiB of diagnostics while drawing on a terminal,
 then prints them and any overflow count when the screen is restored.
-Redirect stderr to see diagnostics as they happen.
+The terminal buffer leaves 4 KiB for each higher severity. Redirect stderr
+to see diagnostics as they happen.
 
 ## Overload and failure
 
@@ -64,11 +65,17 @@ Redirect stderr to see diagnostics as they happen.
   fits in 4096 bytes including its newline. If a field overflows, the
   encoder omits it and subsequent fields and adds `truncated=true`. An
   oversized message gets a short replacement.
-- When a queue fills, the producer counts the new record as dropped for
-  that destination. The next batch reports `scope=logging`, `msg="log queue full"`,
-  `destination` and `dropped`. The warning bypasses the level filter and
-  the queue. It needs no further producer. Check both destinations since
-  one can fall behind independently.
+- Each destination admits records according to its current queue depth.
+  Debug stops at 96 occupied slots, info at 112 and warnings at 120. Errors
+  can use all 128 slots. This leaves room for eight warnings and eight
+  errors during an info flood. Accepted records keep their order. Once
+  the queue drains below a level's threshold it accepts that level again.
+- A rejected record increments that destination's overflow count. The next
+  batch reports `scope=logging`, `msg="log queue full"`, `destination`,
+  `dropped` and `dropped_debug`, `dropped_info`, `dropped_warn`, `dropped_error`.
+  These are counts since the previous report. The report has severity
+  `error` if any error was lost and `warn` otherwise. It bypasses the level
+  filter and the queue, even if no more records arrive.
 - A short write retries the remaining bytes. A zero write or an error
   disables that destination. A console write has a one-second deadline on
   Linux io_uring. The readiness backends use a timed poll in their existing
@@ -84,6 +91,43 @@ Redirect stderr to see diagnostics as they happen.
   file. There is no per-record fsync. A crash, forced exit or power loss
   can lose records, including pending warnings.
 
+## Monitoring delivery
+
+Poll `GET /api/v2/varuna/log/stats` with an authenticated WebAPI session.
+For example, with a cookie file from login, the following prints queue
+occupancy and loss by level for each configured destination.
+
+```sh
+curl -fsS -b cookies.txt http://127.0.0.1:8080/api/v2/varuna/log/stats |
+  jq '.queue_capacity as $size | {console, file} | to_entries[] |
+      select(.value != null) | {destination: .key, state: .value.state,
+        percent_full: (100 * .value.queue_depth / $size),
+        losses: .value.dropped_by_level}'
+```
+
+Counters start at zero each time the daemon starts. Reading them never
+acknowledges an overflow or resets a counter. The snapshot includes
+`queue_capacity`, `admission_limits`, and `offered_by_level`. The latter
+counts each record once after level filtering, before fan-out. Each of
+`console` and `file` is either `null` for an unconfigured output or an object
+with the following fields.
+
+| Fields | Meaning |
+|---|---|
+| `state` | `healthy`, `fallback_stderr` or `failed`. A file-only stream keeps its counters under `file` after switching to stderr. |
+| `last_error`, `write_failures` | Most recent write error name or `null`, and number of failed writes. |
+| `queue_depth`, `queue_high_water` | Current and peak occupied slots, including producer reservations. A batch already removed for writing is separate. |
+| `pending_bytes`, `write_in_flight` | Bytes remaining in the current batch and whether a write is outstanding. |
+| `records_written`, `bytes_written` | Complete application records and bytes accepted by the backend. Bytes include internal notices and partial writes. |
+| `dropped`, `dropped_by_level` | Cumulative losses for this destination. A permanently failed stream includes abandoned records and subsequent attempts. |
+| `overflow` | The subset of losses due to queue admission limits. |
+
+Compare consecutive counts to detect new losses. A record can reach one
+destination while the other drops it. Adding their losses can count the
+same record twice. A fallback replay counts a completed record once.
+Producers can log during a poll, so counts can briefly differ across
+destinations. Responses contain no path, message text or raw log fields.
+
 ## Writing a diagnostic
 
 ```zig
@@ -95,10 +139,10 @@ Use a stable message and pass values as named fields. Keep identifiers
 first so they survive an oversized detail field. Avoid expensive argument
 construction since Zig evaluates arguments before the level check.
 [The facade](../src/logging.zig) filters and encodes on the calling thread
-using fixed storage. A `Sink` borrows one complete line until its `send`
-returns. An adapter that retains it must copy the bytes. A different
-encoder can replace `encode` without changing callers. The standard logger
-bridge also handles messages from dependencies.
+using fixed storage. A `Sink` gets the severity and borrows one complete
+line until its `send` returns. An adapter that retains it must copy the
+bytes. A different encoder can replace `encode` without changing callers.
+The standard logger bridge also handles messages from dependencies.
 
 ## Design choices
 

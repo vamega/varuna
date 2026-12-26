@@ -197,6 +197,15 @@ Clients reaching them have explicitly opted into varuna's design (the
 [`progress-reports/2026-04-30-async-move-job.md`](../progress-reports/2026-04-30-async-move-job.md)
 for the design rationale.
 
+### Logging statistics
+
+`GET /api/v2/varuna/log/stats` returns [delivery statistics](logging.md#monitoring-delivery)
+for the current daemon. It requires a session (403 without one). Other
+application methods return 405. A missing logging backend returns 503.
+A configured backend with failed destinations still returns 200 so
+operators can inspect the counters. Polling leaves `/api/v2/log/main`
+and pending loss reports unchanged.
+
 ### Async file-move
 
 `setLocation` starts the same job and commits it by itself. This endpoint

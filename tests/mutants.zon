@@ -39,6 +39,30 @@
         .new = "std.mem.trim(u8, url[0..std.mem.indexOf(u8, url, \"%7C\") orelse url.len], \" \\r\\t\\n\")",
     },
     .{
+        .name = "logging-no-reserve",
+        .file = "src/io/log_output.zig",
+        .old = "depth >= limits.get(level)",
+        .new = "depth >= capacity",
+    },
+    .{
+        .name = "logging-reset-counts",
+        .file = "src/io/log_output.zig",
+        .old = "offered.minus(s.delivered) else overflow;",
+        .new = "offered.minus(s.delivered) else overflow.minus(s.queue.reported);",
+    },
+    .{
+        .name = "logging-healthy-fallback",
+        .file = "src/io/log_output.zig",
+        .old = "else if (s.last_error != null) .fallback_stderr else .healthy",
+        .new = "else .healthy",
+    },
+    .{
+        .name = "logging-count-partial-record",
+        .file = "src/io/log_output.zig",
+        .old = "s.records[s.first].end <= s.pos",
+        .new = "s.records[s.first].end <= s.end",
+    },
+    .{
         .name = "logging-no-console-deadline",
         .file = "src/io/real_io.zig",
         .old = "if (op.stream_timeout_ms != 0) try self.linkDeadline",
@@ -59,7 +83,7 @@
     .{
         .name = "logging-silent-overflow",
         .file = "src/io/log_output.zig",
-        .old = "_ = q.lost.fetchAdd(1, .monotonic);",
+        .old = "_ = q.lost.getPtr(level).fetchAdd(1, .monotonic);",
         .new = "",
     },
     .{
@@ -223,6 +247,24 @@
         .file = "src/config.zig",
         .old = "config.network.dns == .varlink and config.network.bind_address != null",
         .new = "config.network.dns == .c_ares and config.network.bind_address != null",
+    },
+    .{
+        .name = "dns-reload-keeps-cache",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "state.generation = files.generation;\n                state.retry_varlink_at = 0;\n                state.cache.clearAll(state.allocator);",
+        .new = "state.generation = files.generation;\n                state.retry_varlink_at = 0;",
+    },
+    .{
+        .name = "dns-reload-keeps-query",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "state.cancelQueries();\n                var job = state.jobs;",
+        .new = "var job = state.jobs;",
+    },
+    .{
+        .name = "dns-reload-keeps-answer",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "item.result = null;",
+        .new = "if (item.result == null or item.result.? != .resolved) item.result = null;",
     },
     .{
         .name = "varlink-outage-follows-vpn",

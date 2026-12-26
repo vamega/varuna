@@ -218,9 +218,9 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 
 ## Key Docs
 - [Torrent proxies](docs/proxy.md) and [implementation notes](progress-reports/2026-12-26-torrent-proxies.md) - SOCKS5, HTTP(S) CONNECT, destination DNS and UDP relay behavior
-- [Structured logging](docs/logging.md) and [implementation notes](progress-reports/2026-12-26-structured-logging.md) - levels, typed fields, delivery and overload reporting
+- [Structured logging](docs/logging.md) and [implementation notes](progress-reports/2026-12-26-structured-logging.md) - levels, typed fields, [queue priorities and delivery statistics](progress-reports/2026-12-26-log-priorities.md)
 - [Runtime DNS and simulation checks](progress-reports/2026-12-25-runtime-dns.md) - Linux resolver policies, simulated DNS servers and mutation tests
-- [Varlink restart checks](progress-reports/2026-12-25-varlink-recovery.md) - whole-daemon replay, VPN replacement and DNS packet capture
+- [Varlink restart checks](progress-reports/2026-12-25-varlink-recovery.md) and [late DNS replies](progress-reports/2026-12-26-dns-stale-answers.md) - whole-daemon replay, VPN replacement, resolver reload and DNS packet capture
 - [Tracker shutdown](progress-reports/2026-12-25-tracker-shutdown.md) - pending HTTP and UDP operations after DNS completes
 - [First cleanup and library checks](progress-reports/2026-12-25-first-cleanup.md) - shared tests, peer properties, SHA-1, c-ares and HTTP parsers
 - [HTTP parsing with llhttp](progress-reports/2026-12-25-llhttp.md) - strict request and response framing, limits and tests

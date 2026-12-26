@@ -23,6 +23,15 @@ proxy connection. Use SOCKS5 UDP ASSOCIATE for tracker datagrams, uTP and DHT.
 UDP waits for a live relay, and HTTP CONNECT supports only TCP. The WebAPI
 keeps its own binding. See the [proxy configuration and limits](docs/proxy.md).
 
+### 2026-12-26 Reserve log capacity by severity
+
+Keep one FIFO per destination. Use [admission limits](docs/logging.md#overload-and-failure)
+of 96, 112, 120 and 128 slots for debug through error. Reserving space
+makes lower levels lose capacity earlier, but lets concurrent producers
+keep their existing slot ownership. Keep cumulative loss counts separate
+from the cursor for the next overflow report. Expose the counters through
+an authenticated Varuna extension so they remain readable during an outage.
+
 ### 2026-12-26 Keep libc and bound transfer storage by lifetime
 
 Keep the C allocator as the release daemon's backing allocator. Both
