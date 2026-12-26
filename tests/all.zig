@@ -76,6 +76,7 @@ test {
     _ = @import("skipped_files_test.zig");
     _ = @import("storage_writer_live_buggify_test.zig");
     _ = @import("storage_writer_test.zig");
+    _ = @import("sync_incremental_test.zig");
     _ = @import("torrent_session_test.zig");
     _ = @import("torrent_sync_test.zig");
     _ = @import("tracker_announce_test.zig");

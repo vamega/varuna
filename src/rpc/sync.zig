@@ -7,6 +7,13 @@ const disk_space = @import("../storage/disk_space.zig");
 const json_body = @import("json_body.zig");
 const UtpSocket = @import("../net/utp.zig").UtpSocket;
 const BodyStream = @import("body_stream.zig").BodyStream;
+const TrackerIndex = @import("tracker_index.zig").TrackerIndex;
+const Journal = @import("sync_journal.zig");
+
+test {
+    _ = @import("tracker_index.zig");
+    _ = Journal;
+}
 
 /// What clients of /api/v2/sync/maindata know.
 ///
@@ -25,61 +32,31 @@ pub const SyncState = struct {
     categories: Section = .{},
     tags: Section = .{},
     trackers: Section = .{},
+    membership: TrackerIndex = .{},
     free_space: FreeSpace = .{},
 
     /// More removals than this are forgotten when no response needs them.
     const max_removals = 1000;
 
-    /// The names in one part of the response.
-    const Section = struct {
-        /// Owns the names.
-        entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
-        removals: usize = 0,
+    const Section = Journal;
 
-        const Entry = struct {
-            hash: u64,
-            /// The response that first had this value, or first missed the name.
-            rid: u64,
-            exists: bool,
-        };
-
-        /// Takes note of a value, and returns the response that first had it.
-        fn note(self: *Section, gpa: std.mem.Allocator, name: []const u8, hash: u64, rid: u64) !u64 {
-            if (self.entries.getPtr(name)) |entry| {
-                if (!entry.exists) self.removals -= 1;
-                if (!entry.exists or entry.hash != hash) entry.* = .{ .hash = hash, .rid = rid, .exists = true };
-                return entry.rid;
-            }
-            const owned = try gpa.dupe(u8, name);
-            errdefer gpa.free(owned);
-            try self.entries.put(gpa, owned, .{ .hash = hash, .rid = rid, .exists = true });
-            return rid;
+    fn trackerChanged(self: *SyncState, url: []const u8, signature: ?u64) !void {
+        if (signature) |value| {
+            _ = try self.trackers.note(self.allocator, url, value, self.current_rid);
+        } else if (self.trackers.entries.getIndex(url)) |i| {
+            self.trackers.removeAt(i, self.current_rid);
         }
+    }
 
-        fn noteRemoval(self: *Section, entry: *Entry, rid: u64) void {
-            if (!entry.exists) return;
-            entry.exists = false;
-            entry.rid = rid;
-            self.removals += 1;
-        }
-
-        fn forgetRemovals(self: *Section, gpa: std.mem.Allocator) void {
-            var i = self.entries.count();
-            while (i > 0) {
-                i -= 1;
-                if (self.entries.values()[i].exists) continue;
-                const name = self.entries.keys()[i];
-                self.entries.swapRemoveAt(i);
-                gpa.free(name);
-            }
-            self.removals = 0;
-        }
-
-        fn deinit(self: *Section, gpa: std.mem.Allocator) void {
-            for (self.entries.keys()) |name| gpa.free(name);
-            self.entries.deinit(gpa);
-        }
-    };
+    /// A failed index edit may have updated only some URLs. Drop the
+    /// dependent revisions too. Readers with indices into the old layout
+    /// must abort before their next step and retry with a full response.
+    fn discardIndex(self: *SyncState) void {
+        self.membership.deinit(self.allocator);
+        self.torrents.deinit(self.allocator);
+        self.trackers.deinit(self.allocator);
+        self.oldest_rid = self.current_rid + 1;
+    }
 
     pub fn init(allocator: std.mem.Allocator) SyncState {
         return .{ .allocator = allocator };
@@ -90,6 +67,7 @@ pub const SyncState = struct {
     }
 
     pub fn deinit(self: *SyncState) void {
+        self.membership.deinit(self.allocator);
         inline for (.{ "torrents", "categories", "tags", "trackers" }) |name| @field(self, name).deinit(self.allocator);
     }
 
@@ -110,7 +88,7 @@ pub const SyncState = struct {
         const removals = self.torrents.removals + self.categories.removals + self.tags.removals + self.trackers.removals;
         if (self.walks == 0 and removals > max_removals) {
             inline for (.{ "torrents", "categories", "tags", "trackers" }) |name| @field(self, name).forgetRemovals(self.allocator);
-            self.oldest_rid = self.current_rid;
+            self.oldest_rid = @max(self.oldest_rid, self.current_rid);
         }
         const known = request_rid > 0 and request_rid >= self.oldest_rid and request_rid <= self.current_rid;
         self.walks += 1;
@@ -144,26 +122,21 @@ pub fn SyncWalk(comptime Manager: type) type {
         /// Emptied after each torrent.
         scratch: std.heap.ArenaAllocator,
         torrents: []const [40]u8,
-        /// The torrents in this response.
-        sent: std.AutoHashMapUnmanaged([40]u8, void) = .empty,
-        /// Whether the client must get the changes of this response again.
+        /// A revision check and transfer-counter sample per current torrent.
+        observed: usize = 0,
+        initial_deletions: u64,
         repeat: bool = false,
-        trackers: std.StringArrayHashMapUnmanaged(TrackerUse) = .empty,
         sum: Manager.TransferInfo = .{},
         json: std.json.Stringify = undefined,
-        stage: enum { torrents, removed_torrents, trackers, end } = .torrents,
+        stage: enum { torrents, reconcile, removed_torrents, trackers, removed_trackers, end } = .torrents,
         next_index: usize = 0,
+        selection: Journal.Selection = .{},
+        /// A URL can have thousands of members. Copy only the unfinished
+        /// suffix if we have to yield in the middle of its array.
+        pending: std.ArrayList([40]u8) = .empty,
         next_user: usize = 0,
         /// A test makes it small.
         part_torrents: usize = BodyStream.part_torrents,
-
-        /// The torrents that use a tracker.
-        const TrackerUse = struct {
-            /// Does not depend on the order.
-            hash: u64 = 0,
-            /// Indices into `torrents`.
-            torrents: std.ArrayList(u32) = .empty,
-        };
 
         pub fn create(state: *SyncState, manager: *Manager, request_rid: u64) !*Self {
             const gpa = state.allocator;
@@ -179,6 +152,7 @@ pub fn SyncWalk(comptime Manager: type) type {
                 .base = base,
                 .rid = state.current_rid,
                 .was_alone = state.walks == 1,
+                .initial_deletions = state.torrents.deletions,
                 .arena = arena,
                 .scratch = .init(gpa),
                 .torrents = torrents,
@@ -188,6 +162,7 @@ pub fn SyncWalk(comptime Manager: type) type {
 
         pub fn deinit(self: *Self) void {
             self.state.walks -= 1;
+            self.pending.deinit(self.state.allocator);
             self.scratch.deinit();
             self.arena.deinit();
             self.state.allocator.destroy(self);
@@ -198,10 +173,13 @@ pub fn SyncWalk(comptime Manager: type) type {
         }
 
         pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
+            if (self.rid < self.state.oldest_rid) return error.OutOfMemory;
             switch (self.stage) {
                 .torrents => try self.writeTorrents(out),
-                .removed_torrents => try self.writeRemovedTorrents(),
+                .reconcile => try self.reconcile(),
+                .removed_torrents => try self.writeRemovedTorrents(out),
                 .trackers => try self.writeTrackers(out),
+                .removed_trackers => try self.writeRemovedTrackers(out),
                 .end => {
                     try self.writeEnd();
                     return false;
@@ -224,34 +202,16 @@ pub fn SyncWalk(comptime Manager: type) type {
                 try json.objectField("torrents");
                 try json.beginObject();
             }
-            const a = self.arena.allocator();
             const begin = out.end;
             const end = @min(self.next_index + self.part_torrents, self.torrents.len);
             while (self.next_index < end and out.end - begin < BodyStream.part_bytes) {
-                const index: u32 = @intCast(self.next_index);
+                const hash = &self.torrents[self.next_index];
                 self.next_index += 1;
-                const name = &self.torrents[index];
-                const stat = self.manager.getStats(name) catch continue;
-                self.sum.addTorrent(stat);
-                for (stat.trackers) |url| {
-                    const entry = try self.trackers.getOrPut(a, url);
-                    if (!entry.found_existing) {
-                        entry.value_ptr.* = .{};
-                        // The text goes when the torrent goes.
-                        entry.key_ptr.* = a.dupe(u8, url) catch |err| {
-                            self.trackers.swapRemoveAt(entry.index);
-                            return err;
-                        };
-                    }
-                    entry.value_ptr.hash +%= std.hash.Wyhash.hash(0, name);
-                    try entry.value_ptr.torrents.append(a, index);
-                }
-                if (!self.isNew(try self.state.torrents.note(self.state.allocator, name, statsHash(stat), self.state.current_rid))) continue;
+                const stat = try self.observe(hash) orelse continue;
                 defer _ = self.scratch.reset(.retain_capacity);
                 var object: std.ArrayList(u8) = .empty;
                 try compat.serializeTorrentJson(self.scratch.allocator(), &object, stat, false);
-                try self.sent.put(a, name.*, {});
-                try json.objectField(name);
+                try json.objectField(hash);
                 try json.print("{s}", .{object.items});
             }
             if (self.next_index < self.torrents.len) return;
@@ -259,30 +219,108 @@ pub fn SyncWalk(comptime Manager: type) type {
             try json.objectField("torrents_removed");
             try json.beginArray();
             self.next_index = 0;
-            self.stage = .removed_torrents;
+            // With no intervening removals every observed hash is still in
+            // the journal. Only then does a count prove we saw every live row.
+            const journal = &self.state.torrents;
+            if (self.observed != journal.live() or self.initial_deletions != journal.deletions) {
+                self.stage = .reconcile;
+            } else self.beginRemovals();
         }
 
-        fn writeRemovedTorrents(self: *Self) !void {
-            const section = &self.state.torrents;
-            // Only a response that is alone forgets names, so the indices hold.
-            const end = @min(self.next_index + 4 * self.part_torrents, section.entries.count());
-            for (section.entries.keys()[self.next_index..end], section.entries.values()[self.next_index..end]) |name, *entry| {
-                if (entry.exists and !self.manager.hasTorrent(name)) section.noteRemoval(entry, self.state.current_rid);
-                const is_sent = self.sent.contains(name[0..40].*);
-                if (entry.exists) {
-                    if (is_sent or !self.isNew(entry.rid)) continue;
-                    entry.rid = self.state.current_rid;
-                    self.repeat = true;
-                } else if (is_sent or (self.base != null and self.isNew(entry.rid))) try self.json.write(name);
+        /// The RID tells us what this client has. The revision tells us if
+        /// building and hashing a full row can discover anything new. Older
+        /// clients still get the current row after another client observed it.
+        fn observe(self: *Self, hash: *const [40]u8) !?TorrentStats {
+            const state = self.state;
+            const prior = state.torrents.entries.getPtr(hash);
+            var revision: u64 = 0;
+            const stat = if (@hasDecl(Manager, "getSyncTorrent")) stat: {
+                const previous = if (prior) |p| if (p.exists and !self.isNew(p.rid)) p.revision else null else null;
+                const row = self.manager.getSyncTorrent(hash, previous) catch return null;
+                self.observed += 1;
+                self.sum.addTorrent(row.counters);
+                revision = row.revision;
+                if (row.stats) |stats| break :stat stats;
+                const entry = prior.?;
+                entry.observed = self.rid;
+                return null;
+            } else stat: {
+                // Small test and TUI managers supply only full rows.
+                const stats = self.manager.getStats(hash) catch return null;
+                self.observed += 1;
+                self.sum.addTorrent(stats);
+                break :stat stats;
+            };
+            const signature = statsHash(stat);
+            const changed = if (prior) |p| !p.exists or p.hash != signature else true;
+            const entry = try state.torrents.note(state.allocator, hash, signature, state.current_rid);
+            entry.revision = revision;
+            entry.observed = self.rid;
+            if (changed) {
+                errdefer state.discardIndex();
+                _ = try state.membership.replace(state.allocator, hash.*, stat.trackers, state, SyncState.trackerChanged);
             }
-            self.next_index = end;
-            if (end < section.entries.count()) return;
-            try self.json.endArray();
+            return if (self.isNew(entry.rid)) stat else null;
+        }
+
+        fn reconcile(self: *Self) !void {
+            const state = self.state;
+            const entries = &state.torrents.entries;
+            const end = @min(self.next_index + 4 * self.part_torrents, entries.count());
+            while (self.next_index < end) : (self.next_index += 1) {
+                const entry = &entries.values()[self.next_index];
+                if (!entry.exists or entry.observed == self.rid) continue;
+                const hash = entries.keys()[self.next_index][0..40].*;
+                if (self.manager.hasTorrent(&hash)) {
+                    // This hash may have returned since our key snapshot.
+                    // Keep its change ahead of this response's cursor.
+                    if (self.isNew(entry.rid)) {
+                        state.torrents.touch(@intCast(self.next_index), state.current_rid);
+                        self.repeat = true;
+                    }
+                    continue;
+                }
+                state.torrents.removeAt(self.next_index, state.current_rid);
+                errdefer state.discardIndex();
+                _ = try state.membership.remove(state.allocator, hash, state, SyncState.trackerChanged);
+            }
+            if (end == entries.count()) self.beginRemovals();
+        }
+
+        fn beginRemovals(self: *Self) void {
+            self.next_index = 0;
+            self.stage = .removed_torrents;
+            if (self.state.torrents.removals > 0) self.selection.select(&self.state.torrents, self.base);
+        }
+
+        fn writeRemovedTorrents(self: *Self, out: *std.Io.Writer) !void {
+            if (!try self.writeTombstones(&self.state.torrents, out)) return;
             try self.writeNames();
             try self.json.objectField("trackers");
             try self.json.beginObject();
-            self.next_index = 0;
+            self.selection.select(&self.state.trackers, self.base);
             self.stage = .trackers;
+        }
+
+        /// A fresh full view also needs corrections for rows removed by an
+        /// overlapping walk after this response started writing them.
+        fn writeTombstones(self: *Self, journal: *const Journal, out: *std.Io.Writer) !bool {
+            const begin = out.end;
+            if (journal.removals != 0) {
+                const end = @min(self.next_index + 4 * self.part_torrents, self.selection.len);
+                while (self.next_index < end) : (self.next_index += 1) {
+                    if (out.end - begin >= BodyStream.part_bytes) return false;
+                    const i = self.selection.at(self.next_index);
+                    const entry = journal.entries.values()[i];
+                    if (!entry.exists and entry.rid > (self.base orelse self.rid - 1)) {
+                        try self.json.write(json_body.text(journal.entries.keys()[i]));
+                    }
+                }
+                if (end < self.selection.len) return false;
+            }
+            try self.json.endArray();
+            self.next_index = 0;
+            return true;
         }
 
         fn writeNames(self: *Self) !void {
@@ -298,7 +336,7 @@ pub fn SyncWalk(comptime Manager: type) type {
             try json.beginObject();
             var category_iter = categories.valueIterator();
             while (category_iter.next()) |category| {
-                if (!self.isNew(try self.state.categories.note(gpa, category.name, std.hash.Wyhash.hash(0, category.save_path), rid))) continue;
+                if (!self.isNew((try self.state.categories.note(gpa, category.name, std.hash.Wyhash.hash(0, category.save_path), rid)).rid)) continue;
                 try json_body.text(category.name).writeField(json);
                 try json.write(.{
                     .name = json_body.text(category.name),
@@ -312,7 +350,7 @@ pub fn SyncWalk(comptime Manager: type) type {
             try json.beginArray();
             var tag_iter = tags.keyIterator();
             while (tag_iter.next()) |tag| {
-                if (self.isNew(try self.state.tags.note(gpa, tag.*, 0, rid))) try json.write(json_body.text(tag.*));
+                if (self.isNew((try self.state.tags.note(gpa, tag.*, 0, rid)).rid)) try json.write(json_body.text(tag.*));
             }
             try json.endArray();
             try self.writeRemoved("tags", tags);
@@ -323,8 +361,8 @@ pub fn SyncWalk(comptime Manager: type) type {
             const section = &@field(self.state, name);
             try self.json.objectField(name ++ "_removed");
             try self.json.beginArray();
-            for (section.entries.keys(), section.entries.values()) |key, *entry| {
-                if (entry.exists and !present.contains(key)) section.noteRemoval(entry, self.state.current_rid);
+            for (section.entries.keys(), section.entries.values(), 0..) |key, *entry, i| {
+                if (entry.exists and !present.contains(key)) section.removeAt(i, self.state.current_rid);
                 if (!entry.exists and self.base != null and self.isNew(entry.rid)) try self.json.write(json_body.text(key));
             }
             try self.json.endArray();
@@ -333,29 +371,45 @@ pub fn SyncWalk(comptime Manager: type) type {
         fn writeTrackers(self: *Self, out: *std.Io.Writer) !void {
             const json = &self.json;
             const begin = out.end;
-            while (self.next_index < self.trackers.count()) {
-                const url = self.trackers.keys()[self.next_index];
-                const use = &self.trackers.values()[self.next_index];
-                if (self.next_user == 0) {
-                    if (!self.isNew(try self.state.trackers.note(self.state.allocator, url, use.hash, self.state.current_rid))) {
-                        self.next_index += 1;
-                        continue;
-                    }
+            const entries = &self.state.trackers.entries;
+            const end = @min(self.next_index + self.part_torrents, self.selection.len);
+            while (self.next_index < end) : (self.next_index += 1) {
+                if (out.end - begin >= BodyStream.part_bytes) return;
+                const i = self.selection.at(self.next_index);
+                const members = if (self.pending.items.len != 0) self.pending.items else members: {
+                    const entry = entries.values()[i];
+                    if (!entry.exists or !self.isNew(entry.rid)) continue;
+                    const url = entries.keys()[i];
+                    const view = self.state.membership.get(url).?;
                     try json_body.text(url).writeField(json);
                     try json.beginArray();
-                }
-                while (self.next_user < use.torrents.items.len) {
-                    if (out.end - begin >= BodyStream.part_bytes) return;
-                    try json.write(&self.torrents[use.torrents.items[self.next_user]]);
+                    break :members view.members;
+                };
+                while (self.next_user < members.len) {
+                    if (out.end - begin >= BodyStream.part_bytes) {
+                        if (self.pending.items.len == 0) {
+                            try self.pending.appendSlice(self.state.allocator, members[self.next_user..]);
+                            self.next_user = 0;
+                        }
+                        return;
+                    }
+                    try json.write(&members[self.next_user]);
                     self.next_user += 1;
                 }
                 try json.endArray();
-                self.next_index += 1;
+                self.pending.clearRetainingCapacity();
                 self.next_user = 0;
             }
+            if (end < self.selection.len) return;
             try json.endObject();
-            try self.writeRemoved("trackers", &self.trackers);
-            self.stage = .end;
+            try json.objectField("trackers_removed");
+            try json.beginArray();
+            self.next_index = 0;
+            self.stage = .removed_trackers;
+        }
+
+        fn writeRemovedTrackers(self: *Self, out: *std.Io.Writer) !void {
+            if (try self.writeTombstones(&self.state.trackers, out)) self.stage = .end;
         }
 
         fn writeEnd(self: *Self) !void {
@@ -893,10 +947,78 @@ test "maindata sends what was added, changed and removed" {
     try std.testing.expect((try Sync.get(&state, &manager, a, 1 << 60)).full_update);
 }
 
+test "maindata resumes from a full snapshot after an index allocation fails" {
+    const a = std.testing.allocator;
+    var bad = std.testing.FailingAllocator.init(a, .{});
+    var state = SyncState.init(bad.allocator());
+    defer state.deinit();
+    var row: TorrentStats = .{ .info_hash_hex = @splat('a'), .state = .seeding, .progress = 1, .trackers = &.{"one"} };
+    var manager: FakeManager = .{ .stats = (&row)[0..1], .category_store = .init(a), .tag_store = .init(a) };
+    a.free(try state.computeDelta(&manager, a, 0));
+    const rid = state.current_rid;
+    const slow = try SyncWalk(FakeManager).create(&state, &manager, rid);
+    defer slow.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try std.testing.expect(try slow.next(&out.writer));
+
+    row.trackers = &.{ "one", "two" };
+    const failed = try SyncWalk(FakeManager).create(&state, &manager, rid);
+    defer failed.deinit();
+    var second: std.Io.Writer.Allocating = .init(a);
+    defer second.deinit();
+    bad.fail_index = bad.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, failed.next(&second.writer));
+    bad.fail_index = std.math.maxInt(usize);
+    try std.testing.expectError(error.OutOfMemory, slow.next(&out.writer));
+    const body = try state.computeDelta(&manager, a, rid);
+    defer a.free(body);
+    const response = try std.json.parseFromSlice(Delta, a, body, .{ .ignore_unknown_fields = true });
+    defer response.deinit();
+    try std.testing.expect(response.value.full_update);
+    try std.testing.expectEqual(2, response.value.trackers.map.count());
+    try std.testing.expectEqual(1, response.value.torrents.map.count());
+}
+
+test "maindata keeps a streamed tracker array intact when the index changes between chunks" {
+    const a = std.testing.allocator;
+    var state = SyncState.init(a);
+    defer state.deinit();
+    var manager: FakeManager = .{ .category_store = .init(a), .tag_store = .init(a) };
+    const walk = try SyncWalk(FakeManager).create(&state, &manager, 0);
+    defer walk.deinit();
+    const count = BodyStream.part_bytes / 40 + 32;
+    var hash: [40]u8 = undefined;
+    for (0..count) |i| {
+        _ = try std.fmt.bufPrint(&hash, "{d:0>40}", .{i});
+        _ = try state.membership.replace(a, hash, &.{"shared"}, &state, SyncState.trackerChanged);
+    }
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    walk.json = .{ .writer = &out.writer };
+    try walk.json.beginObject();
+    try walk.json.objectField("trackers");
+    try walk.json.beginObject();
+    walk.stage = .trackers;
+    walk.selection.select(&state.trackers, null);
+    try std.testing.expect(try walk.next(&out.writer));
+    try std.testing.expect(walk.pending.items.len > 0);
+    // Removing the first member moves the last into a slot we already sent.
+    _ = try state.membership.remove(a, @splat('0'), &state, SyncState.trackerChanged);
+    while (try walk.next(&out.writer)) {}
+    const body = try std.json.parseFromSlice(std.json.Value, a, out.written(), .{});
+    defer body.deinit();
+    const members = body.value.object.get("trackers").?.object.get("shared").?.array.items;
+    try std.testing.expectEqual(count, members.len);
+    try std.testing.expectEqualStrings(&hash, members[count - 1].string);
+    try std.testing.expectEqual(count - 1, state.membership.get("shared").?.members.len);
+}
+
 /// A client that keeps what the responses tell it.
 const FakeClient = struct {
     rid: u64 = 0,
     names: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    trackers: std.StringArrayHashMapUnmanaged(u8) = .empty,
     walk: ?*SyncWalk(FakeManager) = null,
     out: std.Io.Writer.Allocating,
 
@@ -920,11 +1042,24 @@ const FakeClient = struct {
     }
 
     fn apply(self: *FakeClient, a: std.mem.Allocator, delta: Delta) !void {
-        if (delta.full_update) self.names.clearRetainingCapacity();
+        if (delta.full_update) {
+            self.names.clearRetainingCapacity();
+            self.trackers.clearRetainingCapacity();
+        }
         for (delta.torrents.map.keys(), delta.torrents.map.values()) |hash, value| {
             try self.names.put(a, hash, value.object.get("name").?.string);
         }
         for (delta.torrents_removed) |hash| _ = self.names.swapRemove(hash);
+        for (delta.trackers.map.keys(), delta.trackers.map.values()) |url, list| {
+            var members: u8 = 0;
+            for (list.array.items) |hash| {
+                const bit = @as(u8, 1) << @intCast(hash.string[0] - 'a');
+                try std.testing.expect(members & bit == 0);
+                members |= bit;
+            }
+            try self.trackers.put(a, url, members);
+        }
+        for (delta.trackers_removed) |url| _ = self.trackers.swapRemove(url);
         self.rid = delta.rid;
     }
 };
@@ -942,7 +1077,7 @@ test "clients whose responses overlap miss no change" {
         defer state.deinit();
         var manager: FakeManager = .{ .category_store = .init(a), .tag_store = .init(a) };
         var stats: [6]TorrentStats = undefined;
-        for (&stats, 'a'..) |*stat, char| stat.* = .{ .state = .downloading, .progress = 0, .info_hash_hex = @splat(@intCast(char)), .name = "0" };
+        for (&stats, 'a'..) |*stat, char| stat.* = .{ .state = .downloading, .progress = 0, .info_hash_hex = @splat(@intCast(char)), .name = "0", .trackers = &.{"one"} };
         var count: usize = 3;
         manager.stats = stats[0..count];
         var clients: [3]FakeClient = @splat(.{ .out = .init(a) });
@@ -961,6 +1096,16 @@ test "clients whose responses overlap miss no change" {
                 },
                 3 => client.leave(),
                 4, 5, 6 => if (client.walk == null) try client.begin(&state, &manager),
+                7 => {
+                    const row = &stats[i % count];
+                    row.trackers = switch (i % 4) {
+                        0 => &.{},
+                        1 => &.{"one"},
+                        2 => &.{"two"},
+                        else => &.{ "one", "two" },
+                    };
+                    try client.step(a);
+                },
                 else => try client.step(a),
             }
             manager.stats = stats[0..count];
@@ -973,6 +1118,15 @@ test "clients whose responses overlap miss no change" {
             while (client.walk != null) try client.step(a);
             try std.testing.expectEqual(count, client.names.count());
             for (manager.stats) |*stat| try std.testing.expectEqualStrings(stat.name, client.names.get(&stat.info_hash_hex) orelse return error.MissingTorrent);
+            for ([_][]const u8{ "one", "two" }) |url| {
+                var expected: u8 = 0;
+                for (manager.stats) |*stat| {
+                    for (stat.trackers) |tracker| {
+                        if (std.mem.eql(u8, tracker, url)) expected |= @as(u8, 1) << @intCast(stat.info_hash_hex[0] - 'a');
+                    }
+                }
+                try std.testing.expectEqual(expected, client.trackers.get(url) orelse 0);
+            }
         }
     }
 }

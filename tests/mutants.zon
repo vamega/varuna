@@ -3,6 +3,30 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "sync-advances-past-unseen-edit",
+        .file = "src/rpc/sync.zig",
+        .old = "try json.write(if (is_whole) self.rid else self.rid - 1);",
+        .new = "try json.write(if (is_whole) self.rid else self.rid);",
+    },
+    .{
+        .name = "sync-reuses-incomplete-index",
+        .file = "src/rpc/sync.zig",
+        .old = "self.oldest_rid = self.current_rid + 1;",
+        .new = "self.oldest_rid = 0;",
+    },
+    .{
+        .name = "sync-journal-forgets-new-position",
+        .file = "src/rpc/sync_journal.zig",
+        .old = "if (self.newest == index) return;",
+        .new = "if (self.newest == index or entry.newer != none) return;",
+    },
+    .{
+        .name = "sync-membership-counts-removed-member",
+        .file = "src/rpc/tracker_index.zig",
+        .old = "use.signature -%= member_hash;",
+        .new = "use.signature +%= member_hash;",
+    },
+    .{
         .name = "sync-revision-ignores-peer-count",
         .file = "src/daemon/torrent_session.zig",
         .old = "\n                sample.peers_connected,\n",

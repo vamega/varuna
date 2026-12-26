@@ -507,6 +507,10 @@ suspect-files-not-noted-at-removal	tests.all	restore_test.test.files that a remo
 suspect-files-survive-reboot	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted-by-recheck	tests.all	restore_test.test.a suspect file is forgotten when it is deleted
+sync-advances-past-unseen-edit	tests.all	sync_incremental_test.test.maindata clients catch up after overlapping multipart replies and a disconnect
+sync-journal-forgets-new-position	src.root	rpc.sync_journal.test.sync journal coalesces repeated changes, retains tombstones and freezes active selections
+sync-membership-counts-removed-member	src.root	rpc.tracker_index.test.tracker index matches rebuilt membership across edits and removals
+sync-reuses-incomplete-index	src.root	rpc.sync.test.maindata resumes from a full snapshot after an index allocation fails
 sync-revision-ignores-availability	tests.all	api_sync_export_test.test.sync revision follows selected bytes, piece availability and last activity
 sync-revision-ignores-global-ratio	tests.all	api_sync_export_test.test.sync revision follows idle torrent settings, manager fields and tracker edits
 sync-revision-ignores-peer-count	tests.all	api_sync_export_test.test.sync revision follows peer count and returns live counters as speeds fall to zero
