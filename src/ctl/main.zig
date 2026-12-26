@@ -83,7 +83,10 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
                 log.err("the daemon added nothing. Is the torrent there already?", .{});
                 return 1;
             }
-            try printBody(arena, stdout, response.body, options.format);
+            if (std.mem.eql(u8, command.name, "metrics")) {
+                // Preserve Prometheus framing, including the final newline.
+                try stdout.writeAll(response.body);
+            } else try printBody(arena, stdout, response.body, options.format);
             if (command.done) |text| try stdout.print("{s}\n", .{text});
             return 0;
         },

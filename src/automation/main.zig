@@ -1878,6 +1878,7 @@ fn runCtl(shell: *Shell) !void {
     try ctlExpect(shell, work_dir, &.{ "add", "--magnet", magnet, "--save-path", save_path }, "Ok.");
     try ctlExpect(shell, work_dir, &.{ "status", hash }, "\"name\":\"AT&T\"");
     try ctlExpect(shell, work_dir, &.{ "status", hash }, save_path);
+    try ctlExpect(shell, work_dir, &.{"metrics"}, "varuna_torrents 1\n");
 
     const list = try shell.path(&.{ work_dir, "list.p2p" });
     try shell.writeFile(list, "AT&T:1.0.0.0-1.0.0.255\nB+C:2.0.0.0-2.0.0.255\n");

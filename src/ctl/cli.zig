@@ -64,6 +64,7 @@ const hash_option = &[_][]const u8{"hash"};
 const rid = Option{ .flag = "--rid", .param = "rid", .default = "0" };
 
 pub const commands = [_]Command{
+    .{ .name = "metrics", .help = "print aggregate runtime metrics in Prometheus text format", .method = .GET, .path = "/metrics" },
     .{ .name = "list", .help = "list all torrents", .method = .GET, .path = "/api/v2/torrents/info" },
     .{ .name = "add", .args = "<torrent-file|magnet> [--save-path <dir>] [--skip-checking]", .help = "add a torrent (also: --magnet <uri>); --skip-checking seeds complete files at once", .path = "/api/v2/torrents/add", .params = &.{""}, .min_args = 0, .options = &.{ .{ .flag = "--save-path" }, .{ .flag = "--magnet" }, .{ .flag = "--skip-checking", .on = "true" } }, .build = buildAdd },
     .{ .name = "status", .args = "<hash>", .help = "torrent details", .method = .GET, .path = "/api/v2/torrents/info", .params = hashes },
@@ -302,6 +303,7 @@ fn testBuild(arena: Allocator, line: []const u8) !Request {
 test "each command builds its request" {
     const Case = struct { []const u8, Request.Method, []const u8, []const u8 };
     const cases = [_]Case{
+        .{ "metrics", .GET, "/metrics", "" },
         .{ "list", .GET, "/api/v2/torrents/info", "" },
         .{ "status a&b", .GET, "/api/v2/torrents/info?hashes=a%26b", "" },
         .{ "add magnet:?xt=urn:btih:aa&dn=N&tr=http%3A%2F%2Ft", .POST, "/api/v2/torrents/add", "urls=magnet%3A%3Fxt%3Durn%3Abtih%3Aaa%26dn%3DN%26tr%3Dhttp%253A%252F%252Ft" },
