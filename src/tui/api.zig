@@ -24,6 +24,10 @@ pub const TorrentPatch = struct {
     eta: ?i64 = null,
     ratio: ?f64 = null,
     priority: ?i64 = null,
+    force_start: ?bool = null,
+    super_seeding: ?bool = null,
+    ratio_limit: ?f64 = null,
+    seeding_time_limit: ?i64 = null,
     added_on: ?i64 = null,
     amount_left: ?i64 = null,
     downloaded: ?i64 = null,
@@ -55,6 +59,7 @@ pub const ServerState = struct {
     up_rate_limit: ?i64 = null,
     dht_nodes: ?i64 = null,
     free_space_on_disk: ?i64 = null,
+    queueing: ?bool = null,
     connection_status: ?[]const u8 = null,
 };
 

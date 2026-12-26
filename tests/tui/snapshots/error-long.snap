@@ -35,7 +35,7 @@ size 120x36
 │                  █ ││ Time left  ∞                                    Tracker    https://torrent.ubuntu.com/announce │
 │                  █ ││ Swarm      12 connected, 81 seeds, 93 peers     Info hash  0000000000000000000000000000000000… │
 ╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  P settings  x actions  s sort  m mark  c category  t tags       ? help
+ space pause/resume  a add  d remove  / search  P settings  x actions  Q queue  s sort  m mark  c category      ? help
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
 ffcccccccccfffffffffffggaaaaaaaaaaaaaaaaaaaagggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
@@ -72,7 +72,7 @@ f.e.eeeeeeeee........ff.ccccc...........................................cccccc..
 f..................b.ff.ccccccccc.......................................ccccccc........................................f
 f..................b.ff.ccccc...........................................ccccccccc......................................f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.ccccccc..a.cccc..a.cccc..a.cccccccc..a.cccc.......a.cccc
+.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.ccccccc..a.ccccc..a.cccc..a.cccc..a.cccccccc......a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#9ece6a
