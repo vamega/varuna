@@ -86,6 +86,8 @@ pub const Loan = struct {
     regions: [max_regions]Region = undefined,
     region_count: u8 = 0,
     range_ids: [max_regions + 1]u32 = undefined,
+    overflow_regions: std.ArrayListUnmanaged(Region) = .empty,
+    overflow_range_ids: std.ArrayListUnmanaged(u32) = .empty,
 
     /// Borrow the memory of the operation stored in `c`.
     pub fn init(c: *Completion, serial: u64, tick: u64) Loan {
@@ -101,10 +103,16 @@ pub const Loan = struct {
         for (self.regions[0..self.region_count]) |*r| {
             if (r.kind == .incoming) @memset(r.bytes(), junk);
         }
+        for (self.overflow_regions.items) |*r| {
+            if (r.kind == .incoming) @memset(r.bytes(), junk);
+        }
         self.remember(.outgoing);
         self.range_ids[0] = ranges.add(&self, std.mem.asBytes(c));
         for (self.regions[0..self.region_count], self.range_ids[1..][0..self.region_count]) |r, *id| {
             id.* = ranges.add(&self, r.bytes());
+        }
+        for (self.overflow_regions.items) |r| {
+            self.overflow_range_ids.append(std.heap.page_allocator, ranges.add(&self, r.bytes())) catch @panic("out of memory");
         }
         return self;
     }
@@ -112,6 +120,9 @@ pub const Loan = struct {
     /// The operation has ended and the memory belongs to the caller again.
     pub fn release(self: *Loan) void {
         for (self.range_ids[0 .. self.region_count + 1]) |id| ranges.remove(id);
+        for (self.overflow_range_ids.items) |id| ranges.remove(id);
+        self.overflow_regions.deinit(std.heap.page_allocator);
+        self.overflow_range_ids.deinit(std.heap.page_allocator);
         self.region_count = 0;
     }
 
@@ -129,12 +140,17 @@ pub const Loan = struct {
             r.quick = quickSum(r.bytes());
             r.full = std.hash.Wyhash.hash(0, r.bytes());
         }
+        for (self.overflow_regions.items) |*r| {
+            if (r.kind != kind) continue;
+            r.quick = quickSum(r.bytes());
+            r.full = std.hash.Wyhash.hash(0, r.bytes());
+        }
     }
 
     fn add(self: *Loan, kind: Region.Kind, memory: []const u8) void {
         if (memory.len == 0) return;
         if (self.region_count == max_regions) {
-            assert(kind == .outgoing or kind == .incoming); // a very long iovec
+            self.overflow_regions.append(std.heap.page_allocator, .{ .ptr = @constCast(memory.ptr), .len = memory.len, .kind = kind }) catch @panic("out of memory");
             return;
         }
         self.regions[self.region_count] = .{ .ptr = @constCast(memory.ptr), .len = memory.len, .kind = kind };
@@ -200,20 +216,27 @@ pub const Loan = struct {
             self.fail("its completion was reset, reused or freed", .{});
         }
         for (self.regions[0..self.region_count]) |r| {
-            if (!isMapped(r.bytes())) self.fail("its {t} buffer 0x{x} was unmapped", .{ r.kind, @intFromPtr(r.ptr) });
-            const intact = if (r.kind == .shared)
-                true
-            else if (r.kind == .incoming and !self.filled)
-                isJunk(r.bytes(), thorough)
-            else if (thorough)
-                std.hash.Wyhash.hash(0, r.bytes()) == r.full
-            else
-                quickSum(r.bytes()) == r.quick;
-            if (!intact) self.fail(
-                "its {t} buffer (0x{x}, {d} bytes) was changed or freed",
-                .{ r.kind, @intFromPtr(r.ptr), r.len },
-            );
+            self.verifyRegion(r, thorough);
         }
+        for (self.overflow_regions.items) |r| {
+            self.verifyRegion(r, thorough);
+        }
+    }
+
+    fn verifyRegion(self: *const Loan, r: Region, thorough: bool) void {
+        if (!isMapped(r.bytes())) self.fail("its {t} buffer 0x{x} was unmapped", .{ r.kind, @intFromPtr(r.ptr) });
+        const intact = if (r.kind == .shared)
+            true
+        else if (r.kind == .incoming and !self.filled)
+            isJunk(r.bytes(), thorough)
+        else if (thorough)
+            std.hash.Wyhash.hash(0, r.bytes()) == r.full
+        else
+            quickSum(r.bytes()) == r.quick;
+        if (!intact) self.fail(
+            "its {t} buffer (0x{x}, {d} bytes) was changed or freed",
+            .{ r.kind, @intFromPtr(r.ptr), r.len },
+        );
     }
 
     /// Whether the completion itself can still be read.
@@ -241,6 +264,36 @@ pub const Loan = struct {
         });
     }
 };
+
+test "a simulated send lends every iovec beyond its inline region storage" {
+    var data: [12][4]u8 = undefined;
+    var iovs: [data.len]posix.iovec_const = undefined;
+    for (&data, &iovs, 0..) |*bytes, *iov, i| {
+        @memset(bytes, @intCast(i + 1));
+        iov.* = .{ .base = bytes, .len = bytes.len };
+    }
+    var msg = posix.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = &iovs,
+        .iovlen = iovs.len,
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+    const callback = struct {
+        fn done(_: ?*anyopaque, _: *Completion, _: ifc.Result) ifc.CallbackAction {
+            return .disarm;
+        }
+    }.done;
+    var completion = Completion{ .op = .{ .sendmsg = .{ .fd = 12, .msg = &msg } }, .callback = callback };
+    var loan = Loan.init(&completion, 42, 0);
+    try std.testing.expectEqual(@as(usize, 6), loan.overflow_regions.items.len);
+    for (&data) |*bytes| try std.testing.expect(isLent(bytes));
+    loan.verify(42, true);
+    loan.release();
+    for (&data) |*bytes| try std.testing.expect(!isLent(bytes));
+}
 
 /// The descriptors an operation works on.
 pub fn fdsOf(op: Operation) [2]?posix.fd_t {
