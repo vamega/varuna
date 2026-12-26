@@ -1091,6 +1091,7 @@ test "runtime metrics are read-only, aggregate and repeatable with either creden
     defer a.free(delayed.owned_body.?);
     try t.expectEqualStrings(first.body, delayed.body);
     while (memory.pending) try el.io.tick(1);
+    handler.started_at = .init(el.clock);
     el.clock.advanceMs(20);
     req.retry = false;
     const cached = handler.handle(a, req);
@@ -1098,4 +1099,11 @@ test "runtime metrics are read-only, aggregate and repeatable with either creden
     try t.expect(std.mem.indexOf(u8, cached.body, "varuna_process_resident_memory_bytes 5120\n") != null);
     try t.expect(std.mem.indexOf(u8, cached.body, "varuna_process_memory_sample_age_seconds 0.020\n") != null);
     try t.expect(std.mem.indexOf(u8, cached.body, "private-process") == null);
+    try t.expect(std.mem.indexOf(u8, cached.body, "varuna_uptime_seconds 0.020\n") != null);
+    el.clock.advanceMs(10_987);
+    handler.process_memory = null;
+    const later = handler.handle(a, req);
+    defer a.free(later.owned_body.?);
+    try t.expect(std.mem.indexOf(u8, later.body, "varuna_start_time_seconds 0\n") != null);
+    try t.expect(std.mem.indexOf(u8, later.body, "varuna_uptime_seconds 11.007\n") != null);
 }

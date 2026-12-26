@@ -13,7 +13,16 @@ pub const content_type = "text/plain; version=0.0.4; charset=utf-8";
 const capacity = 24 * 1024;
 const Kind = enum { gauge, counter };
 
-pub fn response(allocator: std.mem.Allocator, manager: anytype, started_at: i64, memory: ?Memory) server.Response {
+pub const StartTime = struct {
+    unix_seconds: i64,
+    monotonic_ms: i64,
+
+    pub fn init(clock: @import("../runtime/clock.zig").Clock) StartTime {
+        return .{ .unix_seconds = clock.now(), .monotonic_ms = clock.monotonicMs() };
+    }
+};
+
+pub fn response(allocator: std.mem.Allocator, manager: anytype, started_at: ?StartTime, memory: ?Memory) server.Response {
     const el = manager.shared_event_loop orelse return .{ .status = 503, .body = "Metrics unavailable" };
     // One reservation inside the normal request slab. Never send a partial
     // scrape, even on a new build that outgrows this bound.
@@ -68,7 +77,7 @@ fn process(w: *Writer) Error!void {
         try cpu(w, "event_loop_cpu_seconds_total", "CPU time of the thread serving the event loop, included in process CPU.", usage);
 }
 
-fn write(w: *Writer, el: anytype, sessions: usize, started_at: i64, memory: ?Memory) Error!void {
+fn write(w: *Writer, el: anytype, sessions: usize, started_at: ?StartTime, memory: ?Memory) Error!void {
     if (comptime builtin.os.tag == .linux and @TypeOf(el.io) != backend.SimBackend) try process(w);
     try metric(w, "process_memory_sample_available", .gauge, "One if the current Linux resident memory estimate is available.", @intFromBool(memory != null));
     if (memory) |sample| {
@@ -77,7 +86,12 @@ fn write(w: *Writer, el: anytype, sessions: usize, started_at: i64, memory: ?Mem
         try header(w, "process_memory_sample_age_seconds", .gauge, "Time since the start of the shared memory probe.");
         try w.print("varuna_process_memory_sample_age_seconds 0.{d:0>3}\n", .{sample.age_ms});
     }
-    if (started_at > 0) try metric(w, "start_time_seconds", .gauge, "Unix time when the daemon initialized the WebAPI.", @intCast(started_at));
+    if (started_at) |start| {
+        if (start.unix_seconds >= 0) try metric(w, "start_time_seconds", .gauge, "Unix time when the daemon initialized the WebAPI.", @intCast(start.unix_seconds));
+        const elapsed: u64 = @intCast(@max(0, el.clock.monotonicMs() - start.monotonic_ms));
+        try header(w, "uptime_seconds", .gauge, "Elapsed time since WebAPI initialization on the monotonic clock.");
+        try w.print("varuna_uptime_seconds {d}.{d:0>3}\n", .{ elapsed / 1000, elapsed % 1000 });
+    }
     try metric(w, "torrents", .gauge, "Torrent sessions in the daemon, including stopped sessions.", sessions);
     try metric(w, "peer_slots_used", .gauge, "Peer slots in use.", el.peer_count);
     try metric(w, "peer_connections_limit", .gauge, "Configured global peer connection limit.", el.max_connections);

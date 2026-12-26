@@ -45,7 +45,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         api_username: []const u8 = "admin",
         api_password: []const u8 = "adminadmin",
         metrics_token: ?[]const u8 = null,
-        started_at: i64 = 0,
+        started_at: ?metrics.StartTime = null,
         process_memory: ?*@import("../io/process_memory.zig").Sampler(IO) = null,
 
         /// Standard CORS headers attached to every API response.

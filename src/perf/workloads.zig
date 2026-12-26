@@ -1662,7 +1662,7 @@ fn runMetrics(allocator: std.mem.Allocator, counter: *CountingAllocator, iterati
         .session_manager = manager,
         .sync_state = sync_mod.SyncState.init(allocator),
         .peer_sync_state = sync_mod.PeerSyncState.init(allocator),
-        .started_at = el.clock.now(),
+        .started_at = .init(el.clock),
     };
     defer handler.sync_state.deinit();
     defer handler.peer_sync_state.deinit();

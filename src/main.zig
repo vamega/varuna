@@ -359,7 +359,7 @@ fn runDaemonWithBackend(
         .api_username = cfg.daemon.api_username,
         .api_password = cfg.daemon.api_password,
         .metrics_token = cfg.daemon.metrics_token,
-        .started_at = shared_el.clock.now(),
+        .started_at = .init(shared_el.clock),
         .process_memory = if (sample_memory) &memory else null,
     };
     defer api_handler.sync_state.deinit();
