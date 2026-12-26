@@ -41,7 +41,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
-        self.daemon.log.deinit(self.gpa);
+        self.daemon.deinit(self.gpa);
         self.screen.deinit(self.gpa);
         self.state.deinit();
         self.arena.deinit();

@@ -64,6 +64,17 @@ pub const peers =
     \\"[2001:db8::7]:6881":{"ip":"2001:db8::7","port":6881,"client":"bad\u001b[5mclient","flags":"u","progress":0.02,"dl_speed":0,"up_speed":31000}}}
 ;
 
+const server_preferences =
+    \\{"save_path":"/srv/torrents","temp_path":"/srv/incomplete","temp_path_enabled":true,"piece_cache_enabled":1,
+    \\"dl_limit":20971520,"up_limit":0,"web_seed_max_request_bytes":16777216,
+    \\"queueing_enabled":true,"max_active_downloads":5,"max_active_uploads":-1,"max_active_torrents":-1,
+    \\"max_ratio_enabled":false,"max_ratio":2.5,"max_ratio_act":0,"max_seeding_time_enabled":true,"max_seeding_time":720,
+    \\"listen_port":51413,"current_network_interface":"","current_interface_address":"","max_connec":500,"max_connec_per_torrent":100,
+    \\"dht":true,"pex":true,"banned_IPs":"192.0.2.10\n2001:db8::/48","upnp":true,"encryption":0,
+    \\"outgoing_tcp":true,"outgoing_utp":true,"incoming_tcp":true,"incoming_utp":true,
+    \\"enable_utp":true,"transport_disposition":15,"bittorrent_protocol":0}
+;
+
 /// As `src/io/disk_failure.zig` writes them.
 pub const disk_full = "disk full: could not write /srv/torrents/blender-open-movies-collection/Sintel 4K.mkv (piece 384): NoSpaceLeft";
 /// Too long for a small window, and the path holds an escape sequence.
@@ -84,6 +95,13 @@ pub const Daemon = struct {
     failure: ?[]const u8 = null,
     /// "path body" of every action, one per line.
     log: std.ArrayList(u8) = .empty,
+    preference_overrides: std.json.ObjectMap = .{},
+    preferences_arena: std.heap.ArenaAllocator.State = .{},
+
+    pub fn deinit(self: *Daemon, gpa: Allocator) void {
+        self.log.deinit(gpa);
+        self.preferences_arena.promote(gpa).deinit();
+    }
 
     pub const Mode = enum {
         normal,
@@ -114,6 +132,21 @@ pub const Daemon = struct {
                 .files => files,
                 .trackers => trackers,
                 .peers => peers,
+                .preferences => preferences: {
+                    if (self.preference_overrides.count() == 0) break :preferences server_preferences;
+                    var body = std.json.parseFromSliceLeaky(std.json.Value, a, server_preferences, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => unreachable,
+                    };
+                    var it = self.preference_overrides.iterator();
+                    while (it.next()) |entry| try body.object.put(a, entry.key_ptr.*, entry.value_ptr.*);
+                    break :preferences try std.json.Stringify.valueAlloc(a, body, .{});
+                },
+                .set_preferences => save: {
+                    try self.applyPreferences(gpa, request.body);
+                    try self.log.print(gpa, "app/setPreferences {s}\n", .{request.body});
+                    break :save "Ok.";
+                },
                 .action => action: {
                     try self.log.print(gpa, "{s} {s}", .{ request.path["/api/v2/".len..], request.body });
                     if (request.file) |f| {
@@ -127,6 +160,21 @@ pub const Daemon = struct {
             break :blk try api.decode(a, request.kind, 200, body);
         };
         return .{ .request = request, .arena = arena.state, .result = result };
+    }
+
+    fn applyPreferences(self: *Daemon, gpa: Allocator, body: []const u8) Allocator.Error!void {
+        const prefix = "json=";
+        std.debug.assert(std.mem.startsWith(u8, body, prefix));
+        var arena = self.preferences_arena.promote(gpa);
+        defer self.preferences_arena = arena.state;
+        const a = arena.allocator();
+        const json = std.Uri.percentDecodeInPlace(try a.dupe(u8, body[prefix.len..]));
+        const patch = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+        var it = patch.object.iterator();
+        while (it.next()) |entry| try self.preference_overrides.put(a, entry.key_ptr.*, entry.value_ptr.*);
     }
 
     fn maindata(self: *const Daemon, a: Allocator) Allocator.Error![]const u8 {

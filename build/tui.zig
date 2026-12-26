@@ -74,8 +74,9 @@ pub fn add(b: *std.Build, options: Options) void {
         .root_source_file = b.path("src/tui/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "vaxis", .module = vaxis }},
+        .imports = options.varuna_import,
     });
+    tui.addImport("vaxis", vaxis);
     const tests = b.addTest(.{ .name = "tui-tests", .root_module = tui, .filters = options.test_filters });
     const run_tests = b.addRunArtifact(tests);
     run_tests.setCwd(b.path("."));

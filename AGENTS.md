@@ -154,6 +154,8 @@ An agent can look at `varuna-tui` without a terminal:
 - `zig build measure-tui -Doptimize=safe -- 10000` reports the time and memory that the real program needs for a long list. `test-tui-pty` runs it with two deltas of each kind.
 - `zig build build-tui` installs `zig-out/bin/varuna-tui`; `zig build run-tui -- 127.0.0.1:8080` runs it.
 
+Press `P` for [server preferences](progress-reports/2026-12-25-tui-server-preferences.md). Use `[` and `]` to switch groups, Enter to stage edits, and `w` to apply them.
+
 These steps start a second build with `-Dtui=client` or `-Dtui=harness`, so other builds never fetch or compile the terminal packages. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
 
 Rules:

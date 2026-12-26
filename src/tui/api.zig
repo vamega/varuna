@@ -2,6 +2,8 @@
 //! building request bodies and decoding answers.
 const std = @import("std");
 
+const settings = @import("settings.zig");
+
 const Allocator = std.mem.Allocator;
 
 pub const Hash = [40]u8;
@@ -107,7 +109,7 @@ pub const Peer = struct {
     uploaded: i64 = 0,
 };
 
-pub const Kind = enum { login, sync, general, files, trackers, peers, action };
+pub const Kind = enum { login, sync, general, files, trackers, peers, action, preferences, set_preferences };
 
 pub const Request = struct {
     kind: Kind,
@@ -123,6 +125,7 @@ pub const Request = struct {
     file: ?[]const u8 = null,
     fields: []const Field = &.{},
     hash: Hash = @splat('0'),
+    settings_id: u64 = 0,
     /// Shown when an action succeeds.
     note: []const u8 = "",
 
@@ -141,6 +144,7 @@ pub const Result = union(enum) {
     files: []const File,
     trackers: []const Tracker,
     peers: []const Peer,
+    preferences: settings.Values,
     done,
     /// The daemon wants a login.
     denied,
@@ -183,7 +187,8 @@ pub fn decode(arena: Allocator, kind: Kind, status: u16, body: []const u8) Alloc
 fn parse(arena: Allocator, kind: Kind, body: []const u8) !Result {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
     return switch (kind) {
-        .login, .action => .done,
+        .login, .action, .set_preferences => .done,
+        .preferences => .{ .preferences = try settings.Values.parse(arena, body) },
         .sync => .{ .sync = try std.json.parseFromSliceLeaky(Maindata, arena, body, options) },
         .general => .{ .general = try std.json.parseFromSliceLeaky(Properties, arena, body, options) },
         .files => .{ .files = try std.json.parseFromSliceLeaky([]const File, arena, body, options) },

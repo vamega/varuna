@@ -6,6 +6,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const api = @import("api.zig");
 const model = @import("model.zig");
+const settings = @import("settings.zig");
 const store = @import("store.zig");
 const text = @import("text.zig");
 const theme_mod = @import("theme.zig");
@@ -25,6 +26,10 @@ pub fn draw(state: *State, win: Window, arena: std.mem.Allocator, theme: Theme) 
         return;
     }
     c.header(row(win, 0));
+    if (state.modal == .settings) {
+        c.preferences(sub(win, 0, 1, win.width, win.height - 1), state.modal.settings);
+        return;
+    }
     c.footer(row(win, win.height - 1));
     const body = sub(win, 0, 1, win.width, win.height - 2);
     c.body(body);
@@ -200,7 +205,7 @@ const Context = struct {
             .{ "↑↓", "move" },
         } else switch (s.pane) {
             .sidebar => &.{ .{ "j/k", "choose" }, .{ "enter", "to list" }, .{ "/", "search" }, .{ "tab", "pane" } },
-            .torrents => &.{ .{ "space", "pause/resume" }, .{ "a", "add" }, .{ "d", "remove" }, .{ "/", "search" }, .{ "s", "sort" }, .{ "m", "mark" }, .{ "c", "category" }, .{ "t", "tags" }, .{ "b", "limits" }, .{ "[ ]", "details" }, .{ "q", "quit" } },
+            .torrents => &.{ .{ "space", "pause/resume" }, .{ "a", "add" }, .{ "d", "remove" }, .{ "/", "search" }, .{ "P", "settings" }, .{ "s", "sort" }, .{ "m", "mark" }, .{ "c", "category" }, .{ "t", "tags" }, .{ "b", "limits" }, .{ "[ ]", "details" }, .{ "q", "quit" } },
             .details => if (s.tab == .files)
                 &.{ .{ "space", "skip/want" }, .{ "+/-", "priority" }, .{ "[ ]", "tab" }, .{ "esc", "back" } }
             else
@@ -856,7 +861,7 @@ const Context = struct {
 
     /// A field scrolls sideways to keep the cursor in view. Returns the columns
     /// used.
-    fn field(self: *Context, win: Window, f: *const model.Field, active: bool, placeholder: []const u8) usize {
+    fn field(self: *Context, win: Window, f: anytype, active: bool, placeholder: []const u8) usize {
         const w: usize = win.width;
         if (w == 0) return 0;
         const method = win.screen.width_method;
@@ -903,6 +908,7 @@ const Context = struct {
         const t = self.theme;
         switch (s.modal) {
             .none => {},
+            .settings => unreachable,
             .help => |*m| self.help(win, &m.scroll),
             .login => |*m| {
                 const in = self.dialog(win, "Sign in", 64, 10, false);
@@ -960,6 +966,72 @@ const Context = struct {
             },
             .pick => |*m| self.pick(win, m),
         }
+    }
+
+    fn preferences(self: *Context, win: Window, m: *settings.Screen) void {
+        const t = self.theme;
+        const in = self.box(win, "Server preferences", true);
+        if (in.height < 5) {
+            _ = put(in, 1, 0, "Enlarge terminal · esc back", t.dim(), in.width -| 2);
+            return;
+        }
+        if (in.width >= 60) {
+            var x: usize = 2;
+            for (std.enums.values(settings.Group)) |group| {
+                const active = group == m.group;
+                x += put(in, x, 0, group.label(), if (active) bold(t.accent()) else t.dim(), in.width -| x) + 3;
+            }
+        } else {
+            _ = put(in, 1, 0, m.group.label(), bold(t.accent()), in.width -| 2);
+        }
+
+        const list = sub(in, 0, 2, in.width, in.height -| 5);
+        const items = m.group.items();
+        const value_x: usize = @min(30, in.width / 2);
+        const value_width = in.width -| (value_x + 2);
+        if (m.values != null) {
+            follow(&m.top, m.cursor, items.len, list.height);
+            for (items[m.top..][0..@min(list.height, items.len - m.top)], m.top..) |item, i| {
+                const line = row(list, i - m.top);
+                const pen: Pen = .{ .theme = t, .selected = i == m.cursor, .focused = true };
+                pen.start(line);
+                if (m.changed(item)) _ = put(line, 1, 0, "*", pen.on(bold(t.warn())), 1);
+                _ = put(line, 3, 0, item.label, pen.on(if (item.target == .view) t.dim() else .{}), value_x -| 4);
+                if (i == m.cursor and m.editing) {
+                    _ = self.field(sub(line, value_x, 0, value_width, 1), &m.editor, true, "");
+                } else {
+                    _ = put(line, value_x, 0, m.display(self.arena, item), pen.on(.{}), value_width);
+                }
+            }
+        }
+
+        const hint_y = in.height - 3;
+        const status_y = in.height - 2;
+        const keys_y = in.height - 1;
+        const room = in.width -| 4;
+        if (m.values != null) _ = put(in, 2, hint_y, m.selected().hint, t.dim(), room);
+        const status = if (m.confirm_discard)
+            "Press Esc again to discard unsaved changes."
+        else switch (m.phase) {
+            .loading => "Reading server preferences…",
+            .saving => "Applying preferences…",
+            .signing_in => "Signing in again…",
+            .ready, .unavailable => if (m.message_len != 0)
+                m.message_buf[0..m.message_len]
+            else if (m.count() != 0)
+                self.fmt("{d} unsaved {s}", .{ m.count(), if (m.count() == 1) "change" else "changes" })
+            else
+                "",
+        };
+        _ = put(in, 2, status_y, status, if (m.confirm_discard or m.message_bad) t.warn() else t.accent(), room);
+        if (m.editing)
+            self.keys(in, keys_y, &.{ .{ "enter", "stage edit" }, .{ "esc", "cancel" } })
+        else if (m.phase == .ready)
+            self.keys(in, keys_y, &.{ .{ "[ ]", "group" }, .{ "enter", "edit" }, .{ "w", "apply" }, .{ "esc", "back" }, .{ "r", "reload" } })
+        else if (m.phase == .unavailable)
+            self.keys(in, keys_y, &.{ .{ "r", "retry" }, .{ "esc", "back" } })
+        else if (m.phase != .saving)
+            self.keys(in, keys_y, &.{.{ "esc", "back" }});
     }
 
     fn targetName(self: *Context, in: Window, x: model.Targets) void {
@@ -1042,6 +1114,7 @@ const Context = struct {
             .{ "", "General" },
             .{ "a", "add a magnet link, URL or file (or paste one)" },
             .{ "B", "speed limits of the daemon" },
+            .{ "P", "server preferences" },
             .{ "ctrl-r ctrl-l", "refresh now, repaint" },
             .{ "q", "quit" },
         };

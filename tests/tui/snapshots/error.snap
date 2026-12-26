@@ -35,7 +35,7 @@ size 120x36
 │                  █ ││ Swarm      12 connected, 81 seeds, 93 peers     Info hash  0000000000000000000000000000000000… │
 │                  █ ││ Category   video                                Wasted     64.0 KiB                            │
 ╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  s sort  m mark  c category  t tags  b limits  [ ] details       ? help
+ space pause/resume  a add  d remove  / search  P settings  s sort  m mark  c category  t tags  b limits        ? help
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
 ffcccccccccfffffffffffggaaaaaaaaaaaaaaaaaaaagggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
@@ -72,7 +72,7 @@ f.e.eeeeeeeee........ff.ccccccccc.......................................ccccccc.
 f..................b.ff.ccccc...........................................ccccccccc......................................f
 f..................b.ff.cccccccc........................................cccccc.........................................f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccc..a.cccc..a.cccccccc..a.cccc..a.cccccc..aaa.ccccccc.......a.cccc
+.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.cccc..a.cccc..a.cccccccc..a.cccc..a.cccccc........a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#9ece6a

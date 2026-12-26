@@ -98,6 +98,7 @@ const Test = struct {
         try self.waitForSeeds(seeder, whitelist.items);
         try self.startDaemon(2, daemon);
         try self.signIn();
+        try self.preferences();
         try self.download(torrents[0], daemon, plain);
         try self.actions();
         try self.details(torrents[2], daemon, content);
@@ -244,6 +245,14 @@ const Test = struct {
         try p.run("ctrl-u");
         try p.send(password);
         try p.run("enter wait:\"online\" wait:\"No torrents\"");
+    }
+
+    fn preferences(self: *Test) !void {
+        const p = self.p.?;
+        self.step("read and apply server preferences, then verify the effective value");
+        try p.run("P wait:\"Server preferences\" wait:\"Default save path\" ] ] ] wait:\"Maximum ratio\"");
+        try p.run("j enter ctrl-u \"12.75\" enter wait:\"1 unsaved change\" w wait:\"Preferences applied.\" wait:\"12.75\" esc");
+        try p.run("P wait:\"Default save path\" ] ] ] wait:\"12.75\" esc");
     }
 
     fn download(self: *Test, torrent: []const u8, d: Daemon, original: []const u8) !void {

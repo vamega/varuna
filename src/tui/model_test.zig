@@ -99,6 +99,90 @@ test "recheck, reannounce, category, tags and limits" {
     try expectActions("B ctrl-u tab ctrl-u \"1\" enter", "transfer/setDownloadLimit limit=0\ntransfer/setUploadLimit limit=1024\n");
 }
 
+test "server preferences show effective values and submit only staged fields" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("P");
+    try expectText(&s, "/srv/torrents");
+    try expectText(&s, "Piece cache");
+    try s.run("enter ctrl-u \"/srv/my torrents & seeds\" enter j j enter ] ] enter");
+    try expectText(&s, "3 unsaved changes");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try s.run("w");
+    try testing.expectEqualStrings(
+        "app/setPreferences json=%7B%22queueing_enabled%22%3Afalse%2C%22save_path%22%3A%22%2Fsrv%2Fmy%20torrents%20%26%20seeds%22%2C%22temp_path_enabled%22%3Afalse%7D\n",
+        s.daemon.log.items,
+    );
+    try expectText(&s, "Preferences applied.");
+    const values = s.state.modal.settings.values.?.writable;
+    try testing.expectEqualStrings("/srv/my torrents & seeds", values.save_path.?);
+    try testing.expectEqual(false, values.temp_path_enabled.?);
+    try testing.expectEqual(false, values.queueing_enabled.?);
+    try testing.expectEqual(@as(u64, 20971520), values.dl_limit.?);
+}
+
+test "server preferences validate input and let the user discard a draft" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("P enter ctrl-u \"relative\" enter");
+    try expectText(&s, "Invalid value");
+    try s.run("esc j j enter esc");
+    try expectText(&s, "Press Esc again to discard unsaved changes.");
+    try s.run("esc P");
+    try testing.expectEqual(@as(usize, 0), s.state.modal.settings.count());
+    try testing.expectEqualStrings("", s.daemon.log.items);
+}
+
+test "server transport presets compose with directional edits" {
+    var s = try start(.{});
+    defer s.deinit();
+    // Turn outgoing TCP off, choose the TCP-only preset, then turn incoming uTP on.
+    try s.run("P [ j enter j j j j enter k enter");
+    const screen = s.state.modal.settings;
+    try testing.expectEqual(@as(?bool, true), screen.value(.outgoing_tcp));
+    try testing.expectEqual(@as(?bool, false), screen.value(.outgoing_utp));
+    try testing.expectEqual(@as(?bool, true), screen.value(.incoming_utp));
+    try testing.expectEqual(@as(?u8, 13), screen.value(.transport_disposition));
+    try s.run("w");
+    try testing.expectEqualStrings("app/setPreferences json=%7B%22transport_disposition%22%3A13%7D\n", s.daemon.log.items);
+}
+
+test "manual IP bans accept multiline paste and reject a mistyped replacement" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("P [ [ G enter ctrl-u");
+    try s.state.paste("192.0.2.20\r\n2001:db8::/48\r\ninvalid");
+    try s.run("enter");
+    try expectText(&s, "Invalid value");
+    try s.run("ctrl-u");
+    try s.state.paste("192.0.2.20\r\n2001:db8::/48");
+    try s.run("enter w");
+    const values = s.state.modal.settings.values.?.writable;
+    try testing.expectEqualStrings("192.0.2.20\n2001:db8::/48", values.banned_IPs.?);
+}
+
+test "preference save errors read back effective changes and keep unapplied edits" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("P j j enter");
+    try s.state.key(.{ .char = 'w' });
+    const first_save = s.state.outbox.orderedRemove(0);
+    try s.state.receive(.{ .request = first_save, .result = .{ .refused = "HTTP 409: rejected" } });
+    try s.advance(1);
+    try expectText(&s, "HTTP 409: rejected");
+    try testing.expectEqual(@as(?bool, false), s.state.modal.settings.draft.temp_path_enabled);
+
+    try s.state.key(.{ .char = 'w' });
+    const second_save = s.state.outbox.orderedRemove(0);
+    var response = (try s.daemon.answer(testing.allocator, second_save)).?;
+    response.result = .{ .refused = "HTTP 503: Preferences took effect but could not be saved" };
+    try s.state.receive(response);
+    try s.advance(1);
+    try expectText(&s, "Preferences took effect but could not be saved");
+    try testing.expectEqual(@as(?bool, false), s.state.modal.settings.values.?.writable.temp_path_enabled);
+    try testing.expectEqual(@as(usize, 0), s.state.modal.settings.count());
+}
+
 test "file priority" {
     try expectActions("] 3 space", "torrents/filePrio hash=" ++ first ++ "&id=0&priority=0\n");
     try expectActions("] 3 +", "torrents/filePrio hash=" ++ first ++ "&id=0&priority=6\n");

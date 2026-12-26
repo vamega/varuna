@@ -3,6 +3,7 @@
 //! come out in `outbox`.
 const std = @import("std");
 const api = @import("api.zig");
+const settings = @import("settings.zig");
 const store = @import("store.zig");
 const Key = @import("key.zig").Key;
 
@@ -104,93 +105,12 @@ pub const FilterItem = union(enum) {
     };
 };
 
-/// A line of editable text.
-pub const Field = struct {
-    buf: [2048]u8 = undefined,
-    len: usize = 0,
-    cursor: usize = 0,
-
-    pub fn text(self: *const Field) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn set(self: *Field, value: []const u8) void {
-        self.len = 0;
-        self.cursor = 0;
-        self.insert(value);
-    }
-
-    pub fn insert(self: *Field, value: []const u8) void {
-        if (value.len > self.buf.len - self.len) return;
-        @memmove(self.buf[self.cursor + value.len ..][0 .. self.len - self.cursor], self.buf[self.cursor..self.len]);
-        @memcpy(self.buf[self.cursor..][0..value.len], value);
-        self.len += value.len;
-        self.cursor += value.len;
-    }
-
-    fn cut(self: *Field, from: usize, to: usize) void {
-        @memmove(self.buf[from..][0 .. self.len - to], self.buf[to..self.len]);
-        self.len -= to - from;
-        self.cursor = from;
-    }
-
-    fn before(self: *const Field) usize {
-        var i = self.cursor;
-        while (i > 0) {
-            i -= 1;
-            if (self.buf[i] & 0xc0 != 0x80) break;
-        }
-        return i;
-    }
-
-    fn after(self: *const Field) usize {
-        var i = self.cursor;
-        while (i < self.len) {
-            i += 1;
-            if (i == self.len or self.buf[i] & 0xc0 != 0x80) break;
-        }
-        return i;
-    }
-
-    /// Returns whether the key belongs to text editing.
-    pub fn key(self: *Field, k: Key) bool {
-        switch (k) {
-            .char => |c| {
-                var b: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(c, &b) catch return true;
-                self.insert(b[0..n]);
-            },
-            .backspace => self.cut(self.before(), self.cursor),
-            .delete => {
-                const at = self.cursor;
-                self.cut(at, self.after());
-            },
-            .left => self.cursor = self.before(),
-            .right => self.cursor = self.after(),
-            .home => self.cursor = 0,
-            .end => self.cursor = self.len,
-            .ctrl => |c| switch (c) {
-                'a' => self.cursor = 0,
-                'e' => self.cursor = self.len,
-                'u' => self.cut(0, self.cursor),
-                'k' => self.len = self.cursor,
-                'w' => {
-                    var i = self.cursor;
-                    while (i > 0 and self.buf[i - 1] == ' ') i -= 1;
-                    while (i > 0 and self.buf[i - 1] != ' ') i -= 1;
-                    self.cut(i, self.cursor);
-                },
-                else => return false,
-            },
-            else => return false,
-        }
-        return true;
-    }
-};
+pub const Field = @import("input.zig").Line([2048]u8);
 
 pub const Modal = union(enum) {
     none,
     help: struct { scroll: usize = 0 },
+    settings: *settings.Screen,
     login: struct {
         fields: [2]Field = .{ .{}, .{} },
         focus: usize = 0,
@@ -310,6 +230,7 @@ pub const State = struct {
     marked: usize = 0,
 
     modal: Modal = .none,
+    settings_id: u64 = 0,
     details: Details = .{},
 
     /// Shown in the header.
@@ -404,6 +325,8 @@ pub const State = struct {
             .connecting => if (self.has_login and !self.login_tried) return self.signIn(),
             .online, .offline => {},
         }
+        if (self.connection == .online and self.modal == .settings and self.modal.settings.phase == .signing_in)
+            try self.loadSettings();
         if (self.sync_since == null and now >= self.next_sync) {
             self.sync_since = now;
             var r = try self.request(.sync);
@@ -438,6 +361,7 @@ pub const State = struct {
                 self.next_details = self.now + detail_poll_ms;
             },
             .login, .action => {},
+            .preferences, .set_preferences => if (try self.receiveSettings(&response)) return,
         }
         switch (response.result) {
             .login_ok => {
@@ -502,6 +426,7 @@ pub const State = struct {
                 self.samples += 1;
                 try self.refresh();
             },
+            .preferences => unreachable,
             .done => {
                 if (response.request.note.len > 0) self.say(false, "{s}", .{response.request.note});
                 self.next_sync = 0;
@@ -569,6 +494,7 @@ pub const State = struct {
         file: ?[]const u8 = null,
         fields: []const api.Field = &.{},
         hash: Hash = @splat('0'),
+        settings_id: u64 = 0,
         note: []const u8 = "",
     };
 
@@ -588,6 +514,7 @@ pub const State = struct {
             .file = rest.file,
             .fields = rest.fields,
             .hash = rest.hash,
+            .settings_id = rest.settings_id,
             .note = rest.note,
         });
     }
@@ -813,6 +740,8 @@ pub const State = struct {
     // ── Input ─────────────────────────────────────────────
 
     pub fn paste(self: *State, bytes: []const u8) Allocator.Error!void {
+        if (self.modal == .settings and self.modal.settings.editing)
+            return self.modal.settings.paste(self.gpa, bytes);
         const text = std.mem.trim(u8, bytes, " \t\r\n");
         if (self.activeField()) |f| {
             // One line. Magnet links and paths have no line breaks.
@@ -835,7 +764,7 @@ pub const State = struct {
             .add => |*m| if (m.focus < m.fields.len) &m.fields[m.focus] else null,
             .limits => |*m| &m.fields[m.focus],
             .pick => |*m| if (m.typing) &m.new else null,
-            .help, .remove, .recheck => null,
+            .help, .remove, .recheck, .settings => null,
         };
     }
 
@@ -898,6 +827,7 @@ pub const State = struct {
             .char => |c| switch (c) {
                 'q' => self.quit = true,
                 '?' => self.modal = .{ .help = .{} },
+                'P' => try self.openSettings(),
                 'j' => try self.move(1),
                 'k' => try self.move(-1),
                 'g' => try self.move(-@as(isize, @intCast(rows + 1000000))),
@@ -1073,6 +1003,10 @@ pub const State = struct {
             .recheck => |m| m.targets.deinit(self.gpa),
             .limits => |m| if (m.targets) |t| t.deinit(self.gpa),
             .pick => |m| m.targets.deinit(self.gpa),
+            .settings => |m| {
+                m.deinit(self.gpa);
+                self.gpa.destroy(m);
+            },
             .none, .help, .login, .add => {},
         }
         self.modal = .none;
@@ -1145,6 +1079,130 @@ pub const State = struct {
                 else => _ = m.fields[m.focus].key(k),
             },
             .pick => try self.pickKey(k),
+            .settings => try self.settingsKey(k),
+        }
+    }
+
+    fn openSettings(self: *State) Allocator.Error!void {
+        const screen = try self.gpa.create(settings.Screen);
+        self.settings_id +%= 1;
+        screen.* = .init(self.gpa, self.settings_id);
+        self.modal = .{ .settings = screen };
+        try self.loadSettings();
+    }
+
+    fn loadSettings(self: *State) Allocator.Error!void {
+        const screen = self.modal.settings;
+        var r = try self.request(.preferences);
+        errdefer r.arena.deinit();
+        try self.send(&r, .{ .path = "/api/v2/app/preferences", .settings_id = screen.id });
+        screen.phase = .loading;
+    }
+
+    fn saveSettings(self: *State) Allocator.Error!void {
+        const screen = self.modal.settings;
+        if (screen.count() == 0) return;
+        var r = try self.request(.set_preferences);
+        errdefer r.arena.deinit();
+        const a = r.arena.allocator();
+        const json = try std.json.Stringify.valueAlloc(a, screen.draft, .{ .emit_null_optional_fields = false });
+        try self.send(&r, .{
+            .method = .POST,
+            .path = "/api/v2/app/setPreferences",
+            .body = try api.form(a, &.{.{ .name = "json", .value = json }}),
+            .settings_id = screen.id,
+        });
+        screen.phase = .saving;
+        screen.message_len = 0;
+    }
+
+    /// A reply to an earlier opening of the settings screen has no effect.
+    /// Return false for auth failures so the usual sign-in flow handles them.
+    fn receiveSettings(self: *State, response: *api.Response) Allocator.Error!bool {
+        if (self.modal != .settings or self.modal.settings.id != response.request.settings_id) return true;
+        const screen = self.modal.settings;
+        switch (response.result) {
+            .preferences => |values| {
+                screen.refresh(self.gpa, values, response.arena);
+                response.arena = .{};
+            },
+            .done => {
+                screen.clearDraft();
+                screen.notice(false, "Preferences applied.", .{});
+                self.next_sync = 0;
+                try self.loadSettings();
+            },
+            .denied => {
+                screen.phase = .signing_in;
+                screen.notice(true, "Session expired. Review your changes before applying again.", .{});
+                return false;
+            },
+            .refused, .offline => |why| {
+                if (response.request.kind == .set_preferences) {
+                    screen.notice(true, "{s}", .{why});
+                    // Persistence errors and lost answers can follow a live update.
+                    try self.loadSettings();
+                } else {
+                    screen.phase = .unavailable;
+                    if (screen.message_len == 0 or !screen.message_bad)
+                        screen.notice(true, "Could not read preferences: {s}", .{why});
+                }
+            },
+            else => unreachable,
+        }
+        return true;
+    }
+
+    fn settingsKey(self: *State, k: Key) Allocator.Error!void {
+        const screen = self.modal.settings;
+        if (screen.phase == .saving) return;
+        if (screen.editing) {
+            switch (k) {
+                .esc => {
+                    screen.editing = false;
+                    screen.message_len = 0;
+                },
+                .enter => try screen.finishEdit(),
+                else => try screen.editKey(self.gpa, k),
+            }
+            return;
+        }
+        if (k == .esc) {
+            if (screen.count() == 0 or screen.confirm_discard) {
+                self.closeModal();
+            } else {
+                screen.confirm_discard = true;
+            }
+            return;
+        }
+        screen.confirm_discard = false;
+        if (screen.phase == .loading or screen.phase == .signing_in) return;
+        if (k.is('r')) {
+            screen.message_len = 0;
+            return self.loadSettings();
+        }
+        if (screen.phase != .ready) return;
+        const last = screen.group.items().len - 1;
+        switch (k) {
+            .tab, .right => screen.changeGroup(1),
+            .backtab, .left => screen.changeGroup(-1),
+            .up => screen.cursor -|= 1,
+            .down => screen.cursor = @min(last, screen.cursor + 1),
+            .home => screen.cursor = 0,
+            .end => screen.cursor = last,
+            .enter => try screen.beginEdit(self.gpa),
+            .ctrl => |c| if (c == 's') try self.saveSettings(),
+            .char => |c| switch (c) {
+                '[' => screen.changeGroup(-1),
+                ']' => screen.changeGroup(1),
+                'j' => screen.cursor = @min(last, screen.cursor + 1),
+                'k' => screen.cursor -|= 1,
+                'g' => screen.cursor = 0,
+                'G' => screen.cursor = last,
+                'w' => try self.saveSettings(),
+                else => {},
+            },
+            else => {},
         }
     }
 

@@ -45,7 +45,7 @@ pub const Net = struct {
             switch (request.kind) {
                 .login, .sync => 0,
                 .general, .files, .trackers, .peers => 1,
-                .action => 2,
+                .action, .preferences, .set_preferences => 2,
             }
         ];
         self.mutex.lockUncancelable(self.io);

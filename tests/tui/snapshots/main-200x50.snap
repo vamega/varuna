@@ -49,7 +49,7 @@ size 200x50
 │                          █ ││                                                                                                                                                                        │
 │                          █ ││                                                                                                                                                                        │
 ╰────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  s sort  m mark  c category  t tags  b limits  [ ] details  q quit                                                                               ? help
+ space pause/resume  a add  d remove  / search  P settings  s sort  m mark  c category  t tags  b limits  [ ] details  q quit                                                                   ? help
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................................................................................................d.ddddddddddcccccccccccccc..e.eeeeeeeee
 ffcccccccccfffffffffffffffffffggaaaaaaaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
@@ -100,7 +100,7 @@ f.e.eeeeeeeee................ff.................................................
 f..........................b.ff........................................................................................................................................................................f
 f..........................b.ff........................................................................................................................................................................f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccc..a.cccc..a.cccccccc..a.cccc..a.cccccc..aaa.ccccccc..a.cccc...............................................................................a.cccc
+.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.cccc..a.cccc..a.cccccccc..a.cccc..a.cccccc..aaa.ccccccc..a.cccc...................................................................a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#9ece6a

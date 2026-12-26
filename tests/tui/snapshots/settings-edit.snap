@@ -1,0 +1,61 @@
+size 80x24
+cursor 55,11
+--- text
+ ◆ varuna  ● online  127.0.0.1:8080                  ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
+╭ Server preferences ──────────────────────────────────────────────────────────╮
+│  Storage   Speed   Queue   Seeding   Network   Transport                     │
+│                                                                              │
+│   Peer listen port           51413                                           │
+│   Network interface          Unset                                           │
+│   Bound address              Unset                                           │
+│   Global peer limit          500                                             │
+│   Peer limit per torrent     100                                             │
+│   Enable DHT                 On                                              │
+│   Enable peer exchange       On                                              │
+│   Manual IP bans             192.0.2.10;2001:db8::/48                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  IP, CIDR or first-last range. Separate entries with semicolons or paste l…  │
+│                                                                              │
+│   enter stage edit   esc cancel                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+--- styles
+.aaaaaaaa..bbcccccc..cccccccccccccc..................d.dddddddddd..e.eeeeeeeee
+ffaaaaaaaaaaaaaaaaaaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f..ccccccc...ccccc...ccccc...ccccccc...aaaaaaa...ccccccccc.....................f
+f..............................................................................f
+f..............................................................................f
+f..............................................................................f
+f...ccccccccccccc..............................................................f
+f..............................................................................f
+f...cccccccccccccccccccccc.....................................................f
+f..............................................................................f
+f..............................................................................f
+fgggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhggggggggggggggggggggggggf
+f..............................................................................f
+f..............................................................................f
+f..............................................................................f
+f..............................................................................f
+f..............................................................................f
+f..............................................................................f
+f..............................................................................f
+f..............................................................................f
+f..cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc..f
+f..............................................................................f
+f...aaaaa.cccccccccc...aaa.cccccc..............................................f
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#7aa2f7
+g fg=#e4e9ff bg=#2f3f6b bold
+h bg=#2f3f6b
