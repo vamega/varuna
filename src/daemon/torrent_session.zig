@@ -560,8 +560,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         // These are applied on top of the metainfo's announce-list.
         tracker_overrides: TrackerOverrides = .{},
 
-        /// Result of the last effectiveTrackers call. The strings are borrowed.
+        /// Derived URLs and tiers. The strings are borrowed from their sources.
         effective_trackers: std.MultiArrayList(TrackerOverrides.TrackerEntry) = .{},
+        /// Null until the effective tracker list has been built successfully.
+        effective_tracker_source_hash: ?u64 = null,
 
         // Connection diagnostics (updated from event loop callbacks)
         conn_attempts: u64 = 0,
@@ -1069,6 +1071,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn loadMetainfo(self: *Self) !void {
             if (self.session != null or self.torrent_bytes.len == 0) return;
             self.session = try session_mod.Session.load(self.allocator, self.torrent_bytes, self.save_path);
+            self.invalidateEffectiveTrackers();
         }
 
         /// Start a paused torrent, or retry one that stopped with an error.
@@ -2243,6 +2246,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
             defer started.deinitSettings(self.allocator);
 
+            self.invalidateEffectiveTrackers();
             if (self.session) |old| old.deinit(self.allocator);
             self.session = started.session;
             if (self.bypass_page_cache) self.clearSuspicion(started.shared_fds.?);
@@ -2292,7 +2296,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             const overrides = &self.tracker_overrides;
             if (overrides.added.items.len + overrides.removed.items.len + overrides.edits.items.len == 0 and !changed.contains(.trackers)) {
-                std.mem.swap(TrackerOverrides, overrides, &started.tracker_overrides);
+                self.restoreTrackerOverrides(started.tracker_overrides);
+                started.tracker_overrides = .{};
             }
         }
 
@@ -2943,6 +2948,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Release the request and history tables once all requests are detached.
         pub fn deinitTrackerState(self: *Self) void {
+            self.invalidateEffectiveTrackers();
             self.effective_trackers.deinit(self.allocator);
             self.tracker_requests.deinit(self.allocator);
             self.clearTrackerStatuses();
@@ -3523,19 +3529,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// From here on this is an ordinary torrent. Caller must hold the mutex.
         fn useMetadata(self: *Self, info_bytes: []const u8) !void {
-            const torrent_bytes = try self.buildTorrentBytes(info_bytes);
-            const loaded = session_mod.Session.load(self.allocator, torrent_bytes, self.save_path) catch |err| {
-                self.allocator.free(torrent_bytes);
-                return err;
+            const torrent_bytes, const loaded, const name = blk: {
+                const bytes = try self.buildTorrentBytes(info_bytes);
+                errdefer self.allocator.free(bytes);
+                const parsed = try session_mod.Session.load(self.allocator, bytes, self.save_path);
+                errdefer parsed.deinit(self.allocator);
+                // A link may have a hash that nobody else uses for such a torrent.
+                if (!std.mem.eql(u8, &parsed.metainfo.info_hash, &self.info_hash) and parsed.metainfo.version != .hybrid) {
+                    return error.InfoHashMismatch;
+                }
+                break :blk .{ bytes, parsed, if (self.keep_name) null else try self.allocator.dupe(u8, parsed.metainfo.name) };
             };
-            const hash = loaded.metainfo.info_hash;
-            const is_same = std.mem.eql(u8, &hash, &self.info_hash);
-            // A link may have a hash that nobody else uses for such a torrent.
-            if (!is_same and loaded.metainfo.version != .hybrid) {
-                loaded.deinit(self.allocator);
-                self.allocator.free(torrent_bytes);
-                return error.InfoHashMismatch;
-            }
             if (loaded.metainfo.private) {
                 // Tracker membership and discovered peers from a magnet were
                 // acquired before we knew which private tracker to use.
@@ -3543,13 +3547,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.cancelTrackerRequests();
                 self.clearTrackerStatuses();
             }
+            self.invalidateEffectiveTrackers();
             self.torrent_bytes = torrent_bytes;
             self.session = loaded;
             const meta = &self.session.?.metainfo;
-            if (!self.keep_name) {
-                const name = try self.allocator.dupe(u8, meta.name);
+            if (name) |new_name| {
                 self.allocator.free(self.name);
-                self.name = name;
+                self.name = new_name;
             }
             self.total_size = loaded.totalSize();
             self.piece_count = loaded.pieceCount();
@@ -3558,7 +3562,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // too, and for nothing if the torrent is private.
             self.stopDhtSearch();
             self.info_hash_v2 = meta.info_hash_v2;
-            if (!is_same) self.info_hash_v1 = hash;
+            if (!std.mem.eql(u8, &meta.info_hash, &self.info_hash)) self.info_hash_v1 = meta.info_hash;
             // There is nothing about this torrent in the resume DB but the link.
             self.resume_loaded = true;
             // From the next start on it needs no peer for this. If the daemon dies
@@ -3619,22 +3623,45 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// magnet link, with the user's changes. Borrowed; valid until the next
         /// call or change.
         pub fn effectiveTrackers(self: *Self) []const []const u8 {
-            const urls = &self.effective_trackers;
-            urls.shrinkRetainingCapacity(0);
-            const overrides = &self.tracker_overrides;
+            _ = self.effectiveTrackerSourceHash();
+            return self.effective_trackers.items(.url);
+        }
+
+        /// Hashes the effective URL list once per source change. A partial
+        /// list after an allocation failure must be retried on the next call.
+        pub fn effectiveTrackerSourceHash(self: *Self) ?u64 {
+            if (self.effective_tracker_source_hash) |hash| return hash;
+            self.buildEffectiveTrackers() catch return null;
+            const urls = self.effective_trackers.items(.url);
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(std.mem.asBytes(&urls.len));
+            for (urls) |url| {
+                hasher.update(std.mem.asBytes(&url.len));
+                hasher.update(url);
+            }
+            const hash = hasher.final();
+            self.effective_tracker_source_hash = hash;
+            return hash;
+        }
+
+        fn invalidateEffectiveTrackers(self: *Self) void {
+            self.effective_tracker_source_hash = null;
+        }
+
+        fn buildEffectiveTrackers(self: *Self) error{OutOfMemory}!void {
+            self.effective_trackers.shrinkRetainingCapacity(0);
             if (self.session) |*session| {
                 const meta = &session.metainfo;
                 const legacy = self.legacyTracker(meta);
-                if (legacy) |url| self.addMetainfoTracker(url, 0);
+                if (legacy) |url| try self.addMetainfoTracker(url, 0);
                 const first_tier: u32 = if (legacy != null) 1 else 0;
                 for (meta.announce_list, first_tier..) |tier, i| {
-                    for (tier) |url| self.addMetainfoTracker(url, @intCast(i));
+                    for (tier) |url| try self.addMetainfoTracker(url, @intCast(i));
                 }
             } else {
-                for (self.magnet_trackers orelse &.{}, 0..) |url, i| self.addMetainfoTracker(url, @intCast(i));
+                for (self.magnet_trackers orelse &.{}, 0..) |url, i| try self.addMetainfoTracker(url, @intCast(i));
             }
-            for (overrides.added.items) |entry| self.addEffectiveTracker(entry.url, entry.tier);
-            return urls.items(.url);
+            for (self.tracker_overrides.added.items) |entry| try self.addEffectiveTracker(entry.url, entry.tier);
         }
 
         fn legacyTracker(self: *const Self, meta: *const @import("../torrent/metainfo.zig").Metainfo) ?[]const u8 {
@@ -3655,16 +3682,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return self.effective_trackers.items(.tier)[index];
         }
 
-        fn addMetainfoTracker(self: *Self, url: []const u8, tier: u32) void {
+        fn addMetainfoTracker(self: *Self, url: []const u8, tier: u32) error{OutOfMemory}!void {
             if (self.tracker_overrides.isRemoved(url)) return;
-            self.addEffectiveTracker(self.tracker_overrides.getEdit(url) orelse url, tier);
+            try self.addEffectiveTracker(self.tracker_overrides.getEdit(url) orelse url, tier);
         }
 
-        fn addEffectiveTracker(self: *Self, url: []const u8, tier: u32) void {
+        fn addEffectiveTracker(self: *Self, url: []const u8, tier: u32) error{OutOfMemory}!void {
             for (self.effective_trackers.items(.url)) |existing| {
                 if (std.mem.eql(u8, existing, url)) return;
             }
-            self.effective_trackers.append(self.allocator, .{ .url = url, .tier = tier }) catch {};
+            try self.effective_trackers.append(self.allocator, .{ .url = url, .tier = tier });
         }
 
         pub fn hasTracker(self: *Self, url: []const u8) bool {
@@ -3675,6 +3702,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         // ── Tracker override operations ─────────────────────────
+
+        /// Takes ownership of the overrides read from the resume DB.
+        pub fn restoreTrackerOverrides(self: *Self, overrides: TrackerOverrides) void {
+            self.invalidateEffectiveTrackers();
+            self.tracker_overrides.deinit(self.allocator);
+            self.tracker_overrides = overrides;
+        }
 
         /// Add one or more tracker URLs (each goes into a new tier).
         pub fn addTrackerUrls(self: *Self, urls: []const []const u8) !void {
@@ -3709,6 +3743,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     .url = owned_url,
                     .tier = next_tier,
                 });
+                self.invalidateEffectiveTrackers();
                 next_tier += 1;
             }
         }
@@ -3719,56 +3754,38 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// `urls` must not be strings of this session.
         pub fn removeTrackerUrls(self: *Self, urls: []const []const u8) !void {
             defer self.saveTrackers();
-            for (urls) |url| {
+            remove_url: for (urls) |url| {
                 if (url.len == 0) continue;
 
-                // Check if this is a user-added tracker
-                var removed_added = false;
-                var i: usize = 0;
-                while (i < self.tracker_overrides.added.items.len) {
-                    if (std.mem.eql(u8, self.tracker_overrides.added.items[i].url, url)) {
-                        self.allocator.free(self.tracker_overrides.added.items[i].url);
-                        _ = self.tracker_overrides.added.orderedRemove(i);
-                        removed_added = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if (removed_added) {
+                for (self.tracker_overrides.added.items, 0..) |entry, i| {
+                    if (!std.mem.eql(u8, entry.url, url)) continue;
+                    self.invalidateEffectiveTrackers();
+                    self.allocator.free(entry.url);
+                    _ = self.tracker_overrides.added.orderedRemove(i);
                     self.leaveTracker(url);
-                    continue;
+                    continue :remove_url;
                 }
 
                 // If it replaced a metainfo tracker, that one must not come back.
-                var metainfo_url = url;
-                var orig_url: ?[]const u8 = null;
-                defer if (orig_url) |owned| self.allocator.free(owned);
-                i = 0;
-                while (i < self.tracker_overrides.edits.items.len) {
-                    if (std.mem.eql(u8, self.tracker_overrides.edits.items[i].new_url, url)) {
-                        const edit = self.tracker_overrides.edits.items[i];
-                        orig_url = edit.orig_url;
-                        metainfo_url = edit.orig_url;
-                        self.allocator.free(edit.new_url);
-                        _ = self.tracker_overrides.edits.orderedRemove(i);
-                        break;
+                for (self.tracker_overrides.edits.items, 0..) |edit, i| {
+                    if (!std.mem.eql(u8, edit.new_url, url)) continue;
+                    if (self.tracker_overrides.isRemoved(edit.orig_url)) {
+                        self.allocator.free(edit.orig_url);
+                    } else {
+                        try self.tracker_overrides.removed.append(self.allocator, edit.orig_url);
                     }
-                    i += 1;
+                    self.invalidateEffectiveTrackers();
+                    self.allocator.free(edit.new_url);
+                    _ = self.tracker_overrides.edits.orderedRemove(i);
+                    self.leaveTracker(url);
+                    continue :remove_url;
                 }
 
-                // It's a metainfo tracker -- add a 'remove' override
-                // Check not already in removed list
-                var already_removed = false;
-                for (self.tracker_overrides.removed.items) |r| {
-                    if (std.mem.eql(u8, r, metainfo_url)) {
-                        already_removed = true;
-                        break;
-                    }
-                }
-                if (!already_removed) {
-                    const owned_url = try self.allocator.dupe(u8, metainfo_url);
+                if (!self.tracker_overrides.isRemoved(url)) {
+                    const owned_url = try self.allocator.dupe(u8, url);
                     errdefer self.allocator.free(owned_url);
                     try self.tracker_overrides.removed.append(self.allocator, owned_url);
+                    self.invalidateEffectiveTrackers();
                 }
                 self.leaveTracker(url);
             }
@@ -3781,15 +3798,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (orig_url.len == 0 or new_url.len == 0) return error.InvalidUrl;
             if (std.mem.eql(u8, orig_url, new_url)) return; // no-op
             defer self.saveTrackers();
-            defer self.leaveTracker(orig_url);
 
             // Check if orig_url is a user-added tracker
             for (self.tracker_overrides.added.items) |*entry| {
                 if (std.mem.eql(u8, entry.url, orig_url)) {
                     // Replace in-place
                     const owned_new = try self.allocator.dupe(u8, new_url);
+                    self.invalidateEffectiveTrackers();
                     self.allocator.free(entry.url);
                     entry.url = owned_new;
+                    self.leaveTracker(orig_url);
                     return;
                 }
             }
@@ -3799,8 +3817,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (std.mem.eql(u8, edit.new_url, orig_url)) {
                     // Update the replacement
                     const owned_new = try self.allocator.dupe(u8, new_url);
+                    self.invalidateEffectiveTrackers();
                     self.allocator.free(edit.new_url);
                     edit.new_url = owned_new;
+                    self.leaveTracker(orig_url);
                     return;
                 }
             }
@@ -3814,6 +3834,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .orig_url = owned_orig,
                 .new_url = owned_new,
             });
+            self.invalidateEffectiveTrackers();
+            self.leaveTracker(orig_url);
         }
 
         // ── Saving ────────────────────────────────────────────
@@ -4576,44 +4598,131 @@ test "effectiveTrackers includes the tracker set with overrides" {
     const torrent_bytes =
         "d8:announce19:http://primary.test13:announce-listll19:http://backup1.testel19:http://backup2.testee4:infod6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
 
-    var loaded = try session_mod.Session.load(std.testing.allocator, torrent_bytes, "/tmp");
-    defer loaded.deinit(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var random = @import("../runtime/random.zig").Random.simRandom(1);
+    var session = try TorrentSession.create(allocator, &random, torrent_bytes, "/tmp", null);
+    defer session.deinit();
+    try std.testing.expectEqual(@as(usize, 0), session.effectiveTrackers().len);
+    try session.loadMetainfo();
+    try std.testing.expectEqualStrings("http://primary.test", session.effectiveTrackers()[0]);
 
-    var ts = TorrentSession{
-        .allocator = std.testing.allocator,
-        .torrent_bytes = "",
-        .save_path = "",
-        .info_hash = @as([20]u8, @splat(0)),
-        .info_hash_hex = @as([40]u8, @splat('0')),
-        .name = "",
-        .total_size = 0,
-        .piece_count = 0,
-        .added_on = 0,
-        .peer_id = @as([20]u8, @splat(0)),
-        .tracker_key = @as([8]u8, @splat(0)),
-        .session = loaded,
-    };
-    defer ts.tracker_overrides.deinit(std.testing.allocator);
-    defer ts.effective_trackers.deinit(std.testing.allocator);
-
-    const edited_primary = try std.testing.allocator.dupe(u8, "http://edited-primary.test");
-    const removed_backup = try std.testing.allocator.dupe(u8, "http://backup1.test");
-    const added_tracker = try std.testing.allocator.dupe(u8, "http://added.test");
-
-    try ts.tracker_overrides.edits.append(std.testing.allocator, .{
-        .orig_url = try std.testing.allocator.dupe(u8, "http://primary.test"),
-        .new_url = edited_primary,
-    });
-    try ts.tracker_overrides.removed.append(std.testing.allocator, removed_backup);
-    try ts.tracker_overrides.added.append(std.testing.allocator, .{
-        .url = added_tracker,
-        .tier = 3,
-    });
-
-    const urls = ts.effectiveTrackers();
+    session.restoreTrackerOverrides(try .fromList(allocator, &.{
+        .{ .action = "edit", .url = "http://edited-primary.test", .tier = 0, .orig_url = "http://primary.test" },
+        .{ .action = "remove", .url = "http://backup1.test", .tier = 0, .orig_url = null },
+        .{ .action = "add", .url = "http://added.test", .tier = 3, .orig_url = null },
+    }));
+    const urls = session.effectiveTrackers();
 
     try std.testing.expectEqual(@as(usize, 3), urls.len);
     try std.testing.expectEqualStrings("http://edited-primary.test", urls[0]);
     try std.testing.expectEqualStrings("http://backup2.test", urls[1]);
     try std.testing.expectEqualStrings("http://added.test", urls[2]);
+}
+
+test "effective tracker URLs and source hash follow overrides" {
+    const allocator = std.testing.allocator;
+    var random = @import("../runtime/random.zig").Random.simRandom(1);
+    var session = try TorrentSession.createFromMagnet(
+        allocator,
+        &random,
+        "magnet:?xt=urn:btih:0000000000000000000000000000000000000000&tr=http://tracker.test/a",
+        "/tmp",
+        null,
+    );
+    defer session.deinit();
+
+    const original = session.effectiveTrackerSourceHash().?;
+    session.disable_trackers = true;
+    try std.testing.expectEqual(original, session.effectiveTrackerSourceHash().?);
+    try std.testing.expectEqualStrings("http://tracker.test/a", session.effectiveTrackers()[0]);
+
+    try session.addTrackerUrls(&.{"http://extra.test"});
+    try std.testing.expectEqual(null, session.effective_tracker_source_hash);
+    const added = session.effectiveTrackerSourceHash().?;
+    try std.testing.expect(added != original);
+    try std.testing.expectEqual(@as(u32, 1), session.effectiveTrackerTier(1));
+
+    try session.addTrackerUrls(&.{ "", "http://extra.test" });
+    try session.editTrackerUrl("http://extra.test", "http://extra.test");
+    try session.removeTrackerUrls(&.{""});
+    try std.testing.expectEqual(added, session.effective_tracker_source_hash.?);
+
+    try session.editTrackerUrl("http://tracker.test/a", "http://tracker.test/b");
+    const edited = session.effectiveTrackerSourceHash().?;
+    try std.testing.expect(edited != added);
+    try std.testing.expectEqualStrings("http://tracker.test/b", session.effectiveTrackers()[0]);
+    try session.editTrackerUrl("http://tracker.test/b", "http://tracker.test/longer");
+    try std.testing.expect(session.effectiveTrackerSourceHash().? != edited);
+    try std.testing.expectEqualStrings("http://tracker.test/longer", session.effectiveTrackers()[0]);
+    try session.removeTrackerUrls(&.{"http://tracker.test/longer"});
+    const remaining = session.effectiveTrackers();
+    try std.testing.expectEqual(@as(usize, 1), remaining.len);
+    try std.testing.expectEqualStrings("http://extra.test", remaining[0]);
+    const removed = session.effectiveTrackerSourceHash().?;
+    try session.removeTrackerUrls(&.{"http://tracker.test/a"});
+    try std.testing.expectEqual(removed, session.effective_tracker_source_hash.?);
+
+    session.restoreTrackerOverrides(try .fromList(allocator, &.{}));
+    try std.testing.expectEqual(original, session.effectiveTrackerSourceHash().?);
+    try std.testing.expectEqualStrings("http://tracker.test/a", session.effectiveTrackers()[0]);
+}
+
+test "effective tracker refresh retries allocation failure and preserves an edit when removal fails" {
+    var allocator: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var random = @import("../runtime/random.zig").Random.simRandom(1);
+    var session = try TorrentSession.createFromMagnet(
+        allocator.allocator(),
+        &random,
+        "magnet:?xt=urn:btih:0000000000000000000000000000000000000000&tr=http://tracker.test/original",
+        "/tmp",
+        null,
+    );
+    defer session.deinit();
+
+    allocator.fail_index = allocator.alloc_index;
+    try std.testing.expectEqual(null, session.effectiveTrackerSourceHash());
+    allocator.fail_index = std.math.maxInt(usize);
+    try session.editTrackerUrl("http://tracker.test/original", "http://tracker.test/replacement");
+    const edited = session.effectiveTrackerSourceHash().?;
+    allocator.fail_index = allocator.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, session.removeTrackerUrls(&.{"http://tracker.test/replacement"}));
+    try std.testing.expectEqual(edited, session.effectiveTrackerSourceHash().?);
+    try std.testing.expectEqualStrings("http://tracker.test/replacement", session.effectiveTrackers()[0]);
+    allocator.fail_index = std.math.maxInt(usize);
+    try session.removeTrackerUrls(&.{"http://tracker.test/replacement"});
+    try std.testing.expectEqual(@as(usize, 0), session.effectiveTrackers().len);
+}
+
+test "effective tracker URLs switch to private torrent metadata without keeping old views" {
+    const allocator = std.testing.allocator;
+    const info = "d6:lengthi4e4:name8:test.bin12:piece lengthi4e6:pieces20:abcdefghijklmnopqrst7:privatei1ee";
+    const hash = try @import("../torrent/info_hash.zig").compute("d4:info" ++ info ++ "e");
+    const uri = try std.fmt.allocPrint(allocator, "magnet:?xt=urn:btih:{s}&tr=http://first.test&tr=http://second.test", .{
+        std.fmt.bytesToHex(hash, .lower),
+    });
+    defer allocator.free(uri);
+    var random = @import("../runtime/random.zig").Random.simRandom(1);
+    var session = try TorrentSession.createFromMagnet(allocator, &random, uri, "/tmp", null);
+    defer session.deinit();
+    // Metadata may arrive while the files from an earlier torrent are still
+    // being deleted. Hold back file opening so only the metadata is tested.
+    session.old_files = .{ .context = &session, .in_way = struct {
+        fn inWay(_: *anyopaque, _: *const TorrentSession) bool {
+            return true;
+        }
+    }.inWay };
+
+    const before = session.effectiveTrackers()[0].ptr;
+    const original = session.effectiveTrackerSourceHash().?;
+    session.disable_trackers = true;
+    try session.useMetadata(info);
+    try std.testing.expect(session.is_private);
+    const urls = session.effectiveTrackers();
+    try std.testing.expectEqual(@as(usize, 2), urls.len);
+    try std.testing.expect(urls[0].ptr != before);
+    try std.testing.expectEqualStrings("http://first.test", urls[0]);
+    try std.testing.expectEqualStrings("http://second.test", urls[1]);
+    try std.testing.expectEqual(@as(u32, 0), session.effectiveTrackerTier(0));
+    try std.testing.expectEqual(@as(u32, 1), session.effectiveTrackerTier(1));
+    try std.testing.expectEqual(original, session.effectiveTrackerSourceHash().?);
 }

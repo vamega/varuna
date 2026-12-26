@@ -415,7 +415,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             session.seeded_ms = @max(0, saved.seeding_time) *| std.time.ms_per_s;
             session.saved_seeding_time = saved.seeding_time;
             try applyLabels(session, saved.category, saved.tags);
-            session.tracker_overrides = try TrackerOverrides.fromList(allocator, saved.trackers);
+            session.restoreTrackerOverrides(try TrackerOverrides.fromList(allocator, saved.trackers));
 
             session.startup_recheck_requested = saved.needs_recheck;
             session.bypass_page_cache = saved.mustBypassPageCache();

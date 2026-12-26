@@ -3,6 +3,18 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "effective-trackers-stale-after-add",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.invalidateEffectiveTrackers();\n                next_tier += 1;",
+        .new = "next_tier += 1;",
+    },
+    .{
+        .name = "effective-trackers-retain-magnet",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "self.invalidateEffectiveTrackers();\n            self.torrent_bytes = torrent_bytes;",
+        .new = "self.torrent_bytes = torrent_bytes;",
+    },
+    .{
         .name = "api-leaves-nagle-enabled",
         .file = "src/rpc/server.zig",
         .old = "const no_delay: c_int = 1;",
@@ -1854,14 +1866,14 @@
     .{
         .name = "edit-without-goodbye",
         .file = "src/daemon/torrent_session.zig",
-        .old = "defer self.leaveTracker(orig_url);",
+        .old = "self.leaveTracker(orig_url);",
         .new = "",
     },
     .{
         .name = "removed-added-tracker-without-goodbye",
         .file = "src/daemon/torrent_session.zig",
-        .old = "self.leaveTracker(url);\n                    continue;",
-        .new = "continue;",
+        .old = "_ = self.tracker_overrides.added.orderedRemove(i);\n                    self.leaveTracker(url);",
+        .new = "_ = self.tracker_overrides.added.orderedRemove(i);",
     },
     .{
         .name = "removed-metainfo-tracker-without-goodbye",
@@ -2664,7 +2676,7 @@
     .{
         .name = "v2-link-forgets-the-v1-swarm",
         .file = "src/daemon/torrent_session.zig",
-        .old = "if (!is_same) self.info_hash_v1 = hash;",
+        .old = "if (!std.mem.eql(u8, &meta.info_hash, &self.info_hash)) self.info_hash_v1 = meta.info_hash;",
         .new = "",
     },
     .{

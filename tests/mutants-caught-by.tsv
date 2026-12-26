@@ -168,6 +168,8 @@ download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave th
 download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
 edit-without-goodbye	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
+effective-trackers-retain-magnet	src.root	daemon.torrent_session.test.effective tracker URLs switch to private torrent metadata without keeping old views
+effective-trackers-stale-after-add	src.root	daemon.torrent_session.test.effective tracker URLs and source hash follow overrides
 empty-part-sent-alone	src.root	io.buffer_pools.test.an empty part at the end is not left to send alone
 encrypted-handshake-read-as-plaintext	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 ended-recheck-keeps-its-room	tests.all	recheck_test.test.rechecks that end early leave their room to the ones that wait
