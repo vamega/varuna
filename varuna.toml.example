@@ -34,9 +34,14 @@
 # Saved WebAPI preferences override matching TOML settings on restart.
 
 [network]
+# Linux DNS policy, applied at startup. "auto" tries systemd-resolved over
+# Varlink, then c-ares if unavailable. "c_ares" skips Varlink. "varlink"
+# requires resolved and cannot be combined with bind_address.
+# dns = "auto"
+
 # Bind torrent sockets to this interface or source address. On Linux,
 # bind_device also scopes systemd-resolved lookups and binds DNS fallback
-# sockets. bind_address selects c-ares directly. See docs/bind-settings.md#dns.
+# sockets. In auto mode bind_address selects c-ares. See docs/bind-settings.md#dns.
 # bind_device = "wg0"
 # bind_address = "10.8.0.2"
 

@@ -157,6 +157,7 @@ pub const DaemonConfig = struct {
     /// each, because the daemon and qBittorrent tell and ban peers by address.
     bind_address: ?[]const u8 = null,
     bind_device: ?[]const u8 = null,
+    dns: ?[]const u8 = null,
     api_bind: ?[]const []const u8 = &.{"127.0.0.1"},
     api_device: ?[]const []const u8 = null,
     /// Bytes per second; zero is unlimited.
@@ -198,7 +199,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         \\transport = "{s}"
         \\ul_limit = {d}
         \\dl_limit = {d}
-        \\{s}{s}
+        \\{s}{s}{s}
     , .{
         config.backend,
         config.ports.api,
@@ -217,6 +218,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         config.download_limit,
         bind_line,
         device_line,
+        if (config.dns) |mode| try shell.fmt("dns = \"{s}\"\n", .{mode}) else "",
     }));
 }
 

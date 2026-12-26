@@ -123,6 +123,36 @@
         .new = "if (host.len",
     },
     .{
+        .name = "dns-missing-timer",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "if (item.result == null) item.result = .{ .failed = error.DnsTimerSubmitFailed };",
+        .new = "if (item.result != null) item.result = .{ .failed = error.DnsTimerSubmitFailed };",
+    },
+    .{
+        .name = "dns-forced-varlink-leaks",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "if (state.mode == .varlink) {",
+        .new = "if (state.mode == .c_ares) {",
+    },
+    .{
+        .name = "dns-direct-probes-varlink",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "if (state.mode == .c_ares) return false;",
+        .new = "if (state.mode == .c_ares and state.files == null) return false;",
+    },
+    .{
+        .name = "dns-misses-virtual-deadline",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "if (item.result == null and now >= item.expires_at)",
+        .new = "if (item.result == null and now > item.expires_at)",
+    },
+    .{
+        .name = "dns-config-ignores-address",
+        .file = "src/config.zig",
+        .old = "config.network.dns == .varlink and config.network.bind_address != null",
+        .new = "config.network.dns == .c_ares and config.network.bind_address != null",
+    },
+    .{
         .name = "varlink-uses-down-link",
         .file = "src/io/dns_varlink.zig",
         .old = "and !std.mem.eql(u8, text, \"unknown\"))",
@@ -184,9 +214,9 @@
     },
     .{
         .name = "dns-public-fallback",
-        .file = "src/io/dns_custom/resolv_conf.zig",
-        .old = "net.Address.initIp4(.{ 127, 0, 0, 53 }, 53),",
-        .new = "net.Address.initIp4(.{ 127, 0, 0, 53 }, 53), net.Address.initIp4(.{ 8, 8, 8, 8 }, 53),",
+        .file = "src/io/dns_files.zig",
+        .old = "const loopback = [_]net.Address{net.Address.initIp4(.{ 127, 0, 0, 1 }, 53)};",
+        .new = "const loopback = [_]net.Address{net.Address.initIp4(.{ 8, 8, 8, 8 }, 53)};",
     },
     .{
         .name = "seeding-time-includes-stops",
@@ -2561,7 +2591,7 @@
     },
     .{
         .name = "dns-cache-hit-at-expiry",
-        .file = "src/io/dns_custom/cache.zig",
+        .file = "src/io/dns_cache.zig",
         .old = "if (e.expiresAt() <= now) return null;",
         .new = "if (e.expiresAt() < now) return null;",
     },
@@ -2879,9 +2909,9 @@
     },
     .{
         .name = "bind-forgotten-for-dns",
-        .file = "src/io/dns_custom/query.zig",
-        .old = "self.params.source,\n                &self.opening,",
-        .new = "null,\n                &self.opening,",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "bound_socket.open(io, socket.state.config.source, &socket.opening,",
+        .new = "bound_socket.open(io, null, &socket.opening,",
     },
     .{
         .name = "bind-forgotten-for-the-tcp-listener",

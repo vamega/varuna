@@ -91,6 +91,7 @@ pub const Counter = enum {
     announces,
     announces_ignored,
     announces_failed,
+    dns_questions,
     udp_announces,
     udp_announces_ignored,
     idle_closes,
@@ -423,6 +424,7 @@ const Semaphore = struct {
 pub const World = struct {
     seed: u64,
     prng: std.Random.DefaultPrng,
+    dns_prng: std.Random.DefaultPrng,
     now: u64 = epoch_ns,
     seq: u64 = 0,
     events: std.PriorityQueue(Event, void, Event.order),
@@ -450,7 +452,7 @@ pub const World = struct {
 
     pub fn init(seed: u64) *World {
         const w = gpa.create(World) catch @panic("OOM");
-        w.* = .{ .seed = seed, .prng = .init(seed), .events = .empty };
+        w.* = .{ .seed = seed, .prng = .init(seed), .dns_prng = .init(seed ^ 0xd05), .events = .empty };
         _ = Semaphore.sem_init(&w.scheduler, 0, 0);
         world = w;
         return w;

@@ -15,6 +15,16 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-25 Select Linux DNS at startup
+
+Use one Linux resolver with [three startup modes](docs/bind-settings.md#dns).
+Keep auto as the default. An explicit Varlink choice must fail closed when
+resolved is unavailable. Direct c-ares lets deployments use a specific DNS
+server without probing Varlink. Both simulators can now drive the same
+adapter through virtual sockets, so retire the separate Zig DNS transport
+and codec. Keep the shared cache and configuration parser. See the
+[simulation and mutation checks](progress-reports/2026-12-25-runtime-dns.md).
+
 ### 2026-12-25 Scope Linux DNS to the selected torrent interface
 
 Linux targets default to Varlink with device-bound c-ares fallback.
@@ -26,8 +36,6 @@ queries. See [binding and interface loss](progress-reports/2026-12-25-linux-dns-
 Keep the system resolver for other platforms and for deployments using
 NSS. On Linux, a bound device rules out new `getaddrinfo` calls because
 the [outage test](docs/bind-settings.md#dns) caught them on the wrong link.
-Keep the Zig resolver for deterministic simulations. Its cache and
-resolver configuration parser are also used by the Linux default.
 
 ### 2026-12-25 Reuse tracker membership and record the latest change by name
 

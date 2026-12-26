@@ -2,7 +2,7 @@
 //!
 //! On Linux the daemon prefers systemd-resolved over Varlink, falling back
 //! to c-ares on the shared event loop. Other targets default to getaddrinfo
-//! on background threads. Both executors share the same build-time choice.
+//! on background threads. Both executors use the same startup policy.
 //!
 //! Standalone callers also have a thread-safe DnsResolver and resolveOnce.
 
@@ -16,7 +16,9 @@ const StatusLog = @import("../runtime/status_log.zig");
 /// compile-time skip backend-specific assertions without importing the private
 /// build-options module directly.
 pub const backend_tag = build_options.dns_backend;
-pub const uses_cares = backend_tag == .c_ares or backend_tag == .varlink;
+pub const uses_cares = backend_tag == .linux;
+pub const Mode = enum { auto, c_ares, varlink };
+pub const default_mode: Mode = if (build_options.default_cares) .c_ares else .auto;
 pub const varlink = @import("dns_varlink.zig");
 
 /// Linux getaddrinfo owns its sockets. Never submit a bound device's
@@ -34,10 +36,10 @@ pub fn reportBinding(source: *const bound_socket.Source, history: *StatusLog, no
     const log = std.log.scoped(.dns);
     if (needsBindingWarning(backend_tag, source)) {
         const message = if (blocksSystemLookup(source))
-            history.add(now, .warning, "Varuna disabled system DNS for {f}. This build cannot bind getaddrinfo. Use the Linux default (-Ddns=varlink) for hostname lookups.", .{source.*})
+            history.add(now, .warning, "Varuna disabled system DNS for {f}. This build cannot bind getaddrinfo. Use the Linux default (-Ddns=linux) for hostname lookups.", .{source.*})
         else
             history.add(now, .warning, "Varuna cannot apply {f} to system DNS. Hostname lookups may go outside your VPN. " ++
-                "To bind DNS, build with -Ddns=c_ares or -Ddns=custom and use a DNS server reachable through the selected network.", .{source.*});
+                "To bind DNS, build with -Ddns=linux and use a DNS server reachable through the selected network.", .{source.*});
         log.warn("{s}", .{message});
     } else if (backend_tag == .threadpool) {
         const message = history.add(now, .info, "Torrent network binding removed. The system DNS binding warning no longer applies.", .{});
@@ -45,17 +47,10 @@ pub fn reportBinding(source: *const bound_socket.Source, history: *StatusLog, no
     }
 }
 
-/// In-tree Zig DNS library re-export. Available regardless of
-/// `dns_backend`; callers that want to drive the new library
-/// directly (e.g. integration tests parameterised over SimIO)
-/// import it through this re-export so they don't take a direct
-/// dependency on the `src/io/dns_custom/` layout.
-pub const dns_custom = struct {
-    pub const resolver = @import("dns_custom/resolver.zig");
-    pub const message = @import("dns_custom/message.zig");
-    pub const cache = @import("dns_custom/cache.zig");
-    pub const query = @import("dns_custom/query.zig");
-    pub const resolv_conf = @import("dns_custom/resolv_conf.zig");
+pub const ResolveResult = union(enum) {
+    resolved: net.Address,
+    nx_domain,
+    failed: anyerror,
 };
 
 pub const files = @import("dns_files.zig");
@@ -65,8 +60,7 @@ pub const cares_async = if (uses_cares) @import("dns_cares_async.zig") else stru
 pub fn ExecutorResolverOf(comptime IO: type) type {
     return switch (backend_tag) {
         .threadpool => DnsResolver,
-        .custom => dns_custom.resolver.DnsResolverOf(IO),
-        .c_ares, .varlink => cares_async.ResolverOf(IO),
+        .linux => cares_async.ResolverOf(IO),
     };
 }
 
@@ -74,35 +68,26 @@ pub fn initExecutorResolver(comptime IO: type, allocator: std.mem.Allocator, io:
     const Resolver = ExecutorResolverOf(IO);
     return switch (backend_tag) {
         .threadpool => Resolver.init(allocator, .{ .source = config.source }),
-        .c_ares, .varlink => Resolver.init(allocator, io, .{ .servers = config.dns_servers, .source = config.source }),
-        .custom => Resolver.init(allocator, io, .{
-            .servers = config.dns_servers,
-            .source = config.source,
-            .test_txid_override = config.dns_test_txid_override,
-        }),
+        .linux => Resolver.init(allocator, io, .{ .servers = config.dns_servers, .source = config.source }),
     };
 }
 
 /// Simulations seed answers without making requests to the host's resolver.
-pub fn executorCacheForTest(resolver: anytype) *dns_custom.cache.Cache {
+pub fn executorCacheForTest(resolver: anytype) *@import("dns_cache.zig").Cache {
     if (uses_cares) return &resolver.state.cache;
     return &resolver.cache;
 }
 
 const backend = switch (build_options.dns_backend) {
-    .c_ares, .varlink => @import("dns_cares.zig"),
-    // `.custom` keeps the legacy public `DnsResolver` facade on the
-    // threadpool implementation for existing non-executor callers. The daemon
-    // HTTP/UDP tracker executors opt into `dns_custom.resolver.DnsResolverOf`
-    // directly so their DNS socket I/O stays on the IO contract.
-    .threadpool, .custom => @import("dns_threadpool.zig"),
+    .linux => @import("dns_cares.zig"),
+    .threadpool => @import("dns_threadpool.zig"),
 };
 
 /// Thread-safe DNS resolver with TTL-based caching.
 ///
 /// The underlying implementation is selected at build time:
-/// - threadpool and custom: `getaddrinfo` on a background thread
-/// - c_ares and varlink: standalone c-ares with an epoll wait, separate from the daemon adapter
+/// - threadpool: `getaddrinfo` on a background thread
+/// - linux: standalone c-ares with an epoll wait, separate from the daemon adapter
 ///
 /// Both backends have identical semantics:
 /// - Numeric IPs (IPv4/IPv6) are parsed inline with no syscall
@@ -123,8 +108,8 @@ pub const resolveOnce = backend.resolveOnce;
 /// caller that constructs a `DnsResolver` (HttpExecutor
 /// / UdpTrackerExecutor → SessionManager → main).
 ///
-/// **`source`**: `network.bind_device` and `network.bind_address`. The c-ares
-/// and the custom backend bind all their sockets to it. The threadpool backend
+/// **`source`**: `network.bind_device` and `network.bind_address`. The Linux
+/// resolver binds its DNS sockets to it. The threadpool backend
 /// cannot apply the binding because `getaddrinfo` makes its own sockets. All of them
 /// prefer addresses of the family that `source` can reach. Borrowed.
 ///
@@ -239,9 +224,7 @@ test "system DNS warns only for a torrent interface or source address" {
         try Source.init("lo", "::1"),
     }) |source| {
         try std.testing.expect(needsBindingWarning(.threadpool, &source));
-        try std.testing.expect(!needsBindingWarning(.varlink, &source));
-        try std.testing.expect(!needsBindingWarning(.c_ares, &source));
-        try std.testing.expect(!needsBindingWarning(.custom, &source));
+        try std.testing.expect(!needsBindingWarning(.linux, &source));
     }
 }
 

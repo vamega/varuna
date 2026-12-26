@@ -87,7 +87,7 @@ pub const FeatureSupport = struct {
     /// layer there).
     ///
     /// Daemon listener bring-up, peer socket tuning, outbound peer
-    /// SO_BINDTODEVICE, metadata-fetch socket tuning, and custom DNS
+    /// SO_BINDTODEVICE, metadata-fetch socket tuning, and DNS
     /// bind-device setup submit through the IO contract. RealIO uses
     /// this flag to choose the URING_CMD path when available, with a
     /// blocking-op-pool fallback otherwise.

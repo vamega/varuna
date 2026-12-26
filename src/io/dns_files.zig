@@ -7,7 +7,7 @@ const posix = @import("posix_compat");
 const net = @import("net_compat");
 const Source = @import("bound_socket.zig").Source;
 const ifc = @import("io_interface.zig");
-const resolv = @import("dns_custom/resolv_conf.zig");
+const resolv = @import("dns_resolv_conf.zig");
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.dns);
 
@@ -79,6 +79,14 @@ pub const Settings = struct {
     ndots: u8 = 1,
 
     fn deinit(_: *Settings, _: Allocator) void {}
+
+    const loopback = [_]net.Address{net.Address.initIp4(.{ 127, 0, 0, 1 }, 53)};
+
+    /// Match c-ares' loopback default when there are no configured servers.
+    pub fn nameservers(self: *const Settings) []const net.Address {
+        if (!self.servers.empty()) return self.servers.slice();
+        return &loopback;
+    }
 
     pub fn parse(bytes: []const u8) Settings {
         var self: Settings = .{ .servers = resolv.parse(bytes) };
@@ -423,4 +431,12 @@ test "c-ares file snapshots follow replaced symlinks, rewrites and deletion on i
     files.tick(5000);
     try std.testing.expect(!files.idle());
     // The deferred shutdown has to drain the outstanding metadata probes.
+}
+
+test "c-ares missing DNS configuration can only use loopback" {
+    for ([_][]const u8{ "", "nameserver invalid" }) |text| {
+        const settings = Settings.parse(text);
+        try std.testing.expectEqual(1, settings.nameservers().len);
+        try std.testing.expect(settings.nameservers()[0].eql(.initIp4(.{ 127, 0, 0, 1 }, 53)));
+    }
 }

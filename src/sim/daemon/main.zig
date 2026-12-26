@@ -12,6 +12,18 @@ const c = std.c;
 /// Read by `posix_compat.sim`.
 pub const varuna_sim = @import("hooks.zig").Hooks;
 
+// The simulator's private build of c-ares uses these two hooks. Retries,
+// transaction IDs and EDNS cookies must replay along with the rest of the IO.
+export fn varuna_sim_dns_clock(_: c.clockid_t, ts: *c.timespec) c_int {
+    const ns = World.world.now;
+    ts.* = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    return 0;
+}
+
+export fn varuna_sim_dns_random(buf: [*]u8, len: usize) void {
+    World.world.dns_prng.random().bytes(buf[0..len]);
+}
+
 pub const std_options: std.Options = .{ .logFn = logFn, .log_level = .debug };
 
 fn logFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime fmt: []const u8, args: anytype) void {

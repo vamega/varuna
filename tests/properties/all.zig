@@ -12,6 +12,7 @@ test {
     _ = @import("torrents.zig");
     _ = @import("links.zig");
     _ = @import("parsers.zig");
+    _ = @import("dns.zig");
     _ = @import("bans.zig");
     _ = @import("store.zig");
     _ = @import("fragments.zig");

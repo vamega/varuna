@@ -74,11 +74,8 @@ pub const Hooks = struct {
         return disk().free();
     }
 
-    /// The `/etc/resolv.conf` of every host, with one to three name servers.
-    pub fn resolvConf() []const u8 {
-        const all = "nameserver 10.0.7.1\nnameserver 10.0.7.2\nnameserver 10.0.7.3\n";
-        return all[0 .. all.len / 3 * (1 + World.world.seed % 3)];
-    }
+    /// The simulated name server answers tracker queries over the virtual network.
+    pub const dns_ip = [4]u8{ 10, 0, 7, 53 };
 
     /// The daemon must see nothing of the machine that the simulator runs on,
     /// or a seed gives another run on another machine.

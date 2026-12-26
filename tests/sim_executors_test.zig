@@ -22,8 +22,9 @@ const Clock = varuna.runtime.Clock;
 const HttpExecutor = varuna.io.http_executor.HttpExecutorOf(SimIO);
 const UdpExecutor = varuna.tracker.udp_executor.UdpTrackerExecutorOf(SimIO);
 const MetadataFetch = varuna.io.metadata_handler.AsyncMetadataFetchOf(SimIO);
-const dns_query = varuna.io.dns_custom.query;
-const Query = dns_query.QueryOf(SimIO);
+const dns = varuna.io.dns;
+const Resolver = dns.cares_async.ResolverOf(SimIO);
+const Query = Resolver.ResolveJob;
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
 const TorrentSession = varuna.daemon.torrent_session.TorrentSessionOf(SimIO);
 
@@ -82,7 +83,10 @@ const Servers = struct {
     in_iov: [1]posix.iovec = undefined,
     in_msg: posix.msghdr = undefined,
     in_from: net.Address = undefined,
-    out_buf: [64]u8 = undefined,
+    out_buf: [512]u8 = undefined,
+    dns_count: usize = 0,
+    dns_reply: varuna.sim.dns.Reply = .{ .address = .{ 127, 0, 0, 1 } },
+    wrong_id: bool = false,
     out_iov: [1]posix.iovec_const = undefined,
     out_msg: posix.msghdr_const = undefined,
     out_to: net.Address = undefined,
@@ -158,14 +162,11 @@ const Servers = struct {
             reply = tracker.reply(request, &self.out_buf) orelse return;
         } else if (request.len >= 16 and (self.reliable or r.uintLessThan(u32, 8) != 0)) {
             @memset(&self.out_buf, 0);
-            if (request.len < 98 and request.len != 16 and request.len != 36) {
-                @memcpy(self.out_buf[0..2], request[0..2]); // the id of a DNS query
-                self.out_buf[2] = 0x81;
-                self.out_buf[3] = if (r.boolean()) 0x83 else 0x82; // no such name, or failure
-                @memcpy(self.out_buf[4..6], request[4..6]);
-                const n = @min(request.len - 12, self.out_buf.len - 12);
-                @memcpy(self.out_buf[12..][0..n], request[12..][0..n]);
-                reply = self.out_buf[0 .. 12 + n];
+            if (request.len > 16 and std.mem.eql(u8, request[4..6], &.{ 0, 1 }) and request[2] == 1) {
+                self.dns_count += 1;
+                const kind: varuna.sim.dns.Reply = if (self.reliable or r.boolean()) self.dns_reply else if (r.boolean()) .nx_domain else .failure;
+                reply = varuna.sim.dns.answer(&self.out_buf, request, kind) catch return;
+                if (self.wrong_id) self.out_buf[0] ^= 1;
             } else {
                 const action = std.mem.readInt(u32, request[8..12], .big);
                 std.mem.writeInt(u32, self.out_buf[0..4], if (!self.reliable and r.uintLessThan(u32, 8) == 0) 3 else action, .big);
@@ -782,18 +783,23 @@ const World = struct {
         return request;
     }
 
+    fn trackerHost(self: *World) []const u8 {
+        return if (dns.uses_cares and self.rng.random().boolean()) "tracker.example" else "127.0.0.1";
+    }
+
     fn submitHttp(self: *World, executor: *HttpExecutor) !void {
         const r = self.rng.random();
         const request = try self.newRequest(if (r.boolean()) 300 else null);
+        const host = self.trackerHost();
         var job = HttpExecutor.Job{
             .context = request,
             .on_complete = Request.onHttp,
             .url_len = undefined,
-            .host_len = "127.0.0.1".len,
+            .host_len = @intCast(host.len),
             .target_buf = request.target,
         };
-        @memcpy(job.host[0..job.host_len], "127.0.0.1");
-        const url = try std.fmt.bufPrint(&job.url, "http://127.0.0.1:{d}/x", .{self.servers.tcp_port});
+        @memcpy(job.host[0..job.host_len], host);
+        const url = try std.fmt.bufPrint(&job.url, "http://{s}:{d}/x", .{ host, self.servers.tcp_port });
         job.url_len = @intCast(url.len);
         request.handle = @backingInt(try executor.submit(job));
     }
@@ -808,7 +814,7 @@ const World = struct {
             .peer_id = @splat(2),
             .kind = if (self.rng.random().boolean()) .announce else .scrape,
         };
-        try job.setHost("127.0.0.1");
+        try job.setHost(self.trackerHost());
         request.handle = @backingInt(try executor.submit(job));
     }
 
@@ -852,7 +858,7 @@ const World = struct {
         executor.destroy();
     }
 
-    fn onQuery(ud: ?*anyopaque, query: *Query, _: dns_query.QueryResult) void {
+    fn onQuery(ud: ?*anyopaque, query: *Query, _: dns.cares_async.ResolveResult) void {
         const slot: *?*Query = @ptrCast(@alignCast(ud.?));
         if (slot.* != query) @panic("a query reported its result twice");
         slot.* = null;
@@ -863,7 +869,8 @@ const World = struct {
         const r = self.rng.random();
         var address = loopback;
         address.setPort(self.servers.udp_port);
-        const names = [_]net.Address{ address, address };
+        var resolver = try Resolver.init(self.allocator, self.io, .{ .servers = &.{address}, .total_timeout_ms = 90 });
+        defer resolver.deinit(self.allocator);
         var queries: [4]?*Query = @splat(null);
         for (0..300) |_| {
             const slot = &queries[r.uintLessThan(usize, queries.len)];
@@ -873,20 +880,10 @@ const World = struct {
                     query.destroy();
                 }
             } else {
-                const query = try Query.create(self.allocator, self.io);
-                slot.* = query;
-                query.start(.{
-                    .host = "tracker.example",
-                    .qtype = .a,
-                    .txid = r.int(u16),
-                    .servers = &names,
-                    .per_server_timeout_ns = 40 * std.time.ns_per_ms,
-                    .total_timeout_ns = 90 * std.time.ns_per_ms,
-                }, @ptrCast(slot), onQuery) catch if (slot.*) |failed| {
-                    slot.* = null;
-                    failed.destroy();
-                };
+                const result = try resolver.resolveAsync("tracker.example.", 80, @ptrCast(slot), onQuery);
+                if (result == .pending) slot.* = result.pending;
             }
+            resolver.tick();
             try self.pass(20);
         }
         for (&queries) |*slot| if (slot.*) |query| {
@@ -917,17 +914,18 @@ const World = struct {
     fn run(self: *World, which: Which) !void {
         try self.servers.start();
         var random = Random.simRandom(self.rng.random().int(u64));
+        const servers = [_]net.Address{self.io.localAddress(self.servers.udp_fd).?};
         switch (which) {
             .http => {
                 // Without room in the queue, there is no executor yet.
-                const executor = while (true) break HttpExecutor.create(self.allocator, self.io, .{ .max_concurrent = 3, .max_per_host = 3 }) catch continue;
+                const executor = while (true) break HttpExecutor.create(self.allocator, self.io, .{ .max_concurrent = 3, .max_per_host = 3, .dns_servers = &servers }) catch continue;
                 try self.runExecutor(executor, submitHttp);
             },
             .udp => {
-                const executor = while (true) break UdpExecutor.create(self.allocator, self.io, &random, .{ .max_slots = 3 }) catch continue;
+                const executor = while (true) break UdpExecutor.create(self.allocator, self.io, &random, .{ .max_slots = 3, .dns_servers = &servers }) catch continue;
                 try self.runExecutor(executor, submitUdp);
             },
-            .dns => try self.runQueries(),
+            .dns => if (dns.uses_cares) try self.runQueries(),
             .metadata => try self.runMetadata(),
             .peers => unreachable, // the event loop has its own SimIO
         }
@@ -1035,6 +1033,7 @@ test "UDP tracker requests on a hostile kernel" {
 }
 
 test "DNS queries on a hostile kernel" {
+    if (!dns.uses_cares) return error.SkipZigTest;
     try simulate(.dns);
 }
 
@@ -1075,6 +1074,87 @@ fn submitTo(executor: anytype, counter: *Counter, host: []const u8, port: u16) !
         job.url_len = @intCast((try std.fmt.bufPrint(&job.url, "http://{s}:{d}/{s}", .{ host, port, if (counter.hangs) "hangs" else "x" })).len);
         _ = try executor.submit(job);
     }
+}
+
+test "c-ares SimIO resolves tracker names for both executors and drops pending callbacks on destruction" {
+    if (!dns.uses_cares) return error.SkipZigTest;
+    const a = testing.allocator;
+    inline for (.{ HttpExecutor, UdpExecutor }) |Executor| {
+        var io = try SimIO.init(a, .{ .seed = 7 });
+        defer io.deinit();
+        var servers = Servers{ .io = &io, .allocator = a, .rng = .init(7), .reliable = true };
+        defer servers.deinit();
+        try servers.start();
+        var random = Random.simRandom(5);
+        const nameservers = [_]net.Address{io.localAddress(servers.udp_fd).?};
+        const http = Executor == HttpExecutor;
+        const port = if (http) servers.tcp_port else servers.udp_port;
+        const executor = if (http) try Executor.create(a, &io, .{ .dns_servers = &nameservers }) else try Executor.create(a, &io, &random, .{ .dns_servers = &nameservers });
+        var ok: Counter = .{};
+        try submitTo(executor, &ok, "tracker.test", port);
+        for (0..100) |_| {
+            executor.tick();
+            try io.advance(std.time.ns_per_ms);
+            if (ok.answered == 1) break;
+        }
+        try testing.expectEqual(1, ok.answered);
+        try testing.expect(servers.dns_count > 0);
+        const before = servers.dns_count;
+        var pending: Counter = .{};
+        servers.wrong_id = true;
+        try submitTo(executor, &pending, "another.test", port);
+        for (0..50) |_| {
+            executor.tick();
+            try io.advance(std.time.ns_per_ms);
+        }
+        try testing.expect(servers.dns_count > before);
+        try testing.expectEqual(0, pending.answered + pending.failed);
+        executor.destroyAndDrainDns();
+        servers.stop();
+        for (0..10) |_| try io.advance(std.time.ns_per_s);
+        try testing.expectEqual(0, pending.answered + pending.failed);
+        io.checkAllReturned();
+    }
+}
+
+test "c-ares SimIO delivers NXDOMAIN and expires a silent lookup on virtual time" {
+    if (!dns.uses_cares) return error.SkipZigTest;
+    const a = testing.allocator;
+    var io = try SimIO.init(a, .{ .seed = 4 });
+    defer io.deinit();
+    var servers = Servers{ .io = &io, .allocator = a, .rng = .init(4), .reliable = true, .dns_reply = .nx_domain };
+    defer servers.deinit();
+    try servers.start();
+    var resolver = try Resolver.init(a, &io, .{ .servers = &.{io.localAddress(servers.udp_fd).?}, .total_timeout_ms = 100 });
+    const Outcome = struct {
+        result: ?dns.cares_async.ResolveResult = null,
+        fn done(ctx: ?*anyopaque, job: *Query, result: dns.cares_async.ResolveResult) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.result != null) @panic("duplicate DNS callback");
+            self.result = result;
+            job.destroy();
+        }
+    };
+    var first: Outcome = .{};
+    _ = try resolver.resolveAsync("negative.test", 80, &first, Outcome.done);
+    for (0..50) |_| {
+        try io.advance(std.time.ns_per_ms);
+        resolver.tick();
+    }
+    try testing.expect(first.result != null and first.result.? == .nx_domain);
+    servers.wrong_id = true;
+    var second: Outcome = .{};
+    _ = try resolver.resolveAsync("timeout.test", 80, &second, Outcome.done);
+    try io.advance(99 * std.time.ns_per_ms);
+    resolver.tick();
+    try testing.expect(second.result == null);
+    try io.advance(std.time.ns_per_ms);
+    resolver.tick();
+    try testing.expectEqual(error.DnsTimeout, second.result.?.failed);
+    resolver.deinit(a);
+    servers.stop();
+    for (0..10) |_| try io.advance(std.time.ns_per_s);
+    io.checkAllReturned();
 }
 
 /// A thousand torrents have a tracker that says nothing, and a few have one that

@@ -154,16 +154,19 @@ Varuna's current minimum kernel is 6.6, which covers everything up to and includ
 
 ## DNS Resolution Notes
 
-The daemon's HTTP and UDP executors select a resolver at build time.
+The Linux daemon applies [`network.dns`](bind-settings.md#dns) at startup.
 
-| Flag | Resolver | Where the work runs |
-|---|---|---|
-| `-Ddns=threadpool` (default outside Linux) | System `getaddrinfo` and NSS | Background threads report completion through an eventfd. Linux blocks new system lookups when a device is selected. |
-| `-Ddns=c_ares` | c-ares 1.34 or newer | Varuna drives bound UDP and TCP sockets and timers through the shared IO backend. |
-| `-Ddns=varlink` (Linux default) | systemd-resolved and c-ares | The IO backend reads the requested device index and operational state and drives a Unix socket. If the service is missing, [fallback sockets keep the binding](bind-settings.md#dns). |
-| `-Ddns=custom` | In-tree Zig resolver | Varuna drives DNS requests through the shared IO backend. The only fallback server is `127.0.0.53`. |
+| Setting | Where the work runs |
+|---|---|
+| `"auto"` (default) | Varlink with bound c-ares fallback if unavailable. An explicit source IP selects c-ares directly. |
+| `"varlink"` | The IO backend reads the device index and operational state and drives a Unix socket to systemd-resolved. There is no fallback. |
+| `"c_ares"` | Varuna drives bound UDP and TCP sockets and timers through the shared IO backend. |
 
-With `-Ddns=c_ares` or [`-Ddns=varlink`](../progress-reports/2026-12-25-resolved-varlink.md), the daemon initializes c-ares before the loop starts.
+The separate `-Ddns=threadpool` build (default outside Linux) uses system
+`getaddrinfo` and NSS. Background threads report completion through an
+eventfd. Linux blocks new system lookups when a device is selected.
+
+The Linux resolver initializes c-ares before the loop starts.
 Both executors then use an in-memory view of `/etc/hosts` and resolver
 settings. Metadata checks follow symlinks. Opening, reading, checking and
 closing a changed file run through the same IO backend as DNS traffic.

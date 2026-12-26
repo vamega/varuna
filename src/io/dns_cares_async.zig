@@ -9,10 +9,10 @@ const posix = @import("posix_compat");
 const bound_socket = @import("bound_socket.zig");
 const ifc = @import("io_interface.zig");
 const dns = @import("dns.zig");
-const cache = @import("dns_custom/cache.zig");
+const cache = @import("dns_cache.zig");
 const Clock = @import("../runtime/clock.zig").Clock;
 
-pub const ResolveResult = @import("dns_custom/resolver.zig").ResolveResult;
+pub const ResolveResult = dns.ResolveResult;
 
 pub const Config = struct {
     source: ?*bound_socket.Source = null,
@@ -26,6 +26,8 @@ pub const Config = struct {
 pub fn ResolverOf(comptime IO: type) type {
     return struct {
         const Self = @This();
+        const sim_io = IO == @import("sim_io.zig").SimIO;
+        const simulated = sim_io or posix.sim != null;
 
         state: *State,
 
@@ -86,22 +88,36 @@ pub fn ResolverOf(comptime IO: type) type {
             var options = std.mem.zeroes(c.struct_ares_options);
             options.lookups = &lookups;
             options.flags = c.ARES_FLAG_NOALIASES | c.ARES_FLAG_EDNS;
-            options.timeout = config.attempt_timeout_ms;
+            // SimIO shares the real library with loopback tests. Drive its
+            // total deadline on virtual time. In the whole-daemon simulator
+            // the library itself sees virtual time, including retransmits.
+            if (simulated) options.flags |= c.ARES_FLAG_NOSEARCH;
+            options.timeout = if (sim_io) std.math.maxInt(i31) else config.attempt_timeout_ms;
             options.tries = 2;
             // The Varuna cache can be invalidated on connect errors and reset
             // on source changes. We need only that one cache.
             options.qcache_max_ttl = 0;
             options.sock_state_cb = Socket.stateChanged;
             options.sock_state_cb_data = state;
-            const mask = c.ARES_OPT_LOOKUPS | c.ARES_OPT_FLAGS | c.ARES_OPT_TIMEOUTMS |
+            var mask: c_int = c.ARES_OPT_LOOKUPS | c.ARES_OPT_FLAGS | c.ARES_OPT_TIMEOUTMS |
                 c.ARES_OPT_TRIES | c.ARES_OPT_QUERY_CACHE | c.ARES_OPT_SOCK_STATE_CB;
+            if (simulated) {
+                options.resolvconf_path = @constCast("/dev/null");
+                mask |= c.ARES_OPT_RESOLVCONF;
+            }
             if (c.ares_init_options(&state.channel, &options, mask) != c.ARES_SUCCESS) return error.CaresInitFailed;
             const channel = state.channel orelse return error.CaresInitFailed;
             errdefer c.ares_destroy(channel);
             if (c.ares_set_socket_functions_ex(channel, &Socket.functions, state) != c.ARES_SUCCESS)
                 return error.CaresSocketFunctionsFailed;
 
-            if (config.servers) |servers| try setServers(channel, servers);
+            if (config.servers) |servers| {
+                try setServers(channel, servers);
+            } else if (comptime posix.sim) |world| {
+                try setServers(channel, &.{.initIp4(world.dns_ip, 53)});
+            } else if (sim_io) {
+                try setServers(channel, &.{.initIp4(.{ 127, 0, 0, 1 }, 53)});
+            }
             return .{ .state = state };
         }
 
@@ -120,16 +136,11 @@ pub fn ResolverOf(comptime IO: type) type {
 
         /// The daemon attaches both executors before their first lookup.
         /// The snapshot outlives this resolver. The channel never borrows it.
-        pub fn useFiles(self: *Self, files: *const dns.files.Snapshot) void {
+        pub fn configure(self: *Self, files: *const dns.files.Snapshot, mode: dns.Mode, endpoint: net.Address) void {
             std.debug.assert(self.state.jobs == null and self.state.files == null);
-            self.state.files = files;
-        }
-
-        /// Only daemon executors enable the native service. Standalone
-        /// callers and simulations can supply their own resolver instead.
-        pub fn preferVarlink(self: *Self, endpoint: net.Address) void {
-            std.debug.assert(self.state.jobs == null and self.state.files != null);
             std.debug.assert(endpoint.any.family == posix.AF.UNIX);
+            self.state.files = files;
+            self.state.mode = mode;
             self.state.varlink_endpoint = endpoint;
         }
 
@@ -195,7 +206,7 @@ pub fn ResolverOf(comptime IO: type) type {
             }
             // After a service outage, re-probe even if an old fallback
             // answer is cached. Native answers have no TTL in this API.
-            if (!state.shouldProbe()) if (state.cache.get(host, state.config.clock.now())) |entry| {
+            if (!state.shouldProbe()) if (state.cache.get(host, state.clock().now())) |entry| {
                 if (entry == .negative) return switch (entry.negative.reason) {
                     .nx_domain => .nx_domain,
                     .server_failure, .no_answer => .{ .failed = error.DnsResolutionFailed },
@@ -215,7 +226,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 .context = context,
                 .host_len = @intCast(host.len),
                 .port = port,
-                .expires_at = state.config.clock.monotonicMs() + state.config.total_timeout_ms,
+                .expires_at = state.clock().monotonicMs() + state.config.total_timeout_ms,
             };
             @memcpy(job.host[0..host.len], host);
             job.host[host.len] = 0;
@@ -262,7 +273,8 @@ pub fn ResolverOf(comptime IO: type) type {
             source_generation: u64,
             files: ?*const dns.files.Snapshot = null,
             generation: ?u64 = null,
-            varlink_endpoint: ?net.Address = null,
+            mode: dns.Mode = .c_ares,
+            varlink_endpoint: net.Address = dns.varlink.endpoint,
             retry_varlink_at: i64 = 0,
             config_error: ?anyerror = null,
             channel: ?*c.ares_channel_t = null,
@@ -285,6 +297,10 @@ pub fn ResolverOf(comptime IO: type) type {
             const max_sockets = 32;
             const timer_quantum_ms = 100;
 
+            fn clock(state: *const State) Clock {
+                return if (sim_io) .simAtNs(state.io.now_ns) else state.config.clock;
+            }
+
             fn canUseRingSockets(state: *const State) bool {
                 if (comptime IO != @import("real_io.zig").RealIO) return true;
                 const features = state.io.feature_support;
@@ -304,7 +320,7 @@ pub fn ResolverOf(comptime IO: type) type {
                         result.resolved,
                         job.ttl,
                         state.config.ttl_bounds,
-                        state.config.clock.now(),
+                        state.clock().now(),
                     ) catch {};
                 }
             }
@@ -329,21 +345,19 @@ pub fn ResolverOf(comptime IO: type) type {
                 }
                 const channel = state.channel orelse return;
                 if (state.config.servers == null) {
-                    const servers = files.settings.servers;
-                    // Match c-ares' local-only default with no usable servers.
-                    const loopback = [_]net.Address{net.Address.initIp4(.{ 127, 0, 0, 1 }, 53)};
                     state.config_error = null;
-                    setServers(channel, if (servers.empty()) &loopback else servers.slice()) catch |err| {
+                    setServers(channel, files.settings.nameservers()) catch |err| {
                         state.config_error = err;
                     };
                 }
             }
 
             fn shouldProbe(state: *const State) bool {
-                if (state.varlink_endpoint == null) return false;
+                if (state.mode == .c_ares) return false;
+                if (state.mode == .varlink) return true;
                 // ResolveHostname accepts a link but cannot enforce a source IP.
                 if (state.config.source) |source| if (source.address != null) return false;
-                return state.config.clock.monotonicMs() >= state.retry_varlink_at;
+                return state.clock().monotonicMs() >= state.retry_varlink_at;
             }
 
             fn wakeVarlink(ctx: *anyopaque) void {
@@ -354,7 +368,7 @@ pub fn ResolverOf(comptime IO: type) type {
             fn pollVarlink(state: *State, job: *ResolveJob) void {
                 const req = job.varlink.?;
                 const cancel = job.abandoned or job.result != null or !job.tried_varlink;
-                const native = req.poll(state.io, state.allocator, state.varlink_endpoint.?, job.host[0..job.host_len], job.port, cancel) orelse return;
+                const native = req.poll(state.io, state.allocator, state.varlink_endpoint, job.host[0..job.host_len], job.port, cancel) orelse return;
                 job.varlink = null;
                 state.allocator.destroy(req);
                 if (cancel) return;
@@ -364,9 +378,13 @@ pub fn ResolverOf(comptime IO: type) type {
                 }
                 switch (native) {
                     .unavailable => {
+                        if (state.mode == .varlink) {
+                            job.result = .{ .failed = error.VarlinkUnavailable };
+                            return;
+                        }
                         // Reuse the original job, including its deadline and
                         // binding. Future requests periodically retry the service.
-                        state.retry_varlink_at = state.config.clock.monotonicMs() + 5000;
+                        state.retry_varlink_at = state.clock().monotonicMs() + 5000;
                     },
                     .resolved => |address| {
                         job.local = true;
@@ -406,6 +424,10 @@ pub fn ResolverOf(comptime IO: type) type {
                     if (!job.tried_varlink) {
                         job.tried_varlink = true;
                         if (state.shouldProbe()) {
+                            if (state.config.source) |source| if (source.address != null) {
+                                job.result = .{ .failed = error.VarlinkCannotBindAddress };
+                                return;
+                            };
                             const req = state.allocator.create(dns.varlink.Request) catch |err| {
                                 job.result = .{ .failed = err };
                                 return;
@@ -497,7 +519,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 state.syncFiles();
                 if (!state.stopping and state.hasSourceChanged()) state.resetSource();
                 var next_deadline: ?i64 = null;
-                const now = state.config.clock.monotonicMs();
+                const now = state.clock().monotonicMs();
                 var job = state.jobs;
                 while (job) |item| : (job = item.next) {
                     // A link can disappear while a native request is in flight.
@@ -576,7 +598,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 var maximum = std.mem.zeroes(c.struct_timeval);
                 maximum.tv_usec = max_ms * std.time.us_per_ms;
                 var duration: c.struct_timeval = undefined;
-                const timeout = c.ares_timeout(channel, &maximum, &duration);
+                const timeout = if (sim_io) null else c.ares_timeout(channel, &maximum, &duration);
                 const ns: u64 = if (timeout) |t|
                     @intCast(@max(std.time.ns_per_ms, t.*.tv_sec * std.time.ns_per_s + t.*.tv_usec * std.time.ns_per_us))
                 else
@@ -597,7 +619,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 const state: *State = @ptrCast(@alignCast(userdata.?));
                 state.timer_pending = false;
                 if (!state.stopping and state.hasSourceChanged()) state.resetSource();
-                if (state.channel) |channel| c.ares_process_fd(channel, c.ARES_SOCKET_BAD, c.ARES_SOCKET_BAD);
+                if (!sim_io) if (state.channel) |channel| c.ares_process_fd(channel, c.ARES_SOCKET_BAD, c.ARES_SOCKET_BAD);
                 state.drive();
                 return .disarm;
             }
@@ -619,7 +641,7 @@ pub fn ResolverOf(comptime IO: type) type {
                     c.ARES_ETIMEOUT => .{ .failed = error.DnsTimeout },
                     else => .{ .failed = error.DnsResolutionFailed },
                 };
-                if (job.state.config.clock.monotonicMs() >= job.expires_at) {
+                if (job.state.clock().monotonicMs() >= job.expires_at) {
                     job.result = .{ .failed = error.DnsTimeout };
                     return;
                 }

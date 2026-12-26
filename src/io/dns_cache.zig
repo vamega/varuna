@@ -1,27 +1,10 @@
-//! Bounded TTL cache for DNS lookup results.
-//!
-//! Shared by the threadpool, c-ares, and custom resolver backends.
-//! Keeps one implementation of the bounded map, key ownership, expiry
-//! checks, and oldest-entry eviction policy. The custom resolver adds
-//! two DNS-specific refinements on top of the original threadpool cache
-//! shape:
-//!
-//! 1. **Per-record TTL** — every entry carries the authoritative TTL
-//!    from the response, clamped into `TtlBounds.[floor_s, cap_s]`.
-//!    Replaces the threadpool backend's fixed `cap_s` lifetime
-//!    (which it has to use because `getaddrinfo` doesn't expose
-//!    TTL).
-//! 2. **Negative caching** — `NXDOMAIN` and `SERVFAIL` answers are
-//!    cached for `floor_s` so a misconfigured tracker URL doesn't
-//!    pummel the resolver on every announce.
-//!
-//! Pure data structure — no I/O, allocator-driven. Safe against
-//! repeated puts (updates in place; no duplicate keys).
+//! Bounded TTL cache shared by c-ares and the system resolver. Each
+//! entry owns its hostname. Expired entries miss and are evicted first.
 
 const std = @import("std");
 
 const net = @import("net_compat");
-const TtlBoundsType = @import("../dns.zig").TtlBounds;
+const TtlBoundsType = @import("dns.zig").TtlBounds;
 
 pub const Cache = struct {
     map: Map,
@@ -163,35 +146,6 @@ pub const Cache = struct {
     pub fn count(self: *const Cache) u32 {
         return self.map.count();
     }
-
-    /// Sweep expired entries. O(N); call lazily (e.g. on resolver
-    /// tick) to bound stale memory.
-    pub fn sweepExpired(self: *Cache, allocator: std.mem.Allocator, now: i64) usize {
-        var removed: usize = 0;
-        var to_remove: [Cache.scratch_cap]usize = undefined;
-        var to_remove_keys: [Cache.scratch_cap][]const u8 = undefined;
-        var n: usize = 0;
-
-        var iter = self.map.iterator();
-        while (iter.next()) |kv| {
-            if (n >= to_remove.len) break;
-            if (kv.value_ptr.expiresAt() <= now) {
-                to_remove[n] = removed;
-                to_remove_keys[n] = kv.key_ptr.*;
-                n += 1;
-            }
-        }
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            if (self.map.fetchRemove(to_remove_keys[i])) |kv| {
-                allocator.free(kv.key);
-                removed += 1;
-            }
-        }
-        return removed;
-    }
-
-    const scratch_cap: usize = 16;
 
     fn evictOldest(self: *Cache, allocator: std.mem.Allocator) void {
         var oldest_key: ?[]const u8 = null;
@@ -339,21 +293,6 @@ test "Cache.clearAll empties cache" {
     try testing.expectEqual(@as(u32, 2), c.count());
     c.clearAll(testing.allocator);
     try testing.expectEqual(@as(u32, 0), c.count());
-}
-
-test "Cache.sweepExpired drops expired entries" {
-    var c = Cache.init(Cache.default_capacity);
-    defer c.deinit(testing.allocator);
-    const addr = net.Address.initIp4(.{ 1, 2, 3, 4 }, 0);
-    try c.putPositive(testing.allocator, "a.test", addr, 30, TtlBounds.default, 1000);
-    try c.putPositive(testing.allocator, "b.test", addr, 60, TtlBounds.default, 1000);
-    try c.putPositive(testing.allocator, "c.test", addr, 9000, TtlBounds.default, 1000);
-    try testing.expectEqual(@as(u32, 3), c.count());
-    // At t=1100 a (expires 1030) and b (expires 1060) are gone; c (1000+3600 from cap-clamping = 4600) remains.
-    const removed = c.sweepExpired(testing.allocator, 1100);
-    try testing.expectEqual(@as(usize, 2), removed);
-    try testing.expectEqual(@as(u32, 1), c.count());
-    try testing.expect(c.get("c.test", 1100) != null);
 }
 
 test "Cache: positive then negative replaces entry kind" {

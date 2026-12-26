@@ -54,8 +54,9 @@ Each works alone, and both work together.
 | Peers over uTP, both ways, and the DHT (one UDP socket) | yes | yes |
 | HTTP and HTTPS trackers, web seeds, torrents added by URL | yes | yes |
 | UDP trackers | yes | yes |
-| Names of trackers, web seeds and DHT nodes, `-Ddns=c_ares` or `-Ddns=custom` | yes | yes |
-| The same names, `-Ddns=varlink` (Linux default) | link index for resolved, device binding for fallback | bound c-ares |
+| Names of trackers, web seeds and DHT nodes, `dns = "auto"` (Linux default) | link index for resolved, device binding for fallback | bound c-ares |
+| The same names, `dns = "c_ares"` | yes | yes |
+| The same names, `dns = "varlink"` | link index for resolved | rejected at startup |
 | The same names, `-Ddns=threadpool` (default elsewhere) | Linux blocks new system lookups, other systems choose the route | **no** |
 | WebAPI | no | no |
 
@@ -63,10 +64,18 @@ varuna has no local service discovery.
 
 ### DNS
 
-On Linux, `zig build` selects `-Ddns=varlink` and bundles `vendor/c-ares`.
-Use `-Dcares=system` to link an installed c-ares 1.34 or newer. The daemon
-checks `/etc/hosts` before sending queries and watches that file and
-`/etc/resolv.conf` through the event loop.
+Set `dns` under `[network]` in the TOML file and restart the daemon.
+One Linux binary supports all three choices. Numeric addresses, localhost
+and local aliases from `/etc/hosts` work in every mode.
+
+| `dns` | How Varuna handles other names |
+| --- | --- |
+| `"auto"` | Prefer systemd-resolved over Varlink. If the service is unavailable, try c-ares with the same binding. |
+| `"c_ares"` | Skip Varlink and use the servers in `/etc/resolv.conf`. A server can itself be a local stub. |
+| `"varlink"` | Require systemd-resolved for each lookup. Service loss fails the lookup. Varuna never retries it through c-ares. |
+
+Varlink accepts a link index but cannot enforce a source IP. Combining
+`"varlink"` with `bind_address` is a configuration error.
 
 | Torrent setting | How the Linux default resolves a name |
 | --- | --- |
@@ -74,21 +83,24 @@ checks `/etc/hosts` before sending queries and watches that file and
 | `bind_device` only | Varuna passes the current link index over Varlink. A down link stops the native lookup. |
 | `bind_address`, with or without a device | c-ares uses sockets bound to the source IP and any selected device. |
 
-If the [native service](../progress-reports/2026-12-25-resolved-varlink.md)
+In auto mode, if the [native service](../progress-reports/2026-12-25-resolved-varlink.md)
 is unavailable or the link index cannot be read, Varuna tries c-ares with
 the same binding. A failed socket bind stops the request. The next eligible
 lookup after five seconds retries Varlink. A negative answer, policy error,
 malformed response or timeout ends the lookup. A local stub alone cannot
 answer if its service has stopped.
 
-Other build options are available.
+The Linux resolver watches `/etc/hosts` and `/etc/resolv.conf` through the
+event loop. Changes to nameservers, `search`, `domain` and `ndots` take
+effect without a restart. c-ares uses loopback if no usable server exists.
+It skips NSS modules and `HOSTALIASES`. See [resolver limits](../progress-reports/2026-12-25-cares-uring.md).
 
-- `-Ddns=c_ares` uses the same bound fallback directly. Changes to nameservers,
-  `search`, `domain` and `ndots` take effect without a restart. Neither c-ares
-  path runs NSS modules or reads `HOSTALIASES`. See [resolver limits](../progress-reports/2026-12-25-cares-uring.md).
-- `-Ddns=custom` uses Varuna's built-in resolver. If no usable DNS server
-  is configured, it tries only the local stub at `127.0.0.53`.
+- `-Ddns=linux` is the Linux default. It bundles c-ares. Use `-Dcares=system`
+  for an installed c-ares 1.34 or newer. The older flags `-Ddns=varlink`
+  and `-Ddns=c_ares` set the default policy to `"auto"` and `"c_ares"`
+  respectively. An explicit TOML setting takes precedence.
 - `-Ddns=threadpool` provides the OS resolver and NSS through `getaddrinfo`.
+  Only `"auto"` is available in this build.
   On Linux with `bind_device`, only numeric addresses and cache hits work.
   Even a hosts-file alias could cause a system query, so Varuna refuses
   new system lookups. An address alone cannot constrain system DNS routing.

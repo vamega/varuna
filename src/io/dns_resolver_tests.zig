@@ -1,9 +1,9 @@
 //! The threadpool and c-ares resolvers expose the same numeric and cache paths.
-//! The cache itself tests eviction and TTL clamping in dns_custom/cache.zig.
+//! The cache itself tests eviction and TTL clamping in dns_cache.zig.
 const std = @import("std");
 const testing = std.testing;
 const net = @import("net_compat");
-const Cache = @import("dns_custom/cache.zig").Cache;
+const Cache = @import("dns_cache.zig").Cache;
 const Clock = @import("../runtime/clock.zig").Clock;
 
 pub fn numeric(comptime backend: type) !void {

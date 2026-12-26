@@ -1,35 +1,13 @@
-//! `/etc/resolv.conf` parser — minimal subset for the BitTorrent
-//! workload.
-//!
-//! We only care about the `nameserver` directive (IPv4 or IPv6
-//! addresses, one per line). `search`, `domain`, `options ndots`,
-//! and `options timeout` / `options attempts` are ignored —
-//! BitTorrent always uses FQDNs (trackers, web-seed URLs, DHT
-//! bootstrap nodes), so search domains and ndots aren't needed.
-//!
-//! Comments (`#` or `;` to end of line) and blank lines are skipped.
-//!
-//! The parser is line-oriented and pure (operates on a slice). No
-//! I/O is performed here; the caller reads the file via the IO
-//! contract and passes the bytes in.
-//!
-//! See `docs/custom-dns-design.md` §3 (resolv.conf) for context.
-
+//! Nameservers from a resolv.conf snapshot. dns_files.Settings handles
+//! search domains and ndots and supplies the loopback default.
 const std = @import("std");
-
-const fs = @import("fs_compat");
 const net = @import("net_compat");
-const posix = @import("posix_compat");
+
 /// Maximum number of name-servers we will accept from resolv.conf.
 /// glibc itself caps at 3 (`MAXNS` in resolv.h). We allow a few more
 /// for hosts with multi-tunnel + per-link DNS configs without
 /// blowing up if someone has a weird /etc/resolv.conf.
 pub const max_nameservers: usize = 8;
-
-/// Never select a public resolver without an explicit nameserver line.
-pub const fallback_servers = [_]net.Address{
-    net.Address.initIp4(.{ 127, 0, 0, 53 }, 53),
-};
 
 pub const ResolvConf = struct {
     servers: [max_nameservers]net.Address = undefined,
@@ -84,38 +62,6 @@ pub fn parse(content: []const u8) ResolvConf {
 
         if (rc.servers_len >= max_nameservers) break;
         rc.servers[rc.servers_len] = addr;
-        rc.servers_len += 1;
-    }
-    return rc;
-}
-
-/// Best-effort load with fallback. Returns the parsed config if at
-/// least one nameserver was found, else the fallback array.
-///
-/// **This helper uses `fs` and is intended for use during
-/// resolver init only** — once running, the resolver should re-read
-/// resolv.conf via the IO contract (see `resolver.zig`). The init-
-/// time path is treated like other one-time setup operations
-/// (matches how `PieceStore.init` opens files via `fs`).
-pub fn loadFromFile(path: []const u8) ResolvConf {
-    if (comptime posix.sim) |s| return parse(s.resolvConf());
-    var file = fs.openFileAbsolute(path, .{}) catch return defaultFromFallback();
-    defer file.close();
-
-    var buf: [4096]u8 = undefined;
-    const n = file.readAll(&buf) catch return defaultFromFallback();
-    var rc = parse(buf[0..n]);
-    if (rc.empty()) {
-        rc = defaultFromFallback();
-    }
-    return rc;
-}
-
-fn defaultFromFallback() ResolvConf {
-    var rc: ResolvConf = .{};
-    for (fallback_servers) |srv| {
-        if (rc.servers_len >= max_nameservers) break;
-        rc.servers[rc.servers_len] = srv;
         rc.servers_len += 1;
     }
     return rc;
@@ -237,10 +183,4 @@ test "parse case-insensitive directive" {
 test "empty input yields empty config" {
     const rc = parse("");
     try std.testing.expect(rc.empty());
-}
-
-test "missing DNS configuration can only fall back to the systemd loopback stub" {
-    const rc = defaultFromFallback();
-    try std.testing.expectEqual(@as(u8, 1), rc.servers_len);
-    try std.testing.expect(rc.servers[0].eql(net.Address.initIp4(.{ 127, 0, 0, 53 }, 53)));
 }

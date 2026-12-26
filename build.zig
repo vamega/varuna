@@ -17,11 +17,16 @@ pub fn build(b: *std.Build) void {
         "SQLite linking strategy: 'system' links libsqlite3 from the host/dev shell, 'bundled' compiles a local vendor/sqlite/sqlite3.c amalgamation if provided",
     ) orelse .system;
 
-    const dns_backend = b.option(
-        DnsBackend,
+    // Preserve old build flags as defaults for the same runtime resolver.
+    const selection = b.option(
+        enum { linux, varlink, c_ares, threadpool },
         "dns",
-        "DNS resolver backend: 'varlink' prefers systemd-resolved with c-ares fallback (Linux default), 'threadpool' uses getaddrinfo (default elsewhere), 'c_ares' drives c-ares through the IO backend, 'custom' uses the Zig resolver",
-    ) orelse if (target.result.os.tag == .linux) DnsBackend.varlink else DnsBackend.threadpool;
+        "DNS: 'linux' (default on Linux, set network.dns at startup) or 'threadpool' (default elsewhere). Legacy 'varlink' and 'c_ares' select Linux with auto or c_ares as the default.",
+    );
+    const dns_backend: DnsBackend = if (selection) |choice| switch (choice) {
+        .threadpool => .threadpool,
+        else => .linux,
+    } else if (target.result.os.tag == .linux) .linux else .threadpool;
 
     // ── IO backend selection ──────────────────────────────────
     //
@@ -60,7 +65,7 @@ pub fn build(b: *std.Build) void {
     const cares_mode = b.option(
         enum { system, bundled },
         "cares",
-        "c-ares linking strategy (for -Ddns=c_ares or -Ddns=varlink): 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/",
+        "c-ares linking strategy for the Linux resolver: 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/",
     ) orelse .bundled;
 
     const tls_backend = b.option(
@@ -84,6 +89,7 @@ pub fn build(b: *std.Build) void {
     // ── Build options module (dns backend + tls backend + crypto backend + io backend) ─
     const build_options = b.addOptions();
     build_options.addOption(DnsBackend, "dns_backend", dns_backend);
+    build_options.addOption(bool, "default_cares", selection == .c_ares);
     build_options.addOption(TlsBackend, "tls_backend", tls_backend);
     build_options.addOption(CryptoBackend, "crypto_backend", crypto_backend);
     build_options.addOption(IoBackend, "io_backend", io_backend);
@@ -161,24 +167,9 @@ pub fn build(b: *std.Build) void {
     const http_bindings = llhttp_c.createModule();
     addLlhttp(varuna_mod, llhttp, http_bindings);
 
-    // ── c-ares linking (c_ares and varlink) ────────────────────
-    if (dns_backend == .c_ares or dns_backend == .varlink) {
-        const cares_c = translateHeader(b, "cares", target, optimize);
-        varuna_mod.addImport("cares_c", cares_c.createModule());
-        switch (cares_mode) {
-            .system => {
-                cares_c.linkSystemLibrary("cares", .{});
-                varuna_mod.linkSystemLibrary("cares", .{});
-            },
-            .bundled => {
-                const cares_lib = cares.create(b, target, optimize);
-                varuna_mod.linkLibrary(cares_lib.lib);
-                cares_c.addIncludePath(cares_lib.include_path);
-                cares_c.addIncludePath(cares_lib.generated_include_path);
-                varuna_mod.addIncludePath(cares_lib.include_path);
-                varuna_mod.addIncludePath(cares_lib.generated_include_path);
-            },
-        }
+    if (dns_backend == .linux) {
+        const library = if (cares_mode == .bundled) cares.create(b, target, optimize) else null;
+        addCares(b, varuna_mod, library, target, optimize);
     }
 
     // ── BoringSSL linking ───────────────────────────────────
@@ -547,36 +538,15 @@ pub fn build(b: *std.Build) void {
     );
     test_piece_hash_step.dependOn(&run_piece_hash_lifecycle_tests.step);
 
-    // ── Custom DNS library — Phase F integration tests ───────
-    //
-    // Drives `QueryOf(ScriptedIo)` end-to-end against scripted DNS
-    // server responses. See the test file's module docstring for the
-    // ScriptedIo design rationale (real `AF_UNIX` `SOCK_DGRAM` fds so
-    // `query.zig`'s `posix.close` on deliver doesn't EBADF).
-    const dns_custom_integration_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/dns_custom_integration_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &varuna_import,
-        }),
-    });
-    const run_dns_custom_integration_tests = b.addRunArtifact(dns_custom_integration_tests);
-    const test_dns_custom_integration_step = b.step(
-        "test-dns-custom",
-        "Run Phase F end-to-end integration tests for the custom DNS library",
-    );
-    test_dns_custom_integration_step.dependOn(&run_dns_custom_integration_tests.step);
-
     // ── c-ares DNS backend tests ─────────────────────────────
     // Also part of `test`, which runs every test of the active backend.
-    if (dns_backend == .c_ares or dns_backend == .varlink) {
+    if (dns_backend == .linux) {
         const dns_cares_tests = b.addTest(.{
             .root_module = varuna_mod,
             .filters = &.{"c-ares"},
         });
         const run_dns_cares_tests = b.addRunArtifact(dns_cares_tests);
-        const test_dns_cares_step = b.step("test-dns-cares", "Run focused c-ares DNS backend tests (needs -Ddns=c_ares or -Ddns=varlink)");
+        const test_dns_cares_step = b.step("test-dns-cares", "Run focused c-ares DNS backend tests (Linux resolver)");
         test_dns_cares_step.dependOn(&run_dns_cares_tests.step);
     }
 
@@ -1504,10 +1474,11 @@ pub fn build(b: *std.Build) void {
 
     // ── Whole-daemon simulation ───────────────────────────
     // Several daemons in one process on virtual time. It has its own varuna
-    // module, because it needs the DNS resolver that has no threads.
+    // module to exercise the Linux resolver with a virtual nameserver.
     if (target.result.os.tag == .linux) {
         const sim_options = b.addOptions();
-        sim_options.addOption(DnsBackend, "dns_backend", .custom);
+        sim_options.addOption(DnsBackend, "dns_backend", .linux);
+        sim_options.addOption(bool, "default_cares", true);
         sim_options.addOption(TlsBackend, "tls_backend", .none);
         sim_options.addOption(CryptoBackend, "crypto_backend", .varuna);
         sim_options.addOption(IoBackend, "io_backend", .io_uring);
@@ -1521,6 +1492,12 @@ pub fn build(b: *std.Build) void {
             }),
         });
         addSqlite(b, sim_varuna_mod, sqlite_mode);
+        // Only this separate library sees virtual time and seeded randomness.
+        // Its symbols are supplied exclusively by the whole-daemon simulator.
+        const sim_cares = cares.create(b, target, optimize);
+        sim_cares.lib.root_module.addCMacro("clock_gettime", "varuna_sim_dns_clock");
+        sim_cares.lib.root_module.addCMacro("arc4random_buf", "varuna_sim_dns_random");
+        addCares(b, sim_varuna_mod, sim_cares, target, optimize);
         addLlhttp(sim_varuna_mod, llhttp, http_bindings);
         const sim_daemon_exe = b.addExecutable(.{
             .name = "varuna-sim-daemon",
@@ -1542,7 +1519,7 @@ pub fn build(b: *std.Build) void {
         // Short seeds in which every kind of event happens (`--pick` names them),
         // each run twice: the same seed must give the same run.
         const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
-        sim_short_cmd.addArgs(&.{ "--seeds", "462,634,376,110,132,16,823,892,713,957,102,3,960,38,177,9,10,66,57,2,5,19", "--jobs", "4", "--twice", "--require" });
+        sim_short_cmd.addArgs(&.{ "--seeds", "462,634,376,110,132,16,823,892,713,957,102,3,960,38,177,9,10,66,57,2,5,19,78,100", "--jobs", "4", "--twice", "--require" });
         b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
         test_step.dependOn(&sim_short_cmd.step);
 
@@ -2002,23 +1979,22 @@ fn addSqlite(b: *std.Build, module: *std.Build.Module, mode: SqliteMode) void {
 const DnsBackend = enum {
     /// System getaddrinfo on background threads. Default outside Linux.
     threadpool,
-    /// c-ares 1.34+ with socket operations on the shared IO backend.
-    /// Bundled unless -Dcares=system selects a system installation.
-    c_ares,
-    /// Linux systemd-resolved over Varlink, with bound c-ares fallback.
-    varlink,
-    /// In-tree Zig-native resolver living under `src/io/dns_custom/`.
-    /// Honors `network.bind_device` (closing the DNS leak the threadpool
-    /// backend has, see `docs/custom-dns-design-round2.md` §1) and is
-    /// generic over the IO contract so SimIO tests can drive scripted
-    /// DNS responses deterministically.
-    ///
-    /// HTTP and UDP tracker executors instantiate
-    /// `DnsResolverOf(IO).resolveAsync()` directly when this backend is
-    /// selected. The legacy public `DnsResolver` facade remains available for
-    /// non-executor callers that still expect the threadpool-compatible shape.
-    custom,
+    /// systemd-resolved over Varlink and c-ares on the same IO backend.
+    linux,
 };
+
+fn addCares(b: *std.Build, mod: *std.Build.Module, lib: ?cares.Library, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+    const header = translateHeader(b, "cares", target, optimize);
+    if (lib) |bundled| {
+        header.addIncludePath(bundled.include_path);
+        header.addIncludePath(bundled.generated_include_path);
+        bundled.link(mod);
+    } else {
+        header.linkSystemLibrary("cares", .{});
+        mod.linkSystemLibrary("cares", .{});
+    }
+    mod.addImport("cares_c", header.createModule());
+}
 
 fn addLlhttp(mod: *std.Build.Module, dep: *std.Build.Dependency, bindings: *std.Build.Module) void {
     mod.addImport("llhttp_c", bindings);

@@ -2,6 +2,7 @@ const std = @import("std");
 const toml = @import("toml");
 const preferences = @import("daemon/preferences.zig");
 const mse = @import("crypto/mse.zig");
+const dns_mod = @import("io/dns.zig");
 const dht_engine = @import("dht/dht.zig");
 
 const fs = @import("fs_compat");
@@ -289,6 +290,8 @@ pub const Config = struct {
     };
 
     pub const Network = struct {
+        /// Runtime policy for hostname lookups in the Linux daemon.
+        dns: dns_mod.Mode = dns_mod.default_mode,
         /// Peer listen port. TOML also accepts the shorter spelling `port`.
         port_min: u16 = 6881,
         port_max: u16 = 6889,
@@ -403,9 +406,7 @@ pub const Config = struct {
             return TransportDisposition.fromEnableUtp(self.enable_utp);
         }
 
-        /// Custom TOML deserialization for Network. Handles the `transport`
-        /// field specially (accepts both string presets and arrays of flag
-        /// names), then maps all other fields via standard value extraction.
+        /// Parse the port alias, DNS policy and transport presets before the other fields.
         pub fn tomlIntoStruct(ctx: anytype, table: *toml.Table) !Network {
             var result = Network{};
             const alloc = ctx.alloc;
@@ -418,6 +419,15 @@ pub const Config = struct {
                 try setField(Network, &alias, "port_min", alloc, entry.value);
                 break :port alias.port_min;
             } else null;
+
+            if (table.fetchRemove("dns")) |entry| {
+                alloc.free(entry.key);
+                defer entry.value.deinit(alloc);
+                result.dns = switch (entry.value) {
+                    .string => |name| std.meta.stringToEnum(dns_mod.Mode, name) orelse return error.InvalidDnsMode,
+                    else => return error.InvalidValueType,
+                };
+            }
 
             // Handle `transport` specially: string preset or array of flags.
             if (table.fetchRemove("transport")) |entry| {
@@ -717,6 +727,8 @@ pub fn loadDefault(allocator: std.mem.Allocator) !LoadedConfig {
 pub fn validateConfig(config: Config) !void {
     _ = try parseRuntimeIoBackend(config.daemon.io_backend);
     _ = try parseEncryptionMode(config.network.encryption);
+    if (!dns_mod.uses_cares and config.network.dns != .auto) return error.DnsModeUnsupported;
+    if (config.network.dns == .varlink and config.network.bind_address != null) return error.VarlinkCannotBindAddress;
     _ = config.network.resolveTransportDisposition();
     if (config.storage.temp_path.len != 0 and !preferences.validPath(config.storage.temp_path)) return error.InvalidTempPath;
     if (config.storage.temp_path_enabled and config.storage.temp_path.len == 0) return error.InvalidTempPath;
@@ -962,6 +974,21 @@ test "load rejects invalid encryption mode" {
         error.InvalidEncryptionMode,
         load(std.testing.allocator, "invalid-encryption.toml"),
     );
+}
+
+test "network DNS mode selects the resolver at startup and rejects unsafe combinations" {
+    try std.testing.expectError(error.InvalidDnsMode, loadText("[network]\ndns = \"other\"\n"));
+    if (!dns_mod.uses_cares) {
+        try std.testing.expectError(error.DnsModeUnsupported, loadText("[network]\ndns = \"c_ares\"\n"));
+        return;
+    }
+    for (std.enums.values(dns_mod.Mode)) |mode| {
+        var buf: [128]u8 = undefined;
+        var loaded = try loadText(try std.fmt.bufPrint(&buf, "[network]\ndns = \"{t}\"\nbind_device = \"wg0\"\n", .{mode}));
+        defer loaded.deinit();
+        try std.testing.expectEqual(mode, loaded.value.network.dns);
+    }
+    try std.testing.expectError(error.VarlinkCannotBindAddress, loadText("[network]\ndns = \"varlink\"\nbind_address = \"10.8.0.2\"\n"));
 }
 
 test "network port and port_min are aliases that must agree" {

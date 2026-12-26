@@ -159,10 +159,15 @@ disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the 
 distributed-copies-stale-after-add	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction
 distributed-copies-stale-after-disconnect	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction
 dns-cache-hit-at-expiry	src.root	io.dns_threadpool.test.threadpool cache returns the latest address with the requested port
+dns-config-ignores-address	src.root	config.test.network DNS mode selects the resolver at startup and rejects unsafe combinations
+dns-direct-probes-varlink	src.root	io.dns_cares_async_test.test.c-ares forced direct skips a listening Varlink service
+dns-forced-varlink-leaks	tests.properties.all	dns.test.DNS fallback requires auto mode and a disconnect before the first reply byte
 dns-hosts-case-sensitive	src.root	io.dns_files.test.c-ares hosts aliases honor the bound family and preserve first entries
 dns-miss-same-size-rewrite	src.root	io.dns_files.test.c-ares file snapshots follow replaced symlinks, rewrites and deletion on io_uring
+dns-misses-virtual-deadline	tests.all	sim_executors_test.test.c-ares SimIO delivers NXDOMAIN and expires a silent lookup on virtual time
+dns-missing-timer	src.root	io.dns_cares_async_test.test.c-ares SimIO leaves no pending lookup when the timer cannot be submitted
 dns-ndots-boundary	src.root	io.dns_files.test.c-ares search, domain and ndots are replaced together
-dns-public-fallback	src.root	io.dns_custom.resolv_conf.test.missing DNS configuration can only fall back to the systemd loopback stub
+dns-public-fallback	src.root	io.dns_files.test.c-ares missing DNS configuration can only use loopback
 dns-retries-after-interface-loss	src.root	io.dns_cares_async_test.test.c-ares stops pending Varlink requests and cannot retry through a missing device
 dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
 dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torrent interface or source address
@@ -623,7 +628,7 @@ v2-torrent-named-by-sha1	src.root	torrent.metainfo.test.parse pure v2 torrent
 v2-zero-root-accepted	src.root	torrent.file_tree.test.a file tree whose names cannot be files is refused
 varlink-accepts-wrong-link	src.root	io.dns_varlink.test.c-ares Varlink rejects malformed frames and picks the requested interface
 varlink-downgrades-nxdomain	src.root	io.dns_varlink.test.c-ares fallback distinguishes an absent Varlink method from a resolver refusal
-varlink-downgrades-partial-reply	src.root	io.dns_varlink.test.c-ares Varlink handles short stream completions and never downgrades partial replies
+varlink-downgrades-partial-reply	tests.properties.all	dns.test.DNS fallback requires auto mode and a disconnect before the first reply byte
 varlink-uses-down-link	src.root	io.dns_varlink.test.c-ares Varlink checks link state even when a down device still has an index
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again

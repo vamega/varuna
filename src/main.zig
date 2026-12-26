@@ -298,7 +298,7 @@ fn runDaemonWithBackend(
         });
         return err;
     };
-    if (use_cares) try initCaresDns(&session_manager, &dns_files.snapshot);
+    if (use_cares) try initLinuxDns(&session_manager, &dns_files.snapshot, cfg.network.dns);
     if (shared_el.dht_engine != null) {
         // The event loop asks these, now and whenever nobody answers any more.
         shared_el.dht_bootstrap_nodes = &varuna.dht.bootstrap.bootstrap_nodes;
@@ -449,16 +449,12 @@ const DhtState = struct {
 
 /// c-ares reads system DNS configuration when it opens a channel. Create both
 /// executors during startup so no request has to load that configuration.
-fn initCaresDns(session_manager: anytype, files: *const varuna.io.dns.files.Snapshot) !void {
+fn initLinuxDns(session_manager: anytype, files: *const varuna.io.dns.files.Snapshot, mode: varuna.io.dns.Mode) !void {
     const http = try session_manager.ensureTrackerExecutor();
     const udp = try session_manager.ensureUdpTrackerExecutor();
-    http.dns_resolver.useFiles(files);
-    udp.dns_resolver.useFiles(files);
-    if (comptime varuna.io.dns.backend_tag == .varlink) {
-        const address = varuna.io.dns.varlink.endpoint;
-        http.dns_resolver.preferVarlink(address);
-        udp.dns_resolver.preferVarlink(address);
-    }
+    const endpoint = varuna.io.dns.varlink.endpoint;
+    http.dns_resolver.configure(files, mode, endpoint);
+    udp.dns_resolver.configure(files, mode, endpoint);
 }
 
 /// Create the DHT persistence database, load persisted state, and create the

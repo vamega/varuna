@@ -20,7 +20,6 @@ test {
     _ = @import("bep52_torrents_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
     _ = @import("disk_failure_test.zig");
-    _ = @import("dns_custom_integration_test.zig");
     _ = @import("event_loop_health_test.zig");
     _ = @import("executor_lifetime_test.zig");
     _ = @import("io_backend_parity_test.zig");

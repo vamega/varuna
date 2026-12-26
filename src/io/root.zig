@@ -12,13 +12,6 @@ pub const data_files = @import("data_files.zig");
 pub const file_space = @import("file_space.zig");
 pub const bound_socket = @import("bound_socket.zig");
 pub const dns = @import("dns.zig");
-pub const dns_custom = struct {
-    pub const message = @import("dns_custom/message.zig");
-    pub const resolv_conf = @import("dns_custom/resolv_conf.zig");
-    pub const cache = @import("dns_custom/cache.zig");
-    pub const query = @import("dns_custom/query.zig");
-    pub const resolver = @import("dns_custom/resolver.zig");
-};
 pub const event_loop = @import("event_loop.zig");
 pub const io_interface = @import("io_interface.zig");
 pub const types = @import("types.zig");
@@ -83,13 +76,9 @@ test {
     _ = dns;
     _ = dns.files;
     _ = dns.varlink;
-    _ = dns_custom.message;
-    _ = dns_custom.resolv_conf;
-    _ = dns_custom.cache;
-    _ = dns_custom.query;
-    _ = dns_custom.resolver;
+    _ = @import("dns_resolv_conf.zig");
+    _ = @import("dns_cache.zig");
     _ = @import("dns_threadpool.zig");
-    // Only the c_ares and varlink builds import the translated c-ares header.
     if (dns.uses_cares) {
         _ = @import("dns_cares.zig");
         _ = @import("dns_cares_async_test.zig");

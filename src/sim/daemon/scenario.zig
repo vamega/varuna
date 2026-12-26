@@ -286,6 +286,13 @@ pub const Run = struct {
             self.entries[i] = alloc(Entry, self.torrents.len);
             @memset(self.entries[i], .{});
         }
+        // Keep numeric trackers in most runs. Other runs must resolve real
+        // names through c-ares before either kind of announce can work.
+        const named_trackers = w.seed % 4 == 0;
+        if (named_trackers) {
+            const server = w.addHost("dns", @import("hooks.zig").Hooks.dns_ip);
+            _ = w.bindUdp(server, 53, .{ .ctx = server, .onDatagram = answerDns });
+        }
         for (self.trackers, 0..) |*t, i| {
             t.* = tracker_mod.Tracker.create(w, i, .{
                 .ignore = if (quiet) 0 else r.uintLessThan(u8, 40),
@@ -322,9 +329,13 @@ pub const Run = struct {
             for (0..n) |k| {
                 const host = self.trackers[(first + k) % self.trackers.len].host;
                 const udp = r.uintLessThan(u8, 3) == 0;
-                urls.append(gpa, std.fmt.allocPrint(gpa, "{s}://{d}.{d}.{d}.{d}:{d}/announce", .{
-                    if (udp) "udp" else "http",                               host.ip[0], host.ip[1], host.ip[2], host.ip[3],
-                    if (udp) tracker_mod.udp_port else tracker_mod.http_port,
+                var buf: [64]u8 = undefined;
+                const name = if (named_trackers)
+                    std.fmt.bufPrint(&buf, "{s}.test", .{host.name}) catch @panic("OOM")
+                else
+                    std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}", .{ host.ip[0], host.ip[1], host.ip[2], host.ip[3] }) catch @panic("OOM");
+                urls.append(gpa, std.fmt.allocPrint(gpa, "{s}://{s}:{d}/announce", .{
+                    if (udp) "udp" else "http", name, if (udp) tracker_mod.udp_port else tracker_mod.http_port,
                 }) catch @panic("OOM")) catch @panic("OOM");
             }
             const names: content.Names = switch (r.uintLessThan(u8, 4)) {
@@ -1229,6 +1240,20 @@ pub const Run = struct {
                 self.world.fail("downloaded-again", "{s} asks for piece {d} of torrent {d}, which it had before it restarted", .{ d.host.name, piece, t.index }),
             else => {},
         }
+    }
+
+    fn answerDns(ctx: *anyopaque, from: net.Address, data: []const u8) void {
+        const server: *World.Host = @ptrCast(@alignCast(ctx));
+        if (data.len < 13 or data.len < 13 + @as(usize, data[12])) return;
+        const label = data[13..][0..data[12]];
+        const reply: varuna.sim.dns.Reply = for (run_state.trackers) |tracker| {
+            if (std.ascii.eqlIgnoreCase(label, tracker.host.name)) break .{ .address = tracker.host.ip };
+        } else .nx_domain;
+        var buf: [512]u8 = undefined;
+        const bytes = varuna.sim.dns.answer(&buf, data, reply) catch return;
+        const w = World.world;
+        w.count(.dns_questions);
+        w.sendDatagram(server, 53, from, bytes);
     }
 
     fn onAnnounce(a: tracker_mod.Announce) void {

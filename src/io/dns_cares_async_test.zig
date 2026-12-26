@@ -163,6 +163,30 @@ test "c-ares io_uring falls back to TCP when the UDP answer is truncated" {
     try testing.expect(tcp_answers > 0);
 }
 
+test "c-ares SimIO leaves no pending lookup when the timer cannot be submitted" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const SimResolver = cares.ResolverOf(SimIO);
+    // The socket takes the only slot. There is no room for its deadline.
+    var io = try SimIO.init(testing.allocator, .{ .pending_capacity = 1 });
+    defer io.deinit();
+    var resolver = try SimResolver.init(testing.allocator, &io, .{});
+    const drain = resolver.holdForDrain();
+    defer {
+        resolver.deinit(testing.allocator);
+        drain.wait();
+        io.checkAllReturned();
+    }
+    const result = try resolver.resolveAsync("no-timer.test.", 80, null, struct {
+        fn unexpected(_: ?*anyopaque, _: *SimResolver.ResolveJob, _: cares.ResolveResult) void {
+            @panic("callback after synchronous DNS failure");
+        }
+    }.unexpected);
+    try testing.expect(result == .failed and result.failed == error.DnsTimerSubmitFailed);
+    try io.advance(std.time.ns_per_s);
+    resolver.tick();
+    try testing.expectEqual(0, resolver.state.jobs_count);
+}
+
 test "c-ares closes resolver IO across simulated cancellation schedules" {
     const SimIO = @import("sim_io.zig").SimIO;
     const SimResolver = cares.ResolverOf(SimIO);
@@ -227,7 +251,7 @@ test "c-ares waits for the hosts snapshot and retires cached and pending answers
     var h: Harness = undefined;
     try h.init(null, 2000);
     defer h.deinit();
-    h.resolver.useFiles(&snapshot);
+    h.resolver.configure(&snapshot, .c_ares, @import("dns_varlink.zig").endpoint);
     var local: Outcome = .{};
     _ = try h.lookup("Hidden.Example.", &local);
     h.resolver.tick();
@@ -304,7 +328,7 @@ test "c-ares reload redirects a pending query and UDP retry to the replacement n
     const replacement = try Resolver.init(testing.allocator, &first.io, .{ .total_timeout_ms = 2500 });
     first.resolver.deinit(testing.allocator);
     first.resolver = replacement;
-    first.resolver.useFiles(&snapshot);
+    first.resolver.configure(&snapshot, .c_ares, @import("dns_varlink.zig").endpoint);
     var result: Outcome = .{};
     _ = try first.lookup("redirect.test.", &result);
     const until = clock.monotonicMs() + 1000;
@@ -362,21 +386,9 @@ const Packet = struct {
 
     fn answer(self: Packet, truncated: bool) !Packet {
         var response = self;
-        var end: usize = 12;
-        while (end < self.len and self.bytes[end] != 0) end += 1 + @as(usize, self.bytes[end]);
-        end += 5;
-        if (end > self.len) return error.InvalidQuestion;
-        const is_a = std.mem.readInt(u16, self.bytes[end - 4 ..][0..2], .big) == 1;
-        const has_answer = is_a and !truncated;
-        std.mem.writeInt(u16, response.bytes[2..4], if (truncated) 0x8380 else 0x8180, .big);
-        std.mem.writeInt(u16, response.bytes[6..8], @intFromBool(has_answer), .big);
-        @memset(response.bytes[8..12], 0);
-        if (has_answer) {
-            const record = [_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 } ++ answer_ip;
-            @memcpy(response.bytes[end..][0..record.len], &record);
-            end += record.len;
-        }
-        response.len = end;
+        const fixture = @import("../sim/dns.zig");
+        const reply = try fixture.answer(&response.bytes, self.bytes[0..self.len], if (truncated) .truncated else .{ .address = answer_ip });
+        response.len = reply.len;
         return response;
     }
 };
@@ -519,6 +531,52 @@ fn respondVarlink(h: *Harness, fd: posix.fd_t, response: []const u8, result: *Ou
 
 const native_reply = "{\"parameters\":{\"addresses\":[{\"family\":2,\"address\":[192,0,2,7]}]}}\x00";
 
+test "c-ares forced Varlink fails closed on service loss and retries the service on the next lookup" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const endpoint = try endpointFor(&tmp.sub_path);
+    const files: files_mod.Snapshot = .{ .ready = true };
+    var h: Harness = undefined;
+    try h.init(null, 1500);
+    defer h.deinit();
+    h.resolver.configure(&files, .varlink, endpoint);
+    var missing: Outcome = .{};
+    _ = try h.lookup("private.test", &missing);
+    const deadline = clock.monotonicMs() + 1000;
+    while (missing.calls == 0 and clock.monotonicMs() < deadline) {
+        try h.tick();
+        try testing.expect((try h.pop()) == null);
+    }
+    try testing.expectEqual(1, missing.calls);
+    try testing.expectEqual(error.VarlinkUnavailable, missing.result.failed);
+
+    const listener = try listenVarlink(endpoint);
+    defer posix.close(listener);
+    var recovered: Outcome = .{};
+    _ = try h.lookup("private.test", &recovered);
+    const client = try readVarlink(&h, listener, "private.test", null);
+    defer posix.close(client);
+    try respondVarlink(&h, client, native_reply, &recovered);
+    try recovered.expectIp();
+}
+
+test "c-ares forced direct skips a listening Varlink service" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const endpoint = try endpointFor(&tmp.sub_path);
+    const listener = try listenVarlink(endpoint);
+    defer posix.close(listener);
+    const files: files_mod.Snapshot = .{ .ready = true };
+    var h: Harness = undefined;
+    try h.init(null, 1500);
+    defer h.deinit();
+    h.resolver.configure(&files, .c_ares, endpoint);
+    var direct: Outcome = .{};
+    _ = try h.lookup("direct.test", &direct);
+    try h.answerFor(&direct, "direct", .{ 127, 0, 0, 1 });
+    try testing.expectError(error.WouldBlock, posix.accept(listener, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC));
+}
+
 test "c-ares fallback probes Varlink again after an outage even for a cached name" {
     var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();
@@ -528,8 +586,7 @@ test "c-ares fallback probes Varlink again after an outage even for a cached nam
     try h.init(null, 2500);
     defer h.deinit();
     h.resolver.state.config.clock = .simAtSecs(100);
-    h.resolver.useFiles(&files);
-    h.resolver.preferVarlink(endpoint);
+    h.resolver.configure(&files, .auto, endpoint);
     var first: Outcome = .{};
     _ = try h.lookup("outage.test", &first);
     try h.answerFor(&first, "outage", .{ 127, 0, 0, 1 });
@@ -557,8 +614,7 @@ test "c-ares Varlink scopes the original name and keeps negative and refused loo
     var h: Harness = undefined;
     try h.init(&source, 2000);
     defer h.deinit();
-    h.resolver.useFiles(&files);
-    h.resolver.preferVarlink(endpoint);
+    h.resolver.configure(&files, .auto, endpoint);
     for ([_][]const u8{
         "{\"error\":\"io.systemd.Resolve.DNSError\",\"parameters\":{\"rcode\":3}}\x00",
         "{\"error\":\"io.systemd.Resolve.DNSSECValidationFailed\"}\x00",
@@ -592,8 +648,7 @@ test "c-ares Varlink drops pending work on hosts reload, timeout, source switch 
     try h.init(&source, 2000);
     defer h.deinit();
     h.resolver.state.config.clock = .simAtSecs(100);
-    h.resolver.useFiles(&files);
-    h.resolver.preferVarlink(endpoint);
+    h.resolver.configure(&files, .auto, endpoint);
     var out: [5]Outcome = @splat(.{});
     var hosts = "192.0.2.7 first.test\n".*;
     for ([_][]const u8{ "first.test", "expired.test", "old.test", "cancel.test", "shutdown.test" }, 0..) |name, i| {
@@ -646,8 +701,7 @@ test "c-ares stops pending Varlink requests and cannot retry through a missing d
     var h: Harness = undefined;
     try h.init(&source, 2000);
     defer h.deinit();
-    h.resolver.useFiles(&files);
-    h.resolver.preferVarlink(endpoint);
+    h.resolver.configure(&files, .auto, endpoint);
 
     var first: Outcome = .{};
     _ = try h.lookup("pending.test", &first);
@@ -685,8 +739,7 @@ test "c-ares fallback keeps an explicit source IP even when Varlink is listening
     var h: Harness = undefined;
     try h.init(&source, 2000);
     defer h.deinit();
-    h.resolver.useFiles(&files);
-    h.resolver.preferVarlink(endpoint);
+    h.resolver.configure(&files, .auto, endpoint);
     var out: Outcome = .{};
     _ = try h.lookup("bound.test.", &out);
     try h.answerFor(&out, "bound", .{ 127, 0, 0, 2 });
@@ -719,8 +772,7 @@ test "c-ares Varlink cancellation drains even when a socket callback runs inline
             drain.wait();
             testing.expectEqual(0, io.open_fds.count()) catch @panic("Varlink socket escaped cancellation");
         }
-        resolver.useFiles(&files);
-        resolver.preferVarlink(@import("dns_varlink.zig").endpoint);
+        resolver.configure(&files, .auto, @import("dns_varlink.zig").endpoint);
         const result = try resolver.resolveAsync("private.test", 443, null, Sink.unexpected);
         try testing.expect(result == .pending);
         for (0..seed) |_| try io.tick(0);

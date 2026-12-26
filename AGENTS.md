@@ -50,7 +50,7 @@ Use `mise` for pinned tools in `mise.toml`:
 
 Required local setup:
 - SQLite dev package: `libsqlite3-dev` on Ubuntu/Debian
-- c-ares dev package (`libc-ares-dev`) for `-Dcares=system` with `-Ddns=c_ares` or `-Ddns=varlink`
+- c-ares dev package (`libc-ares-dev`) for `-Dcares=system` with the Linux resolver
 - BoringSSL package when using `-Dtls=system_boringssl`; otherwise initialize `vendor/boringssl`
 - Nix default dev shell (`nix develop`) includes the normal build/test harness tools: SQLite, c-ares, BoringSSL, liburing, opentracker, Python, curl, diffutils (`cmp`), pkg-config, and git
 - Nix terminal client dev shell (`nix develop .#tui`) adds `rsvg-convert` and fonts for pictures of `varuna-tui`
@@ -58,6 +58,7 @@ Required local setup:
 - local Linux/io_uring docs for substantial kernel work: `man-db`, `manpages`, `manpages-dev`, `manpages-posix`, `manpages-posix-dev`, `liburing-dev`
 - git submodules initialized with `git submodule update --init`
 - `vendor/boringssl` and `vendor/c-ares` initialized for default bundled builds, or use the system-link build flags with matching system packages
+- the whole-daemon simulator, including `zig build test` on Linux, uses `vendor/c-ares` for virtual time and randomness even with `-Dcares=system`
 - do not add checked-in `libsqlite3.so` symlinks; use system SQLite from the distro/Nix dev shell or pass Zig `--search-prefix`
 
 ### Build speed and disk use
@@ -199,7 +200,7 @@ Allowed daemon exceptions (background threads only):
 - `uname` for runtime probing
 - sd_notify (`src/daemon/systemd.zig`) -- one-shot AF_UNIX `connect`/`write` to the `$NOTIFY_SOCKET` for `READY=1` / `STOPPING=1`. Best-effort startup/shutdown notification, not on any hot path.
 
-With `-Ddns=c_ares` or `-Ddns=varlink` (the Linux default), the daemon initializes both c-ares channels before the
+With `-Ddns=linux` (the Linux default), the daemon initializes both c-ares channels before the
 event loop runs. Only channel initialization may read system resolver
 configuration directly. Live reads of `/etc/hosts` and `/etc/resolv.conf`
 use the shared IO backend.
@@ -213,6 +214,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Runtime DNS and simulation checks](progress-reports/2026-12-25-runtime-dns.md) - Linux resolver policies, simulated DNS servers and mutation tests
 - [First cleanup and library checks](progress-reports/2026-12-25-first-cleanup.md) - shared tests, peer properties, SHA-1, c-ares and HTTP parsers
 - [HTTP parsing with llhttp](progress-reports/2026-12-25-llhttp.md) - strict request and response framing, limits and tests
 - [docs/io-uring-syscalls.md](docs/io-uring-syscalls.md) - syscall reference and current io_uring coverage

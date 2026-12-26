@@ -66,6 +66,13 @@ Simulated by `World` and `WorldIO`:
   resume database. This finds deadlocks, not data races.
 - **Network:** segments are delayed and cut, connects fail or get no answer,
   hosts go silent, datagrams are lost, repeated and reordered.
+- **DNS** uses the daemon's c-ares adapter. One in four seeds uses named
+  trackers and a virtual server. The short suite requires DNS questions.
+  The simulator builds its own copy of `vendor/c-ares`, even when the
+  daemon uses a system library. Its clock and random bytes come from the
+  simulated world, so retries use virtual time and replay compares complete
+  packets, including transaction IDs and EDNS cookies. These hooks are
+  private to the simulator. Loopback tests also cover TCP fallback.
 - **Disk:** written pages reach the durable layer only by a sync. A power cut
   keeps a random part of the rest. A disk has 64 MiB and can be full. It, or one
   file on it, can fail at random, always, only when it syncs, be read-only or be

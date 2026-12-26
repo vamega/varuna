@@ -267,11 +267,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// Where all sockets are bound, also those for DNS as far as the
             /// backend can. Borrowed.
             source: ?*bound_socket.Source = null,
-            /// Resolver override for c-ares and custom DNS used by deterministic tests.
+            /// Nameserver override for c-ares tests and simulations.
             /// Production callers leave this null to read `/etc/resolv.conf`.
             dns_servers: ?[]const net.Address = null,
-            /// Custom-DNS-only deterministic transaction-id override for tests.
-            dns_test_txid_override: ?u16 = null,
         };
 
         const RequestSlot = struct {
@@ -832,7 +830,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         fn asyncDnsComplete(
             userdata: ?*anyopaque,
             dns_job: *DnsJob,
-            result: dns_mod.dns_custom.resolver.ResolveResult,
+            result: dns_mod.ResolveResult,
         ) void {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             // A slot that gives up destroys its job, so the job has a slot.

@@ -36,7 +36,6 @@ const left_out = [_]LeftOut{
         "test-delete-job",
         "test-dht",
         "test-dht-krpc-buggify",
-        "test-dns-custom",
         "test-epoll-mmap-io",
         "test-epoll-posix-io",
         "test-event-loop",
@@ -200,7 +199,7 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.zigBuild("macos-types", &.{ "check-all", "-Dtarget=aarch64-macos", "-Dtls=none" });
     try list.zigBuild("epoll-posix-types", &.{ "check-all", "-Dio=epoll_posix" });
     try list.zigBuild("epoll-mmap-types", &.{ "check-all", "-Dio=epoll_mmap" });
-    try list.zigBuild("options-types", &.{ "check-all", "-Ddns=custom", "-Dcrypto=stdlib", "-Dtls=none" });
+    try list.zigBuild("options-types", &.{ "check-all", "-Ddns=linux", "-Dcrypto=stdlib", "-Dtls=none" });
     try list.zigBuild("test-dns-cares", &.{ "test-dns-cares", "-Ddns=c_ares", "-Dcares=system" });
     try list.zigBuild("threadpool-types", &.{ "check-all", "-Ddns=threadpool" });
     try list.zigBuild("varlink-types", &.{ "check-all", "-Ddns=varlink", "-Dcares=system" });

@@ -16,7 +16,8 @@ const Source = bound_socket.Source;
 const EventLoop = varuna.io.event_loop.EventLoopOf(SimIO);
 const HttpExecutor = EventLoop.HttpExecutor;
 const UdpExecutor = EventLoop.UdpTrackerExecutor;
-const Query = varuna.io.dns_custom.query.QueryOf(SimIO);
+const dns = varuna.io.dns;
+const Resolver = if (dns.uses_cares) dns.cares_async.ResolverOf(SimIO) else void;
 const peer_handler = varuna.io.peer_handler;
 const testing = std.testing;
 const a = testing.allocator;
@@ -33,11 +34,10 @@ const World = struct {
     torrent: varuna.io.event_loop.TorrentId,
     http: *HttpExecutor,
     udp: *UdpExecutor,
-    query: ?*Query = null,
+    resolver: ?Resolver = null,
     now: i64 = 1_000_000,
     results: std.ArrayList(anyerror) = .empty,
     listening: ifc.Completion = .{},
-    server: [1]net.Address = undefined,
 
     fn init(self: *World, source: Source) !void {
         self.* = .{
@@ -67,7 +67,11 @@ const World = struct {
     }
 
     fn deinit(self: *World) void {
-        if (self.query) |query| query.destroy();
+        if (dns.uses_cares) if (self.resolver) |*resolver| {
+            const drain = resolver.holdForDrain();
+            resolver.deinit(a);
+            drain.wait();
+        };
         self.el.stopTcpListener();
         self.el.stopUtpListener();
         self.el.http_executor = null;
@@ -91,6 +95,7 @@ const World = struct {
             for (0..20) |_| {
                 try self.el.io.advance(std.time.ns_per_ms);
                 try self.el.tick();
+                if (dns.uses_cares) if (self.resolver) |*resolver| resolver.tick();
             }
         }
     }
@@ -117,9 +122,10 @@ const World = struct {
                 _ = try self.udp.submit(job);
             },
             .dns => {
-                self.server = .{remote};
-                self.query = try .create(a, &self.el.io);
-                try self.query.?.start(.{ .host = "name.test", .qtype = .a, .servers = &self.server, .source = &self.el.source, .txid = 1 }, self, queryEnded);
+                if (comptime !dns.uses_cares) return;
+                self.resolver = try Resolver.init(a, &self.el.io, .{ .servers = &.{remote}, .source = &self.el.source });
+                const result = try self.resolver.?.resolveAsync("name.test.", 80, self, queryEnded);
+                if (result == .failed) ended(self, result.failed);
             },
         }
     }
@@ -132,7 +138,8 @@ const World = struct {
         ended(context, result.err);
     }
 
-    fn queryEnded(context: ?*anyopaque, _: *Query, result: varuna.io.dns_custom.query.QueryResult) void {
+    fn queryEnded(context: ?*anyopaque, query: *Resolver.ResolveJob, result: dns.cares_async.ResolveResult) void {
+        query.destroy();
         ended(context.?, if (result == .failed) result.failed else null);
     }
 
@@ -169,6 +176,7 @@ const World = struct {
 test "every kind of connection leaves from the address and the interface of the user" {
     for ([_]Source{ .{}, try .init(null, vpn), try .init("wg0", null), try .init("wg0", vpn) }) |source| {
         for (std.enums.values(World.Kind)) |kind| {
+            if (kind == .dns and !dns.uses_cares) continue;
             errdefer std.debug.print("{t} with {f}\n", .{ kind, source });
             var w: World = undefined;
             try w.init(source);
@@ -407,6 +415,7 @@ test "nothing is sent to the family that the address does not have" {
         .{ "::1", mapped },
     }) |case| {
         for (std.enums.values(World.Kind)) |kind| {
+            if (kind == .dns and !dns.uses_cares) continue;
             errdefer std.debug.print("{t} from {s} to {f}\n", .{ kind, case[0], case[1] });
             // The executors take a name, and `redial` starts with a good peer.
             if (!case[1].eql(far6) and kind != .peer and kind != .metadata) continue;
@@ -420,7 +429,8 @@ test "nothing is sent to the family that the address does not have" {
             }
             switch (kind) {
                 .redialed_peer, .metadata => {},
-                .peer, .dns => try testing.expectEqual(error.BindAddressFamily, refused.?),
+                .peer => try testing.expectEqual(error.BindAddressFamily, refused.?),
+                .dns => try testing.expectEqualSlices(anyerror, &.{error.DnsResolutionFailed}, w.results.items),
                 .http, .udp_tracker => try testing.expectEqualSlices(anyerror, &.{error.BindAddressFamily}, w.results.items),
             }
             // Nothing is wrong with the address.
@@ -463,7 +473,7 @@ test "without the VPN nothing leaves the daemon, and afterwards everything works
         try testing.expect(try w.el.enqueuePeerCandidate(far, w.torrent, .tracker));
         try w.run(120);
         try testing.expectEqual(0, try w.connections(far.getPort()));
-        try testing.expectEqualSlices(anyerror, &.{ reason, reason, reason }, w.results.items);
+        try testing.expectEqualSlices(anyerror, if (dns.uses_cares) &.{ reason, reason, reason } else &.{ reason, reason }, w.results.items);
         try testing.expectEqual(reason, w.el.source.trouble.?);
         try testing.expect(w.el.listen_fd < 0 and w.el.udp_fd < 0);
         // The peer must not wait for its turn after failures that were ours.

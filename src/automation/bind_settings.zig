@@ -730,7 +730,7 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
     // service absent. Both paths must send real, device-bound DNS packets.
     var listener: ?posix.fd_t = null;
     defer if (listener) |server| posix.close(server);
-    if (dns_backend == .varlink and shell.fileExists(resolved_socket)) {
+    if (!system_dns and shell.fileExists(resolved_socket)) {
         const path = try shell.path(&.{ dir, "resolved" });
         const addr = try net.Address.initUnix(path);
         const server = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
@@ -738,6 +738,21 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
         try posix.bind(server, &addr.any, addr.getOsSockLen());
         try posix.listen(server, 16);
         try mountOver(path, resolved_socket);
+    }
+    if (!system_dns) {
+        // This very same binary must skip even a listening native service.
+        var direct: Daemon = try .create(shell, dir, "direct", .{ .device = "vpn0" });
+        direct.config.dns = "c_ares";
+        try direct.start();
+        defer direct.process.stop();
+        try direct.addBatchAt("direct.test", "192.0.2.9", "[2001:db8::9]");
+        try expectVpnPackets(fd, home, vpn, true);
+        direct.process.stop();
+        if (listener) |server| {
+            var poll = [_]std.posix.pollfd{.{ .fd = server, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&poll, 0) != 0) return error.UnexpectedVarlinkRequest;
+        }
+        daemon.config.dns = "auto";
     }
     try daemon.start();
     defer daemon.process.stop();
@@ -749,7 +764,7 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
         posix.close(server);
         listener = null;
     }
-    try expectVpnPackets(fd, home, vpn);
+    try expectVpnPackets(fd, home, vpn, !system_dns);
     // Leave unanswered DNS and tracker requests in flight across both kinds
     // of failure. Submit fresh names too, before the periodic device check.
     try shell.exec(&.{ "ip", "link", "set", "vpn0", "down" }, .{});
@@ -759,7 +774,7 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
     try daemon.waitForLog(trouble, 1);
     try daemon.addBatchAt("waiting.test", "192.0.2.13", "[2001:db8::13]");
     try daemon.waitForLog("waiting.test", 1);
-    try expectVpnPackets(fd, home, null);
+    try expectVpnPackets(fd, home, null, !system_dns);
 
     try neighbour.connect("vpn0", 2);
     try routes(shell, "vpn0", 2);
@@ -767,9 +782,22 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
     if (replacement == vpn) return error.InterfaceIndexReused;
     try daemon.waitForLog(recovery, 1);
     try daemon.addBatchAt("after.test", "192.0.2.14", "[2001:db8::14]");
-    try expectVpnPackets(fd, home, replacement);
+    try expectVpnPackets(fd, home, replacement, !system_dns);
     daemon.process.stop();
-    try expectVpnPackets(fd, home, null);
+    try expectVpnPackets(fd, home, null, !system_dns);
+
+    if (!system_dns) {
+        // With the native service gone, numeric trackers still work but
+        // even a DNS packet on the selected interface would be a downgrade.
+        var strict: Daemon = try .create(shell, dir, "strict", .{ .device = "vpn0" });
+        strict.config.dns = "varlink";
+        try strict.start();
+        defer strict.process.stop();
+        try strict.addBatchAt("private.test", "192.0.2.15", "[2001:db8::15]");
+        try expectVpnPackets(fd, home, replacement, false);
+        strict.process.stop();
+        try expectVpnPackets(fd, home, null, false);
+    }
 }
 
 fn expectNativeLookup(server: posix.fd_t, vpn: i32) !void {
@@ -809,12 +837,12 @@ fn linkNumber(shell: *Shell, name: []const u8) !i32 {
 
 /// Drain the capture on every transition. With a selected index, also wait
 /// for positive evidence that the daemon is making real requests on it.
-fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32) !void {
+fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool) !void {
     const linux = std.os.linux;
     const deadline = Shell.nowSeconds() + 15;
     const Packet = enum { dns, tcp4, udp4, tcp6, udp6 };
     var missing: std.EnumSet(Packet) = .full;
-    if (system_dns) missing.remove(.dns);
+    if (!allow_dns) missing.remove(.dns);
     while (true) {
         var buf: [128]u8 = undefined;
         var from: linux.sockaddr.ll = undefined;
@@ -825,7 +853,7 @@ fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32) !void {
             .AGAIN => {
                 if (vpn == null) return;
                 if (missing.count() == 0) {
-                    std.debug.print("saw IPv4 and IPv6 TCP and UDP on vpn0 (index {d}), DNS {s}\n", .{ vpn.?, if (system_dns) "disabled" else "on vpn0" });
+                    std.debug.print("saw IPv4 and IPv6 TCP and UDP on vpn0 (index {d}), DNS {s}\n", .{ vpn.?, if (allow_dns) "on vpn0" else "disabled" });
                     return;
                 }
                 if (Shell.nowSeconds() >= deadline) {
@@ -850,7 +878,7 @@ fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32) !void {
         const header: usize = if (v6) 40 else @as(usize, buf[0] & 15) * 4;
         if (n < header + 4) return error.ShortPacket;
         const dest = std.mem.readInt(u16, buf[header + 2 ..][0..2], .big);
-        if (from.ifindex == home or (system_dns and dest == 53)) {
+        if (from.ifindex == home or (!allow_dns and dest == 53)) {
             std.debug.print("traffic escaped on interface {d}: protocol {d}, port {d}\n", .{ from.ifindex, proto, dest });
             return error.TrafficLeaked;
         }
