@@ -32,6 +32,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Measure direct TCP receives with header lookahead](../progress-reports/2026-12-26-receive-lookahead.md)
 
+[Share uTP DATA packets through send completion](../progress-reports/2026-12-26-shared-utp.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with

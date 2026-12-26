@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Share uTP DATA packets through send completion](progress-reports/2026-12-26-shared-utp.md). Direct UDP sends and retransmission now use the same packet storage.
+
 - [Measure direct TCP receives with header lookahead](progress-reports/2026-12-26-receive-lookahead.md). The second trial removes a copy but costs CPU on both piece sizes. Keep the buffered path.
 
 - [Cancel rechecks before destroying the hasher](progress-reports/2026-12-26-recheck-shutdown.md). Shutdown rejects new checks and drains canceled reads safely.

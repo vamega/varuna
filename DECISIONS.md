@@ -15,6 +15,10 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Share uTP DATA packets through send completion
+
+Build each outgoing DATA packet in the retransmit pool. A direct send holds the packet and its original listener until completion. Keep a separate copy for a queued or relayed datagram. This removes two copies on the common path with no clear change in transfer speed. See the [report](progress-reports/2026-12-26-shared-utp.md).
+
 ### 2026-12-26 Cancel rechecks before destroying the hasher
 
 Retire the producers of hash work before freeing the worker pool. Recheck callbacks hold their own hasher pointer and can run on a later backend tick. See the [report](progress-reports/2026-12-26-recheck-shutdown.md).

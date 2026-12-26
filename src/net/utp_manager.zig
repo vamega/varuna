@@ -41,6 +41,23 @@ pub const UtpManager = struct {
     settings: utp.UtpSettings = .{},
     packet_pool: UtpPacketPool,
 
+    // A detached listener can still have datagrams in the kernel. Only
+    // heap managers owned by the event loop use this reference count.
+    owners: usize = 1,
+
+    pub fn retainSend(self: *UtpManager, handle: utp.UtpPacketHandle) void {
+        self.packet_pool.retainSend(handle);
+        self.owners += 1;
+    }
+
+    pub fn release(self: *UtpManager) void {
+        self.owners -= 1;
+        if (self.owners != 0) return;
+        const allocator = self.allocator;
+        self.deinit();
+        allocator.destroy(self);
+    }
+
     const accept_queue_size: u16 = 128;
 
     pub fn init(allocator: std.mem.Allocator) UtpManager {
@@ -272,6 +289,7 @@ pub const UtpManager = struct {
                 out[count] = .{
                     .slot = slot,
                     .data = entry.data,
+                    .handle = entry.handle,
                     .remote = sock.remote_addr,
                 };
                 count += 1;
@@ -443,6 +461,7 @@ pub const UtpManager = struct {
 
 /// Result of collectRetransmits: a packet that needs re-sending.
 pub const RetransmitResult = struct {
+    handle: utp.UtpPacketHandle,
     slot: u16,
     data: []u8,
     remote: net.Address,

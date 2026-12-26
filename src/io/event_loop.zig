@@ -158,6 +158,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const utp_send_slot_count: usize = 64;
 
         pub const UtpSendSlot = struct {
+            manager: ?*utp_mgr.UtpManager = null,
+            packet: utp_mod.UtpPacketHandle = undefined,
             data: [1500 + proxy_mod.max_udp_header]u8 = undefined,
             len: usize = 0,
             remote: net.Address = undefined,
@@ -965,10 +967,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             for (self.announce_results.items) |result| self.allocator.free(result.peers);
             self.announce_results.deinit(self.allocator);
             // Clean up uTP resources
-            if (self.utp_manager) |mgr| {
-                mgr.deinit();
-                self.allocator.destroy(mgr);
-            }
+            if (self.utp_manager) |mgr| mgr.release();
             self.utp_send_queue.deinit(self.allocator);
             self.timer_callbacks.deinit(self.allocator);
 
@@ -2068,7 +2067,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const fd = try self.openUtpListener(&self.source, self.port);
             errdefer self.io.closeSocket(fd);
             const mgr = try self.createUtpManager();
-            errdefer self.destroyUtpManager(mgr);
+            errdefer mgr.release();
             try self.useUtpListener(fd, mgr);
         }
 
@@ -2099,11 +2098,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.utp_preallocate_packet_pool,
             );
             return mgr;
-        }
-
-        fn destroyUtpManager(self: *Self, mgr: *utp_mgr.UtpManager) void {
-            mgr.deinit();
-            self.allocator.destroy(mgr);
         }
 
         fn useUtpListener(self: *Self, fd: posix.fd_t, mgr: *utp_mgr.UtpManager) !void {
@@ -2147,7 +2141,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             if (self.utp_manager) |mgr| {
-                self.destroyUtpManager(mgr);
+                mgr.release();
                 self.utp_manager = null;
             }
             log.info("uTP listener stopped", .{});
@@ -2242,7 +2236,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const wants_udp = self.udp_supported() and (transport.incoming_utp or (new_dht orelse dht_enabled) or (had_udp and transport.outgoing_utp));
             const mgr = if (wants_udp) try self.createUtpManager() else null;
             var mgr_installed = false;
-            defer if (!mgr_installed) if (mgr) |unowned| self.destroyUtpManager(unowned);
+            defer if (!mgr_installed) if (mgr) |unowned| unowned.release();
 
             var retired = port == self.port;
             errdefer if (retired) {

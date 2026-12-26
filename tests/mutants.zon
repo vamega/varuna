@@ -21,6 +21,30 @@
         .new = "const h = self.hasher",
     },
     .{
+        .name = "utp-cancel-loses-packet",
+        .file = "src/io/utp_handler.zig",
+        .old = "releaseUtpSendSlot(self, maybe_slot_idx);",
+        .new = "if (err == error.OperationCanceled) self.utp_send_slots[maybe_slot_idx.?].manager = null;\n    releaseUtpSendSlot(self, maybe_slot_idx);",
+    },
+    .{
+        .name = "utp-queue-drops-shared-packets",
+        .file = "src/io/utp_handler.zig",
+        .old = "error.UtpSendSlotsFull => queueUtpPacket(self, data, remote),",
+        .new = "error.UtpSendSlotsFull => if (packet == null) queueUtpPacket(self, data, remote),",
+    },
+    .{
+        .name = "utp-send-owns-no-packet",
+        .file = "src/io/utp_handler.zig",
+        .old = "const share = packet != null and relay == null;",
+        .new = "const share = packet != null and relay == null and data.len == 0;",
+    },
+    .{
+        .name = "utp-rewrites-active-header",
+        .file = "src/net/utp.zig",
+        .old = "if (self.packet_pool.?.isShared(pkt.handle.?)) continue;",
+        .new = "",
+    },
+    .{
         .name = "hash-results-overwritten",
         .file = "src/io/hasher.zig",
         .old = "self.writing ^= 1;",
