@@ -230,6 +230,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md)
 - [Async memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md)
 - [Allocation handoff](progress-reports/2026-12-26-handoff.md)
+- [Runtime metrics](docs/metrics.md) and [implementation notes](progress-reports/2026-12-26-runtime-metrics.md) - local support reports, Prometheus scraping, CPU and memory pressure
 - [Complete transfer memory and locality work](progress-reports/2026-12-26-transfer-completion.md)
 - [Measure kernel send zero-copy for TCP piece batches](progress-reports/2026-12-26-sendmsg-zc.md)
 - [Share uTP DATA packets through send completion](progress-reports/2026-12-26-shared-utp.md)

@@ -46,6 +46,25 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 compares five release transfers against the exact main baseline. Peak RSS rose
 0.59–0.84 MiB; throughput did not regress in the sampled workload. Host load
 differed between runs, so repeat before claiming a CPU or throughput gain.
+## Runtime metrics
+
+See [runtime metrics](../docs/metrics.md) for a local report, Prometheus
+configuration and interpretation. Measure repeated authenticated scrapes
+with the same collection fixture as `sync_stats_live`.
+
+```sh
+zig build perf-workload -Doptimize=fast -Dtls=system_boringssl -- metrics --iterations=50000 --torrents=1 --peers=1
+zig-out/bin/varuna-perf metrics --iterations=50000 --torrents=10000 --peers=1 --scale=10000
+zig-out/bin/varuna-perf piece_buffer_cycle --iterations=1500000
+zig-out/bin/varuna-perf seed_plaintext_burst --iterations=10000 --scale=8
+```
+
+The timer covers session authentication, counter reads, Linux CPU and
+peak RSS, rendering and request arena reset. It excludes startup, HTTP
+transport and the asynchronous procfs read. Check parent allocations and
+divide elapsed nanoseconds by iterations. Compare `piece_buffer_cycle`
+and `seed_plaintext_burst` with an uninstrumented build for hot-path cost.
+See [results](../progress-reports/2026-12-26-runtime-metrics.md).
 
 ## Logging costs
 
