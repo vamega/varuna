@@ -158,9 +158,6 @@ pub const Counter = enum {
     utp_between_daemons,
     utp_lost,
     shutdowns,
-    /// Exits with no operation of a tracker request in flight. Only these are
-    /// checked for leaks.
-    clean_exits,
 };
 
 const Event = struct {

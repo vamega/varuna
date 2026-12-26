@@ -18,6 +18,8 @@ connections to the addresses returned before and after a restart. The
 capture spans both a disconnect and a refused connection. Hosts without
 a Varlink socket to mount over exercise service absence in this check.
 The virtual tests run independently of the host service.
+The restart scenario also exposed a [tracker shutdown leak](2026-12-25-tracker-shutdown.md)
+after successful name resolution.
 
 With `dns-forced-varlink-leaks` injected, seed 376 reported `dns-leaked`
 and the Linux capture caught a UDP packet to port 53 on the VPN. Even

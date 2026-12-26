@@ -605,7 +605,12 @@ pub const UtpSocket = struct {
     /// Mark bytes as packetized into uTP DATA packets.
     pub fn consumePendingSend(self: *UtpSocket, amount: usize) void {
         self.pending_send_offset += @min(amount, self.pendingSendSlice().len);
-        self.compactPendingSend();
+        // A drain only advances the cursor. Reclaim a partial prefix on
+        // the next append, when the space could actually be used.
+        if (self.pending_send_offset == self.pending_send.items.len) {
+            self.pending_send.clearRetainingCapacity();
+            self.pending_send_offset = 0;
+        }
     }
 
     pub fn hasPendingSend(self: *const UtpSocket) bool {
@@ -1075,11 +1080,6 @@ pub const UtpSocket = struct {
 
     fn compactPendingSend(self: *UtpSocket) void {
         if (self.pending_send_offset == 0) return;
-        if (self.pending_send_offset >= self.pending_send.items.len) {
-            self.pending_send.clearRetainingCapacity();
-            self.pending_send_offset = 0;
-            return;
-        }
         if (self.pending_send_offset < 64 * 1024 and self.pending_send_offset * 2 < self.pending_send.items.len) {
             return;
         }
@@ -2808,4 +2808,19 @@ test "uTP stream packet respects both pending bytes and the current window" {
     sock.may_probe = true;
     try std.testing.expectEqual(1, sock.prepareDataPacket(9, 7).?.payload_len);
     try std.testing.expectEqual(1, sock.seq_nr);
+}
+
+test "uTP drains by cursor and reclaims space on the next append" {
+    var sock: UtpSocket = .{ .allocator = std.testing.allocator };
+    defer sock.deinit();
+    _ = try sock.queueSendBytes("abcde");
+    sock.consumePendingSend(3);
+    try std.testing.expectEqual(3, sock.pending_send_offset);
+    try std.testing.expectEqualStrings("de", sock.pendingSendSlice());
+    _ = try sock.queueSendBytes("fg");
+    try std.testing.expectEqual(0, sock.pending_send_offset);
+    try std.testing.expectEqualStrings("defg", sock.pendingSendSlice());
+    sock.consumePendingSend(100);
+    try std.testing.expectEqual(0, sock.pending_send.items.len);
+    try std.testing.expect(!sock.hasPendingSend());
 }

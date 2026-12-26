@@ -159,6 +159,18 @@
         .new = "if (host.len",
     },
     .{
+        .name = "tracker-shutdown-skips-http",
+        .file = "src/io/http_executor.zig",
+        .old = "while (self.hasPending()) self.io.tick(1) catch break;",
+        .new = "",
+    },
+    .{
+        .name = "tracker-shutdown-skips-udp",
+        .file = "src/tracker/udp_executor.zig",
+        .old = "while (self.hasPending()) self.io.tick(1) catch break;",
+        .new = "",
+    },
+    .{
         .name = "dns-missing-timer",
         .file = "src/io/dns_cares_async.zig",
         .old = "if (item.result == null) item.result = .{ .failed = error.DnsTimerSubmitFailed };",
@@ -4172,5 +4184,11 @@
         .file = "src/net/utp.zig",
         .old = "@min(pending, self.availablePayloadWindow())",
         .new = "@min(pending, max_payload)",
+    },
+    .{
+        .name = "utp-drain-discards-tail",
+        .file = "src/net/utp.zig",
+        .old = "if (self.pending_send_offset == self.pending_send.items.len) {",
+        .new = "if (self.pending_send_offset != 0) {",
     },
 }
