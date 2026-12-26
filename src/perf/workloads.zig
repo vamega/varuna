@@ -96,6 +96,7 @@ pub const Scenario = enum {
     session_load,
     sync_delta,
     sync_stats_live,
+    metrics,
     tick_sparse_torrents,
     peer_churn,
     utp_outbound_burst,
@@ -140,7 +141,7 @@ pub fn run(
         .mse_responder_prep => runMseResponderPrep(allocator, alloc_counter, iterations, config),
         .session_load => runSessionLoad(allocator, alloc_counter, iterations),
         .sync_delta => runSyncDelta(allocator, alloc_counter, iterations, config),
-        .sync_stats_live => runSyncStatsLive(allocator, alloc_counter, iterations, config),
+        .sync_stats_live, .metrics => runLiveCollection(allocator, alloc_counter, iterations, config, scenario),
         .tick_sparse_torrents => runTickSparseTorrents(allocator, alloc_counter, iterations, config),
         .peer_churn => runPeerChurn(allocator, alloc_counter, iterations, config),
         .utp_outbound_burst => runUtpOutboundBurst(allocator, alloc_counter, iterations, config),
@@ -1653,11 +1654,45 @@ fn runSyncDelta(
     return makeResult("sync_delta", iterations, &timer, checksum, alloc_counter);
 }
 
-fn runSyncStatsLive(
+/// Session lookup, resource counters and text rendering on an existing
+/// collection. Exclude HTTP transport and the asynchronous procfs refresh.
+fn runMetrics(allocator: std.mem.Allocator, counter: *CountingAllocator, iterations: usize, manager: *SessionManager) !Result {
+    const el = manager.shared_event_loop.?;
+    var handler = varuna.rpc.handlers.ApiHandler{
+        .session_manager = manager,
+        .sync_state = sync_mod.SyncState.init(allocator),
+        .peer_sync_state = sync_mod.PeerSyncState.init(allocator),
+        .started_at = el.clock.now(),
+    };
+    defer handler.sync_state.deinit();
+    defer handler.peer_sync_state.deinit();
+    const sid = handler.session_store.createSession(&el.random);
+    const request = rpc_server.Request{ .method = "GET", .path = "/metrics", .cookie_sid = &sid };
+    const api = try allocator.create(rpc_server.ApiServer);
+    defer allocator.destroy(api);
+    api.* = .{ .io = &el.io, .allocator = allocator };
+    el.api_server = api;
+    defer el.api_server = null;
+    var arena = try rpc_scratch.TieredArena.init(allocator, rpc_server.request_arena_slab, rpc_server.request_arena_capacity);
+    defer arena.deinit();
+    counter.stats = .{};
+    var timer = try BenchTimer.start();
+    var checksum: u64 = 0;
+    for (0..iterations) |_| {
+        const report = handler.handle(arena.allocator(), request);
+        if (report.status != 200 or report.body.len == 0) return error.InvalidMetrics;
+        checksum +%= report.body.len;
+        arena.reset();
+    }
+    return makeResult("metrics", iterations, &timer, checksum, counter);
+}
+
+fn runLiveCollection(
     allocator: std.mem.Allocator,
     alloc_counter: *CountingAllocator,
     iterations: usize,
     config: Config,
+    scenario: Scenario,
 ) !Result {
     var event_loop = try EventLoop.initBare(allocator, 0);
     defer event_loop.deinit();
@@ -1734,6 +1769,8 @@ fn runSyncStatsLive(
             active_peer_count += 1;
         }
     }
+
+    if (scenario == .metrics) return runMetrics(allocator, alloc_counter, iterations, &manager);
 
     const warm_stats = try manager.getAllStats(allocator);
     defer allocator.free(warm_stats);
