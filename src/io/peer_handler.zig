@@ -12,6 +12,8 @@ const SocketSetupAfter = @import("event_loop.zig").SocketSetupAfter;
 const SocketSetupStage = @import("event_loop.zig").SocketSetupStage;
 const io_interface = @import("io_interface.zig");
 const bound_socket = @import("bound_socket.zig");
+const proxy_tls = @import("proxy_tls.zig");
+const proxy_mod = @import("proxy.zig");
 const peer_policy = @import("peer_policy.zig");
 const peer_steps = @import("peer_steps.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
@@ -258,8 +260,9 @@ fn finishPeerSocketSetup(self: anytype, slot: u16) void {
 fn submitPeerConnect(self: anytype, slot: u16) void {
     const peer = &self.peers[slot];
     peer.connect_pending = true;
+    if (self.proxy != null) self.peer_times[slot].last_activity = self.clock.now();
     self.io.connect(
-        .{ .fd = peer.fd, .addr = peer.address, .deadline_ns = self.peer_connect_timeout_ns },
+        .{ .fd = peer.fd, .addr = self.proxyEndpoint(peer.address), .deadline_ns = self.peer_connect_timeout_ns },
         &peer.connect_completion,
         self,
         peerConnectCompleteFor(@TypeOf(self.*)),
@@ -385,14 +388,59 @@ pub fn peerConnectCompleteFor(comptime EL: type) io_interface.Callback {
             const peer: *Peer = @fieldParentPtr("connect_completion", completion);
             const offset = @intFromPtr(peer) - @intFromPtr(self.peers.ptr);
             const slot: u16 = @intCast(offset / @sizeOf(Peer));
-            const ok = switch (result) {
-                .connect => |r| if (r) |_| true else |_| false,
-                else => false,
-            };
-            handleConnectResult(self, slot, if (ok) 0 else -1);
+            if (peer.state == .connecting and self.proxy != null) {
+                advanceProxy(self, slot, result);
+            } else {
+                const ok = switch (result) {
+                    .connect => |r| if (r) |_| true else |_| false,
+                    else => false,
+                };
+                handleConnectResult(self, slot, if (ok) 0 else -1);
+            }
             return .disarm;
         }
     }.cb;
+}
+
+fn advanceProxy(self: anytype, slot: u16, result: io_interface.Result) void {
+    const peer = &self.peers[slot];
+    const handshake = peer.proxy_handshake orelse handshake: {
+        const new = self.allocator.create(proxy_mod.Handshake) catch {
+            handleConnectResult(self, slot, -1);
+            return;
+        };
+        new.* = .{};
+        peer.proxy_handshake = new;
+        break :handshake new;
+    };
+    const proxy = self.proxy.?;
+    const callback = peerConnectCompleteFor(@TypeOf(self.*));
+    if (proxy.mode == .https and peer.proxy_tls == null) {
+        proxy_tls.startTunnel(self.allocator, &self.io, &peer.proxy_tls, peer.fd, proxy, &peer.connect_completion, self, callback, result) catch |err| {
+            log.debug("TLS to peer proxy failed: {t}", .{err});
+            handleConnectResult(self, slot, -1);
+        };
+        return;
+    }
+    const outcome = handshake.advance(
+        proxy_tls.transport(&self.io, peer.proxy_tls),
+        proxy,
+        peer.fd,
+        .connect,
+        .{ .ip = peer.address },
+        &peer.connect_completion,
+        self,
+        callback,
+        result,
+    ) catch |err| {
+        log.debug("proxy connect to peer {f} failed: {t}", .{ peer.address, err });
+        handleConnectResult(self, slot, -1);
+        return;
+    };
+    if (outcome == .pending) return;
+    peer.proxy_handshake = null;
+    self.allocator.destroy(handshake);
+    handleConnectResult(self, slot, 0);
 }
 
 fn handleConnectResult(self: anytype, slot: u16, res: i32) void {
@@ -448,7 +496,7 @@ pub fn submitUntrackedSend(self: anytype, slot: u16, bytes: []const u8) !void {
     peer.untracked_unsent = bytes;
     peer.untracked_send_pending = true;
     peer.send_pending = true;
-    self.io.send(
+    proxy_tls.transport(&self.io, peer.proxy_tls).send(
         .{ .fd = peer.fd, .buf = bytes },
         &peer.send_completion,
         self,
@@ -464,7 +512,7 @@ pub fn submitPeerRecv(self: anytype, slot: u16, buf: []u8) !void {
     const peer = &self.peers[slot];
     peer.recv_pending = true;
     errdefer peer.recv_pending = false;
-    try self.io.recv(
+    try proxy_tls.transport(&self.io, peer.proxy_tls).recv(
         .{ .fd = peer.fd, .buf = buf },
         &peer.recv_completion,
         self,
@@ -899,6 +947,11 @@ pub fn redial(self: anytype, slot: u16) void {
         peer.mse_responder = null;
     }
 
+    if (peer.proxy_tls) |tunnel| {
+        peer.proxy_tls = null;
+        tunnel.release();
+    }
+
     // Reset peer state for reconnect
     peer.state = .connecting;
     peer.crypto = mse.PeerCrypto.plaintext;
@@ -912,7 +965,7 @@ pub fn redial(self: anytype, slot: u16) void {
         &self.io,
         &self.source,
         &peer.opening,
-        .{ .connect_tcp = address },
+        .{ .connect_tcp = self.proxyEndpoint(address) },
         &peer.connect_completion,
         self,
         peerSocketCompleteFor(@TypeOf(self.*)),

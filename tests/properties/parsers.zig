@@ -328,3 +328,40 @@ test "DNS Varlink never returns a different link and preserves every address oct
         }
     }.property);
 }
+
+test "SOCKS5 UDP preserves its endpoint and payload and rejects fragments" {
+    const proxy = varuna.io.proxy;
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const use_name = try tc.draw(gen.booleans());
+            const port = try tc.draw(gen.integers(u16, .{}));
+            const fragment = try tc.draw(gen.integers(u8, .{ .min = 1 }));
+            const data = try tc.draw(inputs.Text{});
+            try harness.call(tc, 0, check, .{ tc, use_name, port, fragment, data });
+        }
+
+        fn check(_: Allocator, tc: *TestCase, use_name: bool, port: u16, fragment: u8, data: []const u8) !void {
+            const target = try proxy.Destination.fromHost(if (use_name) "tracker.example" else "2001:db8::1", port);
+            var packet: [proxy.max_udp_header + 16]u8 = undefined;
+            const len = try proxy.udpHeader(&packet, target);
+            const payload = data[0..@min(data.len, 16)];
+            @memcpy(packet[len..][0..payload.len], payload);
+
+            for (0..len) |prefix| {
+                const parsed = proxy.unwrapDatagram(packet[0..prefix]);
+                try tc.expectEqual(true, parsed == error.InvalidProxyDatagram or parsed == error.InvalidProxyAddress);
+            }
+
+            const result = try proxy.unwrapDatagram(packet[0 .. len + payload.len]);
+            try tc.expectEqual(port, result.source.getPort());
+            try tc.expectEqualSlices(u8, payload, result.data);
+            if (use_name) {
+                try tc.expectEqualSlices(u8, target.name.host, result.source.name.host);
+            } else {
+                try tc.expectEqual(true, target.ip.eql(result.source.ip));
+            }
+            packet[2] = fragment;
+            try tc.expectEqual(true, proxy.unwrapDatagram(packet[0 .. len + payload.len]) == error.InvalidProxyDatagram);
+        }
+    }.property);
+}

@@ -1279,3 +1279,271 @@ test "a request without an answer does not cost other torrents theirs" {
         for (0..100) |_| try io.advance(std.time.ns_per_s);
     }
 }
+
+fn proxyListener(io: *SimIO) !posix.fd_t {
+    const listener = try boundSocket(io, posix.SOCK.STREAM);
+    errdefer io.closeSocket(listener);
+    var wait = Wait{};
+    var completion = Completion{};
+    try io.listen(.{ .fd = listener }, &completion, &wait, Wait.callback);
+    try (try wait.finish(io)).listen;
+    return listener;
+}
+
+fn awaitProxyOp(io: *SimIO, completion: *Completion, wait: *Wait) !ifc.Result {
+    for (0..100) |_| {
+        try io.advance(std.time.ns_per_ms);
+        if (wait.result) |result| return result;
+    }
+    var cancel = Completion{};
+    var canceled = Wait{};
+    try io.cancel(.{ .target = completion }, &cancel, &canceled, Wait.callback);
+    _ = try canceled.finish(io);
+    return wait.finish(io);
+}
+
+fn acceptProxy(io: *SimIO, listener: posix.fd_t) !posix.fd_t {
+    var wait = Wait{};
+    var completion = Completion{};
+    try io.accept(.{ .fd = listener }, &completion, &wait, Wait.callback);
+    return (try (try awaitProxyOp(io, &completion, &wait)).accept).fd;
+}
+
+fn expectProxyBytes(io: *SimIO, fd: posix.fd_t, expected: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    var read: usize = 0;
+    while (read < expected.len) {
+        var wait = Wait{};
+        var completion = Completion{};
+        try io.recv(.{ .fd = fd, .buf = buf[read..expected.len] }, &completion, &wait, Wait.callback);
+        const n = try (try awaitProxyOp(io, &completion, &wait)).recv;
+        if (n == 0) return error.EndOfStream;
+        read += n;
+    }
+    try testing.expectEqualSlices(u8, expected, buf[0..read]);
+}
+
+fn writeProxyBytes(io: *SimIO, fd: posix.fd_t, data: []const u8) !void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        var wait = Wait{};
+        var completion = Completion{};
+        try io.send(.{ .fd = fd, .buf = data[sent..] }, &completion, &wait, Wait.callback);
+        const n = try (try awaitProxyOp(io, &completion, &wait)).send;
+        if (n == 0) return error.EndOfStream;
+        sent += n;
+    }
+}
+
+test "SOCKS5 sends HTTP destination names to an authenticated proxy" {
+    const a = testing.allocator;
+    var io = try SimIO.init(a, .{ .seed = 1 });
+    defer io.deinit();
+    const listener = try proxyListener(&io);
+    defer io.closeSocket(listener);
+    const executor = try HttpExecutor.create(a, &io, .{ .proxy = .{
+        .mode = .socks5,
+        .endpoint = io.localAddress(listener).?,
+        .username = "user",
+        .password = "pass",
+    } });
+    defer executor.destroy();
+    var ok: Counter = .{};
+    try submitTo(executor, &ok, "tracker.test", 80);
+    executor.tick();
+
+    const fd = try acceptProxy(&io, listener);
+    defer io.closeSocket(fd);
+    try expectProxyBytes(&io, fd, "\x05\x01\x02");
+    try writeProxyBytes(&io, fd, "\x05");
+    try writeProxyBytes(&io, fd, "\x02");
+    try expectProxyBytes(&io, fd, "\x01\x04user\x04pass");
+    try writeProxyBytes(&io, fd, "\x01\x00");
+    try expectProxyBytes(&io, fd, "\x05\x01\x00\x03\x0ctracker.test\x00\x50");
+    try writeProxyBytes(&io, fd, "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00");
+    try expectProxyBytes(&io, fd, "GET /x HTTP/1.1\r\n");
+    try writeProxyBytes(&io, fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    for (0..100) |_| {
+        try io.advance(std.time.ns_per_ms);
+        if (ok.answered + ok.failed != 0) break;
+    }
+    try testing.expectEqual(1, ok.answered);
+}
+
+fn readRelayPacket(io: *SimIO, fd: posix.fd_t, sender: *net.Address, buf: []u8) ![]const u8 {
+    var wait = Wait{};
+    var completion = Completion{};
+    var iov = [_]posix.iovec{.{ .base = buf.ptr, .len = buf.len }};
+    var msg = std.mem.zeroes(posix.msghdr);
+    msg.name = @ptrCast(sender);
+    msg.namelen = @sizeOf(net.Address);
+    msg.iov = &iov;
+    msg.iovlen = 1;
+    try io.recvmsg(.{ .fd = fd, .msg = &msg }, &completion, &wait, Wait.callback);
+    return buf[0..try (try awaitProxyOp(io, &completion, &wait)).recvmsg];
+}
+
+fn writeRelayPacket(io: *SimIO, fd: posix.fd_t, client: *net.Address, bytes: []const u8) !void {
+    var wait = Wait{};
+    var completion = Completion{};
+    var iov = [_]posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+    var msg = std.mem.zeroes(posix.msghdr_const);
+    msg.name = @ptrCast(client);
+    msg.namelen = client.getOsSockLen();
+    msg.iov = &iov;
+    msg.iovlen = 1;
+    try io.sendmsg(.{ .fd = fd, .msg = &msg }, &completion, &wait, Wait.callback);
+    try testing.expectEqual(bytes.len, try (try awaitProxyOp(io, &completion, &wait)).sendmsg);
+}
+
+test "SOCKS5 relays a named UDP tracker and fails closed when the control socket closes" {
+    const a = testing.allocator;
+    var io = try SimIO.init(a, .{ .seed = 1 });
+    defer io.deinit();
+    const listener = try proxyListener(&io);
+    defer io.closeSocket(listener);
+    const udp = try boundSocket(&io, posix.SOCK.DGRAM);
+    defer io.closeSocket(udp);
+    var random = Random.simRandom(1);
+    const executor = try UdpExecutor.create(a, &io, &random, .{ .proxy = .{
+        .mode = .socks5,
+        .endpoint = io.localAddress(listener).?,
+    } });
+    defer executor.destroy();
+    const proxy = varuna.io.proxy;
+
+    for ([_]bool{ false, true }) |close_early| {
+        var counter: Counter = .{};
+        try submitTo(executor, &counter, "tracker.test", 80);
+        executor.tick();
+        var control = try acceptProxy(&io, listener);
+        defer if (control >= 0) io.closeSocket(control);
+        try expectProxyBytes(&io, control, "\x05\x01\x00");
+        try writeProxyBytes(&io, control, "\x05\x00");
+        try expectProxyBytes(&io, control, "\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00");
+        var reply = "\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00".*;
+        std.mem.writeInt(u16, reply[8..10], io.localAddress(udp).?.getPort(), .big);
+        try writeProxyBytes(&io, control, &reply);
+
+        var sender: net.Address = undefined;
+        var request: [512]u8 = undefined;
+        const request_bytes = try readRelayPacket(&io, udp, &sender, &request);
+        const connect = try proxy.unwrapDatagram(request_bytes);
+        try testing.expectEqualStrings("tracker.test", connect.source.name.host);
+        try testing.expectEqual(80, connect.source.name.port);
+        try testing.expectEqual(16, connect.data.len);
+        if (close_early) {
+            io.closeSocket(control);
+            control = -1;
+        } else {
+            var response: [64]u8 = undefined;
+            const header = try proxy.udpHeader(&response, .{ .ip = .initIp4(.{ 192, 0, 2, 1 }, 80) });
+            const body = response[header..];
+            body[0..4].* = @splat(0);
+            body[4..8].* = connect.data[12..16].*;
+            body[8..16].* = @splat(1);
+            try writeRelayPacket(&io, udp, &sender, response[0 .. header + 16]);
+
+            const announce = try proxy.unwrapDatagram(try readRelayPacket(&io, udp, &sender, &request));
+            try testing.expectEqual(98, announce.data.len);
+            body[0..4].* = .{ 0, 0, 0, 1 };
+            body[4..8].* = announce.data[12..16].*;
+            body[8..20].* = @splat(0);
+            try writeRelayPacket(&io, udp, &sender, response[0 .. header + 20]);
+        }
+        for (0..100) |_| {
+            try io.advance(std.time.ns_per_ms);
+            if (counter.answered + counter.failed != 0) break;
+        }
+        try testing.expectEqual(@intFromBool(!close_early), counter.answered);
+        try testing.expectEqual(@intFromBool(close_early), counter.failed);
+    }
+}
+
+test "HTTP CONNECT carries the destination name and keeps credentials on the proxy hop" {
+    const a = testing.allocator;
+    var io = try SimIO.init(a, .{ .seed = 1 });
+    defer io.deinit();
+    const listener = try proxyListener(&io);
+    defer io.closeSocket(listener);
+    const executor = try HttpExecutor.create(a, &io, .{ .proxy = .{
+        .mode = .http,
+        .endpoint = io.localAddress(listener).?,
+        .username = "user",
+        .password = "pass",
+    } });
+    defer executor.destroy();
+    var ok: Counter = .{};
+    try submitTo(executor, &ok, "tracker.test", 80);
+    executor.tick();
+
+    const fd = try acceptProxy(&io, listener);
+    defer io.closeSocket(fd);
+    try expectProxyBytes(&io, fd, "CONNECT tracker.test:80 HTTP/1.1\r\nHost: tracker.test:80\r\n" ++
+        "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n");
+    try writeProxyBytes(&io, fd, "HTTP/1.1 200 Connection established\r\n\r\n");
+
+    var request: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (!std.mem.endsWith(u8, request[0..len], "\r\n\r\n")) {
+        var wait = Wait{};
+        var completion = Completion{};
+        try io.recv(.{ .fd = fd, .buf = request[len..] }, &completion, &wait, Wait.callback);
+        const n = try (try awaitProxyOp(&io, &completion, &wait)).recv;
+        if (n == 0) return error.EndOfStream;
+        len += n;
+    }
+    try testing.expect(std.mem.startsWith(u8, request[0..len], "GET /x HTTP/1.1\r\n"));
+    try testing.expect(std.mem.indexOf(u8, request[0..len], "Proxy-Authorization") == null);
+    try writeProxyBytes(&io, fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    for (0..100) |_| {
+        try io.advance(std.time.ns_per_ms);
+        if (ok.answered + ok.failed != 0) break;
+    }
+    try testing.expectEqual(1, ok.answered);
+}
+
+test "SOCKS5 rejection never falls back to a reachable direct UDP tracker" {
+    const a = testing.allocator;
+    var io = try SimIO.init(a, .{ .seed = 1 });
+    defer io.deinit();
+    const listener = try proxyListener(&io);
+    defer io.closeSocket(listener);
+    var tracker = UdpRejection{};
+    var servers = Servers{
+        .io = &io,
+        .allocator = a,
+        .rng = .init(1),
+        .reliable = true,
+        .udp_tracker = &tracker,
+    };
+    try servers.start();
+    defer {
+        servers.stop();
+        for (0..10) |_| io.advance(std.time.ns_per_ms) catch unreachable;
+        servers.deinit();
+    }
+    var random = Random.simRandom(1);
+    const executor = try UdpExecutor.create(a, &io, &random, .{ .proxy = .{
+        .mode = .socks5,
+        .endpoint = io.localAddress(listener).?,
+    } });
+    defer executor.destroy();
+    var failed: Counter = .{};
+    try submitTo(executor, &failed, "127.0.0.1", servers.udp_port);
+    executor.tick();
+
+    const fd = try acceptProxy(&io, listener);
+    defer io.closeSocket(fd);
+    try expectProxyBytes(&io, fd, "\x05\x01\x00");
+    try writeProxyBytes(&io, fd, "\x05\x00");
+    try expectProxyBytes(&io, fd, "\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00");
+    try writeProxyBytes(&io, fd, "\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00");
+    for (0..100) |_| {
+        try io.advance(std.time.ns_per_ms);
+        if (failed.answered + failed.failed != 0) break;
+    }
+    try testing.expectEqual(1, failed.failed);
+    try testing.expectEqual(0, tracker.connects);
+    try testing.expectEqual(0, tracker.attempts);
+}

@@ -217,6 +217,8 @@ pub const Peer = struct {
     // MSE/PE (BEP 6) encryption state
     crypto: mse.PeerCrypto = mse.PeerCrypto.plaintext,
     // Async MSE handshake state (heap-allocated, freed on completion/disconnect)
+    proxy_tls: ?*@import("proxy_tls.zig").Tunnel = null,
+    proxy_handshake: ?*@import("proxy.zig").Handshake = null,
     mse_initiator: ?*mse.MseInitiatorHandshake = null,
     mse_responder: ?*mse.MseResponderHandshake = null,
     mse_known_hashes: ?[]const [20]u8 = null,

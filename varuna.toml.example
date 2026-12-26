@@ -45,6 +45,14 @@
 # bind_device = "wg0"
 # bind_address = "10.8.0.2"
 
+# Proxy for outbound torrent traffic. Use a literal IPv4 or bracketed IPv6
+# endpoint. socks5 and socks5h both resolve destinations at the proxy.
+# See docs/proxy.md for HTTP(S), UDP relay, and certificate settings.
+# proxy = "socks5h://192.0.2.10:1080"
+# proxy_username = "user"
+# proxy_password = "password"
+# proxy_tls_name = "proxy.example" # HTTPS proxy certificate name and SNI
+
 # Listen port for incoming peer connections. `port_min` is an older alias.
 port = 6881
 

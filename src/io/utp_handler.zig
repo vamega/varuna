@@ -1,3 +1,4 @@
+const proxy_mod = @import("proxy.zig");
 const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -44,7 +45,7 @@ fn submitUtpRecvSlot(self: anytype, slot_idx: u16) !void {
     // Set up iovec pointing to the recv buffer
     slot.iov[0] = .{
         .base = &slot.data,
-        .len = slot.data.len,
+        .len = if (self.proxy == null) 1500 else slot.data.len,
     };
 
     // Initialize the source address storage (large enough for IPv4 and IPv6).
@@ -113,23 +114,30 @@ fn findUtpRecvSlotByCompletion(self: anytype, completion: *io_interface.Completi
 
 /// Submit a SENDMSG SQE to send a uTP packet over UDP.
 pub fn submitUtpSend(self: anytype, data: []const u8, remote: net.Address) !void {
+    return submitDatagram(self, data, .{ .ip = remote });
+}
+
+pub fn submitDatagram(self: anytype, data: []const u8, destination: proxy_mod.Destination) !void {
     if (self.udp_fd < 0) return;
+    const relay = if (self.proxy != null) self.proxy_udp.relay orelse return error.ProxyUdpNotReady else null;
+    const remote = relay orelse destination.ip;
     const slot_idx = acquireUtpSendSlot(self) orelse return error.UtpSendSlotsFull;
     const slot = &self.utp_send_slots[slot_idx];
     slot.active = true;
     errdefer slot.active = false;
 
     // Copy data into send buffer
-    const len = @min(data.len, slot.data.len);
-    slot.len = len;
+    const len = @min(data.len, 1500);
+    const header_len = if (relay != null) try proxy_mod.udpHeader(&slot.data, destination) else 0;
+    slot.len = header_len + len;
     slot.remote = remote;
-    @memcpy(slot.data[0..len], data[0..len]);
+    @memcpy(slot.data[header_len..][0..len], data[0..len]);
 
     // Set up iovec
     // Need to cast the const buffer pointer to iovec_const
     slot.iov[0] = .{
         .base = @ptrCast(&slot.data),
-        .len = len,
+        .len = slot.len,
     };
 
     slot.original_family = remote.any.family;
@@ -328,7 +336,16 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
     // so DHT and uTP code can treat them uniformly.
     const remote = normalizeMappedAddr(slot.addr);
 
-    handleDatagram(self, data, remote);
+    if (self.proxy != null) {
+        const relay = self.proxy_udp.relay orelse return;
+        if (!remote.eql(normalizeMappedAddr(relay))) return;
+        if (slot.msg.flags & posix.MSG.TRUNC != 0) return;
+        const datagram = proxy_mod.unwrapDatagram(data) catch return;
+        if (datagram.source != .ip or datagram.data.len == 0 or datagram.data.len > 1500) return;
+        handleDatagram(self, datagram.data, normalizeMappedAddr(datagram.source.ip));
+    } else {
+        handleDatagram(self, data, remote);
+    }
 }
 
 pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void {
@@ -416,12 +433,13 @@ fn handleUtpSendError(self: anytype, maybe_slot_idx: ?u16, err: anyerror) void {
 }
 
 fn shouldDropUdpPacket(self: anytype, remote: net.Address) bool {
-    return (self.udp_ipv6_unreachable and remote.any.family == posix.AF.INET6) or
-        self.source.trouble != null or !self.source.mayReach(remote);
+    if (self.source.trouble != null) return true;
+    if (self.proxy != null) return self.proxy_udp.relay == null;
+    return (self.udp_ipv6_unreachable and remote.any.family == posix.AF.INET6) or !self.source.mayReach(remote);
 }
 
 fn rememberUdpSendError(self: anytype, err: anyerror, original_family: posix.sa_family_t) void {
-    if (err != error.NetworkUnreachable) return;
+    if (self.proxy != null or err != error.NetworkUnreachable) return;
     if (original_family != posix.AF.INET6) return;
     if (!self.udp_ipv6_unreachable) {
         log.warn("IPv6 UDP route unreachable; suppressing further IPv6 DHT/uTP sends", .{});
@@ -717,6 +735,7 @@ pub fn redial(self: anytype, peer_slot: u16) void {
 
 /// Start a connection. Returns its slot.
 pub fn dial(self: anytype, address: net.Address) !u16 {
+    if (self.proxy != null and self.proxy_udp.relay == null) return error.ProxyUdpNotReady;
     const mgr = self.utp_manager orelse return error.NoUtpManager;
     const connection = try mgr.connect(&self.random, address, self.clock.nowUs32());
     utpSendPacket(self, &connection.syn_packet, address);

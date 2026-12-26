@@ -1,3 +1,5 @@
+const proxy_tls = @import("proxy_tls.zig");
+const proxy_mod = @import("proxy.zig");
 const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
@@ -84,6 +86,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         max_response_size: usize,
 
         source: ?*bound_socket.Source = null,
+        proxy: ?proxy_mod.Proxy = null,
         dns_resolver: DnsResolver,
         pool: ConnectionPool = .{},
 
@@ -267,6 +270,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// Where all sockets are bound, also those for DNS as far as the
             /// backend can. Borrowed.
             source: ?*bound_socket.Source = null,
+            proxy: ?proxy_mod.Proxy = null,
             /// Nameserver override for c-ares tests and simulations.
             /// Production callers leave this null to read `/etc/resolv.conf`.
             dns_servers: ?[]const net.Address = null,
@@ -312,6 +316,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// completion is sufficient.
             completion: io_interface.Completion = .{},
             opening: bound_socket.Opening = .{},
+            proxy_tls: ?*proxy_tls.Tunnel = null,
+            proxy_handshake: proxy_mod.Handshake = .{},
             /// The backend holds `completion` and the buffer of its operation.
             op_in_flight: bool = false,
 
@@ -348,6 +354,10 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 if (self.tls_stream) |*tls| {
                     tls.deinit();
                     self.tls_stream = null;
+                }
+                if (self.proxy_tls) |tunnel| {
+                    tunnel.release();
+                    self.proxy_tls = null;
                 }
                 self.send_buf.deinit(allocator);
                 self.send_buf = std.ArrayList(u8).empty;
@@ -485,6 +495,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .queue = .{ .limit = config.max_per_host },
                 .max_response_size = config.max_response_size,
                 .source = config.source,
+                .proxy = config.proxy,
                 .dns_resolver = try dns_mod.initExecutorResolver(IO, allocator, io, config),
                 .slots = undefined,
             };
@@ -759,6 +770,11 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         fn resolveAndConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             const host = slot.job.hostSlice();
             slot.state = .dns_resolving;
+            if (self.proxy) |proxy| {
+                slot.address = proxy.endpoint;
+                self.startConnect(slot, slot_idx);
+                return;
+            }
             if (comptime use_async_dns) return self.startAsyncDnsResolve(slot, slot_idx, host);
 
             const result = self.dns_resolver.resolveAsync(host, slot.parsed.port, self.dns_event_fd) catch {
@@ -889,6 +905,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         fn startConnect(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.state = .connecting;
+            slot.proxy_handshake = .{};
             if (self.refusesLocal(slot, slot_idx)) return;
             // Submit async socket creation -- httpSocketComplete will chain the connect.
             slot.op_in_flight = true;
@@ -910,7 +927,15 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         /// Judged by the address that we connect to, because a public server
         /// controls the names that it uses. Ends the request if it is true.
         fn refusesLocal(self: *Self, slot: *RequestSlot, slot_idx: u16) bool {
-            if (!slot.job.no_local or !address_mod.isLocal(&slot.address)) return false;
+            if (!slot.job.no_local) return false;
+            const target = if (self.proxy != null)
+                net.Address.parseIp(slot.job.hostSlice(), slot.parsed.port) catch {
+                    self.completeSlot(slot_idx, .{ .err = error.ProxyRedirectAddressUnverified });
+                    return true;
+                }
+            else
+                slot.address;
+            if (!address_mod.isLocal(&target)) return false;
             log.warn("{s} is not contacted: a public server has sent us there, but it is {f}", .{ slot.job.hostSlice(), slot.address });
             self.completeSlot(slot_idx, .{ .err = error.RedirectToLocalNetwork });
             return true;
@@ -975,7 +1000,38 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             if (!self.opFinished(slot)) return .disarm;
             const slot_idx = self.slotIndex(slot);
 
-            switch (result) {
+            if (self.proxy) |proxy| {
+                if (proxy.mode == .https and slot.proxy_tls == null) {
+                    proxy_tls.startTunnel(self.allocator, self.io, &slot.proxy_tls, slot.fd, proxy, &slot.completion, self, httpConnectComplete, result) catch |err| {
+                        self.completeSlot(slot_idx, .{ .err = err });
+                        return .disarm;
+                    };
+                    slot.op_in_flight = true;
+                    return .disarm;
+                }
+                const destination = proxy_mod.Destination.fromHost(slot.job.hostSlice(), slot.parsed.port) catch |err| {
+                    self.completeSlot(slot_idx, .{ .err = err });
+                    return .disarm;
+                };
+                const outcome = slot.proxy_handshake.advance(
+                    proxy_tls.transport(self.io, slot.proxy_tls),
+                    proxy,
+                    slot.fd,
+                    .connect,
+                    destination,
+                    &slot.completion,
+                    self,
+                    httpConnectComplete,
+                    result,
+                ) catch |err| {
+                    self.completeSlot(slot_idx, .{ .err = err });
+                    return .disarm;
+                };
+                if (outcome == .pending) {
+                    slot.op_in_flight = true;
+                    return .disarm;
+                }
+            } else switch (result) {
                 .connect => |r| r catch |err| {
                     // The resolved IP appears wrong/dead. Drop the cache entry
                     // so the next attempt re-resolves through DNS instead of
@@ -1007,7 +1063,12 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 return;
             }
 
-            slot.tls_stream = TlsStream.init(self.allocator, slot.job.hostSlice()) catch {
+            const host = slot.job.hostSlice();
+            const stream = if (self.proxy) |proxy|
+                if (proxy.trust) |trust| trust.verifiedStream(host) else error.ProxyTlsTrustUnavailable
+            else
+                TlsStream.init(self.allocator, host);
+            slot.tls_stream = stream catch {
                 self.completeSlot(slot_idx, .{ .err = error.TlsInitFailed });
                 return;
             };
@@ -1078,7 +1139,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         fn submitTlsSend(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.op_in_flight = true;
-            self.io.send(
+            proxy_tls.transport(self.io, slot.proxy_tls).send(
                 .{ .fd = slot.fd, .buf = slot.tls_send_buf[slot.tls_send_offset..slot.tls_send_len] },
                 &slot.completion,
                 self,
@@ -1143,7 +1204,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         fn submitSend(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             const remaining = slot.send_buf.items[slot.send_offset..];
             slot.op_in_flight = true;
-            self.io.send(
+            proxy_tls.transport(self.io, slot.proxy_tls).send(
                 .{ .fd = slot.fd, .buf = remaining },
                 &slot.completion,
                 self,
@@ -1237,7 +1298,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         fn submitRecv(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             slot.op_in_flight = true;
-            self.io.recv(
+            proxy_tls.transport(self.io, slot.proxy_tls).recv(
                 .{ .fd = slot.fd, .buf = &slot.recv_tmp },
                 &slot.completion,
                 self,
@@ -1454,7 +1515,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             // Return connection (and, for HTTPS, the established TLS stream)
             // to the pool before completing the slot.
-            if (reusable and slot.fd >= 0) {
+            if (reusable and slot.fd >= 0 and slot.proxy_tls == null) {
                 const tls_stream = if (slot.parsed.is_https) blk: {
                     const tls = slot.tls_stream orelse break :blk null;
                     slot.tls_stream = null;
@@ -1496,9 +1557,13 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             errdefer self.allocator.free(url);
             const to = http.parseUrl(url) catch return error.InvalidRedirect;
             job.redirect_url = url;
-            if (!address_mod.isLocal(&slot.address)) job.no_local = true;
             const from = &slot.parsed;
             const same_server = to.port == from.port and to.is_https == from.is_https and std.ascii.eqlIgnoreCase(to.host, from.host);
+            const origin = if (self.proxy == null)
+                slot.address
+            else
+                net.Address.parseIp(slot.job.hostSlice(), slot.parsed.port) catch null;
+            if (origin == null or !address_mod.isLocal(&origin.?)) job.no_local = true;
             if (!same_server) job.cookie_len = 0;
             // The body goes along with 307 and 308 only. That is what those are for.
             const status = slot.parser.status();

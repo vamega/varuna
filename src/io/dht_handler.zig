@@ -1,3 +1,4 @@
+const proxy_mod = @import("proxy.zig");
 const std = @import("std");
 const net = @import("net_compat");
 const log = std.log.scoped(.event_loop);
@@ -18,7 +19,7 @@ pub fn handleDhtRecv(self: anytype, data: []const u8, sender: net.Address) void 
 /// Periodic DHT tick. Called from the event loop's main tick().
 pub fn dhtTick(self: anytype) void {
     const engine = self.dht_engine orelse return;
-    if (self.source.trouble != null) {
+    if (self.source.trouble != null or (self.proxy != null and self.proxy_udp.relay == null)) {
         // The nodes would only seem to be silent. Ask as soon as we can.
         engine.ask_bootstrap_at = 0;
         return;
@@ -37,11 +38,25 @@ pub fn dhtTick(self: anytype) void {
 /// Without nodes that answer, find the addresses of the bootstrap nodes. The
 /// executor of UDP trackers does that, so the event loop does not wait for DNS.
 fn askBootstrapNodes(self: anytype, engine: *DhtEngine, now: i64) void {
-    const executor = self.udp_tracker_executor orelse return;
     if (self.draining or self.dht_bootstrap_nodes.len == 0 or !engine.needsBootstrapNodes(now)) return;
     log.info("DHT: nobody answers, asking the bootstrap nodes", .{});
     // There may have been no network when it was found unreachable.
     self.udp_ipv6_unreachable = false;
+    if (self.proxy != null) {
+        for (self.dht_bootstrap_nodes) |node| {
+            const target = proxy_mod.Destination.fromHost(node.host, node.port) catch continue;
+            if (target == .ip) {
+                engine.addBootstrapNodes(&.{target.ip});
+                continue;
+            }
+            var buf: [512]u8 = undefined;
+            const len = engine.makeProxiedBootstrapPing(node.port, &buf) catch continue;
+            utp_handler.submitDatagram(self, buf[0..len], target) catch |err|
+                log.debug("DHT: cannot send a proxied bootstrap ping to {s}: {t}", .{ node.host, err });
+        }
+        return;
+    }
+    const executor = self.udp_tracker_executor orelse return;
     for (self.dht_bootstrap_nodes) |node| {
         var job = @TypeOf(executor.*).Job{
             .context = self,

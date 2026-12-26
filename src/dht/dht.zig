@@ -83,6 +83,7 @@ const PendingQuery = struct {
     transaction_id: u16,
     target_id: NodeId, // node we queried
     target_addr: net.Address,
+    proxy_bootstrap: bool = false,
     sent_at: i64,
     lookup_idx: ?usize = null, // index into active_lookups
     /// What that lookup is for. Its slot may have another one by now.
@@ -139,7 +140,12 @@ const PendingQueries = struct {
         if (self.slots.len == 0) return null;
         const slot = self.at(transaction_id);
         const query = slot.* orelse return null;
-        if (query.transaction_id != transaction_id or !address.addressEql(&query.target_addr, &sender)) return null;
+        if (query.transaction_id != transaction_id) return null;
+        if (query.proxy_bootstrap) {
+            // The proxy resolves the bootstrap hostname. It supplies the
+            // numeric sender in the reply and the port must still match.
+            if (query.target_addr.getPort() != sender.getPort()) return null;
+        } else if (!address.addressEql(&query.target_addr, &sender)) return null;
         slot.* = null;
         self.count -= 1;
         return query;
@@ -1504,6 +1510,22 @@ pub const DhtEngine = struct {
             })) continue;
             self.queueSend(buf[0..len], addr);
         }
+    }
+
+    /// Register a ping sent to a name via a SOCKS5 UDP relay.
+    pub fn makeProxiedBootstrapPing(self: *DhtEngine, port: u16, buf: []u8) !usize {
+        const txn_id = self.allocTxnId();
+        const len = try krpc.encodePingQuery(buf, txn_id, self.own_id);
+        if (!self.addPending(.{
+            .transaction_id = txn_id,
+            .target_id = @splat(0),
+            .target_addr = .initIp4(@splat(0), port),
+            .proxy_bootstrap = true,
+            .sent_at = self.clock.now(),
+            .lookup_idx = null,
+            .method = .ping,
+        })) return error.TooManyQueries;
+        return len;
     }
 
     // ── Bucket refresh ──────────────────────────────────

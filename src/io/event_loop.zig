@@ -1,3 +1,6 @@
+const proxy_tls = @import("proxy_tls.zig");
+const proxy_mod = @import("proxy.zig");
+const ProxyAssociation = @import("proxy_association.zig").Association;
 const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -155,7 +158,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const utp_send_slot_count: usize = 64;
 
         pub const UtpSendSlot = struct {
-            data: [1500]u8 = undefined,
+            data: [1500 + proxy_mod.max_udp_header]u8 = undefined,
             len: usize = 0,
             remote: net.Address = undefined,
             addr: net.Address = undefined,
@@ -169,7 +172,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub const utp_recv_slot_count: usize = 8;
 
         pub const UtpRecvSlot = struct {
-            data: [1500]u8 = undefined,
+            data: [1500 + proxy_mod.max_udp_header]u8 = undefined,
             iov: [1]posix.iovec = undefined,
             addr: net.Address = undefined,
             msg: posix.msghdr = undefined,
@@ -298,6 +301,10 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// WebAPI. The executors borrow it.
         source: bound_socket.Source = .{},
         /// A device received through the WebAPI must outlive the request.
+        proxy: ?proxy_mod.Proxy = null,
+        proxy_udp: ProxyAssociation = .{},
+        proxy_udp_started_at: i64 = 0,
+        proxy_udp_retry_at: i64 = 0,
         owned_bind_device: ?[]const u8 = null,
         reconfiguring_peer_network: bool = false,
         /// The service manager owns a copy and controls where it listens.
@@ -688,6 +695,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn deinit(self: *Self) void {
+            defer if (self.proxy) |proxy| if (proxy.trust) |trust| trust.deinit();
             defer if (self.owned_bind_device) |device| self.allocator.free(device);
             // Mark draining at deinit start. The signal-handler graceful-
             // shutdown path already sets this; tests and crash paths
@@ -792,6 +800,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // (e.g. net.Server in client.zig) and will be closed by the caller's defer.
             // The descriptors are forgotten first, because callbacks can run
             // inside `closeSocket`.
+            self.proxy_udp.stop(&self.io);
             if (self.udp_fd >= 0) {
                 const fd = self.udp_fd;
                 self.udp_fd = -1;
@@ -880,6 +889,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.hash_result_swap.deinit(self.allocator);
             for (self.peers) |*peer| {
                 // fd already closed in Phase 1; free remaining heap buffers
+                if (peer.proxy_handshake) |handshake| self.allocator.destroy(handshake);
+                if (peer.proxy_tls) |tunnel| tunnel.release();
                 self.releaseBody(peer);
                 // piece_buf/next_piece_buf: only free if NOT owned by a DownloadingPiece
                 // (DownloadingPiece buffers are freed in the downloading_pieces cleanup above)
@@ -1000,6 +1011,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         fn pendingBufferOperations(self: *const Self) usize {
             var count = self.pending_writes.count() + self.pending_sends.items.len + self.pending_reads.items.len;
             count += self.utp_recv_active + self.utp_send_inflight + self.data_files.changes;
+            count += @intFromBool(self.proxy_udp.busy());
             count += self.shutdown_cancels + self.ending_fetches + self.open_rechecks + self.syncs_in_flight;
             for ([_]bool{ self.file_space.current != null, self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
                 count += @intFromBool(pending);
@@ -1459,7 +1471,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (family != posix.AF.INET and family != posix.AF.INET6) {
                 return error.InvalidAddressFamily;
             }
-            if (!self.source.mayReach(address)) {
+            if (!self.source.mayReach(self.proxyEndpoint(address))) {
                 log.debug("{f} is not used as a peer: {f} is of the other family", .{ address, self.source });
                 return error.BindAddressFamily;
             }
@@ -1642,7 +1654,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (family != posix.AF.INET and family != posix.AF.INET6) {
                 return error.InvalidAddressFamily;
             }
-            if (!self.source.mayReach(address)) return error.BindAddressFamily;
+            if (!self.source.mayReach(self.proxyEndpoint(address))) return error.BindAddressFamily;
 
             // Check ban list before creating socket
             if (self.ban_list) |bl| {
@@ -1703,7 +1715,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 &self.io,
                 &self.source,
                 &peer.opening,
-                .{ .connect_tcp = address },
+                .{ .connect_tcp = self.proxyEndpoint(address) },
                 &peer.connect_completion,
                 self,
                 peer_handler.peerSocketCompleteFor(Self),
@@ -1913,7 +1925,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Reject new outbound connections during graceful shutdown drain
             if (self.draining) return error.ShuttingDown;
             const selected_hash = try self.normalizeOutboundSwarmHash(torrent_id, swarm_hash);
-            if (!self.source.mayReach(address)) return error.BindAddressFamily;
+            if (!self.source.mayReach(self.proxyEndpoint(address))) return error.BindAddressFamily;
 
             // Check ban list before allocating uTP socket
             if (self.ban_list) |bl| {
@@ -1926,6 +1938,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.udp_fd < 0 or self.utp_manager == null) {
                 try self.startUtpListener();
             }
+            if (self.proxy != null and self.proxy_udp.relay == null) return error.ProxyUdpNotReady;
 
             const mgr = self.utp_manager orelse return error.NoUtpManager;
 
@@ -2032,7 +2045,12 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Start listening for inbound uTP/DHT connections on a UDP socket.
         /// Without `bind_address` it serves IPv4 and IPv6. If this fails, it is
         /// tried again later.
+        pub fn udpSupported(self: *const Self) bool {
+            return if (self.proxy) |proxy| proxy.mode == .socks5 else true;
+        }
+
         pub fn startUtpListener(self: *Self) !void {
+            if (!self.udpSupported()) return error.ProxyUdpUnsupported;
             if (self.udp_fd >= 0) return; // already listening
             if (self.reconfiguring_peer_network) return error.NetworkSettingsBusy;
 
@@ -2045,7 +2063,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         fn openUtpListener(self: *Self, source: *bound_socket.Source, port: u16) !posix.fd_t {
-            const fd = try bound_socket.openAndWait(&self.io, source, .{ .listen_udp = port });
+            const fd = try bound_socket.openAndWait(&self.io, source, .{ .listen_udp = if (self.proxy != null) 0 else port });
             // uTP and DHT share this UDP socket. The Linux default receive
             // buffer (~208 KiB on many systems) drops packets under public
             // swarm fan-in well before the daemon saturates the link. Ask for
@@ -2088,7 +2106,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             try utp_handler.submitInitialUtpRecvs(self);
             self.utp_manager = mgr;
             self.udp_listener_failed = false;
-            log.info("uTP listener started on UDP port {d}", .{self.port});
+            if (self.proxy == null) log.info("uTP listener started on UDP port {d}", .{self.port});
         }
 
         /// Stop the UDP listener (uTP/DHT). Closing the fd completes pending
@@ -2100,6 +2118,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         fn detachUtpListener(self: *Self) ?posix.fd_t {
+            self.proxy_udp.stop(&self.io);
+            self.proxy_udp_retry_at = 0;
             self.udp_listener_failed = false;
             if (self.udp_fd < 0) return null;
             const fd = self.udp_fd;
@@ -2125,7 +2145,12 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         /// Accept peers over TCP. If this fails, it is tried again later.
+        pub fn proxyEndpoint(self: *const Self, address: net.Address) net.Address {
+            return if (self.proxy) |proxy| proxy.endpoint else address;
+        }
+
         pub fn startTcpListener(self: *Self) !void {
+            if (self.proxy != null) return;
             if (self.listen_fd >= 0) return; // already listening
             if (self.reconfiguring_peer_network) return error.NetworkSettingsBusy;
 
@@ -2201,10 +2226,10 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             const old_transport = self.transport_disposition;
             const transport = new_transport orelse old_transport;
-            const had_tcp = self.listen_fd >= 0 or old_transport.incoming_tcp;
+            const had_tcp = self.listen_fd >= 0 or (self.proxy == null and old_transport.incoming_tcp);
             const dht_enabled = self.dhtEnabled();
-            const had_udp = self.udp_fd >= 0 or old_transport.incoming_utp or dht_enabled;
-            const wants_udp = transport.incoming_utp or (new_dht orelse dht_enabled) or (had_udp and transport.outgoing_utp);
+            const had_udp = self.udpSupported() and (self.udp_fd >= 0 or old_transport.incoming_utp or dht_enabled);
+            const wants_udp = self.udpSupported() and (transport.incoming_utp or (new_dht orelse dht_enabled) or (had_udp and transport.outgoing_utp));
             const mgr = if (wants_udp) try self.createUtpManager() else null;
             var mgr_installed = false;
             defer if (!mgr_installed) if (mgr) |unowned| self.destroyUtpManager(unowned);
@@ -2219,7 +2244,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             };
             if (retired) try self.retirePeerListeners();
 
-            var tcp = if (transport.incoming_tcp) try self.openTcpListener(&source, port) else null;
+            var tcp = if (self.proxy == null and transport.incoming_tcp) try self.openTcpListener(&source, port) else null;
             defer if (tcp) |fd| self.io.closeSocket(fd);
             var udp = if (wants_udp) try self.openUtpListener(&source, port) else null;
             defer if (udp) |fd| self.io.closeSocket(fd);
@@ -2250,7 +2275,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (device_changed) {
                 if (self.owned_bind_device) |device| self.allocator.free(device);
                 self.owned_bind_device = new_device_owned;
-                @import("dns.zig").reportBinding(&self.source, &self.status_log, self.clock.now());
+                if (self.proxy == null) @import("dns.zig").reportBinding(&self.source, &self.status_log, self.clock.now());
                 for (self.peers, 0..) |*peer, slot| {
                     if (peer.state != .free) self.removePeer(@intCast(slot));
                 }
@@ -2331,7 +2356,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.stopTcpListener();
             }
 
-            if (disp.incoming_utp or self.dhtEnabled()) {
+            if (self.udpSupported() and (disp.incoming_utp or self.dhtEnabled())) {
                 if (self.udp_fd < 0) {
                     self.startUtpListener() catch |err| {
                         log.warn("failed to start UDP listener on transport change: {s}", .{@errorName(err)});
@@ -2345,6 +2370,47 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             } else {
                 self.stopUtpListener();
+            }
+        }
+
+        fn tickProxyUdp(self: *Self) void {
+            const proxy = self.proxy orelse return;
+            if (self.udp_fd < 0 or self.source.trouble != null or self.is_deiniting) return;
+            const now = self.clock.now();
+            if (self.proxy_udp.busy()) {
+                if (self.proxy_udp.negotiating() and now - self.proxy_udp_started_at >= 10) {
+                    self.proxy_udp_retry_at = now + 5;
+                    self.proxy_udp.stop(&self.io);
+                    log.warn("SOCKS5 UDP association negotiation timed out", .{});
+                }
+                return;
+            }
+            if (self.draining or now < self.proxy_udp_retry_at) return;
+            self.proxy_udp_started_at = now;
+            self.proxy_udp.start(&self.io, &self.source, proxy, self, proxyUdpEvent) catch |err| {
+                self.proxy_udp_retry_at = now + 5;
+                log.warn("SOCKS5 UDP association failed: {t}", .{err});
+            };
+        }
+
+        fn proxyUdpEvent(context: *anyopaque, _: *ProxyAssociation, event: ProxyAssociation.Event) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            switch (event) {
+                .ready => |relay| {
+                    if (!self.source.mayReach(relay)) {
+                        self.proxy_udp_retry_at = self.clock.now() + 5;
+                        self.proxy_udp.stop(&self.io);
+                        log.warn("SOCKS5 UDP relay {f} is outside the configured bind address family", .{relay});
+                    } else {
+                        if (self.dht_engine) |engine| engine.ask_bootstrap_at = 0;
+                        log.info("SOCKS5 UDP association ready at {f}", .{relay});
+                    }
+                },
+                .failed => |err| {
+                    self.proxy_udp_retry_at = self.clock.now() + 5;
+                    log.warn("SOCKS5 UDP association failed: {t}", .{err});
+                },
+                .closed => {},
             }
         }
 
@@ -2523,6 +2589,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             peer_policy.sendKeepAlives(self);
             peer_policy.checkPex(self);
             peer_policy.checkPartialSeed(self);
+            self.tickProxyUdp();
             utp_handler.utpTick(self);
             dht_handler.dhtTick(self);
             self.checkSource();
@@ -3279,6 +3346,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             fetch.event_loop = self;
             fetch.info_hash_v2 = info_hash_v2;
             fetch.source = &self.source;
+            fetch.proxy = self.proxy;
             fetch.encryption_mode = self.encryption_mode;
             fetch.random = &self.random;
             self.metadata_fetches.appendAssumeCapacity(fetch);
@@ -3824,14 +3892,15 @@ pub fn EventLoopOf(comptime IO: type) type {
             const callback = peer_handler.pendingSendCompleteFor(Self);
             ps.in_flight = true;
             errdefer ps.in_flight = false;
+            const stream = proxy_tls.transport(&self.io, peer.proxy_tls);
             switch (ps.storage) {
-                .owned => |owned| try self.io.send(
+                .owned => |owned| try stream.send(
                     .{ .fd = peer.fd, .buf = owned.buf[ps.sent..] },
                     &ps.completion,
                     self,
                     callback,
                 ),
-                .vectored => |state| try self.io.sendmsg(
+                .vectored => |state| try stream.sendmsg(
                     .{ .fd = peer.fd, .msg = &state.msg },
                     &ps.completion,
                     self,
@@ -4028,6 +4097,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         fn cleanupPeer(self: *Self, peer: *Peer) void {
+            if (peer.proxy_handshake) |handshake| self.allocator.destroy(handshake);
+            if (peer.proxy_tls) |tunnel| tunnel.release();
             // Clean up uTP slot if this is a uTP peer
             if (peer.transport == .utp) {
                 if (peer.utp_slot) |utp_slot| utp_handler.resetUtpConnection(self, utp_slot);

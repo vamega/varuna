@@ -17,6 +17,7 @@ pub const io_interface = @import("io_interface.zig");
 pub const types = @import("types.zig");
 pub const peer_candidates = @import("peer_candidates.zig");
 pub const peer_handler = @import("peer_handler.zig");
+pub const proxy = @import("proxy.zig");
 pub const protocol = @import("protocol.zig");
 pub const seed_handler = @import("seed_handler.zig");
 pub const super_seed = @import("super_seed.zig");

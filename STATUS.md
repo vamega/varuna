@@ -13,6 +13,9 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - The authenticated [main log](docs/api-compatibility.md#log) reports DNS binding warnings and when the last binding was removed. The [native API proposal](docs/native-api.md#show-active-warnings-and-explain-dns-routing) describes how to report current conditions separately from log history. The transport choice remains open.
 
 ### Core Protocol
+- **Torrent proxies** support SOCKS5 and HTTP(S) CONNECT. The proxy resolves
+  destination names. SOCKS5 can relay UDP trackers, uTP and DHT using UDP
+  ASSOCIATE. Proxy failures leave those routes closed. See [proxy setup](docs/proxy.md).
 - `.torrent` ingestion, bencode parsing, metainfo parsing, info-hash calculation, piece/file layout mapping.
 - HTTP, HTTPS, and UDP tracker announce (BEP 15) with compact peer lists and periodic reannounces. The parser preserves [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) tiers. Public torrents query all URLs in parallel and take peers from each successful response. Tracker response intervals update the next announce schedule, clamped by `network.min_announce_interval` and falling back to `network.default_announce_interval`. Linux defaults to [Varlink with c-ares fallback](docs/bind-settings.md#dns). Other targets default to the system resolver. The [runtime DNS setting](progress-reports/2026-12-25-runtime-dns.md) also supports requiring Varlink or c-ares. The simulators use the same c-ares transport. HTTPS uses BoringSSL with BIO pairs over the same IO backend.
 - Full UDP tracker support (BEP 15): connect/announce/scrape protocol, connection ID caching (2-minute TTL), exponential backoff retries (15 * 2^n seconds), error response handling. io_uring-based async executor (`IORING_OP_SENDMSG`/`IORING_OP_RECVMSG`) owns all live UDP tracker I/O; `src/tracker/udp.zig` is now packet codec/cache logic only. Daemon auto-detects `udp://` URLs and routes to UDP executor.

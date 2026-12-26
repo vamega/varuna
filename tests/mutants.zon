@@ -3,6 +3,18 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "socks5-accepts-fragmented-udp",
+        .file = "src/io/proxy.zig",
+        .old = "packet[0..3], 0",
+        .new = "packet[0..2], 0",
+    },
+    .{
+        .name = "socks5-uses-local-http-dns",
+        .file = "src/io/http_executor.zig",
+        .old = "if (self.proxy) |proxy| {\n                slot.address = proxy.endpoint;",
+        .new = "if (if (slot.job.hostSlice().len == 0) self.proxy else null) |proxy| {\n                slot.address = proxy.endpoint;",
+    },
+    .{
         .name = "sync-advances-past-unseen-edit",
         .file = "src/rpc/sync.zig",
         .old = "try json.write(if (is_whole) self.rid else self.rid - 1);",
@@ -2982,20 +2994,20 @@
     .{
         .name = "bind-dht-runs-without-network",
         .file = "src/io/dht_handler.zig",
-        .old = "if (self.source.trouble != null) {",
-        .new = "if (false and self.source.trouble != null) {",
+        .old = "if (self.source.trouble != null or (self.proxy != null and self.proxy_udp.relay == null)) {",
+        .new = "if (self.proxy != null and self.proxy_udp.relay == null) {",
     },
     .{
         .name = "bind-datagrams-in-trouble",
         .file = "src/io/utp_handler.zig",
-        .old = "self.source.trouble != null or !self.source.mayReach(remote);",
-        .new = "!self.source.mayReach(remote);",
+        .old = "if (self.source.trouble != null) return true;",
+        .new = "",
     },
     .{
         .name = "bind-datagrams-to-the-other-family",
         .file = "src/io/utp_handler.zig",
-        .old = "self.source.trouble != null or !self.source.mayReach(remote);",
-        .new = "self.source.trouble != null;",
+        .old = " or !self.source.mayReach(remote);",
+        .new = ";",
     },
     .{
         .name = "bind-mapped-address-on-ip4-socket",
@@ -3276,8 +3288,8 @@
     .{
         .name = "redirect-into-the-home-network",
         .file = "src/io/http_executor.zig",
-        .old = "if (!address_mod.isLocal(&slot.address)) job.no_local = true;",
-        .new = "",
+        .old = "if (origin == null or !address_mod.isLocal(&origin.?)) job.no_local = true;",
+        .new = "_ = origin;",
     },
     .{
         .name = "redirect-home-over-an-open-connection",

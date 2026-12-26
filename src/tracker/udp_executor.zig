@@ -1,3 +1,5 @@
+const proxy_mod = @import("../io/proxy.zig");
+const Association = @import("../io/proxy_association.zig").Association;
 const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
@@ -79,6 +81,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         conn_cache: udp.ConnectionCache = .{},
 
         source: ?*bound_socket.Source = null,
+        proxy: ?proxy_mod.Proxy = null,
         dns_resolver: DnsResolver,
 
         const max_response_size: usize = udp.max_response_size;
@@ -152,6 +155,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             /// Where all sockets are bound, also those for DNS as far as the
             /// backend can. Borrowed.
             source: ?*bound_socket.Source = null,
+            proxy: ?proxy_mod.Proxy = null,
             /// Nameserver override for c-ares tests and simulations.
             /// Production callers leave this null to read `/etc/resolv.conf`.
             dns_servers: ?[]const net.Address = null,
@@ -165,6 +169,11 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             /// `server.answers` when the request started.
             answers_before: u32 = 0,
             address: net.Address = undefined,
+            association: Association = .{},
+            proxy_target: ?proxy_mod.Destination = null,
+            proxy_send_header: [proxy_mod.max_udp_header]u8 = undefined,
+            proxy_send_header_len: usize = 0,
+            closing_resources: bool = false,
             dns_job: ?*DnsJob = null,
 
             // Transaction IDs for connect and announce/scrape phases
@@ -180,11 +189,11 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             // Send/recv buffers (persistent, owned by slot)
             send_buf: [98]u8 = undefined, // max packet size (announce request)
             send_len: usize = 0,
-            recv_buf: [max_response_size]u8 = undefined,
+            recv_buf: [max_response_size + proxy_mod.max_udp_header]u8 = undefined,
             recv_len: usize = 0,
 
             // msghdr structures for io_uring sendmsg/recvmsg
-            send_iov: [1]posix.iovec_const = undefined,
+            send_iov: [2]posix.iovec_const = undefined,
             send_msg: posix.msghdr_const = undefined,
 
             recv_iov: [1]posix.iovec = undefined,
@@ -213,6 +222,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 /// The request is over. The slot waits for its completions.
                 closing,
                 dns_resolving,
+                proxy_associating,
                 connecting, // BEP 15 connect handshake
                 announcing, // BEP 15 announce
                 scraping, // BEP 15 scrape
@@ -225,7 +235,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 const server = self.server orelse return false;
                 if (server.answers != self.answers_before) return false;
                 return switch (err) {
-                    error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory => false,
+                    error.SocketCreateFailed, error.SubmitFailed, error.OutOfMemory, error.ProxyUdpUnsupported, error.ProxyAssociationClosed, error.ProxyAssociationTimedOut => false,
                     else => switch (self.state) {
                         // It gave a connection id to an earlier request.
                         .announcing, .scraping => server.notAnswered(),
@@ -235,7 +245,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             }
 
             fn inFlight(self: *const RequestSlot) bool {
-                return self.socket_in_flight or self.connect_in_flight or
+                return self.closing_resources or self.association.busy() or self.socket_in_flight or self.connect_in_flight or
                     self.send_in_flight or self.recv_in_flight;
             }
         };
@@ -261,6 +271,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 .queue = .{ .limit = config.max_per_host },
                 .max_slots = config.max_slots,
                 .source = config.source,
+                .proxy = config.proxy,
                 .dns_resolver = try dns_mod.initExecutorResolver(IO, allocator, io, config),
                 .slots = undefined,
             };
@@ -567,6 +578,11 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             slot.deadline = self.clock.now() + 120; // 2 minute overall deadline
             slot.attempt = 0;
 
+            if (self.proxy) |proxy| {
+                self.startProxyRequest(slot, slot_idx, proxy);
+                return;
+            }
+
             // Resolve DNS (async)
             const host = job.hostSlice();
             if (comptime use_async_dns) {
@@ -673,6 +689,37 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         // ── UDP request flow ─────────────────────────────────────
 
+        fn startProxyRequest(self: *Self, slot: *RequestSlot, slot_idx: u16, proxy: proxy_mod.Proxy) void {
+            const destination = proxy_mod.Destination.fromHost(slot.job.hostSlice(), slot.job.port) catch |err|
+                return self.completeSlot(slot_idx, .{ .err = err });
+            if (slot.job.kind == .resolve) return self.completeSlot(slot_idx, switch (destination) {
+                .ip => |address| .{ .address = address },
+                .name => .{ .err = error.ProxyRequiresDestination },
+            });
+            slot.proxy_target = destination;
+            slot.proxy_send_header_len = proxy_mod.udpHeader(&slot.proxy_send_header, destination) catch |err|
+                return self.completeSlot(slot_idx, .{ .err = err });
+            slot.state = .proxy_associating;
+            slot.last_send_time = self.clock.now();
+            slot.association.start(self.io, self.source, proxy, self, proxyEvent) catch |err|
+                self.completeSlot(slot_idx, .{ .err = err });
+        }
+
+        fn proxyEvent(context: *anyopaque, association: *Association, event: Association.Event) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            const slot: *RequestSlot = @fieldParentPtr("association", association);
+            if (!self.stillActive(slot)) return;
+            const slot_idx = self.slotIdxFor(slot);
+            switch (event) {
+                .ready => |relay| {
+                    slot.address = relay;
+                    self.startUdpRequest(slot, slot_idx);
+                },
+                .failed => |err| self.completeSlot(slot_idx, .{ .err = err }),
+                .closed => unreachable,
+            }
+        }
+
         fn startUdpRequest(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             if (slot.job.kind == .resolve) return self.completeSlot(slot_idx, .{ .address = slot.address });
             // Submit async socket creation via io_interface — udpSocketComplete
@@ -725,7 +772,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         fn handleSocketConnected(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             // Check connection ID cache
-            if (self.conn_cache.get(slot.job.hostSlice(), slot.job.port)) |conn_id| {
+            // A proxy may allocate a fresh source port for each association.
+            const cached = if (slot.proxy_target == null) self.conn_cache.get(slot.job.hostSlice(), slot.job.port) else null;
+            if (cached) |conn_id| {
                 slot.using_cached_connection_id = true;
                 slot.connection_id = conn_id;
                 switch (slot.job.kind) {
@@ -805,7 +854,12 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         fn submitSendmsg(self: *Self, slot: *RequestSlot, slot_idx: u16) void {
             if (slot.send_in_flight or slot.state == .closing or slot.state == .free) return;
-            slot.send_iov[0] = .{
+            const header_count: usize = @intFromBool(slot.proxy_target != null);
+            if (header_count != 0) slot.send_iov[0] = .{
+                .base = &slot.proxy_send_header,
+                .len = slot.proxy_send_header_len,
+            };
+            slot.send_iov[header_count] = .{
                 .base = @ptrCast(&slot.send_buf),
                 .len = slot.send_len,
             };
@@ -813,7 +867,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 .name = null,
                 .namelen = 0,
                 .iov = @ptrCast(&slot.send_iov),
-                .iovlen = 1,
+                .iovlen = @intCast(1 + header_count),
                 .control = null,
                 .controllen = 0,
                 .flags = 0,
@@ -836,7 +890,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             slot.recv_addr = std.mem.zeroes(net.Address);
             slot.recv_iov[0] = .{
                 .base = @ptrCast(&slot.recv_buf),
-                .len = slot.recv_buf.len,
+                .len = if (slot.proxy_target == null) max_response_size else slot.recv_buf.len,
             };
             slot.recv_msg = .{
                 .name = @ptrCast(&slot.recv_addr),
@@ -882,7 +936,24 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
                 return;
             }
 
-            const n: usize = @intCast(cqe.res);
+            var n: usize = @intCast(cqe.res);
+            if (slot.proxy_target) |destination| {
+                if (!slot.recv_addr.eql(slot.address)) return self.submitRecvmsg(slot, slot_idx);
+                if (slot.recv_msg.flags & posix.MSG.TRUNC != 0) return self.submitRecvmsg(slot, slot_idx);
+                const datagram = proxy_mod.unwrapDatagram(slot.recv_buf[0..n]) catch
+                    return self.submitRecvmsg(slot, slot_idx);
+                if (destination.getPort() != datagram.source.getPort())
+                    return self.submitRecvmsg(slot, slot_idx);
+                switch (destination) {
+                    .ip => |address| if (datagram.source != .ip or !address.eql(datagram.source.ip))
+                        return self.submitRecvmsg(slot, slot_idx),
+                    .name => |name| if (datagram.source == .name and !std.ascii.eqlIgnoreCase(name.host, datagram.source.name.host))
+                        return self.submitRecvmsg(slot, slot_idx),
+                }
+                n = datagram.data.len;
+                if (n > max_response_size) return self.submitRecvmsg(slot, slot_idx);
+                std.mem.copyForwards(u8, slot.recv_buf[0..n], datagram.data);
+            }
             if (n < 8) {
                 // Too short for any valid response
                 self.submitRecvmsg(slot, slot_idx);
@@ -937,7 +1008,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
             // Cache the connection ID
             slot.connection_id = resp.connection_id;
-            self.conn_cache.put(slot.job.hostSlice(), slot.job.port, resp.connection_id);
+            if (slot.proxy_target == null) self.conn_cache.put(slot.job.hostSlice(), slot.job.port, resp.connection_id);
 
             // Proceed to announce or scrape
             slot.attempt = 0;
@@ -990,6 +1061,11 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             for (self.slots, 0..) |*slot, i| {
                 switch (slot.state) {
                     .free, .closing, .dns_resolving => continue,
+                    .proxy_associating => {
+                        if (now - slot.last_send_time >= 10)
+                            self.completeSlot(@intCast(i), .{ .err = error.ProxyAssociationTimedOut });
+                        continue;
+                    },
                     .connecting, .announcing, .scraping => {},
                 }
 
@@ -1063,12 +1139,15 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn closeSlot(self: *Self, slot: *RequestSlot) void {
             std.debug.assert(slot.state == .closing);
             releaseDnsJob(slot);
+            slot.closing_resources = true;
+            slot.association.stop(self.io);
             if (slot.fd >= 0) {
                 const fd = slot.fd;
                 slot.fd = -1;
                 // Ends the operations in flight. Their callbacks may run in here.
                 self.io.closeSocket(fd);
             }
+            slot.closing_resources = false;
             self.releaseSlot(slot);
         }
 

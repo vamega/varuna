@@ -292,6 +292,12 @@ pub const Config = struct {
     pub const Network = struct {
         /// Runtime policy for hostname lookups in the Linux daemon.
         dns: dns_mod.Mode = dns_mod.default_mode,
+        /// Proxy for outbound torrent traffic, with a numeric IP and explicit port.
+        proxy: ?[]const u8 = null,
+        proxy_username: ?[]const u8 = null,
+        proxy_password: ?[]const u8 = null,
+        proxy_tls_name: ?[]const u8 = null,
+
         /// Peer listen port. TOML also accepts the shorter spelling `port`.
         port_min: u16 = 6881,
         port_max: u16 = 6889,
@@ -399,6 +405,24 @@ pub const Config = struct {
 
         /// Resolve the effective TransportDisposition from config fields.
         /// `transport` takes precedence when set; otherwise falls back to `enable_utp`.
+        pub fn parseProxy(self: Network) !?@import("io/proxy.zig").Proxy {
+            const proxy_mod = @import("io/proxy.zig");
+            const url = self.proxy orelse {
+                if (self.proxy_username != null or self.proxy_password != null) return error.InvalidProxyCredentials;
+                if (self.proxy_tls_name != null) return error.InvalidProxyTlsName;
+                return null;
+            };
+            var proxy = try proxy_mod.Proxy.init(url, self.proxy_username, self.proxy_password);
+            if (proxy.mode == .https and @import("build_options").tls_backend == .none)
+                return error.HttpsProxyRequiresTls;
+            if (self.proxy_tls_name) |name| {
+                if (proxy.mode != .https or name.len > 253) return error.InvalidProxyTlsName;
+                _ = proxy_mod.Destination.fromHost(name, 0) catch return error.InvalidProxyTlsName;
+                proxy.tls_identity = name;
+            }
+            return proxy;
+        }
+
         pub fn resolveTransportDisposition(self: Network) TransportDisposition {
             if (self.transport) |disp| {
                 return disp;
@@ -727,8 +751,10 @@ pub fn loadDefault(allocator: std.mem.Allocator) !LoadedConfig {
 pub fn validateConfig(config: Config) !void {
     _ = try parseRuntimeIoBackend(config.daemon.io_backend);
     _ = try parseEncryptionMode(config.network.encryption);
-    if (!dns_mod.uses_cares and config.network.dns != .auto) return error.DnsModeUnsupported;
-    if (config.network.dns == .varlink and config.network.bind_address != null) return error.VarlinkCannotBindAddress;
+    if (try config.network.parseProxy() == null) {
+        if (!dns_mod.uses_cares and config.network.dns != .auto) return error.DnsModeUnsupported;
+        if (config.network.dns == .varlink and config.network.bind_address != null) return error.VarlinkCannotBindAddress;
+    }
     _ = config.network.resolveTransportDisposition();
     if (config.storage.temp_path.len != 0 and !preferences.validPath(config.storage.temp_path)) return error.InvalidTempPath;
     if (config.storage.temp_path_enabled and config.storage.temp_path.len == 0) return error.InvalidTempPath;
@@ -1355,4 +1381,17 @@ test "senseless DHT speeds are refused" {
     }
     try validateConfig(.{ .network = .{ .dht_max_packets_per_second = 1 } });
     try validateConfig(.{ .network = .{ .dht_max_packets_per_second = 2000 } });
+}
+
+test "proxy config requires a literal endpoint and complete credentials" {
+    var config = try loadText("[network]\nproxy = \"socks5h://[::1]:1080\"\nproxy_username = \"user\"\nproxy_password = \"pass\"\n");
+    defer config.deinit();
+    const proxy = (try config.value.network.parseProxy()).?;
+    try std.testing.expectEqual(.socks5, proxy.mode);
+    try std.testing.expectEqual(1080, proxy.endpoint.getPort());
+    try std.testing.expectEqualStrings("user", proxy.username.?);
+
+    try std.testing.expectError(error.InvalidProxyEndpoint, loadText("[network]\nproxy = \"socks5://proxy.test:1080\"\n"));
+    try std.testing.expectError(error.InvalidProxyEndpoint, loadText("[network]\nproxy = \"socks5://127.0.0.1\"\n"));
+    try std.testing.expectError(error.InvalidProxyCredentials, loadText("[network]\nproxy = \"socks5://127.0.0.1:1080\"\nproxy_password = \"pass\"\n"));
 }

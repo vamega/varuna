@@ -205,6 +205,13 @@ fn runDaemonWithBackend(
         std.log.err("{t}: check network.bind_device and network.bind_address", .{err});
         return err;
     };
+    shared_el.proxy = try cfg.network.parseProxy();
+    if (shared_el.proxy) |*proxy| {
+        proxy.trust = varuna.io.tls.TrustStore.init(allocator) catch |err| trust: {
+            if (proxy.mode == .https) return err;
+            break :trust null;
+        };
+    }
     logSource(shared_el);
 
     if (builtin.os.tag == .linux) {
@@ -248,7 +255,7 @@ fn runDaemonWithBackend(
     shared_el.port = cfg.network.port_min;
     shared_el.pex_enabled = cfg.network.pex;
     const transport_disp = cfg.network.resolveTransportDisposition();
-    if (transport_disp.incoming_tcp and !shared_el.source.isSet()) {
+    if (transport_disp.incoming_tcp and shared_el.proxy == null and !shared_el.source.isSet()) {
         if (if (systemd_sockets) |sockets| sockets.peer else null) |fd| {
             shared_el.port = try varuna.daemon.systemd.socketPort(fd);
         }
@@ -273,7 +280,7 @@ fn runDaemonWithBackend(
     // before the event loop so that DHT bootstrap pings can be submitted and
     // inbound uTP connections can be accepted immediately when uTP is enabled.
     const utp_needed = transport_disp.toEnableUtp();
-    if (cfg.network.dht or utp_needed) {
+    if (shared_el.udpSupported() and (cfg.network.dht or utp_needed)) {
         shared_el.startUtpListener() catch |err| {
             try stdout.print("warning: failed to start UDP listener: {s}\n", .{@errorName(err)});
             try stdout.flush();
@@ -281,8 +288,14 @@ fn runDaemonWithBackend(
     }
 
     const use_cares = comptime varuna.io.dns.uses_cares;
-    var dns_files = if (use_cares) try varuna.io.dns.files.FilesOf(IO).init(allocator, &shared_el.io) else {};
-    defer if (use_cares) dns_files.deinit();
+    const DnsFiles = if (use_cares) varuna.io.dns.files.FilesOf(IO) else void;
+    var dns_files: ?DnsFiles = if (use_cares and shared_el.proxy == null)
+        try DnsFiles.init(allocator, &shared_el.io)
+    else
+        null;
+    defer if (use_cares) {
+        if (dns_files) |*files| files.deinit();
+    };
 
     // Session manager
     var session_manager = initSessionManager(IO, allocator, shared_el, cfg, resume_db_path);
@@ -298,13 +311,17 @@ fn runDaemonWithBackend(
         });
         return err;
     };
-    if (use_cares) try initLinuxDns(&session_manager, &dns_files.snapshot, cfg.network.dns);
-    if (shared_el.dht_engine != null) {
+    if (use_cares) {
+        if (dns_files) |*files| try initLinuxDns(&session_manager, &files.snapshot, cfg.network.dns);
+    }
+    if (shared_el.dht_engine != null and shared_el.udpSupported()) {
         // The event loop asks these, now and whenever nobody answers any more.
         shared_el.dht_bootstrap_nodes = &varuna.dht.bootstrap.bootstrap_nodes;
-        _ = session_manager.ensureUdpTrackerExecutor() catch |err| {
-            std.log.warn("the DHT cannot resolve its bootstrap nodes: {s}", .{@errorName(err)});
-        };
+        if (shared_el.proxy == null) {
+            _ = session_manager.ensureUdpTrackerExecutor() catch |err| {
+                std.log.warn("the DHT cannot resolve its bootstrap nodes: {s}", .{@errorName(err)});
+            };
+        }
     }
 
     // API handler
@@ -354,7 +371,7 @@ fn runDaemonWithBackend(
 
     // Listen socket for accepting inbound peer connections (created once, shared across torrents).
     // Created at startup so both downloading and seeding torrents can receive inbound connections.
-    if (transport_disp.incoming_tcp) {
+    if (transport_disp.incoming_tcp and shared_el.proxy == null) {
         if (if (systemd_sockets) |sockets| sockets.peer else null) |fd| {
             if (shared_el.source.isSet()) {
                 std.log.warn("the peer socket of systemd is not used, because network.bind_device or network.bind_address is set", .{});
@@ -381,7 +398,9 @@ fn runDaemonWithBackend(
             try stdout.print("\ndraining in-flight transfers...\n", .{});
             try stdout.flush();
         }
-        if (use_cares and !shared_el.draining) dns_files.tick(shared_el.clock.monotonicMs());
+        if (use_cares and !shared_el.draining) {
+            if (dns_files) |*files| files.tick(shared_el.clock.monotonicMs());
+        }
         main_loop.tick();
     }
     main_loop.persistAll();
@@ -394,13 +413,17 @@ fn runDaemonWithBackend(
 }
 
 fn logSource(el: anytype) void {
+    if (el.proxy) |proxy| {
+        std.log.info("outbound torrent traffic uses {t} proxy at {f}", .{ proxy.mode, proxy.endpoint });
+        if (!el.udpSupported()) std.log.info("the HTTP proxy supports TCP tunnels only; torrent UDP is disabled", .{});
+    }
     const source = &el.source;
     if (!source.isSet()) return;
     std.log.info("torrent sockets use {f}", .{source.*});
-    if (source.address) |address| std.log.info("{s} peers, trackers, web seeds and DHT nodes are not contacted, because network.bind_address is of the other family", .{
+    if (el.proxy == null) if (source.address) |address| std.log.info("{s} peers, trackers, web seeds and DHT nodes are not contacted, because network.bind_address is of the other family", .{
         if (address.any.family == posix.AF.INET) "IPv6" else "IPv4",
     });
-    varuna.io.dns.reportBinding(source, &el.status_log, el.clock.now());
+    if (el.proxy == null) varuna.io.dns.reportBinding(source, &el.status_log, el.clock.now());
 }
 
 // ── Initialization helpers ──────────────────────────────────

@@ -1,3 +1,5 @@
+const proxy_tls = @import("proxy_tls.zig");
+const proxy_mod = @import("proxy.zig");
 const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -67,6 +69,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         event_loop: ?*EventLoop = null,
         /// Borrowed, as for all other peer connections.
         source: ?*bound_socket.Source = null,
+        proxy: ?proxy_mod.Proxy = null,
         /// As for all other peer connections. A mode that starts with an MSE
         /// handshake needs `random`, which is borrowed.
         encryption_mode: mse.EncryptionMode = .disabled,
@@ -169,6 +172,8 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             /// machine is fully serial), so a single completion suffices.
             completion: io_interface.Completion = .{},
             opening: bound_socket.Opening = .{},
+            proxy_tls: ?*proxy_tls.Tunnel = null,
+            proxy_handshake: proxy_mod.Handshake = .{},
             cancel_completion: io_interface.Completion = .{},
             op_in_flight: bool = false,
             cancel_in_flight: bool = false,
@@ -469,6 +474,38 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 self.releaseSlot(slot_idx);
                 return .disarm;
             }
+            if (self.proxy) |proxy| {
+                if (proxy.mode == .https and slot.proxy_tls == null) {
+                    proxy_tls.startTunnel(self.allocator, self.io, &slot.proxy_tls, slot.fd, proxy, &slot.completion, self, metadataConnectComplete, result) catch |err| {
+                        log.debug("metadata: TLS to proxy failed: {t}", .{err});
+                        self.onConnectComplete(slot, slot_idx, -1);
+                        return .disarm;
+                    };
+                    slot.op_in_flight = true;
+                    return .disarm;
+                }
+                const outcome = slot.proxy_handshake.advance(
+                    proxy_tls.transport(self.io, slot.proxy_tls),
+                    proxy,
+                    slot.fd,
+                    .connect,
+                    .{ .ip = self.peers.items[slot.peer_idx] },
+                    &slot.completion,
+                    self,
+                    metadataConnectComplete,
+                    result,
+                ) catch |err| {
+                    log.debug("metadata: proxy connection failed: {t}", .{err});
+                    self.onConnectComplete(slot, slot_idx, -1);
+                    return .disarm;
+                };
+                if (outcome == .pending) {
+                    slot.op_in_flight = true;
+                } else {
+                    self.onConnectComplete(slot, slot_idx, 0);
+                }
+                return .disarm;
+            }
             const ok = switch (result) {
                 .connect => |r| if (r) |_| true else |_| false,
                 else => false,
@@ -599,13 +636,17 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             }
         }
 
+        fn proxyEndpoint(self: *const Self, address: net.Address) net.Address {
+            return if (self.proxy) |proxy| proxy.endpoint else address;
+        }
+
         fn submitMetadataConnect(self: *Self, slot: *Slot) !void {
             slot.socket_setup_stage = .none;
             slot.state = .connecting;
             slot.op_in_flight = true;
             errdefer slot.op_in_flight = false;
             try self.io.connect(
-                .{ .fd = slot.fd, .addr = self.peers.items[slot.peer_idx] },
+                .{ .fd = slot.fd, .addr = self.proxyEndpoint(self.peers.items[slot.peer_idx]) },
                 &slot.completion,
                 self,
                 metadataConnectComplete,
@@ -665,7 +706,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 self.io,
                 self.source,
                 &slot.opening,
-                .{ .connect_tcp = addr },
+                .{ .connect_tcp = self.proxyEndpoint(addr) },
                 &slot.completion,
                 self,
                 metadataSocketComplete,
@@ -1222,6 +1263,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (slot.state == .free) return;
             if (slot.op_in_flight or slot.cancel_in_flight) return;
 
+            if (slot.proxy_tls) |tunnel| tunnel.release();
             if (slot.send_buf) |buf| self.allocator.free(buf);
             if (slot.recv_buf) |buf| self.allocator.free(buf);
             if (slot.assembler) |*assembler| assembler.deinit();
@@ -1305,7 +1347,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         }
 
         fn mayAsk(self: *const Self, peer_idx: u32) bool {
-            if (self.source) |source| if (!source.mayReach(self.peers.items[peer_idx])) return false;
+            if (self.source) |source| if (!source.mayReach(self.proxyEndpoint(self.peers.items[peer_idx]))) return false;
             return !self.isBanned(peer_idx);
         }
 
@@ -1344,7 +1386,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 return self.onSendComplete(slot, slot_idx, @intCast(len));
             }
             slot.op_in_flight = true;
-            self.io.send(
+            proxy_tls.transport(self.io, slot.proxy_tls).send(
                 .{ .fd = slot.fd, .buf = slot.unsent },
                 &slot.completion,
                 self,
@@ -1367,7 +1409,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 return;
             }
             slot.op_in_flight = true;
-            self.io.recv(
+            proxy_tls.transport(self.io, slot.proxy_tls).recv(
                 .{ .fd = slot.fd, .buf = buf },
                 &slot.completion,
                 self,

@@ -2255,6 +2255,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
                 self.tracker_executor = try HttpExecutor.create(self.allocator, &el.io, .{
                     .source = &el.source,
+                    .proxy = el.proxy,
                 });
                 // Wire into the event loop for tick().
                 el.http_executor = self.tracker_executor;
@@ -2268,6 +2269,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
                 self.udp_tracker_executor = try UdpTrackerExecutor.create(self.allocator, &el.io, &el.random, .{
                     .source = &el.source,
+                    .proxy = el.proxy,
                 });
                 // Wire into event loop for CQE dispatch
                 el.udp_tracker_executor = self.udp_tracker_executor;
