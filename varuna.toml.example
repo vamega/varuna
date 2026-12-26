@@ -2,6 +2,11 @@
 # Copy to varuna.toml, ~/.config/varuna/config.toml, or /etc/varuna/config.toml
 
 [daemon]
+# Total seconds from stop request to process exit. The default is 10; part of
+# the budget is reserved for final cleanup. 0 skips draining and caps final
+# cleanup at one second so a WebAPI stop can still return its reply.
+# With systemd, set TimeoutStopSec a few seconds higher as an external fallback.
+# shutdown_timeout = 10
 # Where the qBittorrent-compatible WebAPI listens: one value or a list. The
 # default is only this machine. "0.0.0.0" is all IPv4 addresses, "::" all IPv6 ones.
 # api_bind = "127.0.0.1"

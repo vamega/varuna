@@ -265,15 +265,24 @@ pub fn EventLoopOf(comptime IO: type) type {
         draining: bool = false,
         /// The hasher takes no more pieces.
         is_deiniting: bool = false,
-        /// Monotonic timestamp (seconds) when the drain timeout expires and
-        /// shutdown is forced regardless of pending work.
+        /// Wall-clock time when transfer draining ends. The remaining shutdown
+        /// budget is reserved for persistence and I/O teardown.
         drain_deadline: i64 = 0,
+        /// The entire shutdown uses this monotonic deadline. Its ring timeout
+        /// wakes a blocked I/O tick, including ticks in final teardown.
+        shutdown_deadline_ms: ?i64 = null,
+        shutdown_deadline_completion: io_interface.Completion = .{},
+        shutdown_deadline_cancel_completion: io_interface.Completion = .{},
+        shutdown_deadline_pending: bool = false,
+        shutdown_deadline_cancel_pending: bool = false,
+        shutdown_deadline_expired: bool = false,
         /// Requests under way that tell a tracker that we leave a swarm. A drain
         /// waits for them until the deadline, which is short: a tracker that
         /// does not answer must not hold up the exit.
         goodbyes_in_flight: u32 = 0,
         goodbye_deadline: i64 = 0,
-        /// Configurable drain timeout in seconds (0 = immediate shutdown).
+        /// Total shutdown budget in seconds. Zero skips the drain and allows
+        /// one second for the reply and safe teardown.
         shutdown_timeout: u32 = 10,
 
         // Multi-torrent contexts
@@ -635,13 +644,97 @@ pub fn EventLoopOf(comptime IO: type) type {
             );
         }
 
-        /// End the loop when what is under way is done, or after `timeout_s`.
+        /// Start one shutdown budget. Repeated requests cannot extend it.
+        /// Reserve up to 10 seconds for final persistence and I/O teardown.
         pub fn startDraining(self: *Self, timeout_s: u32) void {
+            if (timeout_s == 0) {
+                log.info("immediate shutdown requested", .{});
+                if (self.draining) {
+                    self.shutdownDeadlineExpired();
+                    return;
+                }
+                self.draining = true;
+                self.running = false;
+                @import("signal.zig").requestShutdown();
+                // Let an API shutdown reply leave the socket, then cap the
+                // remaining cleanup rather than waiting on I/O forever.
+                self.shutdown_deadline_ms = self.clock.monotonicMs() + std.time.ms_per_s;
+                self.shutdown_deadline_pending = true;
+                self.io.timeout(.{ .ns = std.time.ns_per_s }, &self.shutdown_deadline_completion, self, shutdownDeadlineComplete) catch {
+                    self.shutdown_deadline_pending = false;
+                    self.shutdownDeadlineExpired();
+                };
+                return;
+            }
+            if (self.draining) return;
             const goodbye_patience_s = 3;
-            const now = self.clock.now();
+            const reserve_s: u32 = @min(10, @max(1, timeout_s / 3));
+            log.info("shutdown deadline armed", .{ .total_s = timeout_s, .transfer_drain_s = timeout_s -| reserve_s });
             self.draining = true;
-            self.drain_deadline = now + timeout_s;
-            self.goodbye_deadline = now + goodbye_patience_s;
+            self.drain_deadline = self.clock.now() + @as(i64, timeout_s -| reserve_s);
+            self.goodbye_deadline = self.clock.now() + goodbye_patience_s;
+            self.shutdown_deadline_ms = self.clock.monotonicMs() +| @as(i64, timeout_s) * std.time.ms_per_s;
+            self.shutdown_deadline_pending = true;
+            self.io.timeout(.{ .ns = @as(u64, timeout_s) * std.time.ns_per_s }, &self.shutdown_deadline_completion, self, shutdownDeadlineComplete) catch {
+                self.shutdown_deadline_pending = false;
+                self.shutdownDeadlineExpired();
+            };
+        }
+
+        fn shutdownDeadlineComplete(
+            userdata: ?*anyopaque,
+            _: *io_interface.Completion,
+            result: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            self.shutdown_deadline_pending = false;
+            result.timeout catch |err| {
+                if (err == error.OperationCanceled) return .disarm;
+            };
+            self.shutdownDeadlineExpired();
+            return .disarm;
+        }
+
+        fn shutdownDeadlineExpired(self: *Self) void {
+            self.shutdown_deadline_expired = true;
+            // The simulator and unit tests inspect the deadline instead of
+            // ending the test runner. Production must leave before freeing
+            // buffers that a stalled backend may still own.
+            if (comptime @import("builtin").is_test or IO == @import("sim_io.zig").SimIO) {
+                self.running = false;
+                @import("signal.zig").requestShutdown();
+            } else {
+                std.process.exit(0);
+            }
+        }
+
+        fn checkShutdownDeadline(self: *Self) void {
+            if (self.shutdown_deadline_ms) |deadline| {
+                if (self.clock.monotonicMs() >= deadline and !self.shutdown_deadline_expired) self.shutdownDeadlineExpired();
+            }
+        }
+
+        fn shutdownDeadlineCancelComplete(
+            userdata: ?*anyopaque,
+            _: *io_interface.Completion,
+            _: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            self.shutdown_deadline_cancel_pending = false;
+            return .disarm;
+        }
+
+        fn retireShutdownDeadline(self: *Self) void {
+            self.checkShutdownDeadline();
+            if (self.shutdown_deadline_pending) {
+                self.shutdown_deadline_cancel_pending = true;
+                self.io.cancel(.{ .target = &self.shutdown_deadline_completion }, &self.shutdown_deadline_cancel_completion, self, shutdownDeadlineCancelComplete) catch
+                    @panic("cannot cancel shutdown deadline before freeing event loop");
+            }
+            while (self.shutdown_deadline_pending or self.shutdown_deadline_cancel_pending) {
+                self.io.tick(1) catch @panic("cannot retire shutdown deadline before freeing event loop");
+                self.checkShutdownDeadline();
+            }
         }
 
         /// Callback for `signal_completion`. Fires when the kernel posts a
@@ -663,15 +756,15 @@ pub fn EventLoopOf(comptime IO: type) type {
                 log.info("second shutdown signal received, forcing immediate exit", .{});
                 self.running = false;
                 signal.requestShutdown();
+                if (comptime !@import("builtin").is_test and IO != @import("sim_io.zig").SimIO) std.process.exit(0);
                 return .disarm;
             }
             if (self.shutdown_timeout == 0) {
                 log.info("shutdown signal received via signalfd", .{});
-                self.running = false;
-                signal.requestShutdown();
+                self.startDraining(0);
                 return .disarm;
             }
-            log.info("shutting down gracefully, draining in-flight transfers", .{ .timeout_s = self.shutdown_timeout });
+            log.info("shutting down gracefully, draining in-flight transfers", .{});
             self.startDraining(self.shutdown_timeout);
             // Re-arm so a second signal during drain forces immediate exit.
             self.signal_pending = true;
@@ -695,6 +788,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn deinit(self: *Self) void {
+            self.checkShutdownDeadline();
             defer if (self.proxy) |proxy| if (proxy.trust) |trust| trust.deinit();
             defer if (self.owned_bind_device) |device| self.allocator.free(device);
             // Mark draining at deinit start. The signal-handler graceful-
@@ -972,6 +1066,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.timer_callbacks.deinit(self.allocator);
 
             // ── Phase 4: Tear down the ring ──────────────────────────
+            self.retireShutdownDeadline();
             self.io.deinit();
         }
 
@@ -2688,7 +2783,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     signal.requestShutdown();
                     self.running = false;
                 } else if (self.clock.now() >= self.drain_deadline) {
-                    log.info("drain timeout expired, forcing shutdown", .{});
+                    log.info("transfer drain ended; starting final shutdown", .{});
                     const signal = @import("signal.zig");
                     signal.requestShutdown();
                     self.running = false;
@@ -4623,6 +4718,67 @@ test "shutdown refuses to release buffers while an I/O backend cannot drain" {
     el.io.fail_all_ticks = true;
     try std.testing.expect(!el.drainRemainingCqes());
     try std.testing.expect(el.utp_send_inflight != 0);
+}
+
+test "shutdown deadline covers final I/O drain and cannot be extended" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const signal = @import("signal.zig");
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{ .hostility = .none }), 0);
+    defer signal.uninstallForTest();
+    defer el.deinit();
+
+    el.startDraining(30);
+    try std.testing.expectEqual(el.clock.now() + 20, el.drain_deadline);
+    try std.testing.expect(el.shutdown_deadline_pending);
+    try std.testing.expect(el.drainRemainingCqes());
+    try std.testing.expect(el.shutdown_deadline_pending);
+
+    try el.io.advance(29 * std.time.ns_per_s);
+    try std.testing.expect(!el.shutdown_deadline_expired);
+    el.startDraining(60);
+    try std.testing.expectEqual(el.clock.now() + 20, el.drain_deadline);
+    try el.io.advance(std.time.ns_per_s);
+    try std.testing.expect(el.shutdown_deadline_expired);
+    try std.testing.expect(!el.running);
+    try std.testing.expect(signal.isShutdownRequested());
+}
+
+test "normal shutdown retires its deadline before releasing the backend" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{ .hostility = .none }), 0);
+    el.startDraining(30);
+    el.deinit();
+}
+
+test "zero shutdown budget skips draining and caps cleanup at one second" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const signal = @import("signal.zig");
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{ .hostility = .none }), 0);
+    defer signal.uninstallForTest();
+    defer el.deinit();
+    el.startDraining(0);
+    try std.testing.expect(!el.running);
+    try std.testing.expect(signal.isShutdownRequested());
+    try std.testing.expect(el.shutdown_deadline_pending);
+    try el.io.advance(std.time.ns_per_s);
+    try std.testing.expect(el.shutdown_deadline_expired);
+}
+
+test "zero shutdown budget overrides an active drain" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const signal = @import("signal.zig");
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{ .hostility = .none }), 0);
+    defer signal.uninstallForTest();
+    defer el.deinit();
+    el.startDraining(30);
+    el.startDraining(0);
+    try std.testing.expect(!el.running);
+    try std.testing.expect(signal.isShutdownRequested());
+    try std.testing.expect(el.shutdown_deadline_expired);
 }
 
 test "selectTransport always returns tcp when outgoing utp disabled" {

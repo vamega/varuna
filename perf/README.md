@@ -30,6 +30,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Cancel rechecks before destroying the hasher](../progress-reports/2026-12-26-recheck-shutdown.md)
 
+[Bound total shutdown with an I/O deadline](../progress-reports/2026-12-26-shutdown-deadline.md)
+
 [Measure direct TCP receives with header lookahead](../progress-reports/2026-12-26-receive-lookahead.md)
 
 [Share uTP DATA packets through send completion](../progress-reports/2026-12-26-shared-utp.md)

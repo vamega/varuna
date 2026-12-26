@@ -27,6 +27,12 @@
         .new = "return true;\n            }\n            return true;\n        }\n\n        fn pendingBufferOperations",
     },
     .{
+        .name = "shutdown-deadline-expires-late",
+        .file = "src/io/event_loop.zig",
+        .old = "self.io.timeout(.{ .ns = @as(u64, timeout_s) * std.time.ns_per_s }, &self.shutdown_deadline_completion",
+        .new = "self.io.timeout(.{ .ns = @as(u64, timeout_s) * 2 * std.time.ns_per_s }, &self.shutdown_deadline_completion",
+    },
+    .{
         .name = "kernel-loans-forgets-late-iovecs",
         .file = "src/io/kernel_loans.zig",
         .old = "self.overflow_regions.append(std.heap.page_allocator, .{ .ptr = @constCast(memory.ptr), .len = memory.len, .kind = kind }) catch @panic(\"out of memory\");",

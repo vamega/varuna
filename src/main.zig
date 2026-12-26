@@ -426,6 +426,10 @@ fn runDaemonWithBackend(
         }
         main_loop.tick();
     }
+    // A traditional signal handler can stop the loop when signalfd setup
+    // failed. It has not entered the normal transfer drain, but teardown
+    // still needs the configured deadline before persistence can block.
+    if (!shared_el.draining) shared_el.startDraining(shared_el.shutdown_timeout);
     main_loop.persistAll();
 
     if (!main_loop.drain_announced) {

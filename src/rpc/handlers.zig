@@ -1748,12 +1748,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         ///
         /// Accepts an optional `timeout` parameter (seconds) from either the
         /// request body (form-encoded) or the query string. When omitted, the
-        /// daemon's configured `shutdown_timeout` is used. A timeout of 0 means
-        /// immediate shutdown with no drain period.
+        /// daemon's configured `shutdown_timeout` is used. This is the total
+        /// shutdown budget, including final cleanup. A timeout of 0 skips
+        /// draining and allows one second for the reply and safe teardown.
+        /// If already draining, 0 forces an immediate exit and may cut off
+        /// the reply.
         ///
         /// Sets the event loop into draining mode and requests shutdown so the
-        /// main loop exits after in-flight transfers complete (or the deadline
-        /// passes). Returns 200 immediately; the actual exit happens
+        /// main loop exits after in-flight transfers complete (or their drain
+        /// budget passes). Returns 200 immediately; the actual exit happens
         /// asynchronously.
         fn handleShutdown(self: *const Self, params: *const Params) server.Response {
             const signal = @import("../io/signal.zig");
@@ -1772,9 +1775,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 el.shutdown_timeout;
 
             if (timeout == 0) {
-                // Immediate shutdown, no drain
-                el.running = false;
-                signal.requestShutdown();
+                el.startDraining(0);
             } else {
                 el.startDraining(timeout);
                 // The event loop requests the shutdown when the drain ends.

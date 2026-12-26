@@ -226,6 +226,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Share uTP DATA packets through send completion](progress-reports/2026-12-26-shared-utp.md)
 - [Measure direct TCP receives with header lookahead](progress-reports/2026-12-26-receive-lookahead.md)
 - [Cancel rechecks before destroying the hasher](progress-reports/2026-12-26-recheck-shutdown.md)
+- [Bound total shutdown with an I/O deadline](progress-reports/2026-12-26-shutdown-deadline.md)
 - [Test plaintext TCP receives into the piece](progress-reports/2026-12-26-direct-receive.md)
 - [Reserve hash results and bound the worker queues](progress-reports/2026-12-26-hash-queues.md)
 - [Adapt idle download storage to recent demand](progress-reports/2026-12-26-adaptive-payloads.md)

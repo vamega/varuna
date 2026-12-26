@@ -513,6 +513,7 @@ serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file i
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 short-unchecked-file-is-disk-error	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
+shutdown-deadline-expires-late	src.root	io.event_loop.test.shutdown deadline covers final I/O drain and cannot be extended
 shutdown-drain-ignores-pending-io	src.root	io.event_loop.test.shutdown refuses to release buffers while an I/O backend cannot drain
 silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent tracker holds up nobody but itself
 silent-tracker-takes-all-slots	src.root	io.request_queue.test.servers take turns, and a silent one gets one request

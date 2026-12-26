@@ -250,7 +250,7 @@ Implemented in `src/io/event_loop.zig` (draining state, drain deadline, `hasPend
 On SIGTERM/SIGINT:
 1. **Stop accepting new work**: `tryAssignPieces` and `tryAssignWebSeedPieces` return immediately, `handleAccept` rejects inbound connections, `addPeerForTorrent` and `addUtpPeer` return `error.ShuttingDown`.
 2. **Drain in-flight transfers**: pending disk writes, hasher jobs, and active piece downloads are allowed to complete.
-3. **Timeout**: configurable `shutdown_timeout` (default 10s). When expired, forces shutdown regardless of pending work.
+3. **Timeout**: configurable `shutdown_timeout` (default 10s) covers draining and final cleanup. The drain ends early to reserve time for cleanup; when the full budget expires, the process exits if the event loop can dispatch its deadline.
 4. **Persist state**: resume DB writes flushed at drain start and again before final exit.
 5. **Send tracker stopped event**: `event=stopped` announces submitted to all trackers (fire-and-forget) at drain start.
 6. **Double-signal escape hatch**: a second SIGTERM/SIGINT during drain forces immediate shutdown.
@@ -258,7 +258,28 @@ On SIGTERM/SIGINT:
 Config:
 ```toml
 [daemon]
-shutdown_timeout = 10  # seconds, 0 = immediate shutdown
+shutdown_timeout = 10  # seconds, 0 = skip drain, 1s cleanup ceiling
+```
+
+An explicit WebAPI `timeout=0` during an existing drain forces immediate exit
+and may cut off its own reply.
+
+For a 30-second budget, transfer draining can use up to 20 seconds and final
+cleanup gets the remaining 10. A normal stop may finish earlier. The shutdown
+deadline remains armed through event-loop teardown, including waits for I/O
+completions. A blocked thread join or a backend that cannot dispatch any
+completion can still prevent an in-process deadline from firing. For a
+systemd-managed daemon, set `TimeoutStopSec=35s` (assuming no `ExecStop` step)
+as a separate hard-kill fallback for `systemctl stop`. systemd's clock begins
+when it starts the stop job, so leave a few seconds for signal delivery and
+scheduling. A WebAPI shutdown does not start a systemd stop job and therefore
+does not get this external fallback.
+
+For a 30-second Varuna setting, a systemd drop-in can contain:
+
+```ini
+[Service]
+TimeoutStopSec=35s
 ```
 
 ## Smart Ban

@@ -15,6 +15,18 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Make shutdown_timeout cover the whole stop
+
+Start one deadline at the first stop request and keep its I/O timer armed
+through event-loop teardown. Reserve at most 10 seconds, and at least one
+third of short budgets, for persistence and cleanup. Do not extend the
+deadline on repeated requests. At expiry, stop the process without freeing
+memory still loaned to I/O. Zero skips draining but allows up to one second
+for a WebAPI reply and final cleanup. Leave a few more seconds in
+`TimeoutStopSec` for thread or backend stalls that prevent an in-process
+timer callback. See the
+[shutdown deadline report](progress-reports/2026-12-26-shutdown-deadline.md).
+
 ### 2026-12-26 Use one bundled c-ares entropy path on Linux
 
 Use the Linux `getrandom` syscall on glibc and musl. Retry interruptions
