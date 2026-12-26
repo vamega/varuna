@@ -2,7 +2,9 @@
 
 An independent code review traced ownership across recheck, peer removal,
 seed cache, uTP, simulated kernel loans and startup/shutdown waits.
-The review found two concrete hazards and one leak; the fixes are on
+The review found two concrete hazards and one leak. The recheck fix
+was also merged independently into main as `5a0483e2`. The peer
+removal and seed cache fixes remain on
 `fix/async-memory-lifetimes-01a2b06a`. Full verification passed all
 38 checks in 497 seconds on the busy host.
 
