@@ -32,6 +32,19 @@ keep their existing slot ownership. Keep cumulative loss counts separate
 from the cursor for the next overflow report. Expose the counters through
 an authenticated Varuna extension so they remain readable during an outage.
 
+### 2026-12-26 Reuse disk completions and group piece metadata
+
+The piece header, block states and sender addresses die together. Keep
+them in one aligned allocation. The payload outlives them through hashing
+and disk I/O. Keep the common SmartBan sender inline until verification
+finishes and copy compact endpoints only for mixed pieces. The pending
+map pays for a larger value in each slot.
+
+Keep up to 32 idle disk spans and 32 idle file requests per loop. Both
+stay at stable addresses through retries. Bursts can allocate more and
+release the excess at completion. This limits the [retained memory](progress-reports/2026-12-26-transfer-allocators.md)
+while letting a completion callback reuse a slot immediately.
+
 ### 2026-12-26 Keep libc and bound transfer storage by lifetime
 
 Keep the C allocator as the release daemon's backing allocator. Both

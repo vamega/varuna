@@ -311,7 +311,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 ### Memory and locality
 
 - The [evaluation](perf/memory-locality.md) led to [measured changes](progress-reports/2026-12-26-locality-implementation.md) to packet slabs, metainfo ownership, WebAPI spills, piece tracking, file lookup, peer timers and send queues. The default uTP payload allocation starts at 8 MiB and can grow to 256 MiB. Upload and download admission use separate soft budgets.
-- [Libc call measurements](perf/libc-allocations.md) favor keeping the current backing allocator. Next measure bounded completion pools and shared storage for per-piece metadata. Stress the byte budgets with slow readers, slow writes and sustained packet loss.
+- [Libc call measurements](perf/libc-allocations.md) favor keeping the current backing allocator. The [three allocator changes](progress-reports/2026-12-26-transfer-allocators.md) combine piece metadata, reuse disk completions and inline single-sender SmartBan snapshots. Stress the byte budgets with slow readers, slow writes and sustained packet loss.
 - Repeat the [flagged CPU and throughput comparisons](progress-reports/2026-12-26-locality-implementation.md#runs-to-repeat-on-a-quiet-host) when the build host is quiet. Several results changed direction under load.
 
 ### Protocol
@@ -393,6 +393,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
+- **Delete and immediately add again in simulation.** [Seed 663](progress-reports/2026-12-26-transfer-allocators.md#verification) reports `torrent-not-deleted` after both commands at the same virtual time. The baseline and all three allocator builds reproduce it. Check how the simulator tracks the second add.
 - **WebAPI peer keys and simulation**. `sync/torrentPeers` can repeat a peer address and port in a JSON object (seed 1938). Two simulator checks need follow-up for an unsent resume at shutdown and queue changes between polls. See [replays and diagnosis](progress-reports/2026-12-25-client-replacement-review.md#follow-up-investigation).
 - **Shared files and moves.** External directory retargeting during an operation and symlinks on individual files remain risks. Staging reservations compare normalized paths. Recovery of a move cannot identify an outside replacement of the same length at the recorded destination if the original is gone. See [recovery limits](progress-reports/2026-12-25-move-collisions.md).
 - **Transfer totals and share limits**. The WebAPI and ratio calculation still count pre-existing verified data as downloaded. Inactivity limits and per-torrent actions are ignored. The general `time_active` field still uses the time since addition.
