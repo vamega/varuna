@@ -298,6 +298,15 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Next
 
+### Memory and locality
+
+- The [December 26 evaluation](perf/memory-locality.md) measured the cost of
+  the initial uTP packet pool, duplicate v1 metainfo and the scan of all peer
+  slots on piece completion. Test smaller initial pools under sustained load,
+  give loaded v1 sessions one immutable source and bound live transfer bytes.
+  The [experiments](progress-reports/2026-12-26-memory-locality.md) used
+  isolated prototypes. The daemon defaults are unchanged.
+
 ### Protocol
 - ~~**uTP outbound connections**~~: (DONE) outbound uTP connections, retransmission buffer, RTO retransmission.
 - ~~**PEX (BEP 11)**~~: (DONE) peer exchange via BEP 10 extensions, delta encoding, private torrent enforcement.

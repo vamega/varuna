@@ -4,6 +4,10 @@ Varuna is expected to move toward aggressive `io_uring` usage over time. This di
 
 Generated artifacts should go under `perf/output/`.
 
+The [memory and locality evaluation](memory-locality.md) separates daemon RSS,
+allocator traffic and structure sizes. It also covers the uTP loopback fixture
+and the difference between a free buffer limit and a limit on live data.
+
 ## Large collections
 
 `zig build perf-large-install -Doptimize=fast -- --torrents 1000 --existing`
