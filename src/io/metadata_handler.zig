@@ -473,7 +473,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             }
             if (self.proxy) |proxy| {
                 if (proxy.mode == .https and slot.proxy_tls == null) {
-                    proxy_tls.startTunnel(self.allocator, self.io, &slot.proxy_tls, slot.fd, proxy, &slot.completion, self, metadataConnectComplete, result) catch |err| {
+                    proxy_tls.start_tunnel(self.allocator, self.io, &slot.proxy_tls, slot.fd, proxy, &slot.completion, self, metadataConnectComplete, result) catch |err| {
                         log.debug("TLS to metadata peer proxy failed", .{ .reason = err });
                         self.onConnectComplete(slot, slot_idx, -1);
                         return .disarm;
@@ -633,7 +633,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             }
         }
 
-        fn proxyEndpoint(self: *const Self, address: net.Address) net.Address {
+        fn proxy_endpoint(self: *const Self, address: net.Address) net.Address {
             return if (self.proxy) |proxy| proxy.endpoint else address;
         }
 
@@ -643,7 +643,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             slot.op_in_flight = true;
             errdefer slot.op_in_flight = false;
             try self.io.connect(
-                .{ .fd = slot.fd, .addr = self.proxyEndpoint(self.peers.items[slot.peer_idx]) },
+                .{ .fd = slot.fd, .addr = self.proxy_endpoint(self.peers.items[slot.peer_idx]) },
                 &slot.completion,
                 self,
                 metadataConnectComplete,
@@ -703,7 +703,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 self.io,
                 self.source,
                 &slot.opening,
-                .{ .connect_tcp = self.proxyEndpoint(addr) },
+                .{ .connect_tcp = self.proxy_endpoint(addr) },
                 &slot.completion,
                 self,
                 metadataSocketComplete,
@@ -1344,7 +1344,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         }
 
         fn mayAsk(self: *const Self, peer_idx: u32) bool {
-            if (self.source) |source| if (!source.mayReach(self.proxyEndpoint(self.peers.items[peer_idx]))) return false;
+            if (self.source) |source| if (!source.mayReach(self.proxy_endpoint(self.peers.items[peer_idx]))) return false;
             return !self.isBanned(peer_idx);
         }
 

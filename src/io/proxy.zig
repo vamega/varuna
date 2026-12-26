@@ -26,7 +26,7 @@ pub const Proxy = struct {
             return error.UnsupportedProxyScheme;
         const authority = url[separator + 3 ..];
         const endpoint = net.Address.parseIpAndPort(authority) catch return error.InvalidProxyEndpoint;
-        if (endpoint.getPort() == 0 or isUnspecified(endpoint)) return error.InvalidProxyEndpoint;
+        if (endpoint.getPort() == 0 or is_unspecified(endpoint)) return error.InvalidProxyEndpoint;
         if (username) |user| {
             const pass = password orelse return error.InvalidProxyCredentials;
             if (user.len == 0 or user.len > 255 or pass.len == 0 or pass.len > 255) return error.InvalidProxyCredentials;
@@ -42,7 +42,7 @@ pub const Proxy = struct {
     }
 };
 
-pub fn isUnspecified(address: net.Address) bool {
+pub fn is_unspecified(address: net.Address) bool {
     return switch (address.any.family) {
         posix.AF.INET => address.in.sa.addr == 0,
         posix.AF.INET6 => std.mem.allEqual(u8, &address.in6.sa.addr, 0),
@@ -54,7 +54,7 @@ pub const Destination = union(enum) {
     ip: net.Address,
     name: struct { host: []const u8, port: u16 },
 
-    pub fn fromHost(host: []const u8, port: u16) !Destination {
+    pub fn from_host(host: []const u8, port: u16) !Destination {
         if (net.Address.parseIp(host, port)) |address| return .{ .ip = address } else |_| {}
         if (host.len == 0 or host.len > 255) return error.InvalidProxyDestination;
         for (host) |char| {
@@ -63,7 +63,7 @@ pub const Destination = union(enum) {
         return .{ .name = .{ .host = host, .port = port } };
     }
 
-    pub fn getPort(self: Destination) u16 {
+    pub fn get_port(self: Destination) u16 {
         return switch (self) {
             .ip => |ip| ip.getPort(),
             .name => |name| name.port,
@@ -74,9 +74,9 @@ pub const Destination = union(enum) {
 pub const max_udp_header = 3 + 1 + 1 + 255 + 2;
 pub const max_ip_udp_header = 3 + 1 + 16 + 2;
 
-pub fn udpHeader(buf: []u8, destination: Destination) !usize {
+pub fn udp_header(buf: []u8, destination: Destination) !usize {
     buf[0..3].* = .{ 0, 0, 0 };
-    return 3 + try writeAddress(buf[3..], destination);
+    return 3 + try write_address(buf[3..], destination);
 }
 
 pub const Datagram = struct {
@@ -84,13 +84,13 @@ pub const Datagram = struct {
     data: []const u8,
 };
 
-pub fn unwrapDatagram(packet: []const u8) !Datagram {
+pub fn unwrap_datagram(packet: []const u8) !Datagram {
     if (packet.len < 4 or !std.mem.allEqual(u8, packet[0..3], 0)) return error.InvalidProxyDatagram;
-    const address, const len = try readAddress(packet[3..]);
+    const address, const len = try read_address(packet[3..]);
     return .{ .source = address, .data = packet[3 + len ..] };
 }
 
-fn writeAddress(buf: []u8, destination: Destination) !usize {
+fn write_address(buf: []u8, destination: Destination) !usize {
     const end: usize = switch (destination) {
         .ip => |address| switch (address.any.family) {
             posix.AF.INET => blk: {
@@ -113,11 +113,11 @@ fn writeAddress(buf: []u8, destination: Destination) !usize {
             break :blk 2 + name.host.len;
         },
     };
-    std.mem.writeInt(u16, buf[end..][0..2], destination.getPort(), .big);
+    std.mem.writeInt(u16, buf[end..][0..2], destination.get_port(), .big);
     return end + 2;
 }
 
-fn readAddress(buf: []const u8) !struct { Destination, usize } {
+fn read_address(buf: []const u8) !struct { Destination, usize } {
     if (buf.len < 2) return error.InvalidProxyAddress;
     const end: usize = switch (buf[0]) {
         1 => 5,
@@ -175,7 +175,7 @@ pub const Handshake = struct {
             try result.connect;
             if (proxy.mode != .socks5) {
                 if (command != .connect) return error.ProxyUdpUnsupported;
-                try self.startHttp(destination, proxy);
+                try self.start_http(destination, proxy);
             } else {
                 self.buf[0..3].* = .{ 5, 1, if (proxy.username != null) 2 else 0 };
                 self.prepare(.send_methods, 3);
@@ -203,13 +203,13 @@ pub const Handshake = struct {
                         self.prepare(.send_auth, 3 + user.len + pass.len);
                     } else {
                         if (self.buf[1] != 0) return error.ProxyAuthenticationRejected;
-                        try self.startCommand(command, destination);
+                        try self.start_command(command, destination);
                     }
                 },
                 .send_auth => self.prepare(.read_auth, 2),
                 .read_auth => {
                     if (self.buf[0] != 1 or self.buf[1] != 0) return error.ProxyAuthenticationRejected;
-                    try self.startCommand(command, destination);
+                    try self.start_command(command, destination);
                 },
                 .send_command => self.prepare(.read_reply, 4),
                 .read_reply => {
@@ -228,11 +228,11 @@ pub const Handshake = struct {
                 },
                 .read_domain_length => self.extend(.read_address, @as(usize, self.buf[4]) + 2),
                 .read_address => {
-                    const address, _ = try readAddress(self.buf[3..self.end]);
+                    const address, _ = try read_address(self.buf[3..self.end]);
                     if (command == .connect) return .connected;
                     if (address != .ip or address.ip.getPort() == 0) return error.InvalidProxyRelay;
                     var relay = address.ip;
-                    if (isUnspecified(relay)) {
+                    if (is_unspecified(relay)) {
                         relay = proxy.endpoint;
                         relay.setPort(address.ip.getPort());
                     }
@@ -275,13 +275,13 @@ pub const Handshake = struct {
         self.end += extra;
     }
 
-    fn startCommand(self: *Handshake, command: Command, destination: Destination) !void {
+    fn start_command(self: *Handshake, command: Command, destination: Destination) !void {
         self.buf[0..3].* = .{ 5, @backingInt(command), 0 };
-        const address_len = try writeAddress(self.buf[3..], destination);
+        const address_len = try write_address(self.buf[3..], destination);
         self.prepare(.send_command, 3 + address_len);
     }
 
-    fn startHttp(self: *Handshake, destination: Destination, proxy: Proxy) !void {
+    fn start_http(self: *Handshake, destination: Destination, proxy: Proxy) !void {
         var authority_buf: [262]u8 = undefined;
         const authority = switch (destination) {
             .ip => |ip| try std.fmt.bufPrint(&authority_buf, "{f}", .{ip}),

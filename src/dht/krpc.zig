@@ -508,6 +508,11 @@ pub fn encodePingQuery(buf: []u8, txn_id: u16, our_id: NodeId) EncodeError!usize
     return encodeQuery(buf, txn_id, .ping, our_id, null, null, null, false);
 }
 
+/// Encode a ping with an opaque transaction ID.
+pub fn encode_ping_with_transaction(buf: []u8, transaction: []const u8, our_id: NodeId) EncodeError!usize {
+    return encode_query_with_transaction(buf, transaction, .ping, our_id, null, null, null, false);
+}
+
 /// Encode a find_node query.
 pub fn encodeFindNodeQuery(buf: []u8, txn_id: u16, our_id: NodeId, target: NodeId) EncodeError!usize {
     return encodeQuery(buf, txn_id, .find_node, our_id, &target, null, null, false);
@@ -534,6 +539,21 @@ pub fn encodeAnnouncePeerQuery(
 fn encodeQuery(
     buf: []u8,
     txn_id: u16,
+    method: Method,
+    our_id: NodeId,
+    target_or_hash: ?*const [20]u8,
+    port: ?u16,
+    token: ?[]const u8,
+    implied_port: bool,
+) EncodeError!usize {
+    var bytes: [2]u8 = undefined;
+    std.mem.writeInt(u16, &bytes, txn_id, .big);
+    return encode_query_with_transaction(buf, &bytes, method, our_id, target_or_hash, port, token, implied_port);
+}
+
+fn encode_query_with_transaction(
+    buf: []u8,
+    transaction: []const u8,
     method: Method,
     our_id: NodeId,
     target_or_hash: ?*const [20]u8,
@@ -595,9 +615,7 @@ fn encodeQuery(
 
     // "t"
     try w.byteString("t");
-    var tid_bytes: [2]u8 = undefined;
-    std.mem.writeInt(u16, &tid_bytes, txn_id, .big);
-    try w.byteString(&tid_bytes);
+    try w.byteString(transaction);
 
     // "y"
     try w.byteString("y");

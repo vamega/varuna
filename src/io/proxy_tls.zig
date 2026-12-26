@@ -46,7 +46,7 @@ pub const Tunnel = struct {
     pub fn create(allocator: std.mem.Allocator, fd: posix.fd_t, trust: tls.TrustStore, identity: []const u8) !*Tunnel {
         const tunnel = try allocator.create(Tunnel);
         errdefer allocator.destroy(tunnel);
-        tunnel.* = .{ .allocator = allocator, .stream = try trust.verifiedStream(identity), .fd = fd };
+        tunnel.* = .{ .allocator = allocator, .stream = try trust.verified_stream(identity), .fd = fd };
         return tunnel;
     }
 
@@ -61,14 +61,14 @@ pub const Tunnel = struct {
         self.handshake = .init(backend, ud, cb);
         self.references += 1;
         errdefer self.release();
-        try self.handshakeStep(backend, c);
+        try self.handshake_step(backend, c);
     }
 
-    fn handshakeStep(self: *Tunnel, backend: anytype, c: *ifc.Completion) !void {
+    fn handshake_step(self: *Tunnel, backend: anytype, c: *ifc.Completion) !void {
         const readiness = try self.stream.doHandshake();
         self.writer.start = 0;
         self.writer.end = try self.stream.pendingSend(&self.writer.ciphertext);
-        const callback = handshakeComplete(@TypeOf(backend));
+        const callback = handshake_complete(@TypeOf(backend));
         if (self.writer.end > 0) {
             try backend.send(.{ .fd = self.fd, .buf = self.writer.ciphertext[0..self.writer.end] }, c, self, callback);
         } else if (readiness == .complete) {
@@ -80,7 +80,7 @@ pub const Tunnel = struct {
         }
     }
 
-    fn handshakeComplete(comptime Backend: type) ifc.Callback {
+    fn handshake_complete(comptime Backend: type) ifc.Callback {
         return struct {
             fn callback(ud: ?*anyopaque, c: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
                 const self: *Tunnel = @ptrCast(@alignCast(ud.?));
@@ -90,14 +90,14 @@ pub const Tunnel = struct {
                     self.established = if (ready) |_| true else |_| false;
                     return self.finish(self.handshake, c, .{ .connect = ready });
                 }
-                self.handshakeProgress(backend, c, result) catch |err|
+                self.handshake_progress(backend, c, result) catch |err|
                     return self.finish(self.handshake, c, .{ .connect = err });
                 return .disarm;
             }
         }.callback;
     }
 
-    fn handshakeProgress(self: *Tunnel, backend: anytype, c: *ifc.Completion, result: ifc.Result) !void {
+    fn handshake_progress(self: *Tunnel, backend: anytype, c: *ifc.Completion, result: ifc.Result) !void {
         switch (result) {
             .send => |sent| {
                 const n = try sent;
@@ -105,7 +105,7 @@ pub const Tunnel = struct {
                 self.writer.start += n;
                 if (self.writer.start < self.writer.end) {
                     const bytes = self.writer.ciphertext[self.writer.start..self.writer.end];
-                    return backend.send(.{ .fd = self.fd, .buf = bytes }, c, self, handshakeComplete(@TypeOf(backend)));
+                    return backend.send(.{ .fd = self.fd, .buf = bytes }, c, self, handshake_complete(@TypeOf(backend)));
                 }
             },
             .recv => |received| {
@@ -115,7 +115,7 @@ pub const Tunnel = struct {
             },
             else => unreachable,
         }
-        try self.handshakeStep(backend, c);
+        try self.handshake_step(backend, c);
     }
 
     fn finish(self: *Tunnel, operation: Operation, c: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
@@ -125,9 +125,9 @@ pub const Tunnel = struct {
         return .disarm;
     }
 
-    fn queueRead(self: *Tunnel, backend: anytype, c: *ifc.Completion) !void {
-        const callback = readComplete(@TypeOf(backend));
-        if (try self.stream.readPlaintextOrEof(self.reader.buf)) |n| {
+    fn queue_read(self: *Tunnel, backend: anytype, c: *ifc.Completion) !void {
+        const callback = read_complete(@TypeOf(backend));
+        if (try self.stream.read_plaintext_or_eof(self.reader.buf)) |n| {
             if (n == 0) return backend.recv(.{ .fd = self.fd, .buf = &self.reader.ciphertext }, c, self, callback);
             self.reader.ready = n;
         } else {
@@ -136,7 +136,7 @@ pub const Tunnel = struct {
         try backend.timeout(.{ .ns = 0 }, c, self, callback);
     }
 
-    fn readComplete(comptime Backend: type) ifc.Callback {
+    fn read_complete(comptime Backend: type) ifc.Callback {
         return struct {
             fn callback(ud: ?*anyopaque, c: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
                 const self: *Tunnel = @ptrCast(@alignCast(ud.?));
@@ -151,13 +151,13 @@ pub const Tunnel = struct {
                 if (n == 0) return self.finish(operation, c, .{ .recv = 0 });
                 self.stream.feedRecv(self.reader.ciphertext[0..n]) catch |err|
                     return self.finish(operation, c, .{ .recv = err });
-                self.queueRead(backend, c) catch |err| return self.finish(operation, c, .{ .recv = err });
+                self.queue_read(backend, c) catch |err| return self.finish(operation, c, .{ .recv = err });
                 return .disarm;
             }
         }.callback;
     }
 
-    fn startWrite(self: *Tunnel, backend: anytype, data: []const u8, vectored: bool, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
+    fn start_write(self: *Tunnel, backend: anytype, data: []const u8, vectored: bool, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
         if (self.broken) return error.ProxyConnectionClosed;
         std.debug.assert(self.established);
         self.writer.operation = .init(backend, ud, cb);
@@ -170,39 +170,39 @@ pub const Tunnel = struct {
         }
         self.writer.consumed = try self.stream.writePlaintext(data[0..@min(8192, data.len)]);
         if (self.writer.consumed == 0) return error.TlsWriteFailed;
-        try self.queueWrite(backend, c);
+        try self.queue_write(backend, c);
     }
 
-    fn queueWrite(self: *Tunnel, backend: anytype, c: *ifc.Completion) !void {
+    fn queue_write(self: *Tunnel, backend: anytype, c: *ifc.Completion) !void {
         if (self.writer.start == self.writer.end) {
             self.writer.start = 0;
             self.writer.end = try self.stream.pendingSend(&self.writer.ciphertext);
         }
-        const callback = writeComplete(@TypeOf(backend));
+        const callback = write_complete(@TypeOf(backend));
         if (self.writer.end == 0) return backend.timeout(.{ .ns = 0 }, c, self, callback);
         const bytes = self.writer.ciphertext[self.writer.start..self.writer.end];
         try backend.send(.{ .fd = self.fd, .buf = bytes }, c, self, callback);
     }
 
-    fn writeComplete(comptime Backend: type) ifc.Callback {
+    fn write_complete(comptime Backend: type) ifc.Callback {
         return struct {
             fn callback(ud: ?*anyopaque, c: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
                 const self: *Tunnel = @ptrCast(@alignCast(ud.?));
                 const backend: Backend = @ptrCast(@alignCast(self.writer.operation.backend));
                 if (result == .timeout) {
                     const consumed = if (result.timeout) |_| self.writer.consumed else |err| err;
-                    return self.finishWrite(c, consumed);
+                    return self.finish_write(c, consumed);
                 }
-                const n = result.send catch |err| return self.finishWrite(c, err);
-                if (n == 0) return self.finishWrite(c, error.ProxyConnectionClosed);
+                const n = result.send catch |err| return self.finish_write(c, err);
+                if (n == 0) return self.finish_write(c, error.ProxyConnectionClosed);
                 self.writer.start += n;
-                self.queueWrite(backend, c) catch |err| return self.finishWrite(c, err);
+                self.queue_write(backend, c) catch |err| return self.finish_write(c, err);
                 return .disarm;
             }
         }.callback;
     }
 
-    fn finishWrite(self: *Tunnel, c: *ifc.Completion, consumed: anyerror!usize) ifc.CallbackAction {
+    fn finish_write(self: *Tunnel, c: *ifc.Completion, consumed: anyerror!usize) ifc.CallbackAction {
         if (consumed) |_| {} else |_| self.broken = true;
         return self.finish(self.writer.operation, c, if (self.writer.vectored) .{ .sendmsg = consumed } else .{ .send = consumed });
     }
@@ -231,12 +231,12 @@ fn Transport(comptime Backend: type) type {
                 tunnel.broken = true;
                 tunnel.release();
             }
-            try tunnel.queueRead(self.backend, c);
+            try tunnel.queue_read(self.backend, c);
         }
 
         pub fn send(self: Self, op: ifc.SendOp, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
             const tunnel = self.tunnel orelse return self.backend.send(op, c, ud, cb);
-            return tunnel.startWrite(self.backend, op.buf, false, c, ud, cb);
+            return tunnel.start_write(self.backend, op.buf, false, c, ud, cb);
         }
 
         pub fn sendmsg(self: Self, op: ifc.SendmsgOp, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
@@ -249,12 +249,12 @@ fn Transport(comptime Backend: type) type {
                 len += n;
                 if (len == buf.len) break;
             }
-            return tunnel.startWrite(self.backend, buf[0..len], true, c, ud, cb);
+            return tunnel.start_write(self.backend, buf[0..len], true, c, ud, cb);
         }
     };
 }
 
-pub fn startTunnel(allocator: std.mem.Allocator, backend: anytype, target: *?*Tunnel, fd: posix.fd_t, proxy: @import("proxy.zig").Proxy, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback, result: ifc.Result) !void {
+pub fn start_tunnel(allocator: std.mem.Allocator, backend: anytype, target: *?*Tunnel, fd: posix.fd_t, proxy: @import("proxy.zig").Proxy, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback, result: ifc.Result) !void {
     try result.connect;
     const tunnel = try Tunnel.create(allocator, fd, proxy.trust orelse return error.ProxyTlsTrustUnavailable, proxy.tls_identity.?);
     errdefer tunnel.release();

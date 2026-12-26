@@ -15,6 +15,14 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Fail closed for torrent proxy routing
+
+Use a literal proxy endpoint so startup requires no DNS lookup. Pass
+destination names to the proxy and apply device or address binding to the
+proxy connection. Use SOCKS5 UDP ASSOCIATE for tracker datagrams, uTP and DHT.
+UDP waits for a live relay, and HTTP CONNECT supports only TCP. The WebAPI
+keeps its own binding. See the [proxy configuration and limits](docs/proxy.md).
+
 ### 2026-12-26 Keep libc and bound transfer storage by lifetime
 
 Keep the C allocator as the release daemon's backing allocator. Both

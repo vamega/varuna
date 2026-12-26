@@ -61,10 +61,10 @@ pub const Association = struct {
         if (self.stage == .idle or self.stage == .closing) return;
         self.stage = .closing;
         self.relay = null;
-        self.closeControl(backend);
+        self.close_control(backend);
     }
 
-    fn closeControl(self: *Association, backend: anytype) void {
+    fn close_control(self: *Association, backend: anytype) void {
         if (self.fd < 0) return;
         const fd = self.fd;
         self.fd = -1;
@@ -79,7 +79,7 @@ pub const Association = struct {
                 self.advance(backend, result) catch |err| {
                     self.relay = null;
                     self.stage = .idle;
-                    self.closeControl(backend);
+                    self.close_control(backend);
                     self.notify(self.owner, self, .{ .failed = err });
                 };
                 return .disarm;

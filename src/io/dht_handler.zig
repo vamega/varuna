@@ -44,14 +44,14 @@ fn askBootstrapNodes(self: anytype, engine: *DhtEngine, now: i64) void {
     self.udp_ipv6_unreachable = false;
     if (self.proxy != null) {
         for (self.dht_bootstrap_nodes) |node| {
-            const target = proxy_mod.Destination.fromHost(node.host, node.port) catch continue;
+            const target = proxy_mod.Destination.from_host(node.host, node.port) catch continue;
             if (target == .ip) {
                 engine.addBootstrapNodes(&.{target.ip});
                 continue;
             }
             var buf: [512]u8 = undefined;
-            const len = engine.makeProxiedBootstrapPing(node.port, &buf) catch continue;
-            utp_handler.submitDatagram(self, buf[0..len], target) catch |err|
+            const len = engine.make_proxied_bootstrap_ping(node.port, &buf) catch continue;
+            utp_handler.submit_datagram(self, buf[0..len], target) catch |err|
                 log.debug("cannot send a proxied bootstrap ping", .{ .host = node.host, .reason = err });
         }
         return;

@@ -589,7 +589,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             slot.attempt = 0;
 
             if (self.proxy) |proxy| {
-                self.startProxyRequest(slot, slot_idx, proxy);
+                self.start_proxy_request(slot, slot_idx, proxy);
                 return;
             }
 
@@ -699,23 +699,23 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         // ── UDP request flow ─────────────────────────────────────
 
-        fn startProxyRequest(self: *Self, slot: *RequestSlot, slot_idx: u16, proxy: proxy_mod.Proxy) void {
-            const destination = proxy_mod.Destination.fromHost(slot.job.hostSlice(), slot.job.port) catch |err|
+        fn start_proxy_request(self: *Self, slot: *RequestSlot, slot_idx: u16, proxy: proxy_mod.Proxy) void {
+            const destination = proxy_mod.Destination.from_host(slot.job.hostSlice(), slot.job.port) catch |err|
                 return self.completeSlot(slot_idx, .{ .err = err });
             if (slot.job.kind == .resolve) return self.completeSlot(slot_idx, switch (destination) {
                 .ip => |address| .{ .address = address },
                 .name => .{ .err = error.ProxyRequiresDestination },
             });
             slot.proxy_target = destination;
-            slot.proxy_send_header_len = proxy_mod.udpHeader(&slot.proxy_send_header, destination) catch |err|
+            slot.proxy_send_header_len = proxy_mod.udp_header(&slot.proxy_send_header, destination) catch |err|
                 return self.completeSlot(slot_idx, .{ .err = err });
             slot.state = .proxy_associating;
             slot.last_send_time = self.clock.now();
-            slot.association.start(self.io, self.source, proxy, self, proxyEvent) catch |err|
+            slot.association.start(self.io, self.source, proxy, self, proxy_event) catch |err|
                 self.completeSlot(slot_idx, .{ .err = err });
         }
 
-        fn proxyEvent(context: *anyopaque, association: *Association, event: Association.Event) void {
+        fn proxy_event(context: *anyopaque, association: *Association, event: Association.Event) void {
             const self: *Self = @ptrCast(@alignCast(context));
             const slot: *RequestSlot = @fieldParentPtr("association", association);
             if (!self.stillActive(slot)) return;
@@ -950,9 +950,9 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             if (slot.proxy_target) |destination| {
                 if (!slot.recv_addr.eql(slot.address)) return self.submitRecvmsg(slot, slot_idx);
                 if (slot.recv_msg.flags & posix.MSG.TRUNC != 0) return self.submitRecvmsg(slot, slot_idx);
-                const datagram = proxy_mod.unwrapDatagram(slot.recv_buf[0..n]) catch
+                const datagram = proxy_mod.unwrap_datagram(slot.recv_buf[0..n]) catch
                     return self.submitRecvmsg(slot, slot_idx);
-                if (destination.getPort() != datagram.source.getPort())
+                if (destination.get_port() != datagram.source.get_port())
                     return self.submitRecvmsg(slot, slot_idx);
                 switch (destination) {
                     .ip => |address| if (datagram.source != .ip or !address.eql(datagram.source.ip))

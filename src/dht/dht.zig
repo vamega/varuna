@@ -83,12 +83,17 @@ const PendingQuery = struct {
     transaction_id: u16,
     target_id: NodeId, // node we queried
     target_addr: net.Address,
-    proxy_bootstrap: bool = false,
     sent_at: i64,
     lookup_idx: ?usize = null, // index into active_lookups
     /// What that lookup is for. Its slot may have another one by now.
     lookup_target: NodeId = @splat(0),
     method: krpc.Method,
+};
+
+const ProxiedBootstrap = struct {
+    transaction: [8]u8,
+    port: u16,
+    sent_at: i64,
 };
 
 /// The queries that wait for an answer. Transaction IDs are given one after the
@@ -140,12 +145,7 @@ const PendingQueries = struct {
         if (self.slots.len == 0) return null;
         const slot = self.at(transaction_id);
         const query = slot.* orelse return null;
-        if (query.transaction_id != transaction_id) return null;
-        if (query.proxy_bootstrap) {
-            // The proxy resolves the bootstrap hostname. It supplies the
-            // numeric sender in the reply and the port must still match.
-            if (query.target_addr.getPort() != sender.getPort()) return null;
-        } else if (!address.addressEql(&query.target_addr, &sender)) return null;
+        if (query.transaction_id != transaction_id or !address.addressEql(&query.target_addr, &sender)) return null;
         slot.* = null;
         self.count -= 1;
         return query;
@@ -428,6 +428,7 @@ pub const DhtEngine = struct {
     tokens: TokenManager,
     next_txn_id: u16 = 1,
     pending: PendingQueries = .{},
+    proxied_bootstrap: [8]?ProxiedBootstrap = @splat(null),
     /// A lookup keeps its index until it ends.
     active_lookups: std.ArrayList(?*Lookup) = .empty,
     /// How many of them are for torrents.
@@ -1515,19 +1516,18 @@ pub const DhtEngine = struct {
         }
     }
 
-    /// Register a ping sent to a name via a SOCKS5 UDP relay.
-    pub fn makeProxiedBootstrapPing(self: *DhtEngine, port: u16, buf: []u8) !usize {
-        const txn_id = self.allocTxnId();
-        const len = try krpc.encodePingQuery(buf, txn_id, self.own_id);
-        if (!self.addPending(.{
-            .transaction_id = txn_id,
-            .target_id = @splat(0),
-            .target_addr = .initIp4(@splat(0), port),
-            .proxy_bootstrap = true,
-            .sent_at = self.clock.now(),
-            .lookup_idx = null,
-            .method = .ping,
-        })) return error.TooManyQueries;
+    /// The proxy resolves the name, so no numeric endpoint is available for
+    /// matching the response. Keep a separate table with random transaction IDs.
+    pub fn make_proxied_bootstrap_ping(self: *DhtEngine, port: u16, buf: []u8) !usize {
+        const now = self.clock.now();
+        const slot = for (&self.proxied_bootstrap) |*entry| {
+            const pending = entry.* orelse break entry;
+            if (@abs(now - pending.sent_at) >= query_timeout_secs) break entry;
+        } else return error.TooManyQueries;
+        var transaction: [8]u8 = undefined;
+        self.random.bytes(&transaction);
+        const len = try krpc.encode_ping_with_transaction(buf, &transaction, self.own_id);
+        slot.* = .{ .transaction = transaction, .port = port, .sent_at = now };
         return len;
     }
 
@@ -1644,8 +1644,27 @@ pub const DhtEngine = struct {
     }
 
     fn findAndRemovePending(self: *DhtEngine, txn_id_bytes: []const u8, sender: net.Address) ?PendingQuery {
-        if (txn_id_bytes.len != 2) return null;
-        return self.pending.remove(std.mem.readInt(u16, txn_id_bytes[0..2], .big), sender);
+        if (txn_id_bytes.len == 2)
+            return self.pending.remove(std.mem.readInt(u16, txn_id_bytes[0..2], .big), sender);
+        if (txn_id_bytes.len != 8) return null;
+        const now = self.clock.now();
+        for (&self.proxied_bootstrap) |*entry| {
+            const pending = entry.* orelse continue;
+            if (@abs(now - pending.sent_at) >= query_timeout_secs) {
+                entry.* = null;
+                continue;
+            }
+            if (pending.port != sender.getPort() or !std.mem.eql(u8, &pending.transaction, txn_id_bytes)) continue;
+            entry.* = null;
+            return .{
+                .transaction_id = 0,
+                .target_id = @splat(0),
+                .target_addr = sender,
+                .sent_at = pending.sent_at,
+                .method = .ping,
+            };
+        }
+        return null;
     }
 };
 
@@ -2261,4 +2280,23 @@ test "a search ends when a node answers with another ID" {
         engine.tick(engine.clock.now());
     }
     try std.testing.expectEqual(0, engine.searches_running);
+}
+
+test "proxied DHT bootstrap requires its transaction and the requested port" {
+    var random = Random.simRandom(1);
+    var engine = DhtEngine.init(std.testing.allocator, &random, @splat(1));
+    defer engine.deinit();
+    engine.clock = Clock.simAtSecs(42);
+
+    var packet: [512]u8 = undefined;
+    const len = try engine.make_proxied_bootstrap_ping(6881, &packet);
+    const query = (try krpc.parse(packet[0..len])).query;
+    try std.testing.expectEqual(8, query.transaction_id.len);
+    var wrong = query.transaction_id[0..8].*;
+    wrong[0] ^= 1;
+    const sender = net.Address.initIp4(.{ 192, 0, 2, 1 }, 6881);
+    try std.testing.expect(engine.findAndRemovePending(&wrong, sender) == null);
+    try std.testing.expect(engine.findAndRemovePending(query.transaction_id, .initIp4(.{ 192, 0, 2, 1 }, 6882)) == null);
+    try std.testing.expect(engine.findAndRemovePending(query.transaction_id, sender) != null);
+    try std.testing.expect(engine.findAndRemovePending(query.transaction_id, sender) == null);
 }

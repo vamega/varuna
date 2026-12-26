@@ -256,7 +256,7 @@ fn submitPeerConnect(self: anytype, slot: u16) void {
     peer.connect_pending = true;
     if (self.proxy != null) self.peer_times[slot].last_activity = self.clock.now();
     self.io.connect(
-        .{ .fd = peer.fd, .addr = self.proxyEndpoint(peer.address), .deadline_ns = self.peer_connect_timeout_ns },
+        .{ .fd = peer.fd, .addr = self.proxy_endpoint(peer.address), .deadline_ns = self.peer_connect_timeout_ns },
         &peer.connect_completion,
         self,
         peerConnectCompleteFor(@TypeOf(self.*)),
@@ -381,7 +381,7 @@ pub fn peerConnectCompleteFor(comptime EL: type) io_interface.Callback {
             const offset = @intFromPtr(peer) - @intFromPtr(self.peers.ptr);
             const slot: u16 = @intCast(offset / @sizeOf(Peer));
             if (peer.state == .connecting and self.proxy != null) {
-                advanceProxy(self, slot, result);
+                advance_proxy(self, slot, result);
             } else {
                 const ok = switch (result) {
                     .connect => |r| if (r) |_| true else |_| false,
@@ -394,7 +394,7 @@ pub fn peerConnectCompleteFor(comptime EL: type) io_interface.Callback {
     }.cb;
 }
 
-fn advanceProxy(self: anytype, slot: u16, result: io_interface.Result) void {
+fn advance_proxy(self: anytype, slot: u16, result: io_interface.Result) void {
     const peer = &self.peers[slot];
     const handshake = peer.proxy_handshake orelse handshake: {
         const new = self.allocator.create(proxy_mod.Handshake) catch {
@@ -408,7 +408,7 @@ fn advanceProxy(self: anytype, slot: u16, result: io_interface.Result) void {
     const proxy = self.proxy.?;
     const callback = peerConnectCompleteFor(@TypeOf(self.*));
     if (proxy.mode == .https and peer.proxy_tls == null) {
-        proxy_tls.startTunnel(self.allocator, &self.io, &peer.proxy_tls, peer.fd, proxy, &peer.connect_completion, self, callback, result) catch |err| {
+        proxy_tls.start_tunnel(self.allocator, &self.io, &peer.proxy_tls, peer.fd, proxy, &peer.connect_completion, self, callback, result) catch |err| {
             log.debug("TLS to peer proxy failed", .{ .reason = err });
             handleConnectResult(self, slot, -1);
         };
@@ -953,7 +953,7 @@ pub fn redial(self: anytype, slot: u16) void {
         &self.io,
         &self.source,
         &peer.opening,
-        .{ .connect_tcp = self.proxyEndpoint(address) },
+        .{ .connect_tcp = self.proxy_endpoint(address) },
         &peer.connect_completion,
         self,
         peerSocketCompleteFor(@TypeOf(self.*)),

@@ -1012,14 +1012,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             if (self.proxy) |proxy| {
                 if (proxy.mode == .https and slot.proxy_tls == null) {
-                    proxy_tls.startTunnel(self.allocator, self.io, &slot.proxy_tls, slot.fd, proxy, &slot.completion, self, httpConnectComplete, result) catch |err| {
+                    proxy_tls.start_tunnel(self.allocator, self.io, &slot.proxy_tls, slot.fd, proxy, &slot.completion, self, httpConnectComplete, result) catch |err| {
                         self.completeSlot(slot_idx, .{ .err = err });
                         return .disarm;
                     };
                     slot.op_in_flight = true;
                     return .disarm;
                 }
-                const destination = proxy_mod.Destination.fromHost(slot.job.hostSlice(), slot.parsed.port) catch |err| {
+                const destination = proxy_mod.Destination.from_host(slot.job.hostSlice(), slot.parsed.port) catch |err| {
                     self.completeSlot(slot_idx, .{ .err = err });
                     return .disarm;
                 };
@@ -1075,7 +1075,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
             const host = slot.job.hostSlice();
             const stream = if (self.proxy) |proxy|
-                if (proxy.trust) |trust| trust.verifiedStream(host) else error.ProxyTlsTrustUnavailable
+                if (proxy.trust) |trust| trust.verified_stream(host) else error.ProxyTlsTrustUnavailable
             else
                 TlsStream.init(self.allocator, host);
             slot.tls_stream = stream catch {

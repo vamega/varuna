@@ -214,7 +214,7 @@ fn runDaemonWithBackend(
         log.err("check network.bind_device and network.bind_address", .{ .reason = err });
         return err;
     };
-    shared_el.proxy = try cfg.network.parseProxy();
+    shared_el.proxy = try cfg.network.parse_proxy();
     if (shared_el.proxy) |*proxy| {
         proxy.trust = varuna.io.tls.TrustStore.init(allocator) catch |err| trust: {
             if (proxy.mode == .https) return err;
@@ -295,7 +295,7 @@ fn runDaemonWithBackend(
     // before the event loop so that DHT bootstrap pings can be submitted and
     // inbound uTP connections can be accepted immediately when uTP is enabled.
     const utp_needed = transport_disp.toEnableUtp();
-    if (shared_el.udpSupported() and (cfg.network.dht or utp_needed)) {
+    if (shared_el.udp_supported() and (cfg.network.dht or utp_needed)) {
         shared_el.startUtpListener() catch |err| {
             log.warn("failed to start UDP listener", .{ .reason = err });
         };
@@ -326,9 +326,10 @@ fn runDaemonWithBackend(
         return err;
     };
     if (use_cares) {
-        if (dns_files) |*files| try initLinuxDns(&session_manager, &files.snapshot, cfg.network.dns);
+        const snapshot = if (dns_files) |*files| &files.snapshot else null;
+        try initLinuxDns(&session_manager, snapshot, cfg.network.dns);
     }
-    if (shared_el.dht_engine != null and shared_el.udpSupported()) {
+    if (shared_el.dht_engine != null and shared_el.udp_supported()) {
         // The event loop asks these, now and whenever nobody answers any more.
         shared_el.dht_bootstrap_nodes = &varuna.dht.bootstrap.bootstrap_nodes;
         if (shared_el.proxy == null) {
@@ -430,7 +431,7 @@ fn runDaemonWithBackend(
 fn logSource(el: anytype) void {
     if (el.proxy) |proxy| {
         log.info("outbound torrent traffic uses proxy", .{ .mode = proxy.mode, .endpoint = proxy.endpoint });
-        if (!el.udpSupported()) log.info("torrent UDP disabled for HTTP proxy", .{});
+        if (!el.udp_supported()) log.info("torrent UDP disabled for HTTP proxy", .{});
     }
     const source = &el.source;
     if (!source.isSet()) return;
@@ -485,12 +486,15 @@ const DhtState = struct {
 
 /// c-ares reads system DNS configuration when it opens a channel. Create both
 /// executors during startup so no request has to load that configuration.
-fn initLinuxDns(session_manager: anytype, files: *const varuna.io.dns.files.Snapshot, mode: varuna.io.dns.Mode) !void {
+fn initLinuxDns(session_manager: anytype, files: ?*const varuna.io.dns.files.Snapshot, mode: varuna.io.dns.Mode) !void {
+    // Construct both channels before starting the daemon. A proxy skips all
+    // lookups, so its executors have no live resolver configuration.
     const http = try session_manager.ensureTrackerExecutor();
     const udp = try session_manager.ensureUdpTrackerExecutor();
+    const snapshot = files orelse return;
     const endpoint = varuna.io.dns.varlink.endpoint;
-    http.dns_resolver.configure(files, mode, endpoint);
-    udp.dns_resolver.configure(files, mode, endpoint);
+    http.dns_resolver.configure(snapshot, mode, endpoint);
+    udp.dns_resolver.configure(snapshot, mode, endpoint);
 }
 
 /// Create the DHT persistence database, load persisted state, and create the

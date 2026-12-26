@@ -432,7 +432,7 @@ pub const Config = struct {
 
         /// Resolve the effective TransportDisposition from config fields.
         /// `transport` takes precedence when set; otherwise falls back to `enable_utp`.
-        pub fn parseProxy(self: Network) !?@import("io/proxy.zig").Proxy {
+        pub fn parse_proxy(self: Network) !?@import("io/proxy.zig").Proxy {
             const proxy_mod = @import("io/proxy.zig");
             const url = self.proxy orelse {
                 if (self.proxy_username != null or self.proxy_password != null) return error.InvalidProxyCredentials;
@@ -444,7 +444,7 @@ pub const Config = struct {
                 return error.HttpsProxyRequiresTls;
             if (self.proxy_tls_name) |name| {
                 if (proxy.mode != .https or name.len > 253) return error.InvalidProxyTlsName;
-                _ = proxy_mod.Destination.fromHost(name, 0) catch return error.InvalidProxyTlsName;
+                _ = proxy_mod.Destination.from_host(name, 0) catch return error.InvalidProxyTlsName;
                 proxy.tls_identity = name;
             }
             return proxy;
@@ -779,7 +779,7 @@ pub fn validateConfig(config: Config) !void {
     _ = try config.logging.options();
     _ = try parseRuntimeIoBackend(config.daemon.io_backend);
     _ = try parseEncryptionMode(config.network.encryption);
-    if (try config.network.parseProxy() == null) {
+    if (try config.network.parse_proxy() == null) {
         if (!dns_mod.uses_cares and config.network.dns != .auto) return error.DnsModeUnsupported;
         if (config.network.dns == .varlink and config.network.bind_address != null) return error.VarlinkCannotBindAddress;
     }
@@ -1414,7 +1414,7 @@ test "senseless DHT speeds are refused" {
 test "proxy config requires a literal endpoint and complete credentials" {
     var config = try loadText("[network]\nproxy = \"socks5h://[::1]:1080\"\nproxy_username = \"user\"\nproxy_password = \"pass\"\n");
     defer config.deinit();
-    const proxy = (try config.value.network.parseProxy()).?;
+    const proxy = (try config.value.network.parse_proxy()).?;
     try std.testing.expectEqual(.socks5, proxy.mode);
     try std.testing.expectEqual(1080, proxy.endpoint.getPort());
     try std.testing.expectEqualStrings("user", proxy.username.?);

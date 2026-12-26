@@ -35,11 +35,11 @@ const TlsStreamStub = struct {
             return error.TlsNotAvailable;
         }
         pub fn deinit(_: Trust) void {}
-        pub fn verifiedStream(_: Trust, _: []const u8) !TlsStreamStub {
+        pub fn verified_stream(_: Trust, _: []const u8) !TlsStreamStub {
             return error.TlsNotAvailable;
         }
     };
-    pub fn readPlaintextOrEof(_: *TlsStreamStub, _: []u8) !?usize {
+    pub fn read_plaintext_or_eof(_: *TlsStreamStub, _: []u8) !?usize {
         return error.TlsNotAvailable;
     }
     pub fn deinit(_: *TlsStreamStub) void {}
@@ -130,10 +130,10 @@ const TlsStreamImpl = struct {
         ctx: *ssl_c.SSL_CTX,
 
         pub fn init(allocator: std.mem.Allocator) (Error || error{OutOfMemory})!Trust {
-            return initWithPaths(allocator, false);
+            return init_with_paths(allocator, false);
         }
 
-        fn initWithPaths(allocator: std.mem.Allocator, use_default_paths: bool) (Error || error{OutOfMemory})!Trust {
+        fn init_with_paths(allocator: std.mem.Allocator, use_default_paths: bool) (Error || error{OutOfMemory})!Trust {
             const ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_method()) orelse return error.TlsInitFailed;
             errdefer ssl_c.SSL_CTX_free(ctx);
             if (!(try loadVerifyPaths(allocator, ctx, use_default_paths))) return error.TlsInitFailed;
@@ -145,19 +145,19 @@ const TlsStreamImpl = struct {
             ssl_c.SSL_CTX_free(self.ctx);
         }
 
-        pub fn verifiedStream(self: Trust, identity: []const u8) Error!TlsStreamImpl {
-            return initOnContext(self.ctx, identity, true);
+        pub fn verified_stream(self: Trust, identity: []const u8) Error!TlsStreamImpl {
+            return init_on_context(self.ctx, identity, true);
         }
     };
 
     /// Create a new TLS client stream configured for the given SNI hostname.
     pub fn init(allocator: std.mem.Allocator, hostname: []const u8) (Error || error{OutOfMemory})!TlsStreamImpl {
-        const trust = try Trust.initWithPaths(allocator, true);
+        const trust = try Trust.init_with_paths(allocator, true);
         defer trust.deinit();
-        return initOnContext(trust.ctx, hostname, false);
+        return init_on_context(trust.ctx, hostname, false);
     }
 
-    fn initOnContext(ctx: *ssl_c.SSL_CTX, hostname: []const u8, verify_identity: bool) Error!TlsStreamImpl {
+    fn init_on_context(ctx: *ssl_c.SSL_CTX, hostname: []const u8, verify_identity: bool) Error!TlsStreamImpl {
         const ssl = ssl_c.SSL_new(ctx) orelse
             return error.TlsSslFailed;
         errdefer ssl_c.SSL_free(ssl);
@@ -281,10 +281,10 @@ const TlsStreamImpl = struct {
     /// Read decrypted plaintext from BoringSSL.
     /// Returns the number of bytes read, or 0 if no plaintext is available yet.
     pub fn readPlaintext(self: *TlsStreamImpl, buf: []u8) Error!usize {
-        return (try self.readPlaintextOrEof(buf)) orelse 0;
+        return (try self.read_plaintext_or_eof(buf)) orelse 0;
     }
 
-    pub fn readPlaintextOrEof(self: *TlsStreamImpl, buf: []u8) Error!?usize {
+    pub fn read_plaintext_or_eof(self: *TlsStreamImpl, buf: []u8) Error!?usize {
         const n = ssl_c.SSL_read(self.ssl, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))));
         if (n > 0) return @as(usize, @intCast(n));
 

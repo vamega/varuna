@@ -3,6 +3,18 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "socks5-direct-udp-for-ip-literals",
+        .file = "src/tracker/udp_executor.zig",
+        .old = "if (self.proxy) |proxy| {\n                self.start_proxy_request",
+        .new = "if (if (net.Address.parseIp(job.hostSlice(), job.port)) |_| null else |_| self.proxy) |proxy| {\n                self.start_proxy_request",
+    },
+    .{
+        .name = "socks5-dht-bootstrap-accepts-wrong-transaction",
+        .file = "src/dht/dht.zig",
+        .old = " or !std.mem.eql(u8, &pending.transaction, txn_id_bytes)) continue;",
+        .new = ") continue;",
+    },
+    .{
         .name = "socks5-accepts-fragmented-udp",
         .file = "src/io/proxy.zig",
         .old = "packet[0..3], 0",
@@ -3744,8 +3756,8 @@
     .{
         .name = "api-wider-not-noticed",
         .file = "src/rpc/listen_places.zig",
-        .old = "place.device == null and address_mod.isUnspecified(&place.address)",
-        .new = "place.device != null and address_mod.isUnspecified(&place.address)",
+        .old = "place.device == null and address_mod.is_unspecified(&place.address)",
+        .new = "place.device != null and address_mod.is_unspecified(&place.address)",
     },
     .{
         .name = "api-loopback-counts-as-remote",

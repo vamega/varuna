@@ -111,10 +111,10 @@ fn findUtpRecvSlotByCompletion(self: anytype, completion: *io_interface.Completi
 
 /// Submit a SENDMSG SQE to send a uTP packet over UDP.
 pub fn submitUtpSend(self: anytype, data: []const u8, remote: net.Address) !void {
-    return submitDatagram(self, data, .{ .ip = remote });
+    return submit_datagram(self, data, .{ .ip = remote });
 }
 
-pub fn submitDatagram(self: anytype, data: []const u8, destination: proxy_mod.Destination) !void {
+pub fn submit_datagram(self: anytype, data: []const u8, destination: proxy_mod.Destination) !void {
     if (self.udp_fd < 0) return;
     const relay = if (self.proxy != null) self.proxy_udp.relay orelse return error.ProxyUdpNotReady else null;
     const remote = relay orelse destination.ip;
@@ -125,7 +125,7 @@ pub fn submitDatagram(self: anytype, data: []const u8, destination: proxy_mod.De
 
     // Copy data into send buffer
     const len = @min(data.len, 1500);
-    const header_len = if (relay != null) try proxy_mod.udpHeader(&slot.data, destination) else 0;
+    const header_len = if (relay != null) try proxy_mod.udp_header(&slot.data, destination) else 0;
     slot.len = header_len + len;
     slot.remote = remote;
     @memcpy(slot.data[header_len..][0..len], data[0..len]);
@@ -337,7 +337,7 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
         const relay = self.proxy_udp.relay orelse return;
         if (!remote.eql(normalizeMappedAddr(relay))) return;
         if (slot.msg.flags & posix.MSG.TRUNC != 0) return;
-        const datagram = proxy_mod.unwrapDatagram(data) catch return;
+        const datagram = proxy_mod.unwrap_datagram(data) catch return;
         if (datagram.source != .ip or datagram.data.len == 0 or datagram.data.len > 1500) return;
         handleDatagram(self, datagram.data, normalizeMappedAddr(datagram.source.ip));
     } else {
