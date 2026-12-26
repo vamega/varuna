@@ -44,3 +44,22 @@ and 308.1 → 171.9 MiB median peak. All seeds became ready.
 All 24 files matched. Timing ranges overlap. See
 `src/torrent/session.zig:67`, `src/torrent/metainfo.zig:208` and
 `src/daemon/torrent_session.zig:1077`.
+
+## 3. WebAPI response storage
+
+Release request spills after the final send or close. Limit spills including
+headers to 256 MiB per server, with a 64 MiB per-request payload cap.
+Copy contiguous hashes under the manager lock, then format into a single
+exact-sized response. In two runs each, eight persistent clients fetching
+20,000 hashes one at a time added 41.11 → 1.08 MiB of daemon RSS. Both
+returned 860,001 bytes per response. All 65 focused tests passed.
+
+| Transport | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP | 780 → 830 | 0.160 → 0.150 |
+| uTP | 119.4 → 118.2 | 0.735 → 0.740 |
+
+All 24 files matched. The uTP difference is within the observed variation
+(107–132 and 108–127 MiB/s). See `src/rpc/server.zig:754`,
+`src/rpc/scratch.zig:232`, `src/daemon/session_manager.zig:4021` and
+`src/rpc/handlers.zig:1884`.

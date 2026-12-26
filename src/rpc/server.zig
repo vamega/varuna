@@ -44,9 +44,7 @@ pub const request_arena_slab = 256 * 1024;
 /// remaining bounded; oversize allocations surface `error.OutOfMemory`
 /// and the handler returns 500.
 ///
-/// Active-slot worst-case = `max_api_clients × request_arena_capacity`
-/// = 64 × 64 MiB = 4 GiB at full saturation; in practice qBittorrent
-/// UIs hold 1–3 connections, so the typical working set is 64–192 MiB.
+/// All active slots also share a 256 MiB spill limit including headers.
 pub const request_arena_capacity = 64 * 1024 * 1024;
 
 const ClientOp = struct {
@@ -68,6 +66,7 @@ pub fn ApiServerOf(comptime IO: type) type {
         io: *IO,
         allocator: std.mem.Allocator,
         listeners: []Listener = &.{},
+        spill_available: usize = 256 * 1024 * 1024,
         clients: [max_api_clients]ApiClient = @as([max_api_clients]ApiClient, @splat(.{})),
         client_generations: [max_api_clients]u32 = @as([max_api_clients]u32, @splat(0)),
         handler: *const fn (std.mem.Allocator, Request) Response = defaultHandler,
@@ -524,7 +523,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                     self.closeClient(slot);
                     return .disarm;
                 }
-                releaseClientResponse(self, client);
+                finishClientResponse(self, client);
                 dropRequest(client);
                 if (client.recv_offset > 0) {
                     self.processBufferedRequest(slot, true);
@@ -648,9 +647,13 @@ pub fn ApiServerOf(comptime IO: type) type {
             errdefer if (owned_body) |owned| {
                 if (!ownedBodyManagedByArena(client, owned)) self.allocator.free(owned);
             };
-            defer if (response.owned_extra_headers) |owned| {
-                if (!ownedBodyManagedByArena(client, owned)) self.allocator.free(owned);
-            };
+            // A failed submission can close and reset the slot before this
+            // function returns. Determine ownership while the spills are live.
+            const extra = if (response.owned_extra_headers) |owned|
+                if (ownedBodyManagedByArena(client, owned)) null else owned
+            else
+                null;
+            defer if (extra) |owned| self.allocator.free(owned);
 
             releaseClientResponse(self, client);
 
@@ -754,7 +757,6 @@ pub fn ApiServerOf(comptime IO: type) type {
         fn closeClient(self: *Self, slot: u8) void {
             const client = &self.clients[slot];
             var retained_recv_buf: ?[]u8 = null;
-            var retained_arena: ?scratch.TieredArena = null;
             if (client.fd >= 0) {
                 self.closeFd(client.fd);
                 client.fd = -1;
@@ -766,13 +768,8 @@ pub fn ApiServerOf(comptime IO: type) type {
                     self.allocator.free(buf);
                 }
             }
-            // Retain arena across slot reuse, same as `recv_buf`. The slab is
-            // reset (lazily — by `ensureRequestArena` on the next request),
-            // not freed. Only `deinit` truly frees the slab.
-            if (client.request_arena) |arena| {
-                retained_arena = arena;
-            }
-            releaseClientResponse(self, client);
+            finishClientResponse(self, client);
+            const retained_arena = client.request_arena;
             client.* = .{};
             client.recv_buf = retained_recv_buf;
             client.request_arena = retained_arena;
@@ -1041,6 +1038,7 @@ fn preallocateRequestArenas(server: anytype) void {
 fn ensureRequestArena(self: anytype, client: *ApiClient) !std.mem.Allocator {
     if (client.request_arena) |*arena| {
         arena.reset();
+        arena.spill_available = &self.spill_available;
         return arena.allocator();
     }
     client.request_arena = try scratch.TieredArena.init(
@@ -1048,6 +1046,7 @@ fn ensureRequestArena(self: anytype, client: *ApiClient) !std.mem.Allocator {
         request_arena_slab,
         request_arena_capacity,
     );
+    client.request_arena.?.spill_available = &self.spill_available;
     return client.request_arena.?.allocator();
 }
 
@@ -1089,6 +1088,13 @@ fn advanceSendProgress(client: *ApiClient, sent: usize) !bool {
     if (body_sent > body_remaining) return error.InvalidSendLength;
     client.body_offset += body_sent;
     return client.header_offset == header.len and client.body_offset == client.body.len;
+}
+
+/// Only after the final send or close. sendResponse also clears old
+/// response fields while the new response already owns arena bytes.
+fn finishClientResponse(self: anytype, client: *ApiClient) void {
+    releaseClientResponse(self, client);
+    if (client.request_arena) |*arena| arena.reset();
 }
 
 fn releaseClientResponse(self: anytype, client: *ApiClient) void {
@@ -1354,4 +1360,15 @@ test "a failed accept is repeated only while the server listens" {
     listener.fd = -1;
     try std.testing.expectEqual(.disarm, ApiServer.apiAcceptComplete(&listener, &completion, failed));
     try std.testing.expectEqual(0, server.ops_in_flight);
+}
+
+test "finishing a response releases its spill before slot reuse" {
+    const server = .{ .allocator = std.testing.allocator };
+    var client: ApiClient = .{ .request_arena = try scratch.TieredArena.init(std.testing.allocator, 32, 256) };
+    defer client.request_arena.?.deinit();
+    client.owned_body = try client.request_arena.?.allocator().alloc(u8, 128);
+    finishClientResponse(&server, &client);
+    try std.testing.expect(client.owned_body == null);
+    try std.testing.expectEqual(0, client.request_arena.?.used_bytes);
+    try std.testing.expect(client.request_arena.?.spill_head == null);
 }

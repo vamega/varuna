@@ -4017,37 +4017,21 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return availability;
         }
 
-        /// Get piece hashes as hex-encoded strings for a torrent.
-        pub fn getPieceHashes(self: *Self, allocator: std.mem.Allocator, hash: []const u8) ![][]const u8 {
+        /// Snapshot the contiguous binary table. The caller can format it
+        /// after unlocking, even if the torrent is removed meanwhile.
+        pub fn copyPieceHashes(self: *Self, allocator: std.mem.Allocator, hash: []const u8) ![]u8 {
             self.mutex.lock();
             defer self.mutex.unlock();
-
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             if (session.torrent_bytes.len == 0) return error.TorrentNotReady;
-
+            if (session.session) |*loaded| {
+                if (loaded.hashes_in_torrent.len != 0 or loaded.layout.version == .v2)
+                    return allocator.dupe(u8, loaded.hashes_in_torrent);
+            }
+            // A stopped torrent may never have had a loaded session.
             const meta = try @import("../torrent/metainfo.zig").parse(allocator, session.torrent_bytes);
             defer @import("../torrent/metainfo.zig").freeMetainfo(allocator, meta);
-
-            if (meta.pieces.len == 0) return try allocator.alloc([]const u8, 0);
-
-            const piece_count = meta.pieces.len / 20;
-            var hashes = try allocator.alloc([]const u8, piece_count);
-            var built: usize = 0;
-            errdefer {
-                for (hashes[0..built]) |h| allocator.free(h);
-                allocator.free(hashes);
-            }
-
-            var i: usize = 0;
-            while (i < piece_count) : (i += 1) {
-                const piece_hash = meta.pieces[i * 20 ..][0..20];
-                const hex_arr = std.fmt.bytesToHex(piece_hash, .lower);
-                const hex = try allocator.dupe(u8, &hex_arr);
-                hashes[built] = hex;
-                built += 1;
-            }
-
-            return hashes;
+            return allocator.dupe(u8, meta.pieces);
         }
 
         /// Add manually-specified peers to a torrent.

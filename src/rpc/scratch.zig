@@ -92,6 +92,9 @@ pub const TieredArena = struct {
     cap_bytes: usize,
     /// Head of the linked list of spilled allocations to free on reset.
     spill_head: ?*SpillNode = null,
+    /// All slots on a server share this counter on the event-loop thread.
+    /// Charge actual allocations, including padding and headers.
+    spill_available: ?*usize = null,
     /// Diagnostics: peak used since init.
     high_water: usize = 0,
 
@@ -206,6 +209,7 @@ pub const TieredArena = struct {
             const raw_ptr: [*]u8 = @ptrFromInt(node_addr);
             const raw_slice = raw_ptr[0..node.total_len];
             const eff_align: std.mem.Alignment = @fromBackingInt(@intCast(node.log2_align));
+            if (self.spill_available) |available| available.* += node.total_len;
             self.parent.rawFree(raw_slice, eff_align, @returnAddress());
             cur = next;
         }
@@ -229,7 +233,7 @@ pub const TieredArena = struct {
 
     fn vtableAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *TieredArena = @ptrCast(@alignCast(ctx));
-        if (self.used_bytes + len > self.cap_bytes) return null;
+        if (len > self.cap_bytes - self.used_bytes) return null;
 
         // Try the slab first via the FBA's allocator.
         const fba_alloc = self.fba.allocator();
@@ -244,10 +248,12 @@ pub const TieredArena = struct {
         // properly aligned.
         const align_bytes = alignment.toByteUnits();
         const header_size = std.mem.alignForward(usize, @sizeOf(SpillNode), align_bytes);
-        const total = header_size + len;
+        const total = std.math.add(usize, header_size, len) catch return null;
+        if (self.spill_available) |available| if (total > available.*) return null;
         const node_align = std.mem.Alignment.of(SpillNode);
         const eff_align = if (node_align.toByteUnits() > align_bytes) node_align else alignment;
         const raw_ptr = self.parent.rawAlloc(total, eff_align, ret_addr) orelse return null;
+        if (self.spill_available) |available| available.* -= total;
         const node_ptr: *SpillNode = @ptrCast(@alignCast(raw_ptr));
         node_ptr.* = .{
             .next = self.spill_head,
@@ -262,6 +268,7 @@ pub const TieredArena = struct {
 
     fn vtableResize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *TieredArena = @ptrCast(@alignCast(ctx));
+        if (new_len > buf.len and new_len - buf.len > self.cap_bytes - self.used_bytes) return false;
         // Slab path: forward to FBA's resize semantics.
         if (self.slabContains(buf)) {
             const fba_alloc = self.fba.allocator();
@@ -452,4 +459,32 @@ test "TieredArena free is a no-op (resets reclaim)" {
 
     arena.reset();
     try std.testing.expectEqual(@as(usize, 0), arena.used());
+}
+
+test "request arena resize cannot pass the cap after a spill" {
+    var arena = try TieredArena.init(std.testing.allocator, 64, 128);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const small = try a.alloc(u8, 16);
+    _ = try a.alloc(u8, 100);
+    try std.testing.expect(!a.resize(small, 40));
+    try std.testing.expectEqual(116, arena.used_bytes);
+}
+
+test "client arenas share spill space and release headers on reset" {
+    var available: usize = 160;
+    var first = try TieredArena.init(std.testing.allocator, 32, 1024);
+    defer first.deinit();
+    var second = try TieredArena.init(std.testing.allocator, 32, 1024);
+    defer second.deinit();
+    first.spill_available = &available;
+    second.spill_available = &available;
+    _ = try first.allocator().alloc(u8, 96);
+    try std.testing.expect(available < 64);
+    try std.testing.expectError(error.OutOfMemory, second.allocator().alloc(u8, 64));
+    first.reset();
+    try std.testing.expectEqual(160, available);
+    _ = try second.allocator().alloc(u8, 64);
+    second.reset();
+    try std.testing.expectEqual(160, available);
 }

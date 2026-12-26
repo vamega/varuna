@@ -1881,17 +1881,16 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const hash = params.get("hash") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
 
-            const hashes = self.session_manager.getPieceHashes(allocator, hash) catch |err| switch (err) {
+            const hashes = self.session_manager.copyPieceHashes(allocator, hash) catch |err| switch (err) {
                 error.TorrentNotFound => return .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
                 error.TorrentNotReady => return .{ .body = "[]" },
                 else => return .{ .status = 500, .body = "{\"error\":\"internal\"}" },
             };
-            defer {
-                for (hashes) |h| allocator.free(h);
-                allocator.free(hashes);
-            }
-
-            return json_response.response(allocator, 200, hashes);
+            defer allocator.free(hashes);
+            if (hashes.len == 0) return .{ .body = "[]" };
+            const body = encodePieceHashes(allocator, hashes) catch
+                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            return .{ .body = body, .owned_body = body };
         }
 
         /// GET /api/v2/torrents/pieceAvailability -- return peer availability count per piece.
@@ -2797,4 +2796,29 @@ test "serializeTorrentInfo handles zero-size torrent" {
     // amount_left should be 0 when total_size is 0
     try std.testing.expect(std.mem.indexOf(u8, body, "\"amount_left\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"total_size\":0") != null);
+}
+
+/// Each hash is 40 lowercase hex characters, two quotes and a separator.
+fn encodePieceHashes(allocator: std.mem.Allocator, hashes: []const u8) ![]u8 {
+    std.debug.assert(hashes.len > 0 and hashes.len % 20 == 0);
+    const len = try std.math.mul(usize, hashes.len / 20, 43);
+    const body = try allocator.alloc(u8, try std.math.add(usize, len, 1));
+    for (0..hashes.len / 20) |i| {
+        const part = body[43 * i ..][0..43];
+        part[0] = if (i == 0) '[' else ',';
+        part[1] = '"';
+        part[2..42].* = std.fmt.bytesToHex(hashes[i * 20 ..][0..20].*, .lower);
+        part[42] = '"';
+    }
+    body[len] = ']';
+    return body;
+}
+
+test "pieceHashes uses a single exact size response for multiple hashes" {
+    var storage: [87]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const first: [20]u8 = @splat(0);
+    const second: [20]u8 = @splat(0xab);
+    const body = try encodePieceHashes(fixed.allocator(), &(first ++ second));
+    try std.testing.expectEqualStrings("[\"" ++ "0000000000000000000000000000000000000000" ++ "\",\"" ++ "abababababababababababababababababababab" ++ "\"]", body);
 }
