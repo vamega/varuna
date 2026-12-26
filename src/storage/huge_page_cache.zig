@@ -20,6 +20,7 @@ pub const HugePageCache = struct {
     buffer: []align(std.heap.page_size_min) u8,
     capacity: usize,
     used: usize = 0,
+    outstanding: usize = 0,
     huge_page_hint_enabled: bool,
     free_ranges: std.ArrayListUnmanaged(Range) = .empty,
 
@@ -80,11 +81,17 @@ pub const HugePageCache = struct {
     pub fn alloc(self: *HugePageCache, size: usize) ?[]u8 {
         if (size == 0) return self.buffer[0..0];
 
+        // Returning an isolated range must never need a fallible allocation.
+        // Reserve for every outstanding allocation plus the current holes.
+        if (size > self.capacity) return null;
+        self.free_ranges.ensureUnusedCapacity(self.allocator, self.outstanding + 1) catch return null;
         if (self.allocFromFreeRange(size)) |offset| {
+            self.outstanding += 1;
             return self.buffer[offset..][0..size];
         }
 
-        if (self.used + size > self.capacity) return null;
+        if (size > self.capacity - self.used) return null;
+        self.outstanding += 1;
         const start = self.used;
         self.used += size;
         return self.buffer[start..][0..size];
@@ -100,6 +107,7 @@ pub const HugePageCache = struct {
         std.debug.assert(start >= base);
         std.debug.assert(end <= base + self.capacity);
 
+        self.outstanding -= 1;
         const offset = start - base;
         const range_end = offset + buf.len;
 
@@ -126,10 +134,10 @@ pub const HugePageCache = struct {
             self.free_ranges.items[insert_index].offset = offset;
             self.free_ranges.items[insert_index].len += buf.len;
         } else {
-            self.free_ranges.insert(self.allocator, insert_index, .{
+            self.free_ranges.insertAssumeCapacity(insert_index, .{
                 .offset = offset,
                 .len = buf.len,
-            }) catch return;
+            });
         }
 
         self.collapseTail();
@@ -139,6 +147,7 @@ pub const HugePageCache = struct {
     /// Does not actually free memory -- just resets the bump pointer.
     pub fn reset(self: *HugePageCache) void {
         self.used = 0;
+        self.outstanding = 0;
         self.free_ranges.clearRetainingCapacity();
     }
 
@@ -308,4 +317,19 @@ test "huge page cache merges adjacent freed ranges" {
     cache.free(third);
     cache.free(merged);
     try std.testing.expectEqual(@as(usize, 0), cache.used);
+}
+
+test "huge page cache returns fragmented space without allocating" {
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var cache = HugePageCache.init(fail.allocator(), 64 * 1024);
+    defer cache.deinit();
+    var buffers: [32][]u8 = undefined;
+    for (&buffers) |*buf| buf.* = cache.alloc(1024).?;
+    fail.fail_index = fail.alloc_index;
+    fail.resize_fail_index = fail.resize_index;
+    for (0..16) |i| cache.free(buffers[2 * i]);
+    for (0..16) |i| cache.free(buffers[2 * i + 1]);
+    try std.testing.expectEqual(0, cache.used);
+    try std.testing.expectEqual(0, cache.outstanding);
+    try std.testing.expect(!fail.has_induced_failure);
 }

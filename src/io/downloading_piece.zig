@@ -63,6 +63,8 @@ pub const DownloadingPiece = struct {
     /// Initialized only for received blocks. Keep request scans dense.
     deliveries: []Delivery,
     first_free: u16 = 0,
+    /// Charged once on publication in the event loop's piece registry.
+    assembly_bytes: ?*usize = null,
 
     /// A typical piece has at most three holders. Remember the slots that
     /// ever held it, including prefetch. Always check the pointer on use.
@@ -321,6 +323,7 @@ pub fn createDownloadingPiece(
 /// (dp.buf) is NOT freed here because it may have been handed off to
 /// the hasher.  The caller is responsible for freeing buf when appropriate.
 pub fn destroyDownloadingPiece(allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
+    if (dp.assembly_bytes) |bytes| bytes.* -= dp.buf.len;
     allocator.free(dp.deliveries);
     allocator.free(dp.block_infos);
     allocator.destroy(dp);
@@ -330,9 +333,7 @@ pub fn destroyDownloadingPiece(allocator: std.mem.Allocator, dp: *DownloadingPie
 /// the piece is being abandoned (no hasher submission).
 pub fn destroyDownloadingPieceFull(allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
     allocator.free(dp.buf);
-    allocator.free(dp.deliveries);
-    allocator.free(dp.block_infos);
-    allocator.destroy(dp);
+    destroyDownloadingPiece(allocator, dp);
 }
 
 /// Sentinel address for tests that don't care about per-peer

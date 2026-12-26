@@ -428,6 +428,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         // of the general-purpose allocator. Reduces TLB pressure for large torrents.
         huge_page_cache: ?HugePageCache = null,
         piece_buffer_pool: PieceBufferPool = .{},
+        download_budget: @import("transfer_memory.zig").DownloadBudget = .{},
         vectored_send_pool: VectoredSendPool = .{},
         message_buffers: bp.MessageBufferPool = .{},
 
@@ -3930,6 +3931,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             try self.pending_write_lookup.put(self.allocator, key, write_id);
             self.pending_writes.getPtr(write_id).?.write_id = write_id;
+            self.download_budget.writing += pending_write.buf.len;
             return write_id;
         }
 
@@ -3944,8 +3946,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn removePendingWrite(self: *Self, key: PendingWriteKey) ?PendingWrite {
             const write_id = self.pending_write_lookup.get(key) orelse return null;
-            _ = self.pending_write_lookup.remove(key);
-            return if (self.pending_writes.fetchRemove(write_id)) |entry| entry.value else null;
+            return self.removePendingWriteById(write_id);
         }
 
         pub fn getPendingWriteById(self: *Self, write_id: u32) ?*PendingWrite {
@@ -3954,6 +3955,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn removePendingWriteById(self: *Self, write_id: u32) ?PendingWrite {
             const removed = self.pending_writes.fetchRemove(write_id) orelse return null;
+            self.download_budget.writing -= removed.value.buf.len;
             _ = self.pending_write_lookup.remove(.{
                 .piece_index = removed.value.piece_index,
                 .torrent_id = removed.value.torrent_id,

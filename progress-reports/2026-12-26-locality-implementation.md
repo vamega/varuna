@@ -83,3 +83,23 @@ The first uTP decline did not reproduce with fixed CPU placement. All 56
 files matched. Peak RSS changed by less than 0.2 MiB in each median.
 54 focused tests passed. See `src/io/downloading_piece.zig:23,86` and
 `src/io/peer_policy.zig:785,1158`.
+
+## 5. Transfer budgets
+
+Charge uploads at allocated capacity through the last send reference. Defer
+uncached reads at 128 MiB and slow uTP sends at 4 MiB queued per peer.
+Limit download prefetch against assemblies, web runs, hashing and writes
+at 128 MiB. Allow primary work and existing pieces to progress. These
+are soft admission limits, not RSS ceilings. Give single-piece web runs
+directly to hashing. Preserve huge-page free ranges even on allocator failure.
+
+| Transport | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP | 720 → 997 | 0.135 → 0.120 |
+| uTP | 71.7 → 82.0 | 1.205 → 1.060 |
+
+All 24 files matched. Neither single-peer test filled the budgets.
+Median peak RSS changed by at most 0.16 MiB per side. The timing ranges
+overlap. Focused tests exercise admission, lifetime and allocation failures.
+See `src/io/transfer_memory.zig:4`, `src/io/seed_handler.zig`,
+`src/io/web_seed_handler.zig` and `src/storage/huge_page_cache.zig`.

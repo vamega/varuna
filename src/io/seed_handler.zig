@@ -208,11 +208,35 @@ fn parseRequest(payload: []const u8) BlockRequest {
     };
 }
 
+/// Defer new reads under pressure. A cached or pending piece costs no
+/// extra buffer. The last cached piece alone must never block its successor.
+fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
+    const peer = &self.peers[slot];
+    if (peer.utp_slot) |id| {
+        if (self.utp_manager) |mgr| {
+            if (mgr.getSocket(id)) |sock| {
+                if (sock.pendingSendSlice().len >= 4 * 1024 * 1024) return false;
+            }
+        }
+    }
+    const pool = &self.piece_buffer_pool;
+    if (pool.live_bytes < pool.live_limit) return true;
+    if (self.cached_piece) |cached| {
+        if (cached.torrent_id == peer.torrent_id and cached.piece_index == request.piece_index) return true;
+        const buf = self.cached_piece_buffer.?;
+        if (buf.ref_count == 1 and buf.storage.len == pool.live_bytes) return true;
+    }
+    for (self.pending_reads.items) |pending| {
+        if (pending.torrent_id == peer.torrent_id and pending.piece_index == request.piece_index) return true;
+    }
+    return false;
+}
+
 /// Answer a REQUEST now, or when the upload limit permits it.
 pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
     const peer = &self.peers[slot];
     const request = parseRequest(payload);
-    if (peer.waiting_requests.items.len == 0 and self.allowance(peer.torrent_id, .upload) > 0) return serveBlock(self, slot, request);
+    if (peer.waiting_requests.items.len == 0 and self.allowance(peer.torrent_id, .upload) > 0 and hasUploadRoom(self, slot, request)) return serveBlock(self, slot, request);
     if (peer.waiting_requests.items.len >= max_waiting_requests) return;
     peer.waiting_requests.append(self.allocator, request) catch return;
     self.requests_wait = true;
@@ -232,7 +256,7 @@ pub fn serveWaitingRequests(self: anytype) void {
         idle += 1;
         if (peer.waiting_requests.items.len == 0) continue;
         self.requests_wait = true;
-        if (self.allowance(peer.torrent_id, .upload) == 0) continue;
+        if (self.allowance(peer.torrent_id, .upload) == 0 or !hasUploadRoom(self, slot, peer.waiting_requests.items[0])) continue;
         idle = 0;
         serveBlock(self, slot, peer.waiting_requests.orderedRemove(0));
     }
@@ -807,4 +831,18 @@ test "the last block of a v2 file is served with its padding" {
     const block = el.cached_piece_buffer.?.buf[0 .. 16 * 1024];
     try std.testing.expectEqualStrings("hello", block[0..5]);
     try std.testing.expect(std.mem.allEqual(u8, block[5..], 0));
+}
+
+test "upload waits for the last send reference to release its buffer" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    el.piece_buffer_pool.live_limit = 16384;
+    const buf = try el.createPieceBuffer(1024);
+    el.retainPieceBuffer(buf);
+    el.releasePieceBuffer(buf);
+    const request: BlockRequest = .{ .piece_index = 0, .block_offset = 0, .block_length = 1024 };
+    try std.testing.expect(!hasUploadRoom(&el, 0, request));
+    el.releasePieceBuffer(buf);
+    try std.testing.expect(hasUploadRoom(&el, 0, request));
+    try std.testing.expectEqual(0, el.piece_buffer_pool.live_bytes);
 }

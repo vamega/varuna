@@ -4059,4 +4059,28 @@
         .old = "for (0..self.peers.len) |i| detachPieceSlot(self, dp, @intCast(i), except_slot);",
         .new = "return;",
     },
+    .{
+        .name = "piece-wrapper-loses-cache-range",
+        .file = "src/io/buffer_pools.zig",
+        .old = "errdefer hpc.free(storage);",
+        .new = "",
+    },
+    .{
+        .name = "cache-returns-need-memory",
+        .file = "src/storage/huge_page_cache.zig",
+        .old = "self.free_ranges.ensureUnusedCapacity(self.allocator, self.outstanding + 1) catch return null;",
+        .new = "self.free_ranges.ensureUnusedCapacity(self.allocator, 1) catch return null;",
+    },
+    .{
+        .name = "rpc-resize-exceeds-cap",
+        .file = "src/rpc/scratch.zig",
+        .old = "if (new_len > buf.len and new_len - buf.len > self.cap_bytes - self.used_bytes) return false;",
+        .new = "",
+    },
+    .{
+        .name = "rpc-retains-completed-response",
+        .file = "src/rpc/server.zig",
+        .old = "if (client.request_arena) |*arena| arena.reset();",
+        .new = "",
+    },
 }

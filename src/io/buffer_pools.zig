@@ -29,6 +29,9 @@ pub const PieceBufferPool = struct {
         count: u16 = 0,
     };
 
+    // A vectored send may keep a buffer live after the disk read finishes.
+    live_bytes: usize = 0,
+    live_limit: usize = 128 << 20,
     retained_heap_bytes: usize = 0,
     retained_heap: std.AutoHashMapUnmanaged(usize, RetainedClass) = .empty,
     free_wrappers: ?*PieceBuffer = null,
@@ -40,8 +43,11 @@ pub const PieceBufferPool = struct {
         size: usize,
     ) !*PieceBuffer {
         const storage_size = preferredStorageSize(size);
+        self.live_bytes += storage_size;
+        errdefer self.live_bytes -= storage_size;
         if (huge_page_cache) |hpc| {
             if (hpc.alloc(storage_size)) |storage| {
+                errdefer hpc.free(storage);
                 const piece_buffer = try self.acquireWrapper(allocator);
                 piece_buffer.* = .{
                     .buf = storage[0..size],
@@ -79,6 +85,7 @@ pub const PieceBufferPool = struct {
         huge_page_cache: ?*HugePageCache,
         piece_buffer: *PieceBuffer,
     ) void {
+        self.live_bytes -= piece_buffer.storage.len;
         if (piece_buffer.from_pool) {
             if (huge_page_cache) |hpc| hpc.free(piece_buffer.storage);
             self.recycleWrapper(piece_buffer);
@@ -560,4 +567,14 @@ test "an empty part at the end is not left to send alone" {
     };
     try std.testing.expect(state.advance(2));
     try std.testing.expect(!state.advance(4));
+}
+
+test "piece buffer rollback returns the cache range if its wrapper fails" {
+    var pool: PieceBufferPool = .{};
+    var cache = HugePageCache.init(std.testing.allocator, 65536);
+    defer cache.deinit();
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, pool.acquire(fail.allocator(), &cache, 16384));
+    try std.testing.expectEqual(0, cache.used);
+    try std.testing.expectEqual(0, pool.live_bytes);
 }

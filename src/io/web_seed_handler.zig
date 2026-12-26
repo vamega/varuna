@@ -39,6 +39,7 @@ pub const WebSeedSlot = struct {
     piece_count: u32 = 0,
     /// Total bytes across all pieces in this request.
     total_bytes: u32 = 0,
+    reserved_bytes: usize = 0,
     /// Large buffer covering the entire byte range.
     buf: ?[]u8 = null,
     /// What still has to be asked for.
@@ -135,7 +136,8 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
         // Try to fill free web seed slots
         for (&el.web_seed_slots) |*slot| {
             if (slot.state != .free) continue;
-            const max_bytes = @min(el.web_seed_max_request_bytes, max_run_bytes, el.allowance(torrent_id, .download));
+            const room = el.download_budget.webRoom();
+            const max_bytes = @min(room, el.web_seed_max_request_bytes, max_run_bytes, el.allowance(torrent_id, .download));
             if (max_bytes == 0) break;
 
             // Claim a contiguous run of pieces up to max_bytes
@@ -147,6 +149,12 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 continue;
             };
 
+            if ((sess.layout.pieceSize(first_piece) catch 0) > room and
+                (el.download_budget.web_reserved != 0 or el.download_budget.downstream() != 0))
+            {
+                releaseRun(el, torrent_id, first_piece, 1);
+                break;
+            }
             const seed_index = wsm.assignPiece(first_piece, now) orelse {
                 releaseRun(el, torrent_id, first_piece, 1);
                 break; // no more available seeds
@@ -160,7 +168,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             var files = wsm.fileRanges(run_start);
             while (sess.layout.pieceSize(first_piece + run_count)) |size| {
                 if (run_count > 0) {
-                    if (run_bytes >= max_bytes or size > max_run_bytes or file_count >= enough_files) break;
+                    if (run_bytes >= max_bytes or size > room -| run_bytes or size > max_run_bytes or file_count >= enough_files) break;
                     if (claimed == null or !wsm.seedHas(seed_index, first_piece + run_count) or !pt.claimSpecificPiece(first_piece + run_count)) break;
                 }
                 run_count += 1;
@@ -187,6 +195,8 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             slot.piece_count = run_count;
             slot.total_bytes = run_bytes;
             slot.buf = run_buf;
+            slot.reserved_bytes = @as(usize, run_bytes) * (if (run_count == 1) @as(usize, 1) else 2);
+            el.download_budget.web_reserved += slot.reserved_bytes;
             slot.files = wsm.fileRanges(run_start);
             slot.bytes_to_ask = file_bytes;
             slot.started_at = now;
@@ -459,7 +469,7 @@ fn submitPieces(el: anytype, slot: *WebSeedSlot) void {
             continue;
         }
         el.dropDownloadingPiece(slot.torrent_id, piece_index);
-        submitPiece(el, tc, slot.torrent_id, piece_index, data, slot.seed_index) catch |err| {
+        submitPiece(el, tc, slot, piece_index, data) catch |err| {
             log.debug("web seed: piece {d} is dropped: {s}", .{ piece_index, @errorName(err) });
             peer_policy.releaseArrived(el, slot.torrent_id, piece_index);
             dropped = true;
@@ -471,12 +481,21 @@ fn submitPieces(el: anytype, slot: *WebSeedSlot) void {
     if (dropped) wsm.markFailure(slot.seed_index, el.clock.now()) else wsm.markSuccess(slot.seed_index, slot.total_bytes);
 }
 
-fn submitPiece(el: anytype, tc: *const TorrentContext, torrent_id: TorrentId, piece_index: u32, data: []const u8, seed_index: usize) !void {
+fn submitPiece(el: anytype, tc: *const TorrentContext, slot: *WebSeedSlot, piece_index: u32, data: []u8) !void {
+    const torrent_id = slot.torrent_id;
+    const seed_index = slot.seed_index;
     const hash, const options = peer_policy.expectedHash(tc, piece_index) orelse return error.UnknownHash;
-    const buf = try el.allocator.dupe(u8, data);
+    const buf = if (data.len == slot.buf.?.len) take: {
+        // This is the entire allocation. Transfer it exactly once, also
+        // when verification fails synchronously.
+        slot.buf = null;
+        break :take data;
+    } else try el.allocator.dupe(u8, data);
     if (el.hasher) |h| {
         errdefer el.allocator.free(buf);
-        return h.submitVerifyEx(peer_policy.slotOfWebSeed(seed_index), piece_index, buf, hash, torrent_id, options);
+        try h.submitVerifyEx(peer_policy.slotOfWebSeed(seed_index), piece_index, buf, hash, torrent_id, options);
+        el.download_budget.hashing += buf.len;
+        return;
     }
     // Without hasher threads.
     const check = Hasher.check(buf, hash, options);
@@ -509,6 +528,7 @@ fn freeSlot(el: anytype, slot: *WebSeedSlot) void {
 }
 
 fn freeMemory(el: anytype, slot: *const WebSeedSlot) void {
+    el.download_budget.web_reserved -= slot.reserved_bytes;
     if (slot.buf) |buf| el.allocator.free(buf);
     for (&slot.requests) |*request| el.allocator.free(request.url);
 }
@@ -819,6 +839,7 @@ const FakeEventLoop = struct {
             return io.read(op.read, c, ud, cb);
         }
     } = .{},
+    download_budget: @import("transfer_memory.zig").DownloadBudget = .{},
     web_seed_slots: [max_web_seed_slots]WebSeedSlot = @as([max_web_seed_slots]WebSeedSlot, @splat(.{})),
     torrent_id: TorrentId,
     tc: *TorrentContext,
@@ -1217,4 +1238,33 @@ test "web seed range response rejects 200 OK for nonzero range" {
         .range_start = 32,
         .range_end = 47,
     }));
+}
+
+test "web seed transfers its single complete buffer to the hasher" {
+    const a = std.testing.allocator;
+    const torrent = "d4:infod6:lengthi8e4:name1:f12:piece lengthi8e6:pieces20:abcdefghijklmnopqrstee";
+    var session = try @import("../torrent/session.zig").Session.load(a, torrent, "/unused");
+    defer session.deinit(a);
+    var none = try Bitfield.init(a, 1);
+    defer none.deinit(a);
+    var pt = try PieceTracker.init(a, 1, 8, 8, &none, 0);
+    defer pt.deinit(a);
+    try std.testing.expect(pt.claimSpecificPiece(0));
+    var wsm = try initSingleFileWebSeedManager(a);
+    defer wsm.deinit();
+    var tc = initFakeTorrentContext(&wsm, &pt);
+    tc.session = &session;
+    var hasher: FakeHasher = .{};
+    defer hasher.pieces.deinit(a);
+    var el = FakeEventLoop{ .allocator = a, .torrent_id = 7, .tc = &tc, .hasher = &hasher };
+    const slot = &el.web_seed_slots[0];
+    const buf = try a.dupe(u8, "abcdefgh");
+    el.download_budget.web_reserved = buf.len;
+    slot.* = .{ .state = .downloading, .torrent_id = 7, .piece_count = 1, .total_bytes = 8, .buf = buf, .reserved_bytes = 8 };
+    submitPieces(&el, slot);
+    try std.testing.expectEqual(1, hasher.pieces.items.len);
+    defer a.free(hasher.pieces.items[0].buf);
+    try std.testing.expect(hasher.pieces.items[0].buf.ptr == buf.ptr);
+    try std.testing.expectEqual(0, el.download_budget.web_reserved);
+    try std.testing.expectEqual(8, el.download_budget.hashing);
 }

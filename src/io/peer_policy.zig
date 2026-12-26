@@ -261,11 +261,16 @@ pub fn dropDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32) vo
 fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32, piece_size: u32, block_count: u32) !*DownloadingPiece {
     const key = DownloadingPieceKey{ .torrent_id = torrent_id, .piece_index = piece_index };
     if (self.downloading_pieces.get(key)) |existing| return existing;
+    // A stalled disk must stop new claims, but never block joining an
+    // existing piece. Partials alone cannot block a fresh primary claim.
+    if (self.download_budget.downstream() >= self.download_budget.limit) return error.DownloadBackpressure;
     const dp = try dp_mod.createDownloadingPiece(self.allocator, piece_index, torrent_id, piece_size, @intCast(block_count));
     errdefer dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     dp.started_at = self.clock.now();
     if (self.smart_ban) |sb| dp.one_peer_only = sb.hasFailed(torrent_id, piece_index, block_count);
     try self.downloading_pieces.put(self.allocator, key, dp);
+    dp.assembly_bytes = &self.download_budget.assembling;
+    self.download_budget.assembling += dp.buf.len;
     return dp;
 }
 
@@ -673,6 +678,7 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
                 if (pt.claimPiece(peer_bf)) |next_idx| {
                     const next_dp = blk: {
                         const size = sess.layout.pieceSize(next_idx) catch |err| break :blk err;
+                        if (!self.download_budget.canPrefetch(size)) break :blk error.DownloadBackpressure;
                         const count = geometry.blockCount(next_idx) catch |err| break :blk err;
                         break :blk getOrCreateDownloadingPiece(self, peer.torrent_id, next_idx, size, count);
                     } catch {
@@ -1046,6 +1052,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
             cleanupCompletionFailure(self, peer, dp, piece_index);
             return;
         };
+        self.download_budget.hashing += piece_buf.len;
         // Don't free piece_buf -- the hasher owns it now.
         // Clean up the DownloadingPiece metadata (block_infos) but keep the buffer.
         if (dp) |d| {
@@ -1212,6 +1219,7 @@ pub fn processHashResults(self: anytype) void {
             continue;
         }
 
+        self.download_budget.hashing -= result.piece_buf.len;
         // Use torrent_id stored in the hash result (not from the slot,
         // which may have been freed and reassigned since submission).
         const torrent_id = result.torrent_id;
@@ -1917,6 +1925,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         allocator: std.mem.Allocator,
         peers: []Peer,
         downloading_pieces: dp_mod.DownloadingPieceMap = .{},
+        download_budget: @import("transfer_memory.zig").DownloadBudget = .{},
         torrent_context: FakeTorrentContext,
         web_seed_slots: [0]@import("web_seed_handler.zig").WebSeedSlot = .{},
         clock: @import("../runtime/clock.zig").Clock = .simAtSecs(1),
