@@ -268,8 +268,35 @@ fn benchBitfieldOps(stdout: *std.Io.Writer) !void {
         bf.set(@intCast(iter % piece_count)) catch {};
     }
 
-    const total_ops: u64 = @as(u64, iterations) * piece_count;
-    try printResult(stdout, "bitfield_scan_10k", iterations, timer.read(), total_ops, checksum);
+    // Stops on the first hole. The number of positions visited varies.
+    try printResult(stdout, "bitfield_scan_10k", iterations, timer.read(), null, checksum);
+}
+
+fn benchInventory(stdout: *std.Io.Writer) !void {
+    const a = std.heap.page_allocator;
+    const count = 20_000;
+    var initial = try varuna.bitfield.Bitfield.init(a, count);
+    defer initial.deinit(a);
+    var tracker = try varuna.torrent.piece_tracker.PieceTracker.init(a, count, 1, count, &initial, 0);
+    defer tracker.deinit(a);
+    var peer = try varuna.bitfield.Bitfield.init(a, count);
+    defer peer.deinit(a);
+    var rng = std.Random.DefaultPrng.init(4);
+    for (0..count) |i| if (rng.random().boolean()) {
+        try peer.set(@intCast(i));
+    };
+
+    const iterations = 2_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        tracker.addBitfieldAvailability(&peer);
+        checksum += tracker.availability[i];
+        tracker.removeBitfieldAvailability(&peer);
+    }
+    const elapsed = timer.read();
+    for (tracker.availability) |n| if (n != 0) return error.WrongAvailability;
+    try printResult(stdout, "inventory_join_leave_20k", iterations, elapsed, null, checksum);
 }
 
 /// Downloads a whole torrent from 50 peers and reports the time per claimed piece.
@@ -385,6 +412,7 @@ pub fn main() !void {
     try benchMetainfoParse(stdout);
     try benchBitfieldOps(stdout);
     try benchFileLookup(stdout);
+    try benchInventory(stdout);
     try benchPieceStats(stdout);
     try benchPiecePicker(stdout, "piece_picker_20k_seeds", 100);
     try benchPiecePicker(stdout, "piece_picker_20k_leechers", 50);

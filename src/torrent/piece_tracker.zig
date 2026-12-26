@@ -248,12 +248,39 @@ pub const PieceTracker = struct {
         }
     }
 
+    // Each big-endian word holds 16 piece flags in wire order.
+    // Update only complete groups. Bitfield.has checks the scalar tail.
+    fn updateGroups(self: *PieceTracker, bf: *const Bitfield, comptime add: bool) u32 {
+        const V = @Vector(16, u16);
+        const masks: V = .{ 32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1 };
+        const zero: V = @splat(0);
+        const one: V = @splat(1);
+        const end = @min(self.piece_count, bf.piece_count) & ~@as(u32, 15);
+        var minimum: V = @splat(self.min_availability);
+        var changed = false;
+        var i: u32 = 0;
+        while (i < end) : (i += 16) {
+            const word = std.mem.readInt(u16, bf.bits[i / 8 ..][0..2], .big);
+            if (word == 0) continue;
+            const lanes: V = @splat(word);
+            const delta = @select(u16, (lanes & masks) != zero, one, zero);
+            const before: V = self.availability[i..][0..16].*;
+            const after = if (add) before +| delta else before -| delta;
+            self.availability[i..][0..16].* = after;
+            changed = changed or @reduce(.Or, before != after);
+            if (!add) minimum = @min(minimum, @select(u16, before != after, after, minimum));
+        }
+        if (changed) self.distributed_copies = null;
+        if (!add) self.min_availability = @reduce(.Min, minimum);
+        return end;
+    }
+
     /// Report a full bitfield from a peer (from bitfield message).
     pub fn addBitfieldAvailability(self: *PieceTracker, bitfield_data: *const Bitfield) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var index: u32 = 0;
-        while (index < self.piece_count) : (index += 1) {
+        var index = self.updateGroups(bitfield_data, true);
+        while (index < @min(self.piece_count, bitfield_data.piece_count)) : (index += 1) {
             if (bitfield_data.has(index)) {
                 self.incrementAvailability(index);
             }
@@ -270,8 +297,8 @@ pub const PieceTracker = struct {
     pub fn removeBitfieldAvailability(self: *PieceTracker, bitfield_data: *const Bitfield) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var index: u32 = 0;
-        while (index < self.piece_count) : (index += 1) {
+        var index = self.updateGroups(bitfield_data, false);
+        while (index < @min(self.piece_count, bitfield_data.piece_count)) : (index += 1) {
             if (bitfield_data.has(index) and self.availability[index] > 0) {
                 self.availability[index] -= 1;
                 self.distributed_copies = null;
@@ -331,6 +358,13 @@ pub const PieceTracker = struct {
         return self.claimRarestFirstLocked(peer_has);
     }
 
+    fn maskByte(field: *const Bitfield, byte: usize) u8 {
+        if (byte >= field.bits.len) return 0;
+        const remaining = field.piece_count - byte * 8;
+        if (remaining >= 8) return field.bits[byte];
+        return field.bits[byte] & (@as(u8, 255) << @intCast(8 - remaining));
+    }
+
     /// Rarest-first selection (the original algorithm, extended with wanted mask).
     fn claimRarestFirstLocked(self: *PieceTracker, peer_has: ?*const Bitfield) ?u32 {
         var best_index: ?u32 = null;
@@ -339,10 +373,18 @@ pub const PieceTracker = struct {
         var new_hint: u32 = self.piece_count;
         var rarest: u16 = std.math.maxInt(u16);
 
-        var index: u32 = self.scan_hint;
-        while (index < self.piece_count) : (index += 1) {
-            if (!self.mayClaim(index)) continue;
-            if (!self.in_progress.has(index)) {
+        // Skip eight unavailable pieces at once. Preserve MSB-first tie
+        // order, and count candidates this peer lacks for the global hint.
+        var byte: usize = self.scan_hint / 8;
+        outer: while (byte < self.complete.bits.len) : (byte += 1) {
+            var mask = ~(self.complete.bits[byte] | self.in_progress.bits[byte]);
+            if (self.wanted) |wanted| mask &= maskByte(&wanted, byte);
+            if (self.checkable) |checkable| mask &= maskByte(checkable, byte);
+            while (mask != 0) {
+                const bit: u3 = @intCast(@clz(mask));
+                mask &= ~(@as(u8, 128) >> bit);
+                const index: u32 = @intCast(byte * 8 + bit);
+                if (index < self.scan_hint or index >= self.piece_count) continue;
                 if (index < new_hint) new_hint = index;
                 has_unassigned = true;
 
@@ -354,7 +396,7 @@ pub const PieceTracker = struct {
                     }
                     best_availability = avail;
                     best_index = index;
-                    if (avail <= self.min_availability) break;
+                    if (avail <= self.min_availability) break :outer;
                 }
             }
         } else {
@@ -1389,4 +1431,63 @@ test "preferred pieces are claimed before the others" {
     // A piece that failed goes back to the front.
     tracker.releasePiece(3);
     try std.testing.expectEqual(3, tracker.claimPiece(null));
+}
+
+test "bitfield inventory matches scalar counts and caches at group boundaries" {
+    const a = std.testing.allocator;
+    const max = std.math.maxInt(u16);
+    var rng = std.Random.DefaultPrng.init(731);
+    for ([_]u32{ 0, 1, 15, 16, 17, 31, 32, 33, 65 }) |count| {
+        var empty = try Bitfield.init(a, count);
+        defer empty.deinit(a);
+        var tracker = try PieceTracker.init(a, count, 1, count, &empty, 0);
+        defer tracker.deinit(a);
+        for ([_]u32{ count -| 1, count, count + 1 }) |peer_count| {
+            var peer = try Bitfield.init(a, peer_count);
+            defer peer.deinit(a);
+            rng.random().bytes(peer.bits);
+            for ([_]u16{ 0, 1, 17, max }) |base| {
+                for ([_]bool{ false, true }) |add| {
+                    @memset(tracker.availability, base);
+                    tracker.min_availability = base;
+                    tracker.distributed_copies = 1.5;
+                    if (add) tracker.addBitfieldAvailability(&peer) else tracker.removeBitfieldAvailability(&peer);
+                    var changed = false;
+                    var minimum: u16 = base;
+                    for (tracker.availability, 0..) |actual, index| {
+                        const delta = @as(u16, @intFromBool(peer.has(@intCast(index))));
+                        const expected = if (add) base +| delta else base -| delta;
+                        try std.testing.expectEqual(expected, actual);
+                        changed = changed or expected != base;
+                        minimum = @min(minimum, expected);
+                    }
+                    try std.testing.expectEqual(minimum, tracker.min_availability);
+                    try std.testing.expectEqual(changed, tracker.distributed_copies == null);
+                }
+            }
+        }
+    }
+}
+
+test "rarest-first mask respects partial bytes and leaves a skipped piece for another peer" {
+    const a = std.testing.allocator;
+    var empty = try Bitfield.init(a, 35);
+    defer empty.deinit(a);
+    var tracker = try PieceTracker.init(a, 35, 1, 35, &empty, 0);
+    defer tracker.deinit(a);
+    var wanted = try Bitfield.init(a, 35);
+    for ([_]u32{ 0, 7, 9, 16, 17, 34 }) |index| try wanted.set(index);
+    tracker.setWanted(wanted);
+    var allowed = try Bitfield.init(a, 17);
+    defer allowed.deinit(a);
+    for ([_]u32{ 1, 7, 9, 16 }) |index| try allowed.set(index);
+    allowed.bits[2] = 255; // Flags outside piece_count must be ignored.
+    tracker.setCheckable(&allowed);
+    var peer = try Bitfield.init(a, 35);
+    defer peer.deinit(a);
+    try peer.set(16);
+    try std.testing.expectEqual(@as(?u32, 16), tracker.claimPiece(&peer));
+    try std.testing.expectEqual(@as(?u32, 7), tracker.claimPiece(null));
+    try std.testing.expectEqual(@as(?u32, 9), tracker.claimPiece(null));
+    try std.testing.expectEqual(@as(?u32, null), tracker.claimPiece(null));
 }

@@ -134,3 +134,26 @@ heavy contention did not repeat on the longer or quieter trials. In
 the long run median seeder/leecher peaks were 32.8/32.7 → 32.7/32.7 MiB.
 See `src/torrent/layout.zig:132`, `src/storage/verify.zig:114` and
 `src/bench/main.zig`.
+
+## 7. Inventory and piece selection
+
+Visit only set candidate bits in wire order. Update full groups of 16
+counters with portable saturating Zig vectors, with a scalar tail.
+Three passes on CPU 0 with identical checksums and no extra persistent
+storage gave 424,414 → 5,601 ns per join and leave for 20,000 pieces at
+50% density. Selection took 64,125 → 26,078 ns per claim with 50 partial
+peers and 90 → 73 ns with full peers. These are isolated timings on
+a contended host. The bitfield scan benchmark now omits its incorrect
+bandwidth estimate. 62 focused tests passed.
+
+| Transport | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP | 231 → 182 | 0.200 → 0.200 |
+| uTP | 38.2 → 34.5 | 1.365 → 1.395 |
+| TCP, CPUs 0–3, lighter load, 8 each | 964 → 1,005 | 0.130 → 0.130 |
+| uTP, CPUs 0–3, lighter load, 8 each | 91.0 → 88.4 | 0.985 → 0.970 |
+
+All 56 files matched. Median peaks moved by less than 1 MiB per side.
+The repeat uTP ranges overlap at 78–102 and 49–105 MiB/s. A small change
+in either direction remains possible. See `src/torrent/piece_tracker.zig:253,365`
+and `src/bench/main.zig:275`.

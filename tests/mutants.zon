@@ -4083,4 +4083,16 @@
         .old = "if (client.request_arena) |*arena| arena.reset();",
         .new = "",
     },
+    .{
+        .name = "inventory-reverses-bit-order",
+        .file = "src/torrent/piece_tracker.zig",
+        .old = "bf.bits[i / 8 ..][0..2], .big",
+        .new = "bf.bits[i / 8 ..][0..2], .little",
+    },
+    .{
+        .name = "rarest-mask-ignores-hash",
+        .file = "src/torrent/piece_tracker.zig",
+        .old = "if (self.checkable) |checkable| mask &= maskByte(checkable, byte);",
+        .new = "",
+    },
 }
