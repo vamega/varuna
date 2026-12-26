@@ -15,6 +15,20 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-25 Scope Linux DNS to the selected torrent interface
+
+Linux targets default to Varlink with device-bound c-ares fallback.
+The daemon can delegate split DNS to systemd-resolved and still run on
+machines without that service. A device index can outlive a working link,
+so the daemon checks its state as well. A proxy controls its own onward
+queries. See [binding and interface loss](progress-reports/2026-12-25-linux-dns-default.md).
+
+Keep the system resolver for other platforms and for deployments using
+NSS. On Linux, a bound device rules out new `getaddrinfo` calls because
+the [outage test](docs/bind-settings.md#dns) caught them on the wrong link.
+Keep the Zig resolver for deterministic simulations. Its cache and
+resolver configuration parser are also used by the Linux default.
+
 ### 2026-12-25 Reuse tracker membership and record the latest change by name
 
 Keep the sync cache local to the WebAPI. A poll samples the current transfer
@@ -46,7 +60,7 @@ For [future monitoring](docs/native-api.md#share-measurements-with-a-future-prom
 count payload as it moves. The sum over current torrents can change when
 an operator imports or removes a torrent.
 
-### 2026-12-25 Use Varlink for optional systemd-resolved lookups
+### 2026-12-25 Use Varlink for systemd-resolved lookups
 
 The [Varlink backend](progress-reports/2026-12-25-resolved-varlink.md)
 can pass a link index while keeping all Unix socket operations on the ring.
@@ -57,7 +71,7 @@ lookup. A source IP requires bound c-ares sockets from the start.
 
 ### 2026-12-25 Drive c-ares DNS through the event loop
 
-The opt-in [c-ares adapter](progress-reports/2026-12-25-cares-uring.md) gives
+The [c-ares adapter](progress-reports/2026-12-25-cares-uring.md) gives
 c-ares control of DNS messages, retry and TCP fallback. Varuna binds and
 drives the sockets. The HTTP and UDP channels share a live snapshot of
 `/etc/hosts` and `/etc/resolv.conf`. This keeps synchronous file reads

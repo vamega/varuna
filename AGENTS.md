@@ -110,7 +110,7 @@ Core commands:
 - `zig build compile-all` / `zig build check-all` - compile or only type-check every program and test
 - `zig build test-scenarios` - harder transfers between daemons (`-- <name>` runs one)
 - `zig build test-bind-device` - socket options and [interface recovery on virtual time](progress-reports/2026-12-25-bind-timing.md)
-- `zig build test-scenarios -- bind-settings` - [network binding and fresh UDP announces after recovery](progress-reports/2026-12-25-bind-udp-tracker.md). Use `bind-address`, `bind-webapi` or `bind-peers` to run one group.
+- `zig build test-scenarios -- bind-settings` - [network binding and fresh UDP announces after recovery](progress-reports/2026-12-25-bind-udp-tracker.md). Use `bind-address`, `bind-webapi`, `bind-peers` or [`bind-dns`](progress-reports/2026-12-25-linux-dns-default.md) to run one group.
 - `zig build test-qbittorrent` - transfers with a real qBittorrent (`-- <cell>` runs one; needs `nix develop .#performance-tools`)
 - `zig build`
 - `zig build test`
@@ -197,7 +197,7 @@ Allowed daemon exceptions (background threads only):
 - `uname` for runtime probing
 - sd_notify (`src/daemon/systemd.zig`) -- one-shot AF_UNIX `connect`/`write` to the `$NOTIFY_SOCKET` for `READY=1` / `STOPPING=1`. Best-effort startup/shutdown notification, not on any hot path.
 
-With `-Ddns=c_ares` or `-Ddns=varlink`, the daemon initializes both c-ares channels before the
+With `-Ddns=c_ares` or `-Ddns=varlink` (the Linux default), the daemon initializes both c-ares channels before the
 event loop runs. Only channel initialization may read system resolver
 configuration directly. Live reads of `/etc/hosts` and `/etc/resolv.conf`
 use the shared IO backend.

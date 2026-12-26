@@ -29,8 +29,8 @@ bind_device = "wg0"
 ## Torrents
 
 Set `bind_device` to route torrent connections through a VPN. Varuna stops
-those connections if it cannot use the selected interface. By default the
-operating system still decides where [DNS lookups](#dns) go.
+those connections if it cannot use the selected interface. The Linux
+default also applies the device selection to [DNS lookups](#dns).
 
 ```toml
 [network]
@@ -55,48 +55,45 @@ Each works alone, and both work together.
 | HTTP and HTTPS trackers, web seeds, torrents added by URL | yes | yes |
 | UDP trackers | yes | yes |
 | Names of trackers, web seeds and DHT nodes, `-Ddns=c_ares` or `-Ddns=custom` | yes | yes |
-| The same names, `-Ddns=varlink` | link index for resolved, device binding for fallback | bound c-ares |
-| The same names, `-Ddns=threadpool` (the default) | **no** | **no** |
+| The same names, `-Ddns=varlink` (Linux default) | link index for resolved, device binding for fallback | bound c-ares |
+| The same names, `-Ddns=threadpool` (default elsewhere) | Linux blocks new system lookups, other systems choose the route | **no** |
 | WebAPI | no | no |
 
 varuna has no local service discovery.
 
 ### DNS
 
-The default build uses the system resolver (`getaddrinfo`). For example, a
-connection to `tracker.example` can go through `wg0` while the lookup of
-`tracker.example` goes to the DNS server on your home network. The system
-may already route DNS through your VPN, but Varuna cannot enforce that choice.
+On Linux, `zig build` selects `-Ddns=varlink` and bundles `vendor/c-ares`.
+Use `-Dcares=system` to link an installed c-ares 1.34 or newer. The daemon
+checks `/etc/hosts` before sending queries and watches that file and
+`/etc/resolv.conf` through the event loop.
 
-With this resolver, Varuna logs a warning at startup if `network.bind_device`
-or `network.bind_address` is set, including settings restored from the WebAPI.
-It also warns after a successful change to `current_network_interface` if a
-torrent binding is still in effect. WebAPI listener settings alone do not
-trigger the warning. Authenticated clients can read it through the
-[qBittorrent main log](api-compatibility.md#log). Removing the last torrent
-binding adds a later informational entry and leaves the original warning in
-the history.
+| Torrent setting | How the Linux default resolves a name |
+| --- | --- |
+| No binding | systemd-resolved uses its normal split DNS rules. |
+| `bind_device` only | Varuna passes the current link index over Varlink. A down link stops the native lookup. |
+| `bind_address`, with or without a device | c-ares uses sockets bound to the source IP and any selected device. |
 
-Choose a resolver at build time to control DNS routing.
+If the [native service](../progress-reports/2026-12-25-resolved-varlink.md)
+is unavailable or the link index cannot be read, Varuna tries c-ares with
+the same binding. A failed socket bind stops the request. The next eligible
+lookup after five seconds retries Varlink. A negative answer, policy error,
+malformed response or timeout ends the lookup. A local stub alone cannot
+answer if its service has stopped.
 
-- `zig build -Ddns=varlink -Dcares=system` prefers systemd-resolved on Linux.
-  With no binding, resolved chooses the links. With `bind_device` alone,
-  Varuna sends that device's current interface index. If Varuna cannot read
-  the index, it uses c-ares bound to that device. With `bind_address` set,
-  it always uses bound c-ares because resolved cannot select an exact source
-  IP. If the [native service](../progress-reports/2026-12-25-resolved-varlink.md)
-  is missing, Varuna uses c-ares and retries the service on a lookup after
-  five seconds. A negative answer, policy error, or timeout ends the lookup.
+Other build options are available.
 
-- `zig build -Ddns=c_ares -Dcares=system` uses the c-ares library in the Nix
-  development shell. Omit `-Dcares=system` to use an initialized `vendor/c-ares`.
-  The daemon needs c-ares 1.34 or newer. It checks `/etc/hosts` before DNS.
-  About once a second it checks that file and `/etc/resolv.conf` for changes
-  through the event loop. Changes to nameservers, `search`, `domain` and
-  `ndots` take effect without a restart. This backend skips `HOSTALIASES`
-  and NSS modules. See [resolver limits](../progress-reports/2026-12-25-cares-uring.md).
-- `zig build -Ddns=custom` uses Varuna's built-in resolver. If no usable DNS
-  server is configured, it tries only the local stub at `127.0.0.53`.
+- `-Ddns=c_ares` uses the same bound fallback directly. Changes to nameservers,
+  `search`, `domain` and `ndots` take effect without a restart. Neither c-ares
+  path runs NSS modules or reads `HOSTALIASES`. See [resolver limits](../progress-reports/2026-12-25-cares-uring.md).
+- `-Ddns=custom` uses Varuna's built-in resolver. If no usable DNS server
+  is configured, it tries only the local stub at `127.0.0.53`.
+- `-Ddns=threadpool` provides the OS resolver and NSS through `getaddrinfo`.
+  On Linux with `bind_device`, only numeric addresses and cache hits work.
+  Even a hosts-file alias could cause a system query, so Varuna refuses
+  new system lookups. An address alone cannot constrain system DNS routing.
+  This build reports bindings at startup and after live interface changes
+  in the [WebAPI log](api-compatibility.md#log).
 
 The systemd-resolved stub at `127.0.0.53` applies
 [split DNS routing](https://www.freedesktop.org/software/systemd/man/latest/systemd-resolved.service.html).
@@ -109,6 +106,13 @@ For strict VPN routing, configure a DNS server reachable through the VPN
 for c-ares, including fallback. Varuna controls its own sockets. The system
 resolver controls its upstream traffic. A list of upstream addresses in
 `/etc/resolv.conf` alone does not convey split DNS rules.
+
+With Tailscale, `bind_device = "tailscale0"` selects the interface. Routing
+public peers through Tailscale also requires an [exit node](https://tailscale.com/docs/features/exit-nodes/use).
+The [Tailscale DNS proxy](https://tailscale.com/docs/reference/quad100)
+can forward queries independently. Check its policy too. For a host-wide
+guarantee, enforce the permitted routes for forwarding services as well.
+See the [interface loss test](../progress-reports/2026-12-25-linux-dns-default.md).
 
 ### Rules
 

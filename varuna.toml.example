@@ -34,9 +34,9 @@
 # Saved WebAPI preferences override matching TOML settings on restart.
 
 [network]
-# Bind torrent sockets to this interface or source address. The default
-# system resolver may still send DNS lookups outside the VPN.
-# See docs/bind-settings.md#dns for builds that also bind DNS sockets.
+# Bind torrent sockets to this interface or source address. On Linux,
+# bind_device also scopes systemd-resolved lookups and binds DNS fallback
+# sockets. bind_address selects c-ares directly. See docs/bind-settings.md#dns.
 # bind_device = "wg0"
 # bind_address = "10.8.0.2"
 

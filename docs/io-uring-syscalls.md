@@ -52,7 +52,7 @@ This document tracks which syscalls the `varuna` **daemon** uses, which are rout
 | `openat+read+close` | `app.zig` -- `.torrent` file read | Once at startup | Low value |
 | `openat+write+close` | `app.zig` -- `.torrent` file creation | Once per `varuna create` | Low value |
 | `uname` | `probe.zig` -- kernel detection | Once at startup | No equivalent |
-| HTTP stack (multiple) | `announce.zig` via `io/http_executor.zig` | Initial + re-announce | **Resolved**: HTTP I/O goes through io_uring. DNS resolution runs on background threads with TTL-based caching (`io/dns.zig`). |
+| HTTP stack (multiple) | `announce.zig` via `io/http_executor.zig` | Initial + re-announce | HTTP and the default Linux resolver both use the shared IO backend. |
 | ~~`std.Thread.sleep`~~ | ~~`client.zig` progress loop~~ | ~~2s polling~~ | **Resolved**: replaced with condvar + timedWait |
 | ~~`std.Thread.sleep`~~ | ~~`torrent_session.zig` announce jitter~~ | ~~Startup delay~~ | **Resolved**: replaced with timerfd on event loop |
 | ~~blocking pread~~ | ~~`recheckExistingData` in verify.zig~~ | ~~Piece verification~~ | **Resolved**: `AsyncRecheck` uses io_uring reads + hasher pool |
@@ -129,7 +129,7 @@ This document tracks which syscalls the `varuna` **daemon** uses, which are rout
 
 | Syscall | Used For | Workaround |
 |---------|----------|------------|
-| `getaddrinfo()` | Resolving tracker hostnames | Threadpool, or c-ares async resolver (see DNS notes below) |
+| `getaddrinfo()` | System hostname lookups | Only the threadpool backend uses this for daemon requests. |
 | `bind()` | Binding listen socket, DHT UDP port | `IORING_OP_BIND` available in kernel 6.11+; call once at startup, not on hot path |
 | `listen()` | Listening for incoming peers | `IORING_OP_LISTEN` available in kernel 6.11+; call once at startup |
 | `getpeername()`/`getsockname()` | Getting peer address after accept | Avoided for peers: accept submits caller-owned address storage and returns the copied remote address |
@@ -158,9 +158,9 @@ The daemon's HTTP and UDP executors select a resolver at build time.
 
 | Flag | Resolver | Where the work runs |
 |---|---|---|
-| `-Ddns=threadpool` (default) | System `getaddrinfo` and NSS | Background threads report completion through an eventfd. Varuna cannot bind the resolver's sockets. |
+| `-Ddns=threadpool` (default outside Linux) | System `getaddrinfo` and NSS | Background threads report completion through an eventfd. Linux blocks new system lookups when a device is selected. |
 | `-Ddns=c_ares` | c-ares 1.34 or newer | Varuna drives bound UDP and TCP sockets and timers through the shared IO backend. |
-| `-Ddns=varlink` | systemd-resolved and c-ares | The IO backend reads the requested device index and drives a Unix socket. Missing services use the same c-ares adapter. |
+| `-Ddns=varlink` (Linux default) | systemd-resolved and c-ares | The IO backend reads the requested device index and operational state and drives a Unix socket. If the service is missing, [fallback sockets keep the binding](bind-settings.md#dns). |
 | `-Ddns=custom` | In-tree Zig resolver | Varuna drives DNS requests through the shared IO backend. The only fallback server is `127.0.0.53`. |
 
 With `-Ddns=c_ares` or [`-Ddns=varlink`](../progress-reports/2026-12-25-resolved-varlink.md), the daemon initializes c-ares before the loop starts.
