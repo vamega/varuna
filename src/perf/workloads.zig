@@ -52,11 +52,15 @@ fn processIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
+pub const max_shared_trackers = 32;
+
 pub const Config = struct {
     iterations: usize = 1_000,
     scale: usize = 1,
     peers: usize = varuna.io.event_loop.max_peers,
     torrents: usize = 64,
+    /// Shared URLs per torrent in the sync_delta workload.
+    trackers: u8 = 0,
     clients: usize = 1,
     body_bytes: usize = 0,
 };
@@ -1564,6 +1568,13 @@ fn runSyncDelta(
     try manager.tag_store.create("fast");
 
     var bench_rng = varuna.runtime.Random.realRandom();
+    // Put identical URLs on all rows so retained membership and the cost
+    // of transient per-request tracker lists can be measured separately.
+    const urls = comptime blk: {
+        var shared: [max_shared_trackers][]const u8 = undefined;
+        for (&shared, 0..) |*url, i| url.* = std.fmt.comptimePrint("https://tracker-{d}.invalid/announce", .{i});
+        break :blk shared;
+    };
 
     for (0..torrent_count) |idx| {
         const torrent_bytes = try makeTorrentBytes(allocator, idx);
@@ -1573,6 +1584,7 @@ fn runSyncDelta(
         errdefer allocator.destroy(session);
         session.* = try TorrentSession.create(allocator, &bench_rng, torrent_bytes, "/tmp/varuna-bench", null);
         errdefer session.deinit();
+        if (config.trackers != 0) try session.addTrackerUrls(urls[0..config.trackers]);
 
         if ((idx & 1) == 0) {
             session.category = try allocator.dupe(u8, "bench");

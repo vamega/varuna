@@ -40,6 +40,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             config.torrents = try std.fmt.parseUnsigned(usize, arg["--torrents=".len..], 10);
             continue;
         }
+        if (std.mem.startsWith(u8, arg, "--trackers=")) {
+            config.trackers = try std.fmt.parseUnsigned(u8, arg["--trackers=".len..], 10);
+            if (config.trackers > workloads.max_shared_trackers) return error.InvalidArgument;
+            continue;
+        }
         if (std.mem.startsWith(u8, arg, "--clients=")) {
             config.clients = try std.fmt.parseUnsigned(usize, arg["--clients=".len..], 10);
             continue;

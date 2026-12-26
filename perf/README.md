@@ -50,6 +50,23 @@ too short to measure. The three-client result measures the
 whole group, from sending the first request through reading the last reply.
 See [results and limitations](../progress-reports/2026-12-25-webapi-polling.md).
 
+To measure the [incremental sync](../progress-reports/2026-12-25-incremental-sync.md)
+memory tradeoff, use the in-process allocation counter in the same shell.
+
+```sh
+zig build perf-workload -Doptimize=fast -Dtls=system_boringssl -- \
+  sync_delta --iterations=25 --torrents=4000 --trackers=8
+```
+
+Run again at 50 iterations. Subtract the two `bytes_allocated` totals and
+divide by 25 to estimate allocation traffic per additional iteration.
+`live_bytes` includes sessions, caches, the initial full response and the
+request arena. It measures allocations tracked by the workload, excluding
+HTTP and allocator overhead. Compare builds at the same URL count. The
+default for `sync_delta` is zero URLs. It reuses the initial response ID
+and toggles one row every eight iterations. Use `--poll` for live HTTP
+timings with a current response ID.
+
 ## Prerequisites
 
 These tools are external Linux packages, not Zig dependencies. The helper steps in `build.zig` expect the following binaries to be present on the host:
