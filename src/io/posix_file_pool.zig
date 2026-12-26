@@ -620,7 +620,15 @@ fn executeRead(op: ifc.ReadOp) anyerror!usize {
 }
 
 fn executeWrite(op: ifc.WriteOp) anyerror!usize {
-    if (op.offset == ifc.WriteOp.stream) return posix.write(op.fd, op.buf);
+    if (op.offset == ifc.WriteOp.stream) {
+        if (op.stream_timeout_ms == 0) return posix.write(op.fd, op.buf);
+        // The readiness pool cannot cancel a write already in the kernel.
+        // Wait here and limit this write to one pipe's atomic write size.
+        var fds = [_]std.posix.pollfd{.{ .fd = op.fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        if (try std.posix.poll(&fds, @intCast(op.stream_timeout_ms)) == 0) return error.Timeout;
+        const limit = if (comptime builtin.os.tag == .linux) 4096 else 512;
+        return posix.write(op.fd, op.buf[0..@min(limit, op.buf.len)]);
+    }
     return posix.pwrite(op.fd, op.buf, op.offset);
 }
 

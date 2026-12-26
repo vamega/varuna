@@ -2541,7 +2541,13 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.tickMetadataFetches();
             self.fillRechecks();
 
-            if (self.log_output) |out| out.pump(&self.io);
+            if (self.log_output) |out| {
+                const failed = out.failed;
+                out.pump(&self.io);
+                if (!failed and out.failed) {
+                    _ = self.status_log.add(self.clock.now(), .critical, "All daemon log outputs failed. Check the console and log file, then restart to resume logging.", .{});
+                }
+            }
 
             // Block on the io_interface ring — every active op type lives
             // there (peer recv/send/connect/socket, accept, disk r/w,

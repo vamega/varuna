@@ -47,7 +47,7 @@ pub fn scoped(comptime scope: @EnumLiteral()) type {
 const simulation = @hasDecl(@import("root"), "varuna_sim");
 
 fn enabled(level: Level) bool {
-    if (comptime simulation) return true;
+    if (comptime simulation) return level != .debug or @import("root").varuna_sim.verbose();
     return @backingInt(level) >= @backingInt(options.level);
 }
 
@@ -60,6 +60,7 @@ fn emit(comptime level: Level, comptime scope: @EnumLiteral(), msg: []const u8, 
     if (!enabled(level)) return;
     var buf: [line_size]u8 = undefined;
     const line = encode(&buf, options.format, nowMs(), level, @tagName(scope), msg, fields);
+    if (sink) |out| return out.send(out.context, line);
     if (comptime simulation or builtin.is_test) {
         // Keep the simulator's per-host history and the Zig test runner's
         // error accounting. Never send simulated events to a real file.
@@ -71,8 +72,6 @@ fn emit(comptime level: Level, comptime scope: @EnumLiteral(), msg: []const u8, 
             .@"error" => logger.err,
         };
         write("{s}", .{line[0 .. line.len - 1]});
-    } else if (sink) |out| {
-        out.send(out.context, line);
     } else {
         // Before a backend exists (including a bad config), or a CLI.
         console(line);
@@ -103,13 +102,16 @@ pub fn stdLog(comptime level: std.log.Level, comptime scope: @EnumLiteral(), com
 /// Always return one independently parseable record. Roll back the entire
 /// overflowing field, leaving room for the truncation marker and terminator.
 pub fn encode(buf: *[line_size]u8, format: Format, ms: i64, level: Level, scope: []const u8, msg: []const u8, fields: anytype) []const u8 {
-    var w = Writer.fixed(buf[0 .. line_size - 32]);
+    var w = Writer.fixed(buf);
     var record = Record{ .w = &w, .format = format };
     if (format == .json) w.writeByte('{') catch unreachable;
     record.field("ts_ms", ms) catch unreachable;
     record.field("level", @tagName(level)) catch unreachable;
     record.field("scope", scope) catch return record.finish(true);
-    record.field("msg", msg) catch return record.finish(true);
+    record.field("msg", msg) catch {
+        record.field("msg", "oversized diagnostic") catch {};
+        return record.finish(true);
+    };
     inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |key| {
         comptime {
             if (key.len == 0 or std.ascii.isDigit(key[0])) @compileError("log fields must be named");
@@ -139,6 +141,8 @@ const Record = struct {
             try w.writeAll(key ++ "=");
         }
         try self.writeValue(value);
+        // Leave space for a truncation marker and the record terminator.
+        if (w.end > line_size - 32) return error.WriteFailed;
     }
 
     fn writeValue(self: Record, value: anytype) Writer.Error!void {
@@ -180,8 +184,7 @@ const Record = struct {
 
     fn finish(self: Record, truncated: bool) []const u8 {
         const w = self.w;
-        w.buffer = w.buffer.ptr[0..line_size];
-        if (truncated) self.field("truncated", true) catch unreachable;
+        if (truncated) w.writeAll(if (self.format == .json) ",\"truncated\":true" else " truncated=true") catch unreachable;
         if (self.format == .json) w.writeByte('}') catch unreachable;
         w.writeByte('\n') catch unreachable;
         return w.buffered();

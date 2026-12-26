@@ -209,6 +209,9 @@ pub const WriteOp = struct {
     /// The file may have no space here yet. A backend that writes through a
     /// mapping must then use a call: on a full disk, SIGBUS would end the daemon.
     may_lack_space: bool = false,
+    /// For a stream such as stderr whose reader can stop draining it.
+    /// Zero leaves the operation untimed.
+    stream_timeout_ms: u32 = 0,
 };
 
 pub const FsyncOp = struct {

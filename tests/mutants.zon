@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "logging-no-console-deadline",
+        .file = "src/io/real_io.zig",
+        .old = "if (op.stream_timeout_ms != 0) try self.linkDeadline",
+        .new = "if (op.stream_timeout_ms == 0xFFFFFFFF) try self.linkDeadline",
+    },
+    .{
         .name = "logging-raw-wire-text",
         .file = "src/logging.zig",
         .old = "if (std.unicode.utf8ValidateSlice(text)) return std.json.Stringify.encodeJsonString",

@@ -27,6 +27,13 @@ const Queue = struct {
         var t = q.tail.load(.monotonic);
         while (true) {
             if (t -% q.head.load(.acquire) >= capacity) {
+                // Another producer may have published and the consumer
+                // advanced past our old tail while we were descheduled.
+                const latest = q.tail.load(.monotonic);
+                if (latest != t) {
+                    t = latest;
+                    continue;
+                }
                 _ = q.lost.fetchAdd(1, .monotonic);
                 return;
             }
@@ -54,6 +61,8 @@ const Queue = struct {
     }
 };
 
+const Notice = struct { file: bool, reason: anyerror, unwritten: usize, queued: usize, dropped: u64 };
+
 const Stream = struct {
     queue: Queue = .{},
     batch: [32 * 1024]u8 = undefined,
@@ -64,24 +73,45 @@ const Stream = struct {
     pending: bool = false,
     failure: ?anyerror = null,
     disabled: Atomic(bool) = .init(false),
+    // Keep a sink failure visible even if its surviving peer has a full
+    // queue. Only the consumer touches this field.
+    notice: ?Notice = null,
+
+    fn fill(s: *Stream, format: logging.Format) void {
+        if (s.pos != s.end) return;
+        s.pos = 0;
+        s.end = 0;
+        if (s.notice) |notice| {
+            s.end = logging.encode(s.batch[0..logging.line_size], format, logging.nowMs(), .@"error", "logging", "log write failed", .{
+                .destination = if (notice.file) "file" else "console",
+                .reason = notice.reason,
+                .unwritten_bytes = notice.unwritten,
+                .queued = notice.queued,
+                .dropped = notice.dropped,
+            }).len;
+            s.notice = null;
+        }
+        const lost = s.queue.lost.swap(0, .monotonic);
+        if (lost != 0) {
+            // Bypass both level filtering and the full producer queue.
+            s.end += logging.encode(s.batch[s.end..][0..logging.line_size], format, logging.nowMs(), .warn, "logging", "log queue full", .{
+                .destination = if (s.fd == stderr) "console" else "file",
+                .dropped = lost,
+            }).len;
+        }
+        s.end += s.queue.take(s.batch[s.end..]);
+    }
 
     fn submit(s: *Stream, io: anytype, format: logging.Format) !void {
         if (s.pending or s.disabled.load(.monotonic)) return;
-        if (s.pos == s.end) {
-            s.pos = 0;
-            s.end = 0;
-            const lost = s.queue.lost.swap(0, .monotonic);
-            if (lost != 0) {
-                // Bypass both level filtering and the full producer queue.
-                s.end = logging.encode(s.batch[0..logging.line_size], format, logging.nowMs(), .warn, "logging", "log queue full", .{
-                    .destination = if (s.fd == stderr) "console" else "file",
-                    .dropped = lost,
-                }).len;
-            }
-            s.end += s.queue.take(s.batch[s.end..]);
-            if (s.end == 0) return;
-        }
-        try io.write(.{ .fd = s.fd, .buf = s.batch[s.pos..s.end], .offset = ifc.WriteOp.stream }, &s.completion, s, written);
+        s.fill(format);
+        if (s.end == 0) return;
+        try io.write(.{
+            .fd = s.fd,
+            .buf = s.batch[s.pos..s.end],
+            .offset = ifc.WriteOp.stream,
+            .stream_timeout_ms = if (s.fd == stderr) 1000 else 0,
+        }, &s.completion, s, written);
         s.pending = true;
     }
 
@@ -124,9 +154,10 @@ pub fn deinit(out: *Output, allocator: std.mem.Allocator) void {
     if (!out.finished) {
         if (out.streams[0] orelse out.streams[1]) |s| {
             while (true) {
-                const n = s.queue.take(&s.batch);
-                if (n == 0) break;
-                logging.console(s.batch[0..n]);
+                s.fill(out.format);
+                if (s.end == 0) break;
+                logging.console(s.batch[s.pos..s.end]);
+                s.pos = s.end;
             }
         }
     }
@@ -179,26 +210,27 @@ pub fn pump(out: *Output, io: anytype) void {
         };
         if (s.failure) |err| {
             s.failure = null;
-            s.disabled.store(true, .release);
-            var buf: [logging.line_size]u8 = undefined;
-            const line = logging.encode(&buf, out.format, logging.nowMs(), .@"error", "logging", "log write failed", .{
-                .destination = if (s.fd == stderr) "console" else "file",
+            const notice: Notice = .{
+                .file = s.fd != stderr,
                 .reason = err,
-                .unwritten_bytes = s.end - s.pos,
-            });
-            if (out.streams[1 - i]) |other| {
-                if (!other.disabled.load(.acquire)) {
-                    other.queue.push(line);
-                    continue;
-                }
-            } else if (s.fd != stderr) {
+                .unwritten = s.end - s.pos,
+                .queued = s.queue.tail.load(.monotonic) -% s.queue.head.load(.monotonic),
+                .dropped = s.queue.lost.swap(0, .monotonic),
+            };
+            if (out.streams[1 - i] == null and s.fd != stderr) {
                 // File-only configuration. Replay the unfinished record
                 // from its start and keep delivering to the emergency sink.
                 s.fd = stderr;
                 s.pos = if (std.mem.lastIndexOfScalar(u8, s.batch[0..s.pos], '\n')) |last| last + 1 else 0;
-                s.queue.push(line);
-                s.disabled.store(false, .release);
+                s.notice = notice;
                 continue;
+            }
+            s.disabled.store(true, .release);
+            if (out.streams[1 - i]) |other| {
+                if (!other.disabled.load(.acquire)) {
+                    other.notice = notice;
+                    continue;
+                }
             }
             out.failed = true;
         }
@@ -216,7 +248,7 @@ pub fn finish(out: *Output, io: anytype) !void {
         for (out.streams) |stream| if (stream) |s| {
             if (s.disabled.load(.acquire)) continue;
             pending = pending or s.pending;
-            more = more or s.pos != s.end or s.queue.head.load(.monotonic) != s.queue.tail.load(.monotonic);
+            more = more or s.notice != null or s.pos != s.end or s.queue.head.load(.monotonic) != s.queue.tail.load(.monotonic);
         };
         if (pending) try io.tick(1) else if (!more) break;
     }
@@ -308,4 +340,30 @@ test "structured logging preserves types, escapes wire text and marks oversized 
         "ts_ms=123 level=warn scope=test msg=\"piece failed\" torrent_id=12 good=true reason=NoSpaceLeft name=\"a =\\\"b\\\\c\\n\\u001b\" bad=\"\\u00ff\" truncated=true\n",
         logging.encode(&buf, .logfmt, 123, .warn, "test", "piece failed", fields),
     );
+}
+
+test "structured logging filters before delivery and reports a zero write to a full surviving queue" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    try io.setFileBytes(stderr, "");
+    var out = try init(testing.allocator, .logfmt, true, true);
+    defer out.deinit(testing.allocator);
+    try out.open(&io, "/events");
+    try io.setFdFault(out.file_fd.?, .{ .max_write = 0 });
+    logging.configure(.{ .level = .warn }, out.sink());
+    defer logging.configure(.{}, null);
+    const log = logging.scoped(.test_sink);
+    log.debug("hidden", .{});
+    log.info("hidden", .{});
+    log.err("visible", .{ .code = 42 });
+    out.pump(&io);
+    for (0..capacity) |_| log.warn("warning", .{});
+    try out.finish(&io);
+    const terminal = io.file_state.getPtr(stderr).?;
+    var buf: [16384]u8 = undefined;
+    const bytes = buf[0..terminal.readUnion(0, &buf)];
+    try testing.expectEqual(0, std.mem.count(u8, bytes, "hidden"));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "msg=visible code=42"));
+    try testing.expectEqual(capacity, std.mem.count(u8, bytes, "msg=warning"));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "destination=file reason=NoProgress"));
 }

@@ -159,7 +159,7 @@ test "an example that the other tests run in a child process" {
     const how = env.get(example_env) orelse return;
     if (std.mem.eql(u8, how, "fail")) return error.Example;
     if (std.mem.eql(u8, how, "leak")) _ = try std.testing.allocator.create(u8);
-    if (std.mem.eql(u8, how, "log")) std.log.err("an example", .{});
+    if (std.mem.eql(u8, how, "log")) @import("logging").scoped(.test_binary).err("an example", .{});
     if (std.mem.eql(u8, how, "crash")) std.process.exit(3);
     if (std.mem.eql(u8, how, "hang")) while (true) try std.testing.io.sleep(.fromSeconds(1), .awake);
 }

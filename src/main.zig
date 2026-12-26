@@ -10,13 +10,16 @@ pub const std_options: std.Options = .{ .logFn = logging.stdLog, .log_level = .d
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     run(init) catch |err| {
-        log.err("daemon failed", .{ .reason = err });
+        // Do not retry a stalled console with a blocking bootstrap write.
+        if (err != error.LogOutputFailed) log.err("daemon failed", .{ .reason = err });
         return 1;
     };
     return 0;
 }
 
 fn run(init: std.process.Init.Minimal) !void {
+    // A console pipe can lose its reader even when the peers use io_uring.
+    posix.ignoreBrokenPipes();
     // Install SEGV handler to get a stack trace instead of silent crash
     std.debug.attachSegfaultHandler();
 
@@ -83,8 +86,9 @@ fn run(init: std.process.Init.Minimal) !void {
         return err;
     };
     log.info("selected I/O backend", .{ .backend = selected_backend });
-    try runDaemonWithSelectedBackend(selected_backend, allocator, cfg, &output);
+    const result = runDaemonWithSelectedBackend(selected_backend, allocator, cfg, &output);
     if (output.failed) return error.LogOutputFailed;
+    try result;
 }
 
 fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
