@@ -157,6 +157,7 @@ pub fn create(
     lib.root_module.addCMacro("CARES_BUILDING_LIBRARY", "1");
     lib.root_module.addCMacro("CARES_STATICLIB", "1");
     lib.root_module.addCMacro("_GNU_SOURCE", "1");
+    if (target.result.abi.isMusl()) lib.root_module.addCMacro("VARUNA_CARES_USE_GETRANDOM", "1");
 
     // Link pthread (c-ares uses threads for the event thread)
     lib.root_module.linkSystemLibrary("pthread", .{});

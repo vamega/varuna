@@ -22,6 +22,7 @@ const steps = [_]Step{
 pub const Options = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    linkage: ?std.builtin.LinkMode,
     varuna_import: []const std.Build.Module.Import,
     /// The programs that the pseudo-terminal test runs.
     daemon: *std.Build.Step.Compile,
@@ -90,12 +91,16 @@ pub fn add(b: *std.Build, options: Options) void {
         .optimize = optimize,
         .imports = options.varuna_import,
     });
-    const client = b.addExecutable(.{ .name = "varuna-tui", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/tui/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = options.varuna_import,
-    }) });
+    const client = b.addExecutable(.{
+        .name = "varuna-tui",
+        .linkage = options.linkage,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tui/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = options.varuna_import,
+        }),
+    });
     client.root_module.addImport("tui", tui);
     client.root_module.addImport("vaxis", vaxis);
     client.root_module.addImport("ctl_api", ctl_api);

@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Distribution builds](docs/distribution.md) package the daemon, terminal client, control CLI, and torrent tools together. Linux uses static musl builds and macOS uses Apple's system library. See the [build notes](progress-reports/2026-12-26-distribution-bundles.md).
+
 - [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md) fixes peer teardown, cache release, failed waits, simulation coverage, persistence status and shutdown buffer ownership.
 
 - [Async memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md) identified peer removal and cache release failures under allocation pressure.
@@ -154,7 +156,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - SQLite resume state: WAL mode, prepared statements, background thread. Daemon persists completions every ~5s.
 - **Torrents survive a restart**: `src/storage/torrent_store.zig` holds everything the user set, `torrent_store_writer.zig` writes it on one thread, and `src/daemon/torrent_restorer.zig` reads it back. Files are moved or deleted only after the database knows. A pause and an exit sync the last pieces first. Disk errors and unsynced pieces are saved too, and only those pieces are read again. `zig build test-torrent-store` kills the daemon at every database write; `zig build test-restart-e2e` does it with real processes. See [the report](progress-reports/2026-12-23-restore-torrents.md).
 - **A torrent can be added again right after a delete with files**: it waits in the state "checking" until the old files are gone, so the deletion never takes files of the new one. Another torrent in the same folder waits too. Code: `areOldFilesInWay` in `src/daemon/session_manager.zig`. Report: `progress-reports/2026-12-24-add-after-delete.md`.
-- Bundled SQLite option: `-Dsqlite=bundled` or `-Dsqlite=system`.
+- SQLite builds use the system library, a local amalgamation, or the pinned release amalgamation. See [SQLite build options](vendor/sqlite/README.md).
 - Resume fast path: loads known-complete pieces from SQLite, skips SHA-1 rehashing. Now integrated with `AsyncRecheck` — known-complete pieces are skipped without io_uring reads.
 - Session-owned metadata arena: `Session.load` now allocates torrent bytes, metainfo, layout, and manifest from one arena and frees them as a unit on session teardown.
 - **Piece hash lifecycle**. A full seed can release its separate working copy of v1 piece hashes. Skipped pieces and active checks can still need that copy. A live recheck reloads the hashes from the encoded metainfo. Both the daemon and loaded session retain the encoded torrent, including the hash bytes. Completed v2 files can discard their cached Merkle trees and retain the roots. See [performance findings](progress-reports/2026-12-25-seedbox-performance.md) and `tests/piece_hash_lifecycle_test.zig`.
@@ -174,7 +176,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - **Speed limits hold** (per torrent and global, TCP and uTP, web seeds too): a request pays for its block when it is sent, and a peer's request over the upload limit waits instead of being dropped. The daemon simulator checks download limits. Code: `src/io/rate_limiter.zig`, `src/io/peer_policy.zig`, `src/io/seed_handler.zig`. Report: `progress-reports/2026-12-23-speed-limits.md`.
 - Connection limits, hasher threads, piece cache sizing.
 - API credentials (api_username, api_password).
-- Build options: `-Dsqlite=system|bundled`, `-Ddns=linux|threadpool`, `-Dtls=boringssl|system_boringssl|none`, `-Dcrypto=varuna|stdlib|boringssl`.
+- Build options: `-Dsqlite=system|bundled|amalgamation`, `-Ddns=linux|threadpool`, `-Dtls=boringssl|system_boringssl|none`, `-Dcrypto=varuna|stdlib|boringssl`.
 - Linux supports all three [DNS policies](docs/bind-settings.md#dns) in one binary. The [Varlink restart tests](progress-reports/2026-12-25-varlink-recovery.md) cover disconnects, recovery and VPN replacement. A [resolver reload property](progress-reports/2026-12-26-dns-stale-answers.md) checks that old c-ares replies cannot reach callers or the cache after a nameserver change.
 - Configurable crypto backend (`-Dcrypto`): `varuna` (default, SHA-1 with runtime SHA-NI/AArch64 hardware detection), `stdlib` (Zig std.crypto), `boringssl` (vendored BoringSSL SHA/RC4). Unified dispatch via `src/crypto/backend.zig`. Build-time validation prevents `-Dcrypto=boringssl` when `-Dtls=none`.
 - Peer ID masquerading: `network.masquerade_as` config option to identify as qBittorrent, rTorrent, uTorrent, Deluge, or Transmission. Useful for private trackers with client whitelists.

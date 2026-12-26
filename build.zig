@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
 const tui = @import("build/tui.zig");
+const dist = @import("build/dist.zig");
 const compile_all = @import("build/compile_all.zig");
 const properties = @import("build/properties.zig");
 const test_binaries = @import("build/test_binaries.zig");
@@ -10,12 +11,15 @@ const test_binaries = @import("build/test_binaries.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const dist_build = b.option(bool, "dist-build", "Install only distribution programs (set by the dist step)") orelse false;
+    if (!dist_build) dist.add(b);
+    const linkage: ?std.builtin.LinkMode = if (dist_build and target.result.os.tag == .linux) .static else null;
 
-    const sqlite_mode = b.option(
+    const sqlite_mode: SqliteMode = b.option(
         SqliteMode,
         "sqlite",
-        "SQLite linking strategy: 'system' links libsqlite3 from the host/dev shell, 'bundled' compiles a local vendor/sqlite/sqlite3.c amalgamation if provided",
-    ) orelse .system;
+        "SQLite linking strategy: 'system' uses the host/dev shell, 'bundled' uses vendor/sqlite/sqlite3.c, 'amalgamation' uses a pinned upstream release",
+    ) orelse if (dist_build) .amalgamation else .system;
 
     // Preserve old build flags as defaults for the same runtime resolver.
     const selection = b.option(
@@ -235,6 +239,7 @@ pub fn build(b: *std.Build) void {
     // ── varuna (daemon) ───────────────────────────────────
     const daemon_exe = b.addExecutable(.{
         .name = "varuna",
+        .linkage = linkage,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -253,6 +258,7 @@ pub fn build(b: *std.Build) void {
     // ── varuna-ctl (CLI client) ───────────────────────────
     const ctl_exe = b.addExecutable(.{
         .name = "varuna-ctl",
+        .linkage = linkage,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/ctl/main.zig"),
             .target = target,
@@ -265,6 +271,7 @@ pub fn build(b: *std.Build) void {
     // ── varuna-tools (standalone utilities) ────────────────
     const tools_exe = b.addExecutable(.{
         .name = "varuna-tools",
+        .linkage = linkage,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/tools/main.zig"),
             .target = target,
@@ -273,6 +280,25 @@ pub fn build(b: *std.Build) void {
         }),
     });
     if (build_programs) b.installArtifact(tools_exe);
+
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only tests whose name contains this text (repeatable)",
+    ) orelse &.{};
+
+    // ── varuna-tui (terminal client) ──────────────────────
+    tui.add(b, .{
+        .target = target,
+        .optimize = optimize,
+        .linkage = linkage,
+        .varuna_import = &varuna_import,
+        .daemon = daemon_exe,
+        .tools = tools_exe,
+        .test_filters = test_filters,
+    });
+
+    if (dist_build) return;
 
     // ── varuna-automation (Zig replacement for repo shell scripts) ──
     //
@@ -303,22 +329,6 @@ pub fn build(b: *std.Build) void {
     }
 
     // ── Tests ─────────────────────────────────────────────
-    const test_filters = b.option(
-        []const []const u8,
-        "test-filter",
-        "Run only tests whose name contains this text (repeatable)",
-    ) orelse &.{};
-
-    // ── varuna-tui (terminal client) ──────────────────────
-    tui.add(b, .{
-        .target = target,
-        .optimize = optimize,
-        .varuna_import = &varuna_import,
-        .daemon = daemon_exe,
-        .tools = tools_exe,
-        .test_filters = test_filters,
-    });
-
     const mod_tests = b.addTest(.{ .root_module = varuna_mod, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
@@ -1954,34 +1964,36 @@ fn isVersionSeparator(byte: u8) bool {
     return !std.ascii.isAlphanumeric(byte);
 }
 
-const SqliteMode = enum { system, bundled };
+const SqliteMode = enum { system, bundled, amalgamation };
 
 fn addSqlite(b: *std.Build, module: *std.Build.Module, mode: SqliteMode) void {
-    switch (mode) {
+    const source = switch (mode) {
         .system => {
             module.linkSystemLibrary("sqlite3", .{});
+            return;
         },
-        .bundled => {
+        .bundled => local: {
             const amalgamation = b.path("vendor/sqlite/sqlite3.c");
             b.dependOnFileMetadata(amalgamation);
             b.root.access(b.graph.io, "vendor/sqlite/sqlite3.c", .{}) catch {
-                @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; the repository does not vendor SQLite by default. Install system SQLite or pass --search-prefix for your SQLite package.");
+                @panic("-Dsqlite=bundled requires vendor/sqlite/sqlite3.c; use -Dsqlite=amalgamation to fetch the pinned upstream release");
             };
-            module.addCSourceFile(.{
-                .file = b.path("vendor/sqlite/sqlite3.c"),
-                .flags = &.{
-                    "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
-                    "-DSQLITE_DQS=0",
-                    "-DSQLITE_THREADSAFE=1",
-                    "-DSQLITE_DEFAULT_MEMSTATUS=0",
-                    "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
-                    "-DSQLITE_OMIT_DEPRECATED",
-                    "-DSQLITE_OMIT_AUTOINIT",
-                },
-            });
-            module.addIncludePath(b.path("vendor/sqlite"));
+            break :local amalgamation;
         },
-    }
+        .amalgamation => (b.lazyDependency("sqlite", .{}) orelse return).path("sqlite-amalgamation-3550000/sqlite3.c"),
+    };
+    module.addCSourceFile(.{
+        .file = source,
+        .flags = &.{
+            "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+            "-DSQLITE_DQS=0",
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_DEFAULT_MEMSTATUS=0",
+            "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
+            "-DSQLITE_OMIT_DEPRECATED",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+        },
+    });
 }
 
 /// DNS resolver backend selection.

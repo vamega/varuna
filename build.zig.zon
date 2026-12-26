@@ -41,6 +41,12 @@
             .url = "git+https://github.com/sam701/zig-toml?ref=zig-0.17#4a13e49ce7d19ac2df8b87962d9f23c0f5dd5bdd",
             .hash = "toml-0.3.0-bV14BRmkAQDSILPPyXc31aAXPtJa1Uh8Frug3i6InAUc",
         },
+        // SQLite 3.55.0 C amalgamation used by distribution builds.
+        .sqlite = .{
+            .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip",
+            .hash = "N-V-__8AAPRWtQDJfbT6hjyj017lAo4Zfca_86N6wEKwE1RT",
+            .lazy = true,
+        },
         // Only for the property tests; see build/properties.zig. This is v0.1.0.
         .hegel = .{
             .url = "git+https://github.com/SamuelLHuber/hegel-zig#960bb481651b9cdd64374fb13164e01d4bad11f2",

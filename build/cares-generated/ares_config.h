@@ -112,7 +112,15 @@
 #define HAVE_STRNCASECMP            1
 #define HAVE_STRNLEN                1
 #define HAVE_WRITEV                 1
+/* Zig's musl has getrandom but lacks arc4random_buf. The simulator
+ * substitutes its own arc4random_buf and does not read real entropy. */
+#if defined(arc4random_buf) && defined(VARUNA_CARES_USE_GETRANDOM)
+#include <stddef.h>
+void arc4random_buf(void *, size_t);
+#endif
+#if defined(arc4random_buf) || !defined(VARUNA_CARES_USE_GETRANDOM)
 #define HAVE_ARC4RANDOM_BUF         1
+#endif
 
 /* ── Function signatures (Linux with ssize_t + socklen_t) ───────────── */
 #define RECVFROM_TYPE_RETV          ssize_t

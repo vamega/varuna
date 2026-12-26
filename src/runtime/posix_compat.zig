@@ -49,8 +49,10 @@ pub const gid_t = std.posix.gid_t;
 pub const iovec = std.posix.iovec;
 pub const iovec_const = std.posix.iovec_const;
 pub const mode_t = std.posix.mode_t;
-pub const msghdr = std.posix.msghdr;
-pub const msghdr_const = std.posix.msghdr_const;
+// Linux submits these directly to the kernel, whose length fields differ
+// from the libc structs under musl. Darwin submits through libc.
+pub const msghdr = if (is_linux) linux.msghdr else std.posix.msghdr;
+pub const msghdr_const = if (is_linux) linux.msghdr_const else std.posix.msghdr_const;
 pub const off_t = std.posix.off_t;
 pub const pid_t = std.posix.pid_t;
 pub const sa_family_t = std.posix.sa_family_t;

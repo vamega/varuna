@@ -217,6 +217,8 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     // and longer on a busy machine. The fixed seeds in `test` prove that every kind
     // of event happens. Here the rarest, in 1 of 150 seeds, would be there by luck.
     if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "6", "--keep-going" });
+    try list.step("dist");
+    list.last().programs = &.{"zip"};
     try list.step("test-swarm-backends");
     try list.step("test-large-transfer");
     try list.step("soak-test");

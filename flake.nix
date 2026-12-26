@@ -29,6 +29,7 @@
             pkgs.python3
             pkgs.curl
             pkgs.diffutils
+            pkgs.zip
             pkgs.pkg-config
             pkgs.git
           ];

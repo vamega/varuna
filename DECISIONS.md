@@ -15,6 +15,14 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Bundle the daemon and clients per distribution target
+
+Build Linux releases against static musl and link macOS releases to
+`libSystem`. Compile third-party libraries for each target from pinned
+sources. Put the daemon, terminal client, control CLI, and offline torrent
+tools in one ZIP per target. Windows distribution needs a Windows I/O
+backend. See the [distribution workflow](docs/distribution.md).
+
 ### 2026-12-26 Fail closed when asynchronous ownership cannot be proved
 
 Keep wait completions alive until their terminal callback. A rejected database ticket remains rejected when allocation loses its history. Stop shutdown before freeing buffers still loaned to the backend. See the [completion report](progress-reports/2026-12-26-async-lifetimes-completion.md).

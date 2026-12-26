@@ -4,7 +4,10 @@ Varuna defaults to `-Dsqlite=system`. Use the SQLite package from your distro,
 Nix dev shell, or an explicit Zig `--search-prefix`; do not check in a
 machine-specific `libsqlite3.so` symlink.
 
-The repository does not vendor SQLite by default. If a system SQLite is not
+`zig build dist` compiles a pinned SQLite release from its upstream amalgamation.
+Use `-Dsqlite=amalgamation` to select that release in a regular build.
+
+The repository does not track the SQLite source. If a system SQLite is not
 available and you intentionally want a bundled build, place `sqlite3.c` and
 `sqlite3.h` here locally and build with `-Dsqlite=bundled`.
 
@@ -18,4 +21,4 @@ cp sqlite-amalgamation-3490200/sqlite3.c sqlite-amalgamation-3490200/sqlite3.h .
 rm -rf sqlite-amalgamation-3490200 sqlite-amalgamation-3490200.zip
 ```
 
-The amalgamation is a single C file (~250KB) that contains the entire SQLite library.
+The amalgamation contains the entire SQLite library in one C source file.

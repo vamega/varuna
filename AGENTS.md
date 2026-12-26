@@ -52,7 +52,7 @@ Required local setup:
 - SQLite dev package: `libsqlite3-dev` on Ubuntu/Debian
 - c-ares dev package (`libc-ares-dev`) for `-Dcares=system` with the Linux resolver
 - BoringSSL package when using `-Dtls=system_boringssl`; otherwise initialize `vendor/boringssl`
-- Nix default dev shell (`nix develop`) includes the normal build/test harness tools: SQLite, c-ares, BoringSSL, liburing, opentracker, Python, curl, diffutils (`cmp`), pkg-config, and git
+- Nix default dev shell (`nix develop`) includes the normal build/test harness tools: SQLite, c-ares, BoringSSL, liburing, opentracker, Python, curl, diffutils (`cmp`), zip, pkg-config, and git
 - Nix terminal client dev shell (`nix develop .#tui`) adds `rsvg-convert` and fonts for pictures of `varuna-tui`
 - Nix performance dev shell (`nix develop .#performance-tools`) adds `strace`, Linux `perf`, and `qbittorrent-nox` for profiling and public-swarm parity checks
 - local Linux/io_uring docs for substantial kernel work: `man-db`, `manpages`, `manpages-dev`, `manpages-posix`, `manpages-posix-dev`, `liburing-dev`
@@ -108,6 +108,7 @@ Before you hand over a change, run `zig build verify` (1 to 3 minutes on 12 idle
 
 Core commands:
 - `zig build verify`
+- `zig build dist` - [distribution bundles for Linux and macOS](docs/distribution.md)
 - `zig build compile-all` / `zig build check-all` - compile or only type-check every program and test
 - `zig build test-scenarios` - harder transfers between daemons (`-- <name>` runs one)
 - `zig build test-bind-device` - socket options and [interface recovery on virtual time](progress-reports/2026-12-25-bind-timing.md)
