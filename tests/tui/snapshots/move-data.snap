@@ -1,0 +1,68 @@
+size 80x24
+cursor 21,11
+--- text
+ ◆ varuna  ● online  127.0.0.1:8080                  ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
+╭ 2 Torrents · 12 ─────────────────────────────────────────────────────────────╮
+│   Name ▲                                        Done        Down          Up │
+│ ↑ archlinux-2026.12.01-x86_64.iso               100%                         ┃
+│ ↑ Big Buck Bunny (2008) [1080p] 🐰 Director'…   100%              31.0 KiB/s ┃
+│ ! blender-open-movies-collection               40.0%                         ┃
+│ ↑ debian-13.2.0-amd64-netinst.iso               100%               2.0 MiB/s ┃
+╭ Move data ───────────────────────────────────────────────────────────────────╮
+│   archlinux-2026.12.01-x86_64.iso                                            │
+│                                                                              │
+│   Server directory                                                           │
+│   /srv/new location                                                          │
+│                                                                              │
+│                                                                              │
+│   enter request move   esc back                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+│ archlinux-2026.12.01-x86_64.iso                                              │
+│ Seeding  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  100%  1.2 GiB of 1.2 GiB │
+│ Down       0 B/s   1.2 GiB, no limit   Added      2026-11-30 02:53 UTC       │
+│ Up         0 B/s   15.0 GiB, no limit  Finished   never                      │
+│ Ratio      12.80                       Pieces     2598 of 6144, 1.0 MiB each │
+│ Time left  done                        Tracker    https://torrent.ubuntu.co… │
+╰──────────────────────────────────────────────────────────────────────────────╯
+
+--- styles
+.aaaaaaaa..bbcccccc..cccccccccccccc..................d.dddddddddd..e.eeeeeeeee
+ffaaaaaaaaaaaaaaafffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f...aaaa.f........................................cccc........cccc..........cc.f
+fghggggggggggggggggggggggggggggggggggggggggggggggghhhhgggggggggggggggggggggggggf
+f.e...............................................cccc..............bbbbbbbbbb.f
+f.i.jjjjjjjjjjjjjjjjjjjjjjjjjjjjjj.............................................f
+f.e...............................................cccc...............bbbbbbbbb.f
+ffaaaaaaaaafffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f...kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk............................................f
+f..............................................................................f
+f...aaaaaaaaaaaaaaaa...........................................................f
+f...llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll...f
+f..............................................................................f
+f..............................................................................f
+f...aaaaa.cccccccccccc...aaa.cccc..............................................f
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+m.kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk..............................................m
+m.nnnnnnn..ccccccccccccccccccccccccccccccccccccccccc...........................m
+m.cccc.......ooooooooooooooooooooooooo...ccccc.................................m
+m.cc.........bbbbbbbbbbbbbbbbbbbbbbbbbb..cccccccc..............................m
+m.ccccc..................................cccccc................................m
+m.ccccccccc..............................ccccccc...............................m
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#7aa2f7
+g fg=#e4e9ff bg=#2f3f6b bold
+h fg=#7982a9 bg=#2f3f6b bold
+i fg=#f7768e bold
+j fg=#f7768e
+k bold
+l bg=#1f2335
+m fg=#414868
+n fg=#7982a9 bold
+o fg=#7dcfff

@@ -46,6 +46,8 @@ const cases = [_]Case{
     .{ .name = "recheck", .keys = "r" },
     .{ .name = "limits", .keys = "b tab \"5\"" },
     .{ .name = "limits-global", .keys = "B" },
+    .{ .name = "torrent-actions", .keys = "x" },
+    .{ .name = "move-data", .cols = 80, .rows = 24, .keys = "x m ctrl-u \"/srv/new location\"" },
     .{ .name = "settings", .keys = "P" },
     .{ .name = "settings-edit", .cols = 80, .rows = 24, .keys = "P [ [ G enter" },
     .{ .name = "category", .keys = "c" },

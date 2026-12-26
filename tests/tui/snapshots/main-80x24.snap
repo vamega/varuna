@@ -23,7 +23,7 @@ size 80x24
 │ Ratio      12.80                       Pieces     2598 of 6144, 1.0 MiB each │
 │ Time left  done                        Tracker    https://torrent.ubuntu.co… │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  P settings  s sort      ? help
+ space pause/resume  a add  d remove  / search  P settings  x actions   ? help
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc..................d.dddddddddd..e.eeeeeeeee
 ffaaaaaaaaaaaaaaafffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
@@ -48,7 +48,7 @@ p.cc.........bbbbbbbbbbbbbbbbbbbbbbbbbb..cccccccc..............................p
 p.ccccc..................................cccccc................................p
 p.ccccccccc..............................ccccccc...............................p
 pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
-.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.cccc......a.cccc
+.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.ccccccc...a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#9ece6a

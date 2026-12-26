@@ -99,6 +99,72 @@ test "recheck, reannounce, category, tags and limits" {
     try expectActions("B ctrl-u tab ctrl-u \"1\" enter", "transfer/setDownloadLimit limit=0\ntransfer/setUploadLimit limit=1024\n");
 }
 
+test "rename targets the selected torrent even when another is marked" {
+    try expectActions("m x enter ctrl-u \"new & name\" enter", "torrents/rename hash=" ++ second ++ "&name=new%20%26%20name\n");
+}
+
+test "move data requires a server path and can be canceled" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("x down enter ctrl-u \"downloads\" enter");
+    try expectText(&s, "Enter an absolute directory on the server.");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try s.run("esc esc");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try s.run("x m ctrl-u \"/srv/new location\" enter");
+    try testing.expectEqualStrings(
+        "torrents/setLocation hashes=" ++ first ++ "&location=%2Fsrv%2Fnew%20location\n",
+        s.daemon.log.items,
+    );
+    try expectText(&s, "Move requested.");
+}
+
+test "export requests metainfo for the selected torrent and keeps the local destination" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("x e");
+    try expectText(&s, first ++ ".torrent");
+    try s.run("ctrl-u \"~/exports/example & more.torrent\" enter");
+    try testing.expectEqualStrings(
+        "torrents/export?hash=" ++ first ++ " file=~/exports/example & more.torrent\n",
+        s.daemon.log.items,
+    );
+}
+
+test "copy magnet uses the daemon link for the selected torrent" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("x y");
+    try testing.expectEqualStrings("torrents/info?hashes=" ++ first ++ "\n", s.daemon.log.items);
+    try testing.expectEqualStrings(
+        "magnet:?xt=urn:btih:" ++ first ++ "&dn=Example&tr=https%3A%2F%2Ftracker.example%2Fannounce",
+        s.state.clipboard.?,
+    );
+    s.state.clipboard_finished(true);
+    try testing.expect(s.state.clipboard == null);
+    try expectText(&s, "Magnet link sent to clipboard.");
+}
+
+test "failed exports and unexpected torrent replies report errors" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("x e");
+    try s.state.key(.enter);
+    const export_request = s.state.outbox.orderedRemove(0);
+    try s.state.receive(.{ .request = export_request, .result = .{ .refused = "HTTP 409: no torrent file available" } });
+    try expectText(&s, "no torrent file available");
+
+    try s.state.key(.{ .char = 'x' });
+    try s.state.key(.{ .char = 'y' });
+    const magnet_request = s.state.outbox.orderedRemove(0);
+    try s.state.receive(.{ .request = magnet_request, .result = .{ .magnet = .{
+        .hash = second,
+        .magnet_uri = "magnet:?xt=urn:btih:" ++ second,
+    } } });
+    try testing.expect(s.state.clipboard == null);
+    try expectText(&s, "the daemon did not return the selected torrent");
+}
+
 test "server preferences show effective values and submit only staged fields" {
     var s = try start(.{});
     defer s.deinit();

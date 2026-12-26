@@ -114,6 +114,10 @@ fn run(init: std.process.Init, options: Options) !void {
         for (state.outbox.items) |r| try net.send(r);
         state.outbox.clearRetainingCapacity();
         if (state.quit) break;
+        if (state.clipboard) |link| {
+            const sent = if (vx.copyToSystemClipboard(w, null, .{ .text = link })) |_| true else |_| false;
+            state.clipboard_finished(sent);
+        }
         if (state.repaint) vx.queueRefresh();
         state.repaint = false;
 

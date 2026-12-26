@@ -109,7 +109,28 @@ pub const Peer = struct {
     uploaded: i64 = 0,
 };
 
-pub const Kind = enum { login, sync, general, files, trackers, peers, action, preferences, set_preferences };
+pub const Kind = enum {
+    login,
+    sync,
+    general,
+    files,
+    trackers,
+    peers,
+    action,
+    preferences,
+    set_preferences,
+    export_torrent,
+    magnet,
+
+    pub fn is_user_action(self: Kind) bool {
+        return self == .action or self == .export_torrent or self == .magnet;
+    }
+};
+
+pub const Magnet = struct {
+    hash: []const u8,
+    magnet_uri: []const u8 = "",
+};
 
 pub const Request = struct {
     kind: Kind,
@@ -123,6 +144,7 @@ pub const Request = struct {
     body: []const u8 = "",
     /// A torrent file to send. Its form fields are in `fields`, not in `body`.
     file: ?[]const u8 = null,
+    export_path: ?[]const u8 = null,
     fields: []const Field = &.{},
     hash: Hash = @splat('0'),
     settings_id: u64 = 0,
@@ -145,6 +167,7 @@ pub const Result = union(enum) {
     trackers: []const Tracker,
     peers: []const Peer,
     preferences: settings.Values,
+    magnet: Magnet,
     done,
     /// The daemon wants a login.
     denied,
@@ -188,6 +211,15 @@ fn parse(arena: Allocator, kind: Kind, body: []const u8) !Result {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
     return switch (kind) {
         .login, .action, .set_preferences => .done,
+        .export_torrent => if (body.len > 0 and body[0] == 'd') .done else .{ .refused = "The daemon did not return a .torrent file." },
+        .magnet => blk: {
+            const rows = try std.json.parseFromSliceLeaky([]const Magnet, arena, body, options);
+            if (rows.len != 1) break :blk .{ .refused = "The daemon did not return the selected torrent." };
+            const uri = rows[0].magnet_uri;
+            if (!std.mem.startsWith(u8, uri, "magnet:?xt=")) break :blk .{ .refused = "The daemon did not return a magnet link." };
+            for (uri) |c| if (std.ascii.isControl(c)) break :blk .{ .refused = "The magnet link contains a control character." };
+            break :blk .{ .magnet = rows[0] };
+        },
         .preferences => .{ .preferences = try settings.Values.parse(arena, body) },
         .sync => .{ .sync = try std.json.parseFromSliceLeaky(Maindata, arena, body, options) },
         .general => .{ .general = try std.json.parseFromSliceLeaky(Properties, arena, body, options) },

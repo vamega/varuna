@@ -23,7 +23,7 @@ size 80x24
 │ Down       0 B/s   12.8 GiB, no limit  Added      2026-11-30 10:53 UTC       │
 │ Up         0 B/s   0 B, no limit       Finished   never                      │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  P settings  s sort      ? help
+ space pause/resume  a add  d remove  / search  P settings  x actions   ? help
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc..................d.dddddddddd..e.eeeeeeeee
 ffaaaaaaaaaaaaaaaaaaaaffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
@@ -48,7 +48,7 @@ i.llllllllllllllllllllllllllllllllll...........................................i
 i.cccc.......nnnnnnnnnnnnnnnnnnnnnnnnnn..ccccc.................................i
 i.cc.........bbbbbbbbbbbbbbbbbbbbb.......cccccccc..............................i
 iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.cccc......a.cccc
+.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.ccccccc...a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#9ece6a

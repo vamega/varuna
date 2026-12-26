@@ -35,7 +35,7 @@ size 120x36
 │                  █ ││ Tags       iso                                  Created by mktorrent 1.1                       │
 │                  █ ││ Save path  /srv/torrents                        Comment    Ubuntu CD releases.ubuntu.com       │
 ╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  P settings  s sort  m mark  c category  t tags  b limits        ? help
+ space pause/resume  a add  d remove  / search  P settings  x actions  s sort  m mark  c category  t tags       ? help
 --- styles
 .aaaaaaaa......................................................................a.aaaaaaaaaa................a.aaaaaaaaa
 ........................aaaaaaaaaaaaaaa
@@ -72,7 +72,7 @@ size 120x36
 
 
 
-.aaaaa...............a......a.........a.........a...........a.......a.......a...........a.......a...............a
+.aaaaa...............a......a.........a.........a...........a..........a.......a.......a...........a............a
 --- legend
 a bold
 b bold reverse

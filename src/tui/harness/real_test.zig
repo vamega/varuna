@@ -100,6 +100,7 @@ const Test = struct {
         try self.signIn();
         try self.preferences();
         try self.download(torrents[0], daemon, plain);
+        try self.manage_torrent(torrents[0], daemon, plain, whitelist.items[0..40]);
         try self.actions();
         try self.details(torrents[2], daemon, content);
         try self.hostileName(torrents[1]);
@@ -270,6 +271,58 @@ const Test = struct {
         try p.run("enter wait:\"Not done\"");
         self.step("add a file that does not exist");
         try p.run("a \"~/missing.torrent\" enter wait:\"cannot read\"");
+    }
+
+    fn manage_torrent(self: *Test, torrent: []const u8, d: Daemon, original: []const u8, hash: []const u8) !void {
+        const p = self.p.?;
+        const sh = self.shell;
+        self.step("rename the torrent and keep its original filename");
+        try p.run("x n ctrl-u \"Renamed & 日本語\" enter wait:\"Torrent renamed\" wait:\"Renamed & 日本語\"");
+        try sh.exec(&.{ "cmp", original, try sh.path(&.{ d.data, "big file 日本語.bin" }) }, .{});
+        try p.run("x n ctrl-u \"big file 日本語.bin\" enter wait:\"big file 日本語.bin\"");
+
+        self.step("export the original metainfo without overwriting a local file");
+        const exported = try sh.path(&.{ self.dir, "export & copy.torrent" });
+        try sh.writeFile(exported, "keep this");
+        try p.run("x e ctrl-u");
+        try p.send(exported);
+        try p.run("enter wait:\"destination already exists\"");
+        const sentinel = try sh.path(&.{ self.dir, "expected.txt" });
+        try sh.writeFile(sentinel, "keep this");
+        try sh.exec(&.{ "cmp", sentinel, exported }, .{});
+        try p.run("x e ctrl-u \"~/exported.torrent\" enter wait:\"Saved .torrent\"");
+        try sh.exec(&.{ "cmp", torrent, try sh.path(&.{ self.dir, "exported.torrent" }) }, .{});
+
+        self.step("send the daemon's magnet link to the terminal clipboard");
+        const from = p.raw.items.len;
+        try p.run("x y wait:\"Magnet link sent to clipboard\"");
+        const output = p.raw.items[from..];
+        const prefix = "\x1b]52;c;";
+        const start = (std.mem.indexOf(u8, output, prefix) orelse return error.NoClipboardWrite) + prefix.len;
+        const end = std.mem.indexOf(u8, output[start..], "\x1b\\") orelse return error.UnterminatedClipboardWrite;
+        const encoded = output[start..][0..end];
+        const decoder = std.base64.standard.Decoder;
+        const uri = try self.gpa.alloc(u8, try decoder.calcSizeForSlice(encoded));
+        defer self.gpa.free(uri);
+        try decoder.decode(uri, encoded);
+        if (!std.mem.startsWith(u8, uri, try sh.fmt("magnet:?xt=urn:btih:{s}&", .{hash}))) return error.WrongMagnetLink;
+        if (std.mem.indexOf(u8, uri, "&tr=") == null) return error.MagnetLinkHasNoTracker;
+
+        self.step("move torrent data to a new server directory and back");
+        const dest = try sh.path(&.{ self.dir, "new downloads" });
+        const path = try sh.path(&.{ d.data, "big file 日本語.bin" });
+        try p.run("resize:200x44 x m ctrl-u");
+        try p.send(dest);
+        try p.run("enter wait:\"Move requested\"");
+        try p.waitFor(dest, true, 30_000);
+        try sh.exec(&.{ "cmp", original, try sh.path(&.{ dest, "big file 日本語.bin" }) }, .{});
+        if (sh.fileExists(path)) return error.OriginalDataDidNotMove;
+        try p.run("x m ctrl-u");
+        try p.send(d.data);
+        try p.run("enter wait:\"Move requested\"");
+        try p.waitFor(d.data, true, 30_000);
+        try sh.exec(&.{ "cmp", original, path }, .{});
+        try p.run("resize:120x36");
     }
 
     /// Every torrent finds its peers, not only the first one.

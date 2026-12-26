@@ -205,7 +205,7 @@ const Context = struct {
             .{ "↑↓", "move" },
         } else switch (s.pane) {
             .sidebar => &.{ .{ "j/k", "choose" }, .{ "enter", "to list" }, .{ "/", "search" }, .{ "tab", "pane" } },
-            .torrents => &.{ .{ "space", "pause/resume" }, .{ "a", "add" }, .{ "d", "remove" }, .{ "/", "search" }, .{ "P", "settings" }, .{ "s", "sort" }, .{ "m", "mark" }, .{ "c", "category" }, .{ "t", "tags" }, .{ "b", "limits" }, .{ "[ ]", "details" }, .{ "q", "quit" } },
+            .torrents => &.{ .{ "space", "pause/resume" }, .{ "a", "add" }, .{ "d", "remove" }, .{ "/", "search" }, .{ "P", "settings" }, .{ "x", "actions" }, .{ "s", "sort" }, .{ "m", "mark" }, .{ "c", "category" }, .{ "t", "tags" }, .{ "b", "limits" }, .{ "[ ]", "details" }, .{ "q", "quit" } },
             .details => if (s.tab == .files)
                 &.{ .{ "space", "skip/want" }, .{ "+/-", "priority" }, .{ "[ ]", "tab" }, .{ "esc", "back" } }
             else
@@ -909,6 +909,7 @@ const Context = struct {
         switch (s.modal) {
             .none => {},
             .settings => unreachable,
+            .manage => |*m| self.manage(win, m),
             .help => |*m| self.help(win, &m.scroll),
             .login => |*m| {
                 const in = self.dialog(win, "Sign in", 64, 10, false);
@@ -966,6 +967,49 @@ const Context = struct {
             },
             .pick => |*m| self.pick(win, m),
         }
+    }
+
+    fn manage(self: *Context, win: Window, m: *model.Manage) void {
+        const t = self.theme;
+        if (m.editing) {
+            const in = self.dialog(win, m.action.label(), 84, 9, false);
+            _ = put(in, 3, 0, m.name, bold(.{}), in.width -| 5);
+            const detail = switch (m.action) {
+                .rename => "Display name",
+                .move => "Server directory",
+                .export_torrent => "Local file path",
+                .copy_magnet => unreachable,
+            };
+            _ = put(in, 3, 2, detail, bold(t.accent()), in.width -| 5);
+            const line = sub(in, 3, 3, in.width -| 6, 1);
+            line.fill(.{ .style = .{ .bg = t.color(0x1f2335) } });
+            _ = self.field(line, &m.field, true, "");
+            if (m.problem.len != 0) _ = put(in, 3, 4, m.problem, t.bad(), in.width -| 5);
+            const verb = switch (m.action) {
+                .rename => "rename",
+                .move => "request move",
+                .export_torrent => "save",
+                .copy_magnet => unreachable,
+            };
+            self.keys(in, 6, &.{ .{ "enter", verb }, .{ "esc", "back" } });
+            return;
+        }
+
+        const in = self.dialog(win, "Torrent actions", 66, 10, false);
+        _ = put(in, 3, 0, m.name, bold(.{}), in.width -| 5);
+        const list = sub(in, 0, 2, in.width, in.height -| 4);
+        const actions = std.enums.values(model.Manage.Action);
+        const selected: usize = @backingInt(m.action);
+        var top: usize = 0;
+        follow(&top, selected, actions.len, list.height);
+        for (actions[top..][0..@min(list.height, actions.len - top)], top..) |action_, i| {
+            const line = row(list, i - top);
+            const pen: Pen = .{ .theme = t, .selected = i == selected, .focused = true };
+            pen.start(line);
+            _ = put(line, 3, 0, self.fmt("{c}", .{action_.shortcut()}), pen.on(bold(t.accent())), 1);
+            _ = put(line, 7, 0, action_.label(), pen.on(.{}), in.width -| 9);
+        }
+        self.keys(in, in.height -| 1, &.{ .{ "enter", "choose" }, .{ "esc", "back" } });
     }
 
     fn preferences(self: *Context, win: Window, m: *settings.Screen) void {
@@ -1101,6 +1145,7 @@ const Context = struct {
             .{ "s S", "next sort order, reverse" },
             .{ "m M", "mark, mark all shown" },
             .{ "esc", "drop the marks, then the filter" },
+            .{ "x", "actions for the selected torrent" },
             .{ "", "Torrent, or all marked ones" },
             .{ "space", "pause or resume, or try again after an error" },
             .{ "d", "remove, with or without the files" },

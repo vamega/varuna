@@ -132,6 +132,18 @@ pub const Daemon = struct {
                 .files => files,
                 .trackers => trackers,
                 .peers => peers,
+                .magnet => magnet: {
+                    try self.log.print(gpa, "{s}\n", .{request.path["/api/v2/".len..]});
+                    break :magnet try std.fmt.allocPrint(
+                        a,
+                        "[{{\"hash\":\"{s}\",\"magnet_uri\":\"magnet:?xt=urn:btih:{s}&dn=Example&tr=https%3A%2F%2Ftracker.example%2Fannounce\"}}]",
+                        .{ request.hash, request.hash },
+                    );
+                },
+                .export_torrent => export_torrent: {
+                    try self.log.print(gpa, "{s} file={s}\n", .{ request.path["/api/v2/".len..], request.export_path.? });
+                    break :export_torrent "d4:infodee";
+                },
                 .preferences => preferences: {
                     if (self.preference_overrides.count() == 0) break :preferences server_preferences;
                     var body = std.json.parseFromSliceLeaky(std.json.Value, a, server_preferences, .{}) catch |err| switch (err) {

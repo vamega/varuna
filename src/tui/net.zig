@@ -3,6 +3,7 @@
 //! one torrent, and actions. Each keeps its own order.
 const std = @import("std");
 const api = @import("tui").api;
+const http_text = @import("varuna").net.http_text;
 const api_client = @import("ctl_api");
 
 const Allocator = std.mem.Allocator;
@@ -45,7 +46,7 @@ pub const Net = struct {
             switch (request.kind) {
                 .login, .sync => 0,
                 .general, .files, .trackers, .peers => 1,
-                .action, .preferences, .set_preferences => 2,
+                .action, .preferences, .set_preferences, .export_torrent, .magnet => 2,
             }
         ];
         self.mutex.lockUncancelable(self.io);
@@ -87,6 +88,16 @@ pub const Net = struct {
             response = try self.exchange(arena, request, old, body, content_type);
         };
         const result = try api.decode(arena, request.kind, response.status, response.body);
+        if (request.kind == .export_torrent and result == .done) {
+            const media = http_text.findHeader(response.headers, "content-type") orelse "";
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, std.mem.sliceTo(media, ';'), " \t"), "application/x-bittorrent"))
+                return .{ .refused = "The daemon did not return a .torrent file." };
+            const path = request.export_path.?;
+            self.save_export(arena, path, response.body) catch |err| {
+                const why = if (err == error.PathAlreadyExists) "destination already exists" else @errorName(err);
+                return .{ .refused = try std.fmt.allocPrint(arena, "cannot save {s} ({s})", .{ path, why }) };
+            };
+        }
         if (result == .login_ok) {
             const sid = api_client.sidFromSetCookie(response.headers) orelse return .{ .login_failed = "The daemon sent no session." };
             if (sid.len > self.sid.len) return .{ .login_failed = "The daemon sent a session that is too long." };
@@ -96,6 +107,16 @@ pub const Net = struct {
             self.sid_len = sid.len;
         }
         return result;
+    }
+
+    fn save_export(self: *Net, arena: Allocator, name: []const u8, bytes: []const u8) !void {
+        const path = if (std.mem.startsWith(u8, name, "~/")) try std.fs.path.join(arena, &.{ self.home, name[2..] }) else name;
+        // Metainfo can contain private tracker passkeys. Publish the complete
+        // file with owner-only permissions and preserve any existing path.
+        var file = try std.Io.Dir.cwd().createFileAtomic(self.io, path, .{ .permissions = .fromMode(0o600) });
+        defer file.deinit(self.io);
+        try file.file.writeStreamingAll(self.io, bytes);
+        try file.link(self.io);
     }
 
     fn exchange(self: *Net, arena: Allocator, request: api.Request, path: []const u8, body: []const u8, content_type: []const u8) !api_client.Response {

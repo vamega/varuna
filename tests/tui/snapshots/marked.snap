@@ -35,7 +35,7 @@ size 120x36
 │                  █ ││ Tags       –                                    Created by mktorrent 1.1                       │
 │                  █ ││ Save path  /srv/torrents                        Comment    Ubuntu CD releases.ubuntu.com       │
 ╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
- 3 marked  space pause/resume  a add  d remove  / search  P settings  s sort  m mark  c category  t tags        ? help
+ 3 marked  space pause/resume  a add  d remove  / search  P settings  x actions  s sort  m mark  c category     ? help
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
 ffcccccccccfffffffffffggaaaaaaaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
@@ -72,7 +72,7 @@ f.e.eeeeeeeee........ff.cccccccc........................................cccccc..
 f..................b.ff.cccc............................................cccccccccc.....................................f
 f..................b.ff.ccccccccc.......................................ccccccc........................................f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-.wwwwwwwww.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.cccc..a.cccc..a.cccccccc..a.cccc........a.cccc
+.wwwwwwwww.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.ccccccc..a.cccc..a.cccc..a.cccccccc.....a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#9ece6a

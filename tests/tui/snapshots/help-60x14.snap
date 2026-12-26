@@ -10,8 +10,8 @@ size 60x14
 │   s S             next sort order, reverse               │
 │   m M             mark, mark all shown                   │
 │   esc             drop the marks, then the filter        │
+│   x               actions for the selected torrent       │
 │ Torrent, or all marked ones                              │
-│   space           pause or resume, or try again after a… │
 ╰──────────────────────────────────────────────────────────╯
 
 --- styles
@@ -25,8 +25,8 @@ f...g...............cccccccccccccccccccccccccccccccccccccc.f
 f...ggg.............cccccccccccccccccccccccc...............f
 f...ggg.............cccccccccccccccccccc...................f
 f...ggg.............ccccccccccccccccccccccccccccccc........f
+f...g...............cccccccccccccccccccccccccccccccc.......f
 f.aaaaaaaaaaaaaaaaaaaaaaaaaaa..............................f
-f...ggggg...........cccccccccccccccccccccccccccccccccccccc.f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
 --- legend

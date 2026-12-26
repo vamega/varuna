@@ -4,6 +4,8 @@
 const std = @import("std");
 const api = @import("api.zig");
 const settings = @import("settings.zig");
+const preferences = @import("varuna").daemon.preferences;
+const input = @import("input.zig");
 const store = @import("store.zig");
 const Key = @import("key.zig").Key;
 
@@ -105,12 +107,13 @@ pub const FilterItem = union(enum) {
     };
 };
 
-pub const Field = @import("input.zig").Line([2048]u8);
+pub const Field = input.Line([2048]u8);
 
 pub const Modal = union(enum) {
     none,
     help: struct { scroll: usize = 0 },
     settings: *settings.Screen,
+    manage: Manage,
     login: struct {
         fields: [2]Field = .{ .{}, .{} },
         focus: usize = 0,
@@ -141,6 +144,40 @@ pub const Modal = union(enum) {
         new: Field = .{},
         typing: bool = false,
     },
+};
+
+pub const Manage = struct {
+    hash: Hash,
+    name: []const u8,
+    action: Action = .rename,
+    editing: bool = false,
+    field: input.Line([std.Io.Dir.max_path_bytes]u8) = .{},
+    problem: []const u8 = "",
+
+    pub const Action = enum {
+        rename,
+        move,
+        export_torrent,
+        copy_magnet,
+
+        pub fn label(self: Action) []const u8 {
+            return switch (self) {
+                .rename => "Rename torrent",
+                .move => "Move data",
+                .export_torrent => "Export .torrent",
+                .copy_magnet => "Copy magnet link",
+            };
+        }
+
+        pub fn shortcut(self: Action) u8 {
+            return switch (self) {
+                .rename => 'n',
+                .move => 'm',
+                .export_torrent => 'e',
+                .copy_magnet => 'y',
+            };
+        }
+    };
 };
 
 /// The torrents that an open dialog will act on. They are fixed when the dialog
@@ -265,6 +302,7 @@ pub const State = struct {
     samples: usize = 0,
 
     outbox: std.ArrayList(api.Request) = .empty,
+    clipboard: ?[]const u8 = null,
     quit: bool = false,
     /// The user asked for a full repaint.
     repaint: bool = false,
@@ -276,6 +314,7 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         self.closeModal();
         self.details.clear(self.gpa);
+        if (self.clipboard) |link| self.gpa.free(link);
         for (self.outbox.items) |r| r.deinit(self.gpa);
         self.outbox.deinit(self.gpa);
         self.derived.deinit();
@@ -300,6 +339,12 @@ pub const State = struct {
         self.toast_len = printCut(&self.toast_buf, fmt, args).len;
         self.toast_bad = bad;
         self.toast_until = self.now + toast_ms;
+    }
+
+    pub fn clipboard_finished(self: *State, sent: bool) void {
+        self.gpa.free(self.clipboard orelse return);
+        self.clipboard = null;
+        self.say(!sent, "{s}", .{if (sent) "Magnet link sent to clipboard." else "Could not send the magnet link to the terminal."});
     }
 
     pub fn current(self: *const State) ?*Torrent {
@@ -360,7 +405,7 @@ pub const State = struct {
                 self.details_busy = false;
                 self.next_details = self.now + detail_poll_ms;
             },
-            .login, .action => {},
+            .login, .action, .export_torrent, .magnet => {},
             .preferences, .set_preferences => if (try self.receiveSettings(&response)) return,
         }
         switch (response.result) {
@@ -383,13 +428,13 @@ pub const State = struct {
                 if (self.connection == .signing_in or self.connection == .needs_login) return;
                 if (self.login_unproven) return self.askLogin("The daemon accepted the login but not the session.");
                 if (self.has_login) {
-                    if (kind == .action) self.say(true, "The session had ended. Signing in again; please repeat the action.", .{});
+                    if (kind.is_user_action()) self.say(true, "The session had ended. Signing in again; please repeat the action.", .{});
                     return self.signIn();
                 }
                 self.askLogin("");
             },
             .offline => |why| {
-                if (kind == .action) self.say(true, "Not done: {s}", .{why});
+                if (kind.is_user_action()) self.say(true, "Not done: {s}", .{why});
                 if (kind == .login and self.modal == .login) {
                     self.askLogin(why);
                     return;
@@ -406,7 +451,7 @@ pub const State = struct {
                 }
             },
             .refused => |why| {
-                if (kind == .action) self.say(true, "Not done: {s}", .{why});
+                if (kind.is_user_action()) self.say(true, "Not done: {s}", .{why});
                 if (kind == .sync) {
                     self.failures +|= 1;
                     self.next_sync = self.now + retryDelay(self.failures);
@@ -427,6 +472,15 @@ pub const State = struct {
                 try self.refresh();
             },
             .preferences => unreachable,
+            .magnet => |magnet| {
+                if (!std.ascii.eqlIgnoreCase(magnet.hash, &response.request.hash)) {
+                    self.say(true, "Not done: the daemon did not return the selected torrent.", .{});
+                    return;
+                }
+                const link = try self.gpa.dupe(u8, magnet.magnet_uri);
+                if (self.clipboard) |old| self.gpa.free(old);
+                self.clipboard = link;
+            },
             .done => {
                 if (response.request.note.len > 0) self.say(false, "{s}", .{response.request.note});
                 self.next_sync = 0;
@@ -492,6 +546,7 @@ pub const State = struct {
         old_path: ?[]const u8 = null,
         body: []const u8 = "",
         file: ?[]const u8 = null,
+        export_path: ?[]const u8 = null,
         fields: []const api.Field = &.{},
         hash: Hash = @splat('0'),
         settings_id: u64 = 0,
@@ -512,6 +567,7 @@ pub const State = struct {
             .old_path = rest.old_path,
             .body = rest.body,
             .file = rest.file,
+            .export_path = rest.export_path,
             .fields = rest.fields,
             .hash = rest.hash,
             .settings_id = rest.settings_id,
@@ -743,6 +799,18 @@ pub const State = struct {
         if (self.modal == .settings and self.modal.settings.editing)
             return self.modal.settings.paste(self.gpa, bytes);
         const text = std.mem.trim(u8, bytes, " \t\r\n");
+        if (self.modal == .manage and self.modal.manage.editing) {
+            const m = &self.modal.manage;
+            if (std.mem.indexOfAny(u8, text, "\r\n\x00") != null or !std.unicode.utf8ValidateSlice(text)) {
+                m.problem = "Paste a single line of text.";
+            } else if (text.len > m.field.buf.len - m.field.len) {
+                m.problem = "The text is too long.";
+            } else {
+                m.field.insert(text);
+                m.problem = "";
+            }
+            return;
+        }
         if (self.activeField()) |f| {
             // One line. Magnet links and paths have no line breaks.
             f.insert(text[0 .. std.mem.indexOfAny(u8, text, "\r\n") orelse text.len]);
@@ -764,7 +832,7 @@ pub const State = struct {
             .add => |*m| if (m.focus < m.fields.len) &m.fields[m.focus] else null,
             .limits => |*m| &m.fields[m.focus],
             .pick => |*m| if (m.typing) &m.new else null,
-            .help, .remove, .recheck, .settings => null,
+            .help, .remove, .recheck, .settings, .manage => null,
         };
     }
 
@@ -828,6 +896,7 @@ pub const State = struct {
                 'q' => self.quit = true,
                 '?' => self.modal = .{ .help = .{} },
                 'P' => try self.openSettings(),
+                'x' => try self.open_manage(),
                 'j' => try self.move(1),
                 'k' => try self.move(-1),
                 'g' => try self.move(-@as(isize, @intCast(rows + 1000000))),
@@ -1003,6 +1072,7 @@ pub const State = struct {
             .recheck => |m| m.targets.deinit(self.gpa),
             .limits => |m| if (m.targets) |t| t.deinit(self.gpa),
             .pick => |m| m.targets.deinit(self.gpa),
+            .manage => |m| self.gpa.free(m.name),
             .settings => |m| {
                 m.deinit(self.gpa);
                 self.gpa.destroy(m);
@@ -1080,7 +1150,117 @@ pub const State = struct {
             },
             .pick => try self.pickKey(k),
             .settings => try self.settingsKey(k),
+            .manage => try self.manage_key(k),
         }
+    }
+
+    fn open_manage(self: *State) Allocator.Error!void {
+        const torrent = self.current() orelse return;
+        // The hash goes in a query string and in the suggested local filename.
+        for (torrent.hash) |c| {
+            if (!std.ascii.isHex(c)) {
+                self.say(true, "The selected torrent has an invalid hash.", .{});
+                return;
+            }
+        }
+        const name = if (torrent.name.len == 0) &torrent.hash else torrent.name;
+        self.modal = .{ .manage = .{ .hash = torrent.hash, .name = try self.gpa.dupe(u8, name) } };
+    }
+
+    fn manage_key(self: *State, k: Key) Allocator.Error!void {
+        const m = &self.modal.manage;
+        if (m.editing) {
+            switch (k) {
+                .esc => m.editing = false,
+                .enter => try self.submit_manage(),
+                else => if (m.field.key(k)) {
+                    m.problem = "";
+                },
+            }
+            return;
+        }
+        const actions = std.enums.values(Manage.Action);
+        const row: usize = @backingInt(m.action);
+        switch (k) {
+            .esc => self.closeModal(),
+            .up => m.action = actions[row -| 1],
+            .down => m.action = actions[@min(row + 1, actions.len - 1)],
+            .enter => try self.choose_manage(),
+            .char => |c| {
+                if (c == 'j') {
+                    m.action = actions[@min(row + 1, actions.len - 1)];
+                } else if (c == 'k') {
+                    m.action = actions[row -| 1];
+                } else {
+                    for (actions) |action_| {
+                        if (c != action_.shortcut()) continue;
+                        m.action = action_;
+                        return self.choose_manage();
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn choose_manage(self: *State) Allocator.Error!void {
+        const m = &self.modal.manage;
+        if (m.action == .copy_magnet) {
+            var r = try self.request(.magnet);
+            errdefer r.arena.deinit();
+            try self.send(&r, .{ .path = try r.fmt("/api/v2/torrents/info?hashes={s}", .{m.hash}), .hash = m.hash });
+            self.closeModal();
+            return;
+        }
+        const torrent = self.store.get(m.hash);
+        var filename: [48]u8 = undefined;
+        const initial = switch (m.action) {
+            .rename => if (torrent) |t| t.name else m.name,
+            .move => if (torrent) |t| t.save_path else "",
+            .export_torrent => std.fmt.bufPrint(&filename, "{s}.torrent", .{m.hash}) catch unreachable,
+            .copy_magnet => unreachable,
+        };
+        m.field.set(initial);
+        m.problem = "";
+        m.editing = true;
+    }
+
+    fn submit_manage(self: *State) Allocator.Error!void {
+        const m = &self.modal.manage;
+        const value = m.field.text();
+        if (std.mem.trim(u8, value, " \t").len == 0 or std.mem.indexOfAny(u8, value, "\r\n\x00") != null) {
+            m.problem = "Enter a value on one line.";
+            return;
+        }
+        switch (m.action) {
+            .rename => try self.action("torrents/rename", null, "Torrent renamed.", &.{
+                .{ .name = "hash", .value = &m.hash }, .{ .name = "name", .value = value },
+            }),
+            .move => {
+                if (!preferences.validPath(std.mem.trim(u8, value, " \t"))) {
+                    m.problem = "Enter an absolute directory on the server.";
+                    return;
+                }
+                try self.action("torrents/setLocation", null, "Move requested. Check the torrent status.", &.{
+                    .{ .name = "hashes", .value = &m.hash }, .{ .name = "location", .value = value },
+                });
+            },
+            .export_torrent => {
+                if (std.mem.endsWith(u8, value, "/") or value.len >= std.Io.Dir.max_path_bytes) {
+                    m.problem = "Enter a local file path.";
+                    return;
+                }
+                var r = try self.request(.export_torrent);
+                errdefer r.arena.deinit();
+                try self.send(&r, .{
+                    .path = try r.fmt("/api/v2/torrents/export?hash={s}", .{m.hash}),
+                    .export_path = try r.arena.allocator().dupe(u8, value),
+                    .note = try r.fmt("Saved .torrent to {s}", .{value}),
+                });
+            },
+            .copy_magnet => unreachable,
+        }
+        self.closeModal();
     }
 
     fn openSettings(self: *State) Allocator.Error!void {

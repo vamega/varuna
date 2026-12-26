@@ -35,7 +35,7 @@ size 120x36
 │                    ││                                                                                                │
 │                    ││                                                                                                │
 ╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  P settings  s sort  m mark  c category  t tags  b limits        ? help
+ space pause/resume  a add  d remove  / search  P settings  x actions  s sort  m mark  c category  t tags       ? help
 --- styles
 .aaaaaaaa..bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb..cccccccccccccc.....................d.ddddd.......e.eeeee
 ffcccccccccfffffffffffggaaaaaaaaaagggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
@@ -72,7 +72,7 @@ f.e.eeeee............ff.........................................................
 f....................ff................................................................................................f
 f....................ff................................................................................................f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.cccc..a.cccc..a.cccccccc..a.cccc..a.cccccc........a.cccc
+.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.ccccccc..a.cccc..a.cccc..a.cccccccc..a.cccc.......a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#f7768e
