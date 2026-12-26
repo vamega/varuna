@@ -1,21 +1,32 @@
 //! Structured diagnostics. A call borrows its fields only for the duration
-//! of the call. Only the sink knows how to retain and deliver a complete line.
+//! of the call. Only the sink knows how to retain and deliver the encoded records.
 const std = @import("std");
 const builtin = @import("builtin");
 const Writer = std.Io.Writer;
 
 pub const Level = enum { debug, info, warn, @"error" };
 pub const Format = enum { logfmt, json };
+pub const Journal = enum { off, native, json, logfmt };
 pub const line_size = 4096;
 
 pub const Options = struct {
     level: Level = .info,
     format: Format = .logfmt,
+    journal: Journal = .off,
+};
+
+/// Both slices are borrowed until send returns. A disabled output gets
+/// an empty slice. Newlines inside a journal field are length-framed.
+pub const Encoded = struct {
+    line: []const u8 = "",
+    datagram: []const u8 = "",
 };
 
 pub const Sink = struct {
     context: *anyopaque,
-    send: *const fn (*anyopaque, Level, []const u8) void,
+    send: *const fn (*anyopaque, Level, Encoded) void,
+    lines: bool = true,
+    journal: Journal = .off,
 };
 
 /// Installed before starting threads, removed after joining them.
@@ -59,8 +70,14 @@ pub fn nowMs() i64 {
 fn emit(comptime level: Level, comptime scope: @EnumLiteral(), msg: []const u8, fields: anytype) void {
     if (!enabled(level)) return;
     var buf: [line_size]u8 = undefined;
-    const line = encode(&buf, options.format, nowMs(), level, @tagName(scope), msg, fields);
-    if (sink) |out| return out.send(out.context, level, line);
+    const ms = nowMs();
+    const line = if (sink == null or sink.?.lines) encode(&buf, options.format, ms, level, @tagName(scope), msg, fields) else "";
+    if (sink) |out| {
+        if (out.journal == .off) return out.send(out.context, level, .{ .line = line });
+        var packet: [line_size]u8 = undefined;
+        const datagram = encodeJournal(&packet, out.journal, ms, level, @tagName(scope), msg, fields);
+        return out.send(out.context, level, .{ .line = line, .datagram = datagram });
+    }
     if (comptime simulation or builtin.is_test) {
         // Keep the simulator's per-host history and the Zig test runner's
         // error accounting. Never send simulated events to a real file.
@@ -102,6 +119,35 @@ pub fn stdLog(comptime level: std.log.Level, comptime scope: @EnumLiteral(), com
 /// Always return one independently parseable record. Roll back the entire
 /// overflowing field, leaving room for the truncation marker and terminator.
 pub fn encode(buf: *[line_size]u8, format: Format, ms: i64, level: Level, scope: []const u8, msg: []const u8, fields: anytype) []const u8 {
+    return encodeFields(buf, format, ms, level, scope, msg, fields);
+}
+
+/// https://systemd.io/JOURNAL_NATIVE_PROTOCOL/
+/// One entry per datagram. MESSAGE in string mode shares the line encoder,
+/// including field rollback, with room reserved for the journal envelope.
+pub fn encodeJournal(buf: *[line_size]u8, mode: Journal, ms: i64, level: Level, scope: []const u8, msg: []const u8, fields: anytype) []const u8 {
+    var w = Writer.fixed(buf);
+    const priority: u8 = switch (level) {
+        .debug => '7',
+        .info => '6',
+        .warn => '4',
+        .@"error" => '3',
+    };
+    w.writeAll("SYSLOG_IDENTIFIER=varuna\nPRIORITY=") catch unreachable;
+    w.writeByte(priority) catch unreachable;
+    w.writeByte('\n') catch unreachable;
+    const format: ?Format = switch (mode) {
+        .off => unreachable,
+        .native => null,
+        .json => .json,
+        .logfmt => .logfmt,
+    };
+    if (format != null) w.writeAll("MESSAGE=") catch unreachable;
+    const body = encodeFields(buf[w.end..], format, ms, level, scope, msg, fields);
+    return buf[0 .. w.end + body.len];
+}
+
+fn encodeFields(buf: []u8, format: ?Format, ms: i64, level: Level, scope: []const u8, msg: []const u8, fields: anytype) []const u8 {
     var w = Writer.fixed(buf);
     var record = Record{ .w = &w, .format = format };
     if (format == .json) w.writeByte('{') catch unreachable;
@@ -127,13 +173,17 @@ pub fn encode(buf: *[line_size]u8, format: Format, ms: i64, level: Level, scope:
 
 const Record = struct {
     w: *Writer,
-    format: Format,
+    format: ?Format,
 
     fn field(self: Record, comptime key: []const u8, value: anytype) Writer.Error!void {
         const w = self.w;
         const start = w.end;
         errdefer w.end = start;
-        if (self.format == .json) {
+        if (self.format == null) {
+            const name = comptime journalName(key);
+            try w.writeAll(name);
+            try w.writeByte('=');
+        } else if (self.format == .json) {
             if (start > 1) try w.writeByte(',');
             try w.writeAll("\"" ++ key ++ "\":");
         } else {
@@ -141,8 +191,18 @@ const Record = struct {
             try w.writeAll(key ++ "=");
         }
         try self.writeValue(value);
+        if (self.format == null) try w.writeByte('\n');
         // Leave space for a truncation marker and the record terminator.
-        if (w.end > line_size - 32) return error.WriteFailed;
+        if (w.end > w.buffer.len - 32) return error.WriteFailed;
+    }
+
+    fn journalName(comptime key: []const u8) []const u8 {
+        if (std.mem.eql(u8, key, "msg")) return "MESSAGE";
+        var name = ("VARUNA_" ++ key).*;
+        if (name.len > 64) @compileError("journal field exceeds 64 bytes: " ++ key);
+        for (&name) |*c| c.* = std.ascii.toUpper(c.*);
+        const result = name;
+        return &result;
     }
 
     fn writeValue(self: Record, value: anytype) Writer.Error!void {
@@ -166,6 +226,15 @@ const Record = struct {
 
     fn string(self: Record, text: []const u8) Writer.Error!void {
         const w = self.w;
+        if (self.format == null) {
+            // Replace '=' with a newline and the byte count. Untrusted
+            // multiline values must never inject another PRIORITY or field.
+            if (std.mem.indexOfAny(u8, text, "\n\x00") != null) {
+                w.buffer[w.end - 1] = '\n';
+                try w.writeInt(u64, text.len, .little);
+            }
+            return w.writeAll(text);
+        }
         if (self.format == .logfmt and text.len != 0) {
             for (text) |c| {
                 if (c <= ' ' or c >= 127 or c == '=' or c == '"' or c == '\\') break;
@@ -184,6 +253,10 @@ const Record = struct {
 
     fn finish(self: Record, truncated: bool) []const u8 {
         const w = self.w;
+        if (self.format == null) {
+            if (truncated) w.writeAll("VARUNA_TRUNCATED=true\n") catch unreachable;
+            return w.buffered();
+        }
         if (truncated) w.writeAll(if (self.format == .json) ",\"truncated\":true" else " truncated=true") catch unreachable;
         if (self.format == .json) w.writeByte('}') catch unreachable;
         w.writeByte('\n') catch unreachable;

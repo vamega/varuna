@@ -6,7 +6,10 @@ const logging = @import("logging");
 const ifc = @import("io_interface.zig");
 const Output = @This();
 
+const net = @import("net_compat");
 const stderr = 2;
+const Destination = enum { console, file, journal };
+const destinations = std.enums.values(Destination);
 const capacity = 128;
 const Atomic = std.atomic.Value;
 const Level = logging.Level;
@@ -114,8 +117,6 @@ const Queue = struct {
 
     fn take(q: *Queue, s: *Stream) void {
         var h = q.head.load(.monotonic);
-        s.first = 0;
-        s.count = 0;
         while (s.end + logging.line_size <= s.batch.len) {
             const slot = &q.slots[h % capacity];
             if (!slot.ready.load(.acquire)) break;
@@ -125,14 +126,17 @@ const Queue = struct {
             s.count += 1;
             slot.ready.store(false, .monotonic);
             h +%= 1;
+            if (s.journal != .off) break;
         }
         if (s.count != 0) q.head.store(h, .release);
     }
 };
 
-const Notice = struct { file: bool, reason: anyerror, unwritten: usize, queued: usize, dropped: ByLevel };
+const Notice = struct { destination: Destination, reason: anyerror, unwritten: usize, queued: usize, dropped: ByLevel };
 
 const Stream = struct {
+    destination: Destination,
+    journal: logging.Journal = .off,
     queue: Queue = .{},
     batch: [32 * 1024]u8 = undefined,
     // Keep boundaries until completion. Short writes may end in the middle
@@ -153,15 +157,34 @@ const Stream = struct {
     disabled: Atomic(bool) = .init(false),
     // Keep a sink failure visible even if its surviving peer has a full
     // queue. Only the consumer touches this field.
-    notice: ?Notice = null,
+    notices: [destinations.len]?Notice = @splat(null),
+    sent_loss_notice: bool = false,
+
+    fn hasNotices(s: *const Stream) bool {
+        for (s.notices) |notice| if (notice != null) return true;
+        return false;
+    }
+
+    fn appendNotice(s: *Stream, format: logging.Format, level: Level, msg: []const u8, fields: anytype) void {
+        const buf = s.batch[s.end..][0..logging.line_size];
+        const ms = logging.nowMs();
+        const encoded = if (s.journal != .off)
+            logging.encodeJournal(buf, s.journal, ms, level, "logging", msg, fields)
+        else
+            logging.encode(buf, format, ms, level, "logging", msg, fields);
+        s.end += encoded.len;
+    }
 
     fn fill(s: *Stream, format: logging.Format) void {
         if (s.pos != s.end) return;
         s.pos = 0;
         s.end = 0;
-        if (s.notice) |notice| {
-            s.end = logging.encode(s.batch[0..logging.line_size], format, logging.nowMs(), .@"error", "logging", "log write failed", .{
-                .destination = if (notice.file) "file" else "console",
+        s.first = 0;
+        s.count = 0;
+        for (&s.notices) |*pending_notice| {
+            const notice = pending_notice.* orelse continue;
+            s.appendNotice(format, .@"error", "log write failed", .{
+                .destination = notice.destination,
                 .reason = notice.reason,
                 .unwritten_bytes = notice.unwritten,
                 .queued = notice.queued,
@@ -170,20 +193,31 @@ const Stream = struct {
                 .dropped_info = notice.dropped.info,
                 .dropped_warn = notice.dropped.warn,
                 .dropped_error = notice.dropped.@"error",
-            }).len;
-            s.notice = null;
+            });
+            pending_notice.* = null;
+            if (s.journal != .off) return;
+        }
+        // A continuously overflowing journal still has to drain real records.
+        if (s.sent_loss_notice) {
+            s.sent_loss_notice = false;
+            s.queue.take(s);
+            if (s.count != 0) return;
         }
         const lost = s.queue.unreported();
         if (lost.total() != 0) {
             // Bypass both level filtering and the full producer queue.
-            s.end += logging.encode(s.batch[s.end..][0..logging.line_size], format, logging.nowMs(), if (lost.@"error" != 0) .@"error" else .warn, "logging", "log queue full", .{
-                .destination = if (s.fd == stderr) "console" else "file",
+            s.appendNotice(format, if (lost.@"error" != 0) .@"error" else .warn, "log queue full", .{
+                .destination = s.destination,
                 .dropped = lost.total(),
                 .dropped_debug = lost.debug,
                 .dropped_info = lost.info,
                 .dropped_warn = lost.warn,
                 .dropped_error = lost.@"error",
-            }).len;
+            });
+            if (s.journal != .off) {
+                s.sent_loss_notice = true;
+                return;
+            }
         }
         s.queue.take(s);
     }
@@ -192,13 +226,16 @@ const Stream = struct {
         if (s.pending or s.disabled.load(.monotonic)) return;
         s.fill(format);
         if (s.end == 0) return;
+        // A connected SOCK_DGRAM write is one atomic datagram. Use the
+        // same bounded wait as stderr. Keep its buffer alive through the CQE.
+        s.pending = true;
+        errdefer s.pending = false;
         try io.write(.{
             .fd = s.fd,
             .buf = s.batch[s.pos..s.end],
             .offset = ifc.WriteOp.stream,
-            .stream_timeout_ms = if (s.fd == stderr) 1000 else 0,
+            .stream_timeout_ms = if (s.fd == stderr or s.journal != .off) 1000 else 0,
         }, &s.completion, s, written);
-        s.pending = true;
     }
 
     fn written(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
@@ -208,7 +245,15 @@ const Stream = struct {
             s.failure = err;
             return .disarm;
         };
-        if (n == 0) s.failure = error.NoProgress;
+        if (n == 0) {
+            s.failure = error.NoProgress;
+            return .disarm;
+        }
+        if (s.journal != .off and n != s.end) {
+            // Sending a suffix would turn it into a separate journal entry.
+            s.failure = error.ShortDatagram;
+            return .disarm;
+        }
         s.pos += n;
         s.bytes_written +%= n;
         while (s.first < s.count and s.records[s.first].end <= s.pos) : (s.first += 1) {
@@ -219,21 +264,27 @@ const Stream = struct {
 };
 
 offered: Counters = .initFill(.init(0)),
-streams: [2]?*Stream = .{ null, null },
+streams: [destinations.len]?*Stream = @splat(null),
 format: logging.Format,
+journal: logging.Journal,
+journal_fd: ?posix.fd_t = null,
 file_fd: ?posix.fd_t = null,
 finished: bool = false,
 failed: bool = false,
 control: ifc.Completion = .{},
 result: ?ifc.Result = null,
 
-pub fn init(allocator: std.mem.Allocator, format: logging.Format, console: bool, file: bool) !Output {
-    var out: Output = .{ .format = format };
+pub fn init(allocator: std.mem.Allocator, format: logging.Format, console: bool, file: bool, journal: logging.Journal) !Output {
+    var out: Output = .{ .format = format, .journal = journal };
     errdefer out.deinit(allocator);
-    for ([_]bool{ console, file }, &out.streams, 0..) |enabled, *stream, i| {
+    for ([_]bool{ console, file, journal != .off }, &out.streams, destinations) |enabled, *stream, dest| {
         if (!enabled) continue;
         const s = try allocator.create(Stream);
-        s.* = .{ .fd = if (i == 0) stderr else -1 };
+        s.* = .{
+            .destination = dest,
+            .fd = if (dest == .console) stderr else -1,
+            .journal = if (dest == .journal) journal else .off,
+        };
         stream.* = s;
     }
     return out;
@@ -243,11 +294,18 @@ pub fn deinit(out: *Output, allocator: std.mem.Allocator) void {
     // If startup failed before the backend came up, surface the buffered
     // diagnostics once on stderr, even if the user requested only a file.
     if (!out.finished) {
-        if (out.streams[0] orelse out.streams[1]) |s| {
+        if (out.streams[0] orelse out.streams[1] orelse out.streams[2]) |s| {
             while (true) {
                 s.fill(out.format);
                 if (s.end == 0) break;
-                logging.console(s.batch[s.pos..s.end]);
+                const bytes = s.batch[s.pos..s.end];
+                if (s.journal == .off) {
+                    logging.console(bytes);
+                } else {
+                    // Never dump a binary frame onto the terminal.
+                    var buf: [logging.line_size]u8 = undefined;
+                    logging.console(logging.encode(&buf, out.format, logging.nowMs(), .@"error", "logging", "undelivered journal entry", .{ .entry = bytes }));
+                }
                 s.pos = s.end;
             }
         }
@@ -261,6 +319,7 @@ pub const Stats = struct {
     offered_by_level: ByLevel,
     console: ?DestinationStats,
     file: ?DestinationStats,
+    journal: ?DestinationStats,
 };
 
 pub const DestinationStats = struct {
@@ -311,18 +370,24 @@ pub fn stats(out: *const Output) Stats {
         .offered_by_level = offered,
         .console = DestinationStats.snapshot(out.streams[0], offered),
         .file = DestinationStats.snapshot(out.streams[1], offered),
+        .journal = DestinationStats.snapshot(out.streams[2], offered),
     };
 }
 
 pub fn sink(out: *Output) logging.Sink {
-    return .{ .context = out, .send = send };
+    return .{
+        .context = out,
+        .send = send,
+        .lines = out.streams[0] != null or out.streams[1] != null,
+        .journal = out.journal,
+    };
 }
 
-fn send(context: *anyopaque, level: Level, line: []const u8) void {
+fn send(context: *anyopaque, level: Level, encoded: logging.Encoded) void {
     const out: *Output = @ptrCast(@alignCast(context));
     _ = out.offered.getPtr(level).fetchAdd(1, .monotonic);
     for (out.streams) |stream| if (stream) |s| {
-        if (!s.disabled.load(.monotonic)) s.queue.push(level, line);
+        if (!s.disabled.load(.monotonic)) s.queue.push(level, if (s.journal == .off) encoded.line else encoded.datagram);
     };
 }
 
@@ -351,6 +416,19 @@ pub fn open(out: *Output, io: anytype, path: [:0]const u8) !void {
     out.streams[1].?.fd = fd;
 }
 
+/// Open both owned descriptors before publishing the consumer to the loop.
+/// A failed connection must also release a log file opened earlier.
+pub fn openJournal(out: *Output, io: anytype, path: []const u8) !void {
+    errdefer out.closeOwned(io) catch {};
+    const address = try net.Address.initUnix(path);
+    try io.socket(.{ .domain = posix.AF.UNIX, .sock_type = posix.SOCK.DGRAM, .protocol = 0 }, &out.control, out, done);
+    const fd = try (try out.wait(io)).socket;
+    out.journal_fd = fd;
+    try io.connect(.{ .fd = fd, .addr = address, .deadline_ns = std.time.ns_per_s }, &out.control, out, done);
+    try (try out.wait(io)).connect;
+    out.streams[2].?.fd = fd;
+}
+
 /// Called once per turn, after the transfer submissions. Completions only
 /// advance a cursor so a burst of logs cannot monopolise dispatch.
 pub fn pump(out: *Output, io: anytype) void {
@@ -364,34 +442,36 @@ pub fn pump(out: *Output, io: anytype) void {
             s.write_failures += 1;
             s.last_error = err;
             const notice: Notice = .{
-                .file = s.fd != stderr,
+                .destination = s.destination,
                 .reason = err,
                 .unwritten = s.end - s.pos,
                 .queued = s.queue.depthNow(),
                 .dropped = s.queue.unreported(),
             };
-            if (out.streams[1 - i] == null and s.fd != stderr) {
+            if (s.destination == .file and out.streams[0] == null and out.streams[2] == null) {
                 // File-only configuration. Replay the unfinished record
                 // from its start and keep delivering to the emergency sink.
                 s.fd = stderr;
+                s.destination = .console;
                 s.pos = if (std.mem.lastIndexOfScalar(u8, s.batch[0..s.pos], '\n')) |last| last + 1 else 0;
-                s.notice = notice;
+                s.notices[i] = notice;
                 continue;
             }
             s.disabled.store(true, .release);
-            if (out.streams[1 - i]) |other| {
-                if (!other.disabled.load(.acquire)) {
-                    other.notice = notice;
-                    continue;
-                }
+            var reported = false;
+            for (out.streams) |peer| {
+                const other = peer orelse continue;
+                if (other.disabled.load(.acquire)) continue;
+                other.notices[i] = notice;
+                reported = true;
             }
-            out.failed = true;
+            if (!reported) out.failed = true;
         }
     }
 }
 
 /// Workers are joined and transfer callbacks retired. Retain ownership of
-/// all batches through their final completions, then close only our file.
+/// all batches through their final completions, then close the file and socket.
 pub fn finish(out: *Output, io: anytype) !void {
     out.finished = true;
     while (true) {
@@ -401,15 +481,24 @@ pub fn finish(out: *Output, io: anytype) !void {
         for (out.streams) |stream| if (stream) |s| {
             if (s.disabled.load(.acquire)) continue;
             pending = pending or s.pending;
-            more = more or s.notice != null or s.pos != s.end or s.queue.depthNow() != 0;
+            more = more or s.hasNotices() or s.pos != s.end or s.queue.depthNow() != 0;
         };
         if (pending) try io.tick(1) else if (!more) break;
     }
-    if (out.file_fd) |fd| {
+    try out.closeOwned(io);
+}
+
+fn closeOwned(out: *Output, io: anytype) !void {
+    var failure: ?anyerror = null;
+    for ([_]*?posix.fd_t{ &out.file_fd, &out.journal_fd }) |owned| {
+        const fd = owned.* orelse continue;
         try io.close(.{ .fd = fd }, &out.control, out, done);
-        try (try out.wait(io)).close;
-        out.file_fd = null;
+        owned.* = null;
+        (try out.wait(io)).close catch |err| {
+            failure = err;
+        };
     }
+    if (failure) |err| return err;
 }
 
 const SimIO = @import("sim_io.zig").SimIO;
@@ -420,15 +509,15 @@ test "structured logging appends short writes and drains both destinations befor
     defer io.deinit();
     try io.setFileBytes(stderr, "");
     for (0..2) |_| {
-        var out = try init(testing.allocator, .logfmt, true, true);
+        var out = try init(testing.allocator, .logfmt, true, true, .off);
         defer out.deinit(testing.allocator);
         try out.open(&io, "/events");
         try io.setFdFault(out.file_fd.?, .{ .max_write = 3 });
         var line = "msg=first\n".*;
-        send(&out, .info, &line);
+        send(&out, .info, .{ .line = &line });
         @memset(&line, '!');
         out.pump(&io);
-        send(&out, .info, "msg=second\n");
+        send(&out, .info, .{ .line = "msg=second\n" });
         try out.finish(&io);
         try testing.expect(!out.failed);
         const stats_after = out.stats();
@@ -449,9 +538,9 @@ test "structured logging reports every overflow even without another producer" {
     var io = try SimIO.init(testing.allocator, .{});
     defer io.deinit();
     try io.setFileBytes(stderr, "");
-    var out = try init(testing.allocator, .json, true, false);
+    var out = try init(testing.allocator, .json, true, false, .off);
     defer out.deinit(testing.allocator);
-    for (0..capacity + 7) |_| send(&out, .@"error", "{}\n");
+    for (0..capacity + 7) |_| send(&out, .@"error", .{ .line = "{}\n" });
     try out.finish(&io);
     const terminal = io.file_state.getPtr(stderr).?;
     var buf: [2048]u8 = undefined;
@@ -465,11 +554,11 @@ test "structured logging falls back to stderr when a file stops accepting writes
         var io = try SimIO.init(testing.allocator, .{});
         defer io.deinit();
         try io.setFileBytes(stderr, "");
-        var out = try init(testing.allocator, .logfmt, dual, true);
+        var out = try init(testing.allocator, .logfmt, dual, true, .off);
         defer out.deinit(testing.allocator);
         try out.open(&io, "/events");
         try io.setFdFault(out.file_fd.?, .{ .write = error.NoSpaceLeft });
-        send(&out, .info, "msg=important\n");
+        send(&out, .info, .{ .line = "msg=important\n" });
         try out.finish(&io);
         try testing.expect(!out.failed);
         const file = out.stats().file.?;
@@ -516,7 +605,7 @@ test "structured logging filters before delivery and reports a zero write to a f
     var io = try SimIO.init(testing.allocator, .{});
     defer io.deinit();
     try io.setFileBytes(stderr, "");
-    var out = try init(testing.allocator, .logfmt, true, true);
+    var out = try init(testing.allocator, .logfmt, true, true, .off);
     defer out.deinit(testing.allocator);
     try out.open(&io, "/events");
     try io.setFdFault(out.file_fd.?, .{ .max_write = 0 });
@@ -548,7 +637,7 @@ test "structured logging reserves slots for higher levels and reports only new l
     var io = try SimIO.init(testing.allocator, .{ .pending_capacity = 4, .socket_capacity = 1 });
     defer io.deinit();
     try io.setFileBytes(stderr, "");
-    var out = try init(testing.allocator, .json, true, false);
+    var out = try init(testing.allocator, .json, true, false, .off);
     defer out.deinit(testing.allocator);
     logging.configure(.{ .level = .debug, .format = .json }, out.sink());
     defer logging.configure(.{}, null);
@@ -600,21 +689,21 @@ test "structured logging distinguishes a short write from a lost record after fa
     var io = try SimIO.init(testing.allocator, .{ .pending_capacity = 4, .socket_capacity = 1 });
     defer io.deinit();
     try io.setFileBytes(stderr, "");
-    var out = try init(testing.allocator, .logfmt, true, false);
+    var out = try init(testing.allocator, .logfmt, true, false, .off);
     defer out.deinit(testing.allocator);
     try io.setFdFault(stderr, .{ .max_write = 6 });
-    send(&out, .warn, "sent\n");
-    send(&out, .@"error", "partial\n");
+    send(&out, .warn, .{ .line = "sent\n" });
+    send(&out, .@"error", .{ .line = "partial\n" });
     out.pump(&io);
     try io.tick(1);
     try testing.expectEqual(1, out.stats().console.?.records_written);
     try io.setFdFault(stderr, .{ .write = error.BrokenPipe });
     out.pump(&io);
     try io.tick(1);
-    send(&out, .debug, "queued\n");
+    send(&out, .debug, .{ .line = "queued\n" });
     out.pump(&io);
     try testing.expect(out.failed);
-    send(&out, .info, "after failure\n");
+    send(&out, .info, .{ .line = "after failure\n" });
     try out.finish(&io);
     const dest = out.stats().console.?;
     try testing.expectEqual(.failed, dest.state);
@@ -624,4 +713,146 @@ test "structured logging distinguishes a short write from a lost record after fa
     try testing.expectEqual(0, dest.overflow);
     try testing.expectEqual(3, dest.dropped);
     try testing.expectEqualDeep(ByLevel{ .debug = 1, .info = 1, .warn = 0, .@"error" = 1 }, dest.dropped_by_level);
+}
+
+test "structured logging sends a separate journal datagram for each record and priority on Linux" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const backend = @import("backend.zig");
+    inline for (.{ backend.EpollPosixBackend, backend.EpollMmapBackend, backend.IoUringBackend }) |IO| {
+        var io = if (IO == backend.IoUringBackend)
+            IO.init(.{ .entries = 16 }) catch return error.SkipZigTest
+        else
+            try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        var tmp = @import("fs_compat").tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [100]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/journal", .{tmp.sub_path});
+        const address = try net.Address.initUnix(path);
+        const receiver = try posix.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, 0);
+        defer posix.close(receiver);
+        try posix.bind(receiver, &address.any, address.getOsSockLen());
+        for ([_]logging.Journal{ .native, .json, .logfmt }) |mode| {
+            var out = try init(testing.allocator, .json, false, false, mode);
+            defer out.deinit(testing.allocator);
+            logging.configure(.{ .level = .debug }, out.sink());
+            defer logging.configure(.{}, null);
+            const log = logging.scoped(.tracker);
+            log.debug("first", .{});
+            try out.openJournal(&io, path);
+            log.info("second", .{});
+            log.warn("announce failed", .{ .torrent_id = 42, .reason = error.Timeout });
+            log.err("last", .{});
+            try out.finish(&io);
+            try testing.expect(!out.failed);
+            try testing.expectEqual(4, out.stats().journal.?.records_written);
+            var buf: [logging.line_size + 1]u8 = undefined;
+            for ([_]u8{ '7', '6', '4', '3' }, [_][]const u8{ "first", "second", "announce failed", "last" }) |priority, msg| {
+                const data = buf[0..try posix.recv(receiver, &buf, 0)];
+                const prefix = "SYSLOG_IDENTIFIER=varuna\nPRIORITY=";
+                try testing.expect(std.mem.startsWith(u8, data, prefix));
+                try testing.expectEqual(priority, data[prefix.len]);
+                try testing.expectEqual(1, std.mem.count(u8, data, "PRIORITY="));
+                try testing.expectEqual(1, std.mem.count(u8, data, "\nMESSAGE="));
+                try testing.expect(std.mem.indexOf(u8, data, msg) != null);
+                if (priority != '4') continue;
+                switch (mode) {
+                    .native => try testing.expect(std.mem.endsWith(u8, data, "\nVARUNA_LEVEL=warn\nVARUNA_SCOPE=tracker\nMESSAGE=announce failed\nVARUNA_TORRENT_ID=42\nVARUNA_REASON=Timeout\n")),
+                    .json => try testing.expect(std.mem.endsWith(u8, data, ",\"level\":\"warn\",\"scope\":\"tracker\",\"msg\":\"announce failed\",\"torrent_id\":42,\"reason\":\"Timeout\"}\n")),
+                    .logfmt => try testing.expect(std.mem.endsWith(u8, data, " level=warn scope=tracker msg=\"announce failed\" torrent_id=42 reason=Timeout\n")),
+                    .off => unreachable,
+                }
+            }
+            try testing.expectError(error.WouldBlock, posix.recv(receiver, &buf, 0));
+        }
+    }
+}
+
+test "structured logging bounds journal packet sizes and keeps MESSAGE parseable" {
+    var buf: [logging.line_size]u8 = undefined;
+    const huge: [logging.line_size - 105]u8 = @splat('x');
+    for ([_]logging.Journal{ .native, .json, .logfmt }) |mode| {
+        const packet = logging.encodeJournal(&buf, mode, 123, .info, "tracker", "started", .{ .data = &huge });
+        try testing.expect(std.mem.indexOf(u8, packet, "xxxx") == null);
+        switch (mode) {
+            .native => try testing.expect(std.mem.endsWith(u8, packet, "\nVARUNA_TRUNCATED=true\n")),
+            .json => try testing.expect(std.mem.endsWith(u8, packet, "\nMESSAGE={\"ts_ms\":123,\"level\":\"info\",\"scope\":\"tracker\",\"msg\":\"started\",\"truncated\":true}\n")),
+            .logfmt => try testing.expect(std.mem.endsWith(u8, packet, "\nMESSAGE=ts_ms=123 level=info scope=tracker msg=started truncated=true\n")),
+            .off => unreachable,
+        }
+    }
+}
+
+test "structured logging reports journal overflow without starving records or merging notices" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var out = try init(testing.allocator, .json, false, true, .native);
+    defer out.deinit(testing.allocator);
+    try out.open(&io, "/events");
+    try out.openJournal(&io, "/journal");
+    try io.setFdFault(out.file_fd.?, .{ .write = error.NoSpaceLeft });
+    io.config.hostility.short_file = 1;
+    logging.configure(.{ .format = .json }, out.sink());
+    defer logging.configure(.{}, null);
+    const log = logging.scoped(.tracker);
+    for (0..capacity + 1) |_| log.err("test", .{});
+    const journal = out.streams[2].?;
+    out.pump(&io);
+    try testing.expect(std.mem.startsWith(u8, journal.batch[0..journal.end], "SYSLOG_IDENTIFIER=varuna\nPRIORITY=3\n"));
+    try testing.expect(std.mem.indexOf(u8, journal.batch[0..journal.end], "VARUNA_DROPPED_ERROR=1\n") != null);
+    try testing.expectEqual(1, std.mem.count(u8, journal.batch[0..journal.end], "MESSAGE="));
+    while (journal.pending or out.streams[1].?.pending) try io.tick(1);
+    log.err("more", .{});
+    out.pump(&io);
+    try testing.expect(std.mem.indexOf(u8, journal.batch[0..journal.end], "VARUNA_DESTINATION=file\n") != null);
+    try testing.expectEqual(1, std.mem.count(u8, journal.batch[0..journal.end], "MESSAGE="));
+    try io.tick(1);
+    out.pump(&io);
+    try testing.expect(std.mem.indexOf(u8, journal.batch[0..journal.end], "MESSAGE=test\n") != null);
+    try out.finish(&io);
+    const stats_after = out.stats();
+    try testing.expectEqual(2, stats_after.journal.?.dropped_by_level.@"error");
+    try testing.expectEqual(capacity, stats_after.journal.?.records_written);
+    try testing.expectEqual(.failed, stats_after.file.?.state);
+    try testing.expectEqual(0, io.open_fds.count());
+}
+
+test "structured logging never retries a journal suffix and reports both failed destinations to the file" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    try io.setFileBytes(stderr, "");
+    var out = try init(testing.allocator, .json, true, true, .logfmt);
+    defer out.deinit(testing.allocator);
+    try out.open(&io, "/events");
+    try out.openJournal(&io, "/journal");
+    try io.setFdFault(out.journal_fd.?, .{ .max_write = 3 });
+    try io.setFdFault(stderr, .{ .write = error.BrokenPipe });
+    logging.configure(.{ .format = .json }, out.sink());
+    defer logging.configure(.{}, null);
+    logging.scoped(.tracker).warn("test", .{ .value = 42 });
+    out.pump(&io);
+    for (out.streams) |stream| while (stream.?.pending) try io.tick(1);
+    try out.finish(&io);
+    const stats_after = out.stats();
+    try testing.expectEqual(.failed, stats_after.journal.?.state);
+    try testing.expectEqual(1, stats_after.journal.?.dropped_by_level.warn);
+    try testing.expectEqual(0, stats_after.journal.?.records_written);
+    try testing.expectEqual(1, stats_after.file.?.records_written);
+    try testing.expectEqual(1, stats_after.offered_by_level.warn);
+    const file = io.path_file_state.getPtr("/events").?;
+    var buf: [2048]u8 = undefined;
+    const bytes = buf[0..file.readUnion(0, &buf)];
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "\"destination\":\"journal\",\"reason\":\"ShortDatagram\""));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "\"destination\":\"console\",\"reason\":\"BrokenPipe\""));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "\"value\":42"));
+}
+
+test "structured logging closes both descriptors after journal connection failure" {
+    var io = try SimIO.init(testing.allocator, .{ .faults = .{ .connect_error_probability = 1 } });
+    defer io.deinit();
+    var out = try init(testing.allocator, .json, false, true, .native);
+    defer out.deinit(testing.allocator);
+    try out.open(&io, "/events");
+    try testing.expectError(error.ConnectionRefused, out.openJournal(&io, "/journal"));
+    try testing.expectEqual(0, io.open_fds.count());
 }

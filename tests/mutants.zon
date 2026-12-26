@@ -117,6 +117,36 @@
         .new = "std.mem.trim(u8, url[0..std.mem.indexOf(u8, url, \"%7C\") orelse url.len], \" \\r\\t\\n\")",
     },
     .{
+        .name = "logging-journal-priority",
+        .file = "src/logging.zig",
+        .old = ".warn => '4',",
+        .new = ".warn => '6',",
+    },
+    .{
+        .name = "logging-journal-length",
+        .file = "src/logging.zig",
+        .old = "try w.writeInt(u64, text.len, .little);",
+        .new = "try w.writeInt(u64, text.len + 1, .little);",
+    },
+    .{
+        .name = "logging-journal-batch",
+        .file = "src/io/log_output.zig",
+        .old = "if (s.journal != .off) break;",
+        .new = "",
+    },
+    .{
+        .name = "logging-journal-suffix",
+        .file = "src/io/log_output.zig",
+        .old = "if (s.journal != .off and n != s.end) {",
+        .new = "if (s.journal != .off and n > s.end) {",
+    },
+    .{
+        .name = "logging-journal-short-file",
+        .file = "src/io/sim_io.zig",
+        .old = "const bytes = if (datagram) buf else buf[0..self.shorten",
+        .new = "const bytes = if (datagram and buf.len == 0) buf else buf[0..self.shorten",
+    },
+    .{
         .name = "logging-no-reserve",
         .file = "src/io/log_output.zig",
         .old = "depth >= limits.get(level)",

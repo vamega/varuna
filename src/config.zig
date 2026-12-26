@@ -218,13 +218,23 @@ pub const Config = struct {
         format: []const u8 = "logfmt",
         console: bool = true,
         file: ?[]const u8 = null,
+        journal: []const u8 = "off",
+        journal_socket: []const u8 = "/run/systemd/journal/socket",
 
         pub fn options(self: Logging) !logging.Options {
-            if (!self.console and self.file == null) return error.NoLogSink;
+            const journal = std.meta.stringToEnum(logging.Journal, self.journal) orelse return error.InvalidLogJournal;
+            if (!self.console and self.file == null and journal == .off) return error.NoLogSink;
+            if (journal != .off) {
+                if (@import("builtin").os.tag != .linux) return error.JournalRequiresLinux;
+                const path = self.journal_socket;
+                if (path.len == 0 or path[0] != '/' or path.len >= @sizeOf(@FieldType(posix.sockaddr.un, "path")) or
+                    std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidJournalSocket;
+            }
             if (self.file) |path| {
                 if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidLogPath;
             }
             return .{
+                .journal = journal,
                 .level = std.meta.stringToEnum(logging.Level, self.level) orelse return error.InvalidLogLevel,
                 .format = std.meta.stringToEnum(logging.Format, self.format) orelse return error.InvalidLogFormat,
             };
@@ -1442,4 +1452,17 @@ test "structured logging config selects levels, encoding and at least one destin
     try std.testing.expectError(error.InvalidLogFormat, loadText("[logging]\nformat = \"plain\""));
     try std.testing.expectError(error.InvalidLogPath, loadText("[logging]\nfile = \"\""));
     try std.testing.expectError(error.NoLogSink, loadText("[logging]\nconsole = false"));
+}
+
+test "structured logging journal mode is optional and works as the only destination" {
+    const testing = std.testing;
+    try testing.expectEqual(logging.Journal.off, (try (Config.Logging{}).options()).journal);
+    try testing.expectError(error.InvalidLogJournal, loadText("[logging]\njournal = \"unknown\""));
+    if (@import("builtin").os.tag != .linux) return;
+    try testing.expectError(error.InvalidJournalSocket, loadText("[logging]\njournal = \"native\"\njournal_socket = \"relative\""));
+    var loaded = try loadText("[logging]\nconsole = false\njournal = \"native\"");
+    defer loaded.deinit();
+    const cfg = loaded.value.logging;
+    try testing.expectEqualStrings("/run/systemd/journal/socket", cfg.journal_socket);
+    try testing.expectEqual(logging.Journal.native, (try cfg.options()).journal);
 }

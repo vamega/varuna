@@ -62,7 +62,7 @@ fn run(init: std.process.Init.Minimal) !void {
     const cfg = loaded_cfg.value;
 
     const opts = try cfg.logging.options();
-    var output = try LogOutput.init(allocator, opts.format, cfg.logging.console, cfg.logging.file != null);
+    var output = try LogOutput.init(allocator, opts.format, cfg.logging.console, cfg.logging.file != null, opts.journal);
     defer output.deinit(allocator);
     logging.configure(opts, output.sink());
     defer logging.configure(opts, null);
@@ -197,6 +197,12 @@ fn runDaemonWithBackend(
         const log_path = try preferences_arena.allocator().dupeSentinel(u8, path, 0);
         output.open(&shared_el.io, log_path) catch |err| {
             log.err("cannot open log file", .{ .path = path, .reason = err });
+            return err;
+        };
+    }
+    if (output.journal != .off) {
+        output.openJournal(&shared_el.io, cfg.logging.journal_socket) catch |err| {
+            log.err("cannot connect to systemd journal", .{ .reason = err });
             return err;
         };
     }

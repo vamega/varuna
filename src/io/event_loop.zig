@@ -2614,7 +2614,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 const failed = out.failed;
                 out.pump(&self.io);
                 if (!failed and out.failed) {
-                    _ = self.status_log.add(self.clock.now(), .critical, "All daemon log outputs failed. Check the console and log file, then restart to resume logging.", .{});
+                    _ = self.status_log.add(self.clock.now(), .critical, "All daemon log outputs failed. Check the console, file and journal, then restart to resume logging.", .{});
                 }
             }
 

@@ -2468,7 +2468,11 @@ pub const SimIO = struct {
         // exercises the durability model end-to-end.
         const max_write = if (self.fd_faults.get(op.fd)) |fault| fault.max_write else op.buf.len;
         const buf = op.buf[0..@min(op.buf.len, max_write)];
-        const bytes = buf[0..self.shorten(buf.len, self.config.hostility.short_file)];
+        // A write to a connected datagram socket (the journal) is atomic.
+        // Keep explicit max_write faults available to test broken backends.
+        const datagram = op.offset == ifc.WriteOp.stream and
+            if (self.open_fds.get(op.fd)) |info| info.datagram else false;
+        const bytes = if (datagram) buf else buf[0..self.shorten(buf.len, self.config.hostility.short_file)];
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             // Out of memory while creating the entry — surface as EIO
             // through the normal completion path so the caller's error

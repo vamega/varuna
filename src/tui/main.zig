@@ -23,7 +23,8 @@ const ScreenLog = struct {
     dropped: usize = 0,
     drawing: bool = false,
 
-    fn send(ctx: *anyopaque, level: logging.Level, line: []const u8) void {
+    fn send(ctx: *anyopaque, level: logging.Level, encoded: logging.Encoded) void {
+        const line = encoded.line;
         const self: *ScreenLog = @ptrCast(@alignCast(ctx));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

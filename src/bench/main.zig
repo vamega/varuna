@@ -44,17 +44,21 @@ fn printResult(
     try stdout.flush();
 }
 
-fn benchLogEncoding(stdout: *std.Io.Writer, comptime format: varuna.logging.Format) !void {
+fn benchLogEncoding(stdout: *std.Io.Writer, comptime format: enum { logfmt, json, journal_native }) !void {
     const iterations = 100_000;
     var buffer: [varuna.logging.line_size]u8 = undefined;
     var timer = try BenchTimer.start();
     var bytes: u64 = 0;
     for (0..iterations) |i| {
-        const line = varuna.logging.encode(&buffer, format, 1_798_000_000_000, .warn, "tracker", "announce failed", .{
+        const fields = .{
             .host = "tracker.example.org",
             .torrent_id = i,
             .reason = error.Timeout,
-        });
+        };
+        const line = if (format == .journal_native)
+            varuna.logging.encodeJournal(&buffer, .native, 1_798_000_000_000, .warn, "tracker", "announce failed", fields)
+        else
+            varuna.logging.encode(&buffer, if (format == .json) .json else .logfmt, 1_798_000_000_000, .warn, "tracker", "announce failed", fields);
         std.mem.doNotOptimizeAway(line);
         bytes += line.len;
     }
@@ -425,6 +429,7 @@ pub fn main() !void {
     try benchKernelParser(stdout);
     try benchLogEncoding(stdout, .logfmt);
     try benchLogEncoding(stdout, .json);
+    try benchLogEncoding(stdout, .journal_native);
     try benchBencodeParse(stdout);
     try benchSha1(stdout);
     try benchPieceCheck(stdout);

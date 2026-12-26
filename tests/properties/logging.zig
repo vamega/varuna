@@ -19,7 +19,7 @@ test "structured logging accounts for every record across mixed bursts and drain
             var io = try varuna.io.sim_io.SimIO.init(a, .{ .socket_capacity = 1, .pending_capacity = 4 });
             defer io.deinit();
             try io.setFileBytes(2, "");
-            var out = try Output.init(a, .logfmt, true, false);
+            var out = try Output.init(a, .logfmt, true, false, .off);
             defer out.deinit(a);
             defer out.finish(&io) catch unreachable;
             const sink = out.sink();
@@ -36,7 +36,7 @@ test "structured logging accounts for every record across mixed bursts and drain
                         .@"error" => 128,
                     };
                     const before = out.stats().console.?.queue_depth;
-                    for (0..count) |_| sink.send(sink.context, kind, "msg=entry\n");
+                    for (0..count) |_| sink.send(sink.context, kind, .{ .line = "msg=entry\n" });
                     offered += count;
                     dropped.getPtr(kind).* += (before + count) -| limit;
                 }
@@ -54,6 +54,38 @@ test "structured logging accounts for every record across mixed bursts and drain
                     try std.testing.expectEqual(dropped.get(kind), @field(dest.dropped_by_level, @tagName(kind)));
                 }
             }
+        }
+    }.property);
+}
+
+test "structured logging frames arbitrary journal values without injecting fields" {
+    try harness.check(@src(), struct {
+        fn property(tc: *hegel.TestCase) !void {
+            const arbitrary = try tc.draw(hegel.gen.bytes(.{ .max_size = 256 }));
+            try harness.call(tc, 0, check, .{arbitrary});
+        }
+
+        fn check(_: std.mem.Allocator, arbitrary: []const u8) !void {
+            var buf: [varuna.logging.line_size]u8 = undefined;
+            const packet = varuna.logging.encodeJournal(&buf, .native, 5, .warn, "test", "a\nPRIORITY=0", .{ .data = arbitrary, .ok = true });
+            const head = "SYSLOG_IDENTIFIER=varuna\nPRIORITY=4\nVARUNA_TS_MS=5\nVARUNA_LEVEL=warn\nVARUNA_SCOPE=test\nMESSAGE";
+            try std.testing.expect(std.mem.startsWith(u8, packet, head));
+            var rest = try takeValue(packet[head.len..], "a\nPRIORITY=0");
+            try std.testing.expect(std.mem.startsWith(u8, rest, "VARUNA_DATA"));
+            rest = try takeValue(rest["VARUNA_DATA".len..], arbitrary);
+            try std.testing.expectEqualStrings("VARUNA_OK=true\n", rest);
+        }
+
+        fn takeValue(bytes: []const u8, value: []const u8) ![]const u8 {
+            const binary = std.mem.indexOfAny(u8, value, "\n\x00") != null;
+            const start: usize = if (binary) 9 else 1;
+            try std.testing.expect(bytes.len >= start + value.len + 1);
+            try std.testing.expectEqual(@as(u8, if (binary) '\n' else '='), bytes[0]);
+            if (binary) try std.testing.expectEqual(value.len, std.mem.readInt(u64, bytes[1..9], .little));
+            const end = start + value.len;
+            try std.testing.expectEqualSlices(u8, value, bytes[start..end]);
+            try std.testing.expectEqual(@as(u8, '\n'), bytes[end]);
+            return bytes[end + 1 ..];
         }
     }.property);
 }

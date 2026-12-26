@@ -897,7 +897,7 @@ test "structured logging statistics require a session and polling preserves loss
     const a = testing.allocator;
     const SimIO = varuna.io.sim_io.SimIO;
     const Output = varuna.io.LogOutput;
-    var out = try Output.init(a, .logfmt, false, true);
+    var out = try Output.init(a, .logfmt, false, true, .off);
     defer out.deinit(a);
     var el = try varuna.io.event_loop.EventLoopOf(SimIO).initBareWithIO(a, try SimIO.init(a, .{}), 0);
     defer el.deinit();
@@ -922,8 +922,8 @@ test "structured logging statistics require a session and polling preserves loss
     try testing.expectEqual(405, handler.handle(a, request).status);
     request.method = "GET";
     const sink = out.sink();
-    for (0..100) |_| sink.send(sink.context, .debug, "msg=private-message\n");
-    sink.send(sink.context, .warn, "msg=warning\n");
+    for (0..100) |_| sink.send(sink.context, .debug, .{ .line = "msg=private-message\n" });
+    sink.send(sink.context, .warn, .{ .line = "msg=warning\n" });
     for (0..2) |_| {
         const response = handler.handle(a, request);
         defer if (response.owned_body) |body| a.free(body);
