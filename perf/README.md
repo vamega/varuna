@@ -19,7 +19,10 @@ the same tracker warning and a varying torrent ID. These measure encoding
 alone. For transfer comparisons, keep [the logging settings](../docs/logging.md)
 and stderr consumer the same across runs. Each enabled destination reserves
 512 KiB for record data and 32 KiB for staging, plus queue metadata. Look
-for `scope=logging` and `dropped` when measuring a slow consumer.
+for `scope=logging` and `dropped` when measuring a slow consumer. Compare
+the [per-destination statistics](../docs/logging.md#monitoring-delivery)
+before and after a run. A debug burst can lose records at 96 of 128 slots.
+The remaining slots protect higher levels within the same memory budget.
 
 On 2026-12-26 one x86_64 run (Intel Core i5-1235U, Zig 0.17.1, 100,000
 records per format) took 457 ns per logfmt record and 849 ns per JSON

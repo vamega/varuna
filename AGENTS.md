@@ -217,7 +217,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
-- [Structured logging](docs/logging.md) and [implementation notes](progress-reports/2026-12-26-structured-logging.md) - levels, typed fields, delivery and overload reporting
+- [Structured logging](docs/logging.md) and [implementation notes](progress-reports/2026-12-26-structured-logging.md) - levels, typed fields, [queue priorities and delivery statistics](progress-reports/2026-12-26-log-priorities.md)
 - [Runtime DNS and simulation checks](progress-reports/2026-12-25-runtime-dns.md) - Linux resolver policies, simulated DNS servers and mutation tests
 - [Varlink restart checks](progress-reports/2026-12-25-varlink-recovery.md) and [late DNS replies](progress-reports/2026-12-26-dns-stale-answers.md) - whole-daemon replay, VPN replacement, resolver reload and DNS packet capture
 - [Tracker shutdown](progress-reports/2026-12-25-tracker-shutdown.md) - pending HTTP and UDP operations after DNS completes
