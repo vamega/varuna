@@ -603,7 +603,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         fn handleTorrentsInfo(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const sm = self.session_manager;
-            const walk = torrent_list.ListWalk(SessionManager).create(sm.allocator, sm, .{
+            const query: torrent_list.Query = .{
                 .hashes = params.getNonEmpty("hashes") orelse params.getNonEmpty("hash"),
                 .filter = params.get("filter") orelse "all",
                 .category = params.get("category"),
@@ -614,8 +614,18 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .limit = parseOptionalI64(params, "limit") orelse -1,
                 .offset = parseOptionalI64(params, "offset") orelse 0,
                 .include_trackers = parseBoolParam(params, "includeTrackers") orelse false,
-            }) catch return BodyStream.failure(error.OutOfMemory);
-            return BodyStream.respond(sm.allocator, allocator, walk);
+            };
+
+            // A small list fits in the existing request slab, including the
+            // walk, per-row scratch, writer growth and final body. The slab
+            // lives through the final send. Keep large walks independently
+            // allocated so discarded scratch does not accumulate until then.
+            const all = query.hashes == null or std.mem.eql(u8, query.hashes.?, "all");
+            const small = if (all) sm.count() <= 8 else query.hashes.?.len <= 40;
+            const work = if (small and !query.include_trackers) allocator else sm.allocator;
+            const walk = torrent_list.ListWalk(SessionManager).create(work, sm, query) catch
+                return BodyStream.failure(error.OutOfMemory);
+            return BodyStream.respond(work, allocator, walk);
         }
 
         /// Replies "Ok." if anything was added and "Fails." if nothing was, such

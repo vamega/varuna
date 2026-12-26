@@ -153,3 +153,33 @@ growth policy failed the new capacity test.
 | TCP 64 KiB | 18 / 217 → 18 / 215 | 1245.6 → 1247.1 | 0.110 → 0.110 | 33.01 / 34.66 → 33.01 / 34.53 |
 | TCP 1 MiB | 18 / 210 → 18 / 207 | 455.7 → 482.7 | 0.110 → 0.110 | 35.53 / 37.63 → 35.51 / 37.20 |
 | uTP 1 MiB | 39 / 652 → 37 / 641 | 156.9 → 161.5 | 0.570 → 0.565 | 35.80 / 33.89 → 35.76 / 33.82 |
+
+### 5. Status polling
+
+The harness calls `/api/v2/torrents/info` on the downloader until done.
+Each call already had a 256 KiB request slab. The list walk, hash
+selection, scratch arena, response writer and stream still used the
+manager allocator. In separate batches of 100 polls against a single
+seeding torrent all nine samples made 1,100 calls requesting 1.55 MB.
+All nine now make zero. One second of idle time also used zero.
+
+Use the request allocator for up to eight torrents or a single hash,
+excluding tracker details. Eight leaves about 32 KiB per row of
+slab space, roughly twice the total requests observed for one row.
+The count is a sizing hint. The arena can spill up to the existing
+limits and stays alive through the final send. Keep independent storage
+for larger listings and tracker expansions. See `src/rpc/handlers.zig:604`,
+`src/rpc/server.zig:38,725,1095`, `src/rpc/torrent_list.zig:64,207`,
+`src/rpc/body_stream.zig:48` and `tests/rpc_arena_test.zig:548`.
+
+110 tests passed, five skipped. The test caught a change back to the
+manager allocator. The allocation profiles overlapped verification.
+For 1 MiB uTP the median downloader count fell by 539 calls, matching
+the cost of 49 polls on a single seeding torrent. The number of fresh
+payloads still depends on the depth of the pipeline.
+
+| Piece size and transport | Calls, seed / leech | MiB/s | CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 18 / 215 → 18 / 174 | 1248.0 → 1240.8 | 0.110 → 0.110 | 32.82 / 35.01 → 33.04 / 33.68 |
+| TCP 1 MiB | 18 / 207 → 18 / 99 | 446.2 → 450.7 | 0.115 → 0.120 | 35.21 / 37.24 → 35.61 / 37.92 |
+| uTP 1 MiB | 37 / 641 → 37 / 102 | 155.9 → 153.3 | 0.565 → 0.570 | 35.46 / 33.65 → 35.82 / 33.91 |

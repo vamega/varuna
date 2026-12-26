@@ -545,6 +545,17 @@ test "ApiHandler dynamic endpoint responses stay in request arena" {
         "\"connection_status\"",
     );
 
+    // Count even temporary allocations, including the list walk and
+    // JSON writer. A poll should use only the client's existing slab.
+    const before_polls = counting_parent.total_allocations;
+    var poll_buf: [128]u8 = undefined;
+    const filtered = try std.fmt.bufPrint(&poll_buf, "/api/v2/torrents/info?hashes={s}", .{inserted.hash});
+    for ([_][]const u8{ "/api/v2/torrents/info", filtered }) |path| {
+        try DynamicProbe.expectBodyInArena(&handler, &arena, "GET", path, "", &sid, 200, &inserted.hash);
+        try std.testing.expectEqual(0, arena.spillUsed());
+        try std.testing.expectEqual(before_polls, counting_parent.total_allocations);
+    }
+
     {
         arena.reset();
         var path_buf: [128]u8 = undefined;

@@ -561,6 +561,7 @@ thread-for-each-start	tests.all	restore_test.test.many torrents come back a few 
 threadpool-ignores-bound-device	src.root	io.dns_threadpool.test.threadpool refuses new system lookups after a live Linux device binding
 torrent-file-ends-with-newline	tests.all	bep52_torrents_test.test.v2 and hybrid torrents load or fail as in libtorrent
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
+torrent-poll-uses-parent	tests.all	rpc_arena_test.test.ApiHandler dynamic endpoint responses stay in request arena
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
 torrent-url-fetched-without-vpn	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever
 torrent-url-lost-when-vpn-goes-down	tests.all	bound_socket_test.test.a torrent that is added by its URL waits for the VPN, but not for ever

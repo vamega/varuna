@@ -4359,4 +4359,10 @@
         .old = "try self.reservePendingSend(alloc, total);",
         .new = "try self.pending_send.ensureUnusedCapacity(alloc, total);",
     },
+    .{
+        .name = "torrent-poll-uses-parent",
+        .file = "src/rpc/handlers.zig",
+        .old = "const work = if (small and !query.include_trackers) allocator else sm.allocator;",
+        .new = "const work = if (small and !query.include_trackers) sm.allocator else sm.allocator;",
+    },
 }
