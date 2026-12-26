@@ -159,7 +159,7 @@ hash failures and bans at the threshold; the corrupt peer typically
 stays connected long enough for the threshold to fire.
 
 **Phase 2 tests require BOTH `BanList` AND `SmartBan` installed** —
-without `el.smart_ban = &smart_ban`, the `SmartBan.snapshotAttribution`
+without `el.smart_ban = &smart_ban`, the `SmartBan.snapshotDeliveries`
 / `onPieceFailed` / `onPiecePassed` chain doesn't fire and Phase 2's
 per-block discriminating power is bypassed entirely. A
 disconnect-mid-piece corrupt peer escapes attribution because Phase 0

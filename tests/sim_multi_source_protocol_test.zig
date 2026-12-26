@@ -202,12 +202,8 @@ test "multi-source: nextUnrequestedBlock returns null when all reserved" {
 }
 
 test "multi-source: piece-completion lifecycle preserves attribution" {
-    // Models the Phase 2A end-state: piece completed by 3 peers
-    // contributing different blocks. The attribution snapshot
-    // (`peer_policy.snapshotAttributionForSmartBan`) walks
-    // `block_infos[i].peer_slot` and produces the
-    // `[]?net.Address` payload that `SmartBan.snapshotAttribution`
-    // stores. This test confirms the snapshot input is intact.
+    // Three peers contribute blocks. Check the slot column alongside
+    // the delivery addresses used by SmartBan at completion.
     const allocator = testing.allocator;
     const dp = try makeDP(allocator);
     defer dp_mod.destroyDownloadingPieceFull(allocator, dp);
@@ -227,10 +223,10 @@ test "multi-source: piece-completion lifecycle preserves attribution" {
 
     try testing.expect(dp.isComplete());
 
-    // Walk the block_infos array — this is what
-    // snapshotAttributionForSmartBan does.
+    // Slots still identify the participants for the piece picker.
     var snapshot: [block_count]u16 = undefined;
     for (dp.block_infos, 0..) |bi, idx| {
+        try testing.expect(test_address.eql(dp.deliveredAddress(idx).?));
         snapshot[idx] = bi.peer_slot;
     }
     try testing.expectEqual(slot_a, snapshot[0]);

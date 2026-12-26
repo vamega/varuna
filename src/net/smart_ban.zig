@@ -11,7 +11,7 @@
 //! to a piece (multi-source download).
 //!
 //! Lifecycle:
-//!   1. completePieceDownload() -> snapshotAttribution(tid, piece, piece_buf, peer_addrs)
+//!   1. completePieceDownload() -> snapshotDeliveries(tid, piece, piece_buf, deliveries)
 //!      records which peer sent each block, keyed by the exact piece buffer
 //!      submitted for hash verification.
 //!   2. processHashResults():
@@ -50,15 +50,70 @@ pub const AttributionKey = struct {
     piece_buf_addr: usize,
 };
 
-/// Per-block peer attribution for a specific piece download.
-/// null entries mean "unknown peer" (e.g. block wasn't attributed, or web seed).
-pub const PieceAttribution = struct {
-    /// Owned slice, indexed by block_index. null entries skip smart ban
-    /// bookkeeping for that block (e.g. web seed-sourced blocks).
-    block_peers: []?net.Address,
+/// Keep the original IP endpoint, including IPv6 scope. A peer slot may
+/// be reused by the time SmartBan needs attribution. Peer traffic never
+/// uses the large Unix socket member of net.Address.
+pub const Delivery = union(enum) {
+    v4: net.Ip4Address,
+    v6: net.Ip6Address,
+    unknown,
 
-    pub fn deinit(self: *PieceAttribution, allocator: std.mem.Allocator) void {
-        allocator.free(self.block_peers);
+    pub fn from(address: net.Address) Delivery {
+        return switch (address.any.family) {
+            std.posix.AF.INET => .{ .v4 = address.in },
+            std.posix.AF.INET6 => .{ .v6 = address.in6 },
+            else => .unknown,
+        };
+    }
+
+    pub fn addressOf(self: Delivery) ?net.Address {
+        return switch (self) {
+            .v4 => |ip| .{ .in = ip },
+            .v6 => |ip| .{ .in6 = ip },
+            .unknown => null,
+        };
+    }
+};
+
+/// Most pieces have one sender. Only mixed pieces need a separate copy
+/// of the delivery column while the hasher owns the payload.
+pub const PieceAttribution = union(enum) {
+    uniform: struct { source: Delivery, count: usize },
+    mixed: []Delivery,
+
+    fn compact(source: anytype) Delivery {
+        if (@TypeOf(source) == Delivery) return source;
+        return if (source) |addr| .from(addr) else .unknown;
+    }
+
+    fn capture(allocator: std.mem.Allocator, sources: anytype) !PieceAttribution {
+        const first: Delivery = if (sources.len == 0) .unknown else compact(sources[0]);
+        for (sources) |source| {
+            if (!std.meta.eql(first, compact(source))) {
+                const copy = try allocator.alloc(Delivery, sources.len);
+                for (copy, sources) |*dest, src| dest.* = compact(src);
+                return .{ .mixed = copy };
+            }
+        }
+        return .{ .uniform = .{ .source = first, .count = sources.len } };
+    }
+
+    fn len(self: *const PieceAttribution) usize {
+        return switch (self.*) {
+            .uniform => |one| one.count,
+            .mixed => |many| many.len,
+        };
+    }
+
+    fn addressAt(self: *const PieceAttribution, index: usize) ?net.Address {
+        return switch (self.*) {
+            .uniform => |one| one.source.addressOf(),
+            .mixed => |many| many[index].addressOf(),
+        };
+    }
+
+    pub fn deinit(self: PieceAttribution, allocator: std.mem.Allocator) void {
+        if (self == .mixed) allocator.free(self.mixed);
     }
 };
 
@@ -90,14 +145,12 @@ pub const SmartBan = struct {
         // Free any pending attribution slices
         var it = self.pending_attributions.iterator();
         while (it.next()) |entry| {
-            self.allocator.free(entry.value_ptr.block_peers);
+            entry.value_ptr.deinit(self.allocator);
         }
         self.pending_attributions.deinit();
     }
 
-    /// Store per-block peer attribution for a just-completed piece.
-    /// The `block_peers` slice MUST be heap-allocated by the caller using
-    /// `self.allocator` and is owned by SmartBan afterward (freed on consume).
+    /// Consume the caller's owned address slice on success.
     pub fn snapshotAttribution(
         self: *SmartBan,
         torrent_id: u32,
@@ -105,29 +158,51 @@ pub const SmartBan = struct {
         piece_buf: []const u8,
         block_peers: []?net.Address,
     ) !void {
-        const key = attributionKey(torrent_id, piece_index, piece_buf);
+        try self.store(attributionKey(torrent_id, piece_index, piece_buf), block_peers);
+        self.allocator.free(block_peers);
+    }
 
-        // Defensive: if an existing attribution is present for this key,
-        // free it before overwriting. This is only expected if an old hash
-        // result was dropped and the allocator later reused the same piece
-        // buffer address for the same torrent/piece.
-        if (self.pending_attributions.fetchRemove(key)) |old| {
-            self.allocator.free(old.value.block_peers);
+    /// Deliveries are borrowed only for this call. The piece buffer is
+    /// used solely for its address, to distinguish overlapping hash jobs.
+    pub fn snapshotDeliveries(
+        self: *SmartBan,
+        torrent_id: u32,
+        piece_index: u32,
+        piece_buf: []const u8,
+        deliveries: []const Delivery,
+    ) !void {
+        try self.store(attributionKey(torrent_id, piece_index, piece_buf), deliveries);
+    }
+
+    fn store(self: *SmartBan, key: AttributionKey, sources: anytype) !void {
+        const slot = try self.pending_attributions.getOrPut(key);
+        if (slot.found_existing) slot.value_ptr.deinit(self.allocator);
+        slot.value_ptr.* = PieceAttribution.capture(self.allocator, sources) catch |err| {
+            // Missing attribution means a solo download. Never blame the
+            // final sender for a mixed piece if copying the column failed.
+            slot.value_ptr.* = .{ .uniform = .{ .source = .unknown, .count = sources.len } };
+            return err;
+        };
+    }
+
+    pub fn discardAttribution(self: *SmartBan, torrent_id: u32, piece_index: u32, piece_buf: []const u8) void {
+        if (self.pending_attributions.fetchRemove(attributionKey(torrent_id, piece_index, piece_buf))) |removed| {
+            removed.value.deinit(self.allocator);
         }
-
-        try self.pending_attributions.put(key, .{ .block_peers = block_peers });
     }
 
     /// Whether this peer sent every block of the piece, so that nobody else
     /// can be the reason if the hash is wrong. Call it before `onPieceFailed`.
     pub fn sentAlone(self: *const SmartBan, torrent_id: u32, piece_index: u32, piece_buf: []const u8, address: net.Address) bool {
-        // Only pieces that several peers may share have an attribution.
         const attribution = self.pending_attributions.get(attributionKey(torrent_id, piece_index, piece_buf)) orelse return true;
-        for (attribution.block_peers) |maybe| {
-            const from = maybe orelse return false;
-            if (!from.eql(address)) return false;
+        switch (attribution) {
+            .mixed => return false,
+            .uniform => |one| {
+                if (one.count == 0) return true;
+                const from = one.source.addressOf() orelse return false;
+                return from.eql(address);
+            },
         }
-        return true;
     }
 
     /// Whether the piece was wrong the last time. While several peers share it,
@@ -156,17 +231,16 @@ pub const SmartBan = struct {
     ) !void {
         const key = attributionKey(torrent_id, piece_index, piece_buf);
         const attribution = self.pending_attributions.fetchRemove(key) orelse return;
-        defer self.allocator.free(attribution.value.block_peers);
+        defer attribution.value.deinit(self.allocator);
 
-        const block_peers = attribution.value.block_peers;
         var offset: usize = 0;
         var block_index: u16 = 0;
         while (offset < piece_buf.len) : (block_index += 1) {
-            if (block_index >= block_peers.len) break;
+            if (block_index >= attribution.value.len()) break;
             const remaining = piece_buf.len - offset;
             const this_len = @min(@as(usize, @intCast(block_size)), remaining);
 
-            const peer_addr = block_peers[block_index] orelse {
+            const peer_addr = attribution.value.addressAt(block_index) orelse {
                 offset += this_len;
                 continue;
             };
@@ -209,10 +283,7 @@ pub const SmartBan = struct {
         block_size: u32,
     ) ![]net.Address {
         // Always consume the attribution for the current (passing) piece.
-        const cur_key = attributionKey(torrent_id, piece_index, piece_buf);
-        if (self.pending_attributions.fetchRemove(cur_key)) |att| {
-            self.allocator.free(att.value.block_peers);
-        }
+        self.discardAttribution(torrent_id, piece_index, piece_buf);
 
         // Look up stored records for this piece.
         var bad_peers = std.ArrayList(net.Address).empty;
@@ -284,7 +355,7 @@ pub const SmartBan = struct {
         }
         for (pkeys.items) |k| {
             if (self.pending_attributions.fetchRemove(k)) |removed| {
-                self.allocator.free(removed.value.block_peers);
+                removed.value.deinit(self.allocator);
             }
         }
     }
@@ -518,4 +589,51 @@ test "a peer sent a piece alone only if every block is from it" {
         try std.testing.expectEqual(case.alone, sb.sentAlone(0, piece, &buf, a));
     }
     try std.testing.expect(sb.sentAlone(0, 9, &buf, a));
+}
+
+test "smart ban: uniform pieces need no allocation once the map is warm" {
+    const testing = std.testing;
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    var sb = SmartBan.init(fail.allocator());
+    defer sb.deinit();
+    try sb.pending_attributions.ensureTotalCapacity(2);
+
+    const addr = net.Address.initIp6(@splat(1), 8080, 0, 42);
+    const other = net.Address.initIp6(@splat(1), 8080, 0, 43);
+    const buf = "piece";
+    var sources: [64]Delivery = @splat(.from(addr));
+    try sb.snapshotDeliveries(0, 1, buf, &sources);
+    try testing.expect(sb.sentAlone(0, 1, buf, addr));
+    try testing.expect(!sb.sentAlone(0, 1, buf, other));
+    try testing.expectEqual(1, fail.alloc_index);
+
+    // On a failed replacement we cannot assume the whole piece is
+    // attributable to the last sender, or keep the old snapshot.
+    sources[0] = .from(other);
+    try testing.expectError(error.OutOfMemory, sb.snapshotDeliveries(0, 1, buf, &sources));
+    try testing.expect(!sb.sentAlone(0, 1, buf, addr));
+    sb.discardAttribution(0, 1, buf);
+    try testing.expectEqual(0, sb.pendingAttributionCount());
+}
+
+test "smart ban: mixed snapshot owns compact scoped endpoints and skips unknown blocks" {
+    const testing = std.testing;
+    var fail = testing.FailingAllocator.init(testing.allocator, .{});
+    var sb = SmartBan.init(fail.allocator());
+    defer sb.deinit();
+    try sb.pending_attributions.ensureTotalCapacity(2);
+
+    const a = net.Address.initIp6(@splat(1), 8080, 0, 42);
+    const b = net.Address.initIp6(@splat(1), 8080, 0, 43);
+    var sources = [_]Delivery{ .from(a), .unknown, .from(b) };
+    const before = fail.allocated_bytes;
+    try sb.snapshotDeliveries(0, 2, "abc", &sources);
+    try testing.expectEqual(@sizeOf(Delivery) * sources.len, fail.allocated_bytes - before);
+    @memset(&sources, .unknown);
+    try testing.expect(!sb.sentAlone(0, 2, "abc", a));
+    try sb.onPieceFailed(0, 2, "abc", 1);
+    try testing.expectEqual(0, sb.pendingAttributionCount());
+    try testing.expectEqual(2, sb.recordCount());
+    try testing.expect(a.eql(sb.records.get(.{ .torrent_id = 0, .piece_index = 2, .block_index = 0 }).?.peer_address));
+    try testing.expect(b.eql(sb.records.get(.{ .torrent_id = 0, .piece_index = 2, .block_index = 2 }).?.peer_address));
 }

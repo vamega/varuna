@@ -491,7 +491,10 @@ small-dht-bootstraps-all-the-time	tests.all	dht_few_nodes_test.test.a DHT with l
 small-dht-never-searched	tests.all	dht_few_nodes_test.test.a DHT with less than eight nodes is searched, and is not asked for more all the time
 smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-attr-missing-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
+smartban-blame-last-sender	src.root	net.smart_ban.test.smart ban: uniform pieces need no allocation once the map is warm
+smartban-contradiction-leaks	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 smartban-inverted	src.root	net.smart_ban.test.smart ban: records and matches block hashes for failed then passed piece
+smartban-uniform-alloc	src.root	net.smart_ban.test.a peer sent a piece alone only if every block is from it
 socks5-accepts-fragmented-udp	tests.properties.all	parsers.test.SOCKS5 UDP preserves its endpoint and payload and rejects fragments
 socks5-dht-bootstrap-accepts-wrong-transaction	src.root	dht.dht.test.proxied DHT bootstrap requires its transaction and the requested port
 socks5-direct-udp-for-ip-literals	tests.all	sim_executors_test.test.SOCKS5 rejection never falls back to a reachable direct UDP tracker

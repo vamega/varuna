@@ -1039,15 +1039,6 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     options.slot_generation = self.slot_generations[slot];
 
     if (self.hasher) |h| {
-        // Smart Ban Phase 1: snapshot per-block peer attribution before
-        // destroying the DownloadingPiece.  The attribution is consumed in
-        // processHashResults (on both pass and fail paths).
-        if (dp) |d| {
-            if (self.smart_ban) |sb| {
-                snapshotAttributionForSmartBan(self, sb, peer.torrent_id, piece_index, piece_buf, d);
-            }
-        }
-
         // Submit to background hasher thread (non-blocking)
         h.submitVerifyEx(slot, piece_index, piece_buf, hash, peer.torrent_id, options) catch {
             cleanupCompletionFailure(self, peer, dp, piece_index);
@@ -1057,6 +1048,9 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
         // Don't free piece_buf -- the hasher owns it now.
         // Clean up the DownloadingPiece metadata (block_infos) but keep the buffer.
         if (dp) |d| {
+            // Results are consumed on this loop. Publish attribution only
+            // for accepted jobs, while the delivery column is still alive.
+            snapshotAttributionForSmartBan(self, d);
             // Remove from registry
             const dp_key = DownloadingPieceKey{ .torrent_id = d.torrent_id, .piece_index = d.piece_index };
             _ = self.downloading_pieces.remove(dp_key);
@@ -1225,11 +1219,13 @@ pub fn processHashResults(self: anytype) void {
         // which may have been freed and reassigned since submission).
         const torrent_id = result.torrent_id;
         const tc = self.getTorrentContext(torrent_id) orelse {
+            if (self.smart_ban) |sb| sb.discardAttribution(torrent_id, result.piece_index, result.piece_buf);
             self.allocator.free(result.piece_buf);
             continue;
         };
 
         if (result.is_contradiction) {
+            if (self.smart_ban) |sb| sb.discardAttribution(torrent_id, result.piece_index, result.piece_buf);
             stopContradictoryTorrent(self, torrent_id, result.piece_index);
             tc.wasted_bytes +%= result.piece_buf.len;
             releaseArrived(self, torrent_id, result.piece_index);
@@ -1692,39 +1688,14 @@ pub fn slotOfWebSeed(seed_index: usize) u16 {
     return @intCast(0xFFFF - @min(seed_index, 0xFFFF - max_peers));
 }
 
-/// Smart Ban Phase 1: snapshot per-block peer attribution before a
-/// DownloadingPiece is destroyed.  Builds a `[]?net.Address` indexed by
-/// block_index, translating `peer_slot` to the peer's network address.
-/// Slots that are free or web seed sentinels produce null entries (those
-/// blocks are skipped during smart ban bookkeeping).
-fn snapshotAttributionForSmartBan(
-    self: anytype,
-    sb: *SmartBan,
-    torrent_id: u32,
-    piece_index: u32,
-    piece_buf: []const u8,
-    d: *const DownloadingPiece,
-) void {
-    const block_count = d.block_infos.len;
-    const block_peers = self.allocator.alloc(?net.Address, block_count) catch return;
-
-    for (d.block_infos, 0..) |bi, i| {
-        if (bi.state != .received) {
-            block_peers[i] = null;
-            continue;
-        }
-        if (isWebSeedSentinelSlot(bi.peer_slot)) {
-            block_peers[i] = null;
-            continue;
-        }
-        // A reconnect can reuse the slot before this piece completes.
-        block_peers[i] = d.deliveredAddress(i);
+/// A reconnect can reuse a slot before the piece completes. Use the
+/// endpoint captured at delivery and mask non-peer blocks before copying.
+fn snapshotAttributionForSmartBan(self: anytype, d: *DownloadingPiece) void {
+    const sb = self.smart_ban orelse return;
+    for (d.block_infos, d.deliveries) |bi, *source| {
+        if (bi.state != .received or isWebSeedSentinelSlot(bi.peer_slot)) source.* = .unknown;
     }
-
-    sb.snapshotAttribution(torrent_id, piece_index, piece_buf, block_peers) catch {
-        // On failure, free the slice we just allocated.
-        self.allocator.free(block_peers);
-    };
+    sb.snapshotDeliveries(d.torrent_id, d.piece_index, d.buf, d.deliveries) catch {};
 }
 
 /// Free what only the download needed: called once for every piece, after it
@@ -2830,18 +2801,33 @@ test "a hybrid piece needs both hashes, and nobody is blamed if they contradict 
         defer allocator.free(torrent);
         var fx = try V2Fixture.init(allocator, torrent);
         defer fx.deinit(allocator);
-        if (with_hasher) fx.el.hasher = try Hasher.realInit(allocator, 0);
+        var sb = SmartBan.init(allocator);
+        defer sb.deinit();
+        fx.el.smart_ban = &sb;
+        defer fx.el.smart_ban = null;
 
         const peer = &fx.el.peers[0];
         peer.state = .active_recv_header;
         peer.mode = .outbound;
         peer.torrent_id = 0;
         peer.current_piece = 0;
-        peer.piece_buf = try allocator.dupe(u8, case.sent);
+        if (with_hasher) {
+            fx.el.hasher = try Hasher.realInit(allocator, 0);
+            peer.address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 7000);
+            const dp = try getOrCreateDownloadingPiece(fx.el, 0, 0, case.sent.len, 1);
+            peer.downloading_piece = dp;
+            peer.piece_buf = dp.buf;
+            addPeerToPiece(fx.el, dp, peer);
+            try std.testing.expect(dp.markBlockReceived(0, 0, peer.address, 0, case.sent));
+        } else {
+            peer.piece_buf = try allocator.dupe(u8, case.sent);
+        }
         fx.el.markActivePeer(0);
         try fx.pt.in_progress.set(0);
         completePieceDownload(fx.el, 0);
+        try std.testing.expectEqual(@intFromBool(with_hasher), sb.pendingAttributionCount());
         processHashResults(fx.el);
+        try std.testing.expectEqual(0, sb.pendingAttributionCount());
 
         const err: ?anyerror = if (fx.el.getTorrentContext(0).?.disk.failure) |failure| failure.err else null;
         try std.testing.expectEqual(@as(?anyerror, switch (case.outcome) {

@@ -62,3 +62,34 @@ See `src/io/completion_pool.zig:7`, `src/io/disk_io.zig:160,235`,
 All 72 transfers matched. The uTP median decreased 2.8% with a slight
 decrease in CPU time. 199 focused tests passed. Four mutations were
 caught, covering capacity, callback reuse and a rejected pin.
+
+## 3. SmartBan attribution
+
+Keep a uniform sender inline in the pending hash map. With 64 KiB pieces
+this removed all 1,024 requests for 464 bytes at the old snapshot site
+in the first profiled TCP download. With mixed senders the snapshot owns
+32 bytes per block instead of 116. The tradeoff is a larger map value
+per capacity slot, 48 bytes instead of 16 on this target. Map growth
+still allocates. The transfer benchmark has one sender. Tests cover the
+mixed path and check the exact requested size.
+
+Take the snapshot only after the hasher accepts the job. Use delivery
+addresses, including IPv6 scope, even after a peer disconnects. Skip
+unknown and web seed blocks. If copying a mixed list fails, keep the
+entry unknown. Discard snapshots on contradictory or orphaned results.
+See `src/net/smart_ban.zig:56,80,177,196,225,594,619` and
+`src/io/peer_policy.zig:1053,1222,1228,1693`. The move of the
+delivery type shifts the step 1 references to
+`src/io/downloading_piece.zig:274,292,322,540`.
+
+| Piece size and transport | Calls, seed / leech | MiB/s | CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 18 / 3271 → 18 / 2283 | 1247.8 → 1233.0 | 0.110 → 0.110 | 33.25 / 34.01 → 33.25 / 34.17 |
+| TCP 1 MiB | 18 / 416 → 18 / 273 | 447.3 → 441.2 | 0.120 → 0.120 | 35.63 / 37.63 → 35.70 / 37.71 |
+| uTP 1 MiB | 39 / 816 → 39 / 741 | 156.1 → 155.3 | 0.570 → 0.570 | 36.10 / 34.03 → 35.99 / 34.01 |
+
+All 72 transfers matched. Throughput medians fell 0.6–1.4% while
+CPU medians were unchanged. Check with the longer rotation below.
+48 focused tests passed and five mutations were caught, including both
+ways to lose attribution after slot reuse and a missed release when
+the two hashes of a hybrid piece contradict each other.

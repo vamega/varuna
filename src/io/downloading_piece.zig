@@ -25,30 +25,7 @@ pub const BlockInfo = struct {
     second_slot: ?u16 = null,
 };
 
-/// Keep the original IP endpoint, including IPv6 scope. A peer slot may
-/// be reused by the time SmartBan needs attribution. Peer traffic never
-/// uses the large Unix socket member of net.Address.
-const Delivery = union(enum) {
-    v4: net.Ip4Address,
-    v6: net.Ip6Address,
-    unknown,
-
-    fn from(address: net.Address) Delivery {
-        return switch (address.any.family) {
-            std.posix.AF.INET => .{ .v4 = address.in },
-            std.posix.AF.INET6 => .{ .v6 = address.in6 },
-            else => .unknown,
-        };
-    }
-
-    fn addressOf(self: Delivery) ?net.Address {
-        return switch (self) {
-            .v4 => |ip| .{ .in = ip },
-            .v6 => |ip| .{ .in6 = ip },
-            .unknown => null,
-        };
-    }
-};
+const Delivery = @import("../net/smart_ban.zig").Delivery;
 
 /// Shared per-piece download state.  Multiple peers can reference the same
 /// DownloadingPiece to contribute blocks concurrently.  All access is

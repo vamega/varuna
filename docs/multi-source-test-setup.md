@@ -27,7 +27,7 @@ A surprising amount, since the data structures predate this assignment:
   which peer delivered each block. `markBlockReceived(block_index,
   peer_slot, ...)` writes both the data and the attribution.
 - **Smart-ban Phase 1 + 2 plumbing** (`src/net/smart_ban.zig`) —
-  `SmartBan.snapshotAttribution` records per-block peer addresses on
+  `SmartBan.snapshotDeliveries` records per-block peer addresses on
   piece complete; `onPieceFailed` keys per-block SHA-1 + peer; a later
   `onPiecePassed` for the same piece compares per-block hashes and
   returns the list of peers whose blocks didn't match (ban targets).
@@ -165,7 +165,7 @@ These are reused unchanged from Phase 0:
 ### A6. Phase 2B specifically requires `SmartBan` installed
 
 Phase 0 EL tests get by with just `BanList`. Phase 2B does NOT —
-without `el.smart_ban = &smart_ban`, the `SmartBan.snapshotAttribution`
+without `el.smart_ban = &smart_ban`, the `SmartBan.snapshotDeliveries`
 / `onPieceFailed` / `onPiecePassed` chain doesn't fire, and a
 disconnect-mid-piece corrupt peer escapes attribution entirely (Phase
 0 alone needs 4 hash failures to ban; the peer leaves after 1-2).

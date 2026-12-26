@@ -413,8 +413,8 @@
     .{
         .name = "smartban-attr-live-slot",
         .file = "src/io/peer_policy.zig",
-        .old = "block_peers[i] = d.deliveredAddress(i);",
-        .new = "block_peers[i] = self.peers[bi.peer_slot].address;",
+        .old = "if (bi.state != .received or isWebSeedSentinelSlot(bi.peer_slot)) source.* = .unknown;",
+        .new = "if (bi.state != .received or isWebSeedSentinelSlot(bi.peer_slot)) source.* = .unknown else source.* = .from(self.peers[bi.peer_slot].address);",
     },
     .{
         .name = "smartban-inverted",
@@ -768,8 +768,8 @@
     .{
         .name = "smartban-attr-missing-slot",
         .file = "src/io/peer_policy.zig",
-        .old = "block_peers[i] = d.deliveredAddress(i);",
-        .new = "const lp = &self.peers[bi.peer_slot];\n        block_peers[i] = if (lp.state == .free) null else lp.address;",
+        .old = "if (bi.state != .received or isWebSeedSentinelSlot(bi.peer_slot)) source.* = .unknown;",
+        .new = "if (bi.state != .received or isWebSeedSentinelSlot(bi.peer_slot)) { source.* = .unknown; } else { const lp = &self.peers[bi.peer_slot]; source.* = if (lp.state == .free) .unknown else .from(lp.address); }",
     },
     .{
         .name = "recheck-double-free-4e0df65",
@@ -4286,5 +4286,23 @@
         .file = "src/io/completion_pool.zig",
         .old = "if (self.count == self.idle.len) return allocator.destroy(item);",
         .new = "if (self.count + 1 == self.idle.len) return allocator.destroy(item);",
+    },
+    .{
+        .name = "smartban-uniform-alloc",
+        .file = "src/net/smart_ban.zig",
+        .old = "if (!std.meta.eql(first, compact(source))) {",
+        .new = "if (sources.len > 1 or !std.meta.eql(first, compact(source))) {",
+    },
+    .{
+        .name = "smartban-blame-last-sender",
+        .file = "src/net/smart_ban.zig",
+        .old = "slot.value_ptr.* = .{ .uniform = .{ .source = .unknown, .count = sources.len } };",
+        .new = "slot.value_ptr.* = .{ .uniform = .{ .source = PieceAttribution.compact(sources[sources.len - 1]), .count = sources.len } };",
+    },
+    .{
+        .name = "smartban-contradiction-leaks",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (result.is_contradiction) {\n            if (self.smart_ban) |sb| sb.discardAttribution(torrent_id, result.piece_index, result.piece_buf);",
+        .new = "if (result.is_contradiction) {",
     },
 }
