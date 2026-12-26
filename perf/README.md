@@ -9,6 +9,8 @@ allocator traffic and structure sizes. It also covers the uTP loopback fixture
 and the difference between a free buffer limit and a limit on live data.
 
 See [implementation measurements](../progress-reports/2026-12-26-locality-implementation.md) for before and after comparisons.
+The [rerun checklist](../progress-reports/2026-12-26-locality-implementation.md#runs-to-repeat-on-a-quiet-host) lists the results most affected by concurrent builds and the commands to repeat them.
+The [libc allocation census](libc-allocations.md) includes allocation counts by phase and a comparison with jemalloc and mimalloc.
 
 ## Large collections
 

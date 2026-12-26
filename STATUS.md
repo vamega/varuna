@@ -301,12 +301,9 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ### Memory and locality
 
-- The [December 26 evaluation](perf/memory-locality.md) measured the cost of
-  the initial uTP packet pool, duplicate v1 metainfo and the scan of all peer
-  slots on piece completion. Test smaller initial pools under sustained load,
-  give loaded v1 sessions one immutable source and bound live transfer bytes.
-  The [experiments](progress-reports/2026-12-26-memory-locality.md) used
-  isolated prototypes. See [implementation results](progress-reports/2026-12-26-locality-implementation.md) for the changes that landed.
+- The [evaluation](perf/memory-locality.md) led to [measured changes](progress-reports/2026-12-26-locality-implementation.md) to packet slabs, metainfo ownership, WebAPI spills, piece tracking, file lookup, peer timers and send queues. The default uTP payload allocation starts at 8 MiB and can grow to 256 MiB. Upload and download admission use separate soft budgets.
+- [Libc call measurements](perf/libc-allocations.md) favor keeping the current backing allocator. Next measure bounded completion pools and shared storage for per-piece metadata. Stress the byte budgets with slow readers, slow writes and sustained packet loss.
+- Repeat the [flagged CPU and throughput comparisons](progress-reports/2026-12-26-locality-implementation.md#runs-to-repeat-on-a-quiet-host) when the build host is quiet. Several results changed direction under load.
 
 ### Protocol
 - ~~**uTP outbound connections**~~: (DONE) outbound uTP connections, retransmission buffer, RTO retransmission.

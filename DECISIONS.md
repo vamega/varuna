@@ -15,6 +15,17 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Keep libc and bound transfer storage by lifetime
+
+Keep the C allocator as the release daemon's backing allocator. Both
+alternatives used more memory with 2,000 seeds in the [allocator comparison](perf/libc-allocations.md).
+Use a shared lifetime for immutable v1 metainfo and retain independent
+ownership for replaceable layers. Allocate uTP payloads in stable slabs,
+starting at 8 MiB with the existing 256 MiB limit. Keep 16 KiB wire
+blocks. Separate 128 MiB soft upload and download budgets defer work
+under pressure while preserving progress on incomplete pieces. They do
+not cap process RSS. See the [implementation measurements](progress-reports/2026-12-26-locality-implementation.md).
+
 ### 2026-12-25 Select Linux DNS at startup
 
 Use one Linux resolver with [three startup modes](docs/bind-settings.md#dns).

@@ -281,3 +281,12 @@ A balanced comparison on CPUs 0–3 interleaved the original and steps
 10, 11 and 12. Step 11 raised median uTP throughput from 103.2 to 112.3
 MiB/s. Combined CPU went from 0.835 to 0.755 s and process peaks from
 35.0/32.9 to 35.2/33.0 MiB. See the next section for all four builds.
+
+## Allocator decision
+
+The [libc census](../perf/libc-allocations.md) covers startup, idle, API
+polls and transfer-time calls. It includes 18 byte-checked instrumented
+transfers and 108 uninstrumented allocator comparisons over two CPU sets.
+Keep libc. Investigate grouping piece metadata and recycling bounded
+completion objects if their costs persist in larger swarms. See
+`src/main.zig`, `src/io/downloading_piece.zig` and `src/io/disk_io.zig`.
