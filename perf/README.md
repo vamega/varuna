@@ -28,6 +28,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Test plaintext TCP receives into the piece](../progress-reports/2026-12-26-direct-receive.md)
 
+[Memory and allocation handoff](../progress-reports/2026-12-26-handoff.md) records the unmerged benchmarks and safety findings.
+
 [Audit asynchronous buffer lifetimes](../progress-reports/2026-12-26-memory-safety-audit.md)
 
 ## Logging costs

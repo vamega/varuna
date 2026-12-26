@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Memory and allocation handoff](progress-reports/2026-12-26-handoff.md) records open branches and follow-up issues.
+
 - [Audit asynchronous buffer lifetimes](progress-reports/2026-12-26-memory-safety-audit.md)
 
 - [Test plaintext TCP receives into the piece](progress-reports/2026-12-26-direct-receive.md)
