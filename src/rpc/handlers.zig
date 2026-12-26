@@ -1074,18 +1074,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const urls_str = params.get("urls") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing urls\"}" };
 
-            // URLs are newline-separated (qBittorrent compat: %0A is \n)
+            // Params already decoded the form. Split only on literal newlines
+            // so a percent escape inside a URL stays part of the URL.
             var url_list = std.ArrayList([]const u8).empty;
             defer url_list.deinit(allocator);
-            var iter = std.mem.splitSequence(u8, urls_str, "%0A");
-            while (iter.next()) |part| {
-                // Also handle literal newlines
-                var sub_iter = std.mem.splitScalar(u8, part, '\n');
-                while (sub_iter.next()) |url| {
-                    const trimmed = std.mem.trim(u8, url, " \r\t");
-                    if (trimmed.len > 0) {
-                        url_list.append(allocator, trimmed) catch continue;
-                    }
+            var iter = std.mem.splitScalar(u8, urls_str, '\n');
+            while (iter.next()) |url| {
+                const trimmed = std.mem.trim(u8, url, " \r\t");
+                if (trimmed.len > 0) {
+                    url_list.append(allocator, trimmed) catch continue;
                 }
             }
 
@@ -1106,17 +1103,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const urls_str = params.get("urls") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing urls\"}" };
 
-            // URLs are pipe-separated (qBittorrent compat: %7C is |)
+            // The pipe separator is already decoded. Keep "%7C" in the URL.
             var url_list = std.ArrayList([]const u8).empty;
             defer url_list.deinit(allocator);
-            var iter = std.mem.splitSequence(u8, urls_str, "%7C");
-            while (iter.next()) |part| {
-                var sub_iter = std.mem.splitScalar(u8, part, '|');
-                while (sub_iter.next()) |url| {
-                    const trimmed = std.mem.trim(u8, url, " \r\t\n");
-                    if (trimmed.len > 0) {
-                        url_list.append(allocator, trimmed) catch continue;
-                    }
+            var iter = std.mem.splitScalar(u8, urls_str, '|');
+            while (iter.next()) |url| {
+                const trimmed = std.mem.trim(u8, url, " \r\t\n");
+                if (trimmed.len > 0) {
+                    url_list.append(allocator, trimmed) catch continue;
                 }
             }
 

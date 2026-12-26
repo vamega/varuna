@@ -35,44 +35,44 @@ size 120x36
 │                  █ ││                                                                                                │
 │                  █ ││                                                                                                │
 ╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
- space pause/resume  a add  d remove  / search  P settings  x actions  Q queue  s sort  m mark  c category      ? help
+ a add  e edit  del remove  [ ] tab  esc back                                                                   ? help
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
-ffcccccccccfffffffffffggaaaaaaaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-f.cccccc.............fg...aaaa.g....................................cccccccc.....cccc........cccc..........cc.....cccc.g
-fhhhhhhhhhhhhhhhhhiihfgjkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkkjjjkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
-f..................c.fg.e...........................................bbbbbbbbbb...cccc..............bbbbbbbbbb..........g
-f..................c.fg.l.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmm............mmmmnnnnnn.........................................g
-f..................c.fg.e...........................................bbbbbbbbbb...cccc...............bbbbbbbbb..........g
-f..................c.fg.o...........................................nnnnnnnnnn.........................................g
-f..................c.fg.p...........................................qnnnnnnnnn.........................................g
-f..................c.fg.r...........................................ssssssssss...cccc..................................g
-f..................c.fg.t...........................................nnnnnnnnnn.........................................g
-f..mmmmmmm.........c.fg.d...........................................uuuuuuuuun..........uuuuuuuuu...bbbbbbbbb..........g
-f....................fg.d...........................................uuuunnnnnn.........uuuuuuuuuu...bbbbbbbbb..........g
-f.cccccccccc.........fg.o...........................................vvvvvvvnnn.........................................g
-f..ccccccccccc.....c.fg.t...........................................cnnnnnnnnn.........................................g
-f..................c.fg................................................................................................g
-f..................c.fg................................................................................................g
-f..................c.fg................................................................................................g
-f..................c.fg................................................................................................g
-f....................fg................................................................................................g
-f.cccc...............fg................................................................................................g
-f..cccccccc........c.fgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-f..................c.fffccccccccccfcccccccfwwwwwwwwwwfcccccccfffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-f..................c.ff..ccccccc..............................cccccc...........ccccc...ccccc..ccccccc..................f
-f..................c.ff.......................................bbbbbbb..................................................f
-f..................c.ff.......................................bbbbbbb..................................................f
-fffffffffffffffffffffff.......................................mmmmmmmmmmm.....................cccccccccccccccccccc.....f
-ffcccccffffffffffffffff................................................................................................f
-f.d.dddddddddd.......ff................................................................................................f
-f..................u.ff................................................................................................f
-f..................u.ff................................................................................................f
-f.e.eeeeeeeee........ff................................................................................................f
-f..................b.ff................................................................................................f
-f..................b.ff................................................................................................f
-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-.aaaaa.cccccccccccc..a.ccc..a.cccccc..a.cccccc..a.cccccccc..a.ccccccc..a.ccccc..a.cccc..a.cccc..a.cccccccc......a.cccc
+ffcccccccccfffffffffffffcccccccccccccccfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f.cccccc.............ff...aaaa.g....................................cccccccc.....cccc........cccc..........cc.....cccc.f
+fhhhhhhhhhhhhhhhhhiihffhjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiihhhiiiihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhf
+f..................c.ff.e...........................................bbbbbbbbbb...cccc..............bbbbbbbbbb..........f
+f..................c.ff.k.llllllllllllllllllllllllllllll............llllmmmmmm.........................................f
+f..................c.ff.e...........................................bbbbbbbbbb...cccc...............bbbbbbbbb..........f
+f..................c.ff.n...........................................mmmmmmmmmm.........................................f
+f..................c.ff.o...........................................pmmmmmmmmm.........................................f
+f..................c.ff.q...........................................rrrrrrrrrr...cccc..................................f
+f..................c.ff.s...........................................mmmmmmmmmm.........................................f
+f..lllllll.........c.ff.d...........................................tttttttttm..........ttttttttt...bbbbbbbbb..........f
+f....................ff.d...........................................ttttmmmmmm.........tttttttttt...bbbbbbbbb..........f
+f.cccccccccc.........ff.n...........................................uuuuuuummm.........................................f
+f..ccccccccccc.....c.ff.s...........................................cmmmmmmmmm.........................................f
+f..................c.ff................................................................................................f
+f..................c.ff................................................................................................f
+f..................c.ff................................................................................................f
+f..................c.ff................................................................................................f
+f....................ff................................................................................................f
+f.cccc...............ff................................................................................................f
+f..cccccccc........c.fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+f..................c.fggacccccccccgcccccccgaaaaaaaaaagcccccccggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f..................c.fg..ccccccc..............................cccccc...........ccccc...ccccc..ccccccc..................g
+f..................c.fg.......................................bbbbbbb..................................................g
+f..................c.fgvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvwwwwwwwvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvg
+ffffffffffffffffffffffg.......................................lllllllllll.....................cccccccccccccccccccc.....g
+ffcccccfffffffffffffffg................................................................................................g
+f.d.dddddddddd.......fg................................................................................................g
+f..................t.fg................................................................................................g
+f..................t.fg................................................................................................g
+f.e.eeeeeeeee........fg................................................................................................g
+f..................b.fg................................................................................................g
+f..................b.fg................................................................................................g
+ffffffffffffffffffffffgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+.a.ccc..a.cccc..aaa.cccccc..aaa.ccc..aaa.cccc...................................................................a.cccc
 --- legend
 a fg=#7aa2f7 bold
 b fg=#9ece6a
@@ -83,17 +83,17 @@ f fg=#414868
 g fg=#7aa2f7
 h fg=#e4e9ff bg=#24283b
 i fg=#7982a9 bg=#24283b
-j fg=#e4e9ff bg=#2f3f6b bold
-k fg=#7982a9 bg=#2f3f6b bold
-l fg=#f7768e bold
-m fg=#f7768e
-n fg=#3b4261
-o fg=#bb9af7 bold
-p fg=#e0af68 bold
-q fg=#e0af68
-r fg=#73daca bold
-s fg=#73daca
-t fg=#7982a9 bold
-u fg=#7dcfff
-v fg=#bb9af7
-w bold
+j fg=#7982a9 bg=#24283b bold
+k fg=#f7768e bold
+l fg=#f7768e
+m fg=#3b4261
+n fg=#bb9af7 bold
+o fg=#e0af68 bold
+p fg=#e0af68
+q fg=#73daca bold
+r fg=#73daca
+s fg=#7982a9 bold
+t fg=#7dcfff
+u fg=#bb9af7
+v fg=#e4e9ff bg=#2f3f6b bold
+w fg=#9ece6a bg=#2f3f6b bold

@@ -116,6 +116,7 @@ pub const Modal = union(enum) {
     settings: *settings.Screen,
     manage: Manage,
     queue: QueueControls,
+    tracker: TrackerDialog,
     login: struct {
         fields: [2]Field = .{ .{}, .{} },
         focus: usize = 0,
@@ -195,6 +196,17 @@ pub const QueueControls = struct {
         fields: [2]Field = @splat(.{}),
         focus: usize = 0,
     };
+};
+
+pub const TrackerDialog = struct {
+    action: Action,
+    hash: Hash,
+    name: []const u8,
+    original_url: []const u8,
+    field: Field = .{},
+    problem: []const u8 = "",
+
+    pub const Action = enum { add, edit, remove };
 };
 
 /// The torrents that an open dialog will act on. They are fixed when the dialog
@@ -514,7 +526,17 @@ pub const State = struct {
                     return;
                 }
                 const slot = &@field(self.details, @tagName(tag));
-                if (slot.*) |old| old.deinit(self.gpa);
+                if (slot.*) |old| {
+                    if (tag == .trackers and self.tab == .trackers and self.detail_cursor < old.data.len) {
+                        const url = old.data[self.detail_cursor].url;
+                        for (data, 0..) |tracker, i| {
+                            if (!std.mem.eql(u8, tracker.url, url)) continue;
+                            self.detail_cursor = i;
+                            break;
+                        }
+                    }
+                    old.deinit(self.gpa);
+                }
                 slot.* = .{ .arena = response.arena, .data = data };
                 response.arena = .{};
                 self.detail_cursor = @min(self.detail_cursor, self.details.rows(self.tab) -| 1);
@@ -820,6 +842,18 @@ pub const State = struct {
         if (self.modal == .settings and self.modal.settings.editing)
             return self.modal.settings.paste(self.gpa, bytes);
         const text = std.mem.trim(u8, bytes, " \t\r\n");
+        if (self.modal == .tracker and self.modal.tracker.action != .remove) {
+            const m = &self.modal.tracker;
+            if (std.mem.indexOfAny(u8, text, "\r\n\x00") != null or !std.unicode.utf8ValidateSlice(text)) {
+                m.problem = "Paste one tracker URL.";
+            } else if (text.len > m.field.buf.len - m.field.len) {
+                m.problem = "The tracker URL is too long.";
+            } else {
+                m.field.insert(text);
+                m.problem = "";
+            }
+            return;
+        }
         if (self.modal == .manage and self.modal.manage.editing) {
             const m = &self.modal.manage;
             if (std.mem.indexOfAny(u8, text, "\r\n\x00") != null or !std.unicode.utf8ValidateSlice(text)) {
@@ -854,7 +888,7 @@ pub const State = struct {
             .limits => |*m| &m.fields[m.focus],
             .pick => |*m| if (m.typing) &m.new else null,
             .queue => |*m| if (m.share) |*share| &share.fields[share.focus] else null,
-            .help, .remove, .recheck, .settings, .manage => null,
+            .help, .remove, .recheck, .settings, .manage, .tracker => null,
         };
     }
 
@@ -872,6 +906,11 @@ pub const State = struct {
         };
         if (self.modal != .none) return self.modalKey(k);
         if (self.searching) return self.searchKey(k);
+        if (self.pane == .details and self.tab == .trackers) {
+            if (k.is('a')) return self.open_tracker(.add);
+            if (k == .enter or k.is('e')) return self.open_tracker(.edit);
+            if (k == .delete) return self.open_tracker(.remove);
+        }
 
         const rows = self.visible.len;
         switch (k) {
@@ -1097,6 +1136,10 @@ pub const State = struct {
             .pick => |m| m.targets.deinit(self.gpa),
             .manage => |m| self.gpa.free(m.name),
             .queue => |m| m.targets.deinit(self.gpa),
+            .tracker => |m| {
+                self.gpa.free(m.name);
+                self.gpa.free(m.original_url);
+            },
             .settings => |m| {
                 m.deinit(self.gpa);
                 self.gpa.destroy(m);
@@ -1176,6 +1219,78 @@ pub const State = struct {
             .settings => try self.settingsKey(k),
             .manage => try self.manage_key(k),
             .queue => try self.queue_key(k),
+            .tracker => try self.tracker_key(k),
+        }
+    }
+
+    fn open_tracker(self: *State, operation: TrackerDialog.Action) Allocator.Error!void {
+        const torrent = self.current() orelse return;
+        var url: []const u8 = "";
+        if (operation != .add) {
+            const loaded = self.details.trackers orelse return;
+            if (self.detail_cursor >= loaded.data.len) return;
+            const tracker = loaded.data[self.detail_cursor];
+            if (tracker.tier < 0 or tracker.url.len == 0) {
+                self.say(true, "Select a tracker URL to edit or remove.", .{});
+                return;
+            }
+            url = tracker.url;
+        }
+        const name = try self.gpa.dupe(u8, torrent.name);
+        errdefer self.gpa.free(name);
+        self.modal = .{ .tracker = .{
+            .action = operation,
+            .hash = torrent.hash,
+            .name = name,
+            .original_url = try self.gpa.dupe(u8, url),
+        } };
+        const m = &self.modal.tracker;
+        if (operation == .edit) {
+            if (url.len <= m.field.buf.len) {
+                m.field.set(url);
+            } else {
+                m.problem = "The current URL is too long to prefill. Enter a replacement.";
+            }
+        }
+    }
+
+    fn tracker_key(self: *State, k: Key) Allocator.Error!void {
+        const m = &self.modal.tracker;
+        switch (k) {
+            .esc => self.closeModal(),
+            .enter => {
+                const hash: api.Field = .{ .name = "hash", .value = &m.hash };
+                if (m.action == .remove) {
+                    if (std.mem.indexOfAny(u8, m.original_url, "|\r\n\t") != null or
+                        !std.mem.eql(u8, m.original_url, std.mem.trim(u8, m.original_url, " ")))
+                    {
+                        m.problem = "Edit the malformed URL before removing it.";
+                        return;
+                    }
+                    try self.action("torrents/removeTrackers", null, "Tracker removed.", &.{
+                        hash, .{ .name = "urls", .value = m.original_url },
+                    });
+                } else {
+                    const url = std.mem.trim(u8, m.field.text(), " \t");
+                    if (!valid_tracker_url(url)) {
+                        m.problem = "Enter a tracker URL with a scheme and host.";
+                        return;
+                    }
+                    if (m.action == .add) {
+                        try self.action("torrents/addTrackers", null, "Tracker added.", &.{
+                            hash, .{ .name = "urls", .value = url },
+                        });
+                    } else {
+                        try self.action("torrents/editTracker", null, "Tracker updated.", &.{
+                            hash, .{ .name = "origUrl", .value = m.original_url }, .{ .name = "newUrl", .value = url },
+                        });
+                    }
+                }
+                self.closeModal();
+            },
+            else => if (m.action != .remove and m.field.key(k)) {
+                m.problem = "";
+            },
         }
     }
 
@@ -1662,6 +1777,12 @@ pub const State = struct {
         });
     }
 };
+
+fn valid_tracker_url(url: []const u8) bool {
+    for (url) |c| if (std.ascii.isControl(c) or std.ascii.isWhitespace(c) or c == '|') return false;
+    const uri = std.Uri.parse(url) catch return false;
+    return uri.host != null;
+}
 
 pub fn priorityLabel(p: i64) []const u8 {
     return switch (p) {

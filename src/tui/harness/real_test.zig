@@ -103,7 +103,7 @@ const Test = struct {
         try self.download(torrents[0], daemon, plain);
         try self.manage_torrent(torrents[0], daemon, plain, whitelist.items[0..40]);
         try self.actions();
-        try self.details(torrents[2], daemon, content);
+        try self.details(torrents[2], daemon, content, tracker_port);
         try self.hostileName(torrents[1]);
         try self.arrived(daemon, content, evil_name);
         try self.queue_and_seeding();
@@ -355,7 +355,7 @@ const Test = struct {
         try p.run("R wait:\"Asked trackers\"");
     }
 
-    fn details(self: *Test, torrent: []const u8, d: Daemon, content: []const u8) !void {
+    fn details(self: *Test, torrent: []const u8, d: Daemon, content: []const u8, tracker_port: u16) !void {
         const p = self.p.?;
         self.step("files, their priority, trackers and peers");
         try p.run("a");
@@ -368,9 +368,22 @@ const Test = struct {
         try self.arrived(d, content, "album/two.flac");
         try p.run("] wait:\"/announce\" wait:\"working\"");
         try self.picture("trackers");
+        try self.tracker_management(tracker_port);
         // The seeder may still be connected, so there is a list or none.
         try p.run("] gone:\"/announce\" gone:\"Loading\"");
         try p.run("[ [ [ 2 esc wait:\"Torrents · 2\"");
+    }
+
+    fn tracker_management(self: *Test, port: u16) !void {
+        const sh = self.shell;
+        const p = self.p.?;
+        self.step("add, edit and remove a tracker in the Trackers tab");
+        try p.run("resize:200x44 3 a wait:\"Add tracker\"");
+        try p.send(try sh.fmt("http://127.0.0.1:{d}/tui-add?key=a%0Ab&x=y", .{port}));
+        try p.run("enter wait:\"Tracker added.\" wait:\"/tui-add?key=a%0Ab&x=y\" G e wait:\"Edit tracker\" ctrl-u");
+        try p.send(try sh.fmt("http://127.0.0.1:{d}/tui-edit?key=c%7Cd&x=y", .{port}));
+        try p.run("enter wait:\"Tracker updated.\" wait:\"/tui-edit?key=c%7Cd&x=y\" gone:\"/tui-add\"");
+        try p.run("G delete wait:\"Remove tracker\" enter wait:\"Tracker removed.\" gone:\"/tui-edit\" wait:\"/announce\" resize:120x36");
     }
 
     fn hostileName(self: *Test, torrent: []const u8) !void {

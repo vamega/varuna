@@ -206,10 +206,11 @@ const Context = struct {
         } else switch (s.pane) {
             .sidebar => &.{ .{ "j/k", "choose" }, .{ "enter", "to list" }, .{ "/", "search" }, .{ "tab", "pane" } },
             .torrents => &.{ .{ "space", "pause/resume" }, .{ "a", "add" }, .{ "d", "remove" }, .{ "/", "search" }, .{ "P", "settings" }, .{ "x", "actions" }, .{ "Q", "queue" }, .{ "s", "sort" }, .{ "m", "mark" }, .{ "c", "category" }, .{ "t", "tags" }, .{ "b", "limits" }, .{ "[ ]", "details" }, .{ "q", "quit" } },
-            .details => if (s.tab == .files)
-                &.{ .{ "space", "skip/want" }, .{ "+/-", "priority" }, .{ "[ ]", "tab" }, .{ "esc", "back" } }
-            else
-                &.{ .{ "[ ]", "tab" }, .{ "j/k", "scroll" }, .{ "esc", "back" } },
+            .details => switch (s.tab) {
+                .files => &.{ .{ "space", "skip/want" }, .{ "+/-", "priority" }, .{ "[ ]", "tab" }, .{ "esc", "back" } },
+                .trackers => &.{ .{ "a", "add" }, .{ "e", "edit" }, .{ "del", "remove" }, .{ "[ ]", "tab" }, .{ "esc", "back" } },
+                else => &.{ .{ "[ ]", "tab" }, .{ "j/k", "scroll" }, .{ "esc", "back" } },
+            },
         };
         // Help is always in view.
         var end: usize = win.width;
@@ -911,6 +912,7 @@ const Context = struct {
             .settings => unreachable,
             .manage => |*m| self.manage(win, m),
             .queue => |*m| self.queue_controls(win, m),
+            .tracker => |*m| self.tracker_dialog(win, m),
             .help => |*m| self.help(win, &m.scroll),
             .login => |*m| {
                 const in = self.dialog(win, "Sign in", 64, 10, false);
@@ -968,6 +970,33 @@ const Context = struct {
             },
             .pick => |*m| self.pick(win, m),
         }
+    }
+
+    fn tracker_dialog(self: *Context, win: Window, m: *const model.TrackerDialog) void {
+        const t = self.theme;
+        const title = switch (m.action) {
+            .add => "Add tracker",
+            .edit => "Edit tracker",
+            .remove => "Remove tracker",
+        };
+        const in = self.dialog(win, title, 84, 9, m.action == .remove);
+        _ = put(in, 3, 0, m.name, bold(.{}), in.width -| 5);
+        if (m.action == .remove) {
+            _ = put(in, 3, 2, "Remove this tracker from the torrent?", t.dim(), in.width -| 5);
+            _ = put(in, 3, 3, m.original_url, .{}, in.width -| 5);
+        } else {
+            _ = put(in, 3, 2, "Tracker URL", bold(t.accent()), in.width -| 5);
+            const line = sub(in, 3, 3, in.width -| 6, 1);
+            line.fill(.{ .style = .{ .bg = t.color(0x1f2335) } });
+            _ = self.field(line, &m.field, true, "https://tracker.example/announce");
+        }
+        if (m.problem.len > 0) _ = put(in, 3, 4, m.problem, t.bad(), in.width -| 5);
+        const verb = switch (m.action) {
+            .add => "add",
+            .edit => "save",
+            .remove => "remove",
+        };
+        self.keys(in, 6, &.{ .{ "enter", verb }, .{ "esc", "cancel" } });
     }
 
     fn manage(self: *Context, win: Window, m: *model.Manage) void {
@@ -1212,6 +1241,8 @@ const Context = struct {
             .{ "", "Files tab" },
             .{ "space", "skip the file, or want it again" },
             .{ "+ -", "priority: skip, normal, high, max" },
+            .{ "", "Trackers tab" },
+            .{ "a e del", "add, edit or remove a tracker" },
             .{ "", "General" },
             .{ "a", "add a magnet link, URL or file (or paste one)" },
             .{ "B", "speed limits of the daemon" },

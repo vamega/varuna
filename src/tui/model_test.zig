@@ -100,6 +100,48 @@ test "recheck, reannounce, category, tags and limits" {
     try expectActions("B ctrl-u tab ctrl-u \"1\" enter", "transfer/setDownloadLimit limit=0\ntransfer/setUploadLimit limit=1024\n");
 }
 
+test "tracker management posts the selected torrent hash and exact URLs" {
+    const before = "https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce";
+    const after = "https%3A%2F%2Fexample.org%2Fannounce%3Fpass%3Da%257Cb%26key%3Dc%2Bd";
+    const url = "https://example.org/announce?pass=a%7Cb&key=c+d";
+    try expectActions("m home ] ] 3 a paste:\"" ++ url ++ "\" enter", "torrents/addTrackers hash=" ++ first ++ "&urls=" ++ after ++ "\n");
+    try expectActions("] ] 3 j e ctrl-u paste:\"" ++ url ++ "\" enter", "torrents/editTracker hash=" ++ first ++ "&origUrl=" ++ before ++ "&newUrl=" ++ after ++ "\n");
+    try expectActions("] ] 3 j delete esc j delete enter", "torrents/removeTrackers hash=" ++ first ++ "&urls=udp%3A%2F%2Ftracker.example.org%3A1337%2Fannounce\n");
+}
+
+test "tracker dialogs protect peer sources and accept one complete URL" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("] ] 3 e delete");
+    try testing.expect(s.state.modal == .none);
+    try expectText(&s, "Select a tracker URL to edit or remove");
+    try s.run("a \"tracker.example/announce\" enter");
+    try expectText(&s, "Enter a tracker URL with a scheme and host");
+    try s.state.paste("https://one.example/announce\nhttps://two.example/announce");
+    try expectText(&s, "Paste one tracker URL");
+    try s.run("esc 2 a");
+    try testing.expect(s.state.modal == .add);
+    try testing.expectEqualStrings("", s.daemon.log.items);
+}
+
+test "tracker selection and open dialogs survive a refreshed list" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("] ] 3 j enter");
+    try testing.expectEqualStrings("https://torrent.ubuntu.com/announce", s.state.modal.tracker.field.text());
+    const trackers = "[{\"url\":\"https://torrent.ubuntu.com/announce\"},{\"url\":\"udp://tracker.example.org:1337/announce\"}]";
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    const result = try api.decode(arena.allocator(), .trackers, 200, trackers);
+    try s.state.receive(.{ .request = .{ .kind = .trackers, .path = "", .hash = first[0..40].* }, .arena = arena.state, .result = result });
+    try testing.expectEqual(@as(usize, 0), s.state.detail_cursor);
+    s.state.select(s.state.cursor + 1);
+    try s.run("ctrl-u paste:\"http://new.example/announce\" enter");
+    try testing.expectEqualStrings(
+        "torrents/editTracker hash=" ++ first ++ "&origUrl=https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce&newUrl=http%3A%2F%2Fnew.example%2Fannounce\n",
+        s.daemon.log.items,
+    );
+}
+
 test "queue moves send every marked hash in the order that preserves their positions" {
     try expectActions("m m Q u Q d Q t Q b", "torrents/increasePrio hashes=" ++ first ++ "%7C" ++ second ++ "\n" ++
         "torrents/decreasePrio hashes=" ++ second ++ "%7C" ++ first ++ "\n" ++
