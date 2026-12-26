@@ -180,3 +180,12 @@ During the first run the allocator trace ran on other cores partway
 through the comparison. Host load varied sharply even after pinning.
 All 64 payloads matched. Repeat with one transfer at a time alternating
 binaries on the same fixture before deciding whether to keep it.
+
+The additional run alternated the two binaries after **each** transfer
+on one fixture per transport, 12 runs per side on CPUs 0–3. TCP measured
+259 → 318 MiB/s and 0.180 → 0.180 CPU seconds. uTP measured
+31.6 → 33.5 MiB/s and 1.160 → 1.165 CPU seconds. Median peaks varied
+by less than 0.4 MiB. All 48 files matched. The large drop did not
+repeat with this tighter pairing. Keep the compact timers for the measured
+scan benefit. No claim of higher single-peer throughput follows from it.
+The host also ran other builds and simulations.
