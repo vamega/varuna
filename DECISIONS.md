@@ -15,6 +15,16 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Use the shared backend for daemon diagnostics
+
+Use [typed log fields and a small sink interface](docs/logging.md). Encode once
+and copy to preallocated queues. Submit at most one batch per destination
+after transfer work. This keeps writers off the event loop's critical path
+without a second ring or a logging thread. A synchronous wait on the loop
+could prevent its own completion. Bound memory and report every queue
+overflow with a count. The daemon drains on orderly shutdown. Crash durability
+and native journal fields remain outside this contract.
+
 ### 2026-12-25 Select Linux DNS at startup
 
 Use one Linux resolver with [three startup modes](docs/bind-settings.md#dns).
