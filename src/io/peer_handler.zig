@@ -109,9 +109,9 @@ fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: net.Address) 
         .state = .inbound_handshake_recv,
         .mode = .inbound,
         .address = peer_address,
-        // Without it, a peer that says nothing keeps its slot for ever.
-        .last_activity = self.clock.now(),
     };
+    // Without it, a peer that says nothing keeps its slot for ever.
+    self.peer_times[slot].last_activity = self.clock.now();
     peer.handshake_offset = 0;
     self.peer_count += 1;
 
@@ -414,7 +414,7 @@ fn handleConnectResult(self: anytype, slot: u16, res: i32) void {
         self.connectFailed(slot);
         return;
     }
-    peer.last_activity = self.clock.now();
+    self.peer_times[slot].last_activity = self.clock.now();
 
     // Guard: if the peer is not in connecting state, this is a stale connect CQE
     // from a slot that was reused while a previous connect was still in-flight.

@@ -157,3 +157,26 @@ All 56 files matched. Median peaks moved by less than 1 MiB per side.
 The repeat uTP ranges overlap at 78–102 and 49–105 MiB/s. A small change
 in either direction remains possible. See `src/torrent/piece_tracker.zig:253,365`
 and `src/bench/main.zig:275`.
+
+## 8. Peer timers
+
+Move the two authoritative timestamps into a dense array indexed by
+stable peer slot. Clear them on reuse. Most checks can skip the rest of
+the peer. On this 64-bit target the peer shrinks from 2,160 to 2,144 bytes,
+with 16 bytes per slot in one new allocation. Five passes over 4,096
+shuffled peers with eight expired requests per scan took 188.4 → 38.8 µs
+per scan, same timeout checksum. No material change to total bytes.
+179 focused tests passed. See `src/io/types.zig:98`,
+`src/io/peer_policy.zig:1316` and `src/io/event_loop.zig:4004`.
+
+| Transport, 8 each | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP, CPUs 0–3 | 859 → 336 | 0.130 → 0.180 |
+| uTP, CPUs 0–3 | 89.7 → 46.7 | 0.965 → 1.140 |
+| TCP, CPUs 4–7 | 253 → 203 | 0.185 → 0.200 |
+| uTP, CPUs 4–7 | 58.1 → 51.1 | 1.285 → 1.380 |
+
+During the first run the allocator trace ran on other cores partway
+through the comparison. Host load varied sharply even after pinning.
+All 64 payloads matched. Repeat with one transfer at a time alternating
+binaries on the same fixture before deciding whether to keep it.

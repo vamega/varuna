@@ -447,7 +447,7 @@ fn checkOutboundUtpConnect(self: anytype, utp_slot: u16, mgr: *utp_mgr.UtpManage
     // uTP handshake complete -- connection is established.
     self.endHalfOpen(peer);
     peer.state = .handshake_send;
-    peer.last_activity = self.clock.now();
+    self.peer_times[peer_slot].last_activity = self.clock.now();
 
     log.info("outbound uTP connection established to {f}", .{peer.address});
 
@@ -629,9 +629,9 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
             .transport = .utp,
             .utp_slot = utp_slot,
             .address = remote_addr,
-            // Without it, a peer that says nothing keeps its slot for ever.
-            .last_activity = self.clock.now(),
         };
+        // Without it, a peer that says nothing keeps its slot for ever.
+        self.peer_times[peer_slot].last_activity = self.clock.now();
         self.peer_count += 1;
         self.markActivePeer(peer_slot);
 
@@ -662,7 +662,7 @@ fn deliverUtpData(self: anytype, utp_slot: u16, utp_generation: u32, data: []con
     };
     const peer = &self.peers[peer_slot];
     const generation = self.slot_generations[peer_slot];
-    peer.last_activity = self.clock.now();
+    self.peer_times[peer_slot].last_activity = self.clock.now();
 
     var rest = data;
     // A message may end the connection, or replace it by a new one.

@@ -396,8 +396,8 @@
     .{
         .name = "request-timeout-dead",
         .file = "src/io/peer_policy.zig",
-        .old = "now - peer.request_started_at > request_timeout_secs)",
-        .new = "now - peer.request_started_at > request_timeout_secs * 100000)",
+        .old = "now - times.request_started_at > request_timeout_secs)",
+        .new = "now - times.request_started_at > request_timeout_secs * 100000)",
     },
     .{
         .name = "unchoke-slowest",
@@ -2202,14 +2202,14 @@
     .{
         .name = "silent-utp-peer-keeps-slot",
         .file = "src/io/utp_handler.zig",
-        .old = "            .address = remote_addr,\n            // Without it, a peer that says nothing keeps its slot for ever.\n            .last_activity = self.clock.now(),",
-        .new = "            .address = remote_addr,",
+        .old = "        // Without it, a peer that says nothing keeps its slot for ever.\n        self.peer_times[peer_slot].last_activity = self.clock.now();",
+        .new = "",
     },
     .{
         .name = "dialed-in-peer-owes-for-ever",
         .file = "src/io/peer_policy.zig",
-        .old = "peer.inflight_requests > 0 and\n            peer.request_started_at > 0",
-        .new = "peer.inflight_requests > 0 and peer.mode != .inbound and\n            peer.request_started_at > 0",
+        .old = "peer.inflight_requests > 0 and\n            times.request_started_at > 0",
+        .new = "peer.inflight_requests > 0 and peer.mode != .inbound and\n            times.request_started_at > 0",
     },
     .{
         .name = "sequential-skips-for-good",
@@ -4093,6 +4093,12 @@
         .name = "rarest-mask-ignores-hash",
         .file = "src/torrent/piece_tracker.zig",
         .old = "if (self.checkable) |checkable| mask &= maskByte(checkable, byte);",
+        .new = "",
+    },
+    .{
+        .name = "peer-timers-survive-slot-reuse",
+        .file = "src/io/event_loop.zig",
+        .old = "self.peer_times[i] = .{};",
         .new = "",
     },
 }

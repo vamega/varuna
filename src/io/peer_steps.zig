@@ -98,7 +98,7 @@ fn continueHeader(self: anytype, slot: u16) void {
     const msg_len = std.mem.readInt(u32, &peer.header_buf, .big);
     if (msg_len == 0) {
         // Keep-alive -- peer is alive
-        peer.last_activity = self.clock.now();
+        self.peer_times[slot].last_activity = self.clock.now();
         peer.header_offset = 0;
         return receiveMore(self, slot);
     }

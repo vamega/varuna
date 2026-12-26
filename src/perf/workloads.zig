@@ -173,6 +173,9 @@ fn runPeerScan(
     const active_stride = @max(config.scale, 1);
     const peers = try allocator.alloc(Peer, max_peers);
     defer allocator.free(peers);
+    const times = try allocator.alloc(varuna.io.types.PeerTimes, max_peers);
+    defer allocator.free(times);
+    @memset(times, .{});
     var active_slots = std.ArrayList(u16).empty;
     defer active_slots.deinit(allocator);
 
@@ -185,7 +188,7 @@ fn runPeerScan(
         peer.peer_interested = (idx & 1) == 0;
         peer.am_choking = (idx & 3) == 0;
         peer.send_pending = (idx & 7) == 0;
-        peer.last_activity = Clock.realClock().now() - @as(i64, @intCast(idx % 90));
+        times[idx].last_activity = Clock.realClock().now() - @as(i64, @intCast(idx % 90));
         peer.bytes_downloaded_from = idx *% 4096;
         peer.bytes_uploaded_to = idx *% 2048;
         peer.current_dl_speed = idx *% 13;
@@ -203,7 +206,7 @@ fn runPeerScan(
             const peer = &peers[slot];
             if (peer.state == .free or peer.state == .disconnecting) continue;
             if (peer.mode == .inbound) continue;
-            if (peer.last_activity != 0 and (Clock.realClock().now() - peer.last_activity) > 60) {
+            if (times[slot].last_activity != 0 and (Clock.realClock().now() - times[slot].last_activity) > 60) {
                 timeout_count += 1;
             }
         }

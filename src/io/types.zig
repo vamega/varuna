@@ -95,6 +95,15 @@ pub const next_header_len = 4;
 /// Longer messages take a buffer of `message_buffers`.
 pub const small_body_len = 16;
 
+/// The timer passes look at this dense array before touching a peer.
+/// Indexed by the same stable slot and reset whenever that slot is reused.
+pub const PeerTimes = struct {
+    last_activity: i64 = 0,
+    /// Monotonic seconds when this peer last entered a non-empty request
+    /// queue, or when the last PIECE response refreshed that queue.
+    request_started_at: i64 = 0,
+};
+
 pub const Peer = struct {
     fd: posix.fd_t = -1,
     state: PeerState = .free,
@@ -147,7 +156,6 @@ pub const Peer = struct {
     has_peer_id: bool = false,
 
     // Timing and stats
-    last_activity: i64 = 0,
     bytes_downloaded_from: u64 = 0, // bytes we received from this peer
     bytes_uploaded_to: u64 = 0, // bytes we sent to this peer
 
@@ -175,9 +183,6 @@ pub const Peer = struct {
     /// Last request queue target used by the peer policy. Exposed in diagnostics
     /// so real-swarm runs can tell whether uTP is request-starved.
     request_target_depth: u32 = 0,
-    /// Monotonic seconds when this peer last entered a non-empty request
-    /// queue, or when the last PIECE response refreshed that queue.
-    request_started_at: i64 = 0,
     /// Monotonic seconds when this peer last sent us a PIECE block.
     last_piece_received_at: i64 = 0,
 

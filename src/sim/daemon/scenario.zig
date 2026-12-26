@@ -1689,7 +1689,7 @@ pub const Run = struct {
             var just_dialed: usize = 0;
             for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free) {
                 just_dialed += @intFromBool(peer.mode == .inbound and peer.transport == .tcp);
-                if (p.event_loop.clock.now() - peer.last_activity > 120) w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
+                if (p.event_loop.clock.now() - p.event_loop.peer_times[slot].last_activity > 120) w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
             };
             if (p.event_loop.utp_manager) |m| for (0..m.connections.len) |i| {
                 const socket = m.getSocket(@intCast(i)) orelse continue;

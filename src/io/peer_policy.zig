@@ -293,7 +293,7 @@ pub fn startPieceDownload(self: anytype, slot: u16, piece_index: u32) !void {
     peer.pipeline_sent = 0;
     peer.inflight_requests = 0;
     peer.request_target_depth = 0;
-    peer.request_started_at = 0;
+    self.peer_times[slot].request_started_at = 0;
     peer.last_piece_received_at = 0;
 
     tryFillPipeline(self, slot) catch {
@@ -319,7 +319,7 @@ pub fn joinPieceDownload(self: anytype, slot: u16, dp: *DownloadingPiece) !void 
     peer.pipeline_sent = 0;
     peer.inflight_requests = 0;
     peer.request_target_depth = 0;
-    peer.request_started_at = 0;
+    self.peer_times[slot].request_started_at = 0;
     peer.last_piece_received_at = 0;
 
     tryFillPipeline(self, slot) catch {
@@ -548,12 +548,13 @@ fn requestPrefetchPieceCount(peer: *const Peer) usize {
     return prefetch_piece_count;
 }
 
-fn markRequestQueueStarted(self: anytype, peer: *Peer) void {
+fn markRequestQueueStarted(self: anytype, slot: u16) void {
+    const peer = &self.peers[slot];
     if (peer.inflight_requests != 0) return;
     if (comptime @hasField(@TypeOf(self.*), "clock")) {
-        peer.request_started_at = self.clock.now();
+        self.peer_times[slot].request_started_at = self.clock.now();
     } else {
-        peer.request_started_at = 1;
+        self.peer_times[slot].request_started_at = 1;
     }
 }
 
@@ -825,7 +826,7 @@ pub fn settleRequests(self: anytype, dp: *const DownloadingPiece, asked: [2]?u16
         const debtor = maybe orelse continue;
         const peer = &self.peers[debtor];
         peer.inflight_requests -|= 1;
-        if (peer.inflight_requests == 0) peer.request_started_at = 0;
+        if (peer.inflight_requests == 0) self.peer_times[debtor].request_started_at = 0;
         if (debtor == slot) continue;
         // Nothing else may tell it to go on.
         self.refill_needed = true;
@@ -859,7 +860,7 @@ fn submitPipelineRequests(
     if (peer.transport == .utp) {
         if (comptime !@hasField(@TypeOf(self.*), "utp_manager")) return error.NoUtpManager;
         utp_handler.utpSendData(self, slot, buf) catch return releaseUnsentRequests(self, slot, buf);
-        markRequestQueueStarted(self, peer);
+        markRequestQueueStarted(self, slot);
         peer.pipeline_sent += p1;
         for (prefetch_counts, 0..) |count, idx| {
             addPrefetchPipelineSent(peer, idx, count);
@@ -873,7 +874,7 @@ fn submitPipelineRequests(
     const ps = self.trackPendingSendCopy(slot, send_id, buf) catch return releaseUnsentRequests(self, slot, buf);
 
     self.submitPendingSend(ps);
-    markRequestQueueStarted(self, peer);
+    markRequestQueueStarted(self, slot);
     peer.pipeline_sent += p1;
     for (prefetch_counts, 0..) |count, idx| {
         addPrefetchPipelineSent(peer, idx, count);
@@ -1318,14 +1319,17 @@ pub fn checkPeerTimeouts(self: anytype) void {
     defer to_remove.deinit(self.allocator);
 
     for (self.active_peer_slots.items) |slot| {
+        const times = self.peer_times[slot];
+        if (times.last_activity == 0) continue;
+        if (now - times.last_activity <= @min(peer_handshake_timeout_secs, peer_timeout_secs) and
+            (times.request_started_at == 0 or now - times.request_started_at <= request_timeout_secs)) continue;
         const peer = &self.peers[slot];
         if (peer.state == .free or peer.state == .disconnecting) continue;
-        if (peer.last_activity == 0) continue;
 
         if ((peer.state == .active_recv_header or peer.state == .active_recv_body) and
             peer.inflight_requests > 0 and
-            peer.request_started_at > 0 and
-            now - peer.request_started_at > request_timeout_secs)
+            times.request_started_at > 0 and
+            now - times.request_started_at > request_timeout_secs)
         {
             to_remove.append(self.allocator, slot) catch break;
             continue;
@@ -1337,7 +1341,7 @@ pub fn checkPeerTimeouts(self: anytype) void {
             else => peer_handshake_timeout_secs,
         };
 
-        if (now - peer.last_activity > timeout_secs) {
+        if (now - times.last_activity > timeout_secs) {
             to_remove.append(self.allocator, slot) catch break;
         }
     }
@@ -1352,24 +1356,23 @@ const keepalive_interval_secs: i64 = 90; // send keep-alive if we've been quiet 
 pub fn sendKeepAlives(self: anytype) void {
     const now = self.clock.now();
     for (self.active_peer_slots.items) |slot| {
+        const times = &self.peer_times[slot];
+        if (times.last_activity == 0 or now - times.last_activity <= keepalive_interval_secs) continue;
         const peer = &self.peers[slot];
         if (peer.state != .active_recv_header and peer.state != .active_recv_body) continue;
         if (peer.send_pending) continue;
-        if (peer.last_activity == 0) continue;
 
-        if (now - peer.last_activity > keepalive_interval_secs) {
-            // BEP 3 keep-alive: 4 zero bytes (length-prefix only, no message ID)
-            if (peer.transport == .utp) {
-                var keepalive = [_]u8{ 0, 0, 0, 0 };
-                utp_handler.utpSendData(self, slot, &keepalive) catch continue;
-            } else {
-                var keepalive = [_]u8{ 0, 0, 0, 0 };
-                const send_id = self.nextSendId();
-                const ps = self.trackPendingSendCopy(slot, send_id, &keepalive) catch continue;
-                self.submitPendingSend(ps);
-            }
-            peer.last_activity = now;
+        // BEP 3 keep-alive: 4 zero bytes (length-prefix only, no message ID)
+        if (peer.transport == .utp) {
+            var keepalive = [_]u8{ 0, 0, 0, 0 };
+            utp_handler.utpSendData(self, slot, &keepalive) catch continue;
+        } else {
+            var keepalive = [_]u8{ 0, 0, 0, 0 };
+            const send_id = self.nextSendId();
+            const ps = self.trackPendingSendCopy(slot, send_id, &keepalive) catch continue;
+            self.submitPendingSend(ps);
         }
+        times.last_activity = now;
     }
 }
 
@@ -1924,6 +1927,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         smart_ban: ?*SmartBan = null,
         allocator: std.mem.Allocator,
         peers: []Peer,
+        peer_times: [1]@import("types.zig").PeerTimes = .{.{}},
         downloading_pieces: dp_mod.DownloadingPieceMap = .{},
         download_budget: @import("transfer_memory.zig").DownloadBudget = .{},
         torrent_context: FakeTorrentContext,
@@ -2175,7 +2179,7 @@ test "recalculateUnchokes unchokes top peers by download speed" {
         peer.peer_interested = true;
         peer.am_choking = true;
         peer.current_dl_speed = speed;
-        peer.last_activity = el.clock.now();
+        el.peer_times[slot].last_activity = el.clock.now();
         el.markActivePeer(slot);
     }
 
@@ -2210,7 +2214,7 @@ test "recalculateUnchokes uses upload speed in seed mode" {
         peer.peer_interested = true;
         peer.am_choking = true;
         peer.current_ul_speed = speed;
-        peer.last_activity = el.clock.now();
+        el.peer_times[slot].last_activity = el.clock.now();
         el.markActivePeer(slot);
     }
 
@@ -2281,7 +2285,7 @@ test "checkPeerTimeouts removes inactive download peers" {
     // Peer 0: download mode, last activity is old (should be timed out)
     el.peers[0].state = .active_recv_header;
     el.peers[0].mode = .outbound;
-    el.peers[0].last_activity = el.clock.now() - (peer_timeout_secs + 10);
+    el.peer_times[0].last_activity = el.clock.now() - (peer_timeout_secs + 10);
     el.peer_count = 1;
     el.markActivePeer(0);
 
@@ -2298,9 +2302,9 @@ test "checkPeerTimeouts removes download peers with stalled requests" {
 
     el.peers[0].state = .active_recv_header;
     el.peers[0].mode = .outbound;
-    el.peers[0].last_activity = el.clock.now();
+    el.peer_times[0].last_activity = el.clock.now();
     el.peers[0].inflight_requests = 8;
-    el.peers[0].request_started_at = el.clock.now() - (request_timeout_secs + 1);
+    el.peer_times[0].request_started_at = el.clock.now() - (request_timeout_secs + 1);
     el.peer_count = 1;
     el.markActivePeer(0);
 
@@ -2316,9 +2320,9 @@ test "checkPeerTimeouts removes a peer that dialed us and owes us blocks" {
 
     el.peers[0].state = .active_recv_header;
     el.peers[0].mode = .inbound;
-    el.peers[0].last_activity = el.clock.now();
+    el.peer_times[0].last_activity = el.clock.now();
     el.peers[0].inflight_requests = 1;
-    el.peers[0].request_started_at = el.clock.now() - (request_timeout_secs + 1);
+    el.peer_times[0].request_started_at = el.clock.now() - (request_timeout_secs + 1);
     el.peer_count = 1;
     el.markActivePeer(0);
 
@@ -2333,7 +2337,7 @@ test "checkPeerTimeouts removes a peer that dialed us and says nothing" {
 
     el.peers[0].state = .inbound_handshake_recv;
     el.peers[0].mode = .inbound;
-    el.peers[0].last_activity = el.clock.now() - (peer_handshake_timeout_secs + 1);
+    el.peer_times[0].last_activity = el.clock.now() - (peer_handshake_timeout_secs + 1);
     el.peer_count = 1;
     el.markActivePeer(0);
 
@@ -2390,9 +2394,9 @@ test "checkPeerTimeouts keeps peers with recent request progress" {
 
     el.peers[0].state = .active_recv_header;
     el.peers[0].mode = .outbound;
-    el.peers[0].last_activity = el.clock.now();
+    el.peer_times[0].last_activity = el.clock.now();
     el.peers[0].inflight_requests = 8;
-    el.peers[0].request_started_at = el.clock.now() - 5;
+    el.peer_times[0].request_started_at = el.clock.now() - 5;
     el.peer_count = 1;
     el.markActivePeer(0);
 
@@ -2409,7 +2413,7 @@ test "checkPeerTimeouts does not remove seed mode peers" {
     // Peer 0: seed mode, last activity is old -- should NOT be timed out
     el.peers[0].state = .active_recv_header;
     el.peers[0].mode = .inbound;
-    el.peers[0].last_activity = el.clock.now() - (peer_timeout_secs + 100);
+    el.peer_times[0].last_activity = el.clock.now() - (peer_timeout_secs + 100);
     el.peer_count = 1;
     el.markActivePeer(0);
 
@@ -2427,7 +2431,7 @@ test "checkPeerTimeouts does not remove recently active peers" {
     // Peer 0: download mode, recently active -- should NOT be timed out
     el.peers[0].state = .active_recv_header;
     el.peers[0].mode = .outbound;
-    el.peers[0].last_activity = el.clock.now() - 5; // 5 seconds ago
+    el.peer_times[0].last_activity = el.clock.now() - 5; // 5 seconds ago
     el.peer_count = 1;
     el.markActivePeer(0);
 
@@ -2444,12 +2448,12 @@ test "checkPeerTimeouts skips free and disconnecting peers" {
     // Peer 0: free state with old timestamp -- should be skipped
     el.peers[0].state = .free;
     el.peers[0].mode = .outbound;
-    el.peers[0].last_activity = el.clock.now() - (peer_timeout_secs + 100);
+    el.peer_times[0].last_activity = el.clock.now() - (peer_timeout_secs + 100);
 
     // Peer 1: disconnecting state with old timestamp -- should be skipped
     el.peers[1].state = .disconnecting;
     el.peers[1].mode = .outbound;
-    el.peers[1].last_activity = el.clock.now() - (peer_timeout_secs + 100);
+    el.peer_times[1].last_activity = el.clock.now() - (peer_timeout_secs + 100);
     el.markActivePeer(1);
 
     // These should not crash or remove anything
@@ -2470,7 +2474,7 @@ test "sendKeepAlives queues send for quiet peer" {
     peer.mode = .outbound;
     peer.send_pending = false;
     // Set last_activity well beyond the keepalive interval
-    peer.last_activity = el.clock.now() - (keepalive_interval_secs + 10);
+    el.peer_times[slot].last_activity = el.clock.now() - (keepalive_interval_secs + 10);
     const fds = posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch return error.SkipZigTest;
     peer.fd = fds[0];
     defer posix.close(fds[1]);
@@ -2485,7 +2489,7 @@ test "sendKeepAlives queues send for quiet peer" {
     if (peer.send_pending) {
         // Verify last_activity was updated to approximately now
         const now = el.clock.now();
-        try std.testing.expect(now - peer.last_activity < 5);
+        try std.testing.expect(now - el.peer_times[slot].last_activity < 5);
     }
 }
 
@@ -2498,15 +2502,15 @@ test "sendKeepAlives skips peer with recent activity" {
     peer.state = .active_recv_header;
     peer.mode = .outbound;
     peer.send_pending = false;
-    peer.last_activity = el.clock.now() - 10; // only 10 seconds ago, well within interval
+    el.peer_times[slot].last_activity = el.clock.now() - 10; // only 10 seconds ago, well within interval
     peer.fd = -1;
     el.markActivePeer(slot);
 
-    const original_activity = peer.last_activity;
+    const original_activity = el.peer_times[slot].last_activity;
     sendKeepAlives(&el);
 
     // Should not have touched this peer -- activity timestamp unchanged
-    try std.testing.expectEqual(original_activity, peer.last_activity);
+    try std.testing.expectEqual(original_activity, el.peer_times[slot].last_activity);
     try std.testing.expectEqual(false, peer.send_pending);
 }
 
@@ -2519,15 +2523,15 @@ test "sendKeepAlives skips peer with send already pending" {
     peer.state = .active_recv_header;
     peer.mode = .outbound;
     peer.send_pending = true; // already has a send in flight
-    peer.last_activity = el.clock.now() - (keepalive_interval_secs + 10);
+    el.peer_times[slot].last_activity = el.clock.now() - (keepalive_interval_secs + 10);
     peer.fd = -1;
     el.markActivePeer(slot);
 
-    const original_activity = peer.last_activity;
+    const original_activity = el.peer_times[slot].last_activity;
     sendKeepAlives(&el);
 
     // Should not modify anything since send_pending is already true
-    try std.testing.expectEqual(original_activity, peer.last_activity);
+    try std.testing.expectEqual(original_activity, el.peer_times[slot].last_activity);
 }
 
 test "sendKeepAlives skips non-active peers" {
@@ -2540,14 +2544,14 @@ test "sendKeepAlives skips non-active peers" {
     peer.state = .handshake_send;
     peer.mode = .outbound;
     peer.send_pending = false;
-    peer.last_activity = el.clock.now() - (keepalive_interval_secs + 10);
+    el.peer_times[slot].last_activity = el.clock.now() - (keepalive_interval_secs + 10);
     peer.fd = -1;
     el.markActivePeer(slot);
 
-    const original_activity = peer.last_activity;
+    const original_activity = el.peer_times[slot].last_activity;
     sendKeepAlives(&el);
 
-    try std.testing.expectEqual(original_activity, peer.last_activity);
+    try std.testing.expectEqual(original_activity, el.peer_times[slot].last_activity);
     try std.testing.expectEqual(false, peer.send_pending);
 }
 
@@ -2867,4 +2871,14 @@ test "piece holders overflow safely and ignore a reused slot" {
     defer el.peers[6].downloading_piece = null;
     detachAllPeersExcept(&el, dp, 1);
     try std.testing.expect(el.peers[6].downloading_piece == null);
+}
+
+test "reusing a peer slot clears both timer deadlines" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    el.peer_times[0] = .{ .last_activity = 42, .request_started_at = 15 };
+    const slot = el.allocSlot().?;
+    try std.testing.expectEqual(0, slot);
+    try std.testing.expectEqual(0, el.peer_times[slot].last_activity);
+    try std.testing.expectEqual(0, el.peer_times[slot].request_started_at);
 }

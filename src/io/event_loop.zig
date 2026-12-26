@@ -239,6 +239,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         io: IO,
         allocator: std.mem.Allocator,
         peers: []Peer,
+        peer_times: []types.PeerTimes,
         peer_count: u16 = 0,
         running: bool = true,
         clock: Clock = .real,
@@ -560,7 +561,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// or `SimIO.init(allocator, .{...})` for sim tests.
         pub fn initBareWithIO(allocator: std.mem.Allocator, io: IO, hasher_threads: u32) !@This() {
             const peers = try allocator.alloc(Peer, max_peers);
+            errdefer allocator.free(peers);
             @memset(peers, Peer{});
+            const peer_times = try allocator.alloc(types.PeerTimes, max_peers);
+            errdefer allocator.free(peer_times);
+            @memset(peer_times, .{});
 
             const hasher = if (hasher_threads > 0)
                 Hasher.realInit(allocator, hasher_threads) catch null
@@ -571,6 +576,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .io = io,
                 .allocator = allocator,
                 .peers = peers,
+                .peer_times = peer_times,
                 .random = Random.realRandom(),
                 .torrents = try std.ArrayList(?TorrentContext).initCapacity(allocator, default_torrent_capacity),
                 .free_torrent_ids = std.ArrayList(TorrentId).empty,
@@ -899,6 +905,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (peer.mse_initiator) |mi| self.allocator.destroy(mi);
                 if (peer.mse_responder) |mr| self.allocator.destroy(mr);
             }
+            self.allocator.free(self.peer_times);
             self.allocator.free(self.peers);
             self.message_buffers.deinit(self.allocator);
             // Clean up torrent PEX state and web seed managers
@@ -1750,7 +1757,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .address = address_opt orelse net.Address.initIp4(.{ 127, 0, 0, 1 }, 0),
             };
             self.storePeerSwarmHash(peer, selected_hash);
-            peer.last_activity = self.clock.now();
+            self.peer_times[slot].last_activity = self.clock.now();
 
             self.peer_count += 1;
             self.markActivePeer(slot);
@@ -1789,7 +1796,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .address = peer_addr,
             };
             peer.handshake_offset = 0;
-            peer.last_activity = self.clock.now();
+            self.peer_times[slot].last_activity = self.clock.now();
 
             self.peer_count += 1;
             self.markActivePeer(slot);
@@ -3996,7 +4003,10 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn allocSlot(self: *Self) ?u16 {
             for (self.peers, 0..) |*peer, i| {
-                if (peer.state == .free) return @intCast(i);
+                if (peer.state == .free) {
+                    self.peer_times[i] = .{};
+                    return @intCast(i);
+                }
             }
             return null;
         }

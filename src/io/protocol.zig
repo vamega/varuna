@@ -26,7 +26,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
     if (body.len == 0) return;
 
     // Any message from the peer means it's alive
-    peer.last_activity = self.clock.now();
+    self.peer_times[slot].last_activity = self.clock.now();
 
     const id = body[0];
     const payload = body[1..];
@@ -41,7 +41,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
             // Without the fast extension, a choke drops all our requests.
             peer.inflight_requests = 0;
             peer.request_target_depth = 0;
-            peer.request_started_at = 0;
+            self.peer_times[slot].request_started_at = 0;
             peer.pipeline_sent = peer.blocks_received;
             policy.detachPeerFromPrefetchPieces(self, peer);
             // The peer may stay choked for ever, so it leaves its piece to
@@ -187,7 +187,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 const asked = if (piece_dp) |dp| dp.askedPeers(block_index) else .{ null, null };
                 if (piece_dp == null and peer.downloading_piece == null) peer.inflight_requests -|= 1;
                 peer.last_piece_received_at = self.clock.now();
-                peer.request_started_at = if (peer.inflight_requests > 0) peer.last_piece_received_at else 0;
+                self.peer_times[slot].request_started_at = if (peer.inflight_requests > 0) peer.last_piece_received_at else 0;
 
                 if (peer.current_piece != null and peer.current_piece.? == piece_index) {
                     if (peer.downloading_piece) |dp| {
@@ -722,7 +722,7 @@ test "choke clears inflight_requests" {
 
     peer.peer_choking = false;
     peer.inflight_requests = 5;
-    peer.request_started_at = 123;
+    el.peer_times[slot].request_started_at = 123;
     peer.blocks_received = 2;
     peer.pipeline_sent = 7;
 
@@ -732,7 +732,7 @@ test "choke clears inflight_requests" {
     processMessage(&el, slot);
 
     try testing.expectEqual(@as(u32, 0), peer.inflight_requests);
-    try testing.expectEqual(@as(i64, 0), peer.request_started_at);
+    try testing.expectEqual(@as(i64, 0), el.peer_times[slot].request_started_at);
     // pipeline_sent is reset to blocks_received
     try testing.expectEqual(@as(u32, 2), peer.pipeline_sent);
 }

@@ -4175,7 +4175,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 result.deinit(allocator);
             }
 
-            for (el.peers) |*peer| {
+            for (el.peers, el.peer_times) |*peer, times| {
                 if (peer.state == .free) continue;
                 if (peer.torrent_id != tid) continue;
 
@@ -4262,8 +4262,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 for (peer.extra_prefetch_pieces) |prefetch_slot| {
                     prefetch_pipeline_sent += prefetch_slot.pipeline_sent;
                 }
-                const request_age_secs: i64 = if (peer.request_started_at > 0 and now >= peer.request_started_at)
-                    now - peer.request_started_at
+                const request_age_secs: i64 = if (times.request_started_at > 0 and now >= times.request_started_at)
+                    now - times.request_started_at
                 else
                     0;
                 const last_piece_age_secs: i64 = if (peer.last_piece_received_at > 0 and now >= peer.last_piece_received_at)
