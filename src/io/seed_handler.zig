@@ -53,19 +53,18 @@ fn queuePieceBlockResponse(
 }
 
 fn deferCachedPieceBuffer(self: anytype, piece_buffer: *PieceBuffer) void {
-    self.deferred_piece_buffers.append(self.allocator, .{
-        .piece_buffer = piece_buffer,
-    }) catch {
-        // Keep the old buffer alive if we can't queue it for deferred release.
-        // This avoids invalidating queued response slices before the next flush.
-    };
+    // Queued responses can borrow the cache until the next flush. Link the
+    // old owner in place so memory pressure cannot lose the release.
+    piece_buffer.next_free = self.deferred_piece_buffers;
+    self.deferred_piece_buffers = piece_buffer;
 }
 
 fn releaseDeferredPieceBuffers(self: anytype) void {
-    for (self.deferred_piece_buffers.items) |piece_buf| {
-        self.releasePieceBuffer(piece_buf.piece_buffer);
+    while (self.deferred_piece_buffers) |piece_buf| {
+        self.deferred_piece_buffers = piece_buf.next_free;
+        piece_buf.next_free = null;
+        self.releasePieceBuffer(piece_buf);
     }
-    self.deferred_piece_buffers.clearRetainingCapacity();
 }
 
 fn createPlaintextBatchSendState(
@@ -835,4 +834,19 @@ test "upload waits for the last send reference to release its buffer" {
     el.releasePieceBuffer(buf);
     try std.testing.expect(hasUploadRoom(&el, 0, request));
     try std.testing.expectEqual(0, el.piece_buffer_pool.live_bytes);
+}
+
+test "deferred cache release visits every displaced piece" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{}), 0);
+    defer el.deinit();
+    const first = try el.createPieceBuffer(1024);
+    const second = try el.createPieceBuffer(1024);
+    deferCachedPieceBuffer(&el, first);
+    deferCachedPieceBuffer(&el, second);
+    try std.testing.expectEqual(first, second.next_free.?);
+    releaseDeferredPieceBuffers(&el);
+    try std.testing.expectEqual(@as(?*PieceBuffer, null), el.deferred_piece_buffers);
+    try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.live_bytes);
 }

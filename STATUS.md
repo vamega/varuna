@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Async memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md) identified peer removal and cache release failures under allocation pressure.
+
 - [Complete transfer memory and locality work](progress-reports/2026-12-26-transfer-completion.md). All selected changes and experiments are merged and full verification passed.
 
 - [Measure kernel send zero-copy for TCP piece batches](progress-reports/2026-12-26-sendmsg-zc.md). A send zero-copy trial copied every sampled send and substantially reduced loopback throughput.

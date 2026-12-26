@@ -15,6 +15,10 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Make torrent teardown and deferred cache release independent of allocations
+
+Scan fixed peer slots during torrent removal, since an earlier allocation failure can leave the optional membership index incomplete. Link displaced seed cache buffers through their existing wrappers until queued responses release them. See the [memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md).
+
 ### 2026-12-26 Measure kernel send zero-copy for TCP piece batches
 
 Keep regular io_uring sendmsg for TCP piece batches. The SENDMSG_ZC loopback experiment copied every sampled send and reduced throughput by 57.5 percent while using 15.7 percent more CPU. Preserve the patch for a physical NIC trial. See the [report](progress-reports/2026-12-26-sendmsg-zc.md).

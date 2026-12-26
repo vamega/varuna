@@ -201,10 +201,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             slot_generation: u16 = 0,
         };
 
-        const DeferredPieceBuffer = struct {
-            piece_buffer: *PieceBuffer,
-        };
-
         /// Tracks an async piece read for seed mode.
         /// For multi-span pieces, multiple io_uring reads are submitted.
         /// When all reads complete, the piece response is sent.
@@ -446,7 +442,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         // Queued piece block responses (batched per tick, flushed after CQE dispatch)
         queued_responses: std.ArrayList(QueuedBlockResponse),
-        deferred_piece_buffers: std.ArrayList(DeferredPieceBuffer),
+        deferred_piece_buffers: ?*PieceBuffer = null,
 
         // Connection limits. Those of metadata fetches count too, but a fetch that has
         // none may always open one.
@@ -608,7 +604,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .small_send_pool = try SmallSendPool.init(allocator, small_send_slots, small_send_capacity),
                 .pending_reads = std.ArrayList(PendingPieceRead).empty,
                 .queued_responses = try std.ArrayList(QueuedBlockResponse).initCapacity(allocator, 256),
-                .deferred_piece_buffers = std.ArrayList(DeferredPieceBuffer).empty,
                 .announce_results = std.ArrayList(AnnounceResult).empty,
                 .idle_peers = std.ArrayList(u16).empty,
                 .active_peer_slots = std.ArrayList(u16).empty,
@@ -882,10 +877,11 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             self.pending_reads.deinit(self.allocator);
             self.read_followers.deinit(self.allocator);
-            for (self.deferred_piece_buffers.items) |piece_buf| {
-                self.releasePieceBuffer(piece_buf.piece_buffer);
+            while (self.deferred_piece_buffers) |piece_buf| {
+                self.deferred_piece_buffers = piece_buf.next_free;
+                piece_buf.next_free = null;
+                self.releasePieceBuffer(piece_buf);
             }
-            self.deferred_piece_buffers.deinit(self.allocator);
             self.piece_buffer_pool.deinit(self.allocator);
             if (self.huge_page_cache) |*hpc| hpc.deinit();
             self.queued_responses.deinit(self.allocator);
@@ -1266,16 +1262,12 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             web_seed_handler.cancelTorrent(self, torrent_id);
 
-            // Disconnect all peers for this torrent
-            var to_remove = std.ArrayList(u16).empty;
-            defer to_remove.deinit(self.allocator);
-
-            if (self.getTorrentContext(torrent_id)) |tc| {
-                for (tc.peer_slots.items) |slot| {
-                    to_remove.append(self.allocator, slot) catch break;
-                }
+            // Membership indexing can fail under allocation pressure. Scan
+            // the fixed peer array so teardown never misses an attached peer.
+            for (self.peers, 0..) |*peer, i| {
+                if (peer.state == .free or peer.state == .disconnecting) continue;
+                if (peer.torrent_id == torrent_id) self.removePeer(@intCast(i));
             }
-            for (to_remove.items) |slot| self.removePeer(slot);
             self.discardDownloadingPieces(torrent_id);
             // Clean up PEX state
             if (self.getTorrentContext(torrent_id)) |tc| {
@@ -4531,6 +4523,33 @@ test "peer and torrent membership indices stay consistent across swap-remove" {
     try std.testing.expectEqual(@as(?u32, 0), tc1.torrent_peer_list_index);
     try std.testing.expectEqual(@as(usize, 1), el.torrents_with_peers.items.len);
     try std.testing.expectEqual(tid1, el.torrents_with_peers.items[0]);
+}
+
+test "removing a torrent closes peers omitted from its membership index" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+    defer el.deinit();
+    const tid = try el.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = @splat(91),
+        .peer_id = @splat(72),
+    });
+    const dp = try dp_mod.createDownloadingPiece(allocator, 0, tid, 16384, 1);
+    try el.downloading_pieces.put(allocator, .{ .torrent_id = tid, .piece_index = 0 }, dp);
+    dp.peer_count = 1;
+    const peer = &el.peers[0];
+    peer.state = .active_recv_header;
+    peer.torrent_id = tid;
+    peer.current_piece = 0;
+    peer.downloading_piece = dp;
+    peer.piece_buf = dp.buf;
+    el.peer_count = 1;
+    // attachPeerToTorrent can fail to append under allocation pressure.
+    try std.testing.expectEqual(@as(usize, 0), el.getTorrentContext(tid).?.peer_slots.items.len);
+    el.removeTorrent(tid);
+    try std.testing.expectEqual(PeerState.free, peer.state);
+    try std.testing.expectEqual(@as(usize, 0), el.downloading_pieces.count());
 }
 
 test "selectTransport always returns tcp when outgoing utp disabled" {

@@ -3,6 +3,18 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "deferred-cache-forgets-old-owner",
+        .file = "src/io/seed_handler.zig",
+        .old = "piece_buffer.next_free = self.deferred_piece_buffers;",
+        .new = "piece_buffer.next_free = null;",
+    },
+    .{
+        .name = "remove-torrent-index-only",
+        .file = "src/io/event_loop.zig",
+        .old = "            for (self.peers, 0..) |*peer, i| {",
+        .new = "            for (self.peers[0..0], 0..) |*peer, i| {",
+    },
+    .{
         .name = "recheck-cancel-after-hasher",
         .file = "src/io/event_loop.zig",
         .old = "self.cancelAllRechecks();\n            if (self.start_workers)",
