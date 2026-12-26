@@ -54,7 +54,7 @@ pub const UtpPacketPool = struct {
         ptr: [*]u8,
         next_free: usize,
         class: u8,
-        in_use: bool = false,
+        refs: u8 = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator, config: PoolConfig) !UtpPacketPool {
@@ -99,7 +99,7 @@ pub const UtpPacketPool = struct {
         var slot = &self.slots.items[slot_index];
         self.free_heads[class] = if (slot.next_free == none) null else slot.next_free;
         const capacity = self.classCapacity(class);
-        slot.in_use = true;
+        slot.refs = 1;
         self.used_bytes += capacity;
         if (class == mtu_class) self.mtu_used += capacity;
         return .{
@@ -110,11 +110,23 @@ pub const UtpPacketPool = struct {
         };
     }
 
+    /// The event loop owns both the send and the retransmission window.
+    pub fn retainSend(self: *UtpPacketPool, handle: UtpPacketHandle) void {
+        const slot = &self.slots.items[handle.slot_index];
+        std.debug.assert(slot.refs == 1);
+        slot.refs += 1;
+    }
+
+    pub fn isShared(self: *const UtpPacketPool, handle: UtpPacketHandle) bool {
+        return self.slots.items[handle.slot_index].refs > 1;
+    }
+
     pub fn free(self: *UtpPacketPool, handle: UtpPacketHandle) void {
         if (handle.slot_index >= self.slots.items.len) return;
         var slot = &self.slots.items[handle.slot_index];
-        if (!slot.in_use) return;
-        slot.in_use = false;
+        if (slot.refs == 0) return;
+        slot.refs -= 1;
+        if (slot.refs != 0) return;
         slot.next_free = self.free_heads[slot.class] orelse none;
         self.free_heads[slot.class] = handle.slot_index;
         const capacity = self.classCapacity(slot.class);

@@ -643,9 +643,11 @@ utp-resend-ignores-window	src.root	net.utp.test.after a timeout, the window limi
 utp-resend-lost-in-full-batch	src.root	net.utp_manager.test.manager gives out every packet that is to be sent again
 utp-reset-answers-reset	src.root	net.utp_manager.test.manager does not answer a reset of an unknown connection
 utp-rest-of-packet-lost	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
+utp-rewrites-active-header	src.root	net.utp.test.an active UDP send keeps the datagram immutable through timeout and ACK
 utp-sack-off1	src.root	net.utp.test.incoming selective ACK frees non-contiguous outbound packets
 utp-sack-too-long	tests.properties.all	parsers.test.any uTP packet is survived
 utp-second-loss-not-seen	src.root	net.utp.test.a packet that is lost twice waits for the timeout, though later ones arrive
+utp-send-owns-no-packet	src.root	io.utp_handler.test.uTP retains a detached listener until its last packet completion
 utp-seq-nowrap	src.root	net.utp.test.seqLessThan handles wraparound
 utp-snapshot-shows-wrong-packet	src.root	net.utp.test.a snapshot shows what a stalled connection waits for
 utp-timeout-no-resend	src.root	net.utp.test.timeout marks oldest unacked packet for retransmission

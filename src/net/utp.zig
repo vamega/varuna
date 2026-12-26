@@ -407,7 +407,7 @@ pub const UtpSocket = struct {
         const encoded = hdr.encode();
 
         // Store SYN in outbound buffer for retransmission.
-        try self.bufferOutPacket(self.seq_nr, &encoded, 0, now_us);
+        _ = try self.storePacket(self.seq_nr, &encoded, &.{}, 0, now_us);
 
         self.seq_nr +%= 1;
         self.last_send_time_us = now_us;
@@ -569,11 +569,18 @@ pub const UtpSocket = struct {
     /// createDataPacket with the full datagram (header + payload).
     /// This stores an owned copy so the original buffer can be reused.
     pub fn bufferSentPacket(self: *UtpSocket, seq_nr: u16, datagram: []const u8, payload_len: u16, now_us: u32) !void {
-        try self.bufferOutPacket(seq_nr, datagram, payload_len, now_us);
+        _ = try self.bufferData(seq_nr, datagram, &.{}, payload_len, now_us);
+    }
+
+    /// Build the datagram once in the retransmit window, then lend it
+    /// to the UDP send. Allocation failure must leave the stream intact.
+    pub fn bufferData(self: *UtpSocket, seq_nr: u16, header: []const u8, body: []const u8, payload_len: u16, now_us: u32) !UtpPacketHandle {
+        const handle = try self.storePacket(seq_nr, header, body, payload_len, now_us);
         if (seq_nr == self.seq_nr) {
             self.seq_nr +%= 1;
         }
         self.last_send_time_us = now_us;
+        return handle;
     }
 
     /// Append bytes to the ordered application send queue. Returns the copy in
@@ -633,7 +640,7 @@ pub const UtpSocket = struct {
         };
 
         const encoded = hdr.encode();
-        try self.bufferOutPacket(self.seq_nr, &encoded, 0, now_us);
+        _ = try self.storePacket(self.seq_nr, &encoded, &.{}, 0, now_us);
 
         self.state = .fin_sent;
         self.seq_nr +%= 1;
@@ -809,13 +816,16 @@ pub const UtpSocket = struct {
                 const is_first = pkt.seq_nr == self.out_seq_start;
                 if (!is_first and in_flight > 0 and in_flight + size > window) break;
                 if (pkt.datagram()) |buf| {
+                    // A late completion may still be reading this header.
+                    // Keep the resend pending until the next timer tick.
+                    if (self.packet_pool.?.isShared(pkt.handle.?)) continue;
                     // Refresh mutable header fields before retransmitting so
                     // resent DATA carries current ACK/window state.
                     std.mem.writeInt(u32, buf[4..8], now_us, .big);
                     std.mem.writeInt(u32, buf[8..12], self.timestampDiff(now_us), .big);
                     std.mem.writeInt(u32, buf[12..16], self.advertisedWindow(), .big);
                     std.mem.writeInt(u16, buf[18..20], self.ack_nr, .big);
-                    out[count] = .{ .data = buf, .seq_nr = pkt.seq_nr };
+                    out[count] = .{ .data = buf, .seq_nr = pkt.seq_nr, .handle = pkt.handle.? };
                     pkt.needs_resend = false;
                     pkt.retransmit_count +|= 1;
                     pkt.send_time_us = now_us;
@@ -1037,9 +1047,9 @@ pub const UtpSocket = struct {
     /// Store a packet in the outbound buffer for retransmission.
     /// `header_data` is the encoded header (or full datagram for control packets).
     /// `payload_len` is the length of payload following the header (0 for control).
-    fn bufferOutPacket(self: *UtpSocket, seq_nr: u16, header_data: []const u8, payload_len: u16, now_us: u32) !void {
+    fn storePacket(self: *UtpSocket, seq_nr: u16, header_data: []const u8, body: []const u8, payload_len: u16, now_us: u32) !UtpPacketHandle {
         if (@as(usize, self.outBufCount()) >= max_outbuf) return error.OutboundBufferFull;
-        if (header_data.len > max_datagram) return error.DatagramTooLarge;
+        if (header_data.len > max_datagram or body.len > max_datagram - header_data.len) return error.DatagramTooLarge;
         const alloc = self.allocator orelse return error.NoAllocator;
         const pool = self.packet_pool orelse return error.PacketPoolUnavailable;
         if (self.outBufCount() == 0) {
@@ -1049,19 +1059,21 @@ pub const UtpSocket = struct {
             self.timer_start_us = now_us;
         }
 
-        const handle = try pool.alloc(header_data.len);
+        const handle = try pool.alloc(header_data.len + body.len);
         errdefer pool.free(handle);
-        @memcpy(handle.bytes(), header_data);
+        @memcpy(handle.bytes()[0..header_data.len], header_data);
+        @memcpy(handle.bytes()[header_data.len..], body);
 
         const packet = OutPacket{
             .seq_nr = seq_nr,
             .handle = handle,
-            .packet_len = @intCast(header_data.len),
+            .packet_len = @intCast(handle.len),
             .payload_len = payload_len,
             .send_time_us = now_us,
         };
         try self.out_buf.append(alloc, packet);
         self.may_probe = false;
+        return handle;
     }
 
     fn compactOutBuf(self: *UtpSocket) void {
@@ -1213,6 +1225,7 @@ pub const AckPacket = struct {
 
 /// An entry returned by collectRetransmits -- a packet that needs resending.
 pub const RetransmitEntry = struct {
+    handle: UtpPacketHandle,
     /// Full datagram (header + payload) to re-send over UDP.
     data: []u8,
     seq_nr: u16,
@@ -2852,4 +2865,46 @@ test "uTP drains by cursor and reclaims space on the next append" {
     sock.consumePendingSend(100);
     try std.testing.expectEqual(0, sock.pending_send.items.len);
     try std.testing.expect(!sock.hasPendingSend());
+}
+
+test "an active UDP send keeps the datagram immutable through timeout and ACK" {
+    var pool = try initTestPacketPool();
+    defer pool.deinit();
+    var sock: UtpSocket = .{
+        .allocator = std.testing.allocator,
+        .packet_pool = &pool,
+        .state = .connected,
+        .send_id = 42,
+        .recv_id = 41,
+        .seq_nr = 10,
+        .out_seq_start = 10,
+    };
+    defer sock.deinit();
+    const header = sock.createDataPacket(5, 1_000_000) orelse return error.WindowBlocked;
+    const handle = try sock.bufferData(10, &header, "hello", 5, 1_000_000);
+    pool.retainSend(handle);
+    sock.handleTimeout(1_500_000);
+    var entries: [1]RetransmitEntry = undefined;
+    try std.testing.expectEqual(0, sock.collectRetransmits(&entries, 2_000_000));
+    try std.testing.expectEqualSlices(u8, &header, handle.bytes()[0..Header.size]);
+    try std.testing.expectEqualStrings("hello", handle.bytes()[Header.size..]);
+
+    pool.free(handle);
+    try std.testing.expectEqual(1, sock.collectRetransmits(&entries, 2_000_100));
+    try std.testing.expectEqual(handle.buf.ptr, entries[0].data.ptr);
+    pool.retainSend(entries[0].handle);
+    _ = sock.processPacket(.{
+        .packet_type = .st_state,
+        .extension = .none,
+        .connection_id = 41,
+        .timestamp_us = 2_000_200,
+        .timestamp_diff_us = 100,
+        .wnd_size = 65536,
+        .seq_nr = 1,
+        .ack_nr = 10,
+    }, &.{}, 2_000_300);
+    try std.testing.expectEqual(0, sock.outBufCount());
+    try std.testing.expectEqual(handle.capacity, pool.stats().used_bytes);
+    pool.free(entries[0].handle);
+    try std.testing.expectEqual(0, pool.stats().used_bytes);
 }

@@ -115,6 +115,10 @@ pub fn submitUtpSend(self: anytype, data: []const u8, remote: net.Address) !void
 }
 
 pub fn submit_datagram(self: anytype, data: []const u8, destination: proxy_mod.Destination) !void {
+    return submitPacket(self, data, destination, null);
+}
+
+fn submitPacket(self: anytype, data: []const u8, destination: proxy_mod.Destination, packet: ?utp_mod.UtpPacketHandle) !void {
     if (self.udp_fd < 0) return;
     const relay = if (self.proxy != null) self.proxy_udp.relay orelse return error.ProxyUdpNotReady else null;
     const remote = relay orelse destination.ip;
@@ -123,19 +127,18 @@ pub fn submit_datagram(self: anytype, data: []const u8, destination: proxy_mod.D
     slot.active = true;
     errdefer slot.active = false;
 
-    // Copy data into send buffer
-    const len = @min(data.len, 1500);
-    const header_len = if (relay != null) try proxy_mod.udp_header(&slot.data, destination) else 0;
-    slot.len = header_len + len;
     slot.remote = remote;
-    @memcpy(slot.data[header_len..][0..len], data[0..len]);
-
-    // Set up iovec
-    // Need to cast the const buffer pointer to iovec_const
-    slot.iov[0] = .{
-        .base = @ptrCast(&slot.data),
-        .len = slot.len,
-    };
+    const share = packet != null and relay == null;
+    if (share) {
+        slot.len = data.len;
+        slot.iov[0] = .{ .base = data.ptr, .len = data.len };
+    } else {
+        const len = @min(data.len, 1500);
+        const header_len = if (relay != null) try proxy_mod.udp_header(&slot.data, destination) else 0;
+        slot.len = header_len + len;
+        @memcpy(slot.data[header_len..][0..len], data[0..len]);
+        slot.iov[0] = .{ .base = &slot.data, .len = slot.len };
+    }
 
     slot.original_family = remote.any.family;
 
@@ -159,6 +162,13 @@ pub fn submit_datagram(self: anytype, data: []const u8, destination: proxy_mod.D
         self,
         utpSendCompleteFor(@TypeOf(self.*)),
     );
+    // A failed submission never borrows the packet. ACK and completion
+    // may arrive in either order, even after a listener replacement.
+    if (share) {
+        slot.manager = self.utp_manager.?;
+        slot.packet = packet.?;
+        slot.manager.?.retainSend(slot.packet);
+    }
     self.utp_send_inflight += 1;
     self.utp_send_pending = true;
 }
@@ -217,6 +227,11 @@ fn releaseUtpSendSlot(self: anytype, maybe_slot_idx: ?u16) void {
     if (slot_idx >= self.utp_send_slots.len) return;
     const slot = &self.utp_send_slots[slot_idx];
     if (!slot.active) return;
+    if (slot.manager) |manager| {
+        manager.packet_pool.free(slot.packet);
+        manager.release();
+        slot.manager = null;
+    }
     slot.active = false;
     slot.len = 0;
     if (self.utp_send_inflight > 0) self.utp_send_inflight -= 1;
@@ -251,9 +266,13 @@ fn queueUtpPacket(self: anytype, data: []const u8, remote: net.Address) void {
 
 /// Queue a uTP packet for sending. Submits immediately while send slots are available.
 pub fn utpSendPacket(self: anytype, data: []const u8, remote: net.Address) void {
+    sendPacket(self, data, remote, null);
+}
+
+fn sendPacket(self: anytype, data: []const u8, remote: net.Address, packet: ?utp_mod.UtpPacketHandle) void {
     if (shouldDropUdpPacket(self, remote)) return;
 
-    submitUtpSend(self, data, remote) catch |err| switch (err) {
+    submitPacket(self, data, .{ .ip = remote }, packet) catch |err| switch (err) {
         error.UtpSendSlotsFull => queueUtpPacket(self, data, remote),
         else => {
             rememberUdpSendError(self, err, remote.any.family);
@@ -785,14 +804,8 @@ fn flushUtpPendingData(self: anytype, utp_slot: u16) !void {
         const chunk_len = packet.payload_len;
         const pkt_seq_nr = std.mem.readInt(u16, hdr_bytes[16..18], .big);
 
-        var send_buf: [utp_mod.max_datagram]u8 = undefined;
-        const total = utp_mod.Header.size + chunk_len;
-        @memcpy(send_buf[0..utp_mod.Header.size], &hdr_bytes);
-        @memcpy(send_buf[utp_mod.Header.size..][0..chunk_len], pending[0..chunk_len]);
-
-        try sock.bufferSentPacket(pkt_seq_nr, send_buf[0..total], chunk_len, now_us);
-
-        utpSendPacket(self, send_buf[0..total], remote);
+        const handle = try sock.bufferData(pkt_seq_nr, &hdr_bytes, pending[0..chunk_len], chunk_len, now_us);
+        sendPacket(self, handle.bytes(), remote, handle);
         sock.consumePendingSend(chunk_len);
     }
 }
@@ -889,7 +902,7 @@ pub fn utpTick(self: anytype) void {
         const retransmit_count = mgr.collectRetransmits(now_us, &retransmit_buf);
         if (retransmit_count == 0) break;
         for (retransmit_buf[0..retransmit_count]) |entry| {
-            utpSendPacket(self, entry.data, entry.remote);
+            sendPacket(self, entry.data, entry.remote, entry.handle);
         }
     }
 
@@ -1428,4 +1441,27 @@ test "uTP packet queue keeps the head on backpressure and replaces state per con
     try std.testing.expectEqual(1, state.data[3]);
     try std.testing.expectEqual(2, state.data[4]);
     for (8..16) |i| try std.testing.expectEqual(i, queue.popFront().?.data[3]);
+}
+
+test "uTP retains a detached listener until its last packet completion" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    const manager = el.utp_manager.?;
+    for (&el.utp_send_slots) |*slot| slot.active = false;
+    const packet = try manager.packet_pool.alloc(48);
+    @memset(packet.bytes(), 42);
+    try submitPacket(el, packet.bytes(), .{ .ip = TestClient.remote }, packet);
+    const slot = &el.utp_send_slots[0];
+    try std.testing.expect(slot.active);
+    try std.testing.expectEqual(@intFromPtr(packet.buf.ptr), @intFromPtr(slot.iov[0].base));
+    try std.testing.expectEqual(2, manager.owners);
+    manager.packet_pool.free(packet);
+    el.stopUtpListener();
+    try std.testing.expectEqual(null, el.utp_manager);
+    try std.testing.expectEqual(1, manager.owners);
+    try std.testing.expectEqual(packet.capacity, manager.packet_pool.stats().used_bytes);
+    while (el.utp_send_inflight != 0) try el.io.tick(1);
+    try std.testing.expectEqual(null, slot.manager);
+    try std.testing.expect(!slot.active);
 }
