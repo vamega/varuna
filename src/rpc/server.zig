@@ -13,7 +13,7 @@ const RealIO = backend.RealIO;
 const scratch = @import("scratch.zig");
 const BodyStream = @import("body_stream.zig").BodyStream;
 
-const log = std.log.scoped(.rpc_server);
+const log = @import("logging").scoped(.rpc_server);
 
 const max_api_clients = 64;
 const recv_buf_size = 8192;
@@ -95,7 +95,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             }
             for (listeners) |*listener| server.openListener(listener) catch |err| {
                 if (!isMissing(err)) {
-                    log.warn("the WebAPI cannot listen at {f}: {t}", .{ listener.place, err });
+                    log.warn("WebAPI cannot listen", .{ .address = listener.place, .reason = err });
                     return err;
                 }
                 listener.noteFailure(err);
@@ -134,7 +134,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 if (self.failure) |last| if (last == err) return;
                 self.failure = err;
                 if (self.place.is_implied and err == error.AddressFamilyNotSupported) return;
-                log.warn("the WebAPI does not listen at {f}: {t}. It will as soon as that works", .{ self.place, err });
+                log.warn("WebAPI cannot listen yet, will retry", .{ .address = self.place, .reason = err });
             }
         };
 
@@ -187,7 +187,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                     continue;
                 };
                 listener.failure = null;
-                log.info("the WebAPI listens at {f}", .{listener.place});
+                log.info("WebAPI listening", .{ .address = listener.place });
             }
         }
 
@@ -238,7 +238,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             while (self.ops_in_flight > 0) {
                 self.io.tick(1) catch |err| {
                     // A leak is better than memory that the kernel writes to.
-                    log.err("{d} operations did not end, so their memory is not freed: {t}", .{ self.ops_in_flight, err });
+                    log.err("retained memory for outstanding WebAPI operations", .{ .operations = self.ops_in_flight, .reason = err });
                     return;
                 };
             }
@@ -381,7 +381,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             self.ops_in_flight -= 1;
             if (!self.isLiveClient(op.slot, op.gen)) return .disarm;
             // Socket tuning is optional on backends that do not support it.
-            result.setsockopt catch |err| log.debug("WebAPI TCP_NODELAY unavailable ({t})", .{err});
+            result.setsockopt catch |err| log.debug("WebAPI TCP_NODELAY unavailable", .{ .reason = err });
             self.submitRecv(op.slot) catch self.closeClient(op.slot);
             return .disarm;
         }

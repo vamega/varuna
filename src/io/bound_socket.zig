@@ -15,7 +15,7 @@ const posix = @import("posix_compat");
 const net = @import("net_compat");
 const ifc = @import("io_interface.zig");
 const applyBindDevice = @import("../net/socket.zig").applyBindDevice;
-const log = std.log.scoped(.bind);
+const log = @import("logging").scoped(.bind);
 
 /// Room for the name of an interface and a zero.
 const max_device_len = 16;
@@ -81,9 +81,9 @@ pub const Source = struct {
         self.trouble = trouble;
         if (self.is_quiet) return;
         if (trouble) |err| {
-            log.warn("cannot use {f}: {t}. No peers, trackers, web seeds or DHT until it works again", .{ self.*, err });
+            log.warn("network binding unavailable. No peers, trackers, web seeds or DHT until it works again", .{ .source = self.*, .reason = err });
         } else {
-            log.info("{f} works again", .{self.*});
+            log.info("network binding works again", .{ .source = self.* });
         }
     }
 
@@ -238,7 +238,7 @@ pub fn open(
     const family = switch (use) {
         .connect_tcp, .connect_udp => |remote| family: {
             if (!from.mayReach(remote)) {
-                log.debug("{f} is not contacted: {f} is of the other family", .{ remote, from.* });
+                log.debug("remote address family does not match binding", .{ .address = remote, .source = from.* });
                 return error.BindAddressFamily;
             }
             break :family remote.any.family;

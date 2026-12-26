@@ -24,7 +24,7 @@ const Rc4 = backend.Rc4;
 const Random = @import("../runtime/random.zig").Random;
 const peer_wire = @import("../net/peer_wire.zig");
 
-const log = std.log.scoped(.mse);
+const log = @import("logging").scoped(.mse);
 
 // ── BEP 6 constants ───────────────────────────────────────
 
@@ -1120,14 +1120,7 @@ pub const MseResponderHandshake = struct {
                     return .{ .recv = self.peer_public_key[self.recv_offset..] };
                 }
                 // DH key received -- compute shared secret
-                log.debug("responder peer_public_key[0..8]={x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{
-                    self.peer_public_key[0], self.peer_public_key[1], self.peer_public_key[2], self.peer_public_key[3],
-                    self.peer_public_key[4], self.peer_public_key[5], self.peer_public_key[6], self.peer_public_key[7],
-                });
-                log.debug("responder peer_public_key[64..72]={x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{
-                    self.peer_public_key[64], self.peer_public_key[65], self.peer_public_key[66], self.peer_public_key[67],
-                    self.peer_public_key[68], self.peer_public_key[69], self.peer_public_key[70], self.peer_public_key[71],
-                });
+                log.debug("received MSE peer public key", .{});
                 if (!isValidDhPublicKey(self.peer_public_key)) return .{ .failed = .invalid_dh_public_key };
                 self.shared_secret = computeSharedSecret(self.private_key, self.peer_public_key);
                 const s_val = U768.fromBytes(self.shared_secret);
@@ -1745,7 +1738,7 @@ test "threaded full MSE handshake" {
 
         var rng = Random.realRandom();
         var result = handshakeInitiator(fds[0], &rng, info_hash, .preferred, std.testing.allocator) catch |err| {
-            log.err("initiator handshake failed: {s}", .{@errorName(err)});
+            log.err("initiator handshake failed", .{ .reason = err });
             responder_thread.join();
             return err;
         };
@@ -1792,7 +1785,7 @@ test "threaded MSE handshake with plaintext fallback" {
         var rng = Random.realRandom();
         // Initiator allows both
         var result = handshakeInitiator(fds[0], &rng, info_hash, .enabled, std.testing.allocator) catch |err| {
-            log.err("initiator handshake failed: {s}", .{@errorName(err)});
+            log.err("initiator handshake failed", .{ .reason = err });
             responder_thread.join();
             return err;
         };
@@ -2256,8 +2249,10 @@ test "MseInitiator and MseResponder full async handshake completes" {
             .send => break, // Responder wants to send its response
             .complete => break,
             .failed => |err| {
-                log.err("responder failed at input pos {d}/{d}: {s}", .{
-                    resp_input_pos, total_resp_input_len, @tagName(err),
+                log.err("responder failed", .{
+                    .position = resp_input_pos,
+                    .length = total_resp_input_len,
+                    .reason = @tagName(err),
                 });
                 return error.ResponderFailed;
             },
@@ -2274,7 +2269,7 @@ test "MseInitiator and MseResponder full async handshake completes" {
     const resp_response = switch (resp_action) {
         .send => |d| d,
         else => {
-            log.err("expected responder to send, got {s}", .{@tagName(resp_action)});
+            log.err("expected responder to send", .{ .action = @tagName(resp_action) });
             return error.ExpectedSend;
         },
     };
@@ -2301,8 +2296,10 @@ test "MseInitiator and MseResponder full async handshake completes" {
             .recv => |buf| buf,
             .complete => break,
             .failed => |err| {
-                log.err("initiator failed at input pos {d}/{d}: {s}", .{
-                    ini_input_pos, total_ini_input_len, @tagName(err),
+                log.err("initiator failed", .{
+                    .position = ini_input_pos,
+                    .length = total_ini_input_len,
+                    .reason = @tagName(err),
                 });
                 return error.InitiatorFailed;
             },
@@ -2320,11 +2317,11 @@ test "MseInitiator and MseResponder full async handshake completes" {
     switch (ini_action) {
         .complete => {},
         .failed => |err| {
-            log.err("initiator failed: {s}", .{@tagName(err)});
+            log.err("initiator failed", .{ .reason = @tagName(err) });
             return error.InitiatorFailed;
         },
         else => {
-            log.err("initiator not complete: {s}", .{@tagName(ini_action)});
+            log.err("initiator not complete", .{ .action = @tagName(ini_action) });
             return error.InitiatorNotComplete;
         },
     }
@@ -2334,11 +2331,11 @@ test "MseInitiator and MseResponder full async handshake completes" {
     switch (resp_final) {
         .complete => {},
         .failed => |err| {
-            log.err("responder failed: {s}", .{@tagName(err)});
+            log.err("responder failed", .{ .reason = @tagName(err) });
             return error.ResponderFailed;
         },
         else => {
-            log.err("responder not complete: {s}", .{@tagName(resp_final)});
+            log.err("responder not complete", .{ .action = @tagName(resp_final) });
             return error.ResponderNotComplete;
         },
     }

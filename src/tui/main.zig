@@ -1,6 +1,8 @@
 //! varuna-tui: a terminal client for the daemon. This file connects the state
 //! in `model.zig` to a terminal and to the network.
 const std = @import("std");
+const logging = @import("logging");
+const log = logging.scoped(.tui);
 const vaxis = @import("vaxis");
 const varuna = @import("varuna");
 const tui = @import("tui");
@@ -9,9 +11,43 @@ const terminal = @import("terminal.zig");
 
 pub const panic = terminal.Panic;
 pub const debug = terminal.debug;
-/// Log lines would be drawn over the screen.
-pub const std_options: std.Options = .{ .logFn = noLog };
-fn noLog(comptime _: std.log.Level, comptime _: @EnumLiteral(), comptime _: []const u8, _: anytype) void {}
+pub const std_options: std.Options = .{ .logFn = logging.stdLog, .log_level = .debug };
+
+/// Stderr may be the screen we are drawing. Keep complete diagnostics
+/// until the screen is restored. Redirected stderr can stream immediately.
+const ScreenLog = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    bytes: [16 * 1024]u8 = undefined,
+    len: usize = 0,
+    dropped: usize = 0,
+    drawing: bool = false,
+
+    fn send(ctx: *anyopaque, line: []const u8) void {
+        const self: *ScreenLog = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.drawing) return logging.console(line);
+        if (line.len > self.bytes.len - self.len) {
+            self.dropped += 1;
+            return;
+        }
+        @memcpy(self.bytes[self.len..][0..line.len], line);
+        self.len += line.len;
+    }
+
+    fn finish(self: *ScreenLog) void {
+        self.mutex.lockUncancelable(self.io);
+        self.drawing = false;
+        if (self.len != 0) logging.console(self.bytes[0..self.len]);
+        const dropped = self.dropped;
+        self.mutex.unlock(self.io);
+        if (dropped != 0) log.err("terminal log buffer full", .{ .dropped = dropped });
+    }
+};
+
+// The client exits with workers still running. Keep the sink valid until exit.
+var screen_log: ScreenLog = undefined;
 
 const usage =
     \\Usage: varuna-tui [options] [host:port]
@@ -34,6 +70,7 @@ const Options = struct {
     username: []const u8,
     password: ?[]const u8,
     depth: ?tui.theme.Depth = null,
+    logs: logging.Options = .{},
 };
 
 const Event = union(enum) {
@@ -46,7 +83,15 @@ const Event = union(enum) {
 
 const Loop = vaxis.Loop(Event);
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) u8 {
+    start(init) catch |err| {
+        log.err("terminal client failed", .{ .reason = err });
+        return 1;
+    };
+    return 0;
+}
+
+fn start(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const options = parseArgs(arena, io, init) catch |err| switch (err) {
@@ -54,10 +99,13 @@ pub fn main(init: std.process.Init) !void {
         error.Help => return,
         else => return err,
     };
+    screen_log = .{ .io = io, .drawing = try std.Io.File.stderr().isTty(io) };
+    logging.configure(options.logs, .{ .context = &screen_log, .send = ScreenLog.send });
     run(init, options) catch |err| {
         terminal.restore();
+        screen_log.finish();
         if (err == error.NoDevice or err == error.FileNotFound or err == error.NotATerminal) {
-            std.debug.print("varuna-tui needs a terminal.\n", .{});
+            log.err("varuna-tui needs a terminal", .{});
             std.process.exit(1);
         }
         return err;
@@ -130,6 +178,7 @@ fn run(init: std.process.Init, options: Options) !void {
     vx.resetState(w) catch {};
     w.flush() catch {};
     terminal.restore();
+    screen_log.finish();
     // Workers may still wait for an answer. Do not wait for them.
     std.process.exit(0);
 }
@@ -248,6 +297,7 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
     const config = varuna.config.loadDefault(arena) catch |err| return complain("cannot read the config file", @errorName(err));
     const d = config.value.daemon;
     return .{
+        .logs = try config.value.logging.options(),
         .host = d.apiHost(),
         .port = d.api_port,
         .username = username orelse d.api_username,
@@ -257,6 +307,7 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
 }
 
 fn complain(what: []const u8, value: []const u8) error{Reported} {
-    std.debug.print("varuna-tui: {s}: {s}\n\n{s}", .{ what, value, usage });
+    log.err(what, .{ .value = value });
+    logging.report("{s}", .{usage});
     return error.Reported;
 }

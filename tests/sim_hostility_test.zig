@@ -2,6 +2,7 @@
 //! a child process, because the panic cannot be caught.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const fs = @import("fs_compat");
 const posix = @import("posix_compat");
@@ -161,7 +162,7 @@ fn expectPanic(comptime violate: fn (*Scene) anyerror!void, message: []const u8)
     var status: c_int = 0;
     _ = std.c.waitpid(pid, &status, 0);
     if (std.mem.indexOf(u8, output.items, message) == null) {
-        std.debug.print("expected a panic with \"{s}\", got status {d} and:\n{s}\n", .{ message, status, output.items[0..@min(output.items.len, 2000)] });
+        printReport("expected a panic with \"{s}\", got status {d} and:\n{s}\n", .{ message, status, output.items[0..@min(output.items.len, 2000)] });
         return error.ViolationNotFound;
     }
     try testing.expect(status & 0x7f != 0); // ended by a signal

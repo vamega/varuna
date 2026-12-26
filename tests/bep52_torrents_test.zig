@@ -3,6 +3,7 @@
 //! where a comment says why not.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
 const metainfo = varuna.torrent.metainfo;
@@ -70,7 +71,7 @@ test "v2 and hybrid torrents load or fail as in libtorrent" {
             break :blk null;
         } else |err| err;
         if (std.meta.eql(actual, expected)) continue;
-        std.debug.print("{s}: {?} instead of {?}\n", .{ name, actual, expected });
+        printReport("{s}: {?} instead of {?}\n", .{ name, actual, expected });
         wrong += 1;
     }
     try testing.expectEqual(0, wrong);

@@ -9,6 +9,7 @@
 //! the seeder came back as a seeder. On Linux each epoll backend has a turn too.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
@@ -96,7 +97,7 @@ const Daemon = struct {
                 };
                 const state = info.get("state").?.string;
                 if (reached or !std.mem.eql(u8, state, last_state)) {
-                    std.debug.print("{s} {s}: {d:.1} s, {s}, {d:.3} done, {d} B/s\n", .{
+                    printReport("{s} {s}: {d:.1} s, {s}, {d:.3} done, {d} B/s\n", .{
                         self.name, hash[0..6], Shell.nowSeconds() - started, state, harness.jsonFloat(info.get("progress")), harness.jsonFloat(info.get("dlspeed")),
                     });
                 }
@@ -106,8 +107,8 @@ const Daemon = struct {
             thread.sleep(200 * std.time.ns_per_ms);
         }
         switch (goal) {
-            .progress => |progress| std.debug.print("{s}: torrent {s} did not reach {d}\n", .{ self.name, hash, progress }),
-            .state => |state| std.debug.print("{s}: torrent {s} did not reach {s}\n", .{ self.name, hash, state }),
+            .progress => |progress| printReport("{s}: torrent {s} did not reach {d}\n", .{ self.name, hash, progress }),
+            .state => |state| printReport("{s}: torrent {s} did not reach {s}\n", .{ self.name, hash, state }),
         }
         self.process.printLogs();
         return error.Timeout;
@@ -122,7 +123,7 @@ pub fn run(shell: *Shell) !void {
     if (builtin.os.tag == .linux) {
         for (both, [_][]const u8{ "epoll_mmap", "epoll_posix" }) |signal, backend| try runOne(shell, signal, backend);
     }
-    std.debug.print("restart scenarios PASSED\n", .{});
+    printReport("restart scenarios PASSED\n", .{});
 }
 
 fn checkPreferences(shell: *Shell) !void {
@@ -158,7 +159,7 @@ fn checkPreferences(shell: *Shell) !void {
     if (value.dl_limit != 12345678 or value.up_limit != 87654321 or value.max_connec != 37 or value.encryption != 2 or
         !std.mem.eql(u8, value.save_path, target) or !std.mem.eql(u8, value.temp_path, scratch) or !value.temp_path_enabled)
     {
-        std.debug.print("preferences after SIGKILL differ from those saved before it: {s}\n", .{body});
+        printReport("preferences after SIGKILL differ from those saved before it: {s}\n", .{body});
         return error.PreferencesLost;
     }
 }
@@ -171,7 +172,7 @@ fn postSavedPreference(daemon: *const Daemon, path: []const u8, body: []const u8
 
 fn runOne(shell: *Shell, signal: posix.SIG, backend: []const u8) !void {
     const work_dir = try shell.createTempDir("varuna-restart");
-    std.debug.print("ending {s} daemons with SIG{t} in {s}\n", .{ backend, signal, work_dir });
+    printReport("ending {s} daemons with SIG{t} in {s}\n", .{ backend, signal, work_dir });
 
     const tracker_port = try shell.ports.take();
     const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
@@ -235,7 +236,7 @@ fn runOne(shell: *Shell, signal: posix.SIG, backend: []const u8) !void {
     try leech.waitFor(big.hash, .{ .state = "stalledDL" });
     try expectSame(&leech, before);
     const has = doneBytes(try leech.list(), big.hash);
-    std.debug.print("the download had {d} bytes when saved, {d} at the end, and {d} after\n", .{ settled, had, has });
+    printReport("the download had {d} bytes when saved, {d} at the end, and {d} after\n", .{ settled, had, has });
     if (has < if (signal == .KILL) settled else had) return error.DownloadLostPieces;
 
     try leech.post("/api/v2/torrents/setDownloadLimit", "hashes={s}&limit=0", .{big.hash});
@@ -258,7 +259,7 @@ fn makeTorrent(shell: *Shell, work_dir: []const u8, data_dir: []const u8, name: 
 fn expectSame(daemon: *Daemon, before: []const std.json.Value) !void {
     const after = try daemon.list();
     if (after.len != before.len) {
-        std.debug.print("{d} torrents before the restart and {d} after\n", .{ before.len, after.len });
+        printReport("{d} torrents before the restart and {d} after\n", .{ before.len, after.len });
         return error.TorrentsDiffer;
     }
     for (before) |old| {
@@ -269,7 +270,7 @@ fn expectSame(daemon: *Daemon, before: []const std.json.Value) !void {
             const a = try std.json.Stringify.valueAlloc(arena, old.object.get(field), .{});
             const b = try std.json.Stringify.valueAlloc(arena, new.get(field), .{});
             if (std.mem.eql(u8, a, b)) continue;
-            std.debug.print("{s} of {s} was {s} and is {s}\n", .{ field, hash, a, b });
+            printReport("{s} of {s} was {s} and is {s}\n", .{ field, hash, a, b });
             return error.TorrentsDiffer;
         }
     }

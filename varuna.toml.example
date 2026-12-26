@@ -14,6 +14,14 @@
 # qBittorrent-compatible WebAPI listen port.
 # api_port = 8080
 
+[logging]
+# Send logfmt to stderr at info and above by default. See docs/logging.md.
+# level = "info"       # debug, info, warn or error
+# format = "logfmt"    # logfmt or json
+# console = true       # set false only with a file
+# Append to a path in an existing directory. The daemon must be able to open it.
+# file = "/var/log/varuna/events.log"
+
 [storage]
 # Linux data file cache. 0 means up to 512 handles. At most half of the
 # process descriptor limit goes to the cache. Startup opens small batches too.

@@ -6,6 +6,7 @@
 //! kill and after a power failure.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const testing = std.testing;
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
@@ -174,7 +175,7 @@ fn crashEverywhere(ending: crash_vfs.Ending) !void {
         const next = @min(run.confirmed + 1, steps.len);
         if (!std.mem.eql(u8, found, expected[run.confirmed])) {
             testing.expectEqualStrings(expected[next], found) catch |err| {
-                std.debug.print("crash at change {d}, after {d} steps\n", .{ after, run.confirmed });
+                printReport("crash at change {d}, after {d} steps\n", .{ after, run.confirmed });
                 return err;
             };
             ahead += 1;
@@ -216,7 +217,7 @@ fn crashDuringUpgrade(ending: crash_vfs.Ending) !void {
     defer paths.deinit();
     var after: u32 = 0;
     while (true) : (after += 1) {
-        errdefer std.debug.print("{t} at change {d}\n", .{ ending, after });
+        errdefer printReport("{t} at change {d}\n", .{ ending, after });
         const run = try runUntilCrash(paths, ending, after, old);
         if (run.confirmed > 0) break;
         var db = try ResumeDb.open(paths.found);

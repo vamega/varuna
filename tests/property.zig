@@ -4,6 +4,7 @@
 //! The seed is Zig's own test seed, so `zig build test --seed=0x...` repeats a run.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 
 const max_commands = 60;
 
@@ -26,10 +27,10 @@ pub fn check(
         }
         property(commands) catch |err| {
             const shortest = shrink(Command, commands, property);
-            std.debug.print("case {d} fails with {t}. Repeat with: --seed=0x{x}\n", .{
+            printReport("case {d} fails with {t}. Repeat with: --seed=0x{x}\n", .{
                 case, err, std.testing.random_seed,
             });
-            for (shortest) |command| std.debug.print("    {any}\n", .{command});
+            for (shortest) |command| printReport("    {any}\n", .{command});
             return err;
         };
     }

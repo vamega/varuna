@@ -1,5 +1,4 @@
 const std = @import("std");
-const log = std.log.scoped(.web_seed);
 const layout_mod = @import("../torrent/layout.zig");
 const metainfo_mod = @import("../torrent/metainfo.zig");
 const http_text = @import("http_text.zig");

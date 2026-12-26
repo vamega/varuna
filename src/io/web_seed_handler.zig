@@ -1,6 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = std.log.scoped(.web_seed);
+const log = @import("logging").scoped(.web_seed);
 
 const TorrentContext = @import("types.zig").TorrentContext;
 const TorrentId = @import("types.zig").TorrentId;
@@ -201,13 +201,13 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             slot.bytes_to_ask = file_bytes;
             slot.started_at = now;
 
-            log.debug("web seed: assigned pieces {d}..{d} ({d} pieces, {d} bytes) to seed {d} ({d} files)", .{
-                first_piece,
-                first_piece + run_count - 1,
-                run_count,
-                run_bytes,
-                seed_index,
-                file_count,
+            log.debug("assigned web seed pieces", .{
+                .first_piece = first_piece,
+                .last_piece = first_piece + run_count - 1,
+                .pieces = run_count,
+                .bytes = run_bytes,
+                .seed_index = seed_index,
+                .files = file_count,
             });
             // A failure gives back what does not come.
             el.spend(torrent_id, .download, file_bytes);
@@ -222,7 +222,7 @@ fn continueRun(el: anytype, slot: *WebSeedSlot) void {
         const range = slot.files.next(slot.files.start + slot.total_bytes) orelse break;
         slot.bytes_to_ask -= range.length;
         requestFile(el, slot, range) catch |err| {
-            log.warn("web seed: cannot ask for file {d}: {s}", .{ range.file_index, @errorName(err) });
+            log.warn("cannot request web seed file", .{ .file_index = range.file_index, .reason = err });
             slot.bytes_to_ask += range.length;
             slot.failed = true;
             slot.only_missing = false;
@@ -388,14 +388,14 @@ fn webSeedRangeCompleteFor(
 
                 // A change on this side says nothing about the web seed.
                 if (result.err == null or result.err.? != error.NetworkInterfaceChanged) {
-                    log.warn("web seed: range failed for pieces {d}..{d} (status={d}, err={?}, bytes={d}, expected={d}-{d})", .{
-                        slot.first_piece,
-                        slot.first_piece + slot.piece_count - 1,
-                        result.status,
-                        result.err,
-                        result.target_bytes_written,
-                        expected_range.range_start,
-                        expected_range.range_end,
+                    log.warn("web seed range failed", .{
+                        .first_piece = slot.first_piece,
+                        .last_piece = slot.first_piece + slot.piece_count - 1,
+                        .status = result.status,
+                        .reason = result.err,
+                        .bytes = result.target_bytes_written,
+                        .expected_start = expected_range.range_start,
+                        .expected_end = expected_range.range_end,
                     });
                     if (!blameFile(el, slot, range, result.err == null, result.status)) slot.only_missing = false;
                 }
@@ -430,7 +430,7 @@ fn blameFile(el: anytype, slot: *const WebSeedSlot, request: *const WebSeedSlot.
     if (!missing) return false;
     const sess = tc.session orelse return false;
     const file = sess.layout.files[request.file_index];
-    log.info("web seed {d} does not have file {d}", .{ slot.seed_index, request.file_index });
+    log.info("web seed does not have file", .{ .seed_index = slot.seed_index, .file_index = request.file_index });
     wsm.markMissing(slot.seed_index, .{
         .first = file.first_piece,
         .end = file.end_piece_exclusive,
@@ -470,7 +470,7 @@ fn submitPieces(el: anytype, slot: *WebSeedSlot) void {
         }
         el.dropDownloadingPiece(slot.torrent_id, piece_index);
         submitPiece(el, tc, slot, piece_index, data) catch |err| {
-            log.debug("web seed: piece {d} is dropped: {s}", .{ piece_index, @errorName(err) });
+            log.debug("web seed piece dropped", .{ .piece = piece_index, .reason = err });
             peer_policy.releaseArrived(el, slot.torrent_id, piece_index);
             dropped = true;
         };

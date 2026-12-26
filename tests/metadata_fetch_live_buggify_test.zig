@@ -43,6 +43,7 @@
 //! a state machine that doesn't recover from any fault) is visible.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const net = @import("net_compat");
 const testing = std.testing;
 const varuna = @import("varuna");
@@ -276,7 +277,7 @@ test "AsyncMetadataFetchOf(SimIO) BUGGIFY: happy path with recv/send faults over
 
     for (seeds) |seed| {
         const outcome = runOneSeed(seed, &info_bytes, info_hash) catch |err| {
-            std.debug.print(
+            printReport(
                 "\n  METADATA LIVE BUGGIFY seed=0x{x} FAILED: {any}\n",
                 .{ seed, err },
             );
@@ -305,7 +306,7 @@ test "AsyncMetadataFetchOf(SimIO) BUGGIFY: happy path with recv/send faults over
         total_peers_attempted += outcome.peers_attempted;
     }
 
-    std.debug.print(
+    printReport(
         "\n  METADATA LIVE BUGGIFY summary: {d}/{d} seeds completed, " ++
             "{d}/{d} delivered metadata, {d}/{d} with buggify hits, " ++
             "total {d} buggify hits, total {d} peers attempted\n",

@@ -13,7 +13,7 @@ const store_mod = @import("torrent_store.zig");
 const TorrentStore = store_mod.TorrentStore;
 const Change = store_mod.Change;
 
-const log = std.log.scoped(.torrent_store);
+const log = @import("logging").scoped(.torrent_store);
 
 /// Say again that saving fails, so that it is not missed in a long log. This is
 /// about once a minute with the default delay.
@@ -172,7 +172,7 @@ pub const TorrentStoreWriter = struct {
                     self.applyWithRetries(&.{change}) catch |single_err| switch (single_err) {
                         error.GivenUp => return false,
                         error.SqliteRejected => {
-                            log.warn("the database refused to save {t}: {s}", .{ change, self.store.failureText() });
+                            log.warn("database refused change", .{ .change = change, .reason = self.store.failureText() });
                             self.settle(1, .rejected);
                             continue;
                         },
@@ -195,9 +195,7 @@ pub const TorrentStoreWriter = struct {
                 error.SqliteUnavailable => {
                     self.setDiskFull(self.store.failure.disk_full);
                     if (failures % failures_per_warning == 0) {
-                        log.warn("cannot save torrents to the database: {s}. {d} changes wait, and are lost if the daemon ends now", .{
-                            self.store.failureText(), self.countWaiting(),
-                        });
+                        log.warn("cannot save torrents, pending changes will be lost on exit", .{ .reason = self.store.failureText(), .changes = self.countWaiting() });
                     }
                     failures += 1;
                     if (self.pauseBeforeRetry()) attempts_after_stop += 1;

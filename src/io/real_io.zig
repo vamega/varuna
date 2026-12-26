@@ -43,8 +43,8 @@ const PoolCompleted = posix_file_pool.Completed;
 //   * `multishot`              — distinguishes multishot accept from
 //                                single-shot (multishot CQEs do not consume
 //                                the completion until F_MORE clears).
-//   * `connect_parts`          — how many CQEs a connect with a deadline
-//                                still waits for (see `connectPartEnded`).
+//   * `deadline_parts`          — how many CQEs an operation with a deadline
+//                                still waits for (see `deadlinePartEnded`).
 //   * `deadline_ts`            — backing storage for the kernel timespec
 //                                referenced by the SQE. Must outlive submit.
 //
@@ -54,12 +54,12 @@ pub const RealState = struct {
     in_flight: bool = false,
     multishot: bool = false,
     deadline_expired: bool = false,
-    connect_parts: u8 = 0,
-    connect_result: i32 = 0,
+    deadline_parts: u8 = 0,
+    deadline_result: i32 = 0,
     /// See `FailedRearms`.
     rearm_error: anyerror = error.Unexpected,
-    /// Kernel timespec used by `timeout` and the link_timeout for
-    /// `connect`. Reading the SQE keeps this address; we store it in the
+    /// Kernel timespec for timers and linked connect/write deadlines.
+    /// The SQE keeps this address, so we store it in the
     /// completion so it survives until the CQE arrives.
     deadline_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
 };
@@ -297,13 +297,13 @@ pub const RealIO = struct {
         if (cqe.user_data & deadline_tag != 0) {
             const c: *Completion = @ptrFromInt(cqe.user_data & ~deadline_tag);
             realState(c).deadline_expired = cqe.err() == .TIME;
-            return self.connectPartEnded(c);
+            return self.deadlinePartEnded(c);
         }
         const c: *Completion = @ptrFromInt(cqe.user_data);
         const callback = c.callback orelse return 0;
-        if (realState(c).connect_parts != 0) {
-            realState(c).connect_result = cqe.res;
-            return self.connectPartEnded(c);
+        if (realState(c).deadline_parts != 0) {
+            realState(c).deadline_result = cqe.res;
+            return self.deadlinePartEnded(c);
         }
 
         switch (c.op) {
@@ -351,18 +351,22 @@ pub const RealIO = struct {
         return 1;
     }
 
-    /// A connect with a deadline gets two CQEs, in either order: its own and
+    /// An operation with a deadline gets two CQEs, in either order: its own and
     /// the one of its link_timeout. Only the second says if a canceled
-    /// connect ran out of time, and the completion stays in use until both
+    /// request ran out of time, and the completion stays in use until both
     /// have arrived.
-    fn connectPartEnded(self: *RealIO, c: *Completion) u32 {
+    fn deadlinePartEnded(self: *RealIO, c: *Completion) u32 {
         const st = realState(c);
-        st.connect_parts -= 1;
-        if (st.connect_parts != 0) return 0;
+        st.deadline_parts -= 1;
+        if (st.deadline_parts != 0) return 0;
 
-        const cqe: linux.io_uring_cqe = .{ .user_data = @intFromPtr(c), .res = st.connect_result, .flags = 0 };
+        const cqe: linux.io_uring_cqe = .{ .user_data = @intFromPtr(c), .res = st.deadline_result, .flags = 0 };
         const result: Result = if (cqe.err() == .CANCELED and st.deadline_expired)
-            .{ .connect = error.ConnectionTimedOut }
+            switch (c.op) {
+                .connect => .{ .connect = error.ConnectionTimedOut },
+                .write => .{ .write = error.Timeout },
+                else => unreachable,
+            }
         else
             buildResult(c.op, cqe);
         st.in_flight = false;
@@ -544,7 +548,7 @@ pub const RealIO = struct {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
         try self.reserveSqe();
         const sqe = try self.ring.write(@intFromPtr(c), op.fd, op.buf, op.offset);
-        _ = sqe;
+        if (op.stream_timeout_ms != 0) try self.linkDeadline(c, sqe, @as(u64, op.stream_timeout_ms) * std.time.ns_per_ms);
     }
 
     pub fn fsync(self: *RealIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -922,19 +926,19 @@ pub const RealIO = struct {
         const addrlen = stored.addr.getOsSockLen();
         const sqe = try self.ring.connect(@intFromPtr(c), stored.fd, &stored.addr.any, addrlen);
 
-        if (stored.deadline_ns) |ns| {
-            // The connect SQE must carry IO_LINK and be followed at once by
-            // the link_timeout SQE.
-            sqe.flags |= linux.IOSQE_IO_LINK;
-            const st = realState(c);
-            st.deadline_ts = .{
-                .sec = @intCast(ns / std.time.ns_per_s),
-                .nsec = @intCast(ns % std.time.ns_per_s),
-            };
-            st.connect_parts = 2;
-            const lt_sqe = try self.ring.link_timeout(@intFromPtr(c) | deadline_tag, &st.deadline_ts, 0);
-            _ = lt_sqe;
-        }
+        if (stored.deadline_ns) |ns| try self.linkDeadline(c, sqe, ns);
+    }
+
+    fn linkDeadline(self: *RealIO, c: *Completion, sqe: *linux.io_uring_sqe, ns: u64) !void {
+        // armCompletion reserves room for the linked pair together.
+        sqe.flags |= linux.IOSQE_IO_LINK;
+        const st = realState(c);
+        st.deadline_ts = .{
+            .sec = @intCast(ns / std.time.ns_per_s),
+            .nsec = @intCast(ns % std.time.ns_per_s),
+        };
+        st.deadline_parts = 2;
+        _ = try self.ring.link_timeout(@intFromPtr(c) | deadline_tag, &st.deadline_ts, 0);
     }
 
     pub fn accept(self: *RealIO, op: ifc.AcceptOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
@@ -1435,6 +1439,39 @@ test "RealIO unsupported ring fallbacks complete from tick" {
             else => try testing.expect(false),
         }
     }
+}
+
+test "structured logging limits the wait for a stalled console pipe" {
+    var io = try skipIfUnavailable();
+    defer io.deinit();
+    const fds = try posix.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    const page: [4096]u8 = @splat(0);
+    while (true) {
+        const rc = linux.write(fds[1], &page, page.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => continue,
+            .AGAIN => break,
+            else => return error.Unexpected,
+        }
+    }
+    _ = try posix.fcntl(fds[1], posix.F.SETFL, 0);
+    var c = Completion{};
+    var ctx = TestCtx{};
+    try io.write(.{ .fd = fds[1], .buf = "diagnostic", .offset = ifc.WriteOp.stream, .stream_timeout_ms = 10 }, &c, &ctx, testCallback);
+    var guard = Completion{};
+    var timer = TestCtx{};
+    try io.timeout(.{ .ns = std.time.ns_per_s }, &guard, &timer, testCallback);
+    while (ctx.calls == 0 and timer.calls == 0) try io.tick(1);
+    if (ctx.calls == 0) {
+        // Release a write missing its deadline before leaving the test.
+        var drain: [4096]u8 = undefined;
+        _ = linux.read(fds[0], &drain, drain.len);
+        while (ctx.calls == 0) try io.tick(1);
+    }
+    try testing.expectEqual(@as(u32, 1), ctx.calls);
+    try testing.expectError(error.Timeout, ctx.last_result.?.write);
 }
 
 test "RealIO timeout fires on real ring" {

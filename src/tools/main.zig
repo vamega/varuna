@@ -2,7 +2,18 @@ const std = @import("std");
 const varuna = @import("varuna");
 
 const fs = @import("fs_compat");
-pub fn main(init: std.process.Init.Minimal) !void {
+const logging = @import("logging");
+pub const std_options: std.Options = .{ .logFn = logging.stdLog };
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    run(init) catch |err| {
+        logging.scoped(.tools).err("command failed", .{ .reason = err });
+        return 1;
+    };
+    return 0;
+}
+
+fn run(init: std.process.Init.Minimal) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .{};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();

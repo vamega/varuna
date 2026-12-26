@@ -199,12 +199,19 @@ pub const ReadOp = struct {
 };
 
 pub const WriteOp = struct {
+    /// Use the current file position (or append with O_APPEND). Only one
+    /// such write may be outstanding per open file description.
+    pub const stream = std.math.maxInt(u64);
+
     fd: posix.fd_t,
     buf: []const u8,
     offset: u64,
     /// The file may have no space here yet. A backend that writes through a
     /// mapping must then use a call: on a full disk, SIGBUS would end the daemon.
     may_lack_space: bool = false,
+    /// For a stream such as stderr whose reader can stop draining it.
+    /// Zero leaves the operation untimed.
+    stream_timeout_ms: u32 = 0,
 };
 
 pub const FsyncOp = struct {

@@ -16,7 +16,7 @@ const backend = @import("../io/backend.zig");
 const RequestQueueOf = @import("../io/request_queue.zig").RequestQueueOf;
 const RealIO = backend.RealIO;
 
-const log = std.log.scoped(.udp_tracker_executor);
+const log = @import("logging").scoped(.udp_tracker_executor);
 
 /// Async io_uring-based UDP tracker executor (BEP 15).
 ///
@@ -696,7 +696,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
         fn noSocket(slot: *const RequestSlot, err: anyerror) anyerror {
             if (!bound_socket.isOurSide(err)) return error.SocketCreateFailed;
-            log.warn("{s} is not contacted: {t}", .{ slot.job.hostSlice(), err });
+            log.warn("host is not contacted", .{ .host = slot.job.hostSlice(), .reason = err });
             return err;
         }
 
@@ -867,7 +867,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
             // For UDP, send completion just means the datagram was queued.
             // Errors are rare but possible.
             _ = send_result catch |err| {
-                log.debug("UDP tracker sendmsg failed: {s}", .{@errorName(err)});
+                log.debug("UDP tracker sendmsg failed", .{ .reason = err });
                 // Don't complete yet -- the retransmission timer will handle it
                 return;
             };
@@ -876,7 +876,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         fn handleRecv(self: *Self, slot: *RequestSlot, slot_idx: u16, cqe: linux.io_uring_cqe) void {
             if (cqe.res < 0) {
                 // Recv failed -- could be a timeout or connection error
-                log.debug("UDP tracker recvmsg failed: errno={d}", .{-cqe.res});
+                log.debug("UDP tracker recvmsg failed", .{ .errno = -cqe.res });
                 // The retransmission arms it again. Doing that here could
                 // spin on an error that does not go away.
                 return;
@@ -1023,9 +1023,7 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
 
                     // Retransmit
                     slot.last_send_time = now;
-                    log.debug("UDP tracker retransmit attempt {d} for {s}:{d}", .{
-                        slot.attempt, slot.job.hostSlice(), slot.job.port,
-                    });
+                    log.debug("retransmitting UDP tracker request", .{ .attempt = slot.attempt, .host = slot.job.hostSlice(), .port = slot.job.port });
                     self.submitSendmsg(slot, @intCast(i));
                     self.submitRecvmsg(slot, @intCast(i));
                 }

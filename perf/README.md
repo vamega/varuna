@@ -12,6 +12,20 @@ See [implementation measurements](../progress-reports/2026-12-26-locality-implem
 The [rerun checklist](../progress-reports/2026-12-26-locality-implementation.md#runs-to-repeat-on-a-quiet-host) lists the results most affected by concurrent builds and the commands to repeat them.
 The [libc allocation census](libc-allocations.md) includes allocation counts by phase and a comparison with jemalloc and mimalloc.
 
+## Logging costs
+
+`zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with
+the same tracker warning and a varying torrent ID. These measure encoding
+alone. For transfer comparisons, keep [the logging settings](../docs/logging.md)
+and stderr consumer the same across runs. Each enabled destination reserves
+512 KiB for record data and 32 KiB for staging, plus queue metadata. Look
+for `scope=logging` and `dropped` when measuring a slow consumer.
+
+On 2026-12-26 one x86_64 run (Intel Core i5-1235U, Zig 0.17.1, 100,000
+records per format) took 457 ns per logfmt record and 849 ns per JSON
+record. Other builds were running. Repeat on an idle machine before using
+these numbers as a performance threshold.
+
 ## Large collections
 
 `zig build perf-large-install -Doptimize=fast -- --torrents 1000 --existing`

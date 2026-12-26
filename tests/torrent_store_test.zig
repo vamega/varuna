@@ -1,6 +1,7 @@
 //! The store that keeps torrents across a restart, and its writer thread.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const testing = std.testing;
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
@@ -43,7 +44,7 @@ const Fixture = struct {
         try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(self.path, &db, flags, null));
         defer _ = sqlite.sqlite3_close(db.?);
         sqlite.exec(db.?, text) catch |err| {
-            std.debug.print("{s}: {s}\n", .{ text, sqlite.sqlite3_errmsg(db.?) });
+            printReport("{s}: {s}\n", .{ text, sqlite.sqlite3_errmsg(db.?) });
             return err;
         };
     }
@@ -214,7 +215,7 @@ test "a patch changes the fields that it names and no others" {
             }
             try store.apply(&.{.{ .update = .{ .info_hash = expected.info_hash, .patch = patch } }});
             testing.expectEqualDeep(expected, try store.load(arena, expected.info_hash)) catch |err| {
-                std.debug.print("after a patch of {s}\n", .{name});
+                printReport("after a patch of {s}\n", .{name});
                 return err;
             };
         }

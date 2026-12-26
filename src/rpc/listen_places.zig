@@ -2,6 +2,7 @@
 //! See docs/bind-settings.md.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
@@ -143,9 +144,9 @@ fn expectPlaces(wanted: []const []const u8, addresses: ?[]const []const u8, devi
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var problem: []const u8 = "";
-    errdefer std.debug.print("{s}\n", .{problem});
+    errdefer printReport("{s}\n", .{problem});
     const places = try resolve(arena.allocator(), addresses, devices, 80, &problem);
-    errdefer for (places) |place| std.debug.print("{f}\n", .{place});
+    errdefer for (places) |place| printReport("{f}\n", .{place});
     try testing.expectEqual(wanted.len, places.len);
     for (wanted, places) |text, place| try testing.expectEqualStrings(text, try std.fmt.allocPrint(arena.allocator(), "{f}", .{place}));
 }
@@ -190,12 +191,12 @@ test "settings that can never work are refused, and the reason says which" {
         .{ &.{"127.0.0.1"}, &.{ "lo", "eth1" }, "can be reached over eth1" },
     }) |case| {
         const addresses, const devices, const reason = case;
-        errdefer std.debug.print("expected: {s}\n", .{reason});
+        errdefer printReport("expected: {s}\n", .{reason});
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         var problem: []const u8 = "";
         try testing.expectError(error.InvalidApiPlace, resolve(arena.allocator(), addresses, devices, 80, &problem));
-        errdefer std.debug.print("got: {s}\n", .{problem});
+        errdefer printReport("got: {s}\n", .{problem});
         try testing.expect(std.mem.indexOf(u8, problem, reason) != null);
     }
 }
@@ -216,7 +217,7 @@ test "the warnings are for the right settings" {
     }) |case| {
         var problem: []const u8 = "";
         const places = try resolve(arena.allocator(), case.bind, case.device, 80, &problem);
-        errdefer for (places) |place| std.debug.print("{f}\n", .{place});
+        errdefer for (places) |place| printReport("{f}\n", .{place});
         var remote = false;
         for (places) |*place| remote = remote or !place.isLocal();
         try testing.expectEqual(case.remote, remote);

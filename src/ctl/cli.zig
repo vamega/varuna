@@ -2,6 +2,7 @@
 //! tested without a daemon.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 const api_client = @import("api_client.zig");
@@ -331,7 +332,7 @@ test "each command builds its request" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     for (cases) |case| {
-        errdefer std.debug.print("command: {s}\n", .{case[0]});
+        errdefer printReport("command: {s}\n", .{case[0]});
         const built = try testBuild(arena_state.allocator(), case[0]);
         try testing.expectEqual(case[1], built.method);
         try testing.expectEqualStrings(case[2], built.path);
@@ -366,7 +367,7 @@ test "no command ignores an argument" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     for (cases) |case| {
-        errdefer std.debug.print("command: {s}\n", .{case[1]});
+        errdefer printReport("command: {s}\n", .{case[1]});
         try testing.expectError(case[0], testBuild(arena_state.allocator(), case[1]));
     }
 }

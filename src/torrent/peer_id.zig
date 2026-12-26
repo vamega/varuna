@@ -1,6 +1,5 @@
 const std = @import("std");
 const Random = @import("../runtime/random.zig").Random;
-const log = std.log.scoped(.peer_id);
 
 pub const prefix = "-VR0001-";
 

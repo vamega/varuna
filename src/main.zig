@@ -3,7 +3,23 @@ const builtin = @import("builtin");
 const varuna = @import("varuna");
 
 const posix = @import("posix_compat");
-pub fn main(init: std.process.Init.Minimal) !void {
+const logging = varuna.logging;
+const log = logging.scoped(.daemon);
+const LogOutput = varuna.io.LogOutput;
+pub const std_options: std.Options = .{ .logFn = logging.stdLog, .log_level = .debug };
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    run(init) catch |err| {
+        // Do not retry a stalled console with a blocking bootstrap write.
+        if (err != error.LogOutputFailed) log.err("daemon failed", .{ .reason = err });
+        return 1;
+    };
+    return 0;
+}
+
+fn run(init: std.process.Init.Minimal) !void {
+    // A console pipe can lose its reader even when the peers use io_uring.
+    posix.ignoreBrokenPipes();
     // Install SEGV handler to get a stack trace instead of silent crash
     std.debug.attachSegfaultHandler();
 
@@ -45,47 +61,34 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer loaded_cfg.deinit();
     const cfg = loaded_cfg.value;
 
+    const opts = try cfg.logging.options();
+    var output = try LogOutput.init(allocator, opts.format, cfg.logging.console, cfg.logging.file != null);
+    defer output.deinit(allocator);
+    logging.configure(opts, output.sink());
+    defer logging.configure(opts, null);
+
     var startup_arena = std.heap.ArenaAllocator.init(allocator);
     defer startup_arena.deinit();
     const startup_summary = try varuna.runtime.probe.detectCurrent(startup_arena.allocator());
 
-    // Banner
-    try stdout.print("varuna daemon starting\n", .{});
-    try varuna.app.writeStartupBannerForSummary(stdout, startup_summary);
+    log.info("varuna daemon starting", .{
+        .kernel = startup_summary.release,
+        .machine = startup_summary.machine,
+        .support = startup_summary.support,
+        .wsl = startup_summary.is_wsl,
+        .io_uring = startup_summary.io_uring_available,
+        .minimum_major = varuna.runtime.requirements.minimum_supported.major,
+        .minimum_minor = varuna.runtime.requirements.minimum_supported.minor,
+    });
     const requested_backend = try varuna.config.parseRuntimeIoBackend(cfg.daemon.io_backend);
     const selected_backend = varuna.runtime.probe.selectRuntimeIoBackend(requested_backend, startup_summary) catch |err| {
-        switch (err) {
-            error.UnsupportedKernel => {
-                try stdout.print(
-                    "startup blocked: requested io backend \"{s}\" requires kernel {s} to meet the supported minimum {}.{}\n",
-                    .{
-                        varuna.config.runtimeIoBackendName(requested_backend),
-                        startup_summary.release,
-                        varuna.runtime.requirements.minimum_supported.major,
-                        varuna.runtime.requirements.minimum_supported.minor,
-                    },
-                );
-            },
-            error.IoUringUnavailable => {
-                try stdout.print(
-                    "startup blocked: requested io backend \"{s}\" requires io_uring, but io_uring is unavailable on this host\n",
-                    .{varuna.config.runtimeIoBackendName(requested_backend)},
-                );
-            },
-            error.UnsupportedIoBackend => {
-                try stdout.print(
-                    "startup blocked: requested io backend \"{s}\" is not supported on {s}\n",
-                    .{ varuna.config.runtimeIoBackendName(requested_backend), @tagName(builtin.os.tag) },
-                );
-            },
-        }
-        try stdout.flush();
+        log.err("startup blocked", .{ .requested_backend = requested_backend, .os = builtin.os.tag, .reason = err });
         return err;
     };
-    try stdout.print("io backend: {s}\n", .{varuna.config.runtimeIoBackendName(selected_backend)});
-    try stdout.flush();
-
-    try runDaemonWithSelectedBackend(selected_backend, allocator, cfg, stdout);
+    log.info("selected I/O backend", .{ .backend = selected_backend });
+    const result = runDaemonWithSelectedBackend(selected_backend, allocator, cfg, &output);
+    if (output.failed) return error.LogOutputFailed;
+    try result;
 }
 
 fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]const []const u8 {
@@ -101,37 +104,37 @@ fn runDaemonWithSelectedBackend(
     selected_backend: varuna.config.RuntimeIoBackend,
     allocator: std.mem.Allocator,
     cfg: varuna.config.Config,
-    stdout: *std.Io.Writer,
+    output: *LogOutput,
 ) !void {
     switch (selected_backend) {
         .auto => unreachable,
         .io_uring => {
             if (comptime builtin.os.tag == .linux) {
-                return runDaemonWithBackend(varuna.io.backend.IoUringBackend, allocator, cfg, stdout);
+                return runDaemonWithBackend(varuna.io.backend.IoUringBackend, allocator, cfg, output);
             }
             return error.UnsupportedIoBackend;
         },
         .epoll_posix => {
             if (comptime builtin.os.tag == .linux) {
-                return runDaemonWithBackend(varuna.io.backend.EpollPosixBackend, allocator, cfg, stdout);
+                return runDaemonWithBackend(varuna.io.backend.EpollPosixBackend, allocator, cfg, output);
             }
             return error.UnsupportedIoBackend;
         },
         .epoll_mmap => {
             if (comptime builtin.os.tag == .linux) {
-                return runDaemonWithBackend(varuna.io.backend.EpollMmapBackend, allocator, cfg, stdout);
+                return runDaemonWithBackend(varuna.io.backend.EpollMmapBackend, allocator, cfg, output);
             }
             return error.UnsupportedIoBackend;
         },
         .kqueue_posix => {
             if (comptime builtin.os.tag == .macos) {
-                return runDaemonWithBackend(varuna.io.backend.KqueuePosixBackend, allocator, cfg, stdout);
+                return runDaemonWithBackend(varuna.io.backend.KqueuePosixBackend, allocator, cfg, output);
             }
             return error.UnsupportedIoBackend;
         },
         .kqueue_mmap => {
             if (comptime builtin.os.tag == .macos) {
-                return runDaemonWithBackend(varuna.io.backend.KqueueMmapBackend, allocator, cfg, stdout);
+                return runDaemonWithBackend(varuna.io.backend.KqueueMmapBackend, allocator, cfg, output);
             }
             return error.UnsupportedIoBackend;
         },
@@ -142,7 +145,7 @@ fn runDaemonWithBackend(
     comptime IO: type,
     allocator: std.mem.Allocator,
     file_cfg: varuna.config.Config,
-    stdout: *std.Io.Writer,
+    output: *LogOutput,
 ) !void {
     const EventLoop = varuna.io.event_loop.EventLoopOf(IO);
     const ApiHandler = varuna.rpc.handlers.ApiHandlerOf(IO);
@@ -153,22 +156,22 @@ fn runDaemonWithBackend(
 
     var resume_db_buf: [1024]u8 = undefined;
     const resume_db_path = resolveDbPath(&resume_db_buf, file_cfg.storage.resume_db, "resume.db") catch |err| {
-        std.log.err("no place for the resume DB: {t}. Set storage.resume_db, or set it to \":memory:\" to keep nothing", .{err});
+        log.err("no place for resume DB. Set storage.resume_db or use :memory: to keep nothing", .{ .reason = err });
         return err;
     };
 
     var preferences_arena = std.heap.ArenaAllocator.init(allocator);
     defer preferences_arena.deinit();
     const saved = loadSavedPreferences(preferences_arena.allocator(), resume_db_path) catch |err| {
-        std.log.err("cannot use the resume DB {s}: {s}", .{
-            std.mem.span(resume_db_path),
-            if (err == error.SqliteSchemaTooNew) "a newer varuna has written it" else @errorName(err),
+        log.err("cannot use resume DB", .{
+            .path = std.mem.span(resume_db_path),
+            .reason = if (err == error.SqliteSchemaTooNew) "a newer varuna has written it" else @errorName(err),
         });
         return err;
     };
     var cfg = file_cfg;
     cfg.applySavedPreferences(saved) catch |err| {
-        std.log.err("cannot apply saved preferences in {s}: {t}", .{ std.mem.span(resume_db_path), err });
+        log.err("cannot apply saved preferences", .{ .path = std.mem.span(resume_db_path), .reason = err });
         return err;
     };
 
@@ -176,13 +179,11 @@ fn runDaemonWithBackend(
     // Heap-allocated because EventLoop is very large (peers array, torrent
     // contexts, etc.) and would overflow the stack alongside the GPA state.
     const shared_el_heap = allocator.create(EventLoop) catch |err| {
-        try stdout.print("failed to allocate event loop: {s}\n", .{@errorName(err)});
-        try stdout.flush();
+        log.err("failed to allocate event loop", .{ .reason = err });
         return err;
     };
     shared_el_heap.* = EventLoop.initBare(allocator, cfg.performance.hasher_threads) catch |err| {
-        try stdout.print("failed to create event loop: {s}\n", .{@errorName(err)});
-        try stdout.flush();
+        log.err("failed to create event loop", .{ .reason = err });
         allocator.destroy(shared_el_heap);
         return err;
     };
@@ -192,17 +193,25 @@ fn runDaemonWithBackend(
         allocator.destroy(shared_el_heap);
     }
 
+    if (cfg.logging.file) |path| {
+        const log_path = try preferences_arena.allocator().dupeSentinel(u8, path, 0);
+        output.open(&shared_el.io, log_path) catch |err| {
+            log.err("cannot open log file", .{ .path = path, .reason = err });
+            return err;
+        };
+    }
+    shared_el.log_output = output;
+
     // Install signalfd for graceful shutdown via io_uring. SIGINT/SIGTERM
     // produce a POLL_ADD CQE that breaks submit_and_wait immediately.
     shared_el.installSignalFd() catch |err| {
-        try stdout.print("warning: signalfd setup failed ({s}), falling back to signal handler\n", .{@errorName(err)});
-        try stdout.flush();
+        log.warn("signalfd setup failed, falling back to signal handler", .{ .reason = err });
         varuna.io.signal.unblockSignals();
     };
 
     shared_el.source = varuna.io.bound_socket.Source.init(cfg.network.bind_device, cfg.network.bind_address) catch |err| {
         // Without it, everything would go out of the default address.
-        std.log.err("{t}: check network.bind_device and network.bind_address", .{err});
+        log.err("check network.bind_device and network.bind_address", .{ .reason = err });
         return err;
     };
     logSource(shared_el);
@@ -213,7 +222,13 @@ fn runDaemonWithBackend(
         const budget = varuna.io.data_files.Budget.forLimit(requested, limits.cur);
         const overhead = budget.handles + budget.workers * budget.batch + 32;
         if (budget.handles < requested or overhead + @as(u64, cfg.network.max_connections) > limits.cur)
-            std.log.warn("file descriptor soft limit {d}, hard limit {d}: allowing {d} cached data files, {d} startup files and up to {d} peer connections. Raise LimitNOFILE or reduce connection limits if resources run short", .{ limits.cur, limits.max, budget.handles, budget.workers * budget.batch, cfg.network.max_connections });
+            log.warn("file descriptor limit may constrain transfers. Raise LimitNOFILE or reduce connection limits", .{
+                .soft = limits.cur,
+                .hard = limits.max,
+                .cached_files = budget.handles,
+                .startup_files = budget.workers * budget.batch,
+                .peers = cfg.network.max_connections,
+            });
         shared_el.data_files = .init(allocator, &shared_el.io, budget.handles);
         shared_el.data_files.start_workers = budget.workers;
         shared_el.data_files.start_batch = budget.batch;
@@ -266,7 +281,7 @@ fn runDaemonWithBackend(
     };
     shared_el.utp_preallocate_packet_pool = transport_disp.toEnableUtp();
 
-    var dht_state = try initDht(allocator, shared_el, cfg, file_cfg.network.dht, stdout);
+    var dht_state = try initDht(allocator, shared_el, cfg, file_cfg.network.dht);
     defer dht_state.deinit(allocator);
 
     // Start the shared UDP socket (used by both DHT and uTP). This must happen
@@ -275,8 +290,7 @@ fn runDaemonWithBackend(
     const utp_needed = transport_disp.toEnableUtp();
     if (cfg.network.dht or utp_needed) {
         shared_el.startUtpListener() catch |err| {
-            try stdout.print("warning: failed to start UDP listener: {s}\n", .{@errorName(err)});
-            try stdout.flush();
+            log.warn("failed to start UDP listener", .{ .reason = err });
         };
     }
 
@@ -292,9 +306,9 @@ fn runDaemonWithBackend(
     restoreState(&session_manager) catch |err| {
         // Without the database the torrents would seem to be gone, and adding
         // them again would download them again.
-        std.log.err("cannot use the resume DB {s}: {s}", .{
-            std.mem.span(resume_db_path),
-            if (err == error.SqliteSchemaTooNew) "a newer varuna has written it" else @errorName(err),
+        log.err("cannot use resume DB", .{
+            .path = std.mem.span(resume_db_path),
+            .reason = if (err == error.SqliteSchemaTooNew) "a newer varuna has written it" else @errorName(err),
         });
         return err;
     };
@@ -303,7 +317,7 @@ fn runDaemonWithBackend(
         // The event loop asks these, now and whenever nobody answers any more.
         shared_el.dht_bootstrap_nodes = &varuna.dht.bootstrap.bootstrap_nodes;
         _ = session_manager.ensureUdpTrackerExecutor() catch |err| {
-            std.log.warn("the DHT cannot resolve its bootstrap nodes: {s}", .{@errorName(err)});
+            log.warn("the DHT cannot resolve its bootstrap nodes", .{ .reason = err });
         };
     }
 
@@ -328,11 +342,15 @@ fn runDaemonWithBackend(
     defer api_handler_global = null;
     api_server.setHandler(globalApiHandler);
 
-    try stdout.writeAll("api: ");
-    try api_server.writeListening(stdout);
-    try stdout.writeAll(if (systemd_sockets != null) " (sockets from systemd)\n" else "\n");
-    try stdout.print("ready (Ctrl-C to stop)\n", .{});
-    try stdout.flush();
+    var addresses: [logging.line_size]u8 = undefined;
+    var listening = std.Io.Writer.fixed(&addresses);
+    if (api_server.writeListening(&listening)) {
+        log.info("WebAPI ready", .{ .addresses = listening.buffered(), .systemd = systemd_sockets != null });
+    } else |_| {
+        log.info("WebAPI ready", .{ .truncated = true, .systemd = systemd_sockets != null });
+    }
+    log.info("ready (Ctrl-C to stop)", .{});
+    output.pump(&shared_el.io);
 
     varuna.daemon.systemd.notifyReady();
 
@@ -357,15 +375,14 @@ fn runDaemonWithBackend(
     if (transport_disp.incoming_tcp) {
         if (if (systemd_sockets) |sockets| sockets.peer else null) |fd| {
             if (shared_el.source.isSet()) {
-                std.log.warn("the peer socket of systemd is not used, because network.bind_device or network.bind_address is set", .{});
+                log.warn("the peer socket of systemd is not used, because network.bind_device or network.bind_address is set", .{});
             } else {
                 try shared_el.ensureAccepting(fd);
                 shared_el.inherited_peer_listener = true;
             }
         }
         shared_el.startTcpListener() catch |err| {
-            try stdout.print("warning: failed to start TCP listener: {s}\n", .{@errorName(err)});
-            try stdout.flush();
+            log.warn("failed to start TCP listener", .{ .reason = err });
         };
     }
     defer shared_el.stopTcpListener();
@@ -378,8 +395,7 @@ fn runDaemonWithBackend(
     while (!varuna.io.signal.isShutdownRequested()) {
         if (main_loop.beginDrain()) {
             varuna.daemon.systemd.notifyStopping();
-            try stdout.print("\ndraining in-flight transfers...\n", .{});
-            try stdout.flush();
+            log.info("draining in-flight transfers", .{});
         }
         if (use_cares and !shared_el.draining) dns_files.tick(shared_el.clock.monotonicMs());
         main_loop.tick();
@@ -389,17 +405,14 @@ fn runDaemonWithBackend(
     if (!main_loop.drain_announced) {
         varuna.daemon.systemd.notifyStopping();
     }
-    try stdout.print("\nshutting down...\n", .{});
-    try stdout.flush();
+    log.info("shutting down", .{});
 }
 
 fn logSource(el: anytype) void {
     const source = &el.source;
     if (!source.isSet()) return;
-    std.log.info("torrent sockets use {f}", .{source.*});
-    if (source.address) |address| std.log.info("{s} peers, trackers, web seeds and DHT nodes are not contacted, because network.bind_address is of the other family", .{
-        if (address.any.family == posix.AF.INET) "IPv6" else "IPv4",
-    });
+    log.info("torrent socket binding", .{ .source = source.* });
+    if (source.address) |address| log.info("address family excluded by network.bind_address for peers, trackers, web seeds and DHT", .{ .family = if (address.any.family == posix.AF.INET) "IPv6" else "IPv4" });
     varuna.io.dns.reportBinding(source, &el.status_log, el.clock.now());
 }
 
@@ -426,18 +439,18 @@ const DhtState = struct {
             if (self.persist) |*dp| {
                 if (engine.exportNodes(allocator)) |nodes| {
                     defer allocator.free(nodes);
-                    std.log.info("dht: saving {d} nodes to DB", .{nodes.len});
+                    log.info("saving DHT nodes", .{ .nodes = nodes.len });
                     dp.saveNodes(nodes) catch |err| {
-                        std.log.err("dht: failed to save nodes: {s}: {s}", .{ @errorName(err), dp.lastErrorMessage() });
+                        log.err("failed to save DHT nodes", .{ .reason = err, .detail = dp.lastErrorMessage() });
                     };
                     dp.saveNodeId(engine.own_id) catch |err| {
-                        std.log.err("dht: failed to save node ID: {s}: {s}", .{ @errorName(err), dp.lastErrorMessage() });
+                        log.err("failed to save DHT node ID", .{ .reason = err, .detail = dp.lastErrorMessage() });
                     };
                 } else |err| {
-                    std.log.err("dht: failed to export nodes: {s}", .{@errorName(err)});
+                    log.err("dht: failed to export nodes", .{ .reason = err });
                 }
             } else {
-                std.log.warn("dht: no persistence DB, nodes not saved", .{});
+                log.warn("dht: no persistence DB, nodes not saved", .{});
             }
             engine.deinit();
             allocator.destroy(engine);
@@ -464,7 +477,6 @@ fn initDht(
     shared_el: anytype,
     cfg: varuna.config.Config,
     dht_configured: bool,
-    stdout: *std.Io.Writer,
 ) !DhtState {
     var state = DhtState{};
     errdefer state.deinit(allocator);
@@ -506,8 +518,7 @@ fn initDht(
     // Keep the engine available when an API override turns it off.
     if (cfg.network.dht or dht_configured) {
         const engine = varuna.dht.DhtEngine.create(allocator, &shared_el.random, dht_node_id) catch |err| {
-            try stdout.print("warning: failed to create DHT engine: {s}\n", .{@errorName(err)});
-            try stdout.flush();
+            log.warn("failed to create DHT engine", .{ .reason = err });
             return state;
         };
         state.engine = engine;
@@ -521,8 +532,7 @@ fn initDht(
                 defer allocator.free(saved_nodes);
                 engine.loadPersistedNodes(saved_nodes);
                 if (saved_nodes.len > 0) {
-                    try stdout.print("dht: loaded {d} persisted nodes\n", .{saved_nodes.len});
-                    try stdout.flush();
+                    log.info("loaded DHT nodes", .{ .nodes = saved_nodes.len });
                 }
             } else |_| {}
         }
@@ -597,7 +607,7 @@ fn initApiServer(
 
     var server = if (systemd_fds) |fds| server: {
         if (daemon.api_bind != null or daemon.api_device != null) {
-            std.log.warn("the WebAPI uses the sockets of systemd, so daemon.api_bind and daemon.api_device are ignored", .{});
+            log.warn("the WebAPI uses the sockets of systemd, so daemon.api_bind and daemon.api_device are ignored", .{});
         }
         break :server try ApiServer.initWithFds(allocator, &shared_el.io, fds);
     } else server: {
@@ -605,16 +615,16 @@ fn initApiServer(
         defer arena.deinit();
         var problem: []const u8 = "";
         const places = varuna.rpc.listen_places.resolve(arena.allocator(), daemon.api_bind, daemon.api_device, daemon.api_port, &problem) catch |err| {
-            if (err == error.InvalidApiPlace) std.log.err("{s}", .{problem});
+            if (err == error.InvalidApiPlace) log.err(problem, .{});
             return err;
         };
         if (varuna.rpc.listen_places.isWiderThanBefore(places, cfg.network.bind_device)) {
-            std.log.warn("the WebAPI listens on all networks. network.bind_device does not hold for it any more. To have it only there again, set daemon.api_device = \"{s}\"", .{cfg.network.bind_device.?});
+            log.warn("WebAPI listens on all networks. Set daemon.api_device to restrict it to the torrent interface", .{ .device = cfg.network.bind_device.? });
         }
         break :server try ApiServer.initAt(allocator, &shared_el.io, places);
     };
     if (server.isRemote() and std.mem.eql(u8, daemon.api_password, (varuna.config.Config.Daemon{}).api_password)) {
-        std.log.warn("other machines can connect to the WebAPI, and its password is the default one. Set daemon.api_password", .{});
+        log.warn("other machines can connect to the WebAPI, and its password is the default one. Set daemon.api_password", .{});
     }
     return server;
 }

@@ -12,6 +12,7 @@
 //! process (see `World.fail`), so nothing here has to unwind.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -488,14 +489,14 @@ pub const World = struct {
         std.mem.writeInt(u64, buf[9..17], a, .little);
         std.mem.writeInt(u64, buf[17..25], b, .little);
         self.history.update(&buf);
-        if (self.show_events) std.debug.print("{d} {c} {d} {x}\n", .{ self.now - epoch_ns, kind, a, b });
+        if (self.show_events) printReport("{d} {c} {d} {x}\n", .{ self.now - epoch_ns, kind, a, b });
     }
 
     /// Record a line that a failure report shows.
     pub fn log(self: *World, comptime fmt: []const u8, args: anytype) void {
         const t = self.now - epoch_ns;
         const line = std.fmt.allocPrint(gpa, "[{d:>5}.{d:0>3}] " ++ fmt, .{ t / sec, (t % sec) / ms } ++ args) catch return;
-        if (self.verbose) std.debug.print("{s}\n", .{line});
+        if (self.verbose) printReport("{s}\n", .{line});
         gpa.free(self.recent[self.recent_next]);
         self.recent[self.recent_next] = line;
         self.recent_next = (self.recent_next + 1) % self.recent.len;
@@ -504,14 +505,14 @@ pub const World = struct {
     /// Report a broken promise and end the process. `signature` names the
     /// kind of failure; shrinking keeps it the same.
     pub fn fail(self: *World, signature: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
-        std.debug.print("\n", .{});
+        printReport("\n", .{});
         if (!self.verbose) for (0..self.recent.len) |i| {
             const line = self.recent[(self.recent_next + i) % self.recent.len];
-            if (line.len > 0) std.debug.print("{s}\n", .{line});
+            if (line.len > 0) printReport("{s}\n", .{line});
         };
         if (self.onFail) |f| f();
-        std.debug.print("HISTORY {x:0>16}\n", .{self.history.final()});
-        std.debug.print("FAIL: {s}\n  " ++ fmt ++ "\n  at {d} s of virtual time\n", .{signature} ++ args ++ .{(self.now - epoch_ns) / sec});
+        printReport("HISTORY {x:0>16}\n", .{self.history.final()});
+        printReport("FAIL: {s}\n  " ++ fmt ++ "\n  at {d} s of virtual time\n", .{signature} ++ args ++ .{(self.now - epoch_ns) / sec});
         std.process.exit(70);
     }
 

@@ -1,5 +1,6 @@
 //! Drive the c-ares adapter on a real io_uring with a loopback nameserver.
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -197,7 +198,7 @@ test "c-ares closes resolver IO across simulated cancellation schedules" {
     };
 
     for (0..12) |seed| {
-        errdefer std.debug.print("c-ares cancellation schedule seed {d}\n", .{seed});
+        errdefer printReport("c-ares cancellation schedule seed {d}\n", .{seed});
         var io = try SimIO.init(testing.allocator, .{
             .seed = seed,
             .hostility = .{ .inline_callback = 1 },

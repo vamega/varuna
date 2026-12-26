@@ -2,6 +2,7 @@
 //! Varuna never sends such requests to itself, so no swarm of daemons tests this.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const Fixture = @import("fixture.zig");
 const thread = @import("thread_compat");
@@ -29,7 +30,7 @@ const Probe = struct {
         try self.send(&handshake);
         try self.receiveAll(&handshake, Shell.nowSeconds() + 10);
         if (!std.mem.eql(u8, handshake[1..20], "BitTorrent protocol")) {
-            std.debug.print("the daemon answered the handshake with {x}\n", .{&handshake});
+            printReport("the daemon answered the handshake with {x}\n", .{&handshake});
             return error.BadHandshake;
         }
         return self;
@@ -93,12 +94,12 @@ pub fn expectOnlyValidBlocks(
         .{ .name = "a piece after the last one", .piece = Fixture.piece_count, .offset = 0 },
     };
     if (!try serves(shell, address, port, info_hash, .{ have, 0 }, null)) {
-        std.debug.print("wire probe: the node did not serve a piece it has\n", .{});
+        printReport("wire probe: the node did not serve a piece it has\n", .{});
         return error.WrongBlocksServed;
     }
     for (cases) |case| {
         if (!try serves(shell, address, port, info_hash, .{ case.piece, case.offset }, .{ have, 0 })) continue;
-        std.debug.print("wire probe: the node served {s}\n", .{case.name});
+        printReport("wire probe: the node served {s}\n", .{case.name});
         return error.WrongBlocksServed;
     }
 }
@@ -163,7 +164,7 @@ pub fn expectBlocksForSlowReader(shell: *Shell, address: []const u8, port: u16, 
             try probe.request(asked / 4, asked % 4 * block_length, block_length);
         }
         const message = probe.receive(deadline) catch |err| {
-            std.debug.print("slow reader: {t} after {d} blocks\n", .{ err, received });
+            printReport("slow reader: {t} after {d} blocks\n", .{ err, received });
             // After wrong bytes, a length can be anything.
             return if (err == error.MessageTooLong) error.StreamBroken else err;
         };
@@ -173,7 +174,7 @@ pub fn expectBlocksForSlowReader(shell: *Shell, address: []const u8, port: u16, 
         const start = @as(usize, piece) * Fixture.piece_length + offset;
         const block = message.payload[8..];
         if (block.len != block_length or start + block.len > payload.len or !std.mem.eql(u8, block, payload[start..][0..block.len])) {
-            std.debug.print("slow reader: wrong bytes in block {d} (piece {d}, offset {d})\n", .{ received, piece, offset });
+            printReport("slow reader: wrong bytes in block {d} (piece {d}, offset {d})\n", .{ received, piece, offset });
             return error.StreamBroken;
         }
         received += 1;

@@ -6,6 +6,7 @@
 //! moved or deleted after a write, those stop as well.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const testing = std.testing;
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
@@ -288,7 +289,7 @@ const Daemon = struct {
             if (self.isIdle()) return self.sm.store_writer.?.flush();
         }
         var iter = self.sm.sessions.valueIterator();
-        while (iter.next()) |session| std.debug.print("{s}: {t}\n", .{ session.*.name, session.*.state });
+        while (iter.next()) |session| printReport("{s}: {t}\n", .{ session.*.name, session.*.state });
         return error.DaemonNeverIdle;
     }
 
@@ -749,7 +750,7 @@ test "magnet links come back, and as torrents once they had their metadata" {
         try daemon.settle();
         const has_metadata = run >= 2;
         for (contents, std.enums.values(Kind)) |content, kind| {
-            errdefer std.debug.print("{t} link in run {d}\n", .{ kind, run });
+            errdefer printReport("{t} link in run {d}\n", .{ kind, run });
             const stats = try daemon.sm.getStats(&content.hex);
             try testing.expectEqual(has_metadata, stats.has_metadata);
             try testing.expectEqual(if (has_metadata) State.downloading else State.metadata_fetching, stats.state);
@@ -866,7 +867,7 @@ test "a saved torrent that cannot be loaded stays in the list, unchanged, until 
         .{ .sql = "UPDATE rate_limits SET dl_limit = -1; DELETE FROM categories; DELETE FROM global_tags", .message = "'dl_limit'", .category = "" },
     };
     for (cases) |case| {
-        errdefer std.debug.print("after: {s}\n", .{case.sql});
+        errdefer printReport("after: {s}\n", .{case.sql});
         var world = try World.init();
         defer world.deinit();
         const content = try Content.init(world.arena.allocator(), "bad");
@@ -1244,7 +1245,7 @@ const Ending = enum { pause, pause_during_sync, pause_and_exit, exit, resume_at_
 
 test "pieces that finished just before a pause or an exit are saved as finished" {
     for (std.enums.values(Ending)) |ending| {
-        errdefer std.debug.print("ending: {t}\n", .{ending});
+        errdefer printReport("ending: {t}\n", .{ending});
         var world = try World.init();
         defer world.deinit();
         const content = try Content.init(world.arena.allocator(), "fresh");
@@ -1842,7 +1843,7 @@ fn killDuring(victims: *const Victims, moment: Moment) !bool {
     const operation = victims.operation;
     const content = victims.content;
     const other = victims.other;
-    errdefer std.debug.print("{t} with a kill at {any}\n", .{ operation, moment });
+    errdefer printReport("{t} with a kill at {any}\n", .{ operation, moment });
     try victims.reset();
 
     var daemon: *Daemon = undefined;
@@ -1966,7 +1967,7 @@ test "a kill while a magnet link becomes a torrent leaves one or the other" {
     var write: u32 = 0;
     var over = false;
     while (!over) : (write += 1) {
-        errdefer std.debug.print("with a kill at write {d}\n", .{write});
+        errdefer printReport("with a kill at write {d}\n", .{write});
         for ([_][]const u8{ "data", "resume.db-wal", "resume.db-shm" }) |name| try world.tmp.dir.deleteTree(name);
         try world.tmp.dir.writeFile(.{ .sub_path = "resume.db", .data = db });
         crash_vfs.arm(std.math.maxInt(u32));
@@ -2310,7 +2311,7 @@ test "old pieces do not count for a torrent whose files are gone" {
     for (std.enums.values(Return)) |how| {
         var write: u32 = 0;
         while (true) : (write += 1) {
-            errdefer std.debug.print("{t} with a kill at write {d}\n", .{ how, write });
+            errdefer printReport("{t} with a kill at write {d}\n", .{ how, write });
             if (try addWithoutFiles(&world, content, how, write)) break;
         }
         try testing.expect(write >= 2);
@@ -2333,7 +2334,7 @@ test "the next start does not repeat a move that was given up" {
 
     const End = enum { failed, cancelled, forgotten, resumed, picked };
     for (std.enums.values(End)) |end| {
-        errdefer std.debug.print("{t}\n", .{end});
+        errdefer printReport("{t}\n", .{end});
         switch (end) {
             .failed, .cancelled, .forgotten => {
                 const id = try daemon.sm.startMoveJob(hash, if (end == .failed) world.path("file/x") else new);
@@ -2414,7 +2415,7 @@ test "a move that stops halfway can be finished or undone" {
     const new = world.path("new");
     const Repair = enum { resumed, forced, restarted, moved_again, moved_back, rechecked, rechecked_while_stopped };
     for (std.enums.values(Repair)) |repair| for ([_]bool{ false, true }) |cancelled| {
-        errdefer std.debug.print("{t}, cancelled: {}\n", .{ repair, cancelled });
+        errdefer printReport("{t}, cancelled: {}\n", .{ repair, cancelled });
         const content = try Content.init(world.arena.allocator(), try std.fmt.allocPrint(world.arena.allocator(), "{t}{}", .{ repair, cancelled }));
         const hash = &content.hex;
         var daemon = try Daemon.start(&world);
@@ -2847,7 +2848,7 @@ const Padded = struct {
             const is_expected = for (expected) |other| {
                 if (std.mem.eql(u8, name, other)) break true;
             } else false;
-            errdefer std.debug.print("{s} should {s}\n", .{ name, if (is_expected) "stay" else "go" });
+            errdefer printReport("{s} should {s}\n", .{ name, if (is_expected) "stay" else "go" });
             try testing.expectEqual(is_expected, world.exists(path));
         }
         try testing.expect(world.exists("zeros"));
@@ -2975,7 +2976,7 @@ test "categories and tags that cannot be read stop the start and stay on the tor
         .{ "banned_ips", "address, source, reason, created_at", "'x', 0, '', abs(-9223372036854775807 - 1)" },
         .{ "banned_ranges", "start_addr, end_addr, source, id, created_at", "'x', 'x', 0, 0, abs(-9223372036854775807 - 1)" },
     }) |damage| {
-        errdefer std.debug.print("{s}\n", .{damage[0]});
+        errdefer printReport("{s}\n", .{damage[0]});
         const arena = world.arena.allocator();
         // Reading this view fails after its first row, as a bad sector would.
         // Without the triggers, SQLite would refuse the statements that write.
@@ -3030,7 +3031,7 @@ test "a link with only a v2 hash becomes a torrent that keeps this hash" {
         const other_v1: ?[20]u8 = if (version == .hybrid) v1_hash else null;
         // The second run has the metadata from the first, the third from the database.
         for (0..3) |run| {
-            errdefer std.debug.print("{t} in run {d}\n", .{ version, run });
+            errdefer printReport("{t} in run {d}\n", .{ version, run });
             if (run > 0) daemon = try Daemon.start(&world);
             defer daemon.stop();
             daemon.peers = &peers;
@@ -3073,7 +3074,7 @@ test "the hashes of v2 pieces that peers gave are kept, so a restart can check w
     const size = 16 * 1024;
     const file_pieces = 4;
     for ([_]enum { kill, exit, pause }{ .kill, .exit, .pause }) |ending| {
-        errdefer std.debug.print("ending: {t}\n", .{ending});
+        errdefer printReport("ending: {t}\n", .{ending});
         var world = try World.init();
         defer world.deinit();
         const arena = world.arena.allocator();
@@ -3306,7 +3307,7 @@ test "a torrent added with skip_checking seeds at once and checks each piece bef
 test "a wrong piece of a torrent added with skip_checking is never sent and leads to a check" {
     const Kind = enum { damaged, cut_short, fresh_pages_needed };
     for (std.enums.values(Kind)) |kind| {
-        errdefer std.debug.print("kind: {t}\n", .{kind});
+        errdefer printReport("kind: {t}\n", .{kind});
         var world = try World.init();
         defer world.deinit();
         const content = try Content.init(world.arena.allocator(), "promised");
@@ -3350,7 +3351,7 @@ test "a wrong piece of a torrent added with skip_checking is never sent and lead
 test "skip_checking is ignored if a file is missing or too short" {
     const Kind = enum { nothing_there, one_missing, one_short };
     for (std.enums.values(Kind)) |kind| for ([_]bool{ false, true }) |is_killed| {
-        errdefer std.debug.print("kind: {t}, killed: {}\n", .{ kind, is_killed });
+        errdefer printReport("kind: {t}, killed: {}\n", .{ kind, is_killed });
         var world = try World.init();
         defer world.deinit();
         const content = try Content.init(world.arena.allocator(), "partial");

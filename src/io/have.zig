@@ -7,7 +7,7 @@ const protocol = @import("protocol.zig");
 const pw = @import("../net/peer_wire.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 
-const log = std.log.scoped(.have);
+const log = @import("logging").scoped(.have);
 
 /// Pieces that one peer is told about in one pass.
 const max_per_pass = 1024;
@@ -36,7 +36,7 @@ pub fn noteRecheck(el: anytype, torrent_id: types.TorrentId, before: *const Bitf
 
 /// Nothing in the protocol takes a piece back, so begin anew with everyone.
 fn reconnectPeers(el: anytype, tc: *types.TorrentContext, torrent_id: types.TorrentId) void {
-    log.info("torrent {d} lost pieces, connecting to its {d} peers again", .{ torrent_id, tc.peer_slots.items.len });
+    log.info("lost pieces, reconnecting peers", .{ .torrent_id = torrent_id, .peers = tc.peer_slots.items.len });
     var i = tc.peer_slots.items.len;
     while (i > 0) {
         i -= 1;

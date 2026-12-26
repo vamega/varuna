@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const handlers_mod = varuna.rpc.handlers;
 const server_mod = varuna.rpc.server;
@@ -673,7 +674,7 @@ test "a torrent that cannot be loaded refuses changes, but not those of all torr
     bad[39] = '1';
     ctx.sm.sessions.get(&bad).?.is_unloadable = true;
     for ([_][]const u8{ "start", "stop", "recheck", "toggleSequentialDownload" }) |action| {
-        errdefer std.debug.print("{s}\n", .{action});
+        errdefer printReport("{s}\n", .{action});
         var path: [64]u8 = undefined;
         const url = try std.fmt.bufPrint(&path, "/api/v2/torrents/{s}", .{action});
         try std.testing.expectEqual(200, ctx.handle("POST", url, "hashes=all").status);

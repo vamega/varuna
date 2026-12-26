@@ -22,7 +22,7 @@ const fs = @import("fs_compat");
 const posix = @import("posix_compat");
 const torrent_store = @import("../storage/torrent_store.zig");
 const TorrentStoreWriter = @import("../storage/torrent_store_writer.zig").TorrentStoreWriter;
-const log = std.log.scoped(.suspect_files);
+const log = @import("logging").scoped(.suspect_files);
 
 pub const SuspectFiles = struct {
     allocator: std.mem.Allocator,
@@ -54,7 +54,7 @@ pub const SuspectFiles = struct {
 
     pub fn note(self: *SuspectFiles, info_hash: [20]u8, root: []const u8, relative_path: []const u8) void {
         self.add(info_hash, root, relative_path) catch |err| {
-            log.warn("all files are suspect from now on: {t}", .{err});
+            log.warn("all files are suspect from now on", .{ .reason = err });
             self.is_incomplete = true;
         };
     }
@@ -104,7 +104,7 @@ pub const SuspectFiles = struct {
 
     fn save(self: *SuspectFiles, change: torrent_store.Change) void {
         const writer = self.store_writer orelse return;
-        _ = writer.submit(change) catch |err| log.err("a change is not saved ({t}): {t}", .{ change, err });
+        _ = writer.submit(change) catch |err| log.err("change was not saved", .{ .change = change, .reason = err });
     }
 };
 

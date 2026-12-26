@@ -2,6 +2,7 @@
 //! at full speed again and again when it fails.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const testing = std.testing;
 const varuna = @import("varuna");
 const once = @import("received_once_test.zig");
@@ -31,7 +32,7 @@ test "a web seed alone gives a torrent of many small files" {
         // Few files in each piece, but many in a run of them.
         .{ .files = 300, .largest = 4000, .piece_size = 4096 },
     }, 0..) |case, i| {
-        errdefer std.debug.print("{}\n", .{case});
+        errdefer printReport("{}\n", .{case});
         const files = try testing.allocator.alloc(File, case.files);
         defer testing.allocator.free(files);
         smallFiles(files, case.largest, i);
@@ -143,7 +144,7 @@ test "files that a web seed has on a mirror are asked for there" {
         // The mirror is not one for all files.
         .{ .files = 100, .mirror = .same_names, .lacks = 70, .redirects = 60 },
     }) |case| {
-        errdefer std.debug.print("{}\n", .{case});
+        errdefer printReport("{}\n", .{case});
         var d: Download = undefined;
         try d.initFiles(case.piece_size, files[0..case.files], &.{});
         defer d.deinit();

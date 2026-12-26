@@ -1,5 +1,6 @@
 //! What the client does with keys and answers. Screens are in snapshot_test.zig.
 const std = @import("std");
+const printReport = @import("logging").report;
 const api = @import("api.zig");
 const fixture = @import("fixture.zig");
 const model = @import("model.zig");
@@ -68,7 +69,7 @@ fn expectText(s: *Session, text: []const u8) !void {
     if (try g.contains(s.arena.allocator(), text)) return;
     var out: std.Io.Writer.Allocating = .init(s.arena.allocator());
     try g.writeText(s.arena.allocator(), &out.writer);
-    std.debug.print("not on the screen: {s}\n{s}", .{ text, out.written() });
+    printReport("not on the screen: {s}\n{s}", .{ text, out.written() });
     return error.TextNotFound;
 }
 
@@ -368,7 +369,7 @@ test "no screen contains control characters" {
                     while (it.nextCodepoint()) |cp| {
                         const control = cp < 0x20 or (cp >= 0x7f and cp < 0xa0) or (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
                         if (control) {
-                            std.debug.print("U+{x:0>4} at {d}x{d} after \"{s}\"\n", .{ cp, cols, rows, script });
+                            printReport("U+{x:0>4} at {d}x{d} after \"{s}\"\n", .{ cp, cols, rows, script });
                             return error.ControlCharacter;
                         }
                     }
@@ -392,7 +393,7 @@ test "ten thousand torrents" {
     const each = @divTrunc(begin.untilNow(io, .awake).toMilliseconds(), 20);
     // Generous, for debug builds on a busy machine. This finds quadratic code.
     if (each > 500) {
-        std.debug.print("one refresh and frame took {d} ms\n", .{each});
+        printReport("one refresh and frame took {d} ms\n", .{each});
         return error.TooSlow;
     }
 }

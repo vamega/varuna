@@ -3,6 +3,30 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "logging-no-console-deadline",
+        .file = "src/io/real_io.zig",
+        .old = "if (op.stream_timeout_ms != 0) try self.linkDeadline",
+        .new = "if (op.stream_timeout_ms == 0xFFFFFFFF) try self.linkDeadline",
+    },
+    .{
+        .name = "logging-raw-wire-text",
+        .file = "src/logging.zig",
+        .old = "if (std.unicode.utf8ValidateSlice(text)) return std.json.Stringify.encodeJsonString",
+        .new = "if (text.len > 0 or std.unicode.utf8ValidateSlice(text)) return std.json.Stringify.encodeJsonString",
+    },
+    .{
+        .name = "logging-short-write",
+        .file = "src/io/log_output.zig",
+        .old = "s.pos += n;",
+        .new = "s.pos = s.end;",
+    },
+    .{
+        .name = "logging-silent-overflow",
+        .file = "src/io/log_output.zig",
+        .old = "_ = q.lost.fetchAdd(1, .monotonic);",
+        .new = "",
+    },
+    .{
         .name = "sync-advances-past-unseen-edit",
         .file = "src/rpc/sync.zig",
         .old = "try json.write(if (is_whole) self.rid else self.rid - 1);",
@@ -510,8 +534,8 @@
     .{
         .name = "restarted-listener-deaf",
         .file = "src/io/peer_handler.zig",
-        .old = "self.submitAccept() catch |err| log.err(\"failed to submit peer accept: {t}\", .{err});",
-        .new = "if (fd == self.listen_fd) self.submitAccept() catch |err| log.err(\"failed to submit peer accept: {t}\", .{err});",
+        .old = "self.submitAccept() catch |err| log.err(\"failed to submit peer accept\", .{ .reason = err });",
+        .new = "if (fd == self.listen_fd) self.submitAccept() catch |err| log.err(\"failed to submit peer accept\", .{ .reason = err });",
     },
     .{
         .name = "api-server-freed-in-flight",
@@ -852,7 +876,7 @@
     .{
         .name = "mmap-write-without-space",
         .file = "src/io/epoll_mmap_io.zig",
-        .old = "if (op.may_lack_space) return self.submitBlockingOp(.{ .write = op }, c);",
+        .old = "if (op.may_lack_space or op.offset == ifc.WriteOp.stream) return self.submitBlockingOp(.{ .write = op }, c);",
         .new = "",
     },
     .{

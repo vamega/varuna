@@ -3,6 +3,7 @@
 //! runs on loopback, with DHT and PEX off.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const checks = @import("checks.zig");
@@ -106,13 +107,13 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         for (scenarios) |scenario| {
             if (std.mem.eql(u8, arg, scenario.name)) break;
         } else {
-            std.debug.print("unknown scenario: {s}\n", .{arg});
+            printReport("unknown scenario: {s}\n", .{arg});
             return error.InvalidArgument;
         }
     }
     for (scenarios, 0..) |scenario, i| {
         if (!(all_bindings and i < bindings.len) and !harness.argsContain(args, scenario.name)) continue;
-        std.debug.print("--- scenario {s} ---\n", .{scenario.name});
+        printReport("--- scenario {s} ---\n", .{scenario.name});
         const start = Shell.nowSeconds();
         const dir = try shell.path(&.{ work_dir, scenario.name });
         try shell.makePath(dir);
@@ -121,12 +122,12 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
             continue;
         }
         scenario.run(shell, dir) catch |err| {
-            std.debug.print("scenario {s} FAILED: {t}; work dir: {s}\n", .{ scenario.name, err, dir });
+            printReport("scenario {s} FAILED: {t}; work dir: {s}\n", .{ scenario.name, err, dir });
             return err;
         };
         // Fails here, so that the message is next to the scenario at fault.
         try shell.checkFaults();
-        std.debug.print("scenario {s} passed in {d:.1} s\n", .{ scenario.name, Shell.nowSeconds() - start });
+        printReport("scenario {s} passed in {d:.1} s\n", .{ scenario.name, Shell.nowSeconds() - start });
     }
     if (chosen_dir == null) shell.removeTree(work_dir);
 }
@@ -164,7 +165,7 @@ fn runChurn(shell: *Shell, dir: []const u8) !void {
         thread.sleep(10 * std.time.ns_per_ms);
         for (&seeders) |*node| try node.process.?.freeze();
     }
-    std.debug.print("disturbed with the leechers at {d:.2}, {d:.2} and {d:.2}\n", .{
+    printReport("disturbed with the leechers at {d:.2}, {d:.2} and {d:.2}\n", .{
         try leechers[0].progress(), try leechers[1].progress(), try leechers[2].progress(),
     });
     const before = try leechers[0].progress();
@@ -346,7 +347,7 @@ fn runPoison(shell: *Shell, dir: []const u8) !void {
     // Give it time to take all the good pieces and to try the bad ones.
     thread.sleep(3 * std.time.ns_per_s);
     const from_liar = try leecher.progress();
-    std.debug.print("the leecher got {d:.3} from the liar\n", .{from_liar});
+    printReport("the leecher got {d:.3} from the liar\n", .{from_liar});
     if (from_liar == 0 or from_liar >= 1) return error.UnexpectedProgress;
     if (try leecher.property("total_wasted") == 0) return error.NoBadPieceReceived;
     try leecher.connectTo(&honest);
@@ -389,7 +390,7 @@ fn runLimits(shell: *Shell, dir: []const u8) !void {
         try leecher.waitForProgress(1, 60);
         const seconds = Shell.nowSeconds() - start;
         try fixture.expectIn(shell, leecher.data_dir);
-        std.debug.print("{s} limit: took {d:.2} s, expected at least {d:.2} s\n", .{ side, seconds, fastest });
+        printReport("{s} limit: took {d:.2} s, expected at least {d:.2} s\n", .{ side, seconds, fastest });
         if (seconds < fastest * 0.8) return error.SpeedLimitIgnored;
     }
 }

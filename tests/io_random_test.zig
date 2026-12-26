@@ -7,6 +7,7 @@
 //! must be able to do too, or simulations are kinder than the kernel.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const testing = std.testing;
 const is_macos = builtin.os.tag == .macos;
@@ -592,7 +593,7 @@ fn Runner(comptime IO: type) type {
         }
 
         fn unexpected(self: *Self, what: []const u8, err: anyerror) void {
-            std.debug.print("{s} failed with {s}\n", .{ what, @errorName(err) });
+            printReport("{s} failed with {s}\n", .{ what, @errorName(err) });
             self.broken("an operation failed with an unexpected error");
         }
 
@@ -695,7 +696,7 @@ fn run(comptime IO: type, io: *IO, dir: posix.fd_t, seed: u64) !Outcome {
     @memset(slots, .{});
     var runner = R{ .io = io, .rng = .init(seed), .slots = slots, .dir = dir };
     runner.runAll() catch |err| {
-        std.debug.print("{s}, seed {d}: {s}\n", .{ @typeName(IO), seed, runner.failure orelse @errorName(err) });
+        printReport("{s}, seed {d}: {s}\n", .{ @typeName(IO), seed, runner.failure orelse @errorName(err) });
         // The kernel may still use the slots, so there is no safe way on.
         std.process.abort();
     };
@@ -734,7 +735,7 @@ test "every backend keeps the contract, and SimIO can do what the others do" {
         var kinder = false;
         while (missing.next()) |what| {
             kinder = true;
-            std.debug.print("{s} did what SimIO never does: {s}\n", .{ @typeName(IO), @tagName(what) });
+            printReport("{s} did what SimIO never does: {s}\n", .{ @typeName(IO), @tagName(what) });
         }
         try testing.expect(!kinder);
     }

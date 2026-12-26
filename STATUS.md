@@ -5,6 +5,10 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+### Structured logging on 2026-12-26
+
+- [Daemon logging](docs/logging.md) supports logfmt and JSON, a minimum level, stderr and an append file. Each destination has a bounded queue. Overflows, truncated records and output failures have explicit signals. The authenticated main log reports loss of all outputs. See [tests and follow-up](progress-reports/2026-12-26-structured-logging.md).
+
 ### Storage and WebAPI changes on 2026-12-25
 
 - [WebAPI polling](progress-reports/2026-12-25-webapi-polling.md) combines small sync writes, requests TCP_NODELAY, reads transfer counters directly, caches availability, computes selected bytes from piece counts and skips unnecessary list work. [Incremental sync](progress-reports/2026-12-25-incremental-sync.md) reuses tracker membership and skips full stats for unchanged idle torrents. Each poll still visits the sessions to sample revisions and sum transfer counters.

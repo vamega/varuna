@@ -1,5 +1,6 @@
 //! zig build tui-screen: shows the client's screen after a list of keys.
 const std = @import("std");
+const printReport = @import("logging").report;
 const tui = @import("tui");
 const pty = @import("pty.zig");
 
@@ -54,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const options = parse(arena, init) catch |err| switch (err) {
         error.Usage => {
-            std.debug.print("{s}", .{usage});
+            printReport("{s}", .{usage});
             std.process.exit(2);
         },
         else => return err,
@@ -114,7 +115,7 @@ fn real(init: std.process.Init, options: Options) !void {
 fn nextStep(script: *tui.key.Script) !?tui.key.Step {
     const before = script.rest;
     return script.next() catch |err| {
-        std.debug.print("tui-screen: cannot read the keys from here: {s}\n", .{before});
+        printReport("tui-screen: cannot read the keys from here: {s}\n", .{before});
         return err;
     };
 }
@@ -149,15 +150,15 @@ fn save(init: std.process.Init, options: Options, g: tui.grid.Grid, shot: ?[]con
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = svg, .data = out.written() });
         defer std.Io.Dir.cwd().deleteFile(io, svg) catch {};
         const result = std.process.run(arena, io, .{ .argv = &.{ "rsvg-convert", "--output", path, svg } }) catch |err| {
-            std.debug.print("tui-screen: cannot run rsvg-convert ({t}). Use: nix develop .#tui\n", .{err});
+            printReport("tui-screen: cannot run rsvg-convert ({t}). Use: nix develop .#tui\n", .{err});
             return err;
         };
         if (result.term != .exited or result.term.exited != 0) {
-            std.debug.print("rsvg-convert failed: {s}\n", .{result.stderr});
+            printReport("rsvg-convert failed: {s}\n", .{result.stderr});
             return error.RenderFailed;
         }
     } else try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
-    std.debug.print("saved {s}\n", .{path});
+    printReport("saved {s}\n", .{path});
 }
 
 fn parse(arena: std.mem.Allocator, init: std.process.Init) !Options {

@@ -35,6 +35,7 @@
 //! never leaks or corrupts.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const scratch = varuna.rpc.scratch;
 
@@ -121,7 +122,7 @@ fn driveRandomSequence(
                         // should always serve from the slab when
                         // there's space, regardless of parent state.
                         // Surface it.
-                        std.debug.print("UNEXPECTED probe failure: slab_used={} slab_cap={} err={any}\n", .{ arena.slabUsed(), arena.slabCapacity(), probe_err });
+                        printReport("UNEXPECTED probe failure: slab_used={} slab_cap={} err={any}\n", .{ arena.slabUsed(), arena.slabCapacity(), probe_err });
                         return probe_err;
                     };
                     try std.testing.expectEqual(@as(usize, 1), probe.len);

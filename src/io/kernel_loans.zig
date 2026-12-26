@@ -19,6 +19,7 @@
 //! None of this can be switched off.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const sync = @import("sync_compat");
@@ -228,7 +229,7 @@ pub const Loan = struct {
     /// Name the callback, which tells who submitted the operation.
     pub fn printCallback(self: *const Loan) void {
         var addresses = [_]usize{@intFromPtr(self.callback) + 1};
-        std.debug.print("callback of the {t} operation:\n", .{self.op});
+        printReport("callback of the {t} operation:\n", .{self.op});
         std.debug.dumpStackTrace(&.{ .return_addresses = &addresses, .skipped = .none });
     }
 
@@ -361,7 +362,7 @@ pub const LoanCheckingAllocator = struct {
     fn check(memory: []const u8, what: []const u8) void {
         const range = ranges.find(memory) orelse return;
         var addresses = [_]usize{@intFromPtr(range.callback) + 1};
-        std.debug.print("callback of the {t} operation:\n", .{range.tag});
+        printReport("callback of the {t} operation:\n", .{range.tag});
         std.debug.dumpStackTrace(&.{ .return_addresses = &addresses, .skipped = .none });
         std.debug.panic("IO contract broken: memory at 0x{x} ({d} bytes) was {s} while {t} (submission {d}) borrows 0x{x} ({d} bytes)", .{
             @intFromPtr(memory.ptr), memory.len, what, range.tag, range.serial, range.start, range.len,

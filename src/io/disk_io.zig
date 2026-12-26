@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = std.log.scoped(.disk_io);
+const log = @import("logging").scoped(.disk_io);
 const storage = @import("../storage/root.zig");
 const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const io_interface = @import("io_interface.zig");
@@ -107,8 +107,11 @@ pub fn DiskOpOf(comptime EL: type) type {
         fn onError(self: *Self, err: anyerror) void {
             if (!self.mayRetry()) return self.finish(false);
             if (disk_failure.classify(err) == .busy) {
-                log.warn("torrent {d}: {t} of piece {d} dropped: {s}", .{
-                    self.torrent_id, self.data, self.piece_index, @errorName(err),
+                log.warn("giving up on piece I/O", .{
+                    .torrent_id = self.torrent_id,
+                    .operation = self.data,
+                    .piece = self.piece_index,
+                    .reason = err,
                 });
                 return self.finish(false);
             }
@@ -116,15 +119,18 @@ pub fn DiskOpOf(comptime EL: type) type {
             if (disk_failure.retryDelayNs(err, self.retries)) |delay_ns| {
                 const tc = self.el.getTorrentContext(self.torrent_id).?;
                 if (self.retries == 0) {
-                    if (tc.disk.retrying == 0) log.warn("torrent {d}: {t} of piece {d} failed: {s}; retrying", .{
-                        self.torrent_id, self.data, self.piece_index, @errorName(err),
+                    if (tc.disk.retrying == 0) log.warn("piece I/O failed, retrying", .{
+                        .torrent_id = self.torrent_id,
+                        .operation = self.data,
+                        .piece = self.piece_index,
+                        .reason = err,
                     });
                     tc.disk.retrying += 1;
                 }
                 self.retries += 1;
                 self.completion = .{};
                 self.el.io.timeout(.{ .ns = delay_ns }, &self.completion, self, onCompletion) catch |timer_err| {
-                    log.warn("torrent {d}: cannot schedule disk retry: {s}", .{ self.torrent_id, @errorName(timer_err) });
+                    log.warn("cannot schedule disk retry", .{ .torrent_id = self.torrent_id, .reason = timer_err });
                     self.finish(false);
                 };
                 return;
@@ -226,7 +232,7 @@ pub fn startPieceWrite(
     var ok = true;
     for (plan.spans) |span| {
         const op = el.allocator.create(DiskOpOf(EL)) catch {
-            log.warn("torrent {d}: out of memory writing piece {d}", .{ torrent_id, piece_index });
+            log.warn("out of memory writing piece", .{ .torrent_id = torrent_id, .piece = piece_index });
             ok = false;
             break;
         };
@@ -284,8 +290,6 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
 
     // The page cache holds the piece until the next `submitTorrentSync`;
     // only then may the resume DB say that we have it.
-    el.markPieceAwaitingDurability(done.torrent_id, done.piece_index) catch |err| log.warn("piece {d} torrent {d}: durability tracking failed: {s}", .{
-        done.piece_index, done.torrent_id, @errorName(err),
-    });
+    el.markPieceAwaitingDurability(done.torrent_id, done.piece_index) catch |err| log.warn("durability tracking failed", .{ .piece = done.piece_index, .torrent_id = done.torrent_id, .reason = err });
     peer_policy.onPieceVerifiedAndPersisted(el, done.torrent_id, done.piece_index);
 }

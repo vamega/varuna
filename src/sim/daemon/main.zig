@@ -2,6 +2,7 @@
 //! See `docs/whole-daemon-simulation.md`.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const World = @import("world.zig");
 const scenario = @import("scenario.zig");
@@ -88,7 +89,7 @@ const Args = struct {
 };
 
 fn bad(comptime fmt: []const u8, args: anytype) noreturn {
-    std.debug.print(fmt ++ "\n\n" ++ usage, args);
+    printReport(fmt ++ "\n\n" ++ usage, args);
     std.process.exit(2);
 }
 
@@ -146,7 +147,7 @@ fn parse(init: std.process.Init.Minimal) Args {
             out.to = out.list.?.len - 1;
             out.keep_going = true;
         } else if (std.mem.eql(u8, arg, "--help")) {
-            std.debug.print(usage, .{});
+            printReport(usage, .{});
             std.process.exit(0);
         } else bad("unknown argument {s}", .{arg});
     }
@@ -172,9 +173,9 @@ fn readHashes(path: []const u8) std.AutoArrayHashMapUnmanaged(u64, []const u8) {
 fn runOne(args: Args, seed: u64, only: ?[]const u32, db_dir: []const u8) void {
     scenario.Run.execute(.{ .seed = seed, .only = only, .verbose = args.verbose, .events = args.events, .db_dir = db_dir, .known = args.known });
     const w = World.world;
-    std.debug.print("RUN {x:0>16} {d} {d}", .{ w.history.final(), w.history_events, (w.now - World.epoch_ns) / World.sec });
-    for (w.counters.values) |n| std.debug.print(" {d}", .{n});
-    std.debug.print("\n", .{});
+    printReport("RUN {x:0>16} {d} {d}", .{ w.history.final(), w.history_events, (w.now - World.epoch_ns) / World.sec });
+    for (w.counters.values) |n| printReport(" {d}", .{n});
+    printReport("\n", .{});
 }
 
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
@@ -296,10 +297,10 @@ fn pick(runs: []Covered) void {
     for (counters, 0..) |name, i| {
         var seeds: usize = 0;
         for (runs) |run| seeds += @intFromBool(run.happened[i]);
-        if (seeds * 50 < runs.len) std.debug.print("rare: {s} in {d} of {d} seeds\n", .{ name, seeds, runs.len });
+        if (seeds * 50 < runs.len) printReport("rare: {s} in {d} of {d} seeds\n", .{ name, seeds, runs.len });
     }
     var missing: [counters.len]u8 = @splat(2);
-    std.debug.print("--seeds ", .{});
+    printReport("--seeds ", .{});
     var first = true;
     while (true) {
         var best: ?*Covered = null;
@@ -316,25 +317,25 @@ fn pick(runs: []Covered) void {
         const run = best orelse break;
         for (&missing, run.happened) |*m, h| m.* -|= @intFromBool(h);
         run.happened = @splat(false);
-        std.debug.print("{s}{d}", .{ if (first) "" else ",", run.seed });
+        printReport("{s}{d}", .{ if (first) "" else ",", run.seed });
         first = false;
     }
-    std.debug.print("\n", .{});
+    printReport("\n", .{});
 }
 
 /// The command that repeats one run.
 fn printCommand(args: Args, seed: u64, only: ?[]const u32) void {
-    std.debug.print("  zig build sim-daemon -- --seed {d}", .{seed});
+    printReport("  zig build sim-daemon -- --seed {d}", .{seed});
     var separator: []const u8 = " --with ";
     inline for (comptime std.meta.fieldNames(Known)) |name| if (@field(args.known, name)) {
-        std.debug.print("{s}{s}", .{ separator, name });
+        printReport("{s}{s}", .{ separator, name });
         separator = ",";
     };
     if (only) |list| {
-        std.debug.print(" --only {s}", .{if (list.len == 0) "none" else ""});
-        for (list, 0..) |op, i| std.debug.print("{s}{d}", .{ if (i == 0) "" else ",", op });
+        printReport(" --only {s}", .{if (list.len == 0) "none" else ""});
+        for (list, 0..) |op, i| printReport("{s}{d}", .{ if (i == 0) "" else ",", op });
     }
-    std.debug.print("\n", .{});
+    printReport("\n", .{});
 }
 
 fn runMany(args: Args, dir: []const u8) u8 {
@@ -366,17 +367,17 @@ fn runMany(args: Args, dir: []const u8) u8 {
         const outcome: Outcome = .of(child, status);
         removeTree(child.dir);
         const result = std.fmt.allocPrint(gpa, "{s} {s}", .{ outcome.hash(), if (outcome.signature.len > 0) outcome.signature else "passed" }) catch @panic("OOM");
-        if (args.hashes) std.debug.print("HASH {d} {s}\n", .{ child.seed, result });
+        if (args.hashes) printReport("HASH {d} {s}\n", .{ child.seed, result });
         if (args.against) |others| if (!std.mem.eql(u8, others.get(child.seed).?, result)) {
             differ += 1;
-            std.debug.print("DIFFERS: seed {d}: there {s}, here {s}\n", .{ child.seed, others.get(child.seed).?, result });
+            printReport("DIFFERS: seed {d}: there {s}, here {s}\n", .{ child.seed, others.get(child.seed).?, result });
         };
         if (args.twice) {
             // Runs that fail must be the same too, or a seed is no use.
             const gop = histories.getOrPut(gpa, child.seed) catch @panic("OOM");
             if (gop.found_existing) {
                 if (!std.mem.eql(u8, gop.value_ptr.*, result)) {
-                    std.debug.print("FAIL: seed {d} ran differently the second time:\n{s}\n{s}\n", .{ child.seed, gop.value_ptr.*, result });
+                    printReport("FAIL: seed {d} ran differently the second time:\n{s}\n{s}\n", .{ child.seed, gop.value_ptr.*, result });
                     failures += 1;
                 }
                 continue;
@@ -387,7 +388,7 @@ fn runMany(args: Args, dir: []const u8) u8 {
             const gop = signatures.getOrPut(gpa, outcome.signature) catch @panic("OOM");
             if (!gop.found_existing) {
                 gop.value_ptr.* = .empty;
-                std.debug.print("\n==== seed {d} ====\n{s}\n", .{ child.seed, outcome.tail() });
+                printReport("\n==== seed {d} ====\n{s}\n", .{ child.seed, outcome.tail() });
             }
             gop.value_ptr.append(gpa, child.seed) catch @panic("OOM");
             failures += 1;
@@ -408,34 +409,34 @@ fn runMany(args: Args, dir: []const u8) u8 {
         covered.append(gpa, run) catch @panic("OOM");
     }
     const elapsed = seconds() - started;
-    std.debug.print("\n{d} seeds passed, {d} failed; {d} h of virtual time in {d} s\n", .{ passed, failures, virtual / 3600, elapsed });
+    printReport("\n{d} seeds passed, {d} failed; {d} h of virtual time in {d} s\n", .{ passed, failures, virtual / 3600, elapsed });
     var missing = false;
     for (counters, total) |name, n| {
-        std.debug.print("{s}={d} ", .{ name, n });
+        printReport("{s}={d} ", .{ name, n });
         if (n == 0) missing = true;
     }
-    std.debug.print("\n", .{});
+    printReport("\n", .{});
     for (signatures.keys(), signatures.values()) |name, list| {
-        std.debug.print("{s}: {d} seeds:", .{ name, list.items.len });
-        for (list.items[0..@min(12, list.items.len)]) |s| std.debug.print(" {d}", .{s});
-        std.debug.print("\n", .{});
+        printReport("{s}: {d} seeds:", .{ name, list.items.len });
+        for (list.items[0..@min(12, list.items.len)]) |s| printReport(" {d}", .{s});
+        printReport("\n", .{});
     }
     if (signatures.count() > 0) {
-        std.debug.print("To repeat them, or with --shrink instead of --seed to make them shorter:\n", .{});
+        printReport("To repeat them, or with --shrink instead of --seed to make them shorter:\n", .{});
         for (signatures.values()) |list| printCommand(args, list.items[0], args.only);
     }
     if (args.pick) pick(covered.items);
     if (args.against != null) {
-        std.debug.print("{d} of {d} seeds run differently here.\n", .{ differ, args.list.?.len });
+        printReport("{d} of {d} seeds run differently here.\n", .{ differ, args.list.?.len });
         if (differ > 0) {
-            std.debug.print("Run one of them on both with `--seed N --verbose --events`. The first line that differs shows where they part.\n", .{});
+            printReport("Run one of them on both with `--seed N --verbose --events`. The first line that differs shows where they part.\n", .{});
             return 1;
         }
     }
     if (args.require and missing) {
-        std.debug.print("FAIL: these never happened, so the run proves nothing about them:", .{});
-        for (counters, total) |name, n| if (n == 0) std.debug.print(" {s}", .{name});
-        std.debug.print("\nIf only the timing of the daemon changed, other seeds will do. `--seeds 1..400 --pick` names some.\n", .{});
+        printReport("FAIL: these never happened, so the run proves nothing about them:", .{});
+        for (counters, total) |name, n| if (n == 0) printReport(" {s}", .{name});
+        printReport("\nIf only the timing of the daemon changed, other seeds will do. `--seeds 1..400 --pick` names some.\n", .{});
         return 1;
     }
     return @intFromBool(failures > 0 or passed == 0);
@@ -455,7 +456,7 @@ fn shrink(args: Args, seed: u64, dir: []const u8) u8 {
     if (args.only) |only| kept.appendSlice(gpa, only) catch @panic("OOM") else for (0..scenario.max_operations) |i| kept.append(gpa, @intCast(i)) catch @panic("OOM");
     var best = attempt(args, seed, kept.items, dir);
     if (best.signature.len == 0) {
-        std.debug.print("seed {d} passes\n", .{seed});
+        printReport("seed {d} passes\n", .{seed});
         return 1;
     }
     const signature = best.signature;
@@ -473,7 +474,7 @@ fn shrink(args: Args, seed: u64, dir: []const u8) u8 {
             } else at = end;
         }
     }
-    std.debug.print("{s}\n\nThe shortest run found:\n", .{best.tail()});
+    printReport("{s}\n\nThe shortest run found:\n", .{best.tail()});
     printCommand(args, seed, kept.items);
     return 1;
 }

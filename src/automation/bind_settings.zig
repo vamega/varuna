@@ -7,6 +7,7 @@
 //! nodes to that program. The kernel lets any user make both.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
@@ -99,7 +100,7 @@ const Witness = struct {
             for (&self.fds, 0..) |*entry, i| {
                 if (entry.revents == 0) continue;
                 (if (i < 2) self.acceptOne(entry.fd) else self.takeDatagram(entry.fd)) catch |err|
-                    std.debug.print("witness: {t}\n", .{err});
+                    printReport("witness: {t}\n", .{err});
             }
         }
     }
@@ -157,7 +158,7 @@ const Witness = struct {
         }
         if (std.mem.startsWith(u8, data, "d1:")) return self.note(.{ .kind = .dht, .from = from });
         if (data.len >= 20 and data[0] & 0xf == 1) return self.note(.{ .kind = .utp_peer, .from = from });
-        std.debug.print("witness: unknown datagram {x}\n", .{data[0..@min(data.len, 32)]});
+        printReport("witness: unknown datagram {x}\n", .{data[0..@min(data.len, 32)]});
         return error.UnknownTraffic;
     }
 
@@ -215,12 +216,12 @@ const Witness = struct {
             if (missing.count() == 0) break;
         } else {
             var it = missing.iterator();
-            while (it.next()) |kind| std.debug.print("missing from this batch: {t}\n", .{kind});
-            std.debug.print("all contacts, including earlier retries:\n", .{});
+            while (it.next()) |kind| printReport("missing from this batch: {t}\n", .{kind});
+            printReport("all contacts, including earlier retries:\n", .{});
             _ = self.printContacts(null);
             return error.Timeout;
         }
-        std.debug.print("everything was contacted after {d:.1} s\n", .{Shell.nowSeconds() - begin});
+        printReport("everything was contacted after {d:.1} s\n", .{Shell.nowSeconds() - begin});
         if (source) |own| if (self.printContacts(own) > 0) return error.WrongSourceAddress;
     }
 
@@ -241,7 +242,7 @@ const Witness = struct {
             for (self.contacts.items[0..i]) |other| {
                 if (other.kind == contact.kind and other.from.eql(contact.from)) break;
             } else {
-                std.debug.print("CONTACT: {t} from {f}\n", .{ contact.kind, contact.from });
+                printReport("CONTACT: {t} from {f}\n", .{ contact.kind, contact.from });
                 printed += 1;
             }
         }
@@ -267,7 +268,7 @@ const Daemon = struct {
         const own_dir = try shell.path(&.{ dir, name });
         const data_dir = try shell.path(&.{ own_dir, "data" });
         try shell.makePath(data_dir);
-        std.debug.print("-- {s}: bind_address {?s}, bind_device {?s}, {t}\n", .{ name, config.address, config.device, config.transport });
+        printReport("-- {s}: bind_address {?s}, bind_device {?s}, {t}\n", .{ name, config.address, config.device, config.transport });
         return .{
             .shell = shell,
             .dir = own_dir,
@@ -279,6 +280,7 @@ const Daemon = struct {
                 .api_bind = config.api_bind,
                 .api_device = config.api_device,
                 .transport = @tagName(config.transport),
+                .log_level = "debug",
                 // The witness reads the hash of each handshake.
                 .encryption = "disabled",
                 .public = true,
@@ -360,7 +362,7 @@ const Daemon = struct {
         const deadline = Shell.nowSeconds() + 30;
         while (try self.logged(text) < count) {
             if (Shell.nowSeconds() > deadline) {
-                std.debug.print("the log does not say \"{s}\" {d} time(s)\n", .{ text, count });
+                printReport("the log does not say \"{s}\" {d} time(s)\n", .{ text, count });
                 return error.Timeout;
             }
             thread.sleep(200 * std.time.ns_per_ms);
@@ -369,20 +371,20 @@ const Daemon = struct {
 };
 
 const trouble = "No peers, trackers, web seeds or DHT until it works again";
-const recovery = "works again\n";
+const recovery = "network binding works again";
 
 /// Each group gets its own network, hosts file and daemon directories.
 pub const Group = enum { address, webapi, peers, dns };
 
 pub fn run(shell: *Shell, dir: []const u8, group: Group) !void {
     if (builtin.os.tag != .linux) {
-        std.debug.print(checks.skipped_mark ++ " only Linux has network namespaces\n", .{});
+        printReport(checks.skipped_mark ++ " only Linux has network namespaces\n", .{});
         return;
     }
     if (shell.envOpt("VARUNA_OWN_NETWORK") != null) return try runInside(shell, dir, group);
     const inside = [_][]const u8{ "unshare", "--user", "--map-root-user", "--net", "--mount" };
     shell.exec(&(inside ++ .{"true"}), .{}) catch |err| {
-        std.debug.print(checks.skipped_mark ++ " this system does not let us make a network ({t})\n", .{err});
+        printReport(checks.skipped_mark ++ " this system does not let us make a network ({t})\n", .{err});
         return;
     };
     const result = try shell.execCapture(&(inside ++ .{
@@ -391,7 +393,7 @@ pub fn run(shell: *Shell, dir: []const u8, group: Group) !void {
         "scenarios",                                              fs.path.basename(dir),
     }), .{});
     defer result.deinit(shell.allocator);
-    std.debug.print("{s}", .{result.stderr});
+    printReport("{s}", .{result.stderr});
 }
 
 fn runInside(shell: *Shell, dir: []const u8, group: Group) !void {
@@ -427,7 +429,7 @@ fn runInside(shell: *Shell, dir: []const u8, group: Group) !void {
             try runMissingDevice(shell, dir, witness);
             const systemd_start = Shell.nowSeconds();
             try runSystemdSockets(shell, dir);
-            std.debug.print("transports {d:.1} s, missing device {d:.1} s, systemd {d:.1} s\n", .{
+            printReport("transports {d:.1} s, missing device {d:.1} s, systemd {d:.1} s\n", .{
                 device_start - start,
                 systemd_start - device_start,
                 Shell.nowSeconds() - systemd_start,
@@ -457,15 +459,15 @@ fn runTransports(shell: *Shell, dir: []const u8, witness: *Witness) !void {
             wanted.remove(.dht);
         } else try daemon.addBatch();
         try witness.expect(wanted, source, daemon.udp_hashes.items);
-        if (source != null) try daemon.waitForLog("is not contacted: BindAddressFamily", 2);
+        if (source != null) try daemon.waitForLog("reason=BindAddressFamily", 2);
         if (try daemon.logged(trouble) > 0) return error.UnexpectedTrouble;
         if (transport == .utp_only) {
-            try daemon.waitForLog("metadata: uTP connection to", 1);
+            try daemon.waitForLog("metadata uTP connection ended", 1);
             if (witness.saw(.tcp_peer) or witness.saw(.metadata)) return error.PeerDialedOverTcp;
             continue;
         }
         if (address != null and accepts(ip4)) {
-            std.debug.print("LEAK: peers can connect to another address than {s}\n", .{address.?});
+            printReport("LEAK: peers can connect to another address than {s}\n", .{address.?});
             return error.WrongListenAddress;
         }
         if (source) |own| if (!accepts(own)) return error.DoesNotListen;
@@ -525,7 +527,7 @@ fn runSystemdSockets(shell: *Shell, dir: []const u8) !void {
             if (!accepts(net.Address.initIp4(.{ 127, 0, 0, 2 }, 0))) return error.DoesNotListen;
             if (try greets(peer_port, info)) return error.UnboundSocketUsed;
         }
-        std.debug.print("the peer socket of systemd is {s}\n", .{if (address == null) "used" else "not used, as it should be"});
+        printReport("the peer socket of systemd is {s}\n", .{if (address == null) "used" else "not used, as it should be"});
     }
 }
 
@@ -616,7 +618,7 @@ fn webApiAnswers(address: []const u8) !bool {
 }
 
 const no_password = "its password is the default one";
-const wider = "To have it only there again, set daemon.api_device = \"vpn0\"";
+const wider = "restrict it to the torrent interface\" device=vpn0";
 
 /// Torrents on `vpn0`, and the WebAPI elsewhere.
 fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
@@ -627,10 +629,10 @@ fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
         try daemon.start();
         defer daemon.process.stop();
         errdefer daemon.process.printLogs();
-        const output = try fs.cwd().readFileAlloc(shell.arena.allocator(), daemon.process.stdout_log, 1 << 20);
-        const line = try shell.fmt("api: http://0.0.0.0:{0d} on lo, http://[::]:{0d} on lo\n", .{api_port});
+        const output = try fs.cwd().readFileAlloc(shell.arena.allocator(), daemon.process.stderr_log, 1 << 20);
+        const line = try shell.fmt("addresses=\"http://0.0.0.0:{0d} on lo, http://[::]:{0d} on lo\"", .{api_port});
         if (std.mem.indexOf(u8, output, line) == null) return error.WrongStartupLine;
-        try daemon.waitForLog("listen at http://0.0.0.0:7002 on lan0: BindDeviceUnavailable", 1);
+        try daemon.waitForLog("address=\"http://0.0.0.0:7002 on lan0\" reason=BindDeviceUnavailable", 1);
         for ([_][]const u8{ "10.77.2.1", "fd77:2::1" }) |address| {
             // For Linux, what this machine sends to itself comes in over the
             // interface that has the address, and not over `lo`.
@@ -640,14 +642,14 @@ fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
         for (1..3) |round| {
             try neighbour.connect("lan0", 1);
             for ([_][]const u8{ "0.0.0.0", "[::]" }) |address|
-                try daemon.waitForLog(try shell.fmt("the WebAPI listens at http://{s}:{d} on lan0", .{ address, api_port }), round);
+                try daemon.waitForLog(try shell.fmt("msg=\"WebAPI listening\" address=\"http://{s}:{d} on lan0\"", .{ address, api_port }), round);
             for ([_][]const u8{ "10.77.1.1", "fd77:1::1" }) |address| {
                 if (!try neighbour.isAnswered(address) or !try webApiAnswers(address)) return error.NoWebApi;
             }
             for ([_][]const u8{ "10.77.2.1", "fd77:2::1" }) |address| if (try neighbour.isAnswered(address)) return error.WebApiTooWide;
             // It has another number the next time.
             try shell.exec(&.{ "ip", "link", "del", "lan0" }, .{});
-            try daemon.waitForLog("listen at http://0.0.0.0:7002 on lan0: BindDeviceUnavailable", round + 1);
+            try daemon.waitForLog("address=\"http://0.0.0.0:7002 on lan0\" reason=BindDeviceUnavailable", round + 1);
             if (!try webApiAnswers("127.0.0.1")) return error.NoWebApi;
         }
         if (try daemon.logged(no_password) != 1 or try daemon.logged(wider) != 0) return error.WrongWarnings;
@@ -671,7 +673,7 @@ fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
         if (try webApiAnswers("::1") != case.here6) return error.WrongPlaces;
         for ([_][]const u8{ "10.77.1.1", "10.77.2.1", "fd77:1::1", "fd77:2::1" }, [_]bool{ case.lan4, case.wifi4, case.lan6, case.wifi6 }) |address, wanted| {
             if (try neighbour.isAnswered(address) == wanted) continue;
-            std.debug.print("the WebAPI {s} at {s}\n", .{ if (wanted) "does not answer" else "answers", address });
+            printReport("the WebAPI {s} at {s}\n", .{ if (wanted) "does not answer" else "answers", address });
             return error.WrongPlaces;
         }
         const remote = case.lan4 or case.wifi4 or case.lan6 or case.wifi6;
@@ -806,9 +808,9 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
             try expectNativeLookup(listener.?, replacement, "interrupted.test", null);
             posix.close(listener.?);
             listener = null;
-            try strict.waitForLog("fetch failed for http://interrupted.test:", 1);
+            try strict.waitForLog("fetch failed\" host=interrupted.test ", 1);
             try strict.fetch("offline.test");
-            try strict.waitForLog("fetch failed for http://offline.test:", 1);
+            try strict.waitForLog("fetch failed\" host=offline.test ", 1);
             try expectVpnPackets(fd, home, null, false);
             listener = try listenResolved(shell, dir, "second");
             try strict.fetch("recovered.test");
@@ -816,7 +818,7 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
             try captureVpnPackets(fd, home, replacement, false, 42);
             posix.close(listener.?);
             listener = null;
-        } else std.debug.print("no Varlink socket to mask, testing service absence only\n", .{});
+        } else printReport("no Varlink socket to mask, testing service absence only\n", .{});
         try strict.addBatchAt("private.test", "192.0.2.15", "[2001:db8::15]");
         try expectVpnPackets(fd, home, replacement, false);
         strict.process.stop();
@@ -855,7 +857,7 @@ fn expectNativeLookup(server: posix.fd_t, vpn: i32, name: []const u8, answer: ?u
     const params = parsed.value.parameters;
     if (!std.mem.eql(u8, parsed.value.method, "io.systemd.Resolve.ResolveHostname") or
         params.ifindex != vpn or !std.mem.eql(u8, params.name, name)) return error.WrongVarlinkScope;
-    std.debug.print("Varlink {s} scoped to vpn0 (index {d})\n", .{ name, vpn });
+    printReport("Varlink {s} scoped to vpn0 (index {d})\n", .{ name, vpn });
     const last = answer orelse return;
     var response: [192]u8 = undefined;
     const frame = try std.fmt.bufPrint(&response, "{{\"parameters\":{{\"addresses\":[{{\"family\":2,\"address\":[192,0,2,{d}],\"ifindex\":{d}}}]}}}}\x00", .{ last, vpn });
@@ -898,13 +900,13 @@ fn captureVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool, reso
             .AGAIN => {
                 if (vpn == null) return;
                 if (missing.count() == 0) {
-                    if (resolved) |last| return std.debug.print("saw TCP to Varlink answer 192.0.2.{d} on vpn0\n", .{last});
-                    std.debug.print("saw IPv4 and IPv6 TCP and UDP on vpn0 (index {d}), DNS {s}\n", .{ vpn.?, if (allow_dns) "on vpn0" else "disabled" });
+                    if (resolved) |last| return printReport("saw TCP to Varlink answer 192.0.2.{d} on vpn0\n", .{last});
+                    printReport("saw IPv4 and IPv6 TCP and UDP on vpn0 (index {d}), DNS {s}\n", .{ vpn.?, if (allow_dns) "on vpn0" else "disabled" });
                     return;
                 }
                 if (Shell.nowSeconds() >= deadline) {
                     var it = missing.iterator();
-                    while (it.next()) |kind| std.debug.print("missing on vpn0: {t}\n", .{kind});
+                    while (it.next()) |kind| printReport("missing on vpn0: {t}\n", .{kind});
                     return error.Timeout;
                 }
                 var poll = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -925,7 +927,7 @@ fn captureVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool, reso
         if (n < header + 4) return error.ShortPacket;
         const dest = std.mem.readInt(u16, buf[header + 2 ..][0..2], .big);
         if (from.ifindex == home or (dest == 53 and (!allow_dns or from.ifindex == 1))) {
-            std.debug.print("traffic escaped on interface {d}: protocol {d}, port {d}\n", .{ from.ifindex, proto, dest });
+            printReport("traffic escaped on interface {d}: protocol {d}, port {d}\n", .{ from.ifindex, proto, dest });
             return error.TrafficLeaked;
         }
         if (from.ifindex != vpn) continue;
@@ -977,7 +979,7 @@ fn mountOver(what: []const u8, where: [:0]const u8) !void {
     const source = try std.posix.toPosixPath(what);
     const errno = linux.errno(linux.mount(&source, where, null, linux.MS.BIND, 0));
     if (errno == .SUCCESS) return;
-    std.debug.print("cannot mount {s} over {s}: {t}\n", .{ what, where, errno });
+    printReport("cannot mount {s} over {s}: {t}\n", .{ what, where, errno });
     return error.MountFailed;
 }
 

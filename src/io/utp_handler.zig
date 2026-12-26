@@ -1,7 +1,8 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const posix = @import("posix_compat");
 const net = @import("net_compat");
-const log = std.log.scoped(.event_loop);
+const log = @import("logging").scoped(.utp_handler);
 const pw = @import("../net/peer_wire.zig");
 const utp_mod = @import("../net/utp.zig");
 const utp_mgr = @import("../net/utp_manager.zig");
@@ -25,11 +26,7 @@ pub fn submitInitialUtpRecvs(self: anytype) !void {
     while (submitted < self.utp_recv_slots.len) : (submitted += 1) {
         submitUtpRecv(self) catch |err| {
             if (submitted == 0) return err;
-            log.warn("submitted only {d}/{d} UDP recv slots: {s}", .{
-                submitted,
-                self.utp_recv_slots.len,
-                @errorName(err),
-            });
+            log.warn("could not submit all UDP receive slots", .{ .submitted = submitted, .slots = self.utp_recv_slots.len, .reason = err });
             return;
         };
     }
@@ -252,7 +249,7 @@ pub fn utpSendPacket(self: anytype, data: []const u8, remote: net.Address) void 
         error.UtpSendSlotsFull => queueUtpPacket(self, data, remote),
         else => {
             rememberUdpSendError(self, err, remote.any.family);
-            log.warn("uTP send failed: {s}", .{@errorName(err)});
+            log.warn("uTP send failed", .{ .reason = err });
         },
     };
 }
@@ -285,7 +282,7 @@ pub fn utpDrainSendQueue(self: anytype) void {
             submitUtpSend(self, pkt.data[0..pkt.len], pkt.remote) catch |err| {
                 if (err == error.UtpSendSlotsFull) return;
                 rememberUdpSendError(self, err, pkt.remote.any.family);
-                log.warn("uTP queued send failed: {s}", .{@errorName(err)});
+                log.warn("uTP queued send failed", .{ .reason = err });
             };
         }
         _ = queue.popFront();
@@ -303,7 +300,7 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
     // Always re-submit recv for the next datagram
     defer submitUtpRecv(self) catch |err| {
         if (self.udp_fd >= 0) {
-            log.err("failed to re-submit uTP recv: {s}", .{@errorName(err)});
+            log.err("failed to re-submit uTP recv", .{ .reason = err });
         }
     };
 
@@ -312,7 +309,7 @@ fn handleUtpRecvResult(self: anytype, slot_idx: u16, recv_res: i32) void {
         // Closing the UDP fd during shutdown also completes posted recv slots
         // with errors; udp_fd is already -1 in that path.
         if (recv_res != -125 and self.udp_fd >= 0) {
-            log.warn("uTP recvmsg failed: res={d}", .{recv_res});
+            log.warn("uTP recvmsg failed", .{ .result = recv_res });
         }
         return;
     }
@@ -373,7 +370,7 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
     }
 
     flushUtpPendingData(self, result.slot) catch |err| {
-        log.debug("uTP pending send drain failed for slot {d}: {s}", .{ result.slot, @errorName(err) });
+        log.debug("uTP pending send drain failed", .{ .slot = result.slot, .reason = err });
     };
 
     // Handle delivered data for existing connections.
@@ -397,7 +394,7 @@ fn handleUtpSendResult(self: anytype, slot_idx: u16, send_res: i32) void {
         if (send_res == -enetunreach_errno) {
             rememberUdpSendError(self, error.NetworkUnreachable, self.utp_send_slots[slot_idx].original_family);
         }
-        log.warn("uTP sendmsg failed: res={d}", .{send_res});
+        log.warn("uTP sendmsg failed", .{ .result = send_res });
     }
 
     // Drain the send queue
@@ -411,7 +408,7 @@ fn handleUtpSendError(self: anytype, maybe_slot_idx: ?u16, err: anyerror) void {
         @as(posix.sa_family_t, 0);
     releaseUtpSendSlot(self, maybe_slot_idx);
     rememberUdpSendError(self, err, original_family);
-    log.warn("uTP sendmsg failed: {s}", .{@errorName(err)});
+    log.warn("uTP sendmsg failed", .{ .reason = err });
     utpDrainSendQueue(self);
 }
 
@@ -449,7 +446,7 @@ fn checkOutboundUtpConnect(self: anytype, utp_slot: u16, mgr: *utp_mgr.UtpManage
     peer.state = .handshake_send;
     self.peer_times[peer_slot].last_activity = self.clock.now();
 
-    log.info("outbound uTP connection established to {f}", .{peer.address});
+    log.info("outbound uTP connection established", .{ .address = peer.address });
 
     if (shouldInitiateUtpMse(self, peer)) {
         startUtpMseInitiator(self, peer_slot) catch {
@@ -524,9 +521,9 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
                 peer.crypto = mi.result();
                 self.allocator.destroy(mi);
                 peer.mse_initiator = null;
-                log.info("slot {d}: uTP MSE handshake complete (initiator, method={s})", .{
-                    peer_slot,
-                    if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
+                log.info("initiator uTP MSE handshake complete", .{
+                    .slot = peer_slot,
+                    .method = if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
                 });
                 peer_steps.sendOutboundHandshake(self, peer_slot);
             } else {
@@ -538,16 +535,16 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
                 peer.handshake_offset = payload.len;
                 self.allocator.destroy(mr);
                 peer.mse_responder = null;
-                log.info("slot {d}: uTP MSE handshake complete (responder, method={s})", .{
-                    peer_slot,
-                    if (peer.crypto.isEncrypted()) "RC4" else "plaintext",
+                log.info("responder uTP MSE handshake complete", .{
+                    .slot = peer_slot,
+                    .method = if (peer.crypto.isEncrypted()) "RC4" else "plaintext",
                 });
                 peer.state = .inbound_handshake_recv;
                 peer_steps.continueInboundHandshake(self, peer_slot);
             }
         },
         .failed => |err| {
-            log.debug("slot {d}: uTP MSE handshake failed: {s}", .{ peer_slot, @tagName(err) });
+            log.debug("uTP MSE handshake failed", .{ .slot = peer_slot, .reason = @tagName(err) });
             handleUtpMseFailure(self, peer_slot, is_initiator);
         },
     }
@@ -635,7 +632,7 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
         self.peer_count += 1;
         self.markActivePeer(peer_slot);
 
-        log.info("accepted inbound uTP connection from {f}", .{remote_addr});
+        log.info("accepted inbound uTP connection", .{ .address = remote_addr });
 
         // For uTP peers, data arrives via the UtpSocket ordered byte stream.
         // We don't submit io_uring recv -- data is delivered via deliverUtpData.
@@ -730,7 +727,7 @@ pub fn sendBytes(self: anytype, utp_slot: u16, data: []const u8) !void {
     _ = try sock.queueSendBytes(data);
     // The data is in the stream now. What cannot be sent yet follows later.
     flushUtpPendingData(self, utp_slot) catch |err| {
-        log.debug("uTP flush failed for uTP slot {d}: {t}", .{ utp_slot, err });
+        log.debug("uTP flush failed", .{ .utp_slot = utp_slot, .reason = err });
     };
 }
 
@@ -751,7 +748,7 @@ fn utpSendParts(self: anytype, peer_slot: u16, parts: []const []const u8) !void 
     peer.crypto.encryptBuf(queued);
     // The data is in the stream now. What cannot be sent yet follows later.
     flushUtpPendingData(self, utp_slot) catch |err| {
-        log.debug("uTP flush failed for slot {d}: {s}", .{ peer_slot, @errorName(err) });
+        log.debug("uTP flush failed", .{ .slot = peer_slot, .reason = err });
     };
 }
 
@@ -826,7 +823,7 @@ fn failUnconfirmedUtpConnect(self: anytype, utp_slot: u16) void {
         return;
     };
 
-    log.debug("uTP connect to {f} timed out", .{self.peers[peer_slot].address});
+    log.debug("uTP connect timed out", .{ .address = self.peers[peer_slot].address });
     self.connectFailed(peer_slot);
 }
 
@@ -855,7 +852,7 @@ pub fn utpTick(self: anytype) void {
         const sock = mgr.getSocket(utp_slot) orelse continue;
         if (!sock.timeout_close_pending) continue;
 
-        log.debug("uTP connection to {f} ended: no answer to packet {d}", .{ sock.remote_addr, sock.out_seq_start });
+        log.debug("uTP connection ended after unanswered packet", .{ .address = sock.remote_addr, .packet = sock.out_seq_start });
         if (findFetchByUtpSlot(self, utp_slot)) |at| {
             at.fetch.utpEnded(at.slot);
             continue;
@@ -883,7 +880,7 @@ pub fn utpTick(self: anytype) void {
         const sock = maybe_sock orelse continue;
         if (!sock.hasPendingSend()) continue;
         flushUtpPendingData(self, @intCast(i)) catch |err| {
-            log.debug("uTP flush failed for uTP slot {d}: {s}", .{ i, @errorName(err) });
+            log.debug("uTP flush failed", .{ .utp_slot = i, .reason = err });
         };
     }
 }
@@ -1074,7 +1071,7 @@ test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
         .{ .mode = .forced, .encrypted = true, .like_plaintext = true, .answered = true },
         .{ .mode = .forced, .encrypted = false, .answered = false },
     }) |case| {
-        errdefer std.debug.print("case: {any}\n", .{case});
+        errdefer printReport("case: {any}\n", .{case});
         const seeder = try TestSeeder.create();
         defer seeder.destroy();
         seeder.el.encryption_mode = case.mode;

@@ -195,7 +195,7 @@ Allowed daemon exceptions (background threads only):
 - CPU-bound piece hashing -- the hasher thread pool in `src/io/hasher.zig`
 - one-time file creation, directory setup, and truncation during `PieceStore.init`
 - one-time `stat` of a torrent's files before they are created, on the thread that starts it (`TorrentSession.checkFiles`)
-- stdout logging
+- Console diagnostics during bootstrap or failure before the backend exists. Live daemon logs use the shared backend, including stderr.
 - test helpers that simulate peers or trackers
 - `uname` for runtime probing
 - sd_notify (`src/daemon/systemd.zig`) -- one-shot AF_UNIX `connect`/`write` to the `$NOTIFY_SOCKET` for `READY=1` / `STOPPING=1`. Best-effort startup/shutdown notification, not on any hot path.
@@ -214,6 +214,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Structured logging](docs/logging.md) and [implementation notes](progress-reports/2026-12-26-structured-logging.md) - levels, typed fields, delivery and overload reporting
 - [Runtime DNS and simulation checks](progress-reports/2026-12-25-runtime-dns.md) - Linux resolver policies, simulated DNS servers and mutation tests
 - [Varlink restart checks](progress-reports/2026-12-25-varlink-recovery.md) - whole-daemon replay, VPN replacement and DNS packet capture
 - [First cleanup and library checks](progress-reports/2026-12-25-first-cleanup.md) - shared tests, peer properties, SHA-1, c-ares and HTTP parsers

@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 const utp = varuna.net.utp;
@@ -80,8 +81,8 @@ test "BT handshake over uTP byte stream" {
 
     // Create DATA packet
     const data_hdr_bytes = client.createDataPacket(@intCast(bt_handshake_client.len), 1_003_000) orelse {
-        std.debug.print("FAIL: createDataPacket returned null (window full?)\n", .{});
-        std.debug.print("  cwnd={d} bytesInFlight={d} peer_wnd={d}\n", .{
+        printReport("FAIL: createDataPacket returned null (window full?)\n", .{});
+        printReport("  cwnd={d} bytesInFlight={d} peer_wnd={d}\n", .{
             client.ledbat.window(), client.bytesInFlight(), client.peer_wnd_size,
         });
         return error.TestUnexpectedResult;
@@ -120,8 +121,8 @@ test "BT handshake over uTP byte stream" {
     @memset(bt_handshake_server[48..68], 0xEF); // different peer_id
 
     const server_data_hdr_bytes = server.createDataPacket(@intCast(bt_handshake_server.len), 1_006_000) orelse {
-        std.debug.print("FAIL: server createDataPacket returned null\n", .{});
-        std.debug.print("  cwnd={d} bytesInFlight={d} peer_wnd={d}\n", .{
+        printReport("FAIL: server createDataPacket returned null\n", .{});
+        printReport("  cwnd={d} bytesInFlight={d} peer_wnd={d}\n", .{
             server.ledbat.window(), server.bytesInFlight(), server.peer_wnd_size,
         });
         return error.TestUnexpectedResult;
@@ -266,7 +267,7 @@ test "fragmented PIECE message over uTP" {
     while (offset < piece_data.len) {
         const chunk_len = @min(piece_data.len - offset, max_payload);
         const hdr_bytes = server.createDataPacket(@intCast(chunk_len), 5_000_000 + packets_sent * 1000) orelse {
-            std.debug.print("FAIL: createDataPacket null at offset={d} cwnd={d} inflight={d}\n", .{
+            printReport("FAIL: createDataPacket null at offset={d} cwnd={d} inflight={d}\n", .{
                 offset, server.ledbat.window(), server.bytesInFlight(),
             });
             return error.TestUnexpectedResult;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("logging").scoped(.torrent_session);
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
@@ -837,7 +838,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
             self.waits_for_old_files = true;
             self.submitStart();
-            if (self.waits_for_old_files) std.log.info("torrent {s} waits until the files of a removed torrent are deleted", .{self.info_hash_hex});
+            if (self.waits_for_old_files) log.info("waiting for deletion of removed torrent files", .{ .info_hash = self.info_hash_hex });
         }
 
         /// The next `advance` tries again if old files are in the way.
@@ -975,7 +976,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.dht_registered = true;
                 self.dht_wants_peers = false;
                 self.tellDhtOfPeers();
-                std.log.info("DHT: registered {x} for peer search", .{self.info_hash[0..4].*});
+                log.info("registered torrent for DHT peer search", .{ .info_hash = self.info_hash_hex });
             }
         }
 
@@ -1200,8 +1201,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 std.fmt.allocPrint(self.allocator, "{f}", .{failure.report(path)}) catch null;
             self.state = .@"error";
-            std.log.warn("torrent {s} stopped: {s}", .{
-                self.info_hash_hex, self.error_message orelse @errorName(failure.err),
+            log.warn("torrent stopped", .{
+                .info_hash = self.info_hash_hex,
+                .reason = self.error_message orelse @errorName(failure.err),
             });
 
             self.leaveTrackers();
@@ -1403,11 +1405,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             const sel = self.shared_event_loop orelse {
-                std.log.warn("addPeersToEventLoop: no shared_event_loop", .{});
+                log.warn("addPeersToEventLoop: no shared_event_loop", .{ .info_hash = self.info_hash_hex });
                 return false;
             };
             const peers = self.pending_peers orelse {
-                std.log.warn("addPeersToEventLoop: no pending_peers", .{});
+                log.warn("addPeersToEventLoop: no pending_peers", .{ .info_hash = self.info_hash_hex });
                 return false;
             };
             defer {
@@ -1416,8 +1418,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
 
             if (self.session == null or self.piece_tracker == null or self.shared_fds == null) {
-                std.log.warn("addPeersToEventLoop: missing state: session={} pt={} fds={}", .{
-                    self.session != null, self.piece_tracker != null, self.shared_fds != null,
+                log.warn("cannot add peers with missing state", .{
+                    .has_session = self.session != null,
+                    .has_piece_tracker = self.piece_tracker != null,
+                    .has_files = self.shared_fds != null,
+                    .info_hash = self.info_hash_hex,
                 });
                 return false;
             }
@@ -1489,7 +1494,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // restart of the daemon would count as a download of every seed.
             if (self.state == .seeding or self.state == .downloading) {
                 self.scheduleStartedAnnounce() catch |err| {
-                    std.log.warn("scheduleStartedAnnounce failed: {s}", .{@errorName(err)});
+                    log.warn("scheduleStartedAnnounce failed", .{ .reason = err, .info_hash = self.info_hash_hex });
                 };
             }
 
@@ -1504,7 +1509,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 return;
 
-            const log = std.log.scoped(.torrent_session);
             self.mutex.lock();
             defer self.mutex.unlock();
 
@@ -1566,12 +1570,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 // the seeding session. Piece hashes aren't needed for serving
                 // blocks; peers verify with their own copy.
                 session.freePieces();
-                log.info("recheck complete: all pieces valid, entering seed mode", .{});
+                log.info("recheck complete: all pieces valid, entering seed mode", .{ .info_hash = self.info_hash_hex });
             } else {
                 self.state = .downloading;
-                log.info("recheck complete: {d}/{d} pieces, entering download mode", .{
-                    recheck_pieces_count,
-                    session.pieceCount(),
+                log.info("recheck complete, entering download mode", .{
+                    .valid_pieces = recheck_pieces_count,
+                    .pieces = session.pieceCount(),
+                    .info_hash = self.info_hash_hex,
                 });
             }
 
@@ -1648,7 +1653,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 return;
 
-            const log = std.log.scoped(.torrent_session);
             self.mutex.lock();
             defer self.mutex.unlock();
 
@@ -1699,12 +1703,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     return;
                 }
                 self.beginSeeding();
-                log.info("force-recheck (live): all pieces valid, entering seed mode", .{});
+                log.info("force-recheck (live): all pieces valid, entering seed mode", .{ .info_hash = self.info_hash_hex });
             } else {
                 self.state = .downloading;
-                log.info("force-recheck (live): {d}/{d} pieces, entering download mode", .{
-                    recheck_pieces_count,
-                    session.pieceCount(),
+                log.info("live recheck complete, entering download mode", .{
+                    .valid_pieces = recheck_pieces_count,
+                    .pieces = session.pieceCount(),
+                    .info_hash = self.info_hash_hex,
                 });
             }
         }
@@ -1793,7 +1798,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             sess: *session_mod.Session,
         ) void {
             const wsm = self.allocator.create(WebSeedManager) catch {
-                std.log.warn("web seed: failed to allocate WebSeedManager", .{});
+                log.warn("web seed: failed to allocate WebSeedManager", .{ .info_hash = self.info_hash_hex });
                 return;
             };
             wsm.* = WebSeedManager.init(
@@ -1806,15 +1811,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 sess.layout.total_size,
             ) catch {
                 self.allocator.destroy(wsm);
-                std.log.warn("web seed: failed to init WebSeedManager", .{});
+                log.warn("web seed: failed to init WebSeedManager", .{ .info_hash = self.info_hash_hex });
                 return;
             };
             if (sel.setWebSeeds(tid, wsm)) {
-                std.log.info("web seed: initialized {d} seed(s) for torrent {s}", .{
-                    wsm.seedCount(), sess.metainfo.name,
+                log.info("initialized web seeds", .{
+                    .seeds = wsm.seedCount(),
+                    .name = sess.metainfo.name,
+                    .info_hash = self.info_hash_hex,
                 });
             } else |err| {
-                std.log.warn("web seed: {s}", .{@errorName(err)});
+                log.warn("web seed initialization failed", .{ .reason = err, .info_hash = self.info_hash_hex });
                 wsm.deinit();
                 self.allocator.destroy(wsm);
             }
@@ -1921,7 +1928,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const el = self.shared_event_loop orelse return;
             const tid = self.torrent_id_in_shared orelse return;
             if (!self.super_seeding) return el.disableSuperSeed(tid);
-            el.enableSuperSeed(tid) catch |err| std.log.warn("cannot super-seed {s}: {t}", .{ self.name, err });
+            el.enableSuperSeed(tid) catch |err| log.warn("cannot super-seed torrent", .{ .name = self.name, .reason = err, .info_hash = self.info_hash_hex });
         }
 
         /// Returns the pre-computed comma-separated tags string.
@@ -2448,7 +2455,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// not been asked for. The resume DB must know that before the start
         /// creates files: they would look complete after a crash.
         fn startWithCheckLocked(self: *Self) void {
-            std.log.info("torrent {s}: its files are not all there, so skip_checking is ignored", .{self.info_hash_hex});
+            log.info("missing files, ignoring skip_checking", .{ .info_hash = self.info_hash_hex });
             self.forgetUnchecked();
             if (self.store_writer) |writer| if (self.stored) {
                 self.start_after = writer.submit(.{ .update = .{ .info_hash = self.info_hash, .patch = .{ .unchecked_pieces = "" } } }) catch |err|
@@ -2469,9 +2476,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const unchecked = if (self.unchecked) |*unchecked| unchecked else return;
             const piece = unchecked.wrong_piece orelse return;
             if (self.state != .seeding and self.state != .downloading) return;
-            std.log.warn("torrent {s} was added with skip_checking, but its piece {d} is wrong. All of it is checked now", .{ self.info_hash_hex, piece });
+            log.warn("wrong piece after skip_checking, rechecking whole torrent", .{ .info_hash = self.info_hash_hex, .piece = piece });
             const took_live = self.forceRecheckLive() catch |err| blk: {
-                std.log.warn("torrent {s}: check without a new start: {t}", .{ self.info_hash_hex, err });
+                log.warn("cannot recheck without restarting", .{ .info_hash = self.info_hash_hex, .reason = err });
                 break :blk false;
             };
             if (took_live) return;
@@ -2501,8 +2508,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (fs.cwd().access(file.full_path, .{})) |_| return false else |_| {}
             const old = fs.cwd().statFile(old_path) catch return false;
             if (old.kind != .file or old.size != file.length) return false;
-            std.log.warn("torrent {s}: its file belongs at {s} but is at {s}, where an older version put it. " ++
-                "It is not used there. Stop the torrent, move the file, and recheck.", .{ self.info_hash_hex, file.full_path, old_path });
+            log.warn("unused file at old location. Stop the torrent, move the file and recheck", .{
+                .info_hash = self.info_hash_hex,
+                .expected_path = file.full_path,
+                .actual_path = old_path,
+            });
             return true;
         }
 
@@ -3103,7 +3113,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 request.announce_url = tracker_url;
                 request.info_hash = hash;
                 self.sendGoodbye(sel, request) catch |err| {
-                    std.log.warn("torrent {s} could not tell a tracker that it stopped: {s}", .{ self.info_hash_hex, @errorName(err) });
+                    log.warn("could not send stopped announce", .{ .info_hash = self.info_hash_hex, .reason = err });
                     continue;
                 };
                 sel.goodbyes_in_flight += 1;
@@ -3575,7 +3585,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             self.askForMetadata(sel, now) catch |err| switch (err) {
                 error.TooManyMetadataFetches => {}, // wait for a turn
-                else => std.log.warn("magnet {s}: metadata fetch failed to start: {s}", .{ self.info_hash_hex, @errorName(err) }),
+                else => log.warn("could not start magnet metadata fetch", .{ .info_hash = self.info_hash_hex, .reason = err }),
             };
         }
 
@@ -3643,7 +3653,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     peer.retry_time = now + @min(metadata_retry_s << @min(peer.failures, 10), max_metadata_retry_s);
                     peer.failures +|= 1;
                 }
-                std.log.debug("magnet {s}: none of the {d} peers asked gave the metadata", .{ self.info_hash_hex, asked });
+                log.debug("peers did not supply magnet metadata", .{ .info_hash = self.info_hash_hex, .peers = asked });
                 return;
             };
             self.useMetadata(info_bytes) catch |err| {
@@ -3696,7 +3706,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // before this is saved, it asks for the metadata again. Later changes,
             // such as finished pieces, are saved after this one.
             self.savePatch(.{ .metainfo = torrent_bytes, .name = self.name });
-            std.log.info("magnet {s}: got the metadata of {s} ({d} bytes)", .{ self.info_hash_hex, self.name, self.total_size });
+            log.info("received magnet metadata", .{ .info_hash = self.info_hash_hex, .name = self.name, .bytes = self.total_size });
 
             // Whoever had the metadata has the data too.
             var peers: std.ArrayList(PendingPeer) = .empty;
@@ -4005,7 +4015,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const writer = self.store_writer orelse return true;
             if (!self.stored) return true;
             _ = writer.submit(change) catch |err| {
-                std.log.err("a change to torrent {s} is not saved: {t}", .{ self.info_hash_hex, err });
+                log.err("torrent change was not saved", .{ .info_hash = self.info_hash_hex, .reason = err });
                 return false;
             };
             return true;
@@ -4149,7 +4159,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (!missing.hasUnsaved()) return;
             if (when == .if_all_known and missing.known.count < self.piece_count) return;
             const bytes = missing.addToTorrent(self.allocator, self.torrent_bytes) catch |err| {
-                std.log.warn("torrent {s}: the hashes of its pieces are not saved: {t}", .{ self.info_hash_hex, err });
+                log.warn("piece hashes were not saved", .{ .info_hash = self.info_hash_hex, .reason = err });
                 return;
             };
             self.allocator.free(self.torrent_bytes);
@@ -4239,7 +4249,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.baseline_downloaded += totals.dl_total;
                 self.baseline_wasted += totals.wasted_total;
                 if (mode == .sync_pieces) sel.startLastSync(tid, self, noteSynced) catch |err| {
-                    std.log.warn("torrent {s}: last sync: {s}", .{ self.info_hash_hex, @errorName(err) });
+                    log.warn("last torrent sync failed", .{ .info_hash = self.info_hash_hex, .reason = err });
                 };
                 sel.removeTorrent(tid);
                 self.torrent_id_in_shared = null;
