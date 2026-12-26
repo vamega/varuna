@@ -22,6 +22,9 @@ Verification
   HTTPS CONNECT, a proxied peer download, and rejection of a wrong proxy
   certificate name. A SOCKS5 relay trial carried a UDP tracker exchange,
   named DHT bootstrap pings and a uTP SYN, with no direct tracker datagrams.
+- `zig build verify` passed all 38 checks, including the syscall check and
+  comparison with qBittorrent. The four proxy mutants were caught by the
+  integration, property or unit tests.
 - The ten-minute whole-daemon simulation passed 334 seeds on the feature
   branch before its final integration with main.
 
