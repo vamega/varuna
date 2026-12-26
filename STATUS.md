@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Cancel rechecks before destroying the hasher](progress-reports/2026-12-26-recheck-shutdown.md). Shutdown rejects new checks and drains canceled reads safely.
+
 - [Test plaintext TCP receives into the piece](progress-reports/2026-12-26-direct-receive.md)
 
 - [Reserve hash results and bound the worker queues](progress-reports/2026-12-26-hash-queues.md)

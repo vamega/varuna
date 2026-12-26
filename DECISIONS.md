@@ -15,6 +15,10 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Cancel rechecks before destroying the hasher
+
+Retire the producers of hash work before freeing the worker pool. Recheck callbacks hold their own hasher pointer and can run on a later backend tick. See the [report](progress-reports/2026-12-26-recheck-shutdown.md).
+
 ### 2026-12-26 Keep the TCP receive lookahead
 
 A separate receive for the destination and another for the next

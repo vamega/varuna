@@ -436,10 +436,12 @@ quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with th
 ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the configured rate
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
 recheck-buffers-without-limit	tests.all	recheck_test.test.a limit of bytes holds for the rechecks of many torrents, but any piece can be checked
+recheck-cancel-after-hasher	tests.all	recheck_test.test.shutdown cancels recheck reads before the hasher leaves
 recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop while the hasher holds a recheck piece
 recheck-forgets-written-pieces	tests.all	disk_failure_test.test.a recheck keeps what was downloaded before it and during it
 recheck-keeps-pieces-unchecked	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
 recheck-loses-returned-buffer	tests.all	recheck_test.test.single-span recheck reuses its scratch after a hash returns
+recheck-start-during-shutdown	tests.all	recheck_test.test.shutdown rejects new rechecks while the hasher still exists
 rechecks-read-without-limit	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass
 redirect-gives-cookie-to-others	tests.all	redirects_test.test.a redirected request keeps its headers, but not its cookie on another server
 redirect-home-over-an-open-connection	tests.all	redirects_test.test.a public server cannot send us to the home network

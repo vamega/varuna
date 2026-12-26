@@ -322,6 +322,36 @@ test "AsyncRecheckOf(SimIO): cancel drains delayed read before freeing recheck" 
     }.stop);
 }
 
+test "shutdown rejects new rechecks while the hasher still exists" {
+    try stopRecheck(struct {
+        fn stop(el: *event_loop_mod.EventLoopOf(SimIO)) !void {
+            const rc = el.rechecks.items[0];
+            const session = rc.session;
+            const fds = rc.fds;
+            el.is_deiniting = true;
+            el.cancelAllRechecks();
+            try std.testing.expect(el.hasher != null);
+            try std.testing.expectError(error.Canceled, el.startRecheck(session, fds, 8, null, null, null));
+            try std.testing.expectEqual(0, el.rechecks.items.len);
+        }
+    }.stop);
+}
+
+test "shutdown cancels recheck reads before the hasher leaves" {
+    try stopRecheck(struct {
+        fn stop(el: *event_loop_mod.EventLoopOf(SimIO)) !void {
+            // A queued UDP send forces a backend tick after hasher shutdown.
+            // The recheck read can complete during that tick.
+            try std.testing.expectEqual(1, el.rechecks.items[0].in_flight_reads);
+            try std.testing.expect(!el.hasher.?.hasPendingWork());
+            el.udp_fd = 1;
+            el.io.config.faults.send_latency_ns = std.time.ns_per_ms;
+            try varuna.io.utp_handler.submitUtpSend(el, "datagram", .initIp4(.{ 127, 0, 0, 1 }, 1234));
+            try std.testing.expectEqual(1, el.utp_send_inflight);
+        }
+    }.stop);
+}
+
 test "the event loop can stop while the hasher holds a recheck piece" {
     // Regression for 4e0df65: the hasher and the recheck both freed the piece.
     try stopRecheck(struct {

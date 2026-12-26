@@ -709,6 +709,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             // `peer_policy.completePieceDownload` submits no hash from here on.
             self.is_deiniting = true;
+            // A pending recheck read may complete in any shutdown tick.
+            // Stop its callback from submitting through the hasher below.
+            self.cancelAllRechecks();
             if (self.start_workers) |workers| workers.destroy();
             self.start_workers = null;
 
@@ -827,7 +830,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             self.http_executor = null;
             self.udp_tracker_executor = null;
-            self.cancelAllRechecks();
             self.drainRemainingCqes();
 
             web_seed_handler.deinit(self);
@@ -3251,6 +3253,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             on_complete: ?*const fn (*AsyncRecheck) void,
             caller_ctx: ?*anyopaque,
         ) !void {
+            if (self.is_deiniting) return error.Canceled;
             const h = self.hasher orelse return error.NoHasher;
 
             const rc = try AsyncRecheck.create(

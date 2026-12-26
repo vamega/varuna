@@ -3,6 +3,24 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "recheck-cancel-after-hasher",
+        .file = "src/io/event_loop.zig",
+        .old = "self.cancelAllRechecks();\n            if (self.start_workers)",
+        .new = "if (self.start_workers)",
+    },
+    .{
+        .name = "recheck-cancel-after-hasher",
+        .file = "src/io/event_loop.zig",
+        .old = "self.drainRemainingCqes();",
+        .new = "self.cancelAllRechecks();\n            self.drainRemainingCqes();",
+    },
+    .{
+        .name = "recheck-start-during-shutdown",
+        .file = "src/io/event_loop.zig",
+        .old = "if (self.is_deiniting) return error.Canceled;\n            const h = self.hasher",
+        .new = "const h = self.hasher",
+    },
+    .{
         .name = "hash-results-overwritten",
         .file = "src/io/hasher.zig",
         .old = "self.writing ^= 1;",
