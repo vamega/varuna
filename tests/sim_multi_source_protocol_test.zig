@@ -31,7 +31,7 @@ const slot_c: u16 = 3;
 
 // Stub address for tests that don't care about per-peer attribution
 // (the protocol-level algorithm doesn't depend on addresses; only the
-// EL-side smart-ban Phase 2 path reads `BlockInfo.delivered_address`).
+// EL-side smart-ban Phase 2 path reads `DownloadingPiece.deliveredAddress`).
 const test_address = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
 
 const piece_size: u32 = 16 * 4 * 1024; // 64 KiB → 4 blocks of 16 KiB

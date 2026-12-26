@@ -18,26 +18,36 @@ pub const BlockInfo = struct {
     /// picker for live tracking (`releaseBlocksForPeer`,
     /// `attributedCountForPeer`, etc.). NOT used for smart-ban
     /// attribution — that needs the address (slot indices reuse on
-    /// peer churn). See `delivered_address` below.
+    /// peer churn). See Delivery below.
     peer_slot: u16 = 0,
     /// In the endgame, the second peer that was asked for this block and has
     /// not answered yet. Only set while `state` is `.requested`.
     second_slot: ?u16 = null,
-    /// Address of the peer that delivered this block. Populated in
-    /// `markBlockReceived` from the live peer's address at receive
-    /// time, NOT looked up from the peer slot at snapshot time. The
-    /// distinction matters when a peer disconnects (or is banned, or
-    /// churns its IP) between block delivery and piece completion:
-    /// the slot may have been reused for a different peer by the
-    /// time `snapshotAttributionForSmartBan` runs, but the address
-    /// recorded here stays accurate. Smart-ban Phase 2 ban-targeting
-    /// reads this directly so a corrupt peer that misbehaves and
-    /// disconnects fast (intentionally evasive, or kicked by Phase
-    /// 0 trust-points) cannot escape attribution by losing their slot.
-    /// Null when state == .none (no delivery yet); also null after
-    /// `releaseBlocksForPeer` resets a `.requested` block back to
-    /// `.none`.
-    delivered_address: ?net.Address = null,
+};
+
+/// Keep the original IP endpoint, including IPv6 scope. A peer slot may
+/// be reused by the time SmartBan needs attribution. Peer traffic never
+/// uses the large Unix socket member of net.Address.
+const Delivery = union(enum) {
+    v4: net.Ip4Address,
+    v6: net.Ip6Address,
+    unknown,
+
+    fn from(address: net.Address) Delivery {
+        return switch (address.any.family) {
+            std.posix.AF.INET => .{ .v4 = address.in },
+            std.posix.AF.INET6 => .{ .v6 = address.in6 },
+            else => .unknown,
+        };
+    }
+
+    fn addressOf(self: Delivery) ?net.Address {
+        return switch (self) {
+            .v4 => |ip| .{ .in = ip },
+            .v6 => |ip| .{ .in6 = ip },
+            .unknown => null,
+        };
+    }
 };
 
 /// Shared per-piece download state.  Multiple peers can reference the same
@@ -50,6 +60,15 @@ pub const DownloadingPiece = struct {
     buf: []u8,
     /// Per-block state and peer attribution.
     block_infos: []BlockInfo,
+    /// Initialized only for received blocks. Keep request scans dense.
+    deliveries: []Delivery,
+    first_free: u16 = 0,
+
+    /// A typical piece has at most three holders. Remember the slots that
+    /// ever held it, including prefetch. Always check the pointer on use.
+    /// More distinct slots (churn or endgame) trigger a full scan.
+    holders: [4]u16 = undefined,
+    holder_count: u8 = 0,
     blocks_total: u16,
     blocks_received: u16 = 0,
     blocks_requested: u16 = 0,
@@ -62,15 +81,29 @@ pub const DownloadingPiece = struct {
     /// that it is clear who sent the bad blocks.
     one_peer_only: bool = false,
 
+    pub fn noteHolder(self: *DownloadingPiece, slot: u16) void {
+        if (self.holder_count > self.holders.len) return;
+        for (self.holders[0..self.holder_count]) |old| if (old == slot) return;
+        if (self.holder_count < self.holders.len) self.holders[self.holder_count] = slot;
+        self.holder_count += 1;
+    }
+
+    pub fn deliveredAddress(self: *const DownloadingPiece, index: usize) ?net.Address {
+        if (self.block_infos[index].state != .received) return null;
+        return self.deliveries[index].addressOf();
+    }
+
     /// A peer begins to work on this piece. If it has to be from one peer, the
     /// blocks from others are forgotten. Returns how many these were.
     pub fn addPeer(self: *DownloadingPiece, address: net.Address) u16 {
         self.peer_count += 1;
         if (!self.one_peer_only) return 0;
         var forgotten: u16 = 0;
-        for (self.block_infos) |*bi| {
-            if (bi.state != .received or (bi.delivered_address != null and bi.delivered_address.?.eql(address))) continue;
+        for (self.block_infos, 0..) |*bi, i| {
+            if (bi.state != .received) continue;
+            if (self.deliveredAddress(i)) |source| if (source.eql(address)) continue;
             bi.* = .{};
+            self.first_free = @min(self.first_free, @as(u16, @intCast(i)));
             forgotten += 1;
         }
         self.blocks_received -= forgotten;
@@ -81,10 +114,14 @@ pub const DownloadingPiece = struct {
     /// Return the index of the next unrequested block, or null if all
     /// blocks have been requested or received.
     pub fn nextUnrequestedBlock(self: *const DownloadingPiece) ?u16 {
-        for (self.block_infos, 0..) |bi, i| {
-            if (bi.state == .none) return @intCast(i);
-        }
-        return null;
+        if (self.first_free == self.blocks_total) return null;
+        return self.first_free;
+    }
+
+    fn advanceCursor(self: *DownloadingPiece, index: u16) void {
+        if (index != self.first_free) return;
+        while (self.first_free < self.blocks_total and self.block_infos[self.first_free].state != .none)
+            self.first_free += 1;
     }
 
     /// Mark a block as requested by a peer.  Returns true if the block
@@ -96,6 +133,7 @@ pub const DownloadingPiece = struct {
         bi.state = .requested;
         bi.peer_slot = peer_slot;
         self.blocks_requested += 1;
+        self.advanceCursor(block_index);
         return true;
     }
 
@@ -103,9 +141,7 @@ pub const DownloadingPiece = struct {
     /// buffer.  Returns true if this block was not yet received (first
     /// delivery wins), false for duplicates.
     ///
-    /// `peer_address` is captured into `bi.delivered_address` for
-    /// smart-ban Phase 2 attribution that survives peer-slot reuse
-    /// (see `BlockInfo.delivered_address` doc comment).
+    /// Capture the endpoint now, before the slot can be reused.
     pub fn markBlockReceived(
         self: *DownloadingPiece,
         block_index: u16,
@@ -128,7 +164,8 @@ pub const DownloadingPiece = struct {
         bi.state = .received;
         bi.peer_slot = peer_slot;
         bi.second_slot = null;
-        bi.delivered_address = peer_address;
+        self.deliveries[block_index] = .from(peer_address);
+        self.advanceCursor(block_index);
         self.blocks_received += 1;
         return true;
     }
@@ -160,6 +197,7 @@ pub const DownloadingPiece = struct {
         }
         if (bi.peer_slot != peer_slot) return false;
         bi.state = .none;
+        self.first_free = @min(self.first_free, @as(u16, @intCast(block_index)));
         bi.peer_slot = 0;
         if (self.blocks_requested > 0) self.blocks_requested -= 1;
         return true;
@@ -167,11 +205,7 @@ pub const DownloadingPiece = struct {
 
     /// Returns the count of blocks in .none state (available for requesting).
     pub fn unrequestedCount(self: *const DownloadingPiece) u16 {
-        var count: u16 = 0;
-        for (self.block_infos) |bi| {
-            if (bi.state == .none) count += 1;
-        }
-        return count;
+        return self.blocks_total - self.blocks_requested;
     }
 
     /// Returns the count of blocks currently requested by a specific peer.
@@ -268,6 +302,8 @@ pub fn createDownloadingPiece(
     errdefer allocator.free(buf);
     const block_infos = try allocator.alloc(BlockInfo, block_count);
     errdefer allocator.free(block_infos);
+    const deliveries = try allocator.alloc(Delivery, block_count);
+    errdefer allocator.free(deliveries);
     @memset(block_infos, BlockInfo{});
     const dp = try allocator.create(DownloadingPiece);
     dp.* = .{
@@ -275,6 +311,7 @@ pub fn createDownloadingPiece(
         .torrent_id = torrent_id,
         .buf = buf,
         .block_infos = block_infos,
+        .deliveries = deliveries,
         .blocks_total = block_count,
     };
     return dp;
@@ -284,6 +321,7 @@ pub fn createDownloadingPiece(
 /// (dp.buf) is NOT freed here because it may have been handed off to
 /// the hasher.  The caller is responsible for freeing buf when appropriate.
 pub fn destroyDownloadingPiece(allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
+    allocator.free(dp.deliveries);
     allocator.free(dp.block_infos);
     allocator.destroy(dp);
 }
@@ -292,6 +330,7 @@ pub fn destroyDownloadingPiece(allocator: std.mem.Allocator, dp: *DownloadingPie
 /// the piece is being abandoned (no hasher submission).
 pub fn destroyDownloadingPieceFull(allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
     allocator.free(dp.buf);
+    allocator.free(dp.deliveries);
     allocator.free(dp.block_infos);
     allocator.destroy(dp);
 }
@@ -472,4 +511,31 @@ test "a piece for one peer only keeps no blocks of another peer" {
         try std.testing.expectEqual(1 + forgotten, dp.unrequestedCount());
         try std.testing.expectEqual(1 - forgotten, dp.blocks_received);
     }
+}
+
+test "block cursor handles holes, unsolicited blocks and a second endgame request" {
+    const dp = try createDownloadingPiece(testing.allocator, 0, 0, 4, 4);
+    defer destroyDownloadingPieceFull(testing.allocator, dp);
+    try testing.expect(dp.markBlockRequested(2, 7));
+    try testing.expect(dp.markBlockReceived(0, 7, test_address, 0, "a"));
+    try testing.expectEqual(1, dp.nextUnrequestedBlock().?);
+    try testing.expect(dp.markBlockRequested(1, 9));
+    try testing.expectEqual(3, dp.nextUnrequestedBlock().?);
+    dp.markBlockStolen(1, 8);
+    try testing.expect(dp.releaseBlock(1, 9));
+    try testing.expectEqual(3, dp.nextUnrequestedBlock().?);
+    try testing.expect(dp.releaseBlock(1, 8));
+    try testing.expectEqual(1, dp.nextUnrequestedBlock().?);
+    try testing.expectEqual(2, dp.unrequestedCount());
+}
+
+test "block delivery preserves a scoped IPv6 address" {
+    const dp = try createDownloadingPiece(testing.allocator, 0, 0, 4, 1);
+    defer destroyDownloadingPieceFull(testing.allocator, dp);
+    const addr = net.Address.initIp6(@splat(1), 8080, 123, 42);
+    try testing.expect(dp.deliveredAddress(0) == null);
+    try testing.expect(dp.markBlockReceived(0, 3, addr, 0, "data"));
+    try testing.expect(addr.eql(dp.deliveredAddress(0).?));
+    try testing.expect(@sizeOf(BlockInfo) <= 8);
+    try testing.expect(@sizeOf(Delivery) <= 32);
 }

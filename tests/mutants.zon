@@ -287,7 +287,7 @@
     .{
         .name = "smartban-attr-live-slot",
         .file = "src/io/peer_policy.zig",
-        .old = "block_peers[i] = bi.delivered_address;",
+        .old = "block_peers[i] = d.deliveredAddress(i);",
         .new = "block_peers[i] = self.peers[bi.peer_slot].address;",
     },
     .{
@@ -642,7 +642,7 @@
     .{
         .name = "smartban-attr-missing-slot",
         .file = "src/io/peer_policy.zig",
-        .old = "block_peers[i] = bi.delivered_address;",
+        .old = "block_peers[i] = d.deliveredAddress(i);",
         .new = "const lp = &self.peers[bi.peer_slot];\n        block_peers[i] = if (lp.state == .free) null else lp.address;",
     },
     .{
@@ -4046,5 +4046,17 @@
         .file = "src/io/dns.zig",
         .old = "history.add(now, .warning, \"Varuna cannot apply",
         .new = "history.add(now, .info, \"Varuna cannot apply",
+    },
+    .{
+        .name = "block-release-skips-hole",
+        .file = "src/io/downloading_piece.zig",
+        .old = "self.first_free = @min(self.first_free, @as(u16, @intCast(block_index)));",
+        .new = "self.first_free = self.blocks_total;",
+    },
+    .{
+        .name = "piece-holder-overflow-loses-reference",
+        .file = "src/io/peer_policy.zig",
+        .old = "for (0..self.peers.len) |i| detachPieceSlot(self, dp, @intCast(i), except_slot);",
+        .new = "return;",
     },
 }

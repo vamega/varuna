@@ -63,3 +63,23 @@ All 24 files matched. The uTP difference is within the observed variation
 (107–132 and 108–127 MiB/s). See `src/rpc/server.zig:754`,
 `src/rpc/scratch.zig:232`, `src/daemon/session_manager.zig:4021` and
 `src/rpc/handlers.zig:1884`.
+
+## 4. Piece cleanup and block locality
+
+Track four distinct holder slots per piece, including prefetch. Check the
+actual pointer on reuse. Fall back to all peers on overflow or unknown
+membership. This avoids dependence on a fallible torrent index. A cursor
+tracks holes. Request scans touch 8 bytes per block. The separate endpoint
+stores IPv4 or scoped IPv6 in at most 32 more bytes, down from 124 bytes
+combined. At 256 blocks that saves 21 KiB before per-piece bookkeeping.
+
+| Transport | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP | 801 → 1,176 | 0.155 → 0.110 |
+| uTP | 149.9 → 124.4 | 0.585 → 0.685 |
+| uTP, CPUs 0–3, 16 runs each | 101.8 → 110.4 | 0.845 → 0.780 |
+
+The first uTP decline did not reproduce with fixed CPU placement. All 56
+files matched. Peak RSS changed by less than 0.2 MiB in each median.
+54 focused tests passed. See `src/io/downloading_piece.zig:23,86` and
+`src/io/peer_policy.zig:785,1158`.

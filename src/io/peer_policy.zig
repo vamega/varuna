@@ -783,6 +783,7 @@ fn addPrefetchPiece(self: anytype, peer: *Peer, idx: usize, dp: *DownloadingPiec
 }
 
 fn addPeerToPiece(self: anytype, dp: *DownloadingPiece, peer: *const Peer) void {
+    dp.noteHolder(peerSlot(self, peer));
     const forgotten = dp.addPeer(peer.address);
     if (forgotten == 0) return;
     if (self.getTorrentContext(dp.torrent_id)) |tc| tc.wasted_bytes += @min(@as(u64, forgotten) * request_block_size, dp.buf.len);
@@ -1155,25 +1156,33 @@ fn cleanupCompletionFailure(
 /// Used when a piece completes -- the completing peer handles its own cleanup,
 /// but other peers referencing the same DP need to be detached and re-queued.
 fn detachAllPeersExcept(self: anytype, dp: *DownloadingPiece, except_slot: u16) void {
-    for (self.peers, 0..) |*p, i| {
-        const s: u16 = @intCast(i);
-        const is_except_slot = s == except_slot;
-        var prefetch_idx: usize = 0;
-        while (prefetch_idx < prefetch_piece_count) : (prefetch_idx += 1) {
-            if (prefetchDownloadingPiece(p, prefetch_idx) == dp) {
-                clearPrefetchSlot(p, prefetch_idx);
-            }
+    // This list belongs to the piece, so a failed append to a torrent's
+    // peer index or a swap removal in markIdle cannot hide a reference.
+    if (dp.holder_count != 0 and dp.holder_count <= dp.holders.len and dp.peer_count <= dp.holder_count) {
+        for (dp.holders[0..dp.holder_count]) |slot| detachPieceSlot(self, dp, slot, except_slot);
+    } else {
+        for (0..self.peers.len) |i| detachPieceSlot(self, dp, @intCast(i), except_slot);
+    }
+}
+
+fn detachPieceSlot(self: anytype, dp: *DownloadingPiece, slot: u16, except_slot: u16) void {
+    const p = &self.peers[slot];
+    var removed = false;
+    for (0..prefetch_piece_count) |idx| {
+        if (prefetchDownloadingPiece(p, idx) == dp) {
+            clearPrefetchSlot(p, idx);
+            removed = true;
         }
-        compactPrefetchSlots(p);
-        if (!is_except_slot and p.downloading_piece == dp) {
-            p.downloading_piece = null;
-            p.piece_buf = null;
-            p.current_piece = null;
-            p.blocks_received = 0;
-            p.blocks_expected = 0;
-            p.pipeline_sent = 0;
-            self.markIdle(s);
-        }
+    }
+    if (removed) compactPrefetchSlots(p);
+    if (slot != except_slot and p.downloading_piece == dp) {
+        p.downloading_piece = null;
+        p.piece_buf = null;
+        p.current_piece = null;
+        p.blocks_received = 0;
+        p.blocks_expected = 0;
+        p.pipeline_sent = 0;
+        self.markIdle(slot);
     }
 }
 
@@ -1694,16 +1703,8 @@ fn snapshotAttributionForSmartBan(
             block_peers[i] = null;
             continue;
         }
-        // Read attribution from `bi.delivered_address` rather than
-        // dereferencing `self.peers[bi.peer_slot]`. The peer slot may
-        // have been reused (corrupt peer disconnects after delivering
-        // bad blocks, or churns IPs mid-piece) by the time this
-        // snapshot runs at piece-completion. The address captured at
-        // markBlockReceived time is the one Phase 2 needs to ban.
-        // `delivered_address` is null only for blocks not yet
-        // received, which we already filtered out via the `state !=
-        // .received` check above; defensive null-skip retained.
-        block_peers[i] = bi.delivered_address;
+        // A reconnect can reuse the slot before this piece completes.
+        block_peers[i] = d.deliveredAddress(i);
     }
 
     sb.snapshotAttribution(torrent_id, piece_index, piece_buf, block_peers) catch {
@@ -2134,6 +2135,7 @@ test "detachAllPeersExcept clears next alias on completing slot" {
     peer.next_blocks_received = dp.blocks_total;
     peer.next_pipeline_sent = dp.blocks_total;
 
+    dp.noteHolder(slot);
     detachAllPeersExcept(&el, dp, slot);
 
     try std.testing.expect(peer.downloading_piece == dp);
@@ -2835,4 +2837,25 @@ test "a hybrid piece needs both hashes, and nobody is blamed if they contradict 
         try std.testing.expect(!fx.pt.in_progress.has(0));
         try std.testing.expect(!fx.pt.isPieceComplete(0));
     };
+}
+
+test "piece holders overflow safely and ignore a reused slot" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    const dp = try dp_mod.createDownloadingPiece(std.testing.allocator, 3, 0, 64, 4);
+    defer dp_mod.destroyDownloadingPieceFull(std.testing.allocator, dp);
+    const other = try dp_mod.createDownloadingPiece(std.testing.allocator, 4, 0, 64, 4);
+    defer dp_mod.destroyDownloadingPieceFull(std.testing.allocator, other);
+    el.peers[0].downloading_piece = other;
+    defer el.peers[0].downloading_piece = null;
+    dp.noteHolder(0);
+    dp.noteHolder(0);
+    try std.testing.expectEqual(1, dp.holder_count);
+    detachAllPeersExcept(&el, dp, 1);
+    try std.testing.expect(el.peers[0].downloading_piece == other);
+    for (1..7) |i| dp.noteHolder(@intCast(i));
+    el.peers[6].downloading_piece = dp;
+    defer el.peers[6].downloading_piece = null;
+    detachAllPeersExcept(&el, dp, 1);
+    try std.testing.expect(el.peers[6].downloading_piece == null);
 }
