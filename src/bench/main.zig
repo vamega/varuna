@@ -344,6 +344,36 @@ fn benchPieceStats(stdout: *std.Io.Writer) !void {
     try printResult(stdout, "availability_10k", iterations, timer.read(), null, checksum);
 }
 
+/// A nonsequential piece lookup in a torrent of small files.
+fn benchFileLookup(stdout: *std.Io.Writer) !void {
+    const Layout = varuna.torrent.layout.Layout;
+    const a = std.heap.page_allocator;
+    const count = 10000;
+    const files = try a.alloc(Layout.File, count);
+    defer a.free(files);
+    for (files, 0..) |*file, i| file.* = .{
+        .length = 16384,
+        .torrent_offset = i * 16384,
+        .first_piece = @intCast(i),
+        .end_piece_exclusive = @intCast(i + 1),
+        .path = &.{},
+    };
+    var session: varuna.torrent.session.Session = undefined;
+    session.layout = .{ .piece_length = 16384, .piece_count = count, .total_size = count * 16384, .files = files };
+    var scratch: [8]Layout.Span = undefined;
+    const iterations = 20000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const index: u32 = @intCast(i * 7919 % count);
+        const plan = try varuna.storage.verify.planPieceSpansWithScratch(a, &session, index, &scratch);
+        defer plan.deinit(a);
+        if (plan.spans.len != 1 or plan.spans[0].file_index != index) return error.WrongSpan;
+        checksum += plan.spans[0].file_index + plan.spans[0].length;
+    }
+    try printResult(stdout, "plan_piece_10k_files", iterations, timer.read(), null, checksum);
+}
+
 pub fn main() !void {
     var writer = fs.File.stdout().writer(&stdout_buffer);
     const stdout = &writer.interface;
@@ -354,6 +384,7 @@ pub fn main() !void {
     try benchPieceCheck(stdout);
     try benchMetainfoParse(stdout);
     try benchBitfieldOps(stdout);
+    try benchFileLookup(stdout);
     try benchPieceStats(stdout);
     try benchPiecePicker(stdout, "piece_picker_20k_seeds", 100);
     try benchPiecePicker(stdout, "piece_picker_20k_leechers", 50);

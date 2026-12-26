@@ -103,3 +103,34 @@ Median peak RSS changed by at most 0.16 MiB per side. The timing ranges
 overlap. Focused tests exercise admission, lifetime and allocation failures.
 See `src/io/transfer_memory.zig:4`, `src/io/seed_handler.zig`,
 `src/io/web_seed_handler.zig` and `src/storage/huge_page_cache.zig`.
+
+A separate admission probe retained one 4 MiB upload per request for 64
+requests, wrote the bytes, released each batch and retried. Three runs per
+side measured 256 → 128 MiB live, 257.94 → 129.95 MiB process peak and
+0.156 → 0.151 CPU seconds. Both served 64 with checksum 2016. This probes
+the real pool and admission predicate in isolation. It does not model
+network fairness. The 10-minute simulation through this stage and the
+file lookup passed 648 seeds, 100 hours of virtual time.
+
+## 6. File lookup
+
+Search monotone byte ends in v1/hybrid and file-aligned piece ends in v2.
+Try the scratch slice first. Count and allocate only on overflow.
+20,000 nonsequential plans across 10,000 files took 47,118 → 175 ns
+per lookup (three timed passes, CPU 0, checksum 427670000). 80 focused
+tests passed. No persistent index is needed.
+
+| Transport | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP | 847 → 688 | 0.160 → 0.165 |
+| uTP | 24.4 → 28.8 | 1.480 → 1.465 |
+| TCP, CPUs 0–3, 16 each | 335 → 308 | 0.165 → 0.170 |
+| TCP, CPUs 4–7, 16 each | 184 → 176 | 0.210 → 0.205 |
+| TCP, CPUs 4–7, 256 MiB, 12 each | 598 → 618 | 0.730 → 0.720 |
+| TCP, CPUs 0–3, lighter load, 8 each | 749 → 860 | 0.145 → 0.125 |
+
+All 128 files matched. The initial small-file throughput drop during
+heavy contention did not repeat on the longer or quieter trials. In
+the long run median seeder/leecher peaks were 32.8/32.7 → 32.7/32.7 MiB.
+See `src/torrent/layout.zig:132`, `src/storage/verify.zig:114` and
+`src/bench/main.zig`.

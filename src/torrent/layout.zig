@@ -74,36 +74,16 @@ pub const Layout = struct {
     /// v2 piece size: pieces are file-aligned, so the last piece of each file
     /// may be smaller than piece_length.
     fn pieceSizeV2(self: Layout, piece_index: u32) !u32 {
-        for (self.files) |file| {
-            if (file.length == 0) continue;
-            if (piece_index < file.first_piece or piece_index >= file.end_piece_exclusive) continue;
-
-            // This piece belongs to this file
-            const piece_in_file = piece_index - file.first_piece;
-            const file_pieces = (file.length + self.piece_length - 1) / self.piece_length;
-
-            if (piece_in_file + 1 < file_pieces) {
-                return self.piece_length;
-            }
-            // Last piece of this file
-            const consumed = @as(u64, piece_in_file) * self.piece_length;
-            return @intCast(file.length - consumed);
-        }
-        return error.InvalidPieceIndex;
+        const file = self.files[try self.v2FileOf(piece_index)];
+        const consumed = @as(u64, piece_index - file.first_piece) * self.piece_length;
+        return @intCast(@min(self.piece_length, file.length - consumed));
     }
 
     pub fn pieceOffset(self: Layout, piece_index: u32) !u64 {
-        _ = try self.pieceSize(piece_index);
+        if (piece_index >= self.piece_count) return error.InvalidPieceIndex;
         if (self.version == .v2) {
-            // For v2, piece offset is within the file, not global
-            // Return the global torrent offset for compatibility
-            for (self.files) |file| {
-                if (file.length == 0) continue;
-                if (piece_index < file.first_piece or piece_index >= file.end_piece_exclusive) continue;
-                const piece_in_file = piece_index - file.first_piece;
-                return file.torrent_offset + @as(u64, piece_in_file) * self.piece_length;
-            }
-            return error.InvalidPieceIndex;
+            const file = self.files[try self.v2FileOf(piece_index)];
+            return file.torrent_offset + @as(u64, piece_index - file.first_piece) * self.piece_length;
         }
         return @as(u64, piece_index) * self.piece_length;
     }
@@ -146,28 +126,42 @@ pub const Layout = struct {
         return @intCast(@min(self.piece_length, file.length - start));
     }
 
-    fn v2FileOf(self: Layout, piece_index: u32) !usize {
-        for (self.files, 0..) |file, i| {
-            if (file.length > 0 and piece_index >= file.first_piece and piece_index < file.end_piece_exclusive) return i;
+    /// The first file ending after this piece starts. Pure v2 aligns
+    /// pieces per file. In v1 and hybrid layouts an empty file can have a
+    /// smaller end piece than its predecessor, but byte ends never decrease.
+    fn firstFile(self: Layout, piece_index: u32) usize {
+        const start = @as(u64, piece_index) * self.piece_length;
+        var lo: usize = 0;
+        var hi = self.files.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const file = self.files[mid];
+            const before = if (self.version == .v2)
+                file.end_piece_exclusive <= piece_index
+            else
+                file.torrent_offset + file.length <= start;
+            if (before) lo = mid + 1 else hi = mid;
         }
-        return error.InvalidPieceIndex;
+        return lo;
+    }
+
+    pub fn v2FileOf(self: Layout, piece_index: u32) !usize {
+        const index = self.firstFile(piece_index);
+        if (index == self.files.len) return error.InvalidPieceIndex;
+        const file = self.files[index];
+        if (file.length == 0 or piece_index < file.first_piece or piece_index >= file.end_piece_exclusive) return error.InvalidPieceIndex;
+        return index;
     }
 
     pub fn pieceSpanCount(self: Layout, piece_index: u32) !usize {
-        _ = try self.pieceSize(piece_index);
-
-        if (self.version == .v2) {
-            // v2 pieces are file-aligned: always exactly 1 span
-            return 1;
-        }
-
+        const size = try self.pieceSize(piece_index);
+        if (self.version == .v2) return 1;
+        const end = @as(u64, piece_index) * self.piece_length + size;
         var count: usize = 0;
-        for (self.files) |file| {
-            if (file.length == 0) continue;
-            if (piece_index < file.first_piece or piece_index >= file.end_piece_exclusive) continue;
-            count += 1;
+        for (self.files[self.firstFile(piece_index)..]) |file| {
+            if (file.torrent_offset >= end) break;
+            if (file.length != 0) count += 1;
         }
-
         return count;
     }
 
@@ -181,18 +175,15 @@ pub const Layout = struct {
     /// v1 piece mapping: pieces may span multiple files. See `zeroPadding`.
     fn mapPieceV1(self: Layout, piece_index: u32, buffer: []Span) ![]Span {
         const piece_size = try self.pieceSize(piece_index);
-        const required = try self.pieceSpanCount(piece_index);
-        if (buffer.len < required) {
-            return error.SpanBufferTooSmall;
-        }
-
         const piece_start = @as(u64, piece_index) * self.piece_length;
         const piece_end = piece_start + piece_size;
 
         var next: usize = 0;
-        for (self.files, 0..) |file, file_index| {
+        const first = self.firstFile(piece_index);
+        for (self.files[first..], first..) |file, file_index| {
+            if (file.torrent_offset >= piece_end) break;
             if (file.length == 0) continue;
-            if (piece_index < file.first_piece or piece_index >= file.end_piece_exclusive) continue;
+            if (next == buffer.len) return error.SpanBufferTooSmall;
 
             const file_start = file.torrent_offset;
             const file_end = file_start + file.length;
@@ -216,27 +207,18 @@ pub const Layout = struct {
 
     /// v2 piece mapping: pieces are file-aligned, always maps to exactly one file.
     fn mapPieceV2(self: Layout, piece_index: u32, buffer: []Span) ![]Span {
-        const piece_size = try self.pieceSizeV2(piece_index);
+        const index = try self.v2FileOf(piece_index);
         if (buffer.len < 1) return error.SpanBufferTooSmall;
-
-        for (self.files, 0..) |file, file_index| {
-            if (file.length == 0) continue;
-            if (piece_index < file.first_piece or piece_index >= file.end_piece_exclusive) continue;
-
-            const piece_in_file = piece_index - file.first_piece;
-            const file_offset = @as(u64, piece_in_file) * self.piece_length;
-
-            buffer[0] = .{
-                .file_index = @intCast(file_index),
-                .file_offset = file_offset,
-                .piece_offset = 0,
-                .torrent_offset = file.torrent_offset + file_offset,
-                .length = piece_size,
-            };
-            return buffer[0..1];
-        }
-
-        return error.InvalidPieceIndex;
+        const file = self.files[index];
+        const offset = @as(u64, piece_index - file.first_piece) * self.piece_length;
+        buffer[0] = .{
+            .file_index = @intCast(index),
+            .file_offset = offset,
+            .piece_offset = 0,
+            .torrent_offset = file.torrent_offset + offset,
+            .length = @intCast(@min(self.piece_length, file.length - offset)),
+        };
+        return buffer[0..1];
     }
 
     /// Where the file holds `piece_index`, which must be one of its pieces.
@@ -794,4 +776,23 @@ test "hybrid layout keeps v1 piece mapping semantics" {
     try std.testing.expectEqual(@as(u32, 1), piece0[1].length);
     try std.testing.expectEqual(@as(usize, 2), try built.pieceSpanCount(0));
     try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaa", try built.pieceHash(0));
+}
+
+test "file lookup skips empty files without losing the previous span or padding" {
+    var files = [_]Layout.File{
+        .{ .length = 6, .torrent_offset = 0, .first_piece = 0, .end_piece_exclusive = 2, .path = &.{} },
+        .{ .length = 0, .torrent_offset = 6, .first_piece = 1, .end_piece_exclusive = 1, .path = &.{} },
+        .{ .length = 1, .torrent_offset = 7, .first_piece = 1, .end_piece_exclusive = 2, .path = &.{} },
+        .{ .length = 4, .torrent_offset = 12, .first_piece = 3, .end_piece_exclusive = 4, .path = &.{} },
+    };
+    const layout: Layout = .{ .piece_length = 4, .piece_count = 4, .total_size = 16, .files = &files };
+    var scratch: [2]Layout.Span = undefined;
+    try std.testing.expectEqual(2, try layout.pieceSpanCount(1));
+    try std.testing.expectError(error.SpanBufferTooSmall, layout.mapPiece(1, scratch[0..1]));
+    const spans = try layout.mapPiece(1, &scratch);
+    try std.testing.expectEqual(0, spans[0].file_index);
+    try std.testing.expectEqual(2, spans[1].file_index);
+    try std.testing.expectEqual(3, spans[1].piece_offset);
+    try std.testing.expectEqual(0, (try layout.mapPiece(2, &scratch)).len);
+    try std.testing.expectEqual(3, (try layout.mapPiece(3, &scratch))[0].file_index);
 }

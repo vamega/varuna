@@ -116,22 +116,25 @@ pub fn planPieceSpansWithScratch(
     piece_index: u32,
     scratch: []torrent.layout.Layout.Span,
 ) !PieceSpans {
-    const span_count = try session.layout.pieceSpanCount(piece_index);
-    const use_scratch = span_count <= scratch.len;
-    const spans = if (use_scratch)
-        scratch[0..span_count]
-    else
-        try allocator.alloc(torrent.layout.Layout.Span, span_count);
-    errdefer if (!use_scratch) allocator.free(spans);
-
-    const mapped = try session.layout.mapPiece(piece_index, spans);
+    // Most pieces fit the caller's stack buffer. Count and retry only
+    // when a piece really does cross more files.
+    var owned: ?[]torrent.layout.Layout.Span = null;
+    errdefer if (owned) |buf| allocator.free(buf);
+    const mapped = session.layout.mapPiece(piece_index, scratch) catch |err| switch (err) {
+        error.SpanBufferTooSmall => blk: {
+            const count = try session.layout.pieceSpanCount(piece_index);
+            owned = try allocator.alloc(torrent.layout.Layout.Span, count);
+            break :blk try session.layout.mapPiece(piece_index, owned.?);
+        },
+        else => return err,
+    };
     const piece_size = try session.layout.pieceSize(piece_index);
 
     return .{
         .piece_index = piece_index,
         .piece_length = piece_size,
         .spans = mapped,
-        .spans_owned = !use_scratch,
+        .spans_owned = owned != null,
     };
 }
 
@@ -193,10 +196,7 @@ pub fn planPieceVerificationWithScratch(
 
 fn fileRootOfPiece(session: *const torrent.session.Session, piece_index: u32) ![32]u8 {
     const v2_files = session.metainfo.file_tree_v2 orelse return error.InvalidPieceIndex;
-    for (session.layout.files, v2_files) |file, v2_file| {
-        if (piece_index >= file.first_piece and piece_index < file.end_piece_exclusive) return v2_file.pieces_root;
-    }
-    return error.InvalidPieceIndex;
+    return v2_files[try session.layout.v2FileOf(piece_index)].pieces_root;
 }
 
 pub fn freePiecePlan(allocator: std.mem.Allocator, plan: PiecePlan) void {
