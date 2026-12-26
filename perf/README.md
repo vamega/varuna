@@ -41,6 +41,9 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 [Async memory safety audit](../progress-reports/2026-12-26-memory-safety-audit.md)
 
 [Async lifetime handoff completion](../progress-reports/2026-12-26-async-lifetimes-completion.md)
+compares five release transfers against the exact main baseline. Peak RSS rose
+0.59–0.84 MiB; throughput did not regress in the sampled workload. Host load
+differed between runs, so repeat before claiming a CPU or throughput gain.
 
 ## Logging costs
 
