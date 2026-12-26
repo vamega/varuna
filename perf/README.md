@@ -34,6 +34,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Share uTP DATA packets through send completion](../progress-reports/2026-12-26-shared-utp.md)
 
+[Measure kernel send zero-copy for TCP piece batches](../progress-reports/2026-12-26-sendmsg-zc.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with

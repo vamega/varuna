@@ -1,0 +1,105 @@
+--- a/src/io/io_interface.zig
++++ b/src/io/io_interface.zig
+@@ -187,6 +187,7 @@
+ };
+
+ pub const SendmsgOp = struct {
++    piece_batch: bool = false,
+     fd: posix.fd_t,
+     msg: *const posix.msghdr_const,
+     flags: u32 = 0,
+--- a/src/io/event_loop.zig
++++ b/src/io/event_loop.zig
+@@ -3938,7 +3938,7 @@
+                     callback,
+                 ),
+                 .vectored => |state| try stream.sendmsg(
+-                    .{ .fd = peer.fd, .msg = &state.msg },
++                    .{ .fd = peer.fd, .msg = &state.msg, .piece_batch = true },
+                     &ps.completion,
+                     self,
+                     callback,
+--- a/src/io/ring.zig
++++ b/src/io/ring.zig
+@@ -55,6 +55,7 @@
+     /// back to a synchronous `posix.ftruncate(2)` (the only daemon
+     /// caller is `PieceStore.init`'s filesystem-portability fallback,
+     /// which already runs on a background thread).
++    supports_sendmsg_zc: bool = false,
+     supports_ftruncate: bool = false,
+
+     /// `IORING_OP_BIND`, kernel ≥6.11. Below that, RealIO routes
+@@ -125,6 +126,7 @@
+     const p = ring.get_probe() catch return FeatureSupport.none;
+     const io_uring_op_pipe: linux.IORING_OP = @fromBackingInt(@intCast(62));
+     return .{
++        .supports_sendmsg_zc = p.is_supported(.SENDMSG_ZC),
+         .supports_ftruncate = p.is_supported(.FTRUNCATE),
+         .supports_bind = p.is_supported(.BIND),
+         .supports_listen = p.is_supported(.LISTEN),
+--- a/src/io/real_io.zig
++++ b/src/io/real_io.zig
+@@ -56,6 +56,7 @@
+     deadline_expired: bool = false,
+     deadline_parts: u8 = 0,
+     deadline_result: i32 = 0,
++    zc_result: ?i32 = null,
+     /// See `FailedRearms`.
+     rearm_error: anyerror = error.Unexpected,
+     /// Kernel timespec for timers and linked connect/write deadlines.
+@@ -141,6 +142,9 @@
+     /// kernels that compiled in newer ops without bumping their
+     /// reported version.
+     feature_support: ring_mod.FeatureSupport,
++    zc_notifications: u64 = 0,
++    zc_copied: u64 = 0,
++    zc_bytes: u64 = 0,
+     ready: [ready_capacity]ReadyEntry = undefined,
+     ready_head: u8 = 0,
+     ready_len: u8 = 0,
+@@ -327,7 +331,32 @@
+         // Only flip in_flight off for the final CQE (F_MORE clear).
+         const more = (cqe.flags & linux.IORING_CQE_F_MORE) != 0;
+
+-        const result = buildResult(c.op, cqe);
++        // The first completion reports bytes sent. Only the notification
++        // releases the kernel's loan, including on partial sends and errors.
++        // Keep the pending send and all of its blocks until that point.
++        if (c.op == .sendmsg and more) {
++            realState(c).zc_result = cqe.res;
++            return 0;
++        }
++        var final = cqe;
++        if (cqe.flags & linux.IORING_CQE_F_NOTIF != 0) {
++            assert(c.op == .sendmsg and !more);
++            final.res = realState(c).zc_result.?;
++            self.zc_notifications += 1;
++            if (@as(u32, @bitCast(cqe.res)) & linux.IORING_NOTIF_USAGE_ZC_COPIED != 0)
++                self.zc_copied += 1;
++            const before = self.zc_bytes;
++            if (final.res > 0) self.zc_bytes += @intCast(final.res);
++            const sample = 512 * 1024 * 1024;
++            if (before / sample < self.zc_bytes / sample) {
++                @import("logging").scoped(.event_loop).warn("sendmsg experiment", .{
++                    .notifications = self.zc_notifications,
++                    .copied = self.zc_copied,
++                    .bytes = self.zc_bytes,
++                });
++            }
++        }
++        const result = buildResult(c.op, final);
+
+         // Clear in_flight BEFORE invoking the callback so that callbacks
+         // which immediately submit a follow-on op on the same completion
+@@ -525,6 +554,11 @@
+
+     pub fn sendmsg(self: *RealIO, op: ifc.SendmsgOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+         try self.armCompletion(c, .{ .sendmsg = op }, ud, cb);
++        if (op.piece_batch and self.feature_support.supports_sendmsg_zc) {
++            const send_zc = try self.ring.sendmsg_zc(@intFromPtr(c), op.fd, op.msg, op.flags);
++            send_zc.ioprio |= linux.IORING_SEND_ZC_REPORT_USAGE;
++            return;
++        }
+         const sqe = try self.ring.sendmsg(@intFromPtr(c), op.fd, op.msg, op.flags);
+         _ = sqe;
+     }

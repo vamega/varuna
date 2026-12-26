@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Measure kernel send zero-copy for TCP piece batches](progress-reports/2026-12-26-sendmsg-zc.md). A send zero-copy trial copied every sampled send and substantially reduced loopback throughput.
+
 - [Share uTP DATA packets through send completion](progress-reports/2026-12-26-shared-utp.md). Direct UDP sends and retransmission now use the same packet storage.
 
 - [Measure direct TCP receives with header lookahead](progress-reports/2026-12-26-receive-lookahead.md). The second trial removes a copy but costs CPU on both piece sizes. Keep the buffered path.

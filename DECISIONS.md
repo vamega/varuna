@@ -15,6 +15,10 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Measure kernel send zero-copy for TCP piece batches
+
+Keep regular io_uring sendmsg for TCP piece batches. The SENDMSG_ZC loopback experiment copied every sampled send and reduced throughput by 57.5 percent while using 15.7 percent more CPU. Preserve the patch for a physical NIC trial. See the [report](progress-reports/2026-12-26-sendmsg-zc.md).
+
 ### 2026-12-26 Share uTP DATA packets through send completion
 
 Build each outgoing DATA packet in the retransmit pool. A direct send holds the packet and its original listener until completion. Keep a separate copy for a queued or relayed datagram. This removes two copies on the common path with no clear change in transfer speed. See the [report](progress-reports/2026-12-26-shared-utp.md).

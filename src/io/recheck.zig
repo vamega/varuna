@@ -476,18 +476,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 return;
             };
 
-            // Submission succeeded: ownership of `buf` has transferred to
-            // the hasher (it lives in `pending_jobs` or `completed_results`
-            // until the result fires through `handleHashResult`). Null the
-            // slot's pointer so a teardown-time `destroy()` (or any other
-            // path that walks slots and frees `slot.buf`) doesn't double-
-            // free against the hasher.
-            //
-            // `tests/recheck_test.zig` covers this: under `EventLoop.deinit`, `hasher.deinit`
-            // frees pending jobs' `piece_buf`s first (line 140 of
-            // hasher.zig), then `cancelAllRechecks` runs and `destroy()`
-            // sees `slot.state = .hashing` with `slot.buf` still pointing
-            // at the freed memory → second free → SIGABRT.
+            // A successful submission transfers ownership to the hasher.
+            // Shutdown can now clear the slot before the hash result arrives.
+            // Only the result handler or hasher teardown may free this buffer.
             slot.buf = null;
         }
 

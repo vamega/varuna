@@ -852,8 +852,8 @@
     .{
         .name = "recheck-double-free-4e0df65",
         .file = "src/io/recheck.zig",
-        .old = "at the freed memory → second free → SIGABRT.\n            slot.buf = null;",
-        .new = "at the freed memory → second free → SIGABRT.",
+        .old = "Only the result handler or hasher teardown may free this buffer.\n            slot.buf = null;",
+        .new = "Only the result handler or hasher teardown may free this buffer.",
     },
     .{
         .name = "picker-stale-minimum",
