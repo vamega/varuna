@@ -15,6 +15,22 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-25 Reuse tracker membership and record the latest change by name
+
+Keep the sync cache local to the WebAPI. A poll samples the current transfer
+counters and a revision of the inputs to an idle torrent's displayed row.
+Only compare full stats when the revision changes, the row is active or
+the requesting client needs a copy. Tracker sources have a separate cache.
+The reverse index owns its URLs and changes only as sync observes membership
+edits. This keeps polling work off the peer protocol's update path.
+
+Retain the latest value or removal for each name. A slow client can miss
+intermediate states but must converge to the same view as a new client.
+Any feature requiring every event needs a different delivery guarantee.
+See [incremental sync](progress-reports/2026-12-25-incremental-sync.md).
+Defer global transfer counters until the monitoring work can establish
+their lifetime and reconcile them with the WebAPI's totals.
+
 ### 2026-12-25 Reduce the work of each WebAPI poll
 
 Keep the sync walk bounded per event-loop pass. Combine short fragments

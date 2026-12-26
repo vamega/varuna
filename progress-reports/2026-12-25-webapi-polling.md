@@ -106,6 +106,9 @@ covered every required event, including five rate-limited completions.
 
 ## What to try next
 
+The [follow-up measurements](2026-12-25-incremental-sync.md) cover 6 and 7.
+Global totals remain deferred until Prometheus work begins.
+
 6. **Tracker membership** is the first candidate for tracker-heavy installs.
    With zero, one and eight URLs per torrent, unchanged sync used 6.90,
    8.66 and 15.17 ms of CPU. This includes URL handling and hashing as well

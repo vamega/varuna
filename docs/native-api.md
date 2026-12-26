@@ -137,9 +137,10 @@ engine](https://github.com/janestreet/incremental) would also track dependencies
 between derived views and schedule recomputation. Consider that cost if
 clients eventually define many overlapping, reusable queries.
 
-For a future change feed, a generation on each row still requires visiting
-every row to find the ones that changed. A bounded, ordered journal could
-identify the relevant rows directly. Give each client its own cursor, keep
+The [WebAPI sync journal](../progress-reports/2026-12-25-incremental-sync.md)
+keeps the latest observed change per name. The daemon still samples each
+torrent during a poll. A future change feed could record updates at the
+source and identify affected rows directly. Give each client its own cursor, keep
 removals and distinguish deletion followed by a new add of the same hash.
 Take a watermark before streaming and retain changes made during delivery
 for the next response. Fall back to a fresh snapshot after restart or a gap.
