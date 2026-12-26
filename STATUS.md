@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Steady transfer measurements](progress-reports/2026-12-26-steady-allocations.md) separate SHA-1 from recheck I/O, plaintext from encrypted seeding, and sustained downloads from burst allocations. The two trial pool changes remain experimental.
+
 - [Download allocation measurements](progress-reports/2026-12-26-download-pools.md) cover separate metadata and payload pools, small control messages, uTP queue capacity and small WebAPI list polls. Idle download payloads are limited to 32 buffers and 4 MiB per event loop.
 
 - The WebAPI reports [one peer per endpoint](progress-reports/2026-12-26-peer-sync-endpoints.md) in full replies and deltas. Seeds 1142 and 1938 cover overlapping connections.
@@ -131,7 +133,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - Categories and tags persisted to SQLite (write-through on change, load at startup).
 - Per-torrent rate limits persisted to SQLite (saved on change, loaded at startup).
 - fdatasync, fallocate pre-allocation via io_uring.
-- io_uring op coverage: shutdown, statx, renameat, unlinkat, send_zc, cancel, timeout, link_timeout.
+- io_uring coverage includes shutdown, statx, renameat, unlinkat, cancel, timeout and link_timeout. Plaintext TCP seeding uses vectored `sendmsg`. The daemon does not submit `SEND_ZC`.
 
 - **Disk failure isolation**: a disk error stops only the torrent it hits. Transient read and write errors get three retries on event-loop timers; a full disk, unusable storage, or a failed fsync stops the torrent at once. The torrent goes to the `error` state with the operation, path, piece, and cause in `error_msg`, and stays there until it is resumed. Pieces that no successful fsync covers are never recorded, and are read back from disk on resume. Code: `src/io/disk_failure.zig`, `src/io/disk_io.zig`. Details: `progress-reports/2026-12-23-disk-error-isolation.md`. Files that may be better in memory than on the disk are remembered after their torrent is removed, until a check reads them from the disk or the machine starts again (`src/daemon/suspect_files.zig`).
 - **A torrent that does not fit is refused before it takes space**: `PieceStore.init` compares what the wanted files still need with what is free, and fails with "disk full". When `fallocate` fails anyway, the files that this start created are deleted; files that were there before stay. A torrent with an empty file starts. Code: `src/storage/writer.zig`, `src/storage/disk_space.zig`. Details: `progress-reports/2026-12-23-crafted-torrents.md`.
@@ -253,7 +255,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - Fuzz tests for: multipart parser, tracker response, uTP packets, BEP 10 extensions, scrape response (18 fuzz tests total).
 - Regression tests for API partial-send progress, unique seed read IDs, seed block-copy batching, shared-event-loop detach on stop, shared-loop preservation on resume, and failed disk-write release.
 - Shared EventLoop high-count regression: `20,000` active torrent contexts with hashed lookup and freed-slot reuse.
-- 9 io_uring Ring tests: pread/pwrite roundtrip, short reads, probe, shutdown, statx, renameat, unlinkat, cancel, timeout, link_timeout, send_zc.
+- `src/io/ring.zig` tests io_uring feature probing, cancellation, timeouts and completion handling.
 - Transfer test matrix: 24 tests (1KB-100MB, 16KB/64KB/256KB pieces, multi-file torrents). All pass.
 - Daemon swarm integration test, daemon-to-peer seeding test, selective download integration test.
 - SHA-1 benchmarks: std vs SHA-NI vs direct vs memory bandwidth baseline.

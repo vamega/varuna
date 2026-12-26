@@ -26,6 +26,12 @@ peer message pool and size the contiguous uTP send queue for framed
 bursts. See [transfer measurements](progress-reports/2026-12-26-download-pools.md)
 for the increase in some peak memory measurements.
 
+Measure startup, sustained work and completion separately. Count
+libc requests by caller and size, then time the same workload with
+tracing off. [The 1 GiB profiles](perf/steady-allocations.md)
+show how a short transfer can miss both repeated bursts and periodic
+persistence work.
+
 Small torrent status replies can use each client's existing arena.
 The WebAPI peer snapshot is different. It must live past a request,
 and a single connection must represent each endpoint consistently.

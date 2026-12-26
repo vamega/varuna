@@ -306,15 +306,18 @@ test scaffolds reference, get the ack first**.
 **No dynamic allocation after init on the data plane.** The data plane is: peer wire
 protocol, piece assembly, piece verification, disk I/O, and the event loop itself.
 
-Everything the data plane needs is sized and allocated during `EventLoop.init`:
+The current [transfer pools](perf/steady-allocations.md) still grow
+on demand and have limits on idle storage. The design calls for sizing
+and allocating the following during `EventLoop.init`.
+
 - The peer table (`max_connections` fixed slots)
 - Per-peer recv scratch buffer (`max_connections × max_control_message_size`)
 - Piece buffer pool (`max_connections × 2 × max_piece_size`)
 - Completion structs embedded in peer slots
 - io_uring ring (fixed SQE/CQE count)
 
-After init, no allocator is called on any data-plane path. The high-water mark is known
-and auditable before the first peer connects.
+The goal is to know the high-water mark before the first peer connects
+and avoid calling an allocator on the data plane after initialization.
 
 **The control plane** (RPC, tracker announces, DHT, metainfo parsing) uses a bump allocator
 with a hard upper bound. The bump pointer is reset after each operation completes. If an

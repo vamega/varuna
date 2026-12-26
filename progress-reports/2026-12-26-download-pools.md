@@ -19,8 +19,9 @@ In the first 64 KiB piece TCP profile of the baseline:
 
 - **Downloader**. 1,024 requests of 65,536 bytes held incoming data.
   1,024 requests of 256 bytes each held the piece header and four
-  entries in each metadata column. The 16 KiB wire blocks land in
-  the payload directly. There were also 35 disk spans of 304 bytes and
+  entries in each metadata column. Each accepted 16 KiB block is
+  [copied from the message body into the piece](../perf/steady-allocations.md#payload-copies).
+  There were also 35 disk spans of 304 bytes and
   35 file requests of 120 bytes. The rest included connection setup,
   status polling and shared libraries. For 1 MiB pieces the same file
   needs 64 payloads and 64 metadata blocks of 2,656 bytes.

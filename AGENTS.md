@@ -238,6 +238,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Libc allocation census](perf/libc-allocations.md) - call sites, allocator ownership, and jemalloc and mimalloc comparisons
 - [Transfer allocators](progress-reports/2026-12-26-transfer-allocators.md) - reducing allocation traffic during piece transfers
 - [Download pools and remaining allocations](progress-reports/2026-12-26-download-pools.md) - exact request sizes and benchmarks
+- [Steady transfer allocations](progress-reports/2026-12-26-steady-allocations.md) and [measurements](perf/steady-allocations.md) - rechecks, encrypted batches, burst capacity and payload copies
 - [Memory and locality implementation](progress-reports/2026-12-26-locality-implementation.md) - per-change comparisons
 - [WebAPI polling](progress-reports/2026-12-25-webapi-polling.md) - response latency, CPU costs, incremental accounting and follow-up measurements
 - [Incremental sync](progress-reports/2026-12-25-incremental-sync.md) - tracker membership, torrent revisions, response replay and memory costs

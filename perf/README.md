@@ -14,6 +14,7 @@ The [libc allocation census](libc-allocations.md) includes allocation counts by 
 See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allocators.md) for the subsequent changes to piece lifetimes and allocation rates.
 
 [Download pool measurements](../progress-reports/2026-12-26-download-pools.md) break down transfer requests by size and caller.
+[Steady transfer measurements](steady-allocations.md) separate file rechecks, warm-up, sustained traffic and completion on 1 GiB files.
 
 ## Logging costs
 

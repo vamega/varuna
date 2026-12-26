@@ -22,12 +22,12 @@ This document tracks which syscalls the `varuna` **daemon** uses, which are rout
 | `statx()` | `IORING_OP_STATX` | `Ring.statx` -- async file stat for resume checks | Done |
 | `renameat()` | `IORING_OP_RENAMEAT` | `Ring.renameat` -- async file rename for data relocation | Done |
 | `unlinkat()` | `IORING_OP_UNLINKAT` | `Ring.unlinkat` -- async file deletion for partial cleanup | Done |
-| `send()` (zero-copy) | `IORING_OP_SEND_ZC` | `Ring.send_zc` / `Ring.send_zc_all` -- zero-copy piece sends | Done |
+| `send()` (zero-copy) | `IORING_OP_SEND_ZC` | [Plaintext TCP batches](../perf/steady-allocations.md#payload-copies) use vectored `SENDMSG` | Not used |
 | cancel | `IORING_OP_ASYNC_CANCEL` | `Ring.cancel` -- cancel stalled peer operations | Done |
 | timeout | `IORING_OP_TIMEOUT` | `Ring.timeout` -- native io_uring timers | Done |
 | linked timeout | `IORING_OP_LINK_TIMEOUT` | `Ring.link_timeout` -- per-operation deadlines | Done |
 | fixed buffers | `IORING_OP_READ_FIXED` / `WRITE_FIXED` | - | Not used |
-| `sendmsg()` | `IORING_OP_SENDMSG` | uTP handler, DHT handler, UDP tracker executor, API server | Done |
+| `sendmsg()` | `IORING_OP_SENDMSG` | Plaintext TCP piece batches, uTP handler, DHT handler, UDP tracker executor, API server | Done |
 | `recvmsg()` | `IORING_OP_RECVMSG` | uTP handler, DHT handler, UDP tracker executor | Done |
 | `read()` (timerfd) | `IORING_OP_READ` | Event loop timerfd for scheduled callbacks | Done |
 | `read()` (eventfd) | `IORING_OP_READ` | `RealIO.armWakeup`: the blocking-op pool and the hasher threads wake the loop | Done |
@@ -146,7 +146,7 @@ This document tracks which syscalls the `varuna` **daemon** uses, which are rout
 | 5.6 | Full file + socket op coverage |
 | 5.11 | shutdown, rename, unlink |
 | 5.19 | Async socket creation |
-| 6.0 | `SEND_ZC` -- the zero-copy seeding path |
+| 6.0 | `SEND_ZC` available to applications |
 | 6.2 | ftruncate async |
 | 6.7 | Async setsockopt/getsockopt |
 
