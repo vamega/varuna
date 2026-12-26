@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub const UtpSettings = struct {
-    packet_pool_initial_bytes: u64 = 64 * 1024 * 1024,
+    packet_pool_initial_bytes: u64 = 8 * 1024 * 1024,
     packet_pool_max_bytes: u64 = 256 * 1024 * 1024,
     target_delay_ms: u32 = 100,
     min_timeout_ms: u32 = 500,

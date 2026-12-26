@@ -384,8 +384,8 @@ pub const Config = struct {
         /// Default null means fall through to `enable_utp`.
         transport: ?TransportDisposition = null,
         /// Initial uTP packet pool budget. TOML accepts integer bytes or
-        /// strings with binary suffixes such as "64MiB".
-        utp_packet_pool_initial_bytes: u64 = 64 * 1024 * 1024,
+        /// strings with binary suffixes such as "8MiB".
+        utp_packet_pool_initial_bytes: u64 = (@import("net/utp_settings.zig").UtpSettings{}).packet_pool_initial_bytes,
         /// Maximum uTP packet pool budget. TOML accepts integer bytes or
         /// strings with binary suffixes such as "256MiB".
         utp_packet_pool_max_bytes: u64 = 256 * 1024 * 1024,

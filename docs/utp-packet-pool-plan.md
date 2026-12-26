@@ -43,7 +43,7 @@ Add these network config fields:
 
 ```toml
 [network]
-utp_packet_pool_initial_bytes = "64MiB"
+utp_packet_pool_initial_bytes = "8MiB"
 utp_packet_pool_max_bytes = "256MiB"
 utp_target_delay_ms = 100
 utp_min_timeout_ms = 500

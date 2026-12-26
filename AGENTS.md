@@ -226,6 +226,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Private tracker isolation](progress-reports/2026-12-25-private-tracker-isolation.md) and [seeding time](progress-reports/2026-12-25-seeding-time.md) - failover and elapsed time across restarts
 - [Seedbox performance](progress-reports/2026-12-25-seedbox-performance.md) - descriptor limits, bulk queue changes, polling and memory
 - [Memory and locality](progress-reports/2026-12-26-memory-locality.md) and [measurements](perf/memory-locality.md) - packet pool, metainfo ownership, peer scans, piece selection and SIMD
+- [Memory and locality implementation](progress-reports/2026-12-26-locality-implementation.md) - per-change comparisons
 - [WebAPI polling](progress-reports/2026-12-25-webapi-polling.md) - response latency, CPU costs, incremental accounting and follow-up measurements
 - [Incremental sync](progress-reports/2026-12-25-incremental-sync.md) - tracker membership, torrent revisions, response replay and memory costs
 - [File ownership](progress-reports/2026-12-25-cross-seed-file-ownership.md), [move collisions](progress-reports/2026-12-25-move-collisions.md) and [incomplete downloads](progress-reports/2026-12-25-incomplete-downloads.md) - sharing and storage recovery

@@ -34,7 +34,11 @@ pub const UtpPacketHandle = struct {
 pub const UtpPacketPool = struct {
     allocator: std.mem.Allocator,
     config: PoolConfig,
+    // Packet bytes never move. Only the index and the list of slab owners grow.
+    slabs: std.ArrayList([]u8) = .empty,
     slots: std.ArrayList(Slot) = .empty,
+    mtu_capacity: u64 = 0,
+    mtu_used: u64 = 0,
     free_heads: [class_count]?usize = @as([class_count]?usize, @splat(null)),
     capacity_bytes: u64 = 0,
     used_bytes: u64 = 0,
@@ -47,11 +51,10 @@ pub const UtpPacketPool = struct {
     const small_bins = [_]usize{ 64, 128, 256, 512 };
 
     const Slot = struct {
-        buf: []u8,
-        capacity: usize,
-        class: usize,
+        ptr: [*]u8,
+        next_free: usize,
+        class: u8,
         in_use: bool = false,
-        next_free: ?usize = null,
     };
 
     pub fn init(allocator: std.mem.Allocator, config: PoolConfig) !UtpPacketPool {
@@ -69,9 +72,8 @@ pub const UtpPacketPool = struct {
     }
 
     pub fn deinit(self: *UtpPacketPool) void {
-        for (self.slots.items) |slot| {
-            self.allocator.free(slot.buf);
-        }
+        for (self.slabs.items) |slab| self.allocator.free(slab);
+        self.slabs.deinit(self.allocator);
         self.slots.deinit(self.allocator);
         self.* = initEmpty(self.allocator, self.config);
     }
@@ -79,7 +81,7 @@ pub const UtpPacketPool = struct {
     pub fn preallocate(self: *UtpPacketPool, budget: u64) !void {
         const capped_budget = @min(budget, self.config.max_bytes);
         if (capped_budget <= self.capacity_bytes) return;
-        try self.growMixed(capped_budget - self.capacity_bytes);
+        try self.growMixed(capped_budget - self.capacity_bytes, null);
     }
 
     pub fn alloc(self: *UtpPacketPool, len: usize) !UtpPacketHandle {
@@ -95,15 +97,16 @@ pub const UtpPacketPool = struct {
             return error.PacketPoolExhausted;
         };
         var slot = &self.slots.items[slot_index];
-        self.free_heads[class] = slot.next_free;
-        slot.next_free = null;
+        self.free_heads[class] = if (slot.next_free == none) null else slot.next_free;
+        const capacity = self.classCapacity(class);
         slot.in_use = true;
-        self.used_bytes += slot.capacity;
+        self.used_bytes += capacity;
+        if (class == mtu_class) self.mtu_used += capacity;
         return .{
             .slot_index = slot_index,
-            .capacity = slot.capacity,
+            .capacity = capacity,
             .len = len,
-            .buf = slot.buf,
+            .buf = slot.ptr[0..capacity],
         };
     }
 
@@ -112,13 +115,19 @@ pub const UtpPacketPool = struct {
         var slot = &self.slots.items[handle.slot_index];
         if (!slot.in_use) return;
         slot.in_use = false;
-        slot.next_free = self.free_heads[slot.class];
+        slot.next_free = self.free_heads[slot.class] orelse none;
         self.free_heads[slot.class] = handle.slot_index;
-        self.used_bytes -= slot.capacity;
+        const capacity = self.classCapacity(slot.class);
+        self.used_bytes -= capacity;
+        if (slot.class == mtu_class) self.mtu_used -= capacity;
     }
 
     pub fn stats(self: *const UtpPacketPool) PoolStats {
-        var result = PoolStats{
+        return .{
+            .mtu_capacity_bytes = self.mtu_capacity,
+            .mtu_used_bytes = self.mtu_used,
+            .small_capacity_bytes = self.capacity_bytes - self.mtu_capacity,
+            .small_used_bytes = self.used_bytes - self.mtu_used,
             .capacity_bytes = self.capacity_bytes,
             .used_bytes = self.used_bytes,
             .free_bytes = self.capacity_bytes - self.used_bytes,
@@ -126,80 +135,92 @@ pub const UtpPacketPool = struct {
             .growth_failures = self.growth_failures,
             .allocation_failures = self.allocation_failures,
         };
-        for (self.slots.items) |slot| {
-            if (slot.class == mtu_class) {
-                result.mtu_capacity_bytes += slot.capacity;
-                if (slot.in_use) result.mtu_used_bytes += slot.capacity;
-            } else {
-                result.small_capacity_bytes += slot.capacity;
-                if (slot.in_use) result.small_used_bytes += slot.capacity;
-            }
-        }
-        return result;
     }
 
+    const none = std.math.maxInt(usize);
+    const Counts = [class_count]usize;
+
     fn growForClass(self: *UtpPacketPool, class: usize) !void {
+        errdefer self.growth_failures += 1;
         const required = self.classCapacity(class);
-        if (self.capacity_bytes + required > self.config.max_bytes) {
-            self.growth_failures += 1;
-            return error.PacketPoolExhausted;
-        }
-        const remaining_budget = self.config.max_bytes - self.capacity_bytes;
-        const desired = @max(@as(u64, @intCast(required)), self.config.growth_chunk_bytes);
-        const growth_budget = @min(desired, remaining_budget);
-        try self.addSlot(class);
-        if (growth_budget > required) {
-            try self.growMixed(growth_budget - required);
+        const remaining = self.config.max_bytes - self.capacity_bytes;
+        if (remaining < required) return error.PacketPoolExhausted;
+        const budget = @min(remaining, @max(required, self.config.growth_chunk_bytes));
+        if (self.capacity_bytes == 0) {
+            // Lazy pools still need room for both data and control packets.
+            try self.growMixed(budget, class);
+        } else {
+            // Refill only the depleted bin. Bound metadata work per refill.
+            var counts: Counts = @splat(0);
+            counts[class] = @intCast(@min(1024, budget / required));
+            try self.addSlab(counts);
         }
         self.growth_count += 1;
     }
 
-    fn growMixed(self: *UtpPacketPool, budget: u64) !void {
-        var remaining = @min(budget, self.config.max_bytes - self.capacity_bytes);
-        if (remaining == 0) return;
-
-        if (remaining >= self.config.mtu_slot_bytes * 8) {
-            const small_budget = remaining / 4;
-            try self.addSmallSlots(&remaining, small_budget);
+    fn growMixed(self: *UtpPacketPool, budget: u64, first: ?usize) !void {
+        var counts: Counts = @splat(0);
+        var remaining = std.math.cast(usize, budget) orelse return error.OutOfMemory;
+        if (first) |class| {
+            counts[class] = 1;
+            remaining -= self.classCapacity(class);
         }
-
-        while (remaining >= self.config.mtu_slot_bytes) {
-            try self.addSlot(mtu_class);
-            remaining -= self.config.mtu_slot_bytes;
-        }
-
-        try self.addSmallSlots(&remaining, remaining);
+        const mtu = self.config.mtu_slot_bytes;
+        if (mtu == 0) return error.InvalidMtu;
+        if (remaining / mtu >= 8) remaining -= countSmall(&counts, remaining / 4);
+        counts[mtu_class] += remaining / mtu;
+        _ = countSmall(&counts, remaining % mtu);
+        try self.addSlab(counts);
     }
 
-    fn addSmallSlots(self: *UtpPacketPool, remaining: *u64, budget: u64) !void {
-        var spent: u64 = 0;
-        var class: usize = 0;
-        while (class < small_bins.len and remaining.* >= small_bins[0] and spent < budget) {
-            const cap = small_bins[class];
-            if (remaining.* >= cap and spent + cap <= budget) {
-                try self.addSlot(class);
-                remaining.* -= cap;
-                spent += cap;
+    fn countSmall(counts: *Counts, budget: usize) usize {
+        const cycle = comptime blk: {
+            var sum: usize = 0;
+            for (small_bins) |cap| sum += cap;
+            break :blk sum;
+        };
+        for (0..small_bins.len) |i| counts[i] += budget / cycle;
+        var left = budget % cycle;
+        while (left >= small_bins[0]) {
+            for (small_bins, 0..) |cap, i| {
+                if (left < cap) break;
+                left -= cap;
+                counts[i] += 1;
             }
-            class = (class + 1) % small_bins.len;
-            if (budget - spent < small_bins[0]) break;
         }
+        return budget - left;
     }
 
-    fn addSlot(self: *UtpPacketPool, class: usize) !void {
-        const cap = self.classCapacity(class);
-        if (self.capacity_bytes + cap > self.config.max_bytes) return error.PacketPoolExhausted;
-        const buf = try self.allocator.alloc(u8, cap);
-        errdefer self.allocator.free(buf);
-        const slot_index = self.slots.items.len;
-        try self.slots.append(self.allocator, .{
-            .buf = buf,
-            .capacity = cap,
-            .class = class,
-            .next_free = self.free_heads[class],
-        });
-        self.free_heads[class] = slot_index;
-        self.capacity_bytes += cap;
+    fn addSlab(self: *UtpPacketPool, counts: Counts) !void {
+        var bytes: usize = 0;
+        var slots: usize = 0;
+        for (counts, 0..) |count, class| {
+            bytes += count * self.classCapacity(class);
+            slots += count;
+        }
+        if (slots == 0) return;
+        std.debug.assert(bytes <= self.config.max_bytes - self.capacity_bytes);
+        // Complete every fallible operation before publishing a free slot.
+        try self.slabs.ensureUnusedCapacity(self.allocator, 1);
+        try self.slots.ensureUnusedCapacity(self.allocator, slots);
+        const slab = try self.allocator.alloc(u8, bytes);
+        self.slabs.appendAssumeCapacity(slab);
+        var offset: usize = 0;
+        for (counts, 0..) |count, class| {
+            const cap = self.classCapacity(class);
+            for (0..count) |_| {
+                const index = self.slots.items.len;
+                self.slots.appendAssumeCapacity(.{
+                    .ptr = slab.ptr + offset,
+                    .class = @intCast(class),
+                    .next_free = self.free_heads[class] orelse none,
+                });
+                self.free_heads[class] = index;
+                offset += cap;
+            }
+        }
+        self.capacity_bytes += bytes;
+        self.mtu_capacity += counts[mtu_class] * self.config.mtu_slot_bytes;
     }
 
     fn classForLen(self: *const UtpPacketPool, len: usize) ?usize {
@@ -292,4 +313,58 @@ test "packet pool reports exhaustion when max budget is consumed" {
     defer pool.free(handle);
 
     try std.testing.expectError(error.PacketPoolExhausted, pool.alloc(64));
+}
+
+test "packet slab growth keeps live handles stable and refills the depleted class" {
+    var pool = try UtpPacketPool.init(std.testing.allocator, .{
+        .initial_bytes = 1400,
+        .max_bytes = 1400 * 6,
+        .growth_chunk_bytes = 1400 * 5,
+    });
+    defer pool.deinit();
+    const first = try pool.alloc(1300);
+    @memset(first.bytes(), 0xa5);
+    var packets: [5]UtpPacketHandle = undefined;
+    for (&packets) |*packet| {
+        packet.* = try pool.alloc(1400);
+        @memset(packet.bytes(), 0);
+    }
+    try std.testing.expectEqual(2, pool.slabs.items.len);
+    try std.testing.expectEqual(1400 * 6, pool.stats().mtu_used_bytes);
+    try std.testing.expectError(error.PacketPoolExhausted, pool.alloc(1000));
+    for (first.bytes()) |byte| try std.testing.expectEqual(0xa5, byte);
+    pool.free(first);
+    for (packets) |packet| pool.free(packet);
+    try std.testing.expectEqual(0, pool.stats().used_bytes);
+    try std.testing.expectEqual(0, pool.stats().mtu_used_bytes);
+}
+
+test "packet slab allocation failure publishes no slots" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
+    var pool = UtpPacketPool.initEmpty(failing.allocator(), .{
+        .initial_bytes = 0,
+        .max_bytes = 8192,
+    });
+    defer pool.deinit();
+    try std.testing.expectError(error.OutOfMemory, pool.alloc(1000));
+    try std.testing.expectEqual(0, pool.slots.items.len);
+    try std.testing.expectEqual(0, pool.stats().capacity_bytes);
+    try std.testing.expectEqual(1, pool.stats().growth_failures);
+}
+
+test "one preallocated packet slab covers all bins" {
+    var pool = try UtpPacketPool.init(std.testing.allocator, .{
+        .initial_bytes = 8 << 20,
+        .max_bytes = 8 << 20,
+    });
+    defer pool.deinit();
+    try std.testing.expectEqual(1, pool.slabs.items.len);
+    for ([_]usize{ 64, 128, 256, 512, 1400 }) |size| {
+        const packet = try pool.alloc(size);
+        defer pool.free(packet);
+        try std.testing.expectEqual(size, packet.capacity);
+        try std.testing.expectEqual(size, pool.stats().used_bytes);
+    }
+    try std.testing.expectEqual(0, pool.stats().used_bytes);
+    try std.testing.expectEqual(0, pool.stats().small_used_bytes);
 }

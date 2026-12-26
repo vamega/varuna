@@ -305,7 +305,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
   slots on piece completion. Test smaller initial pools under sustained load,
   give loaded v1 sessions one immutable source and bound live transfer bytes.
   The [experiments](progress-reports/2026-12-26-memory-locality.md) used
-  isolated prototypes. The daemon defaults are unchanged.
+  isolated prototypes. See [implementation results](progress-reports/2026-12-26-locality-implementation.md) for the changes that landed.
 
 ### Protocol
 - ~~**uTP outbound connections**~~: (DONE) outbound uTP connections, retransmission buffer, RTO retransmission.
