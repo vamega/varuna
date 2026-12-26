@@ -351,7 +351,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         utp_send_pending: bool = false,
         udp_ipv6_unreachable: bool = false,
         // Outbound packet queue (when a send is already in flight)
-        utp_send_queue: std.ArrayList(UtpQueuedPacket) = std.ArrayList(UtpQueuedPacket).empty,
+        utp_send_queue: std.Deque(UtpQueuedPacket) = .empty,
         // send completions live in utp_send_slots; recv completions live in utp_recv_slots.
 
         // DHT (BEP 5): distributed hash table engine for trackerless peer discovery.
@@ -2108,7 +2108,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             for (self.peers, 0..) |*peer, slot| {
                 if (peer.state != .free and peer.transport == .utp) self.removePeer(@intCast(slot));
             }
-            self.utp_send_queue.clearRetainingCapacity();
+            self.utp_send_queue.len = 0;
             // Now, because they dial again at once.
             var i = self.metadata_fetches.items.len;
             while (i > 0) {

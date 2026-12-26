@@ -167,15 +167,15 @@ const World = struct {
     }
 
     fn carry(self: *World) !void {
-        while (self.el.utp_send_queue.items.len > 0) {
-            const packet = self.el.utp_send_queue.orderedRemove(0);
+        while (self.el.utp_send_queue.len > 0) {
+            const packet = self.el.utp_send_queue.popFront().?;
             for (self.seeds.items, 0..) |seed, i| {
                 if (packet.remote.eql(seedAddress(i))) varuna.io.utp_handler.handleDatagram(seed, packet.data[0..packet.len], home);
             }
             self.look();
         }
-        for (self.seeds.items, 0..) |seed, i| while (seed.utp_send_queue.items.len > 0) {
-            const packet = seed.utp_send_queue.orderedRemove(0);
+        for (self.seeds.items, 0..) |seed, i| while (seed.utp_send_queue.len > 0) {
+            const packet = seed.utp_send_queue.popFront().?;
             varuna.io.utp_handler.handleDatagram(&self.el, packet.data[0..packet.len], seedAddress(i));
             self.look();
         };
@@ -224,7 +224,7 @@ const World = struct {
         for (0..count) |i| {
             const slot = try self.el.addUtpPeer(.initIp4(.{ 10, 0, 2, @intCast(i + 1) }, 3000), id);
             // They answer, and are silent for less than their time limit.
-            const syn = self.el.utp_send_queue.pop().?;
+            const syn = self.el.utp_send_queue.popBack().?;
             const header = Header.decode(syn.data[0..syn.len]).?;
             varuna.io.utp_handler.handleDatagram(&self.el, &(Header{
                 .packet_type = .st_state,
@@ -236,7 +236,7 @@ const World = struct {
                 .seq_nr = 1,
                 .ack_nr = header.seq_nr,
             }).encode(), self.el.peers[slot].address);
-            self.el.utp_send_queue.clearRetainingCapacity();
+            self.el.utp_send_queue.len = 0;
         }
         try testing.expectEqual(count, self.el.peer_count);
     }
@@ -488,9 +488,10 @@ test "each connection of a magnet link counts as half open until it exists or en
             .timeout => try w.finish(60),
             .reset => {
                 const queue = &w.el.utp_send_queue;
-                var syns: [3]@TypeOf(queue.items[0]) = undefined;
+                var syns: [3]@TypeOf(queue.front().?) = undefined;
                 var n: usize = 0;
-                for (queue.items) |packet| {
+                var packet_iter = queue.iterator();
+                while (packet_iter.next()) |packet| {
                     if (packet.remote.eql(.initIp4(.{ 10, 0, 2, 1 }, 3000))) continue;
                     syns[n] = packet;
                     n += 1;

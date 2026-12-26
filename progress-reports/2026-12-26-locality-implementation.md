@@ -189,3 +189,32 @@ by less than 0.4 MiB. All 48 files matched. The large drop did not
 repeat with this tighter pairing. Keep the compact timers for the measured
 scan benefit. No claim of higher single-peer throughput follows from it.
 The host also ran other builds and simulations.
+
+## 9. Queue locality
+
+Use a deque of datagrams. Keep the head in place while all send slots
+are busy. No additional descriptor layer is necessary. The 8,192-slot
+small send pool now uses 1 KiB of bitmap storage instead of 8 KiB of
+flags. With 0, 500 and 4,096 lower slots occupied, the isolated median
+claim/copy/release times were respectively 1 → 6, 299 → 2 and 2,636 → 2 ns
+(five runs, CPU 7). The empty pool paid a small extra cost. These short,
+repetitive loops estimate the cost of searching. Their absolute timings
+depend on compiler optimization and scheduling.
+
+Fix the benchmark's IPv4 source, reject empty bursts and validate each
+datagram's length and byte ramp on both builds. Five runs of 250 bursts
+of 256 datagrams on CPU 6 took 1.137 → 0.419 s median. Both had 388,136
+peak requested bytes after setup and checksum 10181651792197099606.
+
+| Transport, 8 each | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP, CPUs 0–3 | 671 → 634 | 0.155 → 0.130 |
+| uTP, CPUs 0–3 | 72.8 → 77.2 | 0.975 → 1.080 |
+| TCP, alternating each transfer, CPUs 4–7 | 111 → 120 | 0.240 → 0.235 |
+
+All 48 files matched. Median peaks in the first two rows changed by less
+than 0.15 MiB per process. The uTP CPU increase on the short transfer
+warrants watching alongside the burst improvement. 235 focused tests
+passed plus a separate run covering slot reuse, exhaustion and retries.
+See `src/io/buffer_pools.zig:511`, `src/io/utp_handler.zig:221,279`,
+`src/perf/workloads.zig:1443,1927`.

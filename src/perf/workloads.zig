@@ -1440,14 +1440,20 @@ fn drainUtpSendCompletions(event_loop: *EventLoop) !void {
     try event_loop.io.tick(1);
 }
 
-fn drainUdpReceiver(fd: posix.fd_t, buffer: []u8) !u64 {
+fn drainUdpReceiver(fd: posix.fd_t, buffer: []u8, received: *usize) !u64 {
     var checksum: u64 = 0;
     while (true) {
         const n = posix.recv(fd, buffer, posix.MSG.DONTWAIT) catch |err| switch (err) {
             error.WouldBlock => break,
             else => return err,
         };
-        if (n == 0) break;
+        if (n != buffer.len) return error.WrongDatagramLength;
+        // Every generated datagram contains a byte ramp. Validate the
+        // complete payload even when the socket drops part of a burst.
+        for (buffer, 0..) |byte, index| {
+            if (byte != buffer[0] +% @as(u8, @truncate(index))) return error.WrongDatagram;
+        }
+        received.* += 1;
         checksum +%= std.hash.Wyhash.hash(0, buffer[0..n]);
     }
     return checksum;
@@ -1919,6 +1925,8 @@ fn runUtpOutboundBurst(
     defer posix.close(receiver.fd);
 
     event_loop.udp_fd = sender_fd;
+    // A null source selects IPv4-mapped IPv6 destinations on dual-stack sockets.
+    event_loop.source.address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
 
     const packets_per_iter = @max(config.scale, 64);
     const payload_len = 1200;
@@ -1931,6 +1939,7 @@ fn runUtpOutboundBurst(
     var checksum: u64 = 0;
 
     for (0..iterations) |iter| {
+        var received: usize = 0;
         for (0..packets_per_iter) |packet_idx| {
             for (&payload, 0..) |*byte, byte_idx| {
                 byte.* = @truncate(iter +% packet_idx +% byte_idx);
@@ -1938,11 +1947,12 @@ fn runUtpOutboundBurst(
             utp_handler.utpSendPacket(&event_loop, &payload, receiver.address);
         }
 
-        while (event_loop.utp_send_pending or event_loop.utp_send_queue.items.len != 0) {
+        while (event_loop.utp_send_pending or event_loop.utp_send_queue.len != 0) {
             try drainUtpSendCompletions(&event_loop);
-            checksum +%= try drainUdpReceiver(receiver.fd, recv_buf);
+            checksum +%= try drainUdpReceiver(receiver.fd, recv_buf, &received);
         }
-        checksum +%= try drainUdpReceiver(receiver.fd, recv_buf);
+        checksum +%= try drainUdpReceiver(receiver.fd, recv_buf, &received);
+        if (received == 0) return error.EmptyBurst;
     }
 
     return makeResult("utp_outbound_burst", iterations, &timer, checksum, alloc_counter);

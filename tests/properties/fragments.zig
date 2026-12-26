@@ -438,7 +438,7 @@ const UtpLine = struct {
         for (&el.utp_send_slots) |*slot| slot.active = true;
         var line: UtpLine = .{};
         line.packet(el, .st_syn, "");
-        const answer = utp.Header.decode(el.utp_send_queue.pop().?.data[0..utp.Header.size]).?;
+        const answer = utp.Header.decode(el.utp_send_queue.popBack().?.data[0..utp.Header.size]).?;
         line.ack_nr = answer.seq_nr -% 1;
         return line;
     }
@@ -478,13 +478,14 @@ const UtpLine = struct {
         var before = self.ack_nr -% 1;
         while (before != self.ack_nr) {
             before = self.ack_nr;
-            for (el.utp_send_queue.items) |*sent| {
+            var packet_iter = el.utp_send_queue.iterator();
+            while (packet_iter.nextPtr()) |sent| {
                 const header = utp.Header.decode(sent.data[0..sent.len]).?;
                 if (header.packet_type != .st_data or header.seq_nr != self.ack_nr +% 1) continue;
                 self.ack_nr = header.seq_nr;
                 try far.inbox.appendSlice(far.a, sent.data[utp.Header.size..sent.len]);
             }
-            el.utp_send_queue.clearRetainingCapacity();
+            el.utp_send_queue.len = 0;
             if (before != self.ack_nr) self.packet(el, .st_state, "");
         }
     }

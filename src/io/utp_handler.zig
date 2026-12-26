@@ -227,7 +227,8 @@ fn queueUtpPacket(self: anytype, data: []const u8, remote: net.Address) void {
     @memcpy(pkt.data[0..pkt.len], data[0..pkt.len]);
     const priority = isPriorityUtpPacket(data);
     if (priority) {
-        for (self.utp_send_queue.items) |*queued| {
+        var packet_iter = self.utp_send_queue.iterator();
+        while (packet_iter.nextPtr()) |queued| {
             if (!queued.remote.eql(remote)) continue;
             // Another connection to the same address has its own packets.
             if (!std.mem.eql(u8, queued.data[2..4], data[2..4])) continue;
@@ -236,8 +237,9 @@ fn queueUtpPacket(self: anytype, data: []const u8, remote: net.Address) void {
             return;
         }
     }
-    const insert_idx: usize = if (priority) 0 else self.utp_send_queue.items.len;
-    self.utp_send_queue.insert(self.allocator, insert_idx, pkt) catch {
+    const queue = &self.utp_send_queue;
+    const result = if (priority) queue.pushFront(self.allocator, pkt) else queue.pushBack(self.allocator, pkt);
+    result catch {
         log.warn("uTP send queue full, dropping packet", .{});
     };
 }
@@ -275,20 +277,18 @@ fn isPriorityUtpPacket(data: []const u8) bool {
 
 /// Drain the uTP send queue: submit the next queued packet.
 pub fn utpDrainSendQueue(self: anytype) void {
-    while (self.utp_send_queue.items.len > 0) {
-        const pkt = self.utp_send_queue.orderedRemove(0);
-        if (shouldDropUdpPacket(self, pkt.remote)) continue;
-        submitUtpSend(self, pkt.data[0..pkt.len], pkt.remote) catch |err| {
-            if (err == error.UtpSendSlotsFull) {
-                self.utp_send_queue.insert(self.allocator, 0, pkt) catch {
-                    log.warn("uTP send queue full, dropping packet", .{});
-                };
-                return;
-            }
-            rememberUdpSendError(self, err, pkt.remote.any.family);
-            log.warn("uTP queued send failed: {s}", .{@errorName(err)});
-            continue;
-        };
+    // The submitted bytes are copied into a stable send slot. Leave the
+    // head in place while all slots are busy, including on a retry.
+    const queue = &self.utp_send_queue;
+    while (queue.frontPtr()) |pkt| {
+        if (!shouldDropUdpPacket(self, pkt.remote)) {
+            submitUtpSend(self, pkt.data[0..pkt.len], pkt.remote) catch |err| {
+                if (err == error.UtpSendSlotsFull) return;
+                rememberUdpSendError(self, err, pkt.remote.any.family);
+                log.warn("uTP queued send failed: {s}", .{@errorName(err)});
+            };
+        }
+        _ = queue.popFront();
     }
 }
 
@@ -1016,14 +1016,15 @@ test "one uTP peer after the other gets our metadata size and bitfield" {
     for (0..3) |i| {
         // A new connection gets the number of the one before.
         const id: u16 = @intCast(100 * (i + 1));
-        el.utp_send_queue.clearRetainingCapacity();
+        el.utp_send_queue.len = 0;
         receiveTestPacket(el, remote, .st_syn, id, 1, 0, "");
         receiveTestPacket(el, remote, .st_data, id + 1, 2, 0, &pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q')));
         try std.testing.expectEqual(1, el.peer_count);
         try std.testing.expectEqual(1, el.peerCountForTorrent(seeder.torrent_id));
         var sent: std.ArrayList(u8) = .empty;
         defer sent.deinit(allocator);
-        for (el.utp_send_queue.items) |*packet| try sent.appendSlice(allocator, packet.data[utp_mod.Header.size..packet.len]);
+        var data_iter = el.utp_send_queue.iterator();
+        while (data_iter.nextPtr()) |packet| try sent.appendSlice(allocator, packet.data[utp_mod.Header.size..packet.len]);
         try std.testing.expect(std.mem.find(u8, sent.items, "13:metadata_sizei71e") != null);
         try std.testing.expect(std.mem.find(u8, sent.items, "\x00\x00\x00\x02\x05\x80") != null);
         const end: utp_mod.PacketType = if (i == 0) .st_fin else .st_reset;
@@ -1041,7 +1042,8 @@ test "a uTP peer is shown one piece after the other while we super-seed" {
     receiveTestPacket(el, TestClient.remote, .st_data, 101, 2, 0, &pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q')));
     var sent: std.ArrayList(u8) = .empty;
     defer sent.deinit(std.testing.allocator);
-    for (el.utp_send_queue.items) |*packet| try sent.appendSlice(std.testing.allocator, packet.data[utp_mod.Header.size..packet.len]);
+    var packet_iter = el.utp_send_queue.iterator();
+    while (packet_iter.nextPtr()) |packet| try sent.appendSlice(std.testing.allocator, packet.data[utp_mod.Header.size..packet.len]);
     // The only piece, then the unchoke.
     try std.testing.expect(std.mem.endsWith(u8, sent.items, "\x00\x00\x00\x05\x04\x00\x00\x00\x00" ++ "\x00\x00\x00\x01\x01"));
     try std.testing.expectEqual(null, std.mem.find(u8, sent.items, "\x00\x00\x00\x02\x05\x80"));
@@ -1128,12 +1130,13 @@ test "a uTP peer that would hang up because of the key is dialed again, once" {
     var dials: usize = 0;
     var last: u16 = 0;
     for (0..3) |_| {
-        for (el.utp_send_queue.items) |*packet| {
+        var packet_iter = el.utp_send_queue.iterator();
+        while (packet_iter.nextPtr()) |packet| {
             const syn = utp_mod.Header.decode(packet.data[0..packet.len]).?;
             if (syn.packet_type != .st_syn) continue;
             dials += 1;
             last = syn.connection_id;
-            el.utp_send_queue.clearRetainingCapacity();
+            el.utp_send_queue.len = 0;
             receiveTestPacket(el, TestClient.remote, .st_state, last, 7, syn.seq_nr, "");
             const key = el.peers[slot].mse_initiator.?.public_key;
             receiveTestPacket(el, TestClient.remote, .st_data, last, 7, syn.seq_nr, &keyForShortSecret(key));
@@ -1156,17 +1159,17 @@ test "a uTP peer that would hang up because of the key is asked again for metada
     try el.startMetadataFetch(@splat('i'), null, @splat('p'), 1, false, &.{TestClient.remote}, null, null);
     const slot = &el.metadata_fetches.items[0].slots[0];
     var dials: usize = 0;
-    while (el.utp_send_queue.items.len > 0 and dials < 5) : (dials += 1) {
-        const syn = utp_mod.Header.decode(el.utp_send_queue.getLast().data[0..utp_mod.Header.size]).?;
+    while (el.utp_send_queue.len > 0 and dials < 5) : (dials += 1) {
+        const syn = utp_mod.Header.decode(el.utp_send_queue.back().?.data[0..utp_mod.Header.size]).?;
         try std.testing.expectEqual(.st_syn, syn.packet_type);
-        el.utp_send_queue.clearRetainingCapacity();
+        el.utp_send_queue.len = 0;
         receiveTestPacket(el, TestClient.remote, .st_state, syn.connection_id, 7, syn.seq_nr, "");
         const key = keyForShortSecret(slot.mse_handshake.?.public_key);
-        el.utp_send_queue.clearRetainingCapacity();
+        el.utp_send_queue.len = 0;
         // The rest of the key came first, so it waits when the key ends the connection.
         receiveTestPacket(el, TestClient.remote, .st_data, syn.connection_id, 8, syn.seq_nr, key[50..]);
         receiveTestPacket(el, TestClient.remote, .st_data, syn.connection_id, 9, syn.seq_nr, "more");
-        el.utp_send_queue.clearRetainingCapacity();
+        el.utp_send_queue.len = 0;
         receiveTestPacket(el, TestClient.remote, .st_data, syn.connection_id, 7, syn.seq_nr, key[0..50]);
         if (slot.state != .connecting) break;
     }
@@ -1213,7 +1216,8 @@ const TestClient = struct {
     fn receive(self: *TestClient, buf: []u8) !void {
         var stream: std.ArrayList(u8) = .empty;
         defer stream.deinit(std.testing.allocator);
-        for (self.el.utp_send_queue.items) |*packet| {
+        var packet_iter = self.el.utp_send_queue.iterator();
+        while (packet_iter.nextPtr()) |packet| {
             const header = utp_mod.Header.decode(packet.data[0..packet.len]).?;
             if (header.packet_type == .st_data) try stream.appendSlice(std.testing.allocator, packet.data[utp_mod.Header.size..packet.len]);
         }
@@ -1249,7 +1253,7 @@ test "the other side of a uTP connection learns that we end it" {
     try expectQueuedResets(&el, &.{ 100, 200 });
 
     // One that is refused at once.
-    el.utp_send_queue.clearRetainingCapacity();
+    el.utp_send_queue.len = 0;
     el.draining = true;
     receiveTestPacket(&el, remote, .st_syn, 300, 1, 0, "");
     try std.testing.expectEqual(0, el.peer_count);
@@ -1258,7 +1262,8 @@ test "the other side of a uTP connection learns that we end it" {
 
 fn expectQueuedResets(el: anytype, ids: []const u16) !void {
     var count: usize = 0;
-    for (el.utp_send_queue.items) |*packet| {
+    var packet_iter = el.utp_send_queue.iterator();
+    while (packet_iter.nextPtr()) |packet| {
         const header = utp_mod.Header.decode(packet.data[0..packet.len]).?;
         if (header.packet_type != .st_reset) continue;
         try std.testing.expect(std.mem.findScalar(u16, ids, header.connection_id) != null);
@@ -1386,4 +1391,32 @@ fn toSendAddr(addr: net.Address) net.Address {
     ip6[14] = ip4[2];
     ip6[15] = ip4[3];
     return net.Address.initIp6(ip6, addr.getPort(), 0, 0);
+}
+
+test "uTP packet queue keeps the head on backpressure and replaces state per connection" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    const remote = TestClient.remote;
+    var packet: [utp_mod.Header.size]u8 = @splat(0);
+    packet[0] = utp_mod.version; // DATA
+    for (0..16) |i| {
+        packet[3] = @intCast(i);
+        queueUtpPacket(el, &packet, remote);
+    }
+    const queue = &el.utp_send_queue;
+    for (0..8) |_| _ = queue.popFront();
+    packet[0] |= @as(u8, @backingInt(utp_mod.PacketType.st_state)) << 4;
+    for ([_]u8{ 1, 2, 1 }, 0..) |id, i| {
+        packet[3] = id;
+        packet[4] = @intCast(i);
+        queueUtpPacket(el, &packet, remote);
+    }
+    utpDrainSendQueue(el);
+    try std.testing.expectEqual(10, queue.len);
+    try std.testing.expectEqual(2, queue.popFront().?.data[3]);
+    const state = queue.popFront().?;
+    try std.testing.expectEqual(1, state.data[3]);
+    try std.testing.expectEqual(2, state.data[4]);
+    for (8..16) |i| try std.testing.expectEqual(i, queue.popFront().?.data[3]);
 }

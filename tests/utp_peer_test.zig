@@ -42,12 +42,13 @@ const Harness = struct {
     /// The packets that it sent since the last call, with their payloads.
     fn sent(self: *Harness, buf: []Packet) []Packet {
         var n: usize = 0;
-        for (self.el.utp_send_queue.items) |*packet| {
+        var packet_iter = self.el.utp_send_queue.iterator();
+        while (packet_iter.nextPtr()) |packet| {
             const header = Header.decode(packet.data[0..packet.len]).?;
             buf[n] = .{ .header = header, .payload_len = packet.len - Header.size, .first_byte = if (packet.len > Header.size) packet.data[Header.size] else 0 };
             n += 1;
         }
-        self.el.utp_send_queue.clearRetainingCapacity();
+        self.el.utp_send_queue.len = 0;
         return buf[0..n];
     }
 
@@ -157,7 +158,7 @@ test "a uTP peer without encryption is tried again without, unless encryption is
             }
             // Leave out the ACK of the FIN.
             const queue = &h.el.utp_send_queue;
-            while (Header.decode(queue.items[0].data[0..queue.items[0].len]).?.packet_type != .st_syn) _ = queue.orderedRemove(0);
+            while (Header.decode(queue.front().?.data[0..queue.front().?.len]).?.packet_type != .st_syn) _ = queue.popFront().?;
             const plain = try h.accept();
             try testing.expectEqual(68, plain.payload_len);
             try testing.expectEqual(19, plain.first_byte);
@@ -179,7 +180,7 @@ test "a peer that does not answer is dialed over TCP and uTP in turns, and hardl
         var dials: [16]Dial = undefined;
         count.* = 0;
         while (try h.nextDial(400)) |dial| {
-            h.el.utp_send_queue.clearRetainingCapacity();
+            h.el.utp_send_queue.len = 0;
             dials[count.*] = dial;
             count.* += 1;
             if (dial.at > 3000) break;
@@ -295,7 +296,7 @@ test "a peer that is known to answer over uTP is dialed there first, unless the 
         h.el.dialOverUtpFirst(other, torrent);
         for (case.dials) |over| {
             try h.expectDial(61, over, remote);
-            h.el.utp_send_queue.clearRetainingCapacity();
+            h.el.utp_send_queue.len = 0;
         }
     }
 }

@@ -510,19 +510,20 @@ test "PendingSendPool returns null when exhausted" {
 
 pub const SmallSendPool = struct {
     storage: []u8,
-    free: []bool,
+    free: []u64,
+    /// A release may reopen a word before the current one.
+    first: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, slot_count: usize, slot_capacity: usize) !SmallSendPool {
+        std.debug.assert(slot_count <= 1 << 16);
         const total = try allocator.alloc(u8, slot_count * slot_capacity);
         errdefer allocator.free(total);
 
-        const free = try allocator.alloc(bool, slot_count);
-        @memset(free, true);
-
-        return .{
-            .storage = total,
-            .free = free,
-        };
+        const free = try allocator.alloc(u64, (slot_count + 63) / 64);
+        @memset(free, std.math.maxInt(u64));
+        const tail: u6 = @truncate(slot_count);
+        if (tail != 0) free[free.len - 1] = (@as(u64, 1) << tail) - 1;
+        return .{ .storage = total, .free = free };
     }
 
     pub fn deinit(self: *SmallSendPool, allocator: std.mem.Allocator) void {
@@ -533,28 +534,44 @@ pub const SmallSendPool = struct {
 
     pub fn alloc(self: *SmallSendPool, bytes: []const u8, slot_capacity: usize) ?struct { slot: u16, buf: []u8 } {
         if (bytes.len > slot_capacity) return null;
-
-        for (self.free, 0..) |is_free, idx| {
-            if (!is_free) continue;
-            self.free[idx] = false;
-
+        while (self.first < self.free.len) : (self.first += 1) {
+            const word = self.free[self.first];
+            if (word == 0) continue;
+            const idx = self.first * 64 + @ctz(word);
+            self.free[self.first] = word & (word - 1);
             const start = idx * slot_capacity;
             const slot_buf = self.storage[start .. start + bytes.len];
             @memcpy(slot_buf, bytes);
-
-            return .{
-                .slot = @intCast(idx),
-                .buf = slot_buf,
-            };
+            return .{ .slot = @intCast(idx), .buf = slot_buf };
         }
-
         return null;
     }
 
     pub fn release(self: *SmallSendPool, slot: u16) void {
-        self.free[slot] = true;
+        const index = slot / 64;
+        const bit = @as(u64, 1) << @as(u6, @truncate(slot));
+        std.debug.assert(self.free[index] & bit == 0);
+        self.free[index] |= bit;
+        self.first = @min(self.first, index);
     }
 };
+
+test "small send slots handle tail bits, exhaustion and early holes" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 0, 1, 63, 64, 65, 128, 129 }) |n| {
+        var pool = try SmallSendPool.init(a, n, 3);
+        defer pool.deinit(a);
+        try std.testing.expect(pool.alloc("long", 3) == null);
+        for (0..n) |i| try std.testing.expectEqual(i, pool.alloc("abc", 3).?.slot);
+        try std.testing.expect(pool.alloc("x", 3) == null);
+        if (n == 0) continue;
+        pool.release(0);
+        const reused = pool.alloc("xyz", 3).?;
+        try std.testing.expectEqual(0, reused.slot);
+        try std.testing.expectEqualStrings("xyz", reused.buf);
+        try std.testing.expect(pool.alloc("x", 3) == null);
+    }
+}
 
 test "an empty part at the end is not left to send alone" {
     var iovecs = [_]posix.iovec_const{ .{ .base = "header", .len = 6 }, .{ .base = "", .len = 0 } };

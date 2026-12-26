@@ -3545,7 +3545,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                         }
                     }
                 }
-                diag.utp_send_queue_len = el.utp_send_queue.items.len;
+                diag.utp_send_queue_len = el.utp_send_queue.len;
                 diag.utp_send_pending = el.utp_send_pending;
                 for (&el.web_seed_slots) |*slot| {
                     switch (slot.state) {
@@ -4645,7 +4645,7 @@ test "the walk that starts waiting torrents takes a part of the queue in each pa
     // A removal moves the others to places that the walk has passed.
     sm.starts_waiting = true;
     sm.tickStarts();
-    sm.queue_manager.removeTorrent(sm.queue_manager.queue.items[0]);
+    sm.queue_manager.removeTorrent(sm.queue_manager.queue.front().?);
     for (0..2) |_| sm.tickStarts();
     try std.testing.expect(sm.starts_waiting);
 }

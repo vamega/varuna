@@ -145,7 +145,7 @@ const World = struct {
         const manager = a.el.utp_manager.?;
         const connection = try manager.connect(&random, addresses[1], now_us);
         utp_handler.handleDatagram(&b.el, &connection.syn_packet, addresses[0]);
-        const answer = b.el.utp_send_queue.pop().?;
+        const answer = b.el.utp_send_queue.popBack().?;
         _ = manager.processPacket(answer.data[0..answer.len], addresses[1], now_us);
         a.slot = connection.slot;
         b.slot = b.el.peers[0].utp_slot.?;
@@ -243,8 +243,9 @@ const World = struct {
 
     fn takeQueues(self: *World) !void {
         for (self.ends, 0..) |end, i| {
-            for (end.el.utp_send_queue.items) |*packet| try self.post(@intCast(i ^ 1), packet.data[0..packet.len]);
-            end.el.utp_send_queue.clearRetainingCapacity();
+            var packet_iter = end.el.utp_send_queue.iterator();
+            while (packet_iter.nextPtr()) |packet| try self.post(@intCast(i ^ 1), packet.data[0..packet.len]);
+            end.el.utp_send_queue.len = 0;
         }
     }
 

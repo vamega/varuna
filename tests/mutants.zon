@@ -4113,4 +4113,16 @@
         .old = "self.peer_times[i] = .{};",
         .new = "",
     },
+    .{
+        .name = "small-send-cursor-skips-release",
+        .file = "src/io/buffer_pools.zig",
+        .old = "self.first = @min(self.first, index);",
+        .new = "",
+    },
+    .{
+        .name = "utp-backpressure-loses-head",
+        .file = "src/io/utp_handler.zig",
+        .old = "if (err == error.UtpSendSlotsFull) return;",
+        .new = "if (err == error.UtpSendSlotsFull) { _ = queue.popFront(); return; }",
+    },
 }
