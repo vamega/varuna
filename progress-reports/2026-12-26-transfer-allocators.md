@@ -189,5 +189,5 @@ files and tries to add it again at 156.303 s. At 376 s the simulator
 expects it absent and finds it listed (`torrent-not-deleted`,
 `src/sim/daemon/scenario.zig:1478`). The baseline and all three
 steps produced identical traces through the failure, history
-`79023c38b53e2e9a`. The cause predates this work. Whether the daemon
-or the simulator needs correction is unresolved.
+`79023c38b53e2e9a`. The cause predates this work. The [subsequent investigation](2026-12-26-seed-663.md)
+traced the failure to the daemon accepting an overlong directory.

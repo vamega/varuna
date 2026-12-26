@@ -15,6 +15,13 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Reject unsupported manifest paths before registration
+
+Use the platform component and full path limits at manifest creation.
+A torrent with an unresolvable parent can stop the ownership scan of
+a whole batch. Keep that scan conservative on errors to protect shared
+files. See [seed 663](progress-reports/2026-12-26-seed-663.md).
+
 ### 2026-12-26 Fail closed for torrent proxy routing
 
 Use a literal proxy endpoint so startup requires no DNS lookup. Pass

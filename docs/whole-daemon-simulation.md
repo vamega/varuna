@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 24 short seeds, each twice. Part of `zig build test` |
+| `zig build test-sim-daemon` | 25 short seeds, each twice. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -349,6 +349,7 @@ stops the daemon at every write.
 | A banned peer may connect again over uTP | fixed | 40, 49 without the fix |
 | Over uTP, a peer without encryption is never tried again in plaintext | fixed | 18 without the fix |
 | Files of a deleted torrent that a failed sync lost count as good when it is added again | fixed | 438 on 9b0d935, `--only 0,1,10` |
+| [An overlong parent prevents bulk deletion](../progress-reports/2026-12-26-seed-663.md) | fixed | 663 on 3db348f0, `--only 16,18,25` |
 | After a restart, a v2 torrent without piece hashes loses all pieces of an unfinished file, if one of them was not synced | fixed | 981 on 19e2550 with the fix of the bad piece |
 
 ## What It Cannot Find

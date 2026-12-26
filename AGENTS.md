@@ -232,6 +232,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Client replacement review](progress-reports/2026-12-25-client-replacement-review.md) - qBittorrent and rTorrent trials, file safety, private trackers and migration gaps
 - [Private tracker isolation](progress-reports/2026-12-25-private-tracker-isolation.md) and [seeding time](progress-reports/2026-12-25-seeding-time.md) - failover and elapsed time across restarts
 - [Seedbox performance](progress-reports/2026-12-25-seedbox-performance.md) - descriptor limits, bulk queue changes, polling and memory
+- [Seed 663](progress-reports/2026-12-26-seed-663.md) - manifest path limits and deletion safety
 - [Memory and locality](progress-reports/2026-12-26-memory-locality.md) and [measurements](perf/memory-locality.md) - packet pool, metainfo ownership, peer scans, piece selection and SIMD
 - [Libc allocation census](perf/libc-allocations.md) - call sites, allocator ownership, and jemalloc and mimalloc comparisons
 - [Transfer allocators](progress-reports/2026-12-26-transfer-allocators.md) - reducing allocation traffic during piece transfers

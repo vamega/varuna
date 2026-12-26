@@ -55,6 +55,7 @@ pub fn build(
 
         const full_path = try fs.path.join(allocator, &.{ target_root, relative_path });
         errdefer allocator.free(full_path);
+        if (full_path.len >= fs.max_path_bytes) return error.NameTooLong;
 
         files[index] = .{
             .length = layout_file.length,
@@ -165,7 +166,9 @@ fn joinValidatedPathWithoutRoot(
 }
 
 fn validateComponent(component: []const u8) !void {
-    if (component.len == 0) {
+    // An unresolvable parent would make the ownership check for an
+    // entire batch of deletions fail, including unrelated torrents.
+    if (component.len == 0 or component.len > std.Io.Dir.max_name_bytes) {
         return error.InvalidPathComponent;
     }
 
@@ -291,4 +294,36 @@ test "reject path traversal components in torrent paths" {
     defer torrent_layout.freeLayout(std.testing.allocator, layout);
 
     try std.testing.expectError(error.InvalidPathComponent, build(std.testing.allocator, "/srv/torrents", info, layout));
+}
+
+test "manifest rejects an overlong parent before it can block deletion of other torrents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const name: [std.Io.Dir.max_name_bytes + 1]u8 = @splat('x');
+    for ([_]usize{ name.len - 1, name.len }) |len| {
+        const input = try std.fmt.allocPrint(a, "d4:infod5:filesld6:lengthi1e4:pathl{d}:{s}4:fileeee4:name4:root12:piece lengthi1e6:pieces20:abcdefghijklmnopqrstee", .{ len, name[0..len] });
+        const info = try metainfo.parse(a, input);
+        const layout = try torrent_layout.build(a, &info);
+        if (len == name.len) {
+            try std.testing.expectError(error.InvalidPathComponent, build(a, "/data", info, layout));
+        } else {
+            _ = try build(a, "/data", info, layout);
+        }
+    }
+}
+
+test "manifest reserves the terminator in the full storage path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const info = try metainfo.parse(a, "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:abcdefghijklmnopqrstee");
+    const layout = try torrent_layout.build(a, &info);
+    var path: [fs.max_path_bytes - 2]u8 = @splat('a');
+    for (&path, 0..) |*c, i| if (i % 3 == 0 and i < path.len - 2) {
+        c.* = '/';
+    };
+    const valid = try build(a, path[0 .. path.len - 1], info, layout);
+    try std.testing.expectEqual(fs.max_path_bytes - 1, valid.files[0].full_path.len);
+    try std.testing.expectError(error.NameTooLong, build(a, &path, info, layout));
 }

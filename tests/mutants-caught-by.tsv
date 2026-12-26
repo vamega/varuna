@@ -285,6 +285,8 @@ magnet-error-leaks	tests.properties.all	parsers.test.any magnet link is survived
 magnet-metainfo-not-saved	tests.all	restore_test.test.magnet links come back, and as torrents once they had their metadata
 magnet-peer-asked-again-at-once	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
 main-log-repeats-last-known-event	tests.all	api_endpoints_test.test.main log authenticates, filters levels and returns only unseen IDs
+manifest-overlong-parent	src.root	storage.manifest.test.manifest rejects an overlong parent before it can block deletion of other torrents
+manifest-unterminated-path	src.root	storage.manifest.test.manifest reserves the terminator in the full storage path
 many-torrents-added-in-one-pass	tests.all	api_endpoints_test.test.many torrents in one request are added a few at a time
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
 metadata-asks-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata

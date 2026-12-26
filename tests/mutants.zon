@@ -4305,4 +4305,16 @@
         .old = "if (result.is_contradiction) {\n            if (self.smart_ban) |sb| sb.discardAttribution(torrent_id, result.piece_index, result.piece_buf);",
         .new = "if (result.is_contradiction) {",
     },
+    .{
+        .name = "manifest-overlong-parent",
+        .file = "src/storage/manifest.zig",
+        .old = " or component.len > std.Io.Dir.max_name_bytes",
+        .new = "",
+    },
+    .{
+        .name = "manifest-unterminated-path",
+        .file = "src/storage/manifest.zig",
+        .old = "if (full_path.len >= fs.max_path_bytes) return error.NameTooLong;",
+        .new = "if (full_path.len > fs.max_path_bytes) return error.NameTooLong;",
+    },
 }

@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Seed 663](progress-reports/2026-12-26-seed-663.md) exposed an overlong directory in a torrent that prevented other torrents from being deleted. Storage checks component and full path lengths before registration.
+
 ### Structured logging on 2026-12-26
 
 - [Queue priorities](progress-reports/2026-12-26-log-priorities.md) reserve the last 16 slots for warnings and errors, including eight for errors alone. Authenticated clients can poll [delivery statistics](docs/logging.md#monitoring-delivery) at `GET /api/v2/varuna/log/stats`.
@@ -393,7 +395,6 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
-- **Delete and immediately add again in simulation.** [Seed 663](progress-reports/2026-12-26-transfer-allocators.md#verification) reports `torrent-not-deleted` after both commands at the same virtual time. The baseline and all three allocator builds reproduce it. Check how the simulator tracks the second add.
 - **WebAPI peer keys and simulation**. `sync/torrentPeers` can repeat a peer address and port in a JSON object (seed 1938). Two simulator checks need follow-up for an unsent resume at shutdown and queue changes between polls. See [replays and diagnosis](progress-reports/2026-12-25-client-replacement-review.md#follow-up-investigation).
 - **Shared files and moves.** External directory retargeting during an operation and symlinks on individual files remain risks. Staging reservations compare normalized paths. Recovery of a move cannot identify an outside replacement of the same length at the recorded destination if the original is gone. See [recovery limits](progress-reports/2026-12-25-move-collisions.md).
 - **Transfer totals and share limits**. The WebAPI and ratio calculation still count pre-existing verified data as downloaded. Inactivity limits and per-torrent actions are ignored. The general `time_active` field still uses the time since addition.
