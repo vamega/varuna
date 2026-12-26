@@ -2292,8 +2292,8 @@
     .{
         .name = "block-gets-new-memory",
         .file = "src/io/buffer_pools.zig",
-        .old = "        if (self.spare_len == 0) return (try allocator.create",
-        .new = "        if (self.spare_len < max_spare) return (try allocator.create",
+        .old = "return (try self.blocks.acquire(allocator))[0..len];",
+        .new = "return (try allocator.create([capacity]u8))[0..len];",
     },
     .{
         .name = "piece-read-for-each-request",
@@ -4346,5 +4346,11 @@
         .file = "src/io/disk_io.zig",
         .old = "el.download_pool.releasePayload(el.allocator, done.buf);",
         .new = "el.allocator.free(done.buf);",
+    },
+    .{
+        .name = "control-message-misses-reuse",
+        .file = "src/io/buffer_pools.zig",
+        .old = "return (try self.controls.acquire(allocator))[0..len];",
+        .new = "return (try allocator.create([control_capacity]u8))[0..len];",
     },
 }

@@ -80,7 +80,7 @@ bind-utp-peers-outlive-the-socket	tests.all	bound_socket_test.test.peers over uT
 bind-without-the-address	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
 bind-without-the-device	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
 blame-the-last-sender	tests.all	peer_rules_test.test.the peer that ends a shared piece is not blamed for the block of another one
-block-gets-new-memory	src.root	io.buffer_pools.test.message buffers are used again, and long messages get their own
+block-gets-new-memory	src.root	io.buffer_pools.test.message buffers reuse within each class and allocate oversized messages exactly
 block-hashes-of-a-missing-piece	src.root	io.hash_messages.test.what cannot be answered is rejected with the same words
 block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a peer is not sent to the next one in its slot
 blocks-hashed-as-they-are	src.root	io.hash_messages.test.blocks that changed on the disk are not given as the right ones
@@ -103,6 +103,7 @@ completion-lost-behind-announce	tests.all	tracker_announce_test.test.the tracker
 completion-pool-drops-last-slot	src.root	io.completion_pool.test.completion pool bounds idle storage and reuses it without allocating
 contradictory-torrent-blames-peers	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
+control-message-misses-reuse	src.root	io.buffer_pools.test.message buffers reuse within each class and allocate oversized messages exactly
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none

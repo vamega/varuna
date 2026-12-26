@@ -169,58 +169,59 @@ pub const PieceBufferPool = struct {
     }
 };
 
-/// Buffers for messages from and to peers. One is in use only while a message is
-/// on its way, and nearly every long message is a block, so one size will do.
+/// A seeder receives handshakes and bitfields without necessarily ever
+/// receiving a PIECE. Keep those messages separate from block buffers.
 pub const MessageBufferPool = struct {
-    /// A PIECE message with a block of the usual size, and its length.
+    const Pool = @import("completion_pool.zig").Pool;
+    const control_capacity = 512;
     pub const capacity = 4 + 1 + 8 + 16 * 1024;
-    const max_spare = 32;
 
-    spare: [max_spare]*[capacity]u8 = undefined,
-    spare_len: usize = 0,
+    controls: Pool([control_capacity]u8) = .{},
+    blocks: Pool([capacity]u8) = .{},
 
-    /// Give the buffer back with `release`. A long message gets its own memory.
+    /// Return the original slice to release. Its length identifies the pool.
     pub fn acquire(self: *MessageBufferPool, allocator: std.mem.Allocator, len: usize) ![]u8 {
-        if (len > capacity) return allocator.alloc(u8, len);
-        if (self.spare_len == 0) return (try allocator.create([capacity]u8))[0..len];
-        self.spare_len -= 1;
-        return self.spare[self.spare_len][0..len];
+        if (len <= control_capacity) return (try self.controls.acquire(allocator))[0..len];
+        if (len <= capacity) return (try self.blocks.acquire(allocator))[0..len];
+        return allocator.alloc(u8, len);
     }
 
     pub fn release(self: *MessageBufferPool, allocator: std.mem.Allocator, buf: []u8) void {
-        if (buf.len > capacity) return allocator.free(buf);
-        const whole = buf.ptr[0..capacity];
-        if (self.spare_len == max_spare) return allocator.destroy(whole);
-        // A late use is easier to find this way.
-        @memset(whole, undefined);
-        self.spare[self.spare_len] = whole;
-        self.spare_len += 1;
+        if (buf.len <= control_capacity) return self.controls.release(allocator, buf.ptr[0..control_capacity]);
+        if (buf.len <= capacity) return self.blocks.release(allocator, buf.ptr[0..capacity]);
+        allocator.free(buf);
     }
 
     pub fn deinit(self: *MessageBufferPool, allocator: std.mem.Allocator) void {
-        for (self.spare[0..self.spare_len]) |buf| allocator.destroy(buf);
-        self.* = .{};
+        self.controls.deinit(allocator);
+        self.blocks.deinit(allocator);
     }
 };
 
-test "message buffers are used again, and long messages get their own" {
-    const a = std.testing.allocator;
+test "message buffers reuse within each class and allocate oversized messages exactly" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counter.allocator();
     var pool: MessageBufferPool = .{};
     defer pool.deinit(a);
-    const first = try pool.acquire(a, MessageBufferPool.capacity);
+    const small = MessageBufferPool.control_capacity;
+    const large = MessageBufferPool.capacity;
+    const first = try pool.acquire(a, 100);
     pool.release(a, first);
-    const second = try pool.acquire(a, 100);
-    try std.testing.expectEqual(first.ptr, second.ptr);
-    try std.testing.expectEqual(100, second.len);
-    const long = try pool.acquire(a, MessageBufferPool.capacity + 1);
-    pool.release(a, long);
-    pool.release(a, second);
-    try std.testing.expectEqual(1, pool.spare_len);
+    try std.testing.expectEqual(small, counter.allocated_bytes);
+    const block = try pool.acquire(a, small + 1);
+    pool.release(a, block);
+    try std.testing.expectEqual(small + large, counter.allocated_bytes);
 
-    var held: [MessageBufferPool.max_spare + 2][]u8 = undefined;
-    for (&held) |*buf| buf.* = try pool.acquire(a, 17);
-    for (held) |buf| pool.release(a, buf);
-    try std.testing.expectEqual(MessageBufferPool.max_spare, pool.spare_len);
+    const second = try pool.acquire(a, small);
+    defer pool.release(a, second);
+    const piece = try pool.acquire(a, large);
+    defer pool.release(a, piece);
+    try std.testing.expectEqual(first.ptr, second.ptr);
+    try std.testing.expectEqual(block.ptr, piece.ptr);
+    try std.testing.expectEqual(large, piece.len);
+    const long = try pool.acquire(a, large + 1);
+    pool.release(a, long);
+    try std.testing.expectEqual(large + 1, counter.freed_bytes);
 }
 
 pub const VectoredSendState = struct {

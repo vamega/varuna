@@ -103,3 +103,28 @@ by the downloader fell from 67,249,660 to 1,587,538 bytes. The same
 148 focused tests passed, two skipped. Three mutations were caught.
 Two mutation tests were running during this short comparison. Check
 the uTP change and the small-piece peak in the longer rotation.
+
+### 3. Message sizes
+
+Use the existing completion pool for two sizes. Keep up to 32 idle
+512-byte buffers in addition to the existing 32 block buffers. Each
+loop adds a 264-byte pointer stack on this build. A control-only
+receiver can avoid a 16,397-byte buffer. The first TCP downloader
+profile used one of each, costing one more 512-byte allocation.
+Larger bitfields or extended messages can still need a block buffer
+or an exact allocation. See `src/io/buffer_pools.zig:174,201` and
+`src/io/completion_pool.zig:8`. 26 tests passed and two mutations
+were caught.
+
+TCP seeder requests fell from 19,059 to 3,174 bytes for 64 KiB pieces,
+with the same 18 calls. The median downloader count for TCP 1 MiB
+includes ten progress polls after the change and five before it. In
+the runs with five polls each, the totals were 150 and 156 before,
+152 after. The status client matters more to those counts than the
+message pools.
+
+| Piece size and transport | Calls, seed / leech | MiB/s | CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 18 / 221 → 18 / 217 | 1189.0 → 1226.9 | 0.115 → 0.110 | 33.14 / 35.26 → 33.10 / 35.20 |
+| TCP 1 MiB | 18 / 156 → 18 / 210 | 463.3 → 454.1 | 0.120 → 0.120 | 35.70 / 37.58 → 35.60 / 37.56 |
+| uTP 1 MiB | 39 / 618 → 39 / 652 | 156.9 → 156.7 | 0.560 → 0.560 | 35.95 / 33.95 → 35.86 / 33.86 |
