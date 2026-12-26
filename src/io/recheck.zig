@@ -28,6 +28,7 @@ pub const Budget = struct {
     /// limits, so that a piece of any size can be checked.
     reads: u32 = 0,
     bytes: u64 = 0,
+    peak_bytes: u64 = 0,
 
     pub fn hasRoom(self: *const Budget) bool {
         if (self.reads >= self.max_reads or self.bytes >= self.max_bytes) return false;
@@ -38,6 +39,7 @@ pub const Budget = struct {
     fn take(self: *Budget, reads: u32, bytes: u64) void {
         self.reads += reads;
         self.bytes += bytes;
+        self.peak_bytes = @max(self.peak_bytes, self.bytes);
     }
 
     fn give(self: *Budget, reads: u32, bytes: u64) void {

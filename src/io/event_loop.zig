@@ -303,6 +303,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         info_hash_to_torrent: std.AutoHashMap([20]u8, TorrentId),
         mse_req2_to_hash: std.AutoHashMap([20]u8, [20]u8),
         torrent_count: TorrentId = 0,
+        // Process counters deliberately exclude restored or rechecked bytes.
+        payload_received: u64 = 0,
+        payload_submitted: u64 = 0,
 
         // Listening port for tracker announces
         port: u16 = 6881,
@@ -353,6 +356,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         // uTP over UDP: single UDP socket + connection multiplexer
         udp_fd: posix.fd_t = -1,
         utp_manager: ?*utp_mgr.UtpManager = null,
+        retired_packets: PacketStats = .{},
         utp_settings: utp_mod.UtpSettings = .{},
         utp_preallocate_packet_pool: bool = false,
         // Persistent recv slots and msghdrs for concurrent io_uring RECVMSGs.
@@ -1364,6 +1368,8 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn accountTorrentBytes(self: *Self, torrent_id: TorrentId, dl_bytes: usize, ul_bytes: usize) void {
             if (self.getTorrentContext(torrent_id)) |tc| {
+                self.payload_received +|= dl_bytes;
+                self.payload_submitted +|= ul_bytes;
                 if (dl_bytes != 0) tc.downloaded_bytes +%= @intCast(dl_bytes);
                 if (ul_bytes != 0) tc.uploaded_bytes +%= @intCast(ul_bytes);
             }
@@ -2240,6 +2246,19 @@ pub fn EventLoopOf(comptime IO: type) type {
             return fd;
         }
 
+        const PacketStats = @import("../net/utp_packet_pool.zig").PoolStats;
+
+        /// Capacity and use describe the current listener. Keep pressure
+        /// history even when the interface goes away or uTP is disabled.
+        pub fn packetStats(self: *const Self) PacketStats {
+            var current = if (self.utp_manager) |mgr| mgr.packet_pool.stats() else PacketStats{};
+            current.peak_bytes = @max(current.peak_bytes, self.retired_packets.peak_bytes);
+            current.growth_count +|= self.retired_packets.growth_count;
+            current.growth_failures +|= self.retired_packets.growth_failures;
+            current.allocation_failures +|= self.retired_packets.allocation_failures;
+            return current;
+        }
+
         fn createUtpManager(self: *Self) !*utp_mgr.UtpManager {
             const mgr = try self.allocator.create(utp_mgr.UtpManager);
             errdefer self.allocator.destroy(mgr);
@@ -2292,6 +2311,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             if (self.utp_manager) |mgr| {
+                self.retired_packets = self.packetStats();
                 mgr.release();
                 self.utp_manager = null;
             }
@@ -4435,6 +4455,40 @@ test "stopUtpListener closes SimIO UDP fd through IO contract" {
 
     el.stopUtpListener();
     try std.testing.expectError(error.SocketClosed, el.io.pushSocketRecvBytes(fds[0], "x"));
+}
+
+test "runtime metrics keep payload and packet pressure after removal and listener replacement" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const a = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(a, try SimIO.init(a, .{}), 0);
+    defer el.deinit();
+    const id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(1), .peer_id = @splat(2) });
+    el.getTorrentContext(id).?.downloaded_bytes = 999;
+    el.accountTorrentBytes(id, 37, 0);
+    el.accountTorrentBytes(id, 0, 19);
+    el.removeTorrent(id);
+    el.accountTorrentBytes(id, 1, 1);
+    try std.testing.expectEqual(37, el.payload_received);
+    try std.testing.expectEqual(19, el.payload_submitted);
+
+    el.utp_settings.packet_pool_max_bytes = 64;
+    const fds = try el.io.createSocketpair();
+    for (fds, 1..) |fd, i| {
+        el.udp_fd = fd;
+        const mgr = try el.createUtpManager();
+        el.utp_manager = mgr;
+        const packet = try mgr.packet_pool.alloc(64);
+        try std.testing.expectError(error.PacketPoolExhausted, mgr.packet_pool.alloc(64));
+        mgr.packet_pool.free(packet);
+        try std.testing.expectEqual(i, el.packetStats().allocation_failures);
+        el.stopUtpListener();
+        const stats = el.packetStats();
+        try std.testing.expectEqual(0, stats.capacity_bytes);
+        try std.testing.expectEqual(64, stats.peak_bytes);
+        try std.testing.expectEqual(i, stats.growth_count);
+        try std.testing.expectEqual(i, stats.growth_failures);
+        try std.testing.expectEqual(i, stats.allocation_failures);
+    }
 }
 
 test "event loop supports high torrent counts with hashed lookup and slot reuse" {

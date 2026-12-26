@@ -20,17 +20,30 @@ pub fn SizedPool(comptime T: type, comptime limit: usize) type {
 
         idle: [limit]*T = undefined,
         count: usize = 0,
+        allocations: u64 = 0,
+        discards: u64 = 0,
+
+        pub fn retainedBytes(self: *const Self) usize {
+            return self.count * @sizeOf(T);
+        }
 
         /// The caller must initialize the entire object before submission.
         pub fn acquire(self: *Self, allocator: Allocator) !*T {
-            if (self.count == 0) return allocator.create(T);
+            if (self.count == 0) {
+                const item = try allocator.create(T);
+                self.allocations +|= 1;
+                return item;
+            }
             self.count -= 1;
             return self.idle[self.count];
         }
 
         /// Call only after the final completion or a rejected submission.
         pub fn release(self: *Self, allocator: Allocator, item: *T) void {
-            if (self.count == self.idle.len) return allocator.destroy(item);
+            if (self.count == self.idle.len) {
+                self.discards +|= 1;
+                return allocator.destroy(item);
+            }
             item.* = undefined;
             self.idle[self.count] = item;
             self.count += 1;
@@ -71,12 +84,16 @@ test "completion pool bounds idle storage and reuses it without allocating" {
     }
     defer pool.deinit(a);
     try std.testing.expectEqual(1, counting.deallocations);
+    try std.testing.expectEqual(1, pool.discards);
+    try std.testing.expectEqual(items.len, pool.allocations);
+    try std.testing.expectEqual(pool.idle.len * @sizeOf(usize), pool.retainedBytes());
     counting.fail_index = counting.alloc_index;
     for (items[0..pool.idle.len], 0..) |*slot, i| {
         slot.* = try pool.acquire(a);
         slot.*.* = i;
     }
     try std.testing.expectError(error.OutOfMemory, pool.acquire(a));
+    try std.testing.expectEqual(items.len, pool.allocations);
     for (items[0..pool.idle.len], 0..) |item, i| {
         try std.testing.expectEqual(i, item.*);
         pool.release(a, item);

@@ -11,7 +11,7 @@ pub const PieceBuffer = struct {
 };
 
 pub const PieceBufferPool = struct {
-    const retained_heap_limit: usize = 64 * 1024 * 1024;
+    pub const retained_heap_limit: usize = 64 * 1024 * 1024;
     const max_buffers_per_class: u16 = 8;
     const class_sizes = [_]usize{
         16 * 1024,
@@ -31,6 +31,11 @@ pub const PieceBufferPool = struct {
 
     // A vectored send may keep a buffer live after the disk read finishes.
     live_bytes: usize = 0,
+    peak_bytes: usize = 0,
+    mapped_bytes: usize = 0,
+    map_misses: u64 = 0,
+    heap_allocations: u64 = 0,
+    deferrals: u64 = 0,
     live_limit: usize = 128 << 20,
     retained_heap_bytes: usize = 0,
     retained_heap: std.AutoHashMapUnmanaged(usize, RetainedClass) = .empty,
@@ -43,8 +48,15 @@ pub const PieceBufferPool = struct {
         size: usize,
     ) !*PieceBuffer {
         const storage_size = preferredStorageSize(size);
+        // Count only successful acquisitions, including reused buffers.
+        const buffer = try self.take(allocator, huge_page_cache, size, storage_size);
         self.live_bytes += storage_size;
-        errdefer self.live_bytes -= storage_size;
+        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
+        if (buffer.from_pool) self.mapped_bytes += storage_size;
+        return buffer;
+    }
+
+    fn take(self: *PieceBufferPool, allocator: std.mem.Allocator, huge_page_cache: ?*HugePageCache, size: usize, storage_size: usize) !*PieceBuffer {
         if (huge_page_cache) |hpc| {
             if (hpc.alloc(storage_size)) |storage| {
                 errdefer hpc.free(storage);
@@ -56,6 +68,7 @@ pub const PieceBufferPool = struct {
                 };
                 return piece_buffer;
             }
+            self.map_misses +|= 1;
         }
 
         if (self.acquireRetained(storage_size)) |piece_buffer| {
@@ -68,6 +81,7 @@ pub const PieceBufferPool = struct {
         }
 
         const storage = try allocator.alloc(u8, storage_size);
+        self.heap_allocations +|= 1;
         errdefer allocator.free(storage);
 
         const piece_buffer = try self.acquireWrapper(allocator);
@@ -87,6 +101,7 @@ pub const PieceBufferPool = struct {
     ) void {
         self.live_bytes -= piece_buffer.storage.len;
         if (piece_buffer.from_pool) {
+            self.mapped_bytes -= piece_buffer.storage.len;
             if (huge_page_cache) |hpc| hpc.free(piece_buffer.storage);
             self.recycleWrapper(piece_buffer);
             return;
@@ -502,6 +517,8 @@ pub const PendingSendPool = struct {
     storage: []PendingSend,
     free_head: ?u32, // index into storage; null if exhausted
     in_use: u32 = 0,
+    peak: u32 = 0,
+    exhausted: u64 = 0,
 
     /// Sentinel for "no next free" (used at the tail of the free list).
     const free_tail: u32 = std.math.maxInt(u32);
@@ -525,7 +542,10 @@ pub const PendingSendPool = struct {
     }
 
     pub fn claim(self: *PendingSendPool) ?*PendingSend {
-        const head = self.free_head orelse return null;
+        const head = self.free_head orelse {
+            self.exhausted +|= 1;
+            return null;
+        };
         const slot = &self.storage[head];
         const next = switch (slot.storage) {
             .free => |n| n,
@@ -533,6 +553,7 @@ pub const PendingSendPool = struct {
         };
         self.free_head = if (next == free_tail) null else next;
         self.in_use += 1;
+        self.peak = @max(self.peak, self.in_use);
         // Caller will overwrite `storage` to its active variant and reset
         // `sent` / `slot` / `send_id` / `completion`.
         return slot;
@@ -591,12 +612,17 @@ test "PendingSendPool returns null when exhausted" {
     try std.testing.expectEqual(@as(?*PendingSend, null), pool.claim());
     pool.release(a);
     pool.release(b);
+    try std.testing.expectEqual(2, pool.peak);
+    try std.testing.expectEqual(1, pool.exhausted);
 }
 
 pub const SmallSendPool = struct {
     storage: []u8,
     free: []u64,
     slot_count: usize,
+    in_use: u32 = 0,
+    peak: u32 = 0,
+    exhausted: u64 = 0,
     /// A release may reopen a word before the current one.
     first: usize = 0,
 
@@ -625,11 +651,14 @@ pub const SmallSendPool = struct {
             if (word == 0) continue;
             const idx = self.first * 64 + @ctz(word);
             self.free[self.first] = word & (word - 1);
+            self.in_use += 1;
+            self.peak = @max(self.peak, self.in_use);
             const start = idx * slot_capacity;
             const slot_buf = self.storage[start .. start + bytes.len];
             @memcpy(slot_buf, bytes);
             return .{ .slot = @intCast(idx), .buf = slot_buf };
         }
+        self.exhausted +|= 1;
         return null;
     }
 
@@ -638,6 +667,7 @@ pub const SmallSendPool = struct {
         const index = slot / 64;
         const bit = @as(u64, 1) << @as(u6, @truncate(slot));
         std.debug.assert(self.free[index] & bit == 0);
+        self.in_use -= 1;
         self.free[index] |= bit;
         self.first = @min(self.first, index);
     }
@@ -651,8 +681,11 @@ test "small send slots handle tail bits, exhaustion and early holes" {
         try std.testing.expect(pool.alloc("long", 3) == null);
         for (0..n) |i| try std.testing.expectEqual(i, pool.alloc("abc", 3).?.slot);
         try std.testing.expect(pool.alloc("x", 3) == null);
+        try std.testing.expectEqual(1, pool.exhausted); // Oversize messages bypass the pool.
+        try std.testing.expectEqual(n, pool.peak);
         if (n == 0) continue;
         pool.release(0);
+        try std.testing.expectEqual(n - 1, pool.in_use);
         const reused = pool.alloc("xyz", 3).?;
         try std.testing.expectEqual(0, reused.slot);
         try std.testing.expectEqualStrings("xyz", reused.buf);

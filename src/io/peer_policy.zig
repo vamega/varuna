@@ -263,9 +263,15 @@ fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32,
     if (self.downloading_pieces.get(key)) |existing| return existing;
     // A stalled disk must stop new claims, but never block joining an
     // existing piece. Partials alone cannot block a fresh primary claim.
-    if (self.download_budget.downstream() >= self.download_budget.limit) return error.DownloadBackpressure;
+    if (self.download_budget.downstream() >= self.download_budget.limit) {
+        self.download_budget.downstream_deferrals +|= 1;
+        return error.DownloadBackpressure;
+    }
     // Leave space for seed reads and rechecks even with many partial pieces.
-    if (self.verificationRoom() <= 64) return error.DownloadBackpressure;
+    if (self.verificationRoom() <= 64) {
+        self.download_budget.verify_deferrals +|= 1;
+        return error.DownloadBackpressure;
+    }
     const blocks = std.math.cast(u16, block_count) orelse return error.InvalidPieceLength;
     const dp = try dp_mod.createPiece(self.allocator, &self.download_pool, piece_index, torrent_id, piece_size, blocks);
     errdefer dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
@@ -682,7 +688,10 @@ pub fn tryFillPipeline(self: anytype, slot: u16) !void {
                 if (pt.claimPiece(peer_bf)) |next_idx| {
                     const next_dp = blk: {
                         const size = sess.layout.pieceSize(next_idx) catch |err| break :blk err;
-                        if (!self.download_budget.canPrefetch(size)) break :blk error.DownloadBackpressure;
+                        if (!self.download_budget.canPrefetch(size)) {
+                            self.download_budget.prefetch_deferrals +|= 1;
+                            break :blk error.DownloadBackpressure;
+                        }
                         const count = geometry.blockCount(next_idx) catch |err| break :blk err;
                         break :blk getOrCreateDownloadingPiece(self, peer.torrent_id, next_idx, size, count);
                     } catch {

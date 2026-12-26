@@ -3,6 +3,9 @@ const std = @import("std");
 
 pub const DownloadBudget = struct {
     assembling: usize = 0,
+    prefetch_deferrals: u64 = 0,
+    downstream_deferrals: u64 = 0,
+    verify_deferrals: u64 = 0,
     hashing: usize = 0,
     writing: usize = 0,
     web_reserved: usize = 0,

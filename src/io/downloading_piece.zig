@@ -319,9 +319,13 @@ pub const DownloadPool = struct {
     retained_bytes: usize = 0,
     trim_at: i64 = 0,
 
+    payload_hits: u64 = 0,
+    payload_misses: u64 = 0,
+    payload_discards: u64 = 0,
+
     const min_shift = 14;
     const max_shift = 23;
-    const payload_limit = 16 << 20;
+    pub const payload_limit = 16 << 20;
     const empty = 256;
     const Bin = struct {
         head: u16 = empty,
@@ -351,8 +355,10 @@ pub const DownloadPool = struct {
     /// Only after all the file spans have completed.
     pub fn releasePayload(self: *DownloadPool, allocator: std.mem.Allocator, buf: []u8) void {
         const b = self.bin(buf.len) orelse return allocator.free(buf);
-        if (self.payload_count == self.payloads.len or self.retained_bytes + buf.len > payload_limit)
+        if (self.payload_count == self.payloads.len or self.retained_bytes + buf.len > payload_limit) {
+            self.payload_discards +|= 1;
             return allocator.free(buf);
+        }
 
         // With no recycled indices, all indices below payload_count are in use.
         const i = if (self.unused == empty) self.payload_count else self.unused;
@@ -440,6 +446,10 @@ pub fn createPiece(
     block_count: u16,
 ) !*DownloadingPiece {
     const payload = if (pool) |p| p.takePayload(piece_size) else null;
+    // Trimming and shutdown also call takePayload, but never request a piece.
+    if (pool) |p| {
+        if (payload != null) p.payload_hits +|= 1 else p.payload_misses +|= 1;
+    }
     const buf = payload orelse try allocator.alloc(u8, piece_size);
     errdefer allocator.free(buf);
     const layout = MetadataLayout.init(block_count);
@@ -803,6 +813,7 @@ test "download pool limits idle payloads in bytes and slots and matches exact le
     defer pool.deinit(a);
     for (0..5) |_| pool.releasePayload(a, try a.alloc(u8, 4 << 20));
     try testing.expectEqual(16 << 20, pool.retained_bytes);
+    try testing.expectEqual(1, pool.payload_discards);
     try testing.expect(pool.takePayload(65536) == null);
     a.free(pool.takePayload(4 << 20).?);
     try testing.expectEqual(12 << 20, pool.retained_bytes);
@@ -814,6 +825,7 @@ test "download pool limits idle payloads in bytes and slots and matches exact le
     pool.releasePayload(a, try a.alloc(u8, 65536));
     for (0..260) |_| pool.releasePayload(a, try a.alloc(u8, 16384));
     try testing.expectEqual(pool.payloads.len, pool.payload_count);
+    try testing.expectEqual(6, pool.payload_discards);
     a.free(pool.takePayload(65536).?);
     try testing.expectEqual(255 * 16384, pool.retained_bytes);
     try testing.expect(pool.takePayload(65536) == null);
@@ -841,4 +853,22 @@ test "download pool trims only capacity unused over a full interval" {
     try testing.expectEqual(0, pool.payload_count);
     pool.releasePayload(a, try a.alloc(u8, 8 << 20));
     try testing.expectEqual(8 << 20, pool.retained_bytes);
+}
+
+test "runtime metrics separate download cache hits from trimming" {
+    const a = testing.allocator;
+    var pool: DownloadPool = .{};
+    defer pool.deinit(a);
+    for (0..2) |_| {
+        const piece = try createPiece(a, &pool, 1, 2, 16384, 1);
+        const buf = piece.buf;
+        pool.releaseMetadata(a, piece);
+        pool.releasePayload(a, buf);
+    }
+    pool.trim(a, 5);
+    pool.trim(a, 10);
+    try testing.expectEqual(0, pool.retained_bytes);
+    try testing.expectEqual(1, pool.payload_hits);
+    try testing.expectEqual(1, pool.payload_misses);
+    try testing.expectEqual(0, pool.payload_discards);
 }

@@ -233,6 +233,7 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
     for (self.pending_reads.items) |pending| {
         if (pending.torrent_id == peer.torrent_id and pending.piece_index == request.piece_index) return true;
     }
+    if (pool.live_bytes >= pool.live_limit) pool.deferrals +|= 1;
     return false;
 }
 
@@ -832,6 +833,8 @@ test "upload waits for the last send reference to release its buffer" {
     el.releasePieceBuffer(buf);
     try std.testing.expect(hasUploadRoom(&el, 0, request));
     try std.testing.expectEqual(0, el.piece_buffer_pool.live_bytes);
+    try std.testing.expectEqual(16384, el.piece_buffer_pool.peak_bytes);
+    try std.testing.expectEqual(1, el.piece_buffer_pool.deferrals);
 }
 
 /// A seeder of torrents of one block each. Slot 0 asks for them, but no peer is

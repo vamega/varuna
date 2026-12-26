@@ -165,6 +165,12 @@
         .new = "            for (self.peers[0..0], 0..) |*peer, i| {",
     },
     .{
+        .name = "metrics-lost-on-listener-stop",
+        .file = "src/io/event_loop.zig",
+        .old = "self.retired_packets = self.packetStats();",
+        .new = "self.retired_packets = .{};",
+    },
+    .{
         .name = "recheck-cancel-after-hasher",
         .file = "src/io/event_loop.zig",
         .old = "self.cancelAllRechecks();\n            if (self.start_workers)",
@@ -4590,8 +4596,8 @@
     .{
         .name = "completion-pool-drops-last-slot",
         .file = "src/io/completion_pool.zig",
-        .old = "if (self.count == self.idle.len) return allocator.destroy(item);",
-        .new = "if (self.count + 1 == self.idle.len) return allocator.destroy(item);",
+        .old = "if (self.count == self.idle.len) {",
+        .new = "if (self.count + 1 == self.idle.len) {",
     },
     .{
         .name = "smartban-uniform-alloc",
