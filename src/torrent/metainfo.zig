@@ -178,7 +178,7 @@ pub fn parse(allocator: std.mem.Allocator, input: []const u8) !Metainfo {
 /// Used by Phase 2 of the piece-hash lifecycle (see `docs/piece-hash-lifecycle.md`):
 /// when a session is loaded for a torrent already 100% complete, the per-piece
 /// SHA-1 table buys nothing for seeding (the downloading peer verifies with their
-/// own copy). Skipping the field saves `piece_count * 20` bytes per torrent.
+/// own copy). Skipping the field leaves its view empty until recheck.
 ///
 /// Validation that the `pieces` field is present and well-formed is intentionally
 /// skipped — for already-complete torrents the data has already been verified
@@ -194,6 +194,9 @@ pub const ParseOptions = struct {
     /// still required to be present for v1/hybrid torrents (its presence is
     /// part of the format), but its bytes are not read.
     skip_pieces: bool = false,
+    /// Tree nodes are temporary. Strings always refer to input, and all
+    /// returned arrays use the result allocator.
+    tree_arena: ?*std.heap.ArenaAllocator = null,
 };
 
 pub fn parseWithOptions(
@@ -202,8 +205,9 @@ pub fn parseWithOptions(
     options: ParseOptions,
 ) !Metainfo {
     const sha1 = try info_hash.compute(input);
-    const root = try bencode.parseFile(allocator, input);
-    defer bencode.freeValue(allocator, root);
+    const tree_allocator = if (options.tree_arena) |arena| arena.allocator() else allocator;
+    const root = try bencode.parseFile(tree_allocator, input);
+    defer if (options.tree_arena == null) bencode.freeValue(allocator, root);
 
     const root_dict = try expectDict(root);
     const info = try expectDict(try getRequired(root_dict, "info"));

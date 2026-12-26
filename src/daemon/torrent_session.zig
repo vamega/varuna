@@ -769,7 +769,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.unsaved_pieces.deinit(self.allocator);
             self.allocator.free(self.magnet_uri);
             if (self.pending_peers) |pp| self.allocator.free(pp);
-            if (self.torrent_bytes.len > 0) self.allocator.free(self.torrent_bytes);
             self.allocator.free(self.save_path);
             self.allocator.free(self.download_path);
             self.allocator.free(self.final_path);
@@ -791,6 +790,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             self.magnet_peers.deinit(self.allocator);
             if (self.session) |loaded| loaded.deinit(self.allocator);
+            if (self.torrent_bytes.len > 0) self.allocator.free(self.torrent_bytes);
         }
 
         /// Start in daemon mode with the configured shared event loop.
@@ -1074,11 +1074,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.unchecked = .{ .pieces = pieces };
         }
 
+        fn loadSession(self: *const Self) !session_mod.Session {
+            // saveHashes can replace the outer bytes for v2 and hybrid.
+            if (self.info_hash_v2 == null) return session_mod.Session.loadBorrowedV1(self.allocator, self.torrent_bytes, self.save_path);
+            return session_mod.Session.load(self.allocator, self.torrent_bytes, self.save_path);
+        }
+
         /// Read the metainfo of a torrent that is not started, so that its
         /// files, trackers and comment can be shown. Does not use the disk.
         pub fn loadMetainfo(self: *Self) !void {
             if (self.session != null or self.torrent_bytes.len == 0) return;
-            self.session = try session_mod.Session.load(self.allocator, self.torrent_bytes, self.save_path);
+            self.session = try self.loadSession();
             self.invalidateEffectiveTrackers();
         }
 
@@ -2506,7 +2512,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// and does NOT do blocking tracker announces (those use the ring-based executors).
         fn doStartBackground(self: *const Self, worker: *StartWorkers.Worker, failure: *?disk_failure.Failure) !Started {
             var started: Started = .{
-                .session = try .load(self.allocator, self.torrent_bytes, self.save_path),
+                .session = try self.loadSession(),
             };
             errdefer started.deinit(self.allocator);
             const session = &started.session;

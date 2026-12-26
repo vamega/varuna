@@ -6,16 +6,8 @@ const manifest = @import("../storage/manifest.zig");
 
 /// Per-torrent loaded session state.
 ///
-/// Lifecycle of v1/hybrid piece hashes (`docs/piece-hash-lifecycle.md`):
-///   - `loadForDownload`: parses pieces, copies into `pieces` heap buffer,
-///     points `layout.piece_hashes` at it.
-///   - `loadForSeeding`: skips pieces parsing entirely; `pieces == null`.
-///   - When every piece is on disk, `freePieces()` releases the heap
-///     buffer and clears `layout.piece_hashes`. Skipped files count as
-///     missing: they may be wanted later. Until then the hashes stay
-///     intact, because a recheck may need the hash of a finished piece.
-///   - On operator-triggered recheck against a seeding-only session,
-///     `loadPiecesForRecheck()` re-parses pieces from `torrent_bytes`.
+/// Hash views refer to the immutable encoded input. Full seeds drop the
+/// working views. The original bytes remain available for verification.
 pub const Session = struct {
     arena_state: ?std.heap.ArenaAllocator = null,
     torrent_bytes: []const u8,
@@ -24,31 +16,14 @@ pub const Session = struct {
     manifest: manifest.Manifest,
     block_size: u32 = blocks.default_block_size,
 
-    /// Heap-owned mutable working copy of the v1 SHA-1 piece hash table.
-    ///
-    /// Separately allocated from the session arena so it can be freed mid-
-    /// session without dropping the rest of the metadata. Always allocated
-    /// via the same `gpa` passed to `Session.load*` and freed by
-    /// `freePieces()` / `deinit()`.
-    ///
-    /// `null` means "no pieces in memory":
-    ///   - never materialised (loadForSeeding), or
-    ///   - already discarded (freePieces after full verification), or
-    ///   - pure v2 torrent (uses Merkle roots; not applicable).
-    pieces: ?[]u8 = null,
-
-    /// The same table where it stands in `torrent_bytes`, so it is there also
-    /// when `pieces` is not. Empty for pure v2 and after `loadForSeeding`.
+    /// Active view, absent for a seed or a pure v2 torrent.
+    pieces: ?[]const u8 = null,
+    /// Validated v1 hashes in torrent_bytes, also after freePieces.
     hashes_in_torrent: []const u8 = "",
-
-    /// gpa used to allocate `pieces`. Stored so `freePieces` /
-    /// `loadPiecesForRecheck` don't need an extra argument. Equals `Session.deinit`'s allocator argument by contract.
+    /// Allocator for temporary parsing when a seed first needs hashes.
     pieces_allocator: std.mem.Allocator = undefined,
 
-    /// Standard load: parses metainfo (including the v1 `pieces` field for
-    /// v1/hybrid), builds the layout, and dupes pieces into a session-
-    /// owned heap buffer. Suitable for any torrent the session may
-    /// actively download.
+    /// Own the input independently of the caller.
     pub fn load(
         allocator: std.mem.Allocator,
         torrent_bytes: []const u8,
@@ -84,8 +59,19 @@ pub const Session = struct {
         return loadInternal(allocator, torrent_bytes, target_root, .{ .seeding_only = true });
     }
 
+    /// The caller owns immutable v1 bytes until after deinit. A v2 or
+    /// hybrid torrent may replace its encoded piece layers during a run.
+    pub fn loadBorrowedV1(
+        allocator: std.mem.Allocator,
+        torrent_bytes: []const u8,
+        target_root: []const u8,
+    ) !Session {
+        return loadInternal(allocator, torrent_bytes, target_root, .{ .seeding_only = false, .borrow_v1 = true });
+    }
+
     const LoadOptions = struct {
         seeding_only: bool,
+        borrow_v1: bool = false,
     };
 
     fn loadInternal(
@@ -98,50 +84,32 @@ pub const Session = struct {
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const owned_torrent_bytes = try arena.dupe(u8, torrent_bytes);
-
-        var parsed = if (opts.seeding_only)
-            try metainfo.parseSeedingOnly(arena, owned_torrent_bytes)
-        else
-            try metainfo.parse(arena, owned_torrent_bytes);
-
-        var built_layout = try layout.build(arena, &parsed);
-
+        const input = if (opts.borrow_v1) torrent_bytes else try arena.dupe(u8, torrent_bytes);
+        const parsed = blk: {
+            var tree = std.heap.ArenaAllocator.init(allocator);
+            defer tree.deinit();
+            break :blk try metainfo.parseWithOptions(arena, input, .{
+                .skip_pieces = opts.seeding_only,
+                .tree_arena = &tree,
+            });
+        };
+        if (opts.borrow_v1 and parsed.version != .v1) return error.ExpectedV1;
+        const built_layout = try layout.build(arena, &parsed);
         const built_manifest = try manifest.build(arena, target_root, parsed, built_layout);
-
-        const hashes_in_torrent = parsed.pieces;
-
-        // For full-fat loads with v1/hybrid pieces, dupe the bencode-aliased
-        // pieces slice into a separately-allocated heap buffer. This lets
-        // freePieces() release the storage without touching the arena.
-        var pieces_buf: ?[]u8 = null;
-        errdefer if (pieces_buf) |buf| allocator.free(buf);
-        if (!opts.seeding_only and parsed.pieces.len > 0) {
-            const buf = try allocator.alloc(u8, parsed.pieces.len);
-            @memcpy(buf, parsed.pieces);
-            pieces_buf = buf;
-            // Repoint metainfo + layout at the heap-owned mutable copy so
-            // subsequent reads see the freeable storage.
-            parsed.pieces = buf;
-            built_layout.piece_hashes = buf;
-        }
 
         return .{
             .arena_state = arena_state,
-            .torrent_bytes = owned_torrent_bytes,
+            .torrent_bytes = input,
             .metainfo = parsed,
             .layout = built_layout,
             .manifest = built_manifest,
-            .pieces = pieces_buf,
-            .hashes_in_torrent = hashes_in_torrent,
+            .pieces = built_layout.piece_hashes,
+            .hashes_in_torrent = parsed.pieces,
             .pieces_allocator = allocator,
         };
     }
 
     pub fn deinit(self: Session, allocator: std.mem.Allocator) void {
-        if (self.pieces) |buf| {
-            self.pieces_allocator.free(buf);
-        }
         if (self.arena_state) |arena_state| {
             var arena = arena_state;
             arena.deinit();
@@ -186,44 +154,26 @@ pub const Session = struct {
         }
     }
 
-    /// Discard the v1 piece hash table once every piece is on disk. After this, `layout.pieceHash` returns
-    /// `error.PiecesNotLoaded`. Idempotent.
+    /// Stop exposing the working table to the picker and layout.
     pub fn freePieces(self: *Session) void {
-        if (self.pieces) |buf| {
-            self.pieces_allocator.free(buf);
-            self.pieces = null;
-        }
+        self.pieces = null;
         self.layout.piece_hashes = null;
-        // metainfo.pieces still aliases the freed buffer; clear so any
-        // stray reader can't UAF. The arena's torrent_bytes is unaffected.
         self.metainfo.pieces = "";
     }
 
-    /// Phase 3: re-materialise the v1 piece hash table from
-    /// `torrent_bytes` for an operator-triggered recheck. Safe to call
-    /// when pieces is already loaded (no-op). Returns
-    /// `error.UnsupportedForV2` for pure v2 torrents.
     pub fn loadPiecesForRecheck(self: *Session) !void {
-        if (self.pieces != null) return; // already loaded
+        if (self.pieces != null) return;
         if (self.layout.version == .v2) return error.UnsupportedForV2;
-
-        // Re-parse to get the bencode-aliased pieces slice. We don't keep
-        // the rest of the parsed metainfo — only the pieces bytes are
-        // copied out to a heap buffer. The temporary parse uses an arena
-        // that we tear down immediately.
-        var tmp_arena = std.heap.ArenaAllocator.init(self.pieces_allocator);
-        defer tmp_arena.deinit();
-
-        const reparsed = try metainfo.parse(tmp_arena.allocator(), self.torrent_bytes);
-        if (reparsed.pieces.len == 0) return error.PiecesNotLoaded;
-
-        const buf = try self.pieces_allocator.alloc(u8, reparsed.pieces.len);
-        errdefer self.pieces_allocator.free(buf);
-        @memcpy(buf, reparsed.pieces);
-
-        self.pieces = buf;
-        self.metainfo.pieces = buf;
-        self.layout.piece_hashes = buf;
+        if (self.hashes_in_torrent.len == 0) {
+            var scratch = std.heap.ArenaAllocator.init(self.pieces_allocator);
+            defer scratch.deinit();
+            const parsed = try metainfo.parse(scratch.allocator(), self.torrent_bytes);
+            if (parsed.pieces.len == 0) return error.PiecesNotLoaded;
+            self.hashes_in_torrent = parsed.pieces;
+        }
+        self.pieces = self.hashes_in_torrent;
+        self.metainfo.pieces = self.hashes_in_torrent;
+        self.layout.piece_hashes = self.hashes_in_torrent;
     }
 };
 
@@ -278,7 +228,7 @@ test "session owns torrent bytes after load" {
 
 // ── Piece hash lifecycle tests ─────────────────────────────
 
-test "loadForDownload materialises pieces in heap" {
+test "loadForDownload exposes the encoded hash table" {
     const input =
         "d4:infod6:lengthi10e4:name8:test.bin12:piece lengthi4e6:pieces60:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345678ee";
 
@@ -314,7 +264,7 @@ test "loadForSeeding skips pieces parsing entirely" {
     try std.testing.expectError(error.PiecesNotLoaded, sess.layout.pieceHash(0));
 }
 
-test "freePieces releases the slice and clears layout pointer" {
+test "freePieces drops the working view and clears layout pointer" {
     const input =
         "d4:infod6:lengthi10e4:name8:test.bin12:piece lengthi4e6:pieces60:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345678ee";
 
@@ -359,6 +309,7 @@ test "pure v2 sessions have no piece hashes regardless of load mode" {
     var sess = try Session.loadForDownload(std.testing.allocator, input, "/srv/torrents");
     defer sess.deinit(std.testing.allocator);
 
+    try std.testing.expectError(error.ExpectedV1, Session.loadBorrowedV1(std.testing.allocator, input, "/data"));
     try std.testing.expect(sess.layout.version == .v2);
     try std.testing.expect(sess.pieces == null);
     try std.testing.expect(sess.layout.piece_hashes == null);
@@ -382,4 +333,18 @@ test "file lengths whose sum does not fit are an error" {
         try std.testing.expectError(error.TorrentTooLarge, Session.loadForDownload(std.testing.allocator, torrent, "/srv/torrents"));
         try std.testing.expectError(error.TorrentTooLarge, Session.loadForSeeding(std.testing.allocator, torrent, "/srv/torrents"));
     }
+}
+
+test "borrowed v1 session reuses the input for paths and hashes across recheck" {
+    const input = "d4:infod5:filesld6:lengthi4e4:pathl1:aeee4:name1:t12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
+    var loaded = try Session.loadBorrowedV1(std.testing.allocator, input, "/data");
+    defer loaded.deinit(std.testing.allocator);
+    try std.testing.expect(loaded.torrent_bytes.ptr == input.ptr);
+    try std.testing.expectEqualStrings("a", loaded.layout.files[0].path[0]);
+    const hashes = loaded.pieces.?;
+    try std.testing.expect(hashes.ptr == input.ptr + input.len - 22);
+    loaded.freePieces();
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrst", &(try loaded.pieceHash(0)));
+    try loaded.loadPiecesForRecheck();
+    try std.testing.expect(loaded.pieces.?.ptr == hashes.ptr);
 }

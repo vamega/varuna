@@ -2766,8 +2766,8 @@
     .{
         .name = "torrent-file-ends-with-newline",
         .file = "src/torrent/metainfo.zig",
-        .old = "try bencode.parseFile(allocator, input)",
-        .new = "try bencode.parse(allocator, input)",
+        .old = "try bencode.parseFile(tree_allocator, input)",
+        .new = "try bencode.parse(tree_allocator, input)",
     },
     .{
         .name = "v2-metadata-checked-by-its-start",

@@ -26,3 +26,21 @@ from 105.7/103.7 to 35.1/33.2 MiB. All 24 files matched.
 
 See `src/net/utp_packet_pool.zig:136` and `src/config.zig:388`. Check
 sustained high-loss swarms before extrapolating these single-peer results.
+
+## 2. Metainfo lifetime
+
+Loaded v1 sessions borrow stable outer bytes. v2 and hybrid loads keep
+their own copy so replacing piece layers is safe. Drop the temporary
+parse tree and restore hash views from immutable input on recheck.
+Three runs per side with 2,000 v1 seeds, 1,500 pieces, batches of 40 and
+three polling iterations gave 286.5 → 130.4 MiB median post-poll RSS
+and 308.1 → 171.9 MiB median peak. All seeds became ready.
+
+| Transport | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP | 482 → 534 | 0.240 → 0.230 |
+| uTP | 97.1 → 104.6 | 0.940 → 0.815 |
+
+All 24 files matched. Timing ranges overlap. See
+`src/torrent/session.zig:67`, `src/torrent/metainfo.zig:208` and
+`src/daemon/torrent_session.zig:1077`.

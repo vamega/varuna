@@ -1,7 +1,7 @@
 //! Piece hash lifecycle tests (Track A — `docs/piece-hash-lifecycle.md`).
 //!
-//! Three-phase memory savings for v1/hybrid SHA-1 piece hash tables:
-//! * Phase 1: free the table once every piece is on disk.
+//! Three-phase lifecycle for v1/hybrid SHA-1 piece hash tables:
+//! * Phase 1: drop the working view once every piece is on disk.
 //! * Phase 2: skip parsing entirely for seeding-only loads.
 //! * Phase 3: re-materialise on-demand from `torrent_bytes` for recheck.
 //!
@@ -53,7 +53,7 @@ test "parseSeedingOnly requires the pieces field to be present (presence-only ch
 
 // ── Session lifecycle ──────────────────────────────────────────
 
-test "loadForDownload materialises pieces in heap (separately from arena)" {
+test "loadForDownload exposes piece hashes from encoded metainfo" {
     var sess = try Session.loadForDownload(std.testing.allocator, v1_input, "/srv/torrents");
     defer sess.deinit(std.testing.allocator);
 
@@ -82,7 +82,7 @@ test "loadForSeeding skips pieces entirely (Phase 2 zero-cost steady state)" {
     try std.testing.expectError(error.PiecesNotLoaded, sess.layout.pieceHash(0));
 }
 
-test "freePieces releases buffer and clears layout pointer (Phase 1 endgame)" {
+test "freePieces clears the working hash view and layout pointer (Phase 1 endgame)" {
     var sess = try Session.loadForDownload(std.testing.allocator, v1_input, "/srv/torrents");
     defer sess.deinit(std.testing.allocator);
 
@@ -173,14 +173,14 @@ fn buildLargeV1Torrent(allocator: std.mem.Allocator, piece_count: u32) ![]u8 {
     return buf.toOwnedSlice(allocator);
 }
 
-test "loadForSeeding allocates fewer bytes than loadForDownload (Phase 2 demo)" {
+test "loadForSeeding and loadForDownload expose different hash views" {
     const allocator = std.testing.allocator;
     const piece_count: u32 = 1024;
 
     const torrent = try buildLargeV1Torrent(allocator, piece_count);
     defer allocator.free(torrent);
 
-    // Track the alloc counts through std.testing.allocator's accounting.
+    // The owning session keeps the encoded bytes.
     // Phase 2 invariant: loadForSeeding never materialises the
     // `piece_count * 20` byte hash table. The seeding session's
     // `pieces` field is null, demonstrable by direct field inspection.
@@ -192,14 +192,14 @@ test "loadForSeeding allocates fewer bytes than loadForDownload (Phase 2 demo)" 
     try std.testing.expectEqual(piece_count, seeding.pieceCount());
 
     // Compare against a download-mode load of the same torrent: it
-    // materialises a separately-allocated `piece_count * 20` buffer.
+    // exposes the encoded `piece_count * 20` buffer.
     var download = try Session.loadForDownload(allocator, torrent, "/srv/torrents");
     defer download.deinit(allocator);
 
     try std.testing.expect(download.hasPieceHashes());
     try std.testing.expectEqual(@as(usize, piece_count * 20), download.pieces.?.len);
 
-    // After freePieces, the heap copy is gone — invariant equivalent to
+    // After freePieces, the working view is gone — invariant equivalent to
     // the seeding-only load.
     download.freePieces();
     try std.testing.expect(!download.hasPieceHashes());

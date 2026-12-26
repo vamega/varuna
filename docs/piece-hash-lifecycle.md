@@ -1,7 +1,11 @@
-# Piece Hash Lifecycle Plan
+# Piece hash lifecycle
 
-This document describes a planned change to how varuna holds piece hashes in memory.
-It is a design plan, not a description of the current implementation.
+The implementation uses immutable views into encoded metainfo. The daemon
+shares the v1 input with the loaded session. v2 and hybrid loads own their
+input because saving piece layers can replace the outer file. Recheck
+restores the working hash view, parsing on demand for seeding-only loads.
+
+The original plan below describes the earlier heap-copy design.
 
 Links: [STATUS.md](../STATUS.md) | [zero-alloc-plan.md](zero-alloc-plan.md) | [future-features.md](future-features.md)
 
