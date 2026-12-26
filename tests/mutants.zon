@@ -153,6 +153,18 @@
         .new = "config.network.dns == .c_ares and config.network.bind_address != null",
     },
     .{
+        .name = "varlink-outage-follows-vpn",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "fn resetSource(state: *State) void {\n                state.retry_varlink_at = 0;",
+        .new = "fn resetSource(state: *State) void {",
+    },
+    .{
+        .name = "varlink-recovery-late",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "state.retry_varlink_at = state.clock().monotonicMs() + 5000;",
+        .new = "state.retry_varlink_at = state.clock().monotonicMs() + 5001;",
+    },
+    .{
         .name = "varlink-uses-down-link",
         .file = "src/io/dns_varlink.zig",
         .old = "and !std.mem.eql(u8, text, \"unknown\"))",

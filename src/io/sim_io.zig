@@ -1103,6 +1103,14 @@ pub const SimIO = struct {
         try self.resetFileBytes(sf, bytes);
     }
 
+    /// Install a file the simulated kernel exposes by absolute path, such
+    /// as a network interface's current index or link state in sysfs.
+    pub fn setPathBytes(self: *SimIO, path: []const u8, bytes: []const u8) !void {
+        std.debug.assert(path.len > 0 and path[0] == '/');
+        try self.putFsNode(path, .file);
+        try self.resetFileBytes(try self.getOrPutPathFileState(path), bytes);
+    }
+
     /// Make ops on `fd` fail with the errors named in `fault`. Replaces any
     /// earlier fault for the fd; pass `.{}` to heal it.
     pub fn setFdFault(self: *SimIO, fd: posix.fd_t, fault: FdFault) !void {

@@ -307,6 +307,14 @@ const Daemon = struct {
         try self.addBatchAt("server.test", "127.0.0.1", "[::1]");
     }
 
+    fn fetch(self: *Daemon, name: []const u8) !void {
+        const url = try self.shell.fmt("http://{s}:{d}/outage.torrent", .{ name, port });
+        const form = try self.shell.fmt("urls={s}&savepath={s}", .{
+            try harness.urlEncode(self.shell, url), try harness.urlEncode(self.shell, self.config.data_dir),
+        });
+        try harness.apiPostForm(self.shell, api_port, self.sid, "/api/v2/torrents/add", form);
+    }
+
     fn addBatchAt(self: *Daemon, host: []const u8, v4: []const u8, v6: []const u8) !void {
         self.batches += 1;
         self.udp_hashes.clearRetainingCapacity();
@@ -730,15 +738,8 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
     // service absent. Both paths must send real, device-bound DNS packets.
     var listener: ?posix.fd_t = null;
     defer if (listener) |server| posix.close(server);
-    if (!system_dns and shell.fileExists(resolved_socket)) {
-        const path = try shell.path(&.{ dir, "resolved" });
-        const addr = try net.Address.initUnix(path);
-        const server = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
-        listener = server;
-        try posix.bind(server, &addr.any, addr.getOsSockLen());
-        try posix.listen(server, 16);
-        try mountOver(path, resolved_socket);
-    }
+    const can_mount = !system_dns and shell.fileExists(resolved_socket);
+    if (can_mount) listener = try listenResolved(shell, dir, "resolved");
     if (!system_dns) {
         // This very same binary must skip even a listening native service.
         var direct: Daemon = try .create(shell, dir, "direct", .{ .device = "vpn0" });
@@ -760,7 +761,7 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
 
     try daemon.addBatchAt("before.test", "192.0.2.10", "[2001:db8::10]");
     if (listener) |server| {
-        try expectNativeLookup(server, vpn);
+        try expectNativeLookup(server, vpn, "before.test", null);
         posix.close(server);
         listener = null;
     }
@@ -793,6 +794,29 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
         strict.config.dns = "varlink";
         try strict.start();
         defer strict.process.stop();
+        errdefer strict.process.printLogs();
+        if (can_mount) {
+            // Keep the same process, VPN and packet capture across a live
+            // connection, a mid-request disconnect, refusal and restart.
+            listener = try listenResolved(shell, dir, "first");
+            try strict.fetch("healthy.test");
+            try expectNativeLookup(listener.?, replacement, "healthy.test", 41);
+            try captureVpnPackets(fd, home, replacement, false, 41);
+            try strict.fetch("interrupted.test");
+            try expectNativeLookup(listener.?, replacement, "interrupted.test", null);
+            posix.close(listener.?);
+            listener = null;
+            try strict.waitForLog("fetch failed for http://interrupted.test:", 1);
+            try strict.fetch("offline.test");
+            try strict.waitForLog("fetch failed for http://offline.test:", 1);
+            try expectVpnPackets(fd, home, null, false);
+            listener = try listenResolved(shell, dir, "second");
+            try strict.fetch("recovered.test");
+            try expectNativeLookup(listener.?, replacement, "recovered.test", 42);
+            try captureVpnPackets(fd, home, replacement, false, 42);
+            posix.close(listener.?);
+            listener = null;
+        } else std.debug.print("no Varlink socket to mask, testing service absence only\n", .{});
         try strict.addBatchAt("private.test", "192.0.2.15", "[2001:db8::15]");
         try expectVpnPackets(fd, home, replacement, false);
         strict.process.stop();
@@ -800,7 +824,18 @@ fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
     }
 }
 
-fn expectNativeLookup(server: posix.fd_t, vpn: i32) !void {
+fn listenResolved(shell: *Shell, dir: []const u8, name: []const u8) !posix.fd_t {
+    const path = try shell.path(&.{ dir, name });
+    const addr = try net.Address.initUnix(path);
+    const server = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer posix.close(server);
+    try posix.bind(server, &addr.any, addr.getOsSockLen());
+    try posix.listen(server, 16);
+    try mountOver(path, resolved_socket);
+    return server;
+}
+
+fn expectNativeLookup(server: posix.fd_t, vpn: i32, name: []const u8, answer: ?u8) !void {
     var poll = [_]std.posix.pollfd{.{ .fd = server, .events = std.posix.POLL.IN, .revents = 0 }};
     if (try std.posix.poll(&poll, 5000) == 0) return error.NoVarlinkRequest;
     const client = try posix.accept(server, null, null, posix.SOCK.CLOEXEC);
@@ -814,12 +849,17 @@ fn expectNativeLookup(server: posix.fd_t, vpn: i32) !void {
         if (count == 0) return error.IncompleteVarlinkRequest;
         n += count;
     }
-    const Request = struct { parameters: struct { name: []const u8, ifindex: ?i32 = null } };
+    const Request = struct { method: []const u8, parameters: struct { name: []const u8, ifindex: ?i32 = null } };
     const parsed = try std.json.parseFromSlice(Request, std.heap.page_allocator, buf[0 .. n - 1], .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const params = parsed.value.parameters;
-    if (params.ifindex != vpn or !std.mem.eql(u8, params.name, "before.test")) return error.WrongVarlinkScope;
-    std.debug.print("Varlink lookup scoped to vpn0 (index {d}), disconnecting resolver\n", .{vpn});
+    if (!std.mem.eql(u8, parsed.value.method, "io.systemd.Resolve.ResolveHostname") or
+        params.ifindex != vpn or !std.mem.eql(u8, params.name, name)) return error.WrongVarlinkScope;
+    std.debug.print("Varlink {s} scoped to vpn0 (index {d})\n", .{ name, vpn });
+    const last = answer orelse return;
+    var response: [192]u8 = undefined;
+    const frame = try std.fmt.bufPrint(&response, "{{\"parameters\":{{\"addresses\":[{{\"family\":2,\"address\":[192,0,2,{d}],\"ifindex\":{d}}}]}}}}\x00", .{ last, vpn });
+    if (try posix.send(client, frame, posix.MSG.NOSIGNAL) != frame.len) return error.ShortReply;
 }
 
 fn routes(shell: *Shell, name: []const u8, number: u8) !void {
@@ -838,11 +878,16 @@ fn linkNumber(shell: *Shell, name: []const u8) !i32 {
 /// Drain the capture on every transition. With a selected index, also wait
 /// for positive evidence that the daemon is making real requests on it.
 fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool) !void {
+    try captureVpnPackets(fd, home, vpn, allow_dns, null);
+}
+
+fn captureVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool, resolved: ?u8) !void {
     const linux = std.os.linux;
     const deadline = Shell.nowSeconds() + 15;
     const Packet = enum { dns, tcp4, udp4, tcp6, udp6 };
     var missing: std.EnumSet(Packet) = .full;
     if (!allow_dns) missing.remove(.dns);
+    if (resolved != null) missing = .initOne(.tcp4);
     while (true) {
         var buf: [128]u8 = undefined;
         var from: linux.sockaddr.ll = undefined;
@@ -853,6 +898,7 @@ fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool) !void
             .AGAIN => {
                 if (vpn == null) return;
                 if (missing.count() == 0) {
+                    if (resolved) |last| return std.debug.print("saw TCP to Varlink answer 192.0.2.{d} on vpn0\n", .{last});
                     std.debug.print("saw IPv4 and IPv6 TCP and UDP on vpn0 (index {d}), DNS {s}\n", .{ vpn.?, if (allow_dns) "on vpn0" else "disabled" });
                     return;
                 }
@@ -867,7 +913,7 @@ fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool) !void
             },
             else => return error.ReceiveFailed,
         }
-        if (from.pkttype != 4 or from.ifindex == 1 or n < 24) continue; // PACKET_OUTGOING, except lo
+        if (from.pkttype != 4 or n < 24) continue; // PACKET_OUTGOING
         const v6 = switch (std.mem.bigToNative(u16, from.protocol)) {
             0x0800 => false,
             0x86dd => true,
@@ -878,11 +924,14 @@ fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32, allow_dns: bool) !void
         const header: usize = if (v6) 40 else @as(usize, buf[0] & 15) * 4;
         if (n < header + 4) return error.ShortPacket;
         const dest = std.mem.readInt(u16, buf[header + 2 ..][0..2], .big);
-        if (from.ifindex == home or (!allow_dns and dest == 53)) {
+        if (from.ifindex == home or (dest == 53 and (!allow_dns or from.ifindex == 1))) {
             std.debug.print("traffic escaped on interface {d}: protocol {d}, port {d}\n", .{ from.ifindex, proto, dest });
             return error.TrafficLeaked;
         }
         if (from.ifindex != vpn) continue;
+        if (resolved) |last| {
+            if (v6 or !std.mem.eql(u8, buf[16..20], &.{ 192, 0, 2, last })) continue;
+        }
         if (dest == 53) missing.remove(.dns);
         if (dest == port) switch (proto) {
             posix.IPPROTO.TCP => missing.remove(if (v6) .tcp6 else .tcp4),

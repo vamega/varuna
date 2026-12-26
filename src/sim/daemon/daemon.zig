@@ -18,6 +18,13 @@ const ApiHandler = varuna.rpc.handlers.ApiHandlerOf(IO);
 const ApiServer = varuna.rpc.server.ApiServerOf(IO);
 const MainLoop = varuna.daemon.main_loop.MainLoopOf(IO);
 const Hasher = varuna.io.hasher.Hasher;
+const dns = varuna.io.dns;
+const dns_files: dns.files.Snapshot = blk: {
+    var files: dns.files.Snapshot = .{ .ready = true };
+    files.settings.servers.servers[0] = .initIp4(@import("hooks.zig").Hooks.dns_ip, 53);
+    files.settings.servers.servers_len = 1;
+    break :blk files;
+};
 
 /// One pass of the main loop may not take longer than this. The API, all
 /// transfers and all timers stand still meanwhile.
@@ -160,6 +167,12 @@ pub const Daemon = struct {
         p.sessions.default_save_path = save_root;
         p.sessions.min_announce_interval = 10;
         p.sessions.queue_manager.config = .{ .enabled = self.settings.queueing, .max_active_downloads = 2, .max_active_uploads = 2 };
+        if (w.dns_mode != .c_ares) {
+            const http = try p.sessions.ensureTrackerExecutor();
+            const udp = try p.sessions.ensureUdpTrackerExecutor();
+            http.dns_resolver.configure(&dns_files, w.dns_mode, dns.varlink.endpoint);
+            udp.dns_resolver.configure(&dns_files, w.dns_mode, dns.varlink.endpoint);
+        }
         try p.sessions.loadCategoriesAndTags();
         try p.sessions.restoreTorrents();
         if (p.dht_engine != null) {
