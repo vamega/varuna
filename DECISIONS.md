@@ -15,6 +15,14 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Tie shutdown cancellation to owner lifetime
+
+Cancel recheck reads before freeing their hasher. Torrent teardown
+scans fixed peer slots because an allocation can leave the optional
+membership index incomplete. Displaced seed cache buffers form a list
+in their wrapper and need no allocation to release. See the
+[memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md).
+
 ### 2026-12-26 Keep the TCP receive lookahead
 
 A separate receive for the destination and another for the next

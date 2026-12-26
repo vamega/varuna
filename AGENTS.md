@@ -217,6 +217,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Audit asynchronous buffer lifetimes](progress-reports/2026-12-26-memory-safety-audit.md)
 - [Test plaintext TCP receives into the piece](progress-reports/2026-12-26-direct-receive.md)
 - [Reserve hash results and bound the worker queues](progress-reports/2026-12-26-hash-queues.md)
 - [Adapt idle download storage to recent demand](progress-reports/2026-12-26-adaptive-payloads.md)

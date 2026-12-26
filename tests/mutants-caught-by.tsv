@@ -105,6 +105,7 @@ contradictory-torrent-blames-peers	src.root	io.peer_policy.test.a hybrid piece n
 contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 control-message-misses-reuse	src.root	io.buffer_pools.test.message buffers reuse within each class and allocate oversized messages exactly
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
+deferred-cache-forgets-old-owner	src.root	io.seed_handler.test.deferred cache release visits every displaced piece
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 delete-ignores-shared-path	tests.all	restore_test.test.cross-seed deletion leaves shared file names in place even if the other torrent is stopped
@@ -436,6 +437,7 @@ quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with th
 ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the configured rate
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
 recheck-buffers-without-limit	tests.all	recheck_test.test.a limit of bytes holds for the rechecks of many torrents, but any piece can be checked
+recheck-cancel-after-hasher	tests.all	recheck_test.test.shutdown cancels recheck reads before the hasher leaves
 recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop while the hasher holds a recheck piece
 recheck-forgets-written-pieces	tests.all	disk_failure_test.test.a recheck keeps what was downloaded before it and during it
 recheck-keeps-pieces-unchecked	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
@@ -451,6 +453,7 @@ redirected-output-overwrites-warning	src.root	app.test.redirected startup output
 redirected-post-sent-again	tests.all	redirects_test.test.a redirected POST is sent again only where that is meant
 redirects-without-end	tests.all	redirects_test.test.redirects that go on and on end
 refused-hashes-forgotten	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
+remove-torrent-index-only	src.root	io.event_loop.test.removing a torrent closes peers omitted from its membership index
 remove-trackers-splits-url-escape	tests.all	api_tracker_edits_test.test.tracker form separators preserve escapes inside URLs
 remove-without-goodbye	tests.all	magnet_test.test.removing a torrent whose tracker does not answer returns at once
 removed-added-tracker-without-goodbye	tests.all	magnet_test.test.a tracker that is removed hears that the torrent leaves, and the others hear nothing
