@@ -13,6 +13,8 @@ The [rerun checklist](../progress-reports/2026-12-26-locality-implementation.md#
 The [libc allocation census](libc-allocations.md) includes allocation counts by phase and a comparison with jemalloc and mimalloc.
 See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allocators.md) for the subsequent changes to piece lifetimes and allocation rates.
 
+[Download pool measurements](../progress-reports/2026-12-26-download-pools.md) break down transfer requests by size and caller.
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with

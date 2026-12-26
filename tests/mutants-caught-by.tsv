@@ -178,6 +178,8 @@ dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interfa
 dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torrent interface or source address
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
+download-metadata-never-reused	src.root	io.downloading_piece.test.download pool reuses only detached metadata and clears peer state
+download-metadata-retain-odd-size	src.root	io.downloading_piece.test.download pool keeps one metadata allocation per supported block count
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
 edit-without-goodbye	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 effective-trackers-retain-magnet	src.root	daemon.torrent_session.test.effective tracker URLs switch to private torrent metadata without keeping old views

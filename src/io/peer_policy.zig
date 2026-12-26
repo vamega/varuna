@@ -264,7 +264,7 @@ fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32,
     // A stalled disk must stop new claims, but never block joining an
     // existing piece. Partials alone cannot block a fresh primary claim.
     if (self.download_budget.downstream() >= self.download_budget.limit) return error.DownloadBackpressure;
-    const dp = try dp_mod.createDownloadingPiece(self.allocator, piece_index, torrent_id, piece_size, @intCast(block_count));
+    const dp = try dp_mod.createPiece(self.allocator, &self.download_pool, piece_index, torrent_id, piece_size, @intCast(block_count));
     errdefer dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     dp.started_at = self.clock.now();
     if (self.smart_ban) |sb| dp.one_peer_only = sb.hasFailed(torrent_id, piece_index, block_count);
@@ -1057,7 +1057,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
             // Detach all peers still referencing this DP (they will get markIdle)
             detachAllPeersExcept(self, d, slot);
             // Free metadata only (not the buffer -- hasher owns it)
-            dp_mod.destroyDownloadingPiece(self.allocator, d);
+            self.download_pool.releaseMetadata(self.allocator, d);
         }
         // The peer can start downloading another piece immediately.
         peer.piece_buf = null;
@@ -1079,7 +1079,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
                 const dp_key = DownloadingPieceKey{ .torrent_id = d.torrent_id, .piece_index = d.piece_index };
                 _ = self.downloading_pieces.remove(dp_key);
                 detachAllPeersExcept(self, d, slot);
-                dp_mod.destroyDownloadingPiece(self.allocator, d);
+                self.download_pool.releaseMetadata(self.allocator, d);
             }
             peer.piece_buf = null;
             peer.downloading_piece = null;
@@ -1903,6 +1903,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         peers: []Peer,
         peer_times: [1]@import("types.zig").PeerTimes = .{.{}},
         downloading_pieces: dp_mod.DownloadingPieceMap = .{},
+        download_pool: dp_mod.DownloadPool = .{},
         download_budget: @import("transfer_memory.zig").DownloadBudget = .{},
         torrent_context: FakeTorrentContext,
         web_seed_slots: [0]@import("web_seed_handler.zig").WebSeedSlot = .{},
@@ -1963,6 +1964,7 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
             dp_mod.destroyDownloadingPieceFull(std.testing.allocator, dp_ptr.*);
         }
         fake.downloading_pieces.deinit(std.testing.allocator);
+        fake.download_pool.deinit(std.testing.allocator);
     }
 
     const slot: u16 = 0;

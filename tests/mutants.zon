@@ -4317,4 +4317,16 @@
         .old = "if (full_path.len >= fs.max_path_bytes) return error.NameTooLong;",
         .new = "if (full_path.len > fs.max_path_bytes) return error.NameTooLong;",
     },
+    .{
+        .name = "download-metadata-never-reused",
+        .file = "src/io/downloading_piece.zig",
+        .old = "const spare = self.slot(blocks) orelse return null;",
+        .new = "if (blocks != 0) return null; const spare = self.slot(blocks) orelse return null;",
+    },
+    .{
+        .name = "download-metadata-retain-odd-size",
+        .file = "src/io/downloading_piece.zig",
+        .old = "if (blocks == 0 or !std.math.isPowerOfTwo(blocks)) return null;",
+        .new = "if (blocks == 0) return null;",
+    },
 }

@@ -289,8 +289,61 @@ comptime {
     std.debug.assert(@alignOf(DownloadingPiece) >= @max(@alignOf(BlockInfo), @alignOf(Delivery)));
 }
 
+const Metadata = []align(@alignOf(DownloadingPiece)) u8;
+
+/// Only the event loop touches idle storage. A hit is still an exact
+/// allocation from the loop's allocator, so every error path can free it.
+pub const DownloadPool = struct {
+    // One spare for each power of two from 1 to 256 blocks. A handoff
+    // typically precedes the next piece assignment on the same loop.
+    metadata: [9]?Metadata = @splat(null),
+
+    fn slot(self: *DownloadPool, blocks: u16) ?*?Metadata {
+        if (blocks == 0 or !std.math.isPowerOfTwo(blocks)) return null;
+        const index = @ctz(blocks);
+        if (index >= self.metadata.len) return null;
+        return &self.metadata[index];
+    }
+
+    fn takeMetadata(self: *DownloadPool, blocks: u16) ?Metadata {
+        const spare = self.slot(blocks) orelse return null;
+        const bytes = spare.*;
+        spare.* = null;
+        return bytes;
+    }
+
+    /// The payload has moved to the hasher or the disk writer.
+    pub fn releaseMetadata(self: *DownloadPool, allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
+        const spare = self.slot(dp.blocks_total);
+        const bytes = detachMetadata(dp);
+        if (spare) |entry| {
+            if (entry.* == null) {
+                entry.* = bytes;
+                return;
+            }
+        }
+        allocator.free(bytes);
+    }
+
+    pub fn deinit(self: *DownloadPool, allocator: std.mem.Allocator) void {
+        for (self.metadata) |maybe| if (maybe) |bytes| allocator.free(bytes);
+        self.* = .{};
+    }
+};
+
 pub fn createDownloadingPiece(
     allocator: std.mem.Allocator,
+    piece_index: u32,
+    torrent_id: u32,
+    piece_size: u32,
+    block_count: u16,
+) !*DownloadingPiece {
+    return createPiece(allocator, null, piece_index, torrent_id, piece_size, block_count);
+}
+
+pub fn createPiece(
+    allocator: std.mem.Allocator,
+    pool: ?*DownloadPool,
     piece_index: u32,
     torrent_id: u32,
     piece_size: u32,
@@ -299,7 +352,8 @@ pub fn createDownloadingPiece(
     const buf = try allocator.alloc(u8, piece_size);
     errdefer allocator.free(buf);
     const layout = MetadataLayout.init(block_count);
-    const bytes = try allocator.alignedAlloc(u8, .of(DownloadingPiece), layout.size);
+    const recycled = if (pool) |p| p.takeMetadata(block_count) else null;
+    const bytes = recycled orelse try allocator.alignedAlloc(u8, .of(DownloadingPiece), layout.size);
     const dp: *DownloadingPiece = @ptrCast(bytes.ptr);
     const infos: [*]BlockInfo = @ptrCast(bytes[@sizeOf(DownloadingPiece)..].ptr);
     const block_infos = infos[0..block_count];
@@ -320,9 +374,13 @@ pub fn createDownloadingPiece(
 /// (dp.buf) is NOT freed here because it may have been handed off to
 /// the hasher.  The caller is responsible for freeing buf when appropriate.
 pub fn destroyDownloadingPiece(allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
+    allocator.free(detachMetadata(dp));
+}
+
+fn detachMetadata(dp: *DownloadingPiece) Metadata {
     if (dp.assembly_bytes) |bytes| bytes.* -= dp.buf.len;
     const bytes: [*]align(@alignOf(DownloadingPiece)) u8 = @ptrCast(dp);
-    allocator.free(bytes[0..MetadataLayout.init(dp.blocks_total).size]);
+    return bytes[0..MetadataLayout.init(dp.blocks_total).size];
 }
 
 /// Destroy a DownloadingPiece AND free its piece buffer.  Use this when
@@ -559,4 +617,46 @@ test "piece metadata needs one allocation and leaves the payload with its owner"
     }
     var fail = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
     try testing.expectError(error.OutOfMemory, createDownloadingPiece(fail.allocator(), 1, 2, 16, 3));
+}
+
+test "download pool reuses only detached metadata and clears peer state" {
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = counter.allocator();
+    var pool: DownloadPool = .{};
+    defer pool.deinit(a);
+    var charged: usize = 8;
+    const first = try createPiece(a, &pool, 1, 2, 8, 4);
+    first.assembly_bytes = &charged;
+    const payload = first.buf;
+    defer a.free(payload);
+    first.noteHolder(42);
+    try testing.expect(first.markBlockReceived(0, 42, test_address, 0, "ok"));
+    pool.releaseMetadata(a, first);
+    try testing.expectEqual(0, charged);
+
+    // The hasher still owns the payload. Only a new payload can allocate.
+    counter.fail_index = counter.alloc_index + 1;
+    const second = try createPiece(a, &pool, 8, 9, 8, 4);
+    defer destroyDownloadingPieceFull(a, second);
+    try testing.expectEqual(first, second);
+    try testing.expect(second.buf.ptr != payload.ptr);
+    try testing.expectEqualStrings("ok", payload[0..2]);
+    try testing.expectEqual(0, second.holder_count);
+    try testing.expectEqual(4, second.unrequestedCount());
+    try testing.expect(second.deliveredAddress(0) == null);
+    try testing.expectEqual(null, second.assembly_bytes);
+}
+
+test "download pool keeps one metadata allocation per supported block count" {
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = counter.allocator();
+    var pool: DownloadPool = .{};
+    defer pool.deinit(a);
+    for ([_]u16{ 0, 1, 1, 6, 64, 256, 512 }) |blocks| {
+        const dp = try createDownloadingPiece(a, 0, 1, 16, blocks);
+        const buf = dp.buf;
+        pool.releaseMetadata(a, dp);
+        a.free(buf);
+    }
+    try testing.expectEqual(3, counter.allocations - counter.deallocations);
 }

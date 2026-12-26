@@ -437,6 +437,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         // of the general-purpose allocator. Reduces TLB pressure for large torrents.
         huge_page_cache: ?HugePageCache = null,
         piece_buffer_pool: PieceBufferPool = .{},
+        download_pool: dp_mod.DownloadPool = .{},
         download_budget: @import("transfer_memory.zig").DownloadBudget = .{},
         vectored_send_pool: VectoredSendPool = .{},
         message_buffers: bp.MessageBufferPool = .{},
@@ -842,6 +843,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             };
             self.data_files.deinit();
             self.disk_ops.deinit(self.allocator);
+            self.download_pool.deinit(self.allocator);
             self.unsaved_bans.deinit(self.allocator);
             self.file_space.deinit(self.allocator);
             // One that is left here waits for an fsync that the kernel still
